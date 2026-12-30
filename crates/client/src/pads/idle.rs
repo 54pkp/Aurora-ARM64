@@ -4,22 +4,32 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Activity {
+    last_observed: Option<Instant>,
     last_input: Option<Instant>,
+    was_active: bool,
 }
 
 impl Activity {
+    /// An active level can start the fast window, but repeatedly reading the
+    /// same held level cannot extend it. The reader separately wakes for
+    /// changed launcher frames (including new buttons during a hold).
     pub fn observe(&mut self, now: Instant, active: bool) {
-        if active {
-            self.last_input = Some(now);
-        } else if self.last_input.is_some_and(|last| now < last) {
-            // Retire the previous clock's activity; a later quiet sample must
-            // not reheat this reader just by catching up with the old clock.
-            self.reset();
+        if self.last_observed.is_some_and(|last| now < last) {
+            self.last_input = None;
         }
+        if active && !self.was_active {
+            self.last_input = Some(now);
+        }
+        self.was_active = active;
+        self.last_observed = Some(now);
     }
 
     pub fn reset(&mut self) {
         self.last_input = None;
+        self.last_observed = None;
+        // Losing read ownership is not proof of a physical release. Do not
+        // arm from an already-held sample when this reader becomes eligible.
+        self.was_active = true;
     }
 
     pub fn last_input(&self) -> Option<Instant> {
@@ -47,6 +57,57 @@ mod tests {
         removed.reset();
         assert_eq!(removed.last_input(), None);
         assert_eq!(unaffected.last_input(), Some(now));
+    }
+
+    #[test]
+    fn w52_idle_held_snapshot_expires_at_the_original_deadline() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let window = Duration::from_millis(250);
+        let mut activity = Activity::default();
+        activity.observe(at(0), false);
+        activity.observe(at(1), true);
+        for ms in [2, 50, 125, 250, 251, 900, 2_000] {
+            activity.observe(at(ms), true);
+            assert_eq!(activity.last_input(), Some(at(1)));
+            assert_eq!(activity.is_recent(at(ms), window), ms < 251);
+        }
+
+        activity.observe(at(2_001), false);
+        assert!(!activity.is_recent(at(2_001), window));
+        activity.observe(at(2_002), true);
+        assert_eq!(activity.last_input(), Some(at(2_002)));
+        assert!(activity.is_recent(at(2_002), window));
+    }
+
+    #[test]
+    fn w52_idle_reacquisition_and_clock_rollback_do_not_rearm_a_held_level() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut activity = Activity::default();
+        activity.observe(at(200), true);
+        activity.reset();
+        for ms in [201, 350, 600] {
+            activity.observe(at(ms), true);
+            assert_eq!(activity.last_input(), None);
+        }
+
+        activity.observe(at(601), false);
+        assert_eq!(activity.last_input(), None);
+        activity.observe(at(602), true);
+        assert_eq!(activity.last_input(), Some(at(602)));
+        activity.observe(at(1_000), true);
+        assert!(!activity.is_recent(at(1_000), Duration::from_millis(250)));
+        // Still later than the old input stamp, but earlier than the last
+        // sample: a previously expired window must not become hot again.
+        for ms in [750, 850, 1_100] {
+            activity.observe(at(ms), true);
+            assert_eq!(activity.last_input(), None);
+        }
+
+        activity.observe(at(1_101), false);
+        activity.observe(at(1_102), true);
+        assert_eq!(activity.last_input(), Some(at(1_102)));
     }
 
     #[test]

@@ -14060,6 +14060,7 @@ struct ControllerCalibrationVisit {
     login: u64,
     actor_login: u64,
     playing_revision: Option<u64>,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     wake: Option<crate::odin_resume::InputStamp>,
 }
 
@@ -14092,11 +14093,18 @@ fn controller_calibration_context(
     } else {
         Some(running_calibration_revision(bp.playback, app.state.playing, app.state.playing_revision, id)?)
     };
-    let source = ui.ctx().data(|data| data.get_temp::<crate::odin_resume::Input>(Id::NULL));
-    let wake = source.as_ref().map(crate::odin_resume::Input::stamp);
-    if source.as_ref().zip(wake).is_some_and(|(source, stamp)| !source.accepts(stamp)) {
-        return None;
-    }
+    // Only Odin (or its synthetic test source) can own a wake receipt.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    let wake = {
+        let source = ui.ctx().data(|data| data.get_temp::<crate::odin_resume::Input>(Id::NULL));
+        let wake = source.as_ref().map(crate::odin_resume::Input::stamp);
+        if source.as_ref().zip(wake).is_some_and(|(source, stamp)| !source.accepts(stamp)) {
+            return None;
+        }
+        wake
+    };
+    #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+    let _ = ui;
     let login = app.qam_identity_epochs().0;
     let opened = bp.page_since.to_bits();
     if login == 0 || opened == 0 {
@@ -14104,7 +14112,10 @@ fn controller_calibration_context(
     }
     Some(ControllerCalibrationVisit { owner, app: id, opened, login,
         actor_login: if app.state.online() { app.state.launch_epoch } else { 0 },
-        playing_revision, wake })
+        playing_revision,
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        wake,
+    })
 }
 
 fn controller_calibration_uncovered(bp: &BigPicture, ui: &Ui) -> bool {
@@ -20480,7 +20491,6 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
 
 // ---------- Downloads ----------
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[path = "download_rate.rs"]
 mod download_rate;
 pub(super) use download_rate::measured_transfer_progress;
@@ -28960,6 +28970,13 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         bp.chat_follow = true;
     }
     let connected = f.app.state.online();
+    let peer_restriction = match target {
+        ChatTarget::Friend(peer) if !f.app.demo => client::chat_delivery::current_peer_relationship(
+            &f.app.state, f.app.state.steam_id, peer,
+        ).err(),
+        _ => None,
+    };
+    let peer_send_allowed = peer_restriction.is_none();
     bp.drafts.render_connected(target, connected);
     let screen = ui.max_rect();
     let input_bottom = chat_composer_input_bottom(
@@ -29027,13 +29044,15 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         name_col,
         header_right - tx,
     );
+    let availability = peer_restriction.map(|reason|
+        t!("Messaging unavailable: {reason}", reason = reason.label()));
     paint::line(
         &p,
         pos2(tx, av.center().y + 4.0 * s),
         Align2::LEFT_TOP,
-        &status,
+        availability.as_deref().unwrap_or(&status),
         w::font_medium(if steam_skin { 15.0 * s } else { 20.0 * s }),
-        color,
+        if peer_send_allowed { color } else { f.t.text_dim },
         header_right - tx,
     );
     ui.set_clip_rect(root_clip);
@@ -29045,7 +29064,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         .data(|d| d.get_temp::<Option<String>>(pending_url_key))
         .flatten();
     let url_modal_open = steam_skin && pending_url.is_some();
-    let quick_interactive = steam_skin && !f.app.demo && !f.app.exiting
+    let quick_interactive = steam_skin && peer_send_allowed && !f.app.demo && !f.app.exiting
         && ui.is_enabled() && ui.opacity() >= 0.99 && !url_modal_open
         && !bp.chat_keys && !bp.osk.composing() && !bp.drafts.emoticon_search.editing
         && bp.chat_visible(target, ui.ctx())
@@ -29298,7 +29317,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         let _ = bp.focus.take_press();
         bp.focus.redirect_direction(input_id);
     }
-    let empty_box = !connected || bp.drafts.text.trim().is_empty();
+    let empty_box = !connected || !peer_send_allowed || bp.drafts.text.trim().is_empty();
     let (emo_hit, send_hit) = if !actions_fit {
         let inert = || Hit { activated: false, focused: false, glow: 0.0, response: None };
         (inert(), inert())
@@ -29382,7 +29401,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                 s,
             )
         });
-        let sh = shelf_hit(composer_enabled && send_visible, || {
+        let sh = shelf_hit(composer_enabled && send_visible && peer_send_allowed, || {
             sp_button(
                 ui,
                 &mut bp.focus,
@@ -29400,6 +29419,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             let r = paint::radius(2.0 * s);
             p.rect_filled(emo_rect, r, super::steam_skin::SpPalette::GREYNEUTRAL_7);
             paint::line(&p, emo_rect.center(), Align2::CENTER_CENTER, emo_label, w::font_bold(14.5 * s), super::steam_skin::SpPalette::HIGH_EMPHASIS, (emo_rect.width() - 12.0 * s).max(1.0));
+        }
+        if !composer_enabled || !peer_send_allowed {
+            let r = paint::radius(2.0 * s);
             p.rect_filled(send_rect, r, if empty_box { super::steam_skin::SpPalette::GREYNEUTRAL_7 } else { super::steam_skin::SpPalette::BLUE_8 });
             paint::line(&p, send_rect.center(), Align2::CENTER_CENTER, send_label, w::font_bold(14.5 * s), super::steam_skin::SpPalette::HIGH_EMPHASIS, (send_rect.width() - 12.0 * s).max(1.0));
         }
@@ -29417,18 +29439,15 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             if bp.chat_emoticon_picker { Kind::Primary } else { Kind::Secondary },
             None,
         );
-        let (actual_send, sh) = button(
-            bp,
-            ui,
-            f,
-            chat_send_id(target),
-            pos2(emo_rect.right() + btn_gap, bottom - 72.0 * s),
-            send_w,
-            Some(icons::SEND),
-            send_label,
-            if empty_box { Kind::Secondary } else { Kind::Primary },
-            None,
-        );
+        let send_at = pos2(emo_rect.right() + btn_gap, bottom - 72.0 * s);
+        let (actual_send, sh) = if peer_send_allowed {
+            button(bp, ui, f, chat_send_id(target), send_at, send_w,
+                Some(icons::SEND), send_label,
+                if empty_box { Kind::Secondary } else { Kind::Primary }, None)
+        } else {
+            ui.add_enabled_ui(false, |ui| button(bp, ui, f, chat_send_id(target), send_at,
+                send_w, Some(icons::SEND), send_label, Kind::Secondary, None)).inner
+        };
         send_visible = actual_send.is_positive() && actual_send.intersect(send_clip) == actual_send;
         (eh, sh)
     };
@@ -29453,7 +29472,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         }
         ui.ctx().request_repaint();
     }
-    if chat_interactive && !empty_box && send_visible && send_hit.activated && !bp.osk.composing() {
+    if chat_interactive && peer_send_allowed && !empty_box && send_visible
+        && send_hit.activated && !bp.osk.composing()
+    {
         bp.drafts.request(target);
     }
     if chat_interactive {

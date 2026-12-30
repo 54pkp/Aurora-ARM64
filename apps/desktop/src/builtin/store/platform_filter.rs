@@ -12,6 +12,15 @@ use std::time::{Duration, Instant};
 /// additional Store item lookups even for Creator and front-page collections.
 const MAX_PLATFORM_CARDS: usize = 100;
 
+/// Preserve source evidence before platform projection; a filtered window
+/// is not a certified empty search.
+#[derive(Clone)]
+pub(super) struct FullSearchPage {
+    pub(super) page: SearchPage,
+    pub(super) source_had_hits: bool,
+    pub(super) source_zero: bool,
+    pub(super) platform_unknown: bool,
+}
 #[derive(Clone, Default)]
 pub(super) struct PlatformCatalog {
     client: StoreClient,
@@ -76,7 +85,22 @@ impl PlatformCatalog {
         self.filter_search(self.client.search_suggestions_with_platforms(term, limit, excluded).await?).await
     }
 
-    async fn filter_search(&self, (mut page, mut evidence): SearchPlatformEvidence) -> Result<SearchPage> {
+    pub(super) async fn full_search(&self, term: &str, excluded: &[u32]) -> Result<FullSearchPage> {
+        // Match the existing full-search ranked window, but never use its
+        // unscoped legacy fallback for a preference-scoped request.
+        let raw = self.client.search_suggestions_with_platforms(term, 50, excluded).await?;
+        let source_had_hits = !raw.0.items.is_empty();
+        let source_zero = !source_had_hits && raw.0.store_total == Some(0);
+        let (page, platform_unknown) = self.filter_search_with_unknown(raw).await?;
+        Ok(FullSearchPage { page, source_had_hits, source_zero, platform_unknown })
+    }
+
+    async fn filter_search(&self, raw: SearchPlatformEvidence) -> Result<SearchPage> {
+        self.filter_search_with_unknown(raw).await.map(|(page, _)| page)
+    }
+
+    async fn filter_search_with_unknown(&self, (mut page, mut evidence): SearchPlatformEvidence) -> Result<(SearchPage, bool)> {
+        let mut withheld_unknown = false;
         if self.selection.active() {
             page.store_total = projected_total(page.store_total, page.items.is_empty());
             let pending: Vec<_> = page.items.iter().filter(|item|
@@ -100,10 +124,12 @@ impl PlatformCatalog {
             page.items.retain_mut(|item| {
                 let proof = evidence.get(&item.app_id).copied().unwrap_or_default();
                 item.windows = proof.windows == Some(true);
-                self.selection.matches(proof) == Some(true)
+                let matched = self.selection.matches(proof);
+                withheld_unknown |= matched.is_none();
+                matched == Some(true)
             });
         }
-        Ok(page)
+        Ok((page, withheld_unknown))
     }
 
     async fn filter_items(&self, items: &mut Vec<Item>) -> Result<()> {

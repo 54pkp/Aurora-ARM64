@@ -1509,8 +1509,7 @@ impl OskState {
         self.ignore_pointer_release = true;
     }
 
-    /// Suppress the underlying focus witness without exposing the popup's text.
-    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    /// Suppress underlying focus and editor confirmation without exposing popup text.
     pub(super) fn has_extended_popup(&self) -> bool {
         self.extended_popup.is_some() || self.emoji_tint_popup.is_some()
     }
@@ -6059,6 +6058,12 @@ pub(super) struct ThemePreviewPaint {
     pub(super) hits: Vec<ThemePreviewHit>,
 }
 
+impl ThemePreviewPaint {
+    pub(super) fn panel_rect(&self) -> Rect {
+        self.panel
+    }
+}
+
 /// Retain the paint-only API used by existing layout and frozen-theme tests.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn paint_theme_preview(
@@ -6066,7 +6071,7 @@ pub(super) fn paint_theme_preview(
 ) -> Option<Rect> {
     let mut preview = ThemePreviewState::make(prefs, false);
     paint_theme_preview_state(ui, t, screen, scale, &mut preview.state, false)
-        .map(|paint| paint.panel)
+        .map(|paint| paint.panel_rect())
 }
 
 fn paint_theme_preview_state(

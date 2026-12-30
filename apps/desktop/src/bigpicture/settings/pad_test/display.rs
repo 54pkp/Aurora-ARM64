@@ -1512,7 +1512,27 @@ mod tests {
         let back_at = observed_at + Duration::from_millis(16);
         view.ingest_pads(&selected, std::slice::from_ref(&pad), false, back_at);
         assert!(!view.exit);
-        view.ingest_pads(&selected, std::slice::from_ref(&pad), false, back_at + HOLD);
+        assert_eq!(view.held.as_ref().map(|(id, at)| (id.as_str(), *at)),
+            Some((selected.id.as_str(), back_at)));
+
+        // No reports over the sample deadline cannot prove a continued hold,
+        // even if the same connection's next report still has B down.
+        let mut stale = view.clone();
+        stale.ingest_pads(&selected, std::slice::from_ref(&pad), false, back_at + HOLD);
+        assert!(!stale.exit && stale.held.is_none());
+
+        // Publish the same held B on the selected device at ordinary frame
+        // cadence through the real threshold. Test every early and exact
+        // edge; never let a discontinuous report satisfy the timer.
+        let step = Duration::from_millis(16);
+        let mut elapsed = Duration::ZERO;
+        while elapsed < HOLD {
+            elapsed = (elapsed + step).min(HOLD);
+            view.ingest_pads(&selected, std::slice::from_ref(&pad), false, back_at + elapsed);
+            assert_eq!(view.exit, elapsed == HOLD);
+            assert_eq!(view.held.as_ref().map(|(id, at)| (id.as_str(), *at)),
+                Some((selected.id.as_str(), back_at)));
+        }
         assert!(view.exit);
         pad.live = LiveInput::default();
         let release_at = back_at + HOLD + Duration::from_millis(16);

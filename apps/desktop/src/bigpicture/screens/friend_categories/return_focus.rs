@@ -142,3 +142,118 @@ mod tests {
         }
     }
 }
+
+
+// Real Back/restore entry points with an offline synthetic roster. No
+// authenticated group receipt is fabricated: current ordinary rows use the
+// standard unbound row and relationship check; group snapshots are covered
+// separately by the projection tests above.
+#[cfg(test)]
+#[test]
+fn m26o_favorite_return_follows_actual_sorted_row_or_original_header_once() {
+    use super::super::{
+        BigPicture, FriendRoster, FriendSectionOrder, NativeFriendOrder, Page, Tab,
+        native_friend_sections, open_friend_category, restore_friend_category_return,
+        retire_friend_category_return_elsewhere,
+    };
+    use super::{Collapse, Group};
+    use model::{Persona, PersonaState, Relationship};
+
+    let old = (1, 2, 3, 10);
+    let live = (1, 2, 3, 11);
+    let (member, neighbor) = (17, 29);
+    let neutral = Id::unique("bp-friends-tab-friends");
+    let ctx = egui::Context::default();
+    let mut bp = BigPicture::game_drawer();
+    bp.switch_tab(Tab::Friends, 0.1, true);
+    let mut state = client::State::default();
+    state.friends.extend([(member, Relationship::Friend), (neighbor, Relationship::Friend)]);
+    let mut people = vec![
+        Persona { steam_id: member, name: "Zulu".into(), state: PersonaState::Online,
+            ..Default::default() },
+        Persona { steam_id: neighbor, name: "Bravo".into(), state: PersonaState::Online,
+            ..Default::default() },
+    ];
+    let options = NativeFriendOrder {
+        sort_status: true, ignore_away_sort: false, group_by_game: false, nickname_parens: false,
+    };
+    let category = |id, revision, members| {
+        let mut sec = FriendSectionOrder::from_members(None, members, Vec::new(), Vec::new());
+        sec.category = Some((id, "Same name".to_owned()));
+        sec.bind_revision(revision);
+        sec
+    };
+    let initial = native_friend_sections(&state, &people, options);
+    assert_eq!(initial[0].members, [neighbor, member]);
+    let source = category(258, old, initial[0].members.clone());
+
+    people[0].nickname = Some("Alpha".into());
+    let renamed = native_friend_sections(&state, &people, options);
+    assert_eq!(renamed[0].members, [member, neighbor]);
+    people[0].state = PersonaState::Offline;
+    let moved = native_friend_sections(&state, &people, options);
+    assert_eq!(moved.len(), 2);
+    assert_eq!(moved[0].members, [neighbor]);
+    assert_eq!(moved[1].members, [member]);
+
+    let groups = [Group { id: 258, name: "Same name".into(), members: vec![neighbor] },
+                  Group { id: 2, name: "Same name".into(), members: vec![member] }];
+    let mut collapse = Collapse::default();
+    collapse.observe(Some(old), &groups);
+    assert!(collapse.toggle(258));
+    collapse.observe(Some(live), &groups);
+
+    for (step, ordinary_member, source_present, collapsed, departed) in [
+        (0, &renamed[..], true, false, false),
+        (1, &moved[..], true, false, false),
+        (2, &moved[..], true, true, false),
+        (3, &moved[..], true, false, true),
+        (4, &moved[..], false, false, true),
+    ] {
+        if departed {
+            state.friends.remove(&member);
+        }
+        open_friend_category(&mut bp, &ctx, 1.0 + f64::from(step), &source, member);
+        assert_eq!(bp.page(), Page::Friend(member));
+        retire_friend_category_return_elsewhere(&bp, &ctx);
+        bp.back(1.5 + f64::from(step));
+        assert_eq!(bp.page(), Page::Tab(Tab::Friends));
+        assert_eq!(bp.focus.current, Some(source.row_id(member)));
+
+        let fallback = category(2, live, vec![member]); // same label is not a return address
+        let mut sections = vec![fallback];
+        if source_present {
+            sections.push(category(258, live, vec![neighbor]));
+        }
+        let mut current_people = people.clone();
+        if step == 0 {
+            current_people[0].state = PersonaState::Online;
+        }
+        sections.extend(native_friend_sections(&state, &current_people, options));
+        let roster = FriendRoster {
+            stamp: 2, owner_login: (1, 2), revision: Some(live), category_prefs: Default::default(),
+            sections, online: 1, total: if departed { 1 } else { 2 }, first: None,
+        };
+        let expected = if collapsed || departed && source_present {
+            header_id(live, 258)
+        } else if departed {
+            neutral
+        } else {
+            ordinary_member.iter().find(|sec| sec.members.contains(&member)).unwrap().row_id(member)
+        };
+        let expanded = Collapse::default();
+        let current_collapse = if collapsed { &collapse } else { &expanded };
+        let mut restored = false;
+        let _ = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            if ui.ctx().current_pass_index() != 0 {
+                return;
+            }
+            assert!(restore_friend_category_return(&mut bp, ui, &state, &roster, current_collapse, 0));
+            assert_eq!(bp.focus.current, Some(expected));
+            assert!(bp.focus.moved);
+            assert!(!restore_friend_category_return(&mut bp, ui, &state, &roster, current_collapse, 0));
+            restored = true;
+        });
+        assert!(restored);
+    }
+}

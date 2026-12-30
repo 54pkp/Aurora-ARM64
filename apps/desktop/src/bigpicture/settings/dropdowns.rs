@@ -14,6 +14,14 @@ pub(in crate::bigpicture::settings) mod wishlist_category_picker;
 #[cfg(test)]
 pub(super) use crate::bigpicture::steam_skin_switch::ACTIVE_SKIN_CTX_KEY;
 
+/// Share the native option sheet's fitted text without exposing its picker internals.
+pub(super) fn fitted_option_label(
+    painter: &egui::Painter, text: &str, font: egui::FontId, color: egui::Color32,
+    width: f32, room: f32,
+) -> std::sync::Arc<egui::Galley> {
+    option_sheet::fitted_label(painter, text, font, color, width, room)
+}
+
 /// Minimum pointer/touch hit target width for Choice row step arrows (`>= 46.0 * s`).
 pub(crate) const CHOICE_ARROW_HIT_WIDTH: f32 = 48.0;
 
@@ -5897,7 +5905,12 @@ pub(super) fn draw_choice(
     let right_arrow_response = pointer_response(right_id, right_hit);
     let clicked = |r: Option<&egui::Response>| r.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
     let charge_threshold_range = section == POWER && key == power::CHARGE_THRESHOLD_ROW_KEY;
-    let charge_scope = charge_threshold_range.then(|| power::charge_threshold_input_scope(child.ctx(), bp.page_focus_epoch)).flatten();
+    #[cfg(target_os = "linux")]
+    let charge_scope = charge_threshold_range
+        .then(|| power::charge_threshold_input_scope(child.ctx(), bp.page_focus_epoch))
+        .flatten();
+    #[cfg(not(target_os = "linux"))]
+    let charge_scope: Option<egui::Id> = None;
     let left_click = if body_input.native {
         let armed = !at_start && body_input.visible(r, Some(left_hit));
         let rect = if armed { left_hit } else { Rect::NOTHING };
@@ -5933,9 +5946,18 @@ pub(super) fn draw_choice(
         .filter(|(target, _)| *target == id)
         .map(|(_, delta)| delta);
     if charge_threshold_range {
-        let delta = body_input.charge_threshold_step(child, id, &hit, (r, controls), pending,
-            (left_click, right_click), (at_start, at_end));
-        return (y, delta.map(|delta| (step, ChoiceChange::Step(delta))));
+        #[cfg(target_os = "linux")]
+        {
+            let delta = body_input.charge_threshold_step(child, id, &hit, (r, controls), pending,
+                (left_click, right_click), (at_start, at_end));
+            return (y, delta.map(|delta| (step, ChoiceChange::Step(delta))));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // Arrow processing above retires stale contacts. No charge
+            // receipt exists here, so do not dispatch a pending or legacy step.
+            return (y, None);
+        }
     }
     let pending = body_input.step(child, id, &hit, r, Some(controls), pending);
     let recording_range = section == GAME_RECORDING

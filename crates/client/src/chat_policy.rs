@@ -36,6 +36,8 @@ pub enum ChatPolicyField<T> { Missing, Unrecognized, Value(T) }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChatPolicyValues {
     pub text_filter_setting: ChatPolicyField<ChatFilterSetting>,
+    /// Steam's exclude-friends-from-text-filtering preference. This is not
+    /// a Friends relationship and never grants contact or changes a block.
     pub ignore_friends: ChatPolicyField<bool>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

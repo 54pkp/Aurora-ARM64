@@ -7588,3 +7588,12 @@
 "Progress" = "Progreso"
 "Play Album" = "Reproducir álbum"
 "Seek" = "Saltar"
+
+# M25T native playback, privacy, Decky search and hotkey feedback
+"Playback" = "Reproducción"
+"This does not change Steam profile visibility or Steam Networking." = "Esto no cambia la visibilidad del perfil de Steam ni la red de Steam."
+"Searched {count} fetched plugins" = "Búsqueda realizada entre {count} complementos obtenidos"
+"Shortcut unchanged" = "Tecla de acceso rápido sin cambios"
+"Release the modifier keys to continue." = "Suelta las teclas modificadoras para continuar."
+"Choose a different key combination." = "Elige una combinación de teclas diferente."
+"Not marked as private" = "Sin marcar como privado"

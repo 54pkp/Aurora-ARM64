@@ -3,7 +3,7 @@
 use super::{Action, ChoiceChange, Row, act, choice, keyed_menu_step, menu_step, panel_button, step_act, step_index};
 use super::system::report_settings_save;
 use client::pads::haptics::{
-    ControllerErgonomicsProfile, HapticUiStrength, StickResponseCurve, TriggerResponseMode,
+    ControllerErgonomicsProfile, HapticUiStrength, RumbleConfig, StickResponseCurve, TriggerResponseMode,
 };
 use client::pads::reorder::{
     ControllerSlotManager, DiscoveredDevice, InputSourceKind, PhysicalDeviceKey, ReorderTicket, SlotAssignment,
@@ -474,7 +474,7 @@ pub(super) fn ui_haptics_row() -> Row {
     let levels = HapticUiStrength::ALL;
     let now = ergonomics_profile().rumble.ui_haptics;
     let index = levels.iter().position(|level| *level == now).unwrap_or(0);
-    choice("ctrl-ui-haptics", t!("Interface haptics"), "",
+    choice("ctrl-ui-haptics", t!("Interface haptics"), t!("Global settings"),
         haptic_strength_label(now).to_owned(), index == 0, index + 1 == levels.len(),
         menu_step(levels.map(haptic_strength_label), Some(index), move |_, f, _, change| {
             persist_ergonomics_change(|p| {
@@ -487,28 +487,52 @@ pub(super) fn ui_haptics_row() -> Row {
 /// Interactive rumble intensity selector (`0%..=100%` in 10% steps).
 pub(super) fn rumble_intensity_row() -> Row {
     let profile = ergonomics_profile();
-    let step = (profile.rumble.intensity_pct / 10).min(10) as usize;
-    let note = format!(
-        "{}: {}",
-        t!("UI Haptics"),
-        haptic_strength_label(profile.rumble.ui_haptics)
-    );
+    let pct = profile.rumble.intensity_pct;
     choice(
         "ctrl-rumble-intensity",
         t!("Game Rumble"),
-        &note,
-        format!("{}%", step * 10),
-        step == 0,
-        step >= 10,
+        t!("Global settings"),
+        global_rumble_value(profile.rumble),
+        pct == 0,
+        pct >= 100,
         step_act(|_, f, _, delta| {
             persist_ergonomics_change(|p| {
-                let cur = (p.rumble.intensity_pct / 10).min(10) as usize;
-                let next = step_index(11, cur, delta, delta > 1);
-                p.rumble.intensity_pct = (next as u8) * 10;
+                p.rumble.intensity_pct = global_rumble_step(p.rumble.intensity_pct, delta);
                 p.rumble.enabled = p.rumble.intensity_pct > 0;
             }, |action| f.actions.push(action));
         }),
     )
+}
+
+fn global_rumble_step(pct: u8, delta: i32) -> u8 {
+    let pct = pct.min(100);
+    let cur = usize::from(pct / 10);
+    // Imported real percentages need a neighbouring grid value, not a
+    // second step after first silently flooring the displayed value.
+    if delta < 0 && pct % 10 != 0 { return (cur as u8) * 10; }
+    if delta == 0 { return pct; }
+    (step_index(11, cur, delta, delta > 1) as u8) * 10
+}
+
+fn global_rumble_value(rumble: RumbleConfig) -> String {
+    let rumble = rumble.clamped();
+    if rumble.enabled {
+        format!("{}%", rumble.intensity_pct)
+    } else {
+        format!("{} · {}%", t!("Off"), rumble.intensity_pct)
+    }
+}
+
+/// The UI has no per-device ergonomic gain or haptic-strength backend. The
+/// details show the two existing global settings without an action or claim
+/// that this device has either hardware capability.
+pub(super) fn global_haptics_readout(rumble: RumbleConfig) -> [Row; 2] {
+    [
+        Row::Info { label: t!("Game Rumble").into(),
+            value: format!("{} · {}", t!("Global settings"), global_rumble_value(rumble)) },
+        Row::Info { label: t!("Interface haptics").into(),
+            value: format!("{} · {}", t!("Global settings"), haptic_strength_label(rumble.ui_haptics)) },
+    ]
 }
 
 fn slot_name(index: usize, name: &str) -> String {
@@ -1461,12 +1485,11 @@ pub(super) fn device(ctx: &Context, index: usize, pads: &[DetectedController], f
         ergo.right_trigger.full_pull_threshold * 100.0,
     );
     let trig_note = format!("{} · {}", t!("Global settings"), t!("Dual-stage trigger soft / full pull"));
-    let rumble_val = format!(
-        "{}% · {}",
-        ergo.rumble.intensity_pct,
-        haptic_strength_label(ergo.rumble.ui_haptics),
-    );
-    let rumble_note = t!("Game Rumble");
+    let live_rumble = client::pads::ergonomics().rumble;
+    let rumble_val = global_rumble_value(live_rumble);
+    let rumble_note = format!("{} · {}", t!("Global settings"), t!("Game Rumble"));
+    let haptics_val = haptic_strength_label(live_rumble.ui_haptics);
+    let haptics_note = format!("{} · {}", t!("Global settings"), t!("Interface haptics"));
     let slot_note = t!("Multi-pad order (P1–P4)");
 
     editable_details(ctx, key, &format!("#{} · {}", index + 1, name), &[
@@ -1476,7 +1499,8 @@ pub(super) fn device(ctx: &Context, index: usize, pads: &[DetectedController], f
         (&order_value, t!("Detection order only. Game order unknown.")),
         (&curve_val, &curve_note),
         (&trig_val, &trig_note),
-        (&rumble_val, rumble_note),
+        (&rumble_val, &rumble_note),
+        (haptics_val, &haptics_note),
         (&slot_text, slot_note),
     ])
 }
@@ -1484,6 +1508,32 @@ pub(super) fn device(ctx: &Context, index: usize, pads: &[DetectedController], f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m26l_global_rumble_and_ui_haptics_readbacks_are_independent_read_only() {
+        let cfg = RumbleConfig { enabled: false, intensity_pct: 37, ui_haptics: HapticUiStrength::High };
+        let [Row::Info { label: game_label, value: game }, Row::Info { label: ui_label, value: ui }] =
+            global_haptics_readout(cfg) else { panic!("both global values are read-only") };
+        assert_eq!(game_label, t!("Game Rumble"));
+        assert_eq!(ui_label, t!("Interface haptics"));
+        assert!(game.contains(t!("Global settings")) && game.contains(t!("Off")) && game.contains("37%"));
+        assert_eq!(ui, format!("{} · {}", t!("Global settings"), haptic_strength_label(HapticUiStrength::High)));
+        let changed_game = RumbleConfig { enabled: true, intensity_pct: 90, ..cfg };
+        let [Row::Info { value: next_game, .. }, Row::Info { value: same_ui, .. }] =
+            global_haptics_readout(changed_game) else { panic!() };
+        assert_ne!(game, next_game);
+        assert_eq!(ui, same_ui);
+        let changed_ui = RumbleConfig { ui_haptics: HapticUiStrength::Off, ..changed_game };
+        let [Row::Info { value: same_game, .. }, Row::Info { value: next_ui, .. }] =
+            global_haptics_readout(changed_ui) else { panic!() };
+        assert_eq!(next_game, same_game);
+        assert_ne!(same_ui, next_ui);
+        assert_eq!(global_rumble_step(37, -1), 30);
+        assert_eq!(global_rumble_step(37, 1), 40);
+        assert_eq!(global_rumble_step(1, -1), 0);
+        assert_eq!(global_rumble_step(99, 1), 100);
+        assert_eq!(global_rumble_step(37, 0), 37);
+    }
 
     #[test]
     fn controller_details_follow_the_selected_catalog_in_all_five_languages() {

@@ -5220,6 +5220,39 @@ fn sdl_haptic_priority(sdl: &sdl_dyn::Sdl, gp: sdl_dyn::Gp, vendor: u16,
     })
 }
 
+// Encode the very same motor magnitudes offered to SDL, not a second application
+// of the user's gain. hid-steam uses signed amplitude dB relative to each kind's
+// full-strength profile. Both pads always receive equal amplitudes in this report.
+#[cfg(any(target_os = "linux", test))]
+fn submit_hidraw_ui(owner: &haptics::MotorOwner, side: HapticSide, kind: TouchpadHaptic,
+    motors: (u16, u16), ms: u32, send: impl FnOnce(&mut [u8; 65]) -> bool,
+) -> bool {
+    let (left, right, duration) = kind.pulse(side);
+    let full = left.max(right);
+    let amplitude = match (side, motors) {
+        (HapticSide::Left, (v, 0)) | (HapticSide::Right, (0, v)) => v,
+        (HapticSide::Both, (l, r)) if l == r => l,
+        _ => return false,
+    };
+    if amplitude == 0 || amplitude > full || ms != duration { return false; }
+    let nominal_db: i8 = match kind {
+        TouchpadHaptic::KeyCross => -12, TouchpadHaptic::PressClick => 0, TouchpadHaptic::LongPress => 4,
+    };
+    let ratio = f32::from(amplitude) / f32::from(full);
+    let gain_db = (f32::from(nominal_db) + 20.0 * ratio.log10()).round() as i8;
+    let mut report = [0u8; 65];
+    report[1..4].copy_from_slice(&[0x8f, 8, match side {
+        HapticSide::Left => 1, HapticSide::Right => 0, HapticSide::Both => 2,
+    }]);
+    report[4..6].copy_from_slice(&500u16.to_le_bytes());
+    report[6..8].copy_from_slice(&500u16.to_le_bytes());
+    report[8..10].copy_from_slice(&(duration as u16).to_le_bytes());
+    report[10] = gain_db as u8;
+    owner.lock().unwrap_or_else(|e| e.into_inner()).write(haptics::MotorSource::Other,
+        haptics::MotorTransport::Hidraw, motors, ms, std::time::Instant::now(),
+        || send(&mut report).then(std::time::Instant::now)).accepted()
+}
+
 /// Queue feedback for the controller reader. Device I/O stays on its polling thread.
 pub fn trigger_touchpad_haptic(side: HapticSide, kind: TouchpadHaptic) {
     if !ui_haptics_enabled() {
@@ -5249,13 +5282,19 @@ fn next_haptic() -> Option<(String, HapticSide, TouchpadHaptic)> {
     q.target.clone().map(|id| (id, side, kind))
 }
 
-fn dispatch_sdl_haptic(mut deliver: impl FnMut(&str, u16, u16, u32, HapticSide, TouchpadHaptic) -> bool) -> bool {
+fn dispatch_ui_haptic(deliver: impl FnOnce(&str, u16, u16, u32, HapticSide, TouchpadHaptic) -> bool) -> bool {
     let Some((target, side, kind)) = next_haptic() else { return false; };
-    let Some((low, high, ms)) = scale_haptic_pulse(kind.pulse(side), ergonomics().rumble.ui_haptics) else {
+    deliver_ui_haptic(&target, side, kind, ergonomics().rumble.ui_haptics, deliver)
+}
+
+fn deliver_ui_haptic(target: &str, side: HapticSide, kind: TouchpadHaptic, level: haptics::HapticUiStrength,
+    deliver: impl FnOnce(&str, u16, u16, u32, HapticSide, TouchpadHaptic) -> bool,
+) -> bool {
+    let Some((low, high, ms)) = scale_haptic_pulse(kind.pulse(side), level) else {
         return false;
     };
     // Readers route to this exact connection ID and revalidate it before I/O.
-    deliver(&target, low, high, ms, side, kind)
+    deliver(target, low, high, ms, side, kind)
 }
 
 pub fn diagnostic_pulse_feedback(id: &str) -> Option<haptics::PulseFeedback> {
@@ -5996,7 +6035,7 @@ mod platform {
             super::publish_action_input_devices(action_devices);
             for (_, stamp) in rumble_targets { super::record_pulse(Some(stamp), false); }
             super::update_haptic_scope(haptic_targets);
-            let _ = super::dispatch_sdl_haptic(|id, low, high, ms, _, _| {
+            let _ = super::dispatch_ui_haptic(|id, low, high, ms, _, _| {
                 pads.iter().find(|pad| pad.conn_id == id && unsafe { (sdl.connected)(pad.gp) })
                     .is_some_and(|pad| super::other_sdl_motor(&pad.motor_owner, sdl, pad.gp, low, high, ms))
             });
@@ -9279,7 +9318,7 @@ mod platform {
             }
             for (_, stamp) in rumble_targets { super::record_pulse(Some(stamp), false); }
             super::update_haptic_scope(haptic_targets);
-            let dispatched_haptic = super::dispatch_sdl_haptic(|id, low, high, ms, side, kind| {
+            let dispatched_haptic = super::dispatch_ui_haptic(|id, low, high, ms, side, kind| {
                 let Some(pad) = pads.iter().find(|pad| !pair.defer_input(pad.kernel_input.as_deref())
                     && pad.scoped_id(&pair) == id
                     && unsafe { (sdl.connected)(pad.gp) }) else { return false; };
@@ -9783,29 +9822,11 @@ mod platform {
     fn other_hidraw_motor(owner: &super::haptics::MotorOwner, kernel: &Path,
         side: super::HapticSide, kind: super::TouchpadHaptic, motors: (u16, u16), ms: u32,
     ) -> bool {
-        owner.lock().unwrap_or_else(|e| e.into_inner()).write(super::haptics::MotorSource::Other,
-            super::haptics::MotorTransport::Hidraw, motors, ms, Instant::now(),
-            || hidraw_haptic(kernel, side, kind).then(Instant::now)).accepted()
+        super::submit_hidraw_ui(owner, side, kind, motors, ms, |report| hidraw_haptic(kernel, report))
     }
 
     #[cfg(target_os = "linux")]
-    fn hidraw_haptic(kernel: &Path, side: super::HapticSide, kind: super::TouchpadHaptic) -> bool {
-        use super::{HapticSide, TouchpadHaptic};
-
-        // hid-steam's 0x8f feature report uses swapped pad indices, a pulse
-        // period in microseconds, repeat count and signed gain in dB.
-        let mut report = [0u8; 65];
-        report[1..4].copy_from_slice(&[0x8f, 8, match side {
-            HapticSide::Left => 1, HapticSide::Right => 0, HapticSide::Both => 2,
-        }]);
-        report[4..6].copy_from_slice(&500u16.to_le_bytes());
-        report[6..8].copy_from_slice(&500u16.to_le_bytes());
-        report[8..10].copy_from_slice(&(kind.pulse(side).2 as u16).to_le_bytes());
-        report[10] = match kind {
-            TouchpadHaptic::KeyCross => (-12i8) as u8,
-            TouchpadHaptic::PressClick => 0,
-            TouchpadHaptic::LongPress => 4,
-        };
+    fn hidraw_haptic(kernel: &Path, report: &mut [u8; 65]) -> bool {
         let Ok(nodes) = std::fs::read_dir("/sys/class/hidraw") else { return false; };
         let mut target = None;
         for node in nodes.flatten().take(128) {
@@ -10325,18 +10346,15 @@ mod platform {
             for (_, stamp) in rumble_targets { super::record_pulse(Some(stamp), false); }
             super::update_haptic_scope(haptic_targets);
             #[cfg(target_os = "linux")]
-            if let Some((target, side, kind)) = super::next_haptic()
-                && super::ui_haptics_enabled()
-                && let Some((generation, kernel)) = nodes.iter().find_map(|(pad, _)| {
+            let _ = super::dispatch_ui_haptic(|target, low, high, ms, side, kind| {
+                let Some((generation, kernel)) = nodes.iter().find_map(|(pad, _)| {
                     let (_, id) = pad_keys.get(&pad.launcher_id)?;
                     let kernel = pad.kernel_path.as_deref()?;
                     (pair.bound_id(Some(kernel), id) == target).then_some((pad.launcher_id, kernel))
-                })
-            {
-                let (low, high, ms) = kind.pulse(side);
+                }) else { return false; };
                 let owner = motor_owners.entry(generation).or_default();
-                let _ = other_hidraw_motor(owner, kernel, side, kind, (low, high), ms);
-            }
+                other_hidraw_motor(owner, kernel, side, kind, (low, high), ms)
+            });
             if summary_dirty {
                 summary_dirty = false;
                 let summary = build_native_linux_summary(&nodes, &cfg.families, &pair);
@@ -11889,6 +11907,55 @@ mod tests {
             libc::close(read_fd);
             libc::close(write_fd);
         }
+    }
+
+    #[test]
+    fn ui_haptic_levels_survive_native_and_sdl_rejected_fallback() {
+        use haptics::HapticUiStrength::{Off, Low, Medium, High};
+        use haptics::{MotorOwner, MotorSource, MotorTransport};
+        for (kind, baseline_db) in [(TouchpadHaptic::KeyCross, -12i8),
+            (TouchpadHaptic::PressClick, 0), (TouchpadHaptic::LongPress, 4)] {
+            for (side, wire_side) in [(HapticSide::Left, 1), (HapticSide::Right, 0), (HapticSide::Both, 2)] {
+                let (l, r, duration) = kind.pulse(side);
+                for (level, pct, delta_db) in [(Off, 0u32, 0i8), (Low, 35, -9), (Medium, 70, -3), (High, 100, 0)] {
+                    for sdl_reject in [false, true] {
+                        let owner = MotorOwner::default();
+                        let mut sends = 0;
+                        let delivered = deliver_ui_haptic("bound", side, kind, level, |id, l_scaled, r_scaled, ms, s, k| {
+                            assert_eq!((id, s, k, ms), ("bound", side, kind, duration));
+                            let pct_of = |v: u16| ((u32::from(v) * pct + 50) / 100) as u16;
+                            assert_eq!((l_scaled, r_scaled), (pct_of(l), pct_of(r)));
+                            if sdl_reject {
+                                assert!(!owner.lock().unwrap().write(MotorSource::Other, MotorTransport::Sdl,
+                                    (l_scaled, r_scaled), ms, std::time::Instant::now(), || None).accepted());
+                            }
+                            submit_hidraw_ui(&owner, s, k, (l_scaled, r_scaled), ms, |report| {
+                                sends += 1;
+                                assert_eq!(&report[..4], &[0, 0x8f, 8, wire_side]);
+                                assert_eq!(&report[4..8], &[244, 1, 244, 1]);
+                                assert_eq!(u16::from_le_bytes([report[8], report[9]]), duration as u16);
+                                assert_eq!(report[10] as i8, baseline_db + delta_db);
+                                assert!(report[11..].iter().all(|v| *v == 0));
+                                true
+                            })
+                        });
+                        assert_eq!((delivered, sends), (level != Off, usize::from(level != Off)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hidraw_ui_rejects_invalid_pulses_and_respects_motor_retirement() {
+        let owner = haptics::MotorOwner::default();
+        let (s, k) = (HapticSide::Left, TouchpadHaptic::PressClick);
+        for (motors, ms) in [((0, 0), 28), ((0x8501, 0), 28), ((1, 1), 28), ((1, 0), 0)] {
+            assert!(!submit_hidraw_ui(&owner, s, k, motors, ms, |_| panic!("invalid request reached transport")));
+        }
+        assert!(!submit_hidraw_ui(&owner, s, k, (0x8500, 0), 28, |_| false));
+        owner.lock().unwrap().retire();
+        assert!(!submit_hidraw_ui(&owner, s, k, (0x8500, 0), 28, |_| panic!("retired owner reached transport")));
     }
 
     #[test]

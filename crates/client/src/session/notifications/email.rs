@@ -110,6 +110,12 @@ impl EmailOptionsSnapshot {
         self.live_at(Instant::now()) && UiOwner::current(state) == Some(self.ui)
     }
 
+    /// Deadline for a UI's already-presented, read-only history. It never
+    /// renews the observation or reauthorizes a write against that history.
+    pub fn presentation_deadline(&self, state: &crate::State) -> Option<Instant> {
+        self.is_current(state).then(|| self.observed.checked_add(FRESH)).flatten()
+    }
+
     /// This is the actual optional opt-out value, not an enabled flag or a
     /// guessed email delivery bit. Missing remains None.
     pub fn opted_out(&self, state: &crate::State, option: EmailOption) -> Option<bool> {
@@ -126,8 +132,8 @@ impl EmailOptionsSnapshot {
     pub fn effective_enabled(&self, state: &crate::State, option: EmailOption) -> Option<bool> {
         if option == EmailOption::AllMarketing { return None; }
         let all = self.opted_out(state, EmailOption::AllMarketing)?;
-        if all { return Some(false); }
-        self.opted_out(state, option).map(|row| !row)
+        let row = self.opted_out(state, option)?;
+        Some(!all && !row)
     }
 
     /// Call only on the user's explicitly confirmed desired value in this
@@ -528,6 +534,24 @@ pub(super) mod tests {
         drop(watch);
         gate.complete(Next::ViewClosed,Some(scope));
         assert!(!snapshot.live_at(Instant::now()));
+    }
+
+    #[test]
+    fn w52_m26l_email_sparse_global_opt_out_never_mints_a_row_or_a_fresh_deadline() {
+        let (mut gate, watch, state, scope) = fixture();
+        let EmailOptionsState::Ready(prior) = watch.state(&state) else { panic!("initial readback") };
+        assert_eq!(prior.presentation_deadline(&state), prior.observed.checked_add(FRESH));
+        let sparse = wire::decode(&[0x10, 1, 0xa8, 1, 1]).unwrap(); // Only global opt-out and self.
+        gate.flight = Some(Flight { job: Box::pin(std::future::pending()), live: Arc::new(AtomicBool::new(true)),
+            issued: Arc::new(AtomicBool::new(false)), reply: None });
+        gate.complete(Next::Finished(Ok(Observed { since: Instant::now(), data: sparse })), Some(scope));
+        let EmailOptionsState::Ready(next) = watch.state(&state) else { panic!("sparse but valid readback") };
+        assert_eq!(prior.presentation_deadline(&state), None);
+        assert_eq!(next.opted_out(&state, EmailOption::AllMarketing), Some(true));
+        assert_eq!(next.effective_enabled(&state, EmailOption::WishlistSales), None);
+        assert!(next.confirm_change(&state, EmailOption::WishlistSales, true).is_none());
+        gate.retire();
+        assert_eq!(next.presentation_deadline(&state), None);
     }
 
     #[test]

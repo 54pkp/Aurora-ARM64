@@ -73,7 +73,19 @@ pub(super) struct Wait {
     dispatched: bool,
     retry_deadline: Instant,
     retry_attempts: usize,
-    retry_at: Option<Instant>,
+    retry: Option<TlsRetry>,
+}
+
+struct TlsRetry {
+    at: Instant,
+    visit: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RetryUi {
+    Waiting(Duration),
+    Submitted,
+    Retired,
 }
 
 impl Wait {
@@ -105,7 +117,7 @@ impl Wait {
             dispatched: false,
             retry_deadline: now + TLS_GRACE,
             retry_attempts: 0,
-            retry_at: None,
+            retry: None,
         }
     }
 
@@ -120,44 +132,77 @@ impl Wait {
         self.dispatched = true;
     }
 
-    /// Schedule a retry only for a TLS certificate clock-skew failure inside
-    /// the bounded cold-boot grace window. `None` leaves the real error intact.
-    fn next_tls_retry(&mut self, now: Instant, message: &str) -> Option<Duration> {
-        if !crate::odin_resume::recovery::is_transient_tls_clock_skew_error(message) {
-            return None;
+    /// The real error stays visible through backoff. Only a successful queue
+    /// admission for this exact card may replace it with a saved-login splash.
+    fn schedule_retry(&mut self, now: Instant, visit: u64, message: &str) -> bool {
+        if !self.dispatched || visit == 0 || self.retry.is_some()
+            || !crate::odin_resume::recovery::is_transient_tls_clock_skew_error(message)
+            || self.retry_attempts >= MAX_TLS_RETRIES
+        {
+            return false;
         }
-        if now >= self.retry_deadline || self.retry_attempts >= MAX_TLS_RETRIES {
-            return None;
-        }
-        let step = TLS_RETRY_BACKOFFS
-            .get(self.retry_attempts)
-            .or_else(|| TLS_RETRY_BACKOFFS.last())
-            .copied()
-            .unwrap_or(Duration::from_secs(2));
-        if self.retry_deadline.saturating_duration_since(now) < step {
-            return None;
+        let backoff = TLS_RETRY_BACKOFFS[self.retry_attempts.min(TLS_RETRY_BACKOFFS.len() - 1)];
+        let at = now + backoff;
+        if at >= self.retry_deadline {
+            return false;
         }
         self.retry_attempts += 1;
-        self.retry_at = Some(now + step);
-        Some(step)
+        self.retry = Some(TlsRetry { at, visit });
+        true
     }
 
-    fn retry_wait(&self, now: Instant) -> Option<Duration> {
-        self.retry_at.map(|at| at.saturating_duration_since(now))
-    }
-
-    fn retry_due(&mut self, now: Instant) -> bool {
-        if self.retry_at.is_some_and(|at| now >= at) {
-            self.retry_at = None;
-            true
-        } else {
-            false
+    fn advance_retry(
+        &mut self,
+        form: &mut crate::login::LoginForm,
+        now: Instant,
+        admit: impl FnOnce(client::Command) -> bool,
+    ) -> RetryUi {
+        if form.saved_focus != Some(self.owner) || form.cancelling || form.submitted
+            || form.adding || form.signing_in.is_some() || form.loading_offline
+            || form.manual_connection_retry || form.recovery_notice.is_some()
+            || form.offline_once != crate::login::OfflineOnce::Normal
+        {
+            self.retry = None;
+            return RetryUi::Retired;
         }
+        let Some(visit) = form.connection_visit() else {
+            self.retry = None;
+            return RetryUi::Retired;
+        };
+        let Some(card) = form.connection_error.as_ref()
+            .filter(|card| card.account.eq_ignore_ascii_case(&self.account))
+        else {
+            self.retry = None;
+            return RetryUi::Retired;
+        };
+        if self.retry.is_none() && !self.schedule_retry(now, visit, &card.message) {
+            return RetryUi::Retired;
+        }
+        let Some(retry) = self.retry.take() else { return RetryUi::Retired };
+        if now >= self.retry_deadline || retry.visit != visit {
+            return RetryUi::Retired;
+        }
+        if now < retry.at {
+            let remaining = retry.at - now;
+            self.retry = Some(retry);
+            return RetryUi::Waiting(remaining);
+        }
+
+        let account = self.account.clone();
+        // This retry already owns its bounded backoff; don't start a second
+        // automatic connect loop inside it or ignore a closed engine queue.
+        if !admit(client::Command::LoginSaved { account: account.clone() }) {
+            return RetryUi::Retired;
+        }
+        form.retire_recovery_card();
+        form.signing_in = Some(account);
+        RetryUi::Submitted
     }
 
     fn owns(&self, form: &crate::login::LoginForm) -> bool {
         form.signing_in.as_deref() == Some(self.account.as_str()) && form.saved_focus == Some(self.owner)
-            && !form.cancelling && !form.submitted && !form.loading_offline && form.connection_error.is_none()
+            && !form.cancelling && !form.submitted && !form.adding && !form.loading_offline
+            && !form.manual_connection_retry && form.connection_error.is_none()
             && form.offline_once == crate::login::OfflineOnce::Normal
     }
 
@@ -183,36 +228,28 @@ pub(super) fn finish_frame(app: &mut super::SteamApp, ctx: &egui::Context) {
     let Some(mut wait) = app.boot_net.take() else { return };
     let now = Instant::now();
 
-    // A cold-boot TLS certificate clock-skew failure arrives as a login
-    // ConnectionError. Retry it only inside the bounded grace window and only
-    // while the untouched saved splash is still wanted; auth errors surface.
-    if wait.dispatched
-        && app.login.connection_error.as_ref().is_some_and(|err| err.account.eq_ignore_ascii_case(&wait.account))
-    {
-        let retryable = !app.login.cancelling
-            && !app.login.loading_offline
-            && app.login.offline_once == crate::login::OfflineOnce::Normal
-            && wanted(app, &wait)
-            && !ctx.input(|i| i.viewport().close_requested())
-            && app.resume.as_ref().is_none_or(|r| !(r.preparing() || r.has_pending()));
-        if retryable {
-            let message = app.login.connection_error.as_ref().map(|err| err.message.clone()).unwrap_or_default();
-            if let Some(delay) = wait.next_tls_retry(now, &message) {
-                app.login.connection_error = None;
-                app.login.signing_in = Some(wait.account.clone());
-                app.login.loading_offline = false;
-                app.login.submitted = false;
+    let wanted_now = wanted(app, &wait) && !ctx.input(|i| i.viewport().close_requested());
+    // A visible admitted error outranks startup. Let normal input handle it
+    // first, then retry only if that exact card remains current after input.
+    if wait.dispatched && (wait.retry.is_some() || app.login.connection_error.is_some()) {
+        if !wanted_now || app.resume.as_ref().is_some_and(|r| r.preparing() || r.has_pending()) {
+            return;
+        }
+        let client = &app.client;
+        match wait.advance_retry(&mut app.login, now, |cmd| client.try_login_recovery(cmd)) {
+            RetryUi::Waiting(delay) => {
                 app.boot_net = Some(wait);
                 ctx.request_repaint_after(delay);
-                return;
             }
+            RetryUi::Submitted => {
+                app.boot_net = Some(wait);
+                ctx.request_repaint();
+            }
+            RetryUi::Retired => {}
         }
-        // Retries exhausted, non-retryable or user changed intent: leave the
-        // real ConnectionError untouched so the normal UI surfaces it.
         return;
     }
 
-    let wanted_now = wanted(app, &wait) && !ctx.input(|i| i.viewport().close_requested());
     let form = &mut app.login;
     if !wait.owns(form) || app.state.phase != client::state::Phase::LoggedOut || app.state.steam_id != 0
     {
@@ -229,15 +266,6 @@ pub(super) fn finish_frame(app: &mut super::SteamApp, ctx: &egui::Context) {
         return;
     }
     if wait.dispatched {
-        if wait.retry_due(now) {
-            app.client.auto_login_saved(wait.account.clone());
-        }
-        if wait.retry_at.is_some() {
-            let delay = wait.retry_wait(now).unwrap_or_default();
-            app.boot_net = Some(wait);
-            ctx.request_repaint_after(delay);
-            return;
-        }
         if now < wait.retry_deadline {
             app.boot_net = Some(wait);
         }
@@ -344,33 +372,85 @@ mod tests {
         assert!(!wait.owns(&form));
     }
 
-    #[test]
-    fn tls_cert_clock_skew_retries_only_inside_the_cold_boot_grace_window() {
-        let start = Instant::now();
-        let mut wait = Wait::new("fixture", 7, start);
-        wait.mark_dispatched();
-        let msg = "TLS error: certificate verify failed";
-        let t = start + Duration::from_secs(1);
-        let delay = wait
-            .next_tls_retry(t, msg)
-            .expect("cold-boot TLS clock skew must retry inside the grace window");
-        assert_eq!(delay, TLS_RETRY_BACKOFFS[0]);
-        assert_eq!(wait.retry_at, Some(t + delay));
-        assert_eq!(wait.retry_wait(t), Some(delay));
-        assert!(!wait.retry_due(t + delay - Duration::from_millis(1)));
-        assert!(wait.retry_due(t + delay));
-        assert_eq!(wait.retry_at, None);
+    const TLS: &str = "TLS error: certificate verify failed";
 
-        // At the 15s boundary the retry is refused so the real error surfaces.
-        let mut expired = Wait::new("fixture", 7, start);
-        expired.mark_dispatched();
-        assert_eq!(expired.next_tls_retry(start + TLS_GRACE, msg), None);
-        assert!(expired.retry_at.is_none());
-        assert_eq!(expired.retry_attempts, 0);
+    fn failed(at: Instant, message: &str) -> (Wait, crate::login::LoginForm) {
+        let mut wait = Wait::with_ready_route("fixture", 7, at);
+        wait.mark_dispatched();
+        let mut form = crate::login::LoginForm::default();
+        form.saved_focus = Some(7);
+        form.finish_failed_recovery(crate::offline_ui::ConnectionError {
+            account: "fixture".into(), message: message.into(), offline_ready: true,
+        });
+        (wait, form)
     }
 
     #[test]
-    fn tls_cert_clock_skew_exhaustion_and_auth_errors_surface_the_original_error() {
+    fn w52_startup_tls_error_stays_drawable_until_one_real_queue_admission() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(1);
+        let step = TLS_RETRY_BACKOFFS[0];
+        let (mut wait, mut form) = failed(start, TLS);
+        let old = form.connection_visit().unwrap();
+        assert_eq!(wait.advance_retry(&mut form, now, |_| panic!("early admission")), RetryUi::Waiting(step));
+        assert!(form.owns_connection_visit(old));
+        assert_eq!(form.connection_error.as_ref().unwrap().message, TLS);
+        assert_eq!(wait.advance_retry(&mut form, now + step / 2, |_| panic!("early admission")),
+            RetryUi::Waiting(step - step / 2));
+        assert_eq!(wait.advance_retry(&mut form, now + step, |cmd| {
+            matches!(cmd, client::Command::LoginSaved { account } if account == "fixture")
+        }), RetryUi::Submitted);
+        assert!(!form.owns_connection_visit(old));
+        assert_eq!(form.signing_in.as_deref(), Some("fixture"));
+        assert_eq!(wait.retry_attempts, 1);
+        assert!(wait.retry.is_none());
+    }
+
+    #[test]
+    fn w52_startup_tls_expiry_or_closed_queue_preserves_the_error_and_never_submits_late() {
+        let start = Instant::now();
+        for expired in [false, true] {
+            let (mut wait, mut form) = failed(start, TLS);
+            let old = form.connection_visit().unwrap();
+            let early = start + Duration::from_secs(1);
+            assert!(matches!(wait.advance_retry(&mut form, early, |_| unreachable!()), RetryUi::Waiting(_)));
+            let mut sends = 0;
+            let now = if expired { start + TLS_GRACE } else { early + TLS_RETRY_BACKOFFS[0] };
+            assert_eq!(wait.advance_retry(&mut form, now, |_| { sends += 1; false }), RetryUi::Retired);
+            assert_eq!(sends, usize::from(!expired));
+            assert!(form.owns_connection_visit(old));
+            assert!(form.signing_in.is_none());
+            assert!(form.connection_error.as_ref().unwrap().offline_ready);
+        }
+
+        let (mut wait, mut form) = failed(start, TLS);
+        let just_too_late = start + TLS_GRACE - TLS_RETRY_BACKOFFS[0];
+        assert_eq!(wait.advance_retry(&mut form, just_too_late, |_| unreachable!()), RetryUi::Retired);
+    }
+
+    #[test]
+    fn w52_startup_tls_delay_does_not_retry_after_back_explicit_retry_or_card_replacement() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(1);
+        for boundary in 0..4 {
+            let (mut wait, mut form) = failed(start, TLS);
+            assert!(matches!(wait.advance_retry(&mut form, now, |_| unreachable!()), RetryUi::Waiting(_)));
+            match boundary {
+                0 => form.back_from_recovery(),
+                1 => assert!(form.enqueue_recovery("fixture".into(), 7, crate::login::RecoveryIntent::Retry, |_| true)),
+                2 => form.finish_failed_recovery(crate::offline_ui::ConnectionError {
+                    account: "fixture".into(), message: TLS.into(), offline_ready: true,
+                }),
+                _ => form.saved_focus = Some(8),
+            }
+            assert_eq!(wait.advance_retry(&mut form, now + TLS_RETRY_BACKOFFS[0], |_| {
+                panic!("retired card reached the queue")
+            }), RetryUi::Retired);
+        }
+    }
+
+    #[test]
+    fn w52_startup_tls_auth_errors_and_exhaustion_surface_the_actual_card() {
         let start = Instant::now();
         for msg in [
             "Access denied (saved login may have been revoked)",
@@ -378,36 +458,24 @@ mod tests {
             "Steam Guard code required",
             "Account logon denied",
         ] {
-            let mut auth = Wait::new("fixture", 7, start);
-            auth.mark_dispatched();
-            assert_eq!(auth.next_tls_retry(start + Duration::from_secs(1), msg), None);
-            assert!(auth.retry_at.is_none());
-            assert_eq!(auth.retry_attempts, 0);
+            let (mut wait, mut form) = failed(start, msg);
+            assert_eq!(wait.advance_retry(&mut form, start, |_| unreachable!()), RetryUi::Retired);
+            assert_eq!(form.connection_error.as_ref().unwrap().message, msg);
+            assert!(wait.retry.is_none());
         }
 
-        let msg = "TLS error: certificate verify failed";
-        let mut wait = Wait::new("fixture", 7, start);
-        wait.mark_dispatched();
+        let (mut wait, mut form) = failed(start, TLS);
         let mut now = start + Duration::from_secs(1);
-        let mut retries = 0usize;
-        while let Some(delay) = wait.next_tls_retry(now, msg) {
-            retries += 1;
+        for _ in 0..MAX_TLS_RETRIES {
+            let RetryUi::Waiting(delay) = wait.advance_retry(&mut form, now, |_| unreachable!())
+            else { panic!("expected bounded backoff") };
             now += delay;
-            assert!(wait.retry_due(now));
-            assert!(now.saturating_duration_since(start) <= TLS_GRACE);
+            assert_eq!(wait.advance_retry(&mut form, now, |_| true), RetryUi::Submitted);
+            form.finish_failed_recovery(crate::offline_ui::ConnectionError {
+                account: "fixture".into(), message: TLS.into(), offline_ready: true,
+            });
         }
-        assert_eq!(retries, MAX_TLS_RETRIES);
-        assert_eq!(wait.next_tls_retry(now, msg), None);
-    }
-
-    #[test]
-    fn cold_boot_with_a_ready_route_dispatches_immediately_but_keeps_watching() {
-        let start = Instant::now();
-        let mut ready = Wait::with_ready_route("fixture", 7, start);
-        assert_eq!(ready.check(start, || false), None);
-        ready.mark_dispatched();
-        assert!(ready
-            .next_tls_retry(start + Duration::from_secs(1), "certificate is not valid")
-            .is_some());
+        assert_eq!(wait.advance_retry(&mut form, now, |_| unreachable!()), RetryUi::Retired);
+        assert!(form.connection_error.is_some());
     }
 }

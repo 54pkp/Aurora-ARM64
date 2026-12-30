@@ -320,6 +320,40 @@ struct PresetGlassSlots {
     shapes: [egui::layers::ShapeIdx; 2],
 }
 
+/// Exact two-shape receipt, including clip and callback Arc identity. Never
+/// overwrite an index just because it once belonged to a different shell.
+#[derive(Clone)]
+struct PresetGlassSubmission {
+    pass: u64,
+    root: Rect,
+    glass: Rect,
+    scale_bits: u32,
+    opacity_bits: u32,
+    reserved: bool,
+    slots: [egui::layers::ShapeIdx; 2],
+    ink: [(Rect, egui::Shape); 2],
+}
+
+fn backdrop_slot_ink(p: &Painter, slots: [egui::layers::ShapeIdx; 2])
+    -> Option<[(Rect, egui::Shape); 2]>
+{
+    if slots[0].0.checked_add(1) != Some(slots[1].0) { return None; }
+    p.ctx().graphics(|g| {
+        let mut entries = g.get(p.layer_id())?.all_entries().skip(slots[0].0);
+        let a = entries.next()?;
+        let b = entries.next()?;
+        Some([(a.clip_rect, a.shape.clone()), (b.clip_rect, b.shape.clone())])
+    })
+}
+
+fn preset_slots_key(p: &Painter) -> Id {
+    Id::unique(("root-qam-preset-paint-slots", p.layer_id(), p.ctx().viewport_id()))
+}
+
+fn preset_submission_key(p: &Painter) -> Id {
+    Id::unique(("root-qam-preset-d01-submission", p.layer_id(), p.ctx().viewport_id()))
+}
+
 /// The page is already painted; the sharp global header is not. Reserve two
 /// inert entries only for a candidate preset. Nothing visible is written until
 /// the real child confirms ownership later, on this exact root/layer/pass.
@@ -328,7 +362,7 @@ pub(crate) fn reserve_qam_preset_glass(p: &Painter, root: Rect) {
         || !root.is_finite() || !root.is_positive() || !p.clip_rect().contains_rect(root)
     { return; }
     let pass = p.ctx().cumulative_pass_nr();
-    let key = Id::unique(("root-qam-preset-paint-slots", p.layer_id()));
+    let key = preset_slots_key(p);
     if p.ctx().data(|d| d.get_temp::<PresetGlassSlots>(key)).is_some_and(|s| s.pass == pass) {
         return;
     }
@@ -336,45 +370,64 @@ pub(crate) fn reserve_qam_preset_glass(p: &Painter, root: Rect) {
     p.ctx().data_mut(|d| d.insert_temp(key, PresetGlassSlots { pass, root, shapes }));
 }
 
-/// The root QAM preset replaces the parent for its entire paint pass, including
-/// a terminal input pass on which the picker returns before drawing any card.
-/// Only deduplicate this named owner's root veil on the same paint layer
-/// and pass. Do not reuse pixels, infer glass from other windows, or let a
-/// bright card's entry animation attenuate the already occupied background.
+/// The root QAM preset replaces the parent for its entire paint pass. A
+/// later same-pass aperture or scale owns a replacement in the same exact
+/// two slots, not another mask. Lost ownership requests a new pass without
+/// adding a competing dark layer, and an invalidated aperture retires only
+/// shapes still proven to be ours.
 pub(crate) fn paint_root_qam_preset_backdrop(p: &Painter, root: Rect, body: Rect, scale: f32) -> bool {
-    if p.ctx().viewport_id() != ViewportId::ROOT || root != p.ctx().content_rect()
-        || p.opacity() <= 0.0 || !scale.is_finite() || scale <= 0.0
-    {
-        return false;
-    }
-    let Some(glass) = shared::qam_preset_glass_rect(root, body, p.clip_rect()) else { return false; };
     let pass = p.ctx().cumulative_pass_nr();
-    let stamp = (pass, root, glass);
-    let key = Id::unique(("root-qam-preset-d01-submission", p.layer_id()));
-    if let Some(old) = p.ctx().data(|d| d.get_temp::<(u64, Rect, Rect)>(key))
-        && old.0 == pass
-    {
-        // A changed aperture must wait for a fresh pass instead of
-        // double-darkening the part already covered by this child.
-        if old != stamp { p.ctx().request_repaint(); }
-        return true;
-    }
-    let reserve = Id::unique(("root-qam-preset-paint-slots", p.layer_id()));
-    let slots = p.ctx().data(|d| d.get_temp::<PresetGlassSlots>(reserve))
-        .filter(|s| s.pass == pass && s.root == root && p.clip_rect().contains_rect(root))
-        .filter(|s| p.ctx().graphics(|g| g.get(p.layer_id()).is_some_and(|list| {
-            let mut entries = list.all_entries().skip(s.shapes[0].0);
-            s.shapes[0].0.checked_add(1) == Some(s.shapes[1].0)
-                && (0..2).all(|_| entries.next().is_some_and(|e| matches!(e.shape, egui::Shape::Noop)))
-        }))).map(|s| s.shapes);
-    // Official qam.performance-profile-dropdown.default, node 1:
-    // one black 0.85 + blur(3px) beneath chrome and card. Without an
-    // exact pre-chrome slot pair, never sample an already painted header.
-    let rect = if slots.is_some() { root } else { glass };
-    shared::paint_dialog_backdrop_at(p, rect, scale, 1.0, slots, |blur| {
+    let key = preset_submission_key(p);
+    let old = p.ctx().data(|d| d.get_temp::<PresetGlassSubmission>(key))
+        .filter(|old| old.pass == pass);
+    let glass = (p.ctx().viewport_id() == ViewportId::ROOT && root == p.ctx().content_rect()
+        && p.opacity().is_finite() && p.opacity() > 0.0 && scale.is_finite() && scale > 0.0)
+        .then(|| shared::qam_preset_glass_rect(root, body, p.clip_rect())).flatten();
+    let Some(glass) = glass else {
+        if let Some(old) = old {
+            if backdrop_slot_ink(p, old.slots).as_ref() == Some(&old.ink) {
+                for slot in old.slots { p.set(slot, egui::Shape::Noop); }
+            } else {
+                p.ctx().request_repaint();
+                return true;
+            }
+            p.ctx().data_mut(|d| { d.remove::<PresetGlassSubmission>(key); });
+        }
+        return false;
+    };
+    let (slots, reserved) = if let Some(old) = old {
+        if backdrop_slot_ink(p, old.slots).as_ref() != Some(&old.ink) {
+            p.ctx().request_repaint();
+            return true;
+        }
+        if old.root == root && old.glass == glass && old.scale_bits == scale.to_bits()
+            && old.opacity_bits == p.opacity().to_bits() { return true; }
+        (old.slots, old.reserved && old.root == root && p.clip_rect().contains_rect(root))
+    } else {
+        let reserve = preset_slots_key(p);
+        let reserved = p.ctx().data(|d| d.get_temp::<PresetGlassSlots>(reserve))
+            .filter(|s| s.pass == pass && s.root == root && p.clip_rect().contains_rect(root))
+            .filter(|s| backdrop_slot_ink(p, s.shapes)
+                .is_some_and(|ink| ink.iter().all(|(_, shape)| matches!(shape, egui::Shape::Noop))));
+        match reserved {
+            Some(reserved) => (reserved.shapes, true),
+            None => ([p.add(egui::Shape::Noop), p.add(egui::Shape::Noop)], false),
+        }
+    };
+    // Official qam.performance-profile-dropdown.default node 1: one 0.85 +
+    // blur(3px) beneath chrome and card. Never blur a painted header.
+    let rect = if reserved { root } else { glass };
+    shared::paint_dialog_backdrop_at(p, rect, scale, 1.0, Some(slots), |blur| {
         same_frame_callback(p, Surface::Dialog, blur, false, None)
     });
-    p.ctx().data_mut(|d| d.insert_temp(key, stamp));
+    if let Some(ink) = backdrop_slot_ink(p, slots) {
+        p.ctx().data_mut(|d| d.insert_temp(key, PresetGlassSubmission {
+            pass, root, glass, scale_bits: scale.to_bits(), opacity_bits: p.opacity().to_bits(),
+            reserved, slots, ink,
+        }));
+    } else {
+        p.ctx().request_repaint();
+    }
     true
 }
 
@@ -518,6 +571,26 @@ fn exact_callback_ppp(expected: f32, actual: f32) -> bool {
     expected.is_finite() && expected > 0.0 && expected.to_bits() == actual.to_bits()
 }
 
+// ROOT input is in local logical points; the renderer's screen_size_px
+// is the full actual framebuffer, not the callback's clipped viewport.
+// Reject a stale same-DPR surface after resize, rather than using its old
+// mask geometry with a newly allocated texture.
+fn callback_screen_size(root: Rect, ppp: f32) -> Option<[u32; 2]> {
+    if !root.is_finite() || !root.is_positive() || root.min != egui::Pos2::ZERO
+        || !ppp.is_finite() || ppp <= 0.0 { return None; }
+    let to_px = |points: f32| {
+        let pixels = (f64::from(points) * f64::from(ppp)).round();
+        (pixels >= 1.0 && pixels <= f64::from(u32::MAX)).then_some(pixels as u32)
+    };
+    Some([to_px(root.width())?, to_px(root.height())?])
+}
+
+fn exact_callback_mapping(expected_size: [u32; 2], expected_ppp: f32,
+    actual_size: [u32; 2], actual_ppp: f32) -> bool
+{
+    expected_size == actual_size && exact_callback_ppp(expected_ppp, actual_ppp)
+}
+
 /// A confirmed paired footer cannot use an independent capture after its
 /// first marker: that root may already contain the body Gaussian. Missing,
 /// wrong mapping or consumed receipt means the existing dim-only fallback.
@@ -637,6 +710,7 @@ fn same_frame_callback(
         }
         return None;
     }
+    let expected_size = callback_screen_size(p.ctx().input(|i| i.viewport_rect()), expected_ppp)?;
     let source_role = match side {
         Some((rect, require_pair)) => side_capture_role(p, rect, blur.sigma_points(), require_pair)?,
         None => SideCapture::Independent,
@@ -645,7 +719,11 @@ fn same_frame_callback(
     if matches!(surface, Surface::BackgroundGlass) {
         record_test_glass_sigma(p.ctx(), blur.sigma_points());
     }
+    let executed = AtomicBool::new(false);
     Some(Arc::new(CallbackFn::new(move |info, painter| {
+        // A repeated old callback must not filter an already filtered scene.
+        // Its normal one-shot draw still samples the current root on demand.
+        let replayed = executed.swap(true, Ordering::AcqRel);
         let kernel = blur.kernel(info.pixels_per_point);
         let metrics = (info.screen_size_px, info.pixels_per_point);
         static CLAIMED: AtomicBool = AtomicBool::new(false);
@@ -656,7 +734,8 @@ fn same_frame_callback(
         });
         let radius = kernel.as_ref().map(|kernel| kernel.radius);
         let pass = match state.lock() {
-            Ok(mut state) if !exact_callback_ppp(expected_ppp, info.pixels_per_point) => {
+            Ok(mut state) if replayed || !exact_callback_mapping(expected_size, expected_ppp,
+                info.screen_size_px, info.pixels_per_point) => {
                 let _ = state.retire_side_source();
                 Pass::Mapping
             }
@@ -1699,6 +1778,57 @@ mod tests {
                 out.textures_delta.clear();
             }
         }
+    }
+
+    #[test]
+    fn w52_m26l_root_preset_replaces_owned_slots_on_aperture_change_then_reopens() {
+        use egui::{Color32, RawInput, Shape, pos2};
+        let root=Rect::from_min_max(pos2(0.,0.),pos2(240.,180.));
+        for glow in [false,true] {
+            for reserved in [false,true] {
+                let ctx=Context::default();
+                let _owner=PowerBackdrop::new(&ctx,glow);
+                let mut out=ctx.run_ui(RawInput{screen_rect:Some(root),..Default::default()},|ui|{
+                    let p=ui.painter().with_clip_rect(root);
+                    if reserved {reserve_qam_preset_glass(&p,root);}
+                    let hdr=p.rect_filled(root.with_max_y(18.),0.,Color32::GREEN);
+                    let a=root.with_min_y(22.).with_max_y(145.);
+                    let b=root.with_min_y(35.).with_max_y(145.);
+                    assert!(paint_root_qam_preset_backdrop(&p,root,a,1.));
+                    let key=preset_submission_key(&p);
+                    let old=ctx.data(|d|d.get_temp::<PresetGlassSubmission>(key)).unwrap();
+                    assert!(paint_root_qam_preset_backdrop(&p,root,b,1.25));
+                    let next=ctx.data(|d|d.get_temp::<PresetGlassSubmission>(key)).unwrap();
+                    assert_eq!(old.slots,next.slots);
+                    assert_ne!(old.glass,next.glass);
+                    assert_eq!(backdrop_slot_ink(&p,next.slots),Some(next.ink.clone()));
+                    assert!(!paint_root_qam_preset_backdrop(&p,root,b.with_max_x(190.),1.25));
+                    assert!(backdrop_slot_ink(&p,next.slots).unwrap().iter().all(|(_,s)|matches!(s,Shape::Noop)));
+                    assert!(paint_root_qam_preset_backdrop(&p,root,b,1.25));
+                    let still=ctx.graphics(|g|g.get(p.layer_id()).unwrap().all_entries().nth(hdr.0).unwrap().shape.clone());
+                    assert!(matches!(still,Shape::Rect(r) if r.fill==Color32::GREEN));
+                });
+                let mask_rect=if reserved {root}else{root.with_min_y(35.)};
+                assert_eq!(out.shapes.iter().filter(|s|matches!(&s.shape,Shape::Rect(r)
+                    if r.fill==Color32::from_black_alpha(217) && r.rect==mask_rect)).count(),1);
+                assert_eq!(out.shapes.iter().filter(|s|matches!(&s.shape,Shape::Rect(r)
+                    if r.fill==Color32::from_black_alpha(217))).count(),1);
+                assert_eq!(out.shapes.iter().filter(|s|matches!(&s.shape,Shape::Callback(_))).count(),usize::from(glow));
+                out.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn w52_m26l_physical_callback_mapping_requires_same_root_size_and_dpr() {
+        use egui::pos2;
+        let root=Rect::from_min_max(pos2(0.,0.),pos2(1280./1.42,720./1.42));
+        assert_eq!(callback_screen_size(root,1.42),Some([1280,720]));
+        assert!(exact_callback_mapping([1280,720],1.42,[1280,720],1.42));
+        assert!(!exact_callback_mapping([1280,720],1.42,[1281,720],1.42));
+        assert!(!exact_callback_mapping([1280,720],1.42,[1280,720],1.));
+        assert_eq!(callback_screen_size(root.translate(egui::vec2(1.,0.)),1.42),None);
+        assert_eq!(callback_screen_size(root,f32::NAN),None);
     }
 
     #[test]

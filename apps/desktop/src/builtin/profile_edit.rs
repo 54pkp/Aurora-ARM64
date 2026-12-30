@@ -763,15 +763,15 @@ impl Profile {
         let background = d.backgrounds.iter().find(|i| i.id == d.equipped[0]).cloned();
         let width = ui.available_width();
         let (r, _) = ui.allocate_exact_size(vec2(width, (width * 0.36).clamp(180.0, 290.0)), Sense::hover());
-        profile_preview(ui, t, r, background.as_ref(), d.background_full, themes::get(&d.theme), preview);
         ui.add_space(14.0);
 
         if d.themes.is_empty() {
             ui.label(w::text(t!("No themes available."), 13.0, t.text_faint));
         } else {
             let mut list: Vec<(String, String)> = vec![(String::new(), String::new())];
+            let mut seen = std::collections::HashSet::new();
             for (id, title) in &d.themes {
-                if !id.is_empty() && !id.eq_ignore_ascii_case("Default") {
+                if !id.is_empty() && !id.eq_ignore_ascii_case("Default") && seen.insert(id) {
                     list.push((id.clone(), title.clone()));
                 }
             }
@@ -784,9 +784,10 @@ impl Profile {
                     for (id, title) in row {
                         let Some(colors) = themes::get(id) else { continue };
                         let on = id == &d.theme || (id.is_empty() && d.theme.eq_ignore_ascii_case("Default"));
-                        if swatch(ui, t, &themes::name(id, title), colors, on, cell) {
-                            d.theme = id.clone();
-                        }
+                        let picked = ui.push_id(("profile-theme-choice", id), |ui| {
+                            swatch(ui, t, &themes::name(id, title), colors, on, cell)
+                        }).inner;
+                        if picked { d.theme = id.clone(); }
                     }
                 });
                 ui.add_space(10.0);
@@ -796,9 +797,10 @@ impl Profile {
                     ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                     for (id, title) in &extra {
                         let label = themes::name(id, title);
-                        if w::chip(ui, t, &label, *id == d.theme).clicked() {
-                            d.theme = id.clone();
-                        }
+                        let picked = ui.push_id(("profile-theme-choice", id), |ui| {
+                            w::chip(ui, t, &label, *id == d.theme).clicked()
+                        }).inner;
+                        if picked { d.theme = id.clone(); }
                     }
                 });
             }
@@ -809,6 +811,16 @@ impl Profile {
         let (save, cancel) = save_bar(ui, t, changed, saving, true);
         if cancel {
             d.theme = o;
+        }
+        // Paint after choice/cancel so the current draft and preview agree in
+        // the same frame. Unknown local colors must not look like Default or
+        // reuse a previously selected overlay.
+        if let Some(colors) = themes::get(&d.theme) {
+            profile_preview(ui, t, r, background.as_ref(), d.background_full, Some(colors), preview);
+        } else {
+            let painter = ui.painter_at(r);
+            painter.rect_filled(r, t.corner(), t.chrome);
+            painter.text(r.center(), Align2::CENTER_CENTER, t!("Preview unavailable"), w::font(13.0), t.text_dim);
         }
         if save {
             let cmd = Command::SetProfileTheme(d.theme.clone());

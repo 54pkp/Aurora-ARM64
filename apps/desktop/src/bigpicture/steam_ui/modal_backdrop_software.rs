@@ -2,28 +2,49 @@
 /// already composited up to the marker, not the final frame. Only the requested
 /// rectangle is replaced; taps may see real neighbors beyond its clip.
 pub(crate) fn blur_rgba8(
-    rgba: &mut [u8],
-    width: usize,
-    height: usize,
-    rect: Rect,
-    kernel: &BlurKernel,
+    rgba: &mut [u8], width: usize, height: usize, rect: Rect, kernel: &BlurKernel,
 ) -> bool {
-    if width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(rgba.len())
-        || width == 0
-        || height == 0
-        || width.saturating_mul(height) > 16_777_216
-        || !rect.is_finite()
-        || !rect.is_positive()
-    {
-        return false;
-    }
+    blur_from(rgba, None, width, height, rect, kernel)
+}
+
+fn pixel_rect(width: usize, height: usize, len: usize, rect: Rect)
+    -> Option<[usize; 4]>
+{
+    if width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(len)
+        || width == 0 || height == 0 || width.saturating_mul(height) > 16_777_216
+        || !rect.is_finite() || !rect.is_positive()
+    { return None; }
     let x0 = rect.min.x.round().clamp(0.0, width as f32) as usize;
     let x1 = rect.max.x.round().clamp(0.0, width as f32) as usize;
     let y0 = rect.min.y.round().clamp(0.0, height as f32) as usize;
     let y1 = rect.max.y.round().clamp(0.0, height as f32) as usize;
-    if x0 >= x1 || y0 >= y1 {
-        return false;
-    }
+    (x0 < x1 && y0 < y1).then_some([x0, y0, x1, y1])
+}
+
+/// Software counterpart of a proven disjoint body/footer pair: both halos
+/// sample one current, pre-glass root. Never use the first blurred body as
+/// the second footer source. Invalid/overlapping rounded apertures leave
+/// the destination untouched, just as a rejected GPU pair keeps dim only.
+pub(crate) fn blur_rgba8_pair(
+    rgba: &mut [u8], width: usize, height: usize, body: Rect, footer: Rect, kernel: &BlurKernel,
+) -> bool {
+    let Some([ax0, ay0, ax1, ay1]) = pixel_rect(width, height, rgba.len(), body) else { return false; };
+    let Some([bx0, by0, bx1, by1]) = pixel_rect(width, height, rgba.len(), footer) else { return false; };
+    if !(ax1 <= bx0 || bx1 <= ax0 || ay1 <= by0 || by1 <= ay0) { return false; }
+    let source = rgba.to_vec();
+    blur_from(rgba, Some(&source), width, height, body, kernel)
+        && blur_from(rgba, Some(&source), width, height, footer, kernel)
+}
+
+fn blur_from(
+    rgba: &mut [u8], source: Option<&[u8]>, width: usize, height: usize,
+    rect: Rect, kernel: &BlurKernel,
+) -> bool {
+    let Some([x0,y0,x1,y1]) = pixel_rect(width, height, rgba.len(), rect) else { return false; };
+    if source.is_some_and(|pixels| pixels.len() != rgba.len()) { return false; }
+    // Single-region horizontal reads complete before any destination writes;
+    // a paired execution instead has the explicitly immutable root sample.
+    let input = source.unwrap_or(&*rgba);
     // The validated nonempty frame has at most 16,777,216 pixels, so both
     // dimensions and all clipped coordinates fit the shared i32 geometry.
     let [_, top, _, halo_height] = expand_scissor(
@@ -39,13 +60,13 @@ pub(crate) fn blur_rgba8(
         for x in x0..x1 {
             let mut out = [0.0f32; 4];
             for c in 0..4 {
-                out[c] = f32::from(rgba[(y * width + x) * 4 + c]) * kernel.weights[0];
+                out[c] = f32::from(input[(y * width + x) * 4 + c]) * kernel.weights[0];
             }
             for i in 1..=kernel.radius {
                 let a = (y * width + x.saturating_sub(i)) * 4;
                 let b = (y * width + (x + i).min(width - 1)) * 4;
                 for c in 0..4 {
-                    out[c] += (f32::from(rgba[a + c]) + f32::from(rgba[b + c])) * kernel.weights[i];
+                    out[c] += (f32::from(input[a + c]) + f32::from(input[b + c])) * kernel.weights[i];
                 }
             }
             let off = (y - top) * stride + (x - x0) * 4;

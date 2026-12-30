@@ -2339,6 +2339,10 @@ fn review_warning_rect(inner: Rect, buttons_top: f32, text: &egui::Galley, s: f3
     Rect::from_min_size(pos2(inner.left(), buttons_top - height), vec2(inner.width(), height))
 }
 
+fn compact_review_note_height(note: &egui::Galley, s: f32) -> f32 {
+    if note.job.text.is_empty() { 0.0 } else { note.size().y.max(20.0 * s) + 14.0 * s }
+}
+
 fn paint_review_note(p: &egui::Painter, at: egui::Pos2, s: f32, icon: &str, text: Arc<egui::Galley>, color: Color32) {
     p.text(at + vec2(0.0, 10.0 * s), Align2::LEFT_CENTER, icon, w::font(18.0 * s), color);
     p.galley(at + vec2(26.0 * s, 0.0), text, color);
@@ -2728,8 +2732,7 @@ pub(crate) fn show(
             let compare = local_rect.bottom();
             let full_name = game_name.full_reading(ui.painter(), width, text_s, t.text_dim);
             let note_y = full_name.as_ref().map_or(0.0, |name| name.size().y + 8.0 * s);
-            let compare_y = note_y + if note_text.is_empty() { 0.0 }
-                else { note.size().y.max(20.0 * s) + 14.0 * s };
+            let compare_y = note_y + compact_review_note_height(&note, s);
             let prefix_h = compare_y + compare + 8.0 * s;
             let (_, rect) = ui.allocate_space(vec2(width, prefix_h));
             let p = ui.painter();
@@ -6653,6 +6656,7 @@ mod tests {
             let mut note_tail_seen = false;
             let mut footer = None;
             for frame in 0..20 {
+                let mut reading = Rect::NOTHING;
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true,
                     time: Some(f64::from(frame) / 60.0), ..Default::default() }, |ui| {
                     let header = ReviewGameName::measure(ui.painter(), &title, inner.width(), 1.0, scale);
@@ -6662,7 +6666,8 @@ mod tests {
                     let strip = body.source_strip.expect("full heading uses the reading surface even if short rows fit");
                     assert_eq!(*footer.get_or_insert(strip), strip);
                     assert!(body.reading.bottom() < strip.top());
-                    review_scroller(ui, body.reading, Id::new("m24m-full-note"),
+                    reading = body.reading;
+                    review_scroller(ui, reading, Id::new("m24m-full-note"),
                         if frame == 0 { 0 } else { 2 }, 0, 1.0, |ui| {
                             let width = ui.available_width();
                             let head = header.full_reading(ui.painter(), width, scale, Color32::WHITE).unwrap();
@@ -6672,14 +6677,29 @@ mod tests {
                             assert_eq!(head.job.text, title);
                             assert_eq!(problem.job.text, note);
                             let note_y = head.size().y + 8.0;
-                            let (_, r) = ui.allocate_space(vec2(width, note_y + problem.size().y));
-                            let tail = r.top() + note_y + problem.size().y;
+                            // The production comparison follows this block after its real
+                            // clearance. Do not pin the sentinel to the scroll extent.
+                            let block_h = note_y + compact_review_note_height(&problem, 1.0);
+                            let (_, r) = ui.allocate_space(vec2(width, block_h));
+                            if frame == 0 {
+                                assert!(r.top() + note_y + problem.size().y > reading.bottom(),
+                                    "the final row starts below the viewport");
+                            }
                             ui.painter().galley(r.min, head, Color32::WHITE);
                             paint_review_note(ui.painter(), r.min + vec2(0.0, note_y), 1.0, "!", problem, Color32::YELLOW);
-                            if frame == 0 { assert!(tail > body.reading.bottom()); }
-                            note_tail_seen |= body.reading.top() < tail && tail <= body.reading.bottom();
                         });
                 });
+                for shape in &out.shapes {
+                    if let egui::Shape::Text(text) = &shape.shape
+                        && text.galley.job.text == note
+                    {
+                        let row = text.galley.rows.last().expect("note has a final row");
+                        let tail = row.visuals.mesh_bounds.translate(row.pos.to_vec2() + text.pos.to_vec2());
+                        assert!(tail.is_positive(), "the final marker must produce actual glyphs");
+                        assert!(reading.contains_rect(shape.clip_rect), "do not draw into the source or footer");
+                        note_tail_seen |= frame > 0 && shape.clip_rect.contains_rect(tail);
+                    }
+                }
                 out.textures_delta.clear();
                 if note_tail_seen { break; }
             }
