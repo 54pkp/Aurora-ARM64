@@ -4,6 +4,8 @@ use super::*;
 use crate::bigpicture::steam_skin::{SpPalette, SpTypography};
 #[path = "keyboard_layout_picker.rs"]
 pub(super) mod keyboard_layout_picker;
+#[path = "wishlist_category_picker.rs"]
+pub(in crate::bigpicture::settings) mod wishlist_category_picker;
 
 #[cfg(test)]
 pub(super) use crate::bigpicture::steam_skin_switch::ACTIVE_SKIN_CTX_KEY;
@@ -1142,6 +1144,7 @@ pub(super) fn picker_pointer_active(ui: &Ui) -> bool {
 pub(super) struct ListedDropdown {
     pub(super) opened: Option<(ListedChoiceOrigin, u64)>,
     keyboard_layout: Option<keyboard_layout_picker::LayoutDraft>,
+    wishlist_categories: Option<wishlist_category_picker::Picker>,
     pub(super) fresh: Option<(u64, StepAct)>,
     pub(super) context: Option<egui::Context>,
     pub(super) closed_frame: Option<u64>,
@@ -1190,13 +1193,14 @@ fn game_cap_visible_indices(origin:&ListedChoiceOrigin, expanded:bool) -> Option
 }
 
 impl ListedDropdown {
-    pub(super) fn is_open(&self) -> bool { self.keyboard_layout.is_some() || self.opened.is_some() || self.mode_preview.as_ref().is_some_and(|p| !p.detached) }
+    pub(super) fn is_open(&self) -> bool { self.keyboard_layout.is_some() || self.wishlist_categories.is_some() || self.opened.is_some() || self.mode_preview.as_ref().is_some_and(|p| !p.detached) }
 
     pub(super) fn closed_this_frame(&self, ctx: &egui::Context) -> bool {
         self.closed_frame == Some(ctx.cumulative_frame_nr())
     }
 
     pub(super) fn route_row(&mut self, ctx: &egui::Context, origin: ListedChoiceOrigin, step: StepAct, open: bool) {
+        if self.wishlist_categories.is_some() { return; }
         let frame = ctx.cumulative_frame_nr();
         if let Some((opened, _)) = &self.opened {
             if opened == &origin {
@@ -1231,6 +1235,8 @@ impl ListedDropdown {
     pub(super) fn close(&mut self, ctx: &egui::Context) -> Option<(usize, Id)> {
         let (section, row) = if self.keyboard_layout.take().is_some() {
             (KEYBOARD, Id::unique(("bp-set-row", KEYBOARD, keyboard_layout_picker::EDIT_KEY)))
+        } else if self.wishlist_categories.take().is_some() {
+            (NOTIFICATIONS, Id::unique(("bp-set-row", NOTIFICATIONS, wishlist_category_picker::ROW_KEY)))
         } else { let (origin, _) = self.opened.take()?; (origin.section, origin.row) };
         self.context = None;
         self.fresh = None;
@@ -1450,6 +1456,7 @@ pub(super) fn consume_listed_back(bp: &mut BigPicture) -> bool {
         ctx.request_repaint();
         return true;
     }
+    if wishlist_category_picker::cancel(bp, &ctx) { return true; }
     if bp.settings.listed_dropdown.back_from_resolution_more(&ctx) {
         return true;
     }
@@ -2819,6 +2826,11 @@ pub(in crate::bigpicture) fn capture_settings_dropdown(
         bp.settings.listed_dropdown.mode_preview=preview;
         return SettingsDropdownFrame::default();
     }
+    if bp.settings.listed_dropdown.wishlist_categories.is_some() {
+        let frame = wishlist_category_picker::capture(bp, ctx, presses, focused);
+        presses.clear();
+        return frame;
+    }
     if let Some(draft) = bp.settings.listed_dropdown.keyboard_layout.as_ref() {
         let live = listed_dropdown_root(bp) && focused && draft.visit_matches(bp, ctx);
         if !live {
@@ -2947,6 +2959,11 @@ pub(in crate::bigpicture) fn draw_settings_dropdown(
         && bp.settings.listed_dropdown.mode_preview.as_ref().is_some_and(|p|!p.detached) {
         draw_cancel_footer(bp);
         draw_mode_preview(bp,ui,screen,f.s,input);
+        return true;
+    }
+    if bp.settings.listed_dropdown.wishlist_categories.is_some() {
+        if listed_dropdown_root(bp) { draw_cancel_footer(bp); }
+        wishlist_category_picker::draw(bp,ui,f,screen,input);
         return true;
     }
     if listed_dropdown_root(bp) && bp.settings.listed_dropdown.keyboard_layout.is_some() {
