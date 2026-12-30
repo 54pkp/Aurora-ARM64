@@ -1845,13 +1845,13 @@ pub fn friend_list(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec
             favorites.push(p);
             continue;
         }
-        if p.state == PersonaState::Offline {
-            offline.push(p);
-        } else if !p.in_game() {
-            online.push(p);
-        }
-        if p.in_game() {
+        let presence = remote_friend_presence(&app.state, p);
+        if presence.playing() {
             in_game.push(p);
+        } else if presence.online() {
+            online.push(p);
+        } else {
+            offline.push(p);
         }
     }
     let mut clicked = None;
@@ -1883,15 +1883,31 @@ pub fn friend_list(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec
     clicked
 }
 
+fn friend_row_id(parent: egui::Id, state: &client::State, peer: model::SteamId) -> egui::Id {
+    parent.with(("friend-row", state.steam_id, state.launch_epoch,
+        state.connection_attempt_floor, state.connection_attempt, peer))
+}
+
+fn current_friend_row_game(state: &client::State, p: &Persona, presence: RemoteFriendPresence) -> Option<model::AppId> {
+    p.game_app_id.filter(|&app| app != 0 && presence.playing()
+        && state.friends.get(&p.steam_id) == Some(&model::Relationship::Friend))
+}
+
 fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: &mut Vec<Action>, selected: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+    // A rename, sort/filter or presence-bucket transition cannot hand a
+    // pressed row (or its nested game link/context menu) to a different peer.
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 48.0));
+    let row_id = friend_row_id(ui.id(), &app.state, p.steam_id);
+    let resp = ui.interact(rect, row_id, Sense::click());
     if !ui.is_rect_visible(rect) && !resp.context_menu_opened() {
         return false;
     }
-    let offline = p.state == PersonaState::Offline;
-    let color = status_color(t, p);
+    let presence = remote_friend_presence(&app.state, p);
+    let offline = !presence.online();
+    let color = presence.color(t);
+    let game = current_friend_row_game(&app.state, p, presence);
     let name = p.display_name();
-    let status = if app.state.is_typing(p.steam_id) { t!("typing…").to_string() } else { status_text(&app.state, p) };
+    let status = if presence.online() && app.state.is_typing(p.steam_id) { t!("typing…").to_string() } else { presence.text(&app.state, p) };
     let unread = app.state.unread.get(&p.steam_id).copied().unwrap_or(0);
 
     // The whole row lights up wherever the pointer is in it (also over the
@@ -1912,11 +1928,12 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
     child.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
         ui.add_space(1.0);
-        let nc = if offline { t.text_faint } else if p.in_game() { t.in_game } else { t.text };
+        let nc = if offline { t.text_faint } else if presence.playing() { t.in_game } else { t.text };
         ui.add(egui::Label::new(w::text_medium(&name, 14.0, nc)).truncate());
         // The game is a link to its page.
-        let r = ui.add(egui::Label::new(w::text(&status, 12.0, if offline { t.text_faint } else if p.in_game() { t.in_game } else { t.text_dim })).truncate().sense(Sense::click()));
-        if let Some(target) = p.game_app_id.filter(|_| p.in_game()) {
+        let label = ui.add(egui::Label::new(w::text(&status, 12.0, if offline { t.text_faint } else if presence.playing() { t.in_game } else { t.text_dim })).truncate());
+        if let Some(target) = game {
+            let r = ui.interact(label.rect, row_id.with(("game-link", target)), Sense::click());
             // The game is a link of its own: underlined while the pointer is
             // on it, so it's clear a click opens the game, not the chat.
             if r.hovered() {
@@ -1947,12 +1964,15 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
             ui.close();
         }
         // In a game: join them, see their server, watch their broadcast, like Steam.
-        if let Some(game) = persona.game_app_id.filter(|_| persona.in_game()) {
+        if let Some(game) = game {
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let game_name = app.state.app_name(game).map(String::from).unwrap_or_else(|| t!("the game").to_string());
             ui.separator();
             if let Some(args) = persona.join_args() {
-                if ui.button(format!("{}  {}", icons::PLAY, t!("Join game"))).on_hover_text(&args).clicked() {
+                let join = ui.push_id(("friend-join", game, args.as_str()), |ui| {
+                    ui.button(format!("{}  {}", icons::PLAY, t!("Join game"))).on_hover_text(&args)
+                }).inner;
+                if join.clicked() {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     join_friend(app, persona, game, args, actions);
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -4800,6 +4820,39 @@ mod tests {
         let text = notification_text(&guest, &notice).1;
         assert!(!text.contains(name) && !text.contains(alias));
         assert!(matches!(active_notification_target(&guest, &notice), NotificationTarget::None));
+    }
+
+    #[test]
+    fn w52_friend_rows_follow_peer_and_hide_join_for_stale_presence() {
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.launch_epoch = 9;
+        state.friends.insert(8, model::Relationship::Friend);
+        state.friends.insert(9, model::Relationship::Friend);
+        let parent = egui::Id::new("friend-list-fixture");
+        let mut first = Persona { steam_id: 8, name: "same".into(), state: PersonaState::Online,
+            game_app_id: Some(730), ..Default::default() };
+        let second = Persona { steam_id: 9, name: "same".into(), state: PersonaState::Online,
+            game_app_id: Some(570), ..Default::default() };
+        let old_id = friend_row_id(parent, &state, first.steam_id);
+        assert_ne!(old_id, friend_row_id(parent, &state, second.steam_id));
+        first.name = "renamed".into();
+        assert_eq!(old_id, friend_row_id(parent, &state, first.steam_id));
+        assert_eq!(current_friend_row_game(&state, &first, remote_friend_presence(&state, &first)), Some(730));
+        for hidden in [PersonaState::Offline, PersonaState::Invisible] {
+            first.state = hidden;
+            assert_eq!(current_friend_row_game(&state, &first, remote_friend_presence(&state, &first)), None);
+            assert_eq!(current_friend_row_game(&state, &second, remote_friend_presence(&state, &second)), Some(570));
+        }
+        state.link = client::Link::Offline;
+        assert_eq!(current_friend_row_game(&state, &second, remote_friend_presence(&state, &second)), None);
+        state.link = client::Link::Online;
+        state.connection_attempt_floor += 1;
+        assert_ne!(old_id, friend_row_id(parent, &state, first.steam_id));
+        state.friends.remove(&second.steam_id);
+        assert_eq!(current_friend_row_game(&state, &second, remote_friend_presence(&state, &second)), None);
     }
 
     #[test]

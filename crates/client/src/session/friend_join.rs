@@ -220,7 +220,7 @@ pub(super) fn handle_scoped_lobby_invite(st: &Online, request: crate::LobbyInvit
         }
         Phase::Confirm(offer) => {
             let status = crate::invite_receipt::submit_once(review, offer, &proof,
-                || work.current(),
+                || work.commit_submission(),
                 || crate::ipc::lobby_invite(&st.conn, scope.app, scope.lobby, scope.friend).is_ok());
             work.finish(Result::Finished(status));
         }

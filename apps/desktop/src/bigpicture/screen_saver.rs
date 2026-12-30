@@ -321,6 +321,38 @@ impl Saver {
         self.started.is_none() && self.preview_ticket.is_some() && press == Press::B
     }
 
+    fn owns_visible_or_draining_input(&self) -> bool {
+        self.started.is_some() || self.fence.active
+    }
+
+    fn consume_confirm_edge(&mut self, gesture: bool) -> bool {
+        if !self.owns_visible_or_draining_input() {
+            return false;
+        }
+        // ConfirmDown is a separate stream from Press::A. Its release can
+        // enqueue an A in an overlay, even when the accompanying Press was
+        // consumed. Producer cancellation alone does not wake a cover.
+        if gesture {
+            self.wake = true;
+            self.fence.begin();
+        }
+        true
+    }
+
+    fn retire_replaced_root(&mut self, frame: u64, now: Instant, busy: bool) -> (bool, bool) {
+        // Drop the old visit immediately, but keep its gesture quarantine
+        // across the normal account/PIN reconciliation and same-frame passes.
+        let new_fence = !self.fence.active && self.started.is_some() && busy;
+        terminal_preview(self, PreviewStatus::Revoked);
+        self.retire_cover(now);
+        self.scope = None;
+        if new_fence {
+            self.fence.begin();
+        }
+        let swallow = self.fence.active && self.drain_wake(frame, now, busy);
+        (swallow, new_fence)
+    }
+
     fn scope_lost(&self, current: Option<Scope>) -> bool {
         current.is_none() || self.scope != current
             || current.is_some_and(|s| s.kind == Kind::Automatic && s.minutes == 0)
@@ -545,7 +577,7 @@ pub(super) fn consume_pad_wake(ctx: &Context, press: Press) -> bool {
         // admitted manual preview. Automatic loading keeps its old behavior;
         // the held opener A is not a cancellation.
         let pending_back = saver.pending_preview_back(press);
-        if saver.started.is_none() && !saver.fence.active && !pending_back { return false; }
+        if !saver.owns_visible_or_draining_input() && !pending_back { return false; }
         saver.wake = true;
         if ordinary(press) && !pending_back { saver.fence.begin(); }
         d.insert_temp(state_id(), saver);
@@ -557,6 +589,25 @@ pub(super) fn consume_pad_wake(ctx: &Context, press: Press) -> bool {
         retire_shot_media();
     }
     if owned {ctx.request_repaint();}
+    owned
+}
+
+pub(super) fn consume_pad_confirm_wake(ctx: &Context, gesture: bool) -> bool {
+    if ctx.viewport_id() != ViewportId::ROOT {
+        return false;
+    }
+    let owned = ctx.data_mut(|d| {
+        let Some(mut saver) = d.get_temp::<Saver>(state_id()) else { return false; };
+        if !saver.consume_confirm_edge(gesture) {
+            return false;
+        }
+        d.insert_temp(state_id(), saver);
+        true
+    });
+    if owned && gesture {
+        retire_shot_media();
+        ctx.request_repaint();
+    }
     owned
 }
 
@@ -585,14 +636,36 @@ fn automatic_recheck(minutes: u16, idle: u64, stable: Duration) -> Duration {
     if left == 0 { SAFETY_RECHECK } else { Duration::from_secs(left).min(SAFETY_RECHECK) }
 }
 
+fn saver_ui_edge(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key { .. } | Event::PointerMoved(_) | Event::PointerButton { .. }
+            | Event::MouseWheel { .. } | Event::Touch { .. } | Event::Text(_) | Event::Paste(_)
+            | Event::Copy | Event::Cut
+            | Event::Ime(
+                egui::ImeEvent::Preedit { .. } | egui::ImeEvent::Commit(_)
+                    | egui::ImeEvent::DeleteSurrounding { .. }
+            )
+    )
+}
+
 fn inputs(ctx: &Context) -> (bool, bool) {
     ctx.input(|i| {
-        let event = i.events.iter().any(|e| matches!(e,
-            Event::Key { .. } | Event::PointerMoved(_) | Event::PointerButton { .. } |
-            Event::MouseWheel { .. } | Event::Touch { .. } | Event::Text(_) | Event::Paste(_)));
-        let held = !i.keys_down.is_empty() || i.pointer.any_down();
+        // Earlier input layers can consume a mapped edge. Its raw counterpart
+        // still matters to the saver, but cannot be delivered a second time.
+        let event = i.events.iter().chain(&i.raw.events).any(saver_ui_edge);
+        let held = !i.keys_down.is_empty() || i.pointer.any_down() || i.any_touches();
         (event, held)
     })
+}
+
+fn remove_saver_ui_edges(ctx: &Context) {
+    // Other ROOT branches also consult raw input. Keep lifecycle events and
+    // the actual held state, but remove this gesture from both event paths.
+    ctx.input_mut(|i| {
+        i.events.retain(|event| !saver_ui_edge(event));
+        i.raw.events.retain(|event| !saver_ui_edge(event));
+    });
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -610,11 +683,34 @@ fn clear_wake_edges(bp: &mut super::BigPicture, ui: &mut Ui, reset_pad: bool) {
     bp.handoff_tap = None;
     bp.osk.cancel_confirm();
     ctx.stop_dragging();
-    // Preserve lifecycle/focus events; suppress only the saver-owned UI edges.
-    ctx.input_mut(|i| i.events.retain(|e| !matches!(e,
-        Event::Key { .. } | Event::PointerMoved(_) | Event::PointerButton { .. } |
-        Event::MouseWheel { .. } | Event::Touch { .. } | Event::Text(_) | Event::Paste(_))));
+    remove_saver_ui_edges(&ctx);
     ui.disable();
+}
+
+/// The security scope is reconciled even when normal saver painting is not
+/// allowed. Only its previously painted cover/fence can absorb these edges.
+pub(super) fn retire_replaced_root(app: &mut crate::app::SteamApp, ui: &mut Ui) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let ctx = ui.ctx().clone();
+        if ctx.viewport_id() != ViewportId::ROOT {
+            return;
+        }
+        let Some(mut saver) = ctx.data(|d| d.get_temp::<Saver>(state_id())) else {
+            return;
+        };
+        let (edge, held) = inputs(&ctx);
+        let busy = edge || held || saver.wake || app.bigpicture.queued.iter().any(|p| ordinary(*p));
+        let (swallow, reset_pad) =
+            saver.retire_replaced_root(ctx.cumulative_frame_nr(), Instant::now(), busy);
+        if swallow {
+            clear_wake_edges(&mut app.bigpicture, ui, reset_pad);
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        ctx.data_mut(|d| d.insert_temp(state_id(), saver));
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let _ = (app, ui);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1552,6 +1648,90 @@ mod tests {
         // A genuinely new touch after the neutral fence still activates.
         frame(vec![touch(TouchPhase::Start), pointer(true)], false, false);
         frame(vec![touch(TouchPhase::End), pointer(false)], false, true);
+    }
+
+    #[test]
+    fn w52_saver_native_touch_only_stays_busy_until_release() {
+        use egui::{Modifiers, PointerButton, TouchPhase};
+        let ctx = Context::default();
+        let point = egui::pos2(30.0, 40.0);
+        let touch = |phase| Event::Touch {
+            device_id: egui::TouchDeviceId(7),
+            id: egui::TouchId(1),
+            phase,
+            pos: point,
+            force: None,
+        };
+        let mut fence = WakeFence::default();
+        fence.begin();
+        let mut frame = |events: Vec<Event>, native_held, blocked| {
+            let _ = ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| {
+                let (edge, held) = inputs(ui.ctx());
+                assert_eq!(held, native_held);
+                assert_eq!(fence.swallow(ui.ctx().cumulative_frame_nr(), edge || held), blocked);
+                assert!(!ui.ctx().input(|i| i.pointer.any_down()), "no synthetic pointer hold");
+            });
+        };
+        // A native contact need not have an accompanying pointer press.
+        frame(vec![touch(TouchPhase::Start)], true, true);
+        frame(vec![], true, true);
+        frame(vec![], true, true);
+        frame(vec![
+            touch(TouchPhase::End),
+            Event::PointerButton {
+                pos: point, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE,
+            },
+        ], false, true);
+        frame(vec![], false, true);
+        frame(vec![], false, false);
+    }
+
+    #[test]
+    fn w52_saver_drains_mapped_and_raw_edges_but_preserves_lifecycle() {
+        use egui::ImeEvent;
+        let ctx = Context::default();
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                events: vec![
+                    Event::WindowFocused(true),
+                    Event::Ime(ImeEvent::Commit("synthetic".into())),
+                    Event::PointerMoved(egui::pos2(10.0, 20.0)),
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                ui.ctx().input_mut(|i| i.events.retain(|e| !saver_ui_edge(e)));
+                assert_eq!(inputs(ui.ctx()), (true, false), "a raw-only edge still wakes");
+                remove_saver_ui_edges(ui.ctx());
+                assert_eq!(inputs(ui.ctx()), (false, false));
+                assert!(ui.ctx().input(|i| i.raw.events.iter().any(|e| {
+                    matches!(e, Event::WindowFocused(true))
+                })));
+            },
+        );
+    }
+
+    #[test]
+    fn w52_saver_confirm_stream_and_pin_scope_change_keep_one_fence() {
+        let mut saver = Saver::default();
+        assert!(!saver.consume_confirm_edge(true), "unpainted loading is not the recipient");
+        let now = Instant::now();
+        saver.started = Some(now);
+        assert!(saver.consume_confirm_edge(false), "producer cancellation is isolated");
+        assert!(!saver.wake);
+        assert!(saver.consume_confirm_edge(true));
+        assert!(saver.wake);
+        assert_eq!(saver.retire_replaced_root(5, now, true), (true, false));
+        assert!(saver.started.is_none() && saver.scope.is_none());
+        assert_eq!(saver.retire_replaced_root(5, now, false), (true, false));
+        assert_eq!(saver.retire_replaced_root(6, now, false), (true, false));
+        assert_eq!(saver.retire_replaced_root(7, now, false), (false, false));
+        assert!(!saver.consume_confirm_edge(true), "fresh input reaches the returned page");
+        // A touch with no preceding pad wake still owns the old cover as PIN
+        // authority changes, without keeping the old preview/bookmark alive.
+        saver.started = Some(now);
+        assert_eq!(saver.retire_replaced_root(8, now, true), (true, true));
     }
 
     #[test]
