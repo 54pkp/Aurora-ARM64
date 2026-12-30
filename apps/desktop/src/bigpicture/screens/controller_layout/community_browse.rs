@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn w52_personal_copy_does_not_follow_a_twin_or_a_replaced_managed_body() {
         let choice = BindingChoice::Community(42);
-        let reviewed = super::LayoutDocument::automatic();
+        let reviewed = client::LayoutDocument::automatic();
         let mut replacement = reviewed.clone();
         replacement.set_binding(client::Control::A, &client::Output::Pad(client::Control::B));
         assert!(personal_copy_review_matches(&choice, &reviewed, &choice, Some(&reviewed)));
