@@ -53,7 +53,9 @@ struct Binding {
 
 pub(crate) struct Review {
     receipt: Arc<()>,
-    pub(super) restore_space: Option<model::RestoreSpace>,
+    // Some(None) is an actual measurement whose capacity could not be verified.
+    restore_observation: Option<Option<super::space::Observation>>,
+    previous_restore_observation: Option<Option<super::space::Observation>>,
     account: u64,
     app: u32,
     dir: PathBuf,
@@ -86,7 +88,8 @@ impl Review {
         });
         Self {
             receipt: Arc::new(()),
-            restore_space: None,
+            restore_observation: None,
+            previous_restore_observation: previous.as_mut().and_then(|old| old.restore_observation.take()),
             account: t.steam_id,
             app: t.app_id,
             dir: t.install_dir.clone(),
@@ -248,6 +251,19 @@ impl Review {
         }
     }
 
+    /// Only compare an observation carried through the exact old receipt and
+    /// account/app/storage target; the engine's version decision still gates
+    /// the entire batch independently.
+    pub(super) fn record_restore_observation(&mut self, actual: Option<super::space::Observation>) -> bool {
+        let changed = match (self.previous_restore_observation.as_ref(), actual.as_ref()) {
+            (Some(Some(old)), Some(new)) => old.materially_differs(new),
+            (Some(None), None) | (None, _) => false,
+            _ => true,
+        };
+        self.restore_observation = Some(actual);
+        changed
+    }
+
     pub(super) fn receipt(&self) -> Arc<()> {
         self.receipt.clone()
     }
@@ -284,9 +300,11 @@ impl Review {
             return None;
         }
         self.previous = None;
+        self.previous_restore_observation = None;
         report.review = Some(self.receipt.clone());
-        if let Some(space) = self.restore_space.take() {
-            report.bind_restore_space(space);
+        if let Some(observation) = &self.restore_observation {
+            report.bind_restore_space(observation.as_ref().map_or(model::RestoreSpace::Unknown,
+                super::space::Observation::summary));
         }
         Some(self)
     }
