@@ -1,0 +1,161 @@
+//! Read-only civil clock projection; no service call or clock setting.
+use std::time::{Duration, Instant};
+
+pub(super) const RECHECK: Duration = Duration::from_secs(5);
+pub(super) const MAX_AGE: Duration = Duration::from_secs(8);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Reading {
+    pub(super) utc_minute: u64,
+    pub(super) window: (u64, u64),
+    pub(super) label: String,
+}
+
+impl Reading {
+    fn from_offset(utc: u64, offset_secs: i64) -> Option<Self> {
+        if offset_secs.unsigned_abs() >= 86_400 {
+            return None;
+        }
+        let local = ((utc % 86_400) as i64 + offset_secs).rem_euclid(86_400) as u64;
+        let min = local / 60;
+        Some(Self {
+            utc_minute: utc / 60,
+            window: (
+                utc.saturating_sub(local % 60),
+                utc.checked_add(60 - local % 60)?,
+            ),
+            label: format!("{:02}:{:02}", min / 60, min % 60),
+        })
+    }
+}
+
+pub(super) fn wall_seconds() -> Option<u64> {
+    Some(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs(),
+    )
+}
+
+pub(super) fn sample_is_current(utc: u64, minute: u64, (start, end): (u64, u64)) -> bool {
+    utc / 60 == minute && (start..end).contains(&utc)
+}
+
+pub(super) fn should_read(
+    utc: u64,
+    sample: Option<(u64, (u64, u64))>,
+    sampled_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    sample.is_some_and(|(minute, until)| !sample_is_current(utc, minute, until))
+        || sampled_at
+            .and_then(|at| now.checked_duration_since(at))
+            .is_none_or(|age| age >= RECHECK)
+}
+
+pub(super) fn age_remaining(now: Instant, at: Instant, limit: Duration) -> Option<Duration> {
+    limit
+        .checked_sub(now.checked_duration_since(at)?)
+        .filter(|left| !left.is_zero())
+}
+
+/// Only the existing bounded clock worker uses this host path; the GUI reads
+/// its cached report. Refresh libc's process-local timezone rules before the
+/// single UTC-to-local conversion so a replaced /etc/localtime is observed.
+/// This does not set the system timezone, change TZ, or call timedate1.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn read() -> Option<Reading> {
+    unsafe extern "C" {
+        fn tzset();
+    }
+
+    if std::env::var_os("TZ").is_none() && std::fs::metadata("/etc/localtime").is_err() {
+        return None;
+    }
+    let utc = wall_seconds()?;
+    let source = libc::time_t::try_from(utc).ok()?;
+    let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: tzset takes no arguments; localtime_r writes only the supplied
+    // tm and a non-null result establishes that it initialized that tm.
+    let local = unsafe {
+        tzset();
+        if libc::localtime_r(&source, local.as_mut_ptr()).is_null() {
+            return None;
+        }
+        local.assume_init()
+    };
+    Reading::from_offset(utc, local.tm_gmtoff)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn civil_time_includes_fractional_offsets_and_midnight_rollover() {
+        for (utc, offset, text, wait) in [
+            (0, -12_600, "20:30", 60),
+            (0, 20_700, "05:45", 60),
+            (18 * 3600 + 14 * 60 + 59, 20_700, "23:59", 1),
+            (18 * 3600 + 15 * 60, 20_700, "00:00", 60),
+            (0, 30, "00:00", 30),
+        ] {
+            let value = Reading::from_offset(utc, offset).unwrap();
+            assert_eq!((value.label.as_str(), value.window.1 - utc), (text, wait));
+            assert_eq!(value.utc_minute, utc / 60);
+        }
+        let split_minute = Reading::from_offset(35, 30).unwrap();
+        assert!(!sample_is_current(20, 0, split_minute.window));
+        assert!(sample_is_current(30, 0, split_minute.window));
+        assert!(Reading::from_offset(u64::MAX, 0).is_none());
+        assert!(Reading::from_offset(0, 86_400).is_none());
+    }
+
+    #[test]
+    fn dst_spring_forward_and_fall_back_keep_distinct_source_minutes() {
+        // Pacific transition fixtures: offsets read at each instant, never
+        // inferred from local labels or re-used from the earlier sample.
+        for (before, before_offset, after_offset, expected_before, expected_after) in [
+            (1_772_963_999, -28_800, -25_200, "01:59", "03:00"),
+            (1_793_523_599, -25_200, -28_800, "01:59", "01:00"),
+        ] {
+            let a = Reading::from_offset(before, before_offset).unwrap();
+            let b = Reading::from_offset(before + 1, after_offset).unwrap();
+            assert_eq!(a.label, expected_before);
+            assert_eq!(b.label, expected_after);
+            assert!(!sample_is_current(before + 1, a.utc_minute, a.window));
+            assert!(!sample_is_current(before, b.utc_minute, b.window));
+        }
+    }
+
+    #[test]
+    fn repeated_frame_reads_wait_but_timezone_recheck_and_clock_steps_do_not() {
+        let t = Instant::now();
+        let utc = 3600 + 20;
+        let first = Reading::from_offset(utc, 0).unwrap();
+        let key = Some((first.utc_minute, first.window));
+        for ms in 0..5000 {
+            assert!(!should_read(
+                utc + 1,
+                key,
+                Some(t),
+                t + Duration::from_millis(ms)
+            ));
+        }
+        assert!(should_read(utc + 1, key, Some(t), t + RECHECK));
+        let new_zone = Reading::from_offset(utc + 1, 20_700).unwrap();
+        assert_eq!(new_zone.utc_minute, first.utc_minute);
+        assert_eq!(new_zone.label, "06:45");
+        assert!(should_read(utc - 61, key, Some(t), t));
+        assert!(should_read(utc + 61, key, Some(t), t));
+        // A failed read retries once at the cadence, not once per frame.
+        assert!(!should_read(utc, None, Some(t), t));
+        assert!(should_read(utc, None, Some(t), t + RECHECK));
+        assert_eq!(
+            age_remaining(t + RECHECK, t, MAX_AGE),
+            Some(MAX_AGE - RECHECK)
+        );
+        assert_eq!(age_remaining(t + MAX_AGE, t, MAX_AGE), None);
+    }
+}

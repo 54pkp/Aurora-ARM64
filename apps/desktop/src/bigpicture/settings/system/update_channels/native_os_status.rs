@@ -5,6 +5,15 @@ pub(super) struct NativeCachedHint {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn within_observation_window(
+    started: std::time::Instant, finished: std::time::Instant, limit: std::time::Duration,
+    wake_before: u64, wake_after: u64,
+) -> bool {
+    wake_before == wake_after
+        && finished.checked_duration_since(started).is_some_and(|age| age < limit)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod proof {
     use super::NativeCachedHint;
     use super::super::valid_version;
@@ -228,6 +237,18 @@ mod proof {
         }
 
         #[test]
+        fn w52_native_os_previous_cache_is_not_a_fresh_observation_after_thaw_or_timeout() {
+            use super::super::within_observation_window;
+            use std::time::{Duration, Instant};
+            let t = Instant::now();
+            let limit = Duration::from_millis(1500);
+            assert!(within_observation_window(t, t + limit - Duration::from_millis(1), limit, 4, 4));
+            assert!(!within_observation_window(t, t + limit, limit, 4, 4));
+            assert!(!within_observation_window(t, t, limit, 4, 5));
+            assert!(!within_observation_window(t + limit, t, limit, 4, 4));
+        }
+
+        #[test]
         fn w52_native_os_previous_cache_never_confuses_base_commit_version_or_origin() {
             for case in 0..13 {
                 let (identity, mut bus) = fixture();
@@ -259,9 +280,9 @@ pub(super) use proof::BootIdentity;
 #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
 mod linux {
     use super::proof::{self, BootIdentity, CachedUpdate, Deployment, Owner, ReadBus};
-    use super::NativeCachedHint;
+    use super::{NativeCachedHint, within_observation_window};
     use serde::de::{self, MapAccess, Visitor};
-    use std::{collections::BTreeMap, fmt, time::Duration};
+    use std::{collections::BTreeMap, fmt, time::{Duration, Instant}};
     use zbus::{Connection, Proxy, connection::Builder as ConnectionBuilder,
         proxy::{CacheProperties, MethodFlags},
         zvariant::{DeserializeValue, DynamicDeserialize, OwnedObjectPath, OwnedValue, Signature, Type}};
@@ -385,14 +406,21 @@ mod linux {
     /// Called only by the existing bounded background OS worker. The address
     /// is not taken from process environment or a user supplied override.
     pub(in super::super) fn inspect(boot: &BootIdentity) -> Option<NativeCachedHint> {
+        use crate::odin_resume::recovery::global_wake_epoch;
+        let wake = global_wake_epoch();
+        let started = Instant::now();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
-        rt.block_on(async {
+        let read = rt.block_on(async {
             tokio::time::timeout(LIMIT, async {
                 let conn = ConnectionBuilder::address(SOCKET).ok()?
                     .auth_mechanism(zbus::AuthMechanism::External).build().await.ok()?;
                 proof::read(&mut LinuxBus { conn }, boot).await
             }).await.ok()?
-        })
+        });
+        // A late reply is not a fresh even-if-previous cache hint. Never
+        // publish an observation collected before the current resume epoch.
+        within_observation_window(started, Instant::now(), LIMIT, wake, global_wake_epoch())
+            .then_some(read).flatten()
     }
 }
 #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
