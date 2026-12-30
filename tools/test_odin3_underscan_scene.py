@@ -28,6 +28,61 @@ def require(test, reason):
         raise ValueError(reason)
 
 
+def require_underscan_workflow_isolated(workflow):
+    """Admission is now an explicit compile-only dispatch, never the normal lane."""
+    trigger = (
+        "  workflow_dispatch:\n"
+        "    inputs:\n"
+        "      underscan_compile:\n"
+        '        description: "Compile the isolated underscan experiment (no artifacts or deployment)"\n'
+        "        required: false\n"
+        "        type: boolean\n"
+        "        default: false\n"
+    )
+    enable = "${{ github.event_name == 'workflow_dispatch' && inputs.underscan_compile == true }}"
+    skip = "${{ !(github.event_name == 'workflow_dispatch' && inputs.underscan_compile == true) }}"
+    require(workflow.count(trigger) == 1, "explicit boolean default-off dispatch required")
+    require(workflow.count("      UNDERSCAN_COMPILE: " + enable + "\n") == 1,
+            "push or absent/false dispatch input must never enable experiment")
+    require(not re.search(r"(?m)^\s*(?:export\s+)?UNDERSCAN_COMPILE=", workflow),
+            "run script must not override dispatch admission")
+    matches = list(re.finditer(
+        r'^ {10}if \[\[ "\$UNDERSCAN_COMPILE" == "true" \]\]; then\n(.*?)^ {10}fi\n',
+        workflow, re.M | re.S))
+    require(len(matches) == 3, "scene, Sway and compile exit must be explicitly gated")
+    wlr, sway, finish = matches
+    outside = re.sub(
+        r'^ {10}if \[\[ "\$UNDERSCAN_COMPILE" == "true" \]\]; then\n.*?^ {10}fi\n',
+        "", workflow, flags=re.M | re.S)
+    for path, guard in (
+        ("wlroots-0.20.2-underscan.patch", wlr),
+        ("sway-1.12-underscan.patch", sway),
+        ("aurora-output-viewport-v1.xml", sway),
+    ):
+        require(path in guard.group(1) and path not in outside,
+                "experiment patch/protocol outside its explicit dispatch guard: " + path)
+    require(workflow.index("wlr-capture-apply.log") < wlr.start() < wlr.end() < workflow.index("meson setup wlr-build"),
+            "wlroots third layer must follow capture before private compile")
+    require(workflow.index("sdr-tear-apply.log") < sway.start() < sway.end() < workflow.index("meson setup sway-build"),
+            "Sway experiment must follow entire normal nine-layer chain before compile")
+    require(workflow.index("meson compile -C sway-build") < finish.start() < finish.end()
+            < workflow.index("meson install -C sway-build"),
+            "experiment must finish after compile and before any Sway install/package")
+    for text in ("wayland-scanner server-header", "wayland-scanner private-code",
+                 "tools/test_odin3_underscan_scene.py", "tools/test_odin3_underscan_owner.py",
+                 "tools/test_odin3_underscan_input.py"):
+        require(text in sway.group(1) and text not in outside,
+                "experimental validation must remain dispatch-only: " + text)
+    require("exit 0" in finish.group(1) and "INPUT_NOT_INTEGRATED" in finish.group(1),
+            "no experimental Sway install/packaging or claim of integrated input")
+    upload = "      - uses: actions/upload-artifact@v7\n"
+    require(workflow.count(upload) == 2 and workflow.count(upload + "        if: " + skip + "\n") == 2,
+            "all artifact uploads must explicitly exclude the experiment")
+    variants = "      - name: Compare independent touch and composition changes against the rotation build\n"
+    require(workflow.count(variants + "        if: " + skip + "\n") == 1,
+            "normal variant/package path must never run in experiment")
+
+
 def patch_bytes(name):
     return (PACK / f"wlroots-0.20.2-{name}.patch").read_bytes()
 
@@ -213,7 +268,22 @@ class UnderscanPatchTests(unittest.TestCase):
         self.assertIn("odin_rotation",self.scene)
         workflow=(ROOT/".github/workflows/odin3-rotation.yml").read_text(encoding="utf-8")
         self.assertIn(WLR_HASH,workflow)
-        self.assertNotIn("wlroots-0.20.2-underscan.patch",workflow)
+        require_underscan_workflow_isolated(workflow)
+        for old,new in (
+            ("default: false", "default: true"),
+            ("github.event_name == 'workflow_dispatch' && inputs.underscan_compile == true",
+             "inputs.underscan_compile == true"),
+            ('if [[ "$UNDERSCAN_COMPILE" == "true" ]]; then',
+             'if [[ "$UNDERSCAN_COMPILE" == "false" ]]; then'),
+            ("      - uses: actions/upload-artifact@v7\n        if:",
+             "      - uses: actions/upload-artifact@v7\n        # if:"),
+            ("            exit 0\n          fi\n          meson install -C sway-build",
+             "          fi\n          meson install -C sway-build"),
+        ):
+            mutated=workflow.replace(old,new,1)
+            self.assertNotEqual(mutated,workflow)
+            with self.assertRaises(ValueError):
+                require_underscan_workflow_isolated(mutated)
 
     def test_wrong_order_and_wrong_context_rejected(self):
         for bad in (("underscan","rotation","game-capture"),
