@@ -1823,7 +1823,10 @@ fn qam_invite_at(state: &client::State, login: GroupInviteLogin, target: ChatTar
             || (guard.last_online == Some(tail) && guard.session_scope != Some(
                 super::chat_history::reader_scope(login.owner, login.login, login.epoch, target))))
     { return None; }
-    let identity = Id::unique(("qam-incoming-invite", login, target, card));
+    // QAM opens the already managed chat, not the presence-gated action in
+    // it. Keep the row identity stable if the same friend changes lobbies.
+    // The tail ID still distinguishes two invitations within the same second.
+    let identity = Id::unique(("qam-incoming-invite", login, tail));
     Some(QamIncomingInvite { target, identity, time: card.time, from: card.from, app: card.app })
 }
 
@@ -2703,6 +2706,51 @@ mod tests {
         state.chats.get_or_default(2)[0].text = "steam://run/42//fake".into();
         assert!(qam_invite_at(&state, login, ChatTarget::Friend(2), 9, &guard).is_none());
         assert_eq!(qam_invite_notice(&state, &n, &[]), QamInviteNotice::Uncertain);
+    }
+
+    #[test]
+    fn m25l_qam_invite_identity_follows_the_received_event_not_friend_presence() {
+        let (mut state, login, _) = group_ticket_fixture();
+        let target = ChatTarget::Friend(2);
+        state.friends.insert(2, Relationship::Friend);
+        state.personas.insert(2, model::Persona {
+            steam_id: 2, game_app_id: Some(42), lobby: Some(5),
+            state: PersonaState::Online, ..Default::default()
+        });
+        let invite = |time, lobby| model::ChatMessage {
+            friend: 2, from: 2, time, text: String::new(),
+            invite: Some(GameInvite { app_id: 42, connect: format!("+connect_lobby {lobby}") }),
+            group_invite: None, media: vec![],
+        };
+        let notice = |id, time, read| model::Notification {
+            id, time, read, kind: 13, from: Some(2), ..Default::default()
+        };
+        let first_notice = notice(11, 100, false);
+        state.chats.get_or_default(2).push(invite(100, 5));
+        let guard = InviteGuard::default();
+        let first = qam_invite_at(&state, login, target, 100, &guard).unwrap();
+        assert!(latest_at(&state, target, Some(100)).unwrap().friend);
+
+        state.personas.get_mut(&2).unwrap().lobby = Some(6);
+        assert!(!latest_at(&state, target, Some(100)).unwrap().friend);
+        assert_eq!(qam_invite_at(&state, login, target, 100, &guard), Some(first));
+        let mut readback = first_notice.clone();
+        readback.read = true;
+        assert_eq!(qam_invite_notice(&state, &readback, &[first]), QamInviteNotice::Card(first));
+
+        state.chats.get_or_default(2).push(invite(100, 6));
+        let same_second = qam_invite_at(&state, login, target, 100, &guard).unwrap();
+        assert_ne!(same_second.identity, first.identity);
+        assert_eq!(qam_invite_notice(&state, &readback, &[same_second]), QamInviteNotice::Uncertain);
+
+        state.chats.get_or_default(2).push(invite(101, 6));
+        let newer = qam_invite_at(&state, login, target, 101, &guard).unwrap();
+        let newer_notice = notice(12, 101, false);
+        assert_ne!(newer.identity, same_second.identity);
+        assert_eq!(qam_invite_notice(&state, &readback, &[newer]), QamInviteNotice::Uncertain);
+        assert_eq!(qam_invite_notice(&state, &newer_notice, &[newer]), QamInviteNotice::Card(newer));
+        assert!(qam_invite_at(&state, login, target, 102 + INVITE_MAX_AGE_SECS, &guard).is_none());
+        assert_eq!(qam_invite_notice(&state, &newer_notice, &[]), QamInviteNotice::Uncertain);
     }
 
     #[test]

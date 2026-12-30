@@ -305,6 +305,8 @@ struct ActiveView {
     gyro_document: Option<ResolvedGyroViewDocument>,
     gyro_cfg: Result<Option<SavedGyroViewConfig>, ()>,
     selection: ViewSelection,
+    // Navigation memory for this read-only visit, never a saved/runtime set.
+    gamepad_group: usize,
     // None is the existing already-resolved/test-only entry.
     read: Option<ReadState>,
     opened_at: Instant,
@@ -314,6 +316,23 @@ struct ActiveView {
 }
 
 impl ActiveView {
+    fn surface_selection(&self, surface: ViewSurface) -> ViewSelection {
+        let mut selection = ViewSelection { surface, group: 0 };
+        if surface == ViewSurface::Gamepad && self.gamepad_group < self.snapshot.group_count(selection) {
+            selection.group = self.gamepad_group;
+        }
+        selection
+    }
+
+    fn retain_gamepad_group(&mut self, snapshot: &ViewLayoutSnapshot) {
+        let stored = ViewSelection { surface: ViewSurface::Gamepad, group: self.gamepad_group };
+        if self.gamepad_group >= snapshot.group_count(stored)
+            || !self.snapshot.same_selected_group(snapshot, stored)
+        {
+            self.gamepad_group = 0;
+        }
+    }
+
     fn check_devices(&mut self, observed: &ViewDevices) -> DeviceWitness {
         let empty = self.read == Some(ReadState::Missing) && self.choice == BindingChoice::Auto
             && self.gyro_document.is_none() && !matches!(&self.gyro_cfg, Ok(Some(_)))
@@ -504,7 +523,7 @@ fn begin(
     state.active = Some(ActiveView {
         origin, devices:None, requested_endpoint:None, browse_available:false, scope, choice: choice.clone(), title: title.to_owned(), snapshot,
         gyro_document: None, gyro_cfg: Err(()),
-        selection: ViewSelection::default(), read: None, opened_at: Instant::now(),
+        selection: ViewSelection::default(), gamepad_group: 0, read: None, opened_at: Instant::now(),
         phase_frame: ctx.cumulative_frame_nr(), context: ctx.clone(), old_scroll,
     });
     state.generation = generation;
@@ -618,6 +637,9 @@ fn select_view(bp: &mut BigPicture, selection: ViewSelection, focus: Id) -> bool
         return false;
     }
     view.selection = selection;
+    if selection.surface == ViewSurface::Gamepad {
+        view.gamepad_group = selection.group;
+    }
     // A group/surface change can happen in capture() before rendering. A
     // pointer release over the old page must not activate its new controls.
     view.phase_frame = view.context.cumulative_frame_nr();
@@ -625,6 +647,9 @@ fn select_view(bp: &mut BigPicture, selection: ViewSelection, focus: Id) -> bool
     let scroll = bp.scroller("page");
     scroll.pos = 0.0;
     scroll.target = 0.0;
+    bp.settings.layout_view.browse_pending = None;
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
     bp.focus.current = Some(focus);
     bp.focus.by_pointer = false;
     true
@@ -642,7 +667,7 @@ fn view_navigation(view: &ActiveView, f6: bool, f7: bool, lb: bool, rb: bool) ->
     }
     let surface = if right { ViewSurface::Gamepad } else { ViewSurface::Desktop };
     if view.selection.surface == surface { return None; }
-    Some((ViewSelection { surface, group: 0 }, view.scope.surface_id(surface)))
+    Some((view.surface_selection(surface), view.scope.surface_id(surface)))
 }
 
 /// Isolate the entire normalized input batch before ordinary Controller page
@@ -927,6 +952,7 @@ fn publish_read(state: &mut ViewState, key: &ReadKey, payload: ReadPayload, ctx:
         i18n::language().code(),
     ) else { view.read = Some(ReadState::Failed); return false; };
     let same_group = view.snapshot.same_selected_group(&snapshot,view.selection);
+    view.retain_gamepad_group(&snapshot);
     view.snapshot = snapshot;
     view.gyro_document = (status==ReadState::Ready).then(||document.as_ref().map(ResolvedGyroViewDocument::new)).flatten();
     view.gyro_cfg = if matches!(status, ReadState::Ready | ReadState::Missing) { payload.gyro_cfg } else { Err(()) };
@@ -1153,7 +1179,7 @@ fn draw_active_with(
             bp.settings.layout_view.browse_pending=Some((read_key,selection,ui.ctx().cumulative_frame_nr()));
         }
         Some(ViewLayoutIntent::SelectSurface(surface)) => {
-            select_view(bp, ViewSelection { surface, group: 0 }, scope.surface_id(surface));
+            select_view(bp, view.surface_selection(surface), scope.surface_id(surface));
         }
         Some(ViewLayoutIntent::SelectGroup(group, next)) => {
             select_view(bp, ViewSelection { group, ..selection }, scope.group_button(next));
@@ -1566,6 +1592,49 @@ mod tests {
         assert_eq!(state.assets.as_ref().unwrap().document.as_ref().unwrap().write(), original_doc);
         assert_eq!(state.assets.as_ref().unwrap().cfg.as_ref(), Some(&live_config));
         assert_eq!(bp.page(), Page::Controller(42));
+    }
+
+    #[test]
+    fn m25l_surface_round_trip_preserves_only_the_same_gamepad_action_set() {
+        let ctx = Context::default();
+        let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+        let choice = BindingChoice::Auto;
+        let doc = LayoutDocument::parse(r#""controller_mappings" {
+            "controller_type" "controller_xboxone"
+            "preset" { "id" "0" "name" "First" }
+            "preset" { "id" "1" "name" "Long non-default action-set alias" }
+        }"#).unwrap();
+        let replacement = LayoutDocument::parse(r#""controller_mappings" {
+            "controller_type" "controller_xboxone"
+            "preset" { "id" "0" "name" "First" }
+            "preset" { "id" "1" "name" "Different preset at the same index" }
+        }"#).unwrap();
+        ctx.run_ui(RawInput::default(), |ui| {
+            assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", Some(&doc)));
+            let navigate = |bp: &BigPicture, keys: [bool; 4]| {
+                let view = bp.settings.layout_view.active.as_ref().unwrap();
+                view_navigation(view, keys[0], keys[1], keys[2], keys[3]).unwrap()
+            };
+            let (group, focus) = navigate(&bp, [false, false, false, true]);
+            assert_eq!(group.group, 1);
+            assert!(select_view(&mut bp, group, focus));
+            let (desktop, focus) = navigate(&bp, [true, false, false, false]);
+            assert_eq!((desktop.surface, desktop.group), (ViewSurface::Desktop, 0));
+            assert!(select_view(&mut bp, desktop, focus));
+            let (restored, focus) = navigate(&bp, [false, true, false, false]);
+            assert_eq!(restored, group);
+            assert!(select_view(&mut bp, restored, focus));
+            let (desktop, focus) = navigate(&bp, [true, false, false, false]);
+            assert!(select_view(&mut bp, desktop, focus));
+            let view = bp.settings.layout_view.active.as_mut().unwrap();
+            let changed = ViewLayoutSnapshot::from_resolved_snapshot(
+                view.scope, "Fixture", &choice, Some(&replacement), None, None, None,
+                i18n::language().code(),
+            ).unwrap();
+            view.retain_gamepad_group(&changed);
+            view.snapshot = changed;
+            assert_eq!(view.surface_selection(ViewSurface::Gamepad).group, 0);
+        }).textures_delta.clear();
     }
 
     #[test]

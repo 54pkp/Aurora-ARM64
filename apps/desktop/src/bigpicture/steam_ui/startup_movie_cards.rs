@@ -181,23 +181,46 @@ impl Layout {
             ctx.include_bytes(ui::brand::LOGO_URI, ui::brand::LOGO_SVG);
         }
         paint_thumbnail(&art_p, art, g.scale, card, inventory, |uri| {
-            match ctx.try_load_texture(uri, egui::TextureOptions::LINEAR, Default::default()) {
-                Ok(egui::load::TexturePoll::Ready { texture }) => Some(texture),
-                _ => None,
-            }
+            Thumbnail::from_poll(ctx.try_load_texture(
+                uri, egui::TextureOptions::LINEAR, Default::default(),
+            ))
         });
     }
 }
 
-/// A paint-only thumbnail. Fixed geometry and an honest fallback apply even
-/// if no loader is present, a loader is pending or its bytes fail to decode.
+#[derive(Clone, Copy)]
+enum Thumbnail {
+    Pending,
+    Ready(egui::load::SizedTexture),
+    Missing,
+}
+
+impl Thumbnail {
+    fn from_poll(poll: egui::load::TextureLoadResult) -> Self {
+        match poll {
+            Ok(egui::load::TexturePoll::Ready { texture }) => Self::Ready(texture),
+            Ok(egui::load::TexturePoll::Pending { .. }) => Self::Pending,
+            Err(_) => Self::Missing,
+        }
+    }
+
+    fn texture(self) -> Option<egui::load::SizedTexture> {
+        match self {
+            Self::Ready(texture) => Some(texture),
+            _ => None,
+        }
+    }
+}
+
+/// Only the admitted local URI is polled. The existing cache owns retry timing
+/// and repaint; never bypass its backoff or borrow a prior row's texture.
 fn paint_thumbnail(
     p: &Painter,
     art: Rect,
     scale: f32,
     card: MovieCard,
     inventory: Option<&[model::ProfileItemChoice]>,
-    mut load: impl FnMut(&str) -> Option<egui::load::SizedTexture>,
+    mut load: impl FnMut(&str) -> Thumbnail,
 ) {
     if card == MovieCard::Default {
         // A still of our own visual language: the same bundled mark and
@@ -207,7 +230,7 @@ fn paint_thumbnail(
             p, art.center(), art.width() * 0.61, Color32::from_rgb(43, 84, 116),
         );
         let mark = Rect::from_center_size(art.center(), Vec2::splat(art.height() * 0.62));
-        if !paint_fitted(p, mark, load(ui::brand::LOGO_URI)) {
+        if !paint_fitted(p, mark, load(ui::brand::LOGO_URI).texture()) {
             // The bundled texture is optional on surfaces without a decoder.
             p.text(art.center(), Align2::CENTER_CENTER, "Aurora",
                 ui::widgets::font((14.0 * scale).min(art.width() * 0.23)),
@@ -219,9 +242,18 @@ fn paint_thumbnail(
     p.rect_filled(art, 0, Color32::from_rgb(16, 18, 22));
     // Recheck the current owned inventory on every paint. Never fall back to
     // another item's image, a movie URL, or the built-in Default thumbnail.
-    if !paint_fitted(p, art, card.art(inventory).and_then(|uri| load(&uri))) {
+    let thumbnail = card.art(inventory).map_or(Thumbnail::Missing, |uri| load(&uri));
+    let dim = Color32::from_rgb(139, 146, 154);
+    if matches!(thumbnail, Thumbnail::Pending) {
+        // A static waiting mark also honors reduced motion. No old frame,
+        // animated spinner or texture is substituted before a current receipt.
+        let radius = (1.5 * scale).min(art.height() * 0.08);
+        for dx in [-4.0 * radius, 0.0, 4.0 * radius] {
+            p.circle_filled(art.center() + vec2(dx, 0.0), radius, dim);
+        }
+    } else if !paint_fitted(p, art, thumbnail.texture()) {
         p.text(art.center(), Align2::CENTER_CENTER, icons::IMAGE,
-            ui::widgets::font(23.0 * scale), Color32::from_rgb(139, 146, 154));
+            ui::widgets::font(23.0 * scale), dim);
     }
 }
 
@@ -252,9 +284,13 @@ mod tests {
             Pos2::ZERO, vec2(280.0, 140.0)));
         let logo = TextureId::User(11);
         let poster = TextureId::User(12);
-        let ready = |id, size| Some(SizedTexture { id, size });
+        let other_poster = TextureId::User(13);
+        let ready = |id, size| Thumbnail::from_poll(Ok(egui::load::TexturePoll::Ready {
+            texture: SizedTexture { id, size },
+        }));
+        let pending = Thumbnail::from_poll(Ok(egui::load::TexturePoll::Pending { size: None }));
         let frame = |card, inventory: Option<&[model::ProfileItemChoice]>,
-                     expected_uri: Option<&str>, response: Option<SizedTexture>,
+                     expected_uri: Option<&str>, response: Thumbnail,
                      expected_texture: Option<TextureId>, has_brand: bool| {
             let mut requested = false;
             let mut out = ctx.run_ui(RawInput::default(), |screen| {
@@ -270,10 +306,12 @@ mod tests {
             assert_eq!(requested, expected_uri.is_some());
             let mut painted = Vec::new();
             let mut bg = None;
+            let mut pending_dots = 0;
             for clipped in out.shapes {
                 match clipped.shape {
                     Shape::Rect(r) if r.rect == art => bg = Some(r.fill),
-                    Shape::Mesh(m) if [logo, poster].contains(&m.texture_id) => {
+                    Shape::Circle(c) if art.contains(c.center) => pending_dots += 1,
+                    Shape::Mesh(m) if [logo, poster, other_poster].contains(&m.texture_id) => {
                         assert_eq!(clipped.clip_rect, art);
                         assert!(m.vertices.iter().all(|v| art.expand(0.01).contains(v.pos)));
                         painted.push(m.texture_id);
@@ -282,21 +320,38 @@ mod tests {
                 }
             }
             assert_eq!(painted, expected_texture.into_iter().collect::<Vec<_>>());
+            if !has_brand {
+                assert_eq!(pending_dots, if matches!(response, Thumbnail::Pending) { 3 } else { 0 });
+            }
             assert_eq!(bg, Some(if has_brand { Color32::from_rgb(19, 26, 37) }
                 else { Color32::from_rgb(16, 18, 22) }));
         };
 
         // Default artwork is wholly local with or without an SVG decoder.
-        frame(MovieCard::Default, Some(&inventory), Some(ui::brand::LOGO_URI), None, None, true);
+        frame(MovieCard::Default, Some(&inventory), Some(ui::brand::LOGO_URI), Thumbnail::Missing, None, true);
         frame(MovieCard::Default, None, Some(ui::brand::LOGO_URI),
             ready(logo, vec2(64.0, 64.0)), Some(logo), true);
         // A real current receipt may show only its own locally cached still.
         frame(MovieCard::Owned(7), Some(&inventory), Some(&cached),
             ready(poster, vec2(640.0, 360.0)), Some(poster), false);
-        frame(MovieCard::Owned(7), Some(&inventory), Some(&cached), None, None, false);
+        frame(MovieCard::Owned(7), Some(&inventory), Some(&cached), Thumbnail::Missing, None, false);
+        frame(MovieCard::Owned(7), Some(&inventory), Some(&cached), pending, None, false);
+        // Once local retry delivers valid art, only the matching receipt paints.
+        frame(MovieCard::Owned(7), Some(&inventory), Some(&cached),
+            ready(poster, vec2(640.0, 360.0)), Some(poster), false);
         frame(MovieCard::Owned(7), Some(&inventory), Some(&cached),
             ready(poster, vec2(f32::NAN, 360.0)), None, false);
-        frame(MovieCard::Owned(7), Some(&[]), None, None, None, false);
+        frame(MovieCard::Owned(7), Some(&[]), None, Thumbnail::Missing, None, false);
+
+        // Selecting another owned card must not borrow the old still while
+        // its own cache entry is pending, even at the same screen geometry.
+        let switched = [model::ProfileItemChoice { id: 8, app_id: 42,
+            image: "items/42/other.png".into(), ..Default::default() }];
+        let other_cached = MovieCard::Owned(8).art(Some(&switched)).unwrap();
+        assert_ne!(other_cached, cached);
+        frame(MovieCard::Owned(8), Some(&switched), Some(&other_cached), pending, None, false);
+        frame(MovieCard::Owned(8), Some(&switched), Some(&other_cached),
+            ready(other_poster, vec2(640.0, 360.0)), Some(other_poster), false);
     }
 
     #[test]

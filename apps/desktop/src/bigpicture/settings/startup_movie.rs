@@ -132,19 +132,22 @@ struct OwnedRow {
     id: u64,
     name: String,
     playable: Option<MovieIdentity>,
-    // Changing the exact admitted thumbnail also retires prior row geometry.
+    // The selection card keeps the exact admitted art witness; the separate
+    // text-only preview control does not use the thumbnail.
     thumbnail: Option<String>,
 }
 
 impl OwnedRow {
     fn key(&self, scope: Scope, verb: &str) -> String {
-        // Restore focus to the exact same card after the cover. A refresh of
-        // another entry may shift rows but must not move this focus by index.
-        // A replaced/missing resource, thumbnail, or view still retires the ID.
-        scope.key(
-            Id::new(("startup-movie-row", self)),
-            &format!("{verb}-{}", self.id),
-        )
+        // The cover returns to the text-only Preview control, not the selection
+        // card's art. A poster refresh must not lose the exact movie's opener.
+        // A changed title, playable resource, owner or visit still retires it.
+        let witness = if verb == "preview" {
+            Id::new(("startup-movie-preview-row", self.id, &self.name, &self.playable))
+        } else {
+            Id::new(("startup-movie-row", self))
+        };
+        scope.key(witness, &format!("{verb}-{}", self.id))
     }
 }
 
@@ -478,6 +481,10 @@ fn reset_load_if_logged_out(f: &Frame<'_>) {
     }
 }
 
+fn reduced_motion_preview_note() -> String {
+    format!("{} · {}: {}", t!("Off"), t!("Reduce Motion"), t!("On"))
+}
+
 fn append_movie_cards(
     out: &mut Vec<Row>, scope: Scope, stamp: Id, observed: Selection, current: Selection,
     catalog: &Catalog,
@@ -517,9 +524,12 @@ fn append_movie_cards(
                         }
                         // These states prohibit playback at the root. Give feedback
                         // instead of queuing a ticket that will be silently retired.
-                        if crate::bigpicture::paint::is_reduced_motion_ctx(ctx)
-                            || f.app.state.playing.is_some() || f.app.state.launching.is_some()
-                        {
+                        if crate::bigpicture::paint::is_reduced_motion_ctx(ctx) {
+                            f.actions.push(Action::Toast(format!("{}: {}",
+                                t!("Preview startup movie"), reduced_motion_preview_note())));
+                            return;
+                        }
+                        if f.app.state.playing.is_some() || f.app.state.launching.is_some() {
                             f.actions.push(Action::Toast(t!("Could not play startup movie.").to_owned()));
                             return;
                         }
@@ -831,6 +841,9 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
         ));
     }
 
+    if ready && crate::bigpicture::paint::is_reduced_motion_ctx(ctx) {
+        out.push(info(t!("Preview startup movie"), reduced_motion_preview_note()));
+    }
     append_movie_cards(&mut out, scope, stamp, observed, current, &catalog);
     if catalog.needs_available_refresh(observed,scope.owner) {
         // A received inventory can still lack a currently verified resource.
@@ -1160,6 +1173,44 @@ mod tests {
         assert_ne!(replaced[3].0, before[1].0);
         assert_eq!(&replaced[..2], &shifted[..2]);
         assert_ne!(rows(&original, Scope { visit: 6, ..scope }, saved)[1].0, before[1].0);
+    }
+
+    #[test]
+    fn w52_startup_poster_refresh_keeps_only_the_exact_preview_opener() {
+        let scope = Scope { owner: 11, epoch: 1, visit: 5, since: 0 };
+        let saved = Selection { owner: 11, id: 9, ..Selection::default() };
+        let keys = |catalog: &Catalog, scope| {
+            let mut rows = Vec::new();
+            append_movie_cards(&mut rows, scope, catalog.stamp(), saved,
+                saved.effective(scope.owner, catalog), catalog);
+            rows.into_iter().map(|row| match row {
+                Row::Button { key, .. } => {
+                    Id::unique(("bp-set-row", APPEARANCE, key.as_str()))
+                }
+                _ => panic!("unexpected movie row"),
+            }).collect::<Vec<_>>()
+        };
+        let original = synthetic_catalog();
+        let before = keys(&original, scope);
+        let mut refreshed = original.clone();
+        refreshed.rows[0].thumbnail = Some("new local poster witness".into());
+        assert_ne!(original.stamp(), refreshed.stamp());
+        let after = keys(&refreshed, scope);
+        assert_ne!(after[0], before[0], "selection keeps the art witness");
+        assert_eq!(after[1], before[1], "the cover restores the same semantic opener");
+
+        let mut other = refreshed.rows[0].clone();
+        other.id = 7;
+        other.playable.as_mut().unwrap().id = 7;
+        refreshed.rows.insert(0, other);
+        let shifted = keys(&refreshed, scope);
+        assert_eq!(shifted[3], before[1]);
+        assert_ne!(shifted[1], before[1], "never restore by row index");
+        assert_ne!(keys(&refreshed, Scope { visit: 6, ..scope })[3], before[1]);
+        refreshed.rows[1].playable.as_mut().unwrap().url = "replacement fixture".into();
+        assert_ne!(keys(&refreshed, scope)[3], before[1], "same item ID, replaced video");
+        refreshed.rows[1].playable = None;
+        assert!(!keys(&refreshed, scope).contains(&before[1]));
     }
 
     #[test]

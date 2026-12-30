@@ -1574,6 +1574,9 @@ pub struct BigPicture {
     // An actual page-local F-key edge, not a connected keyboard or mouse move.
     gap6_keyboard_active: bool,
     support_pending: Option<((SteamId, Option<AppId>), u64)>,
+    // Pure local detail Back ownership: scope, page visit, close requested.
+    // Deliberately separate from external support consent.
+    support_local_detail_back: Option<((SteamId, Option<AppId>), u64, bool)>,
     pub(crate) store_handoff: Option<(StoreHandoff, u64)>,
     store_shelf_live: Option<u64>,
     store_review_origin: Option<screens::StoreReviewOrigin>,
@@ -1993,6 +1996,7 @@ impl BigPicture {
         self.qam_voice_return = None;
         self.close_m3_overlays();
         self.support_pending = None;
+        self.support_local_detail_back = None;
         self.store_handoff = None;
         self.root_glass_switch = (self.menu.is_some() && self.quick_access.is_none())
             .then_some((menu::DrawerEdge::Left, menu::DrawerEdge::Right));
@@ -2016,6 +2020,7 @@ impl BigPicture {
         self.qam_voice_return = None;
         self.close_m3_overlays();
         self.support_pending = None;
+        self.support_local_detail_back = None;
         self.store_handoff = None;
         self.root_glass_switch = (self.quick_access.is_some() && self.menu.is_none())
             .then_some((menu::DrawerEdge::Right, menu::DrawerEdge::Left));
@@ -2030,6 +2035,7 @@ impl BigPicture {
         self.menu = None;
         self.quick_access = None;
         self.support_pending = None;
+        self.support_local_detail_back = None;
         self.store_handoff = None;
         self.chat_emoticon_picker = false;
         self.osk.reset_focus();
@@ -2062,6 +2068,7 @@ impl BigPicture {
         self.menu = None;
         self.quick_access = None;
         self.support_pending = None;
+        self.support_local_detail_back = None;
         self.store_handoff = None;
         self.chat_emoticon_picker = false;
         self.osk.reset_focus();
@@ -2411,6 +2418,7 @@ impl BigPicture {
             if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
                 | client::Event::LoginFailed(_) | client::Event::LoginCancelled) {
                 // Includes a relogin to the same owner; no old capability survives.
+                self.support_local_detail_back = None;
                 self.retire_pin_session();
                 if matches!(event, client::Event::LoggedIn { .. }) {
                     self.enforce_pin_on_login(pin_modal::current_unix_secs());
@@ -2530,6 +2538,7 @@ impl BigPicture {
         self.qam_audio_return = None;
         self.truncate_pages(0);
         self.support_pending = None;
+        self.support_local_detail_back = None;
         self.store_handoff = None;
         self.market_requested = None;
         self.tab = Tab::Home;
@@ -3092,6 +3101,7 @@ impl BigPicture {
             self.settings.layout = Default::default();
         }
         self.support_pending = None;
+        self.support_local_detail_back = None;
         self.store_handoff = None;
         #[cfg(target_os = "linux")]
         { self.media = Default::default(); }
@@ -3977,6 +3987,7 @@ impl BigPicture {
         self.chat_emoticon_picker = false;
         self.library_search_open = false;
         self.support_pending = None;
+        self.support_local_detail_back = None;
         self.store_handoff = None;
         self.store_shot_view = None;
         self.shot_since = (now, 0.0);
@@ -4424,6 +4435,21 @@ impl BigPicture {
             return;
         }
         if self.support_pending.take().is_some() && matches!(self.page(), Page::Support(..)) {
+            return;
+        }
+        if let Some((scope, visit, _)) = self.support_local_detail_back.take()
+            && self.page() == Page::Support(scope.0, scope.1)
+            && self.page_focus_epoch == visit
+            && !self.launch_dialog
+            && self.menu.is_none()
+            && self.quick_access.is_none()
+        {
+            // The page rechecks the current receipt, retires the detail and
+            // restores the parent on paint. A second queued B cannot pop it
+            // before that paint or re-open/confirm any underlying action.
+            self.support_local_detail_back = Some((scope, visit, true));
+            self.focus.take_press();
+            self.focus.suppress_drawer_pointer();
             return;
         }
         if self.store_handoff.take().is_some()
@@ -5385,6 +5411,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         bp.pointer_hint = None;
         bp.queued.clear();
         bp.support_pending = None;
+        bp.support_local_detail_back = None;
         bp.store_handoff = None;
     }
     bp.chat_input_blocked = !focused;
