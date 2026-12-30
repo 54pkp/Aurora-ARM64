@@ -643,11 +643,10 @@ impl Catalog {
                 value.push('\n');
                 value.push_str(&t!("Copies not in use by other family members: {available} of {total}",
                     available = n.saturating_sub(pool.in_use_by_others()), total = n));
-                // Free capacity in a different owner's copy does not free
-                // the viewer's required copy or authorize a substitution.
-                if n > pool.in_use_by_others()
-                    && viewer(state).is_some_and(|me| pool.reported_holder(me).is_some())
-                {
+                // The viewer's copy can be proven occupied either by an exact
+                // holder or by a full pool, without attributing a player in
+                // the latter case. Spare copies never free the required one.
+                if viewer(state).is_some_and(|me| pool.copy_use(me) == CopyUse::InUse) {
                     value.push('\n');
                     value.push_str(t!("Your copy is in use"));
                 }
@@ -851,6 +850,23 @@ mod tests {
         assert!(busy.contains("1 of 2") && busy.contains("Your copy is in use"));
         apply(&mut page, &mut state, report(72, vec![]), None, now);
         assert_eq!(read(&mut page, &state), busy);
+        let mut full_fixture = fixture("Shared fixture", 7);
+        full_fixture.family.as_mut().unwrap().members.push(FamilyMember {
+            steam_id: 10, role: FamilyRole::Child, ..Default::default()
+        });
+        apply(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(full_fixture) }, Some(now), now);
+        apply(&mut page, &mut state, report(71, vec![
+            model::FamilyPlayingMember { owner: 0, ..personal },
+            model::FamilyPlayingMember { member: 10, owner: 0 },
+        ]), None, now);
+        let full = read(&mut page, &state);
+        assert!(full.contains("0 of 2") && full.contains("Your copy is in use"));
+        apply(&mut page, &mut state, report(71, vec![
+            model::FamilyPlayingMember { owner: 0, ..personal },
+        ]), None, now);
+        let ambiguous = read(&mut page, &state);
+        assert!(ambiguous.contains("1 of 2") && ambiguous.contains("Copy use not verified"));
+        assert!(!ambiguous.contains("Your copy is in use"));
         apply(&mut page, &mut state, report(71, vec![personal, personal]), None, now);
         let unknown = read(&mut page, &state);
         assert!(unknown.contains("Copy use not verified") && !unknown.contains("Your copy is in use"));
