@@ -2651,6 +2651,7 @@ impl NativeReplayView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ScreenshotNoticeReceipt {
     Ticket(std::num::NonZeroU64),
+    FailedTicket(std::num::NonZeroU64),
     AdmittedNamed,
     Anonymous,
 }
@@ -2676,11 +2677,41 @@ impl ScreenshotNoticeScope {
     }
 }
 
+// Unlike a saved receipt, an error has no post-game gallery lease. Bind it
+// to the producer's exact session and physical ticket, then retire it before
+// either surface reads the queue. Never recover a launch from an AppID alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScreenshotFailureScope {
+    id: crate::overlay::shot_route::Identity,
+    serial: std::num::NonZeroU64,
+    launch: std::time::Instant,
+}
+
+impl ScreenshotFailureScope {
+    pub(crate) fn from_ticket(id: crate::overlay::shot_route::Identity, serial: u64, launch: std::time::Instant,
+        state: &client::State, game: Option<(model::AppId, std::time::Instant)>, epochs: (u64,u64),
+    ) -> Option<Self> {
+        let proof = Self { id, serial: std::num::NonZeroU64::new(serial)?, launch };
+        proof.remains_current(state, game, epochs).then_some(proof)
+    }
+
+    fn remains_current(self, state: &client::State, game: Option<(model::AppId, std::time::Instant)>,
+        epochs: (u64,u64)) -> bool {
+        let id = self.id;
+        notification_owner(state) == Some(id.owner) && id.app != 0 && id.login != 0
+            && id.revision != 0 && id.game_instance != 0
+            && state.launch_epoch == id.login && epochs == (id.login_generation,id.game_instance)
+            && state.launching.is_none() && state.playing == Some(id.app)
+            && state.playing_revision == id.revision && game == Some((id.app,self.launch))
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ToastKind {
     Feedback,
     Screenshot { saved: bool },
     ScopedScreenshotSaved(ScreenshotNoticeScope),
+    ScopedScreenshotFailed(ScreenshotFailureScope),
     ReplayFeedback(ReplayFeedbackKey),
     Voice(crate::bigpicture::steam_ui::VoiceNoticeKey),
     DownloadComplete,
@@ -2848,7 +2879,7 @@ impl PopupPolicy {
         match kind {
             ToastKind::Screenshot { saved: true } | ToastKind::ScopedScreenshotSaved(_) => self.screenshots,
             ToastKind::ReplayFeedback(_) => self.replay.popup,
-            ToastKind::Screenshot { saved: false } | ToastKind::Feedback => true,
+            ToastKind::Screenshot { saved: false } | ToastKind::ScopedScreenshotFailed(_) | ToastKind::Feedback => true,
             ToastKind::Voice(_)=>self.chat,
             ToastKind::DownloadComplete => self.download_complete,
             ToastKind::Chat | ToastKind::DirectChat(_) => self.chat,
@@ -2866,7 +2897,7 @@ impl PopupPolicy {
             ToastKind::Screenshot { saved } => saved && self.screenshot_sound,
             ToastKind::ScopedScreenshotSaved(_) => self.screenshot_sound,
             ToastKind::ReplayFeedback(_) => self.replay.sound,
-            ToastKind::Feedback | ToastKind::Voice(_) => false,
+            ToastKind::ScopedScreenshotFailed(_) | ToastKind::Feedback | ToastKind::Voice(_) => false,
             ToastKind::DownloadComplete => self.download_sound,
             ToastKind::Chat | ToastKind::DirectChat(_) => self.chat_sound,
             ToastKind::GroupChat(_) => self.room.sound,
@@ -3294,15 +3325,34 @@ impl Toast {
     }
 
     pub(crate) fn is_screenshot(&self) -> bool {
-        matches!(self.kind, ToastKind::Screenshot { .. } | ToastKind::ScopedScreenshotSaved(_))
+        matches!(self.kind, ToastKind::Screenshot { .. } | ToastKind::ScopedScreenshotSaved(_) | ToastKind::ScopedScreenshotFailed(_))
     }
 
     pub(crate) fn is_feedback(&self) -> bool {
         self.is_screenshot() || matches!(self.kind, ToastKind::Feedback | ToastKind::ReplayFeedback(_))
     }
 
+    pub(crate) fn is_scoped_shot_failure(&self) -> bool {
+        matches!(self.kind, ToastKind::ScopedScreenshotFailed(_))
+    }
+
+    pub(crate) fn screenshot_scope_current(&self, state: &client::State,
+        game: Option<(model::AppId, std::time::Instant)>, epochs: (u64,u64)) -> bool {
+        match self.kind {
+            ToastKind::ScopedScreenshotSaved(proof) => proof.remains_current(state, game, epochs.0),
+            ToastKind::ScopedScreenshotFailed(proof) => proof.remains_current(state, game, epochs),
+            _ => true,
+        }
+    }
+
     pub(crate) fn screenshot_feedback_key(&self) -> Option<ScreenshotNoticeScope> {
         match self.kind {
+            // The shared ROOT/HUD coalescer must not merge different failed
+            // physical presses by translated text or extend a replay.
+            ToastKind::ScopedScreenshotFailed(p) => Some(ScreenshotNoticeScope {
+                owner: p.id.owner, app: p.id.app, epoch: p.id.login, login_generation: p.id.login_generation,
+                launch: p.launch, receipt: ScreenshotNoticeReceipt::FailedTicket(p.serial),
+            }),
             ToastKind::ScopedScreenshotSaved(scope)
                 if matches!(scope.receipt, ScreenshotNoticeReceipt::Ticket(_)) => Some(scope),
             _ => None,
@@ -3380,6 +3430,13 @@ impl Toast {
     pub(crate) fn root_shot_for_test(feedback: crate::overlay::RootShotFeedback, lang: i18n::Lang, now: f64) -> Self {
         let (kind,title) = root_shot_terminal_copy(feedback,lang);
         Self::preview(kind,now,false,|| (title.into(),String::new()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scoped_root_shot_for_test(proof: ScreenshotFailureScope,
+        feedback: crate::overlay::RootShotFeedback, lang: i18n::Lang, now: f64) -> Self {
+        let (_,title) = root_shot_terminal_copy(feedback,lang);
+        Self::preview(ToastKind::ScopedScreenshotFailed(proof), now, false, || (title.into(),String::new()))
     }
 
     #[cfg(test)]
@@ -7552,13 +7609,22 @@ impl SteamApp {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub(crate) fn toast_root_shot_feedback(&mut self, now: f64, feedback: crate::overlay::RootShotFeedback) {
-        if !self.screenshot_feedback_allowed() { return; }
+    pub(crate) fn toast_root_shot_feedback(&mut self, now: f64, proof: ScreenshotFailureScope,
+        feedback: crate::overlay::RootShotFeedback) {
+        let (_,title) = root_shot_terminal_copy(feedback,i18n::language());
+        self.toast_scoped_shot_failure(now, proof, title, "");
+    }
+
+    pub(crate) fn toast_scoped_shot_failure(&mut self, now: f64, proof: ScreenshotFailureScope,
+        title: &str, detail: &str) {
+        if !self.screenshot_feedback_allowed()
+            || !proof.remains_current(&self.state, self.overlay.game, self.qam_identity_epochs()) { return; }
         let policy = self.refresh_popups();
-        let (kind,title) = root_shot_terminal_copy(feedback,i18n::language());
-        // All four root outcomes remain non-success notification kinds and
-        // never pass private or raw backend details to either surface.
-        self.deliver_media_feedback(policy,kind,now,title,"");
+        if self.toasts.iter().any(|t| matches!(t.kind, ToastKind::ScopedScreenshotFailed(p) if p == proof)) {
+            return; // One terminal for this ticket; do not extend its original deadline.
+        }
+        let body = if policy.hide_chat_previews { "" } else { detail };
+        self.deliver_media_feedback(policy, ToastKind::ScopedScreenshotFailed(proof), now, title, body);
     }
 
     pub(crate) fn toast_screenshot_result(&mut self, now: f64, saved: bool, detail: &str) {
@@ -7875,7 +7941,7 @@ impl SteamApp {
         let presence = &self.friend_presence;
         let state = &self.state;
         let room_covered = self.group_notification_covered();
-        let (login, _) = self.qam_identity_epochs();
+        let epochs = self.qam_identity_epochs();
         let direct_scope = DirectNoticeScope::current(state, room_covered);
         let account_popup_owner = notification_owner(state).filter(|_| state.online() && !room_covered);
         self.toasts.retain(|toast| match toast.kind {
@@ -7884,8 +7950,7 @@ impl SteamApp {
             ToastKind::GroupChat(notice) => !room_covered && notice.current(state),
             ToastKind::Steam(..) => account_popup_owner.is_some_and(|owner|
                 toast.account_popup.as_ref().is_some_and(|proof| proof.is_current(owner, state.launch_epoch))),
-            ToastKind::ScopedScreenshotSaved(proof) => proof.remains_current(state, game, login),
-            _ => true,
+            _ => toast.screenshot_scope_current(state, game, epochs),
         });
         // Remove already visible details before either renderer reads the queue.
         let newly_private = policy.hide_chat_previews && !self.prefs.hide_chat_previews;
@@ -8801,10 +8866,7 @@ impl SteamApp {
                     {
                         self.launch_popup = None;
                     }
-                    let current = self.overlay.game.map(|(id, _)| id);
-                    let renderer = self.overlay.ingame.as_ref().map(|s| s.conn.app_id);
-                    crate::overlay::retire_game(self, ctx, *app_id);
-                    if crate::overlay::accepts_stop(current, renderer, *app_id) {
+                    if crate::overlay::retire_stopped_game(self, ctx, *app_id) {
                         let permitted = self.prefs.bp_manage_screenshots_after_game && !self.demo
                             && self.state.phase == client::state::Phase::LoggedIn;
                         let show_gallery = self.overlay.finish_game_screenshots(
