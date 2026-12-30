@@ -545,6 +545,15 @@ fn observed_review_rates(
     (label(sample.network_bps), label(sample.disk_bps))
 }
 
+// The modal must use the same phase-owned axes as the visible queue hero.
+fn current_review_metrics(
+    id: AppId, sample: TransferReadback, raw: Option<&DownloadStatus>, state: QueueVisualState,
+    network_rate: Option<&str>, disk_rate: Option<&str>,
+) -> TransferMetrics {
+    let (sample, _) = super::queue_phase_sample(id, sample, raw);
+    reviewed_transfer_metrics_with_units(sample, state, network_rate, disk_rate)
+}
+
 fn reviewed_transfer_metrics_with_units(
     sample: TransferReadback, state: QueueVisualState,
     network_rate: Option<&str>, disk_rate: Option<&str>,
@@ -1295,8 +1304,8 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
     let state = review_visual_state(
         transfer_state_for_app(&f.app.state, review.id, review.target, status), observed,
     );
-    let current_metrics = observed.map(|sample| reviewed_transfer_metrics_with_units(
-        sample, state, network_rate.as_deref(), disk_rate.as_deref(),
+    let current_metrics = observed.map(|sample| current_review_metrics(
+        review.id, sample, status, state, network_rate.as_deref(), disk_rate.as_deref(),
     ));
 
     let key = Id::unique(("bp-download-review", ui.ctx().viewport_id(), review.owner,
@@ -2221,6 +2230,32 @@ mod tests {
         assert_eq!(throttle_rate_text(1024, true), "8.2 Kbps");
         assert_eq!(throttle_rate_text(1024, false), "1 KiB/s");
         assert_eq!(throttle_rate_text(128 * 1024, true), "1.0 Mbps");
+    }
+
+    #[test]
+    fn w52_verify_transition_review_does_not_revive_repair_bytes_on_paused_check() {
+        let mut d = DownloadStatus { app_id: 42, phase: Phase::Downloading,
+            downloaded: 70, download_total: 100, disk_done: 9, disk_total: 40,
+            speed: 10, disk_speed: 2, ..Default::default() };
+        let render = |d: &DownloadStatus, state, rates| {
+            let sampled = client::download::transfer_readback(d, true, None);
+            let sample = qualify_transfer_rates(sampled, rates);
+            current_review_metrics(42, sample, Some(d), state, Some("wire"), Some("disk"))
+        };
+        let wire = render(&d, QueueVisualState::Active, Some((10, 2)));
+        assert!(wire.bytes_line.starts_with(t!("Network")) && wire.rate_eta_line.contains("wire"));
+        d.phase = Phase::Checking;
+        let check = render(&d, QueueVisualState::Active, Some((0, 2)));
+        assert_eq!(check.bytes_line, format!("{} {}", t!("Disk"), ui::bytes(9)));
+        assert!(!check.known_total && !check.rate_eta_line.contains("wire"));
+        d.paused = true;
+        let held = render(&d, QueueVisualState::Paused, Some((10, 2)));
+        assert_eq!(held.bytes_line, check.bytes_line);
+        assert!(held.rate_eta_line.is_empty() && !held.known_total);
+        d.paused = false;
+        let resumed = render(&d, QueueVisualState::Active, None);
+        assert_eq!(resumed.bytes_line, held.bytes_line);
+        assert!(resumed.rate_eta_line.is_empty());
     }
 
     #[test]
