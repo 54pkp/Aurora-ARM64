@@ -1126,7 +1126,7 @@
                 .and_then(|geometry| RecordingPropertyPickerParent::new(geometry, frame,
                     (y - top + 36.0 * s).max(orig_view.height()), orig_view.height(), bp.scroller("page").pos));
             ui.ctx().data_mut(|d| match body_parent {
-                Some(parent) => d.insert_temp(body_layout_key, parent),
+                Some(parent) => { d.insert_temp(body_layout_key, parent); }
                 None => { d.remove::<RecordingPropertyPickerParent>(body_layout_key); }
             });
             if let Some((binding, origin_scroll)) = discard_opening {

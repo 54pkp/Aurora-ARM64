@@ -3410,9 +3410,11 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let cloud_family_clear = true;
     let cloud_offer = (!waiting && !prefix_blocked && !device_denied && !device_blocked && cloud_family_clear)
         .then(|| cloud_failure_offer(app)).flatten();
-    if cloud_offer.is_some() {
-        guidance = Some(cloud_failure_risk().to_owned());
-    }
+    let guidance = if cloud_offer.is_some() {
+        Some(cloud_failure_risk().to_owned())
+    } else {
+        guidance
+    };
     let secondary = if cloud_offer.is_some() { Some(FailureAction::PlayAfterCloudFailure) }
         else if recheckable { Some(FailureAction::RecheckFamily) }
         else if verifyable { Some(FailureAction::Verify) } else { None };
