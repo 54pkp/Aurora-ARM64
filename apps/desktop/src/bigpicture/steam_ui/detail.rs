@@ -7433,7 +7433,7 @@ mod tests {
     #[test]
     fn detail_entry_requires_a_fully_presented_current_row_and_cancel_never_executes() {
         for flags in 0u8..32 {
-            let yes = |n| flags & (1u8 << n) != 0;
+            let yes = |n| flags & (1u8 << n) != 0u8;
             for (previous,now) in [(None,1),(Some(10),10),(Some(10),11),(Some(10),12),(Some(u64::MAX),0)] {
                 assert_eq!(super::entry_row_accepts(previous,now,yes(0),yes(1),yes(2),yes(3),yes(4)),
                     flags == 31 && previous == Some(10) && now == 11);
