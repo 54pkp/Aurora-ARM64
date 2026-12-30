@@ -287,8 +287,8 @@ impl super::Library {
                 .is_some_and(|branch| branch.build_id == build && branch.updated == updated) {
             return false;
         }
-        self.set_game_branch(id, name.to_owned());
-        self.game_manage_snapshot(id).branch == name
+        self.try_set_game_branch(owner, id, previous, name)
+            && self.game_manage_snapshot(id).branch == name
     }
 
     /// Use the existing install-plan admission, not the older void Apply
@@ -1058,5 +1058,81 @@ mod tests {
             ]
         );
         assert!(commands.try_recv().is_err(), "rejected and deferred copies must dispatch zero Install commands");
+    }
+
+    #[test]
+    fn w53_select_public_beta_persists_readback_fails_closed_and_isolates_accounts() {
+        use extensions::Extension;
+        let dir = tempfile::tempdir().unwrap();
+        let theme = ui::Theme::default();
+        let local = local::LocalState::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+
+        let owned = model::OwnedApp {
+            app_id: 42,
+            branches: vec![
+                model::Branch { name: "public".into(), build_id: 100, updated: 10, ..Default::default() },
+                model::Branch { name: "beta".into(), build_id: 101, updated: 20, ..Default::default() },
+            ],
+            depots: vec![model::DepotInfo {
+                id: 11,
+                manifests: vec![("public".into(), 31, 100), ("beta".into(), 32, 120)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let make_state = |steam_id: SteamId, account: &str, epoch: u64| {
+            let mut state = client::State::default();
+            state.apply(&client::Event::LoggedIn { steam_id, account: account.to_owned() });
+            state.apply(&client::Event::LaunchEpoch { owner: steam_id, epoch });
+            state.apply(&client::Event::Link(client::Link::Online));
+            state.held.catalog_ready = true;
+            state.apps = Some(std::collections::BTreeMap::from([(42, owned.clone())]));
+            state
+        };
+
+        let state_a = make_state(7, "alice", 5);
+        let mut lib = super::super::Library::default();
+        lib.set_branch_store_dir(dir.path().to_path_buf());
+        {
+            let mut ctx = extensions::Ctx::new(&state_a, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            lib.on_event(&client::Event::LoggedIn { steam_id: 7, account: "alice".into() }, &mut ctx);
+            assert!(lib.select_public_beta(&ctx, 7, 5, 42, "", "beta", 101, 20));
+            assert_eq!(lib.game_manage_snapshot(42).branch, "beta");
+            // Stale expected previous value fails closed.
+            assert!(!lib.select_public_beta(&ctx, 7, 5, 42, "", "public", 100, 10));
+            assert_eq!(lib.game_manage_snapshot(42).branch, "beta");
+        }
+
+        // Simulated restart without eframe save: fresh Library reads back owner A's persisted choice.
+        let mut restarted = super::super::Library::default();
+        restarted.set_branch_store_dir(dir.path().to_path_buf());
+        {
+            let mut ctx = extensions::Ctx::new(&state_a, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            restarted.on_event(&client::Event::LoggedIn { steam_id: 7, account: "alice".into() }, &mut ctx);
+        }
+        assert_eq!(restarted.game_manage_snapshot(42).branch, "beta");
+
+        // Write failure (target path blocked by a directory) returns false and leaves memory untouched.
+        std::fs::remove_file(dir.path().join("game-branches-7.json")).unwrap();
+        std::fs::create_dir(dir.path().join("game-branches-7.json")).unwrap();
+        {
+            let ctx = extensions::Ctx::new(&state_a, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert!(!restarted.select_public_beta(&ctx, 7, 5, 42, "beta", "public", 100, 10));
+            assert_eq!(restarted.game_manage_snapshot(42).branch, "beta");
+        }
+
+        // Switching to owner B yields zero cross-read from owner A.
+        let state_b = make_state(8, "bob", 6);
+        {
+            let mut ctx = extensions::Ctx::new(&state_b, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            lib.on_event(&client::Event::LoggedIn { steam_id: 8, account: "bob".into() }, &mut ctx);
+            assert_eq!(lib.game_manage_snapshot(42).branch, "");
+            assert!(lib.select_public_beta(&ctx, 8, 6, 42, "", "public", 100, 10));
+            assert_eq!(lib.game_manage_snapshot(42).branch, "public");
+        }
     }
 }

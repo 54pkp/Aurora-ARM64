@@ -914,6 +914,155 @@ impl LaunchOptionsBook {
     }
 }
 
+/// Owner-isolated durable beta-branch preference store. Persists immediately
+/// on selection via expected-value CAS and exact readback so crashes/restarts
+/// never drop choices and account switches never bleed across owners.
+mod game_branch_store {
+    use model::{AppId, SteamId};
+    use serde::{Deserialize, Serialize};
+    use std::collections::BTreeMap;
+    use std::io::{self, Error, ErrorKind, Read, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    const MAX_BYTES: usize = 256 * 1024;
+    static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+    #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Book {
+        owner: SteamId,
+        choices: BTreeMap<AppId, String>,
+    }
+
+    pub(super) fn valid_branch(value: &str) -> bool {
+        value.len() <= 256 && !value.chars().any(|c| c.is_control() || matches!(c, '/' | '\\'))
+    }
+
+    fn store_file(base: &Path, owner: SteamId) -> io::Result<PathBuf> {
+        if owner == 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        match std::fs::symlink_metadata(base) {
+            Ok(meta) if !meta.is_dir() || local::is_symlink_or_reparse(&meta) => {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        Ok(base.join(format!("game-branches-{owner}.json")))
+    }
+
+    fn read_book(path: &Path, owner: SteamId) -> io::Result<Book> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        let file = match options.open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(Book { owner, choices: BTreeMap::new() });
+            }
+            Err(err) => return Err(err),
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() || local::is_symlink_or_reparse(&meta) || meta.len() > MAX_BYTES as u64 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let book: Book = serde_json::from_slice(&bytes)
+            .map_err(|err| Error::new(ErrorKind::InvalidData, err))?;
+        if book.owner != owner
+            || book.choices.iter().any(|(&id, value)| id == 0 || !valid_branch(value))
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(book)
+    }
+
+    pub(super) fn read_preferences_at(base: &Path, owner: SteamId) -> io::Result<BTreeMap<AppId, String>> {
+        let path = store_file(base, owner)?;
+        read_book(&path, owner).map(|book| book.choices)
+    }
+
+    pub(super) fn save_at(
+        base: &Path,
+        owner: SteamId,
+        app: AppId,
+        expected: &str,
+        chosen: &str,
+    ) -> io::Result<Option<String>> {
+        if owner == 0 || app == 0 || !valid_branch(chosen) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let _guard = WRITE_LOCK
+            .lock()
+            .map_err(|_| Error::other("game-branch store unavailable"))?;
+        let path = store_file(base, owner)?;
+        let mut book = read_book(&path, owner)?;
+        if book.choices.get(&app).map_or("", String::as_str) != expected {
+            return Err(Error::new(ErrorKind::WouldBlock, "game branch changed"));
+        }
+        if expected == chosen {
+            return Ok(Some(chosen.to_owned()));
+        }
+        if chosen.is_empty() {
+            book.choices.remove(&app);
+        } else {
+            book.choices.insert(app, chosen.to_owned());
+        }
+        let bytes = serde_json::to_vec(&book)
+            .map_err(|err| Error::new(ErrorKind::InvalidData, err))?;
+        if bytes.len() > MAX_BYTES {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        match std::fs::symlink_metadata(base) {
+            Ok(meta) if meta.is_dir() && !local::is_symlink_or_reparse(&meta) => {}
+            Ok(_) => return Err(ErrorKind::InvalidInput.into()),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                std::fs::create_dir_all(base)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700))?;
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && (!meta.is_file() || local::is_symlink_or_reparse(&meta))
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(base)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&path).map_err(|err| err.error)?;
+        Ok(read_book(&path, owner)
+            .ok()
+            .filter(|live| live.choices.get(&app).map_or("", String::as_str) == chosen)
+            .map(|_| chosen.to_owned()))
+    }
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn exact_legacy_verify_copy(copies: &[InstalledGame], roots: &[PathBuf], selected: &InstalledGame) -> bool {
     if selected.app_id == 0 || !matches!(selected.state, model::InstallState::Installed | model::InstallState::UpdateRequired)
@@ -3121,8 +3270,40 @@ fn final_launch_copy_title(block: FamilyLaunchBlock, viewer: Option<SteamId>,
     }
 }
 
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+fn integrity_verify_terminal_toast_message(
+    name: &str,
+    outcome: &client::IntegrityVerifyOutcome,
+) -> String {
+    use client::IntegrityVerifyOutcome as O;
+    use local::odin_verify::{Outcome, classify};
+    match outcome {
+        O::Passed { report } => t!("{name}: all {n} files are OK.", name = name, n = report.ok),
+        O::NeedsReview { report } => match classify(report) {
+            Outcome::NeedsReview(n) => t!(
+                "Could not verify {n} files for {name}. Check the installation folder before updating.",
+                n = n,
+                name = name
+            ),
+            _ => t!(
+                "Verification of {name} was incomplete. Check the storage device and file lists, then retry.",
+                name = name
+            ),
+        },
+        O::Cancelled => t!("{name}: verification cancelled.", name = name),
+        O::Failed { reason } => format_generic_io_error(reason),
+    }
+}
+
 pub(crate) fn setup_state(ctx: &Ctx, id: AppId, installed: bool) -> Setup {
-    if let Some(d) = ctx.state.downloads.get(&id).filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)) {
+    if let Some(d) = ctx.state.downloads.get(&id).filter(|d| {
+        !matches!(
+            d.phase,
+            model::DownloadPhase::Done
+                | model::DownloadPhase::Failed
+                | model::DownloadPhase::Verifying
+        )
+    }) {
         return Setup::Downloading(d.clone());
     }
     if ctx.state.download_queue.contains(&id) {
@@ -4079,26 +4260,87 @@ mod ready_build_reads {
 
 }
 
-fn copy_action_projection(
-    state:&client::State,id:AppId,copy:Option<&InstalledGame>,soundtrack:impl Fn()->bool,
-    uninstalling:bool,available:impl FnOnce(&InstalledGame)->bool,
-)->MainAction{
+fn launch_preparation_stage_active(stage: client::LaunchPreparationStage) -> bool {
+    matches!(
+        stage,
+        client::LaunchPreparationStage::InstallPreparing
+            | client::LaunchPreparationStage::ShaderCompiling { .. }
+            | client::LaunchPreparationStage::ShaderSkipRequested
+            | client::LaunchPreparationStage::ShaderReaping
+    )
+}
+
+fn copy_action_projection_with_prep(
+    state: &client::State,
+    id: AppId,
+    copy: Option<&InstalledGame>,
+    active_prep: Option<(AppId, &std::path::Path, client::LaunchPreparationStage)>,
+    soundtrack: impl Fn() -> bool,
+    uninstalling: bool,
+    available: impl FnOnce(&InstalledGame) -> bool,
+) -> MainAction {
     // Keep precisely the common real CTA priority; Ready uses the same
     // predicates while supplying a frame-indexed soundtrack and readback.
-    if state.playing==Some(id)&&copy.is_some_and(|g|g.app_id==id)&&!soundtrack(){return MainAction::Running;}
-    if let Some(progress)=state.moving.get(&id){return MainAction::Moving(progress.fraction());}
-    if let Some(progress)=state.backing_up.get(&id){return MainAction::BackingUp(progress.fraction());}
-    if state.install_script.contains_key(&id)||state.shader_compiling.contains_key(&id){return MainAction::Preparing;}
-    if let Some(action)=download_action_for_copy(state,id,copy){return action;}
-    let soundtrack=soundtrack();
-    match copy{
-        Some(_) if uninstalling=>MainAction::Uninstalling,
-        Some(_) if soundtrack=>MainAction::StorePage,
-        Some(g)=>installed_action(state,g,||available(g)),
-        None if soundtrack=>MainAction::StorePage,
-        None if state.apps.as_ref().is_some_and(|a|a.contains_key(&id))=>MainAction::Install,
-        None=>MainAction::StorePage,
+    if state.playing == Some(id) && copy.is_some_and(|g| g.app_id == id) && !soundtrack() {
+        return MainAction::Running;
     }
+    if let Some(progress) = state.moving.get(&id) {
+        return MainAction::Moving(progress.fraction());
+    }
+    if let Some(progress) = state.backing_up.get(&id) {
+        return MainAction::BackingUp(progress.fraction());
+    }
+    let scoped_prep_active = copy.filter(|g| g.app_id == id).is_some_and(|g| {
+        active_prep.is_some_and(|(prep_app, prep_dir, stage)| {
+            prep_app == id
+                && prep_dir == g.install_dir.as_path()
+                && launch_preparation_stage_active(stage)
+        })
+    });
+    if scoped_prep_active
+        || state.install_script.contains_key(&id)
+        || state.shader_compiling.contains_key(&id)
+    {
+        return MainAction::Preparing;
+    }
+    if let Some(action) = download_action_for_copy(state, id, copy) {
+        return action;
+    }
+    let soundtrack = soundtrack();
+    match copy {
+        Some(_) if uninstalling => MainAction::Uninstalling,
+        Some(_) if soundtrack => MainAction::StorePage,
+        Some(g) => installed_action(state, g, || available(g)),
+        None if soundtrack => MainAction::StorePage,
+        None if state.apps.as_ref().is_some_and(|a| a.contains_key(&id)) => MainAction::Install,
+        None => MainAction::StorePage,
+    }
+}
+
+fn copy_action_projection(
+    state: &client::State,
+    id: AppId,
+    copy: Option<&InstalledGame>,
+    soundtrack: impl Fn() -> bool,
+    uninstalling: bool,
+    available: impl FnOnce(&InstalledGame) -> bool,
+) -> MainAction {
+    let active_prep = copy
+        .filter(|g| g.app_id == id)
+        .and_then(|g| {
+            state
+                .launch_preparation_for(id, &g.install_dir)
+                .map(|receipt| (id, g.install_dir.as_path(), receipt.stage))
+        });
+    copy_action_projection_with_prep(
+        state,
+        id,
+        copy,
+        active_prep,
+        soundtrack,
+        uninstalling,
+        available,
+    )
 }
 pub(crate) fn ready_family_permitted(state:&client::State,id:AppId)->bool{
     use client::family::Availability;
@@ -4206,6 +4448,11 @@ pub struct Library {
     // Keep the legacy values separate from the current account's projection,
     // so neither the old eframe snapshot nor a new account inherits the latter.
     language_legacy: BTreeMap<AppId, String>,
+    branch_legacy: BTreeMap<AppId, String>,
+    #[cfg(test)]
+    branch_store_dir: Option<PathBuf>,
+    #[cfg(test)]
+    branch_memory_store: BTreeMap<SteamId, BTreeMap<AppId, String>>,
     /// Declarative library layout tree from the active theme (empty = default Aurora library).
     layout: Option<SharedLibraryLayout>,
     /// This frame's downloads (paused?) and queue, for the right-click menu.
@@ -4265,6 +4512,12 @@ pub struct Library {
     qa_verify_epoch: Option<client::VerifyQaEpoch>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pending_integrity_verify: HashMap<AppId, client::IntegrityVerifyRequest>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    rejected_integrity_verify: HashMap<AppId, client::IntegrityVerifyRequest>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    integrity_cancel_sent: Vec<client::IntegrityVerifyTicket>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    toasted_integrity_verify: BTreeSet<(SteamId, u64, AppId, u64)>,
     pending: Option<String>,
     events: HashMap<AppId, news::EventsSlot>,
     news_language: &'static str,
@@ -4543,6 +4796,17 @@ impl Extension for Library {
             self.pending_integrity_verify.retain(|_, request|
                 request.matches_context(ctx.state.steam_id, ctx.state.launch_epoch)
                     && crate::offline_ui::session_owner(ctx.state) == Some(request.owner()));
+            self.rejected_integrity_verify.retain(|_, request|
+                request.matches_context(ctx.state.steam_id, ctx.state.launch_epoch)
+                    && crate::offline_ui::session_owner(ctx.state) == Some(request.owner())
+                    && ctx.state.integrity_verify_rejection(request).is_some());
+            self.integrity_cancel_sent.retain(|ticket|
+                ticket.matches_context(ctx.state.steam_id, ctx.state.launch_epoch)
+                    && ctx.state.integrity_verifies.get(&ticket.app_id())
+                        .is_some_and(|s| s.ticket == *ticket && s.phase.active()));
+            self.toasted_integrity_verify.retain(|&(owner, epoch, _, _)|
+                owner == ctx.state.steam_id && epoch == ctx.state.launch_epoch
+                    && crate::offline_ui::session_owner(ctx.state) == Some(owner));
             if let client::Event::IntegrityVerify(event) = event {
                 use client::IntegrityVerifyEvent as E;
                 let (request, accepted) = match event {
@@ -4551,13 +4815,40 @@ impl Extension for Library {
                     E::Terminal(snapshot) => (Some(snapshot.ticket.request()), None),
                     E::Progress(_) => (None, None),
                 };
-                if let Some(request) = request
-                    && self.pending_integrity_verify.get(&request.app_id()) == Some(request) {
-                    self.pending_integrity_verify.remove(&request.app_id());
+                if let Some(request) = request {
+                    let app_id = request.app_id();
                     if accepted == Some(true) {
-                        ctx.toast(t!("Verifying files…"));
-                    } else if accepted == Some(false) {
-                        ctx.toast(t!("The request could not be sent. Review the changes and try again."));
+                        self.rejected_integrity_verify.remove(&app_id);
+                    }
+                    if self.pending_integrity_verify.get(&app_id) == Some(request) {
+                        self.pending_integrity_verify.remove(&app_id);
+                        if accepted == Some(true) {
+                            ctx.toast(t!("Verifying files…"));
+                        } else if accepted == Some(false) {
+                            self.rejected_integrity_verify.insert(app_id, request.clone());
+                            ctx.toast(t!("The request could not be sent. Review the changes and try again."));
+                        }
+                    }
+                }
+                if let E::Terminal(snapshot) = event {
+                    self.integrity_cancel_sent.retain(|ticket| ticket != &snapshot.ticket);
+                    let app_id = snapshot.ticket.app_id();
+                    let owner = snapshot.ticket.request().owner();
+                    let epoch = snapshot.ticket.request().login_epoch();
+                    let matches_session = snapshot.ticket.matches_context(ctx.state.steam_id, ctx.state.launch_epoch)
+                        && crate::offline_ui::session_owner(ctx.state) == Some(owner)
+                        && ctx.state.integrity_verify_epoch == Some((ctx.state.steam_id, ctx.state.launch_epoch))
+                        && ctx.state.integrity_verifies.get(&app_id)
+                            .is_some_and(|applied| applied.ticket == snapshot.ticket && !applied.phase.active());
+                    if matches_session
+                        && let client::IntegrityVerifyPhase::Terminal(outcome) = &snapshot.phase
+                        && self.toasted_integrity_verify.insert((owner, epoch, app_id, snapshot.ticket.worker()))
+                    {
+                        let name = ctx.state.app_name(app_id).map(String::from)
+                            .or_else(|| ctx.local.installations.iter().chain(&ctx.local.games)
+                                .find(|g| g.app_id == app_id).map(|g| g.name.clone()))
+                            .unwrap_or_else(|| app_id.to_string());
+                        ctx.toast(integrity_verify_terminal_toast_message(&name, outcome));
                     }
                 }
             }
@@ -4623,6 +4914,7 @@ impl Extension for Library {
             if self.account.is_some_and(|owner| owner != *steam_id));
         if switched || matches!(event, client::Event::LoggedOut { .. } | client::Event::LoginFailed(_) | client::Event::ConnectionError { .. }) {
             self.replace_game_language_projection(BTreeMap::new());
+            self.replace_game_branch_projection(BTreeMap::new(), false);
             self.reader = None;
             self.news_selection = None;
             self.cloud_hold = None;
@@ -4738,6 +5030,9 @@ impl Extension for Library {
                 #[cfg(not(test))]
                 self.restore_saved_game_languages(client::family::viewer(ctx.state)
                     .filter(|owner| *owner == *steam_id && ctx.state.launch_epoch != 0));
+                self.restore_saved_game_branches(
+                    (*steam_id != 0 && ctx.state.account != "demo").then_some(*steam_id),
+                );
                 #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
                 if *steam_id != 0 && ctx.state.account != "demo" {
                     // Restore a trusted current cache after restart/relogin;
@@ -5145,6 +5440,11 @@ impl Extension for Library {
                 settings.language.clone_from(legacy);
             }
         }
+        for (&app, legacy) in &self.branch_legacy {
+            if let Some(settings) = games.get_mut(&app) {
+                settings.branch.clone_from(legacy);
+            }
+        }
         let saved = Saved {
             tile: self.tile,
             games,
@@ -5200,6 +5500,8 @@ impl Extension for Library {
         self.language_legacy.clear();
         #[cfg(not(test))]
         self.restore_saved_game_languages(self.account);
+        self.branch_legacy.clear();
+        self.restore_saved_game_branches(self.account);
         #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
         { self.launch_options_book = LaunchOptionsBook::read(&client::store::config_dir()).ok(); }
         self.favorites = saved.favorites;
@@ -9057,9 +9359,13 @@ impl Library {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let playing = ctx.state.playing == Some(id);
-                    if let Some(d) = &download {
+                    let active_scoped_prep = installed.as_ref().is_some_and(|g| {
+                        ctx.state.launch_preparation_for(id, &g.install_dir)
+                            .is_some_and(|r| launch_preparation_stage_active(r.stage))
+                    });
+                    if !active_scoped_prep && let Some(d) = &download {
                         self.download_bar(ui, t, ctx, id, d);
-                    } else if queued {
+                    } else if !active_scoped_prep && queued {
                         ui.add_enabled_ui(false, |ui| w::button(ui, t, Some(icons::CLOCK), t!("Queued"), w::Kind::Secondary, w::Size::Lg));
                     } else {
                         match &installed {
@@ -9094,7 +9400,7 @@ impl Library {
                                     ctx.send(command);
                                 }
                             }
-                            Some(g) if update_blocks_play(ctx.state, g, || self.needs_update(ctx, g)) => {
+                            Some(g) if !active_scoped_prep && update_blocks_play(ctx.state, g, || self.needs_update(ctx, g)) => {
                                 if w::button(ui, t, Some(icons::DOWNLOAD), t!("Update"), w::Kind::Primary, w::Size::Lg).clicked() {
                                     self.queue_install(ctx, id, Some(g.library.clone()));
                                 }
@@ -12992,6 +13298,102 @@ fn w38_language_projection_keeps_other_fields_and_never_serializes_another_accou
     assert_eq!(lib.game_manage_snapshot(42).language, "english");
 }
 
+#[test]
+fn w53_beta_branch_persist_readback_isolates_accounts_and_rejects_write_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let theme = Theme::default();
+    let local = local::LocalState::default();
+    let mut registry = extensions::Registry::default();
+    let mut actions = Vec::new();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let client = client::Client::from_sender(tx);
+
+    let login_event = |steam_id: SteamId, account: &str| client::Event::LoggedIn {
+        steam_id,
+        account: account.to_owned(),
+    };
+    let make_state = |steam_id: SteamId, account: &str, epoch: u64| {
+        let mut s = client::State::default();
+        s.apply(&login_event(steam_id, account));
+        s.apply(&client::Event::LaunchEpoch { owner: steam_id, epoch });
+        s.apply(&client::Event::Link(client::Link::Online));
+        s
+    };
+
+    // Legacy shared Saved has an unowned branch; logged-in owners must never inherit it.
+    let mut legacy_lib = Library::default();
+    legacy_lib.set_game_branch(42, "legacy_unowned".to_owned());
+    let shared_saved = legacy_lib.save().unwrap();
+
+    let mut lib = Library::default();
+    lib.set_branch_store_dir(dir.path().to_path_buf());
+    lib.load(&shared_saved);
+    let state_a = make_state(7, "alice", 1);
+    {
+        let mut ctx = Ctx::new(&state_a, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.on_event(&login_event(7, "alice"), &mut ctx);
+    }
+    assert_eq!(lib.game_manage_snapshot(42).branch, "", "owner A must not inherit unowned legacy branch");
+    assert!(lib.try_set_game_branch(7, 42, "", "beta"));
+    assert_eq!(lib.game_manage_snapshot(42).branch, "beta");
+
+    // Shared eframe save must not serialize owner A's private branch preference.
+    let saved_after_a: Saved = serde_json::from_str(&lib.save().unwrap()).unwrap();
+    assert_eq!(saved_after_a.games[&42].branch, "legacy_unowned");
+
+    // Simulated unclean exit / restart (no save() needed): fresh Library reads back owner A's branch.
+    let mut restarted = Library::default();
+    restarted.set_branch_store_dir(dir.path().to_path_buf());
+    restarted.load(&shared_saved);
+    {
+        let mut ctx = Ctx::new(&state_a, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        restarted.on_event(&login_event(7, "alice"), &mut ctx);
+    }
+    assert_eq!(restarted.game_manage_snapshot(42).branch, "beta");
+
+    // Also verify load() when account is already bound restores from the owner's durable file.
+    restarted.load(&shared_saved);
+    assert_eq!(restarted.game_manage_snapshot(42).branch, "beta");
+
+    // Stale expected CAS fails without mutating memory.
+    assert!(!restarted.try_set_game_branch(7, 42, "", "public"));
+    assert_eq!(restarted.game_manage_snapshot(42).branch, "beta");
+
+    // Write failure (blocked by directory at target path) fails closed without mutating memory.
+    let blocked_file = dir.path().join("game-branches-9.json");
+    std::fs::create_dir(&blocked_file).unwrap();
+    let state_c = make_state(9, "charlie", 3);
+    {
+        let mut ctx = Ctx::new(&state_c, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        restarted.on_event(&login_event(9, "charlie"), &mut ctx);
+    }
+    assert_eq!(restarted.game_manage_snapshot(42).branch, "");
+    assert!(!restarted.try_set_game_branch(9, 42, "", "beta"));
+    assert_eq!(restarted.game_manage_snapshot(42).branch, "", "failed write must not mutate memory");
+    restarted.set_game_branch(42, "beta".to_owned());
+    assert_eq!(restarted.game_manage_snapshot(42).branch, "", "set_game_branch must also fail closed on write error");
+
+    // Account A -> B -> A switch: zero cross-read between owners.
+    let state_b = make_state(8, "bob", 2);
+    {
+        let mut ctx = Ctx::new(&state_b, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.on_event(&login_event(8, "bob"), &mut ctx);
+    }
+    assert_eq!(lib.game_manage_snapshot(42).branch, "", "owner B must not read owner A's branch");
+    assert!(lib.try_set_game_branch(8, 42, "", "public"));
+    assert_eq!(lib.game_manage_snapshot(42).branch, "public");
+    {
+        let mut ctx = Ctx::new(&state_a, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.on_event(&login_event(7, "alice"), &mut ctx);
+    }
+    assert_eq!(lib.game_manage_snapshot(42).branch, "beta", "returning to owner A restores owner A's branch");
+    {
+        let mut ctx = Ctx::new(&state_b, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.on_event(&login_event(8, "bob"), &mut ctx);
+    }
+    assert_eq!(lib.game_manage_snapshot(42).branch, "public", "returning to owner B restores owner B's branch");
+}
+
 impl crate::theme_renderer::LibraryHost for Library {
     fn is_detail_open(&self) -> bool {
         self.custom_selected.is_some()
@@ -14023,6 +14425,175 @@ mod themed_library_tests {
             assert_eq!(project_detail_integrity_action(Play,true,phase.active()),expected);
         }
         assert_eq!(detail_integrity_stamp(&client::State::default(),42),None);
+    }
+
+    #[test]
+    fn w53_copy_action_prioritizes_active_scoped_launch_prep_over_download_without_crosstalk() {
+        use client::LaunchPreparationStage::*;
+        let id_a = 420;
+        let id_b = 421;
+        let copy = |app_id: AppId, root: &str| InstalledGame {
+            app_id,
+            name: "Fixture".into(),
+            library: root.into(),
+            install_dir: std::path::Path::new(root).join("steamapps/common/Fixture"),
+            size_on_disk: 100,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        let copy_a1 = copy(id_a, "/fixture/a1");
+        let copy_a2 = copy(id_a, "/fixture/a2");
+        let copy_b = copy(id_b, "/fixture/b");
+
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.launch_epoch = 13;
+        state.account = "fixture".into();
+        state.downloads.insert(
+            id_a,
+            model::DownloadStatus {
+                app_id: id_a,
+                phase: model::DownloadPhase::Downloading,
+                install_dir: Some(copy_a1.install_dir.clone()),
+                disk_done: 50,
+                disk_total: 100,
+                ..Default::default()
+            },
+        );
+        state.downloads.insert(
+            id_b,
+            model::DownloadStatus {
+                app_id: id_b,
+                phase: model::DownloadPhase::Failed,
+                install_dir: Some(copy_b.install_dir.clone()),
+                error: Some("disk full".into()),
+                ..Default::default()
+            },
+        );
+
+        // Active shader/runtime preparation stages on copy_a1 preempt pending/active download CTA.
+        for active_stage in [
+            InstallPreparing,
+            ShaderCompiling { done: 2, total: 8 },
+            ShaderSkipRequested,
+            ShaderReaping,
+        ] {
+            let prep = Some((id_a, copy_a1.install_dir.as_path(), active_stage));
+            assert_eq!(
+                copy_action_projection_with_prep(&state, id_a, Some(&copy_a1), prep, || false, false, |_| false),
+                MainAction::Preparing,
+                "active {active_stage:?} must win over download CTA for current copy"
+            );
+            // Switching to another copy of the same App has zero cross-talk.
+            assert_eq!(
+                copy_action_projection_with_prep(&state, id_a, Some(&copy_a2), prep, || false, false, |_| false),
+                MainAction::Play,
+                "sibling copy must not inherit active {active_stage:?}"
+            );
+            // Switching to another App has zero cross-talk and retains App B's download failure CTA.
+            assert_eq!(
+                copy_action_projection_with_prep(&state, id_b, Some(&copy_b), prep, || false, false, |_| false),
+                MainAction::DownloadIssue { paused: false, failed: true },
+                "other app must not inherit active {active_stage:?}"
+            );
+            // Uninstalled view (copy = None) must not inherit scoped copy preparation.
+            assert_ne!(
+                copy_action_projection_with_prep(&state, id_a, None, prep, || false, false, |_| false),
+                MainAction::Preparing
+            );
+        }
+
+        // Terminal stages must NOT preempt the download CTA; they fall back to download_action_for_copy.
+        for terminal_stage in [
+            ShaderSkipped,
+            ShaderCompiled,
+            ShaderDegraded,
+            ShaderNotStarted,
+            ShaderReaped,
+            ShaderReapFailed,
+            InstallCompleted,
+            InstallFailed,
+            InstallPartial { completed: 1 },
+            InstallExecutedUnconfirmed { completed: 1 },
+        ] {
+            let prep = Some((id_a, copy_a1.install_dir.as_path(), terminal_stage));
+            assert!(
+                matches!(
+                    copy_action_projection_with_prep(&state, id_a, Some(&copy_a1), prep, || false, false, |_| false),
+                    MainAction::Busy { verifying: false, paused: false, .. }
+                ),
+                "terminal {terminal_stage:?} must fall back to download stage"
+            );
+        }
+    }
+
+    #[test]
+    fn w53_setup_state_excludes_verifying_and_terminal_verify_toast_matches_outcomes() {
+        let mut state = client::State::default();
+        state.downloads.insert(
+            42,
+            model::DownloadStatus {
+                app_id: 42,
+                phase: model::DownloadPhase::Verifying,
+                disk_done: 10,
+                disk_total: 0,
+                ..Default::default()
+            },
+        );
+        let local = local::LocalState::default();
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        assert!(matches!(setup_state(&ctx, 42, true), Setup::Installed));
+
+        // Downloading still returns Setup::Downloading.
+        let mut dl_state = client::State::default();
+        dl_state.downloads.insert(
+            42,
+            model::DownloadStatus {
+                app_id: 42,
+                phase: model::DownloadPhase::Downloading,
+                disk_done: 50,
+                disk_total: 100,
+                ..Default::default()
+            },
+        );
+        let dl_ctx = Ctx::new(&dl_state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        assert!(matches!(setup_state(&dl_ctx, 42, true), Setup::Downloading(_)));
+
+        // Terminal IntegrityVerifyOutcome toast formatting covers all four terminal outcomes.
+        let ok_report = local::manage::VerifyReport { files: 12, ok: 12, ..Default::default() };
+        let bad_report = local::manage::VerifyReport {
+            files: 12,
+            ok: 10,
+            missing: vec!["a.pak".into()],
+            corrupt: vec!["b.pak".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            integrity_verify_terminal_toast_message("TUNIC", &client::IntegrityVerifyOutcome::Passed { report: ok_report }),
+            t!("{name}: all {n} files are OK.", name = "TUNIC", n = 12)
+        );
+        assert_eq!(
+            integrity_verify_terminal_toast_message("TUNIC", &client::IntegrityVerifyOutcome::NeedsReview { report: bad_report }),
+            t!("Could not verify {n} files for {name}. Check the installation folder before updating.", n = 2, name = "TUNIC")
+        );
+        assert_eq!(
+            integrity_verify_terminal_toast_message("TUNIC", &client::IntegrityVerifyOutcome::Cancelled),
+            t!("{name}: verification cancelled.", name = "TUNIC")
+        );
+        let failed = integrity_verify_terminal_toast_message(
+            "TUNIC",
+            &client::IntegrityVerifyOutcome::Failed { reason: "permission denied".into() },
+        );
+        assert!(!failed.is_empty());
     }
 
     #[test]
@@ -17952,7 +18523,12 @@ impl Library {
         }
     }
 
-    pub(crate) fn set_game_branch(&mut self, id: AppId, branch: String) {
+    #[cfg(test)]
+    pub(crate) fn set_branch_store_dir(&mut self, dir: PathBuf) {
+        self.branch_store_dir = Some(dir);
+    }
+
+    fn apply_game_branch_projection(&mut self, id: AppId, branch: String) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if self.games.get(&id).map_or("", |s| s.branch.as_str()) != branch {
             // Before a new channel is visible, retire any old uncommitted offer;
@@ -17960,6 +18536,119 @@ impl Library {
             self.auto_queued.revoke(id);
         }
         self.games.entry(id).or_default().branch = branch;
+    }
+
+    fn project_game_branch(&mut self, id: AppId, chosen: String) {
+        let previous = self.games.get(&id).map(|settings| settings.branch.clone()).unwrap_or_default();
+        self.branch_legacy.entry(id).or_insert(previous);
+        self.apply_game_branch_projection(id, chosen);
+    }
+
+    fn replace_game_branch_projection(&mut self, values: BTreeMap<AppId, String>, isolate_owner: bool) {
+        for (id, legacy) in std::mem::take(&mut self.branch_legacy) {
+            if let Some(settings) = self.games.get_mut(&id) {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if settings.branch != legacy {
+                    self.auto_queued.revoke(id);
+                }
+                settings.branch = legacy;
+            }
+        }
+        if isolate_owner {
+            let unowned: Vec<AppId> = self
+                .games
+                .iter()
+                .filter(|(id, settings)| !settings.branch.is_empty() && !values.contains_key(id))
+                .map(|(&id, _)| id)
+                .collect();
+            for id in unowned {
+                self.project_game_branch(id, String::new());
+            }
+        }
+        for (id, chosen) in values {
+            self.project_game_branch(id, chosen);
+        }
+    }
+
+    fn restore_saved_game_branches(&mut self, owner: Option<SteamId>) {
+        let Some(owner) = owner.filter(|&id| id != 0) else {
+            self.replace_game_branch_projection(BTreeMap::new(), false);
+            return;
+        };
+        #[cfg(not(test))]
+        let values = match game_branch_store::read_preferences_at(&client::store::config_dir(), owner) {
+            Ok(choices) => choices,
+            Err(error) => {
+                tracing::warn!(kind = ?error.kind(), "Game branch preferences unavailable");
+                BTreeMap::new()
+            }
+        };
+        #[cfg(test)]
+        let values = if let Some(dir) = self.branch_store_dir.as_deref() {
+            match game_branch_store::read_preferences_at(dir, owner) {
+                Ok(choices) => choices,
+                Err(_) => BTreeMap::new(),
+            }
+        } else {
+            self.branch_memory_store.get(&owner).cloned().unwrap_or_default()
+        };
+        self.replace_game_branch_projection(values, true);
+    }
+
+    /// Persist a beta-branch preference for one owner using expected-value CAS
+    /// and verified readback before updating the live in-memory projection.
+    pub(crate) fn commit_game_branch(
+        &mut self,
+        owner: SteamId,
+        id: AppId,
+        expected: &str,
+        chosen: &str,
+    ) -> std::io::Result<Option<String>> {
+        use std::io::ErrorKind;
+        if owner == 0 || id == 0 || self.account != Some(owner) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        if !game_branch_store::valid_branch(chosen) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if self.games.get(&id).map_or("", |settings| settings.branch.as_str()) != expected {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        #[cfg(not(test))]
+        let durable = game_branch_store::save_at(&client::store::config_dir(), owner, id, expected, chosen)?;
+        #[cfg(test)]
+        let durable = if let Some(dir) = self.branch_store_dir.as_deref() {
+            game_branch_store::save_at(dir, owner, id, expected, chosen)?
+        } else {
+            let entry = self.branch_memory_store.entry(owner).or_default();
+            if entry.get(&id).map_or("", String::as_str) != expected {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            if chosen.is_empty() {
+                entry.remove(&id);
+            } else {
+                entry.insert(id, chosen.to_owned());
+            }
+            Some(chosen.to_owned())
+        };
+        let Some(durable) = durable.filter(|actual| actual == chosen) else {
+            return Ok(None);
+        };
+        self.project_game_branch(id, durable);
+        Ok(Some(self.games.get(&id).map_or_else(String::new, |s| s.branch.clone())))
+    }
+
+    pub(crate) fn try_set_game_branch(&mut self, owner: SteamId, id: AppId, expected: &str, chosen: &str) -> bool {
+        matches!(self.commit_game_branch(owner, id, expected, chosen), Ok(Some(ref actual)) if actual == chosen)
+    }
+
+    pub(crate) fn set_game_branch(&mut self, id: AppId, branch: String) {
+        if let Some(owner) = self.account.filter(|&owner| owner != 0) {
+            let expected = self.games.get(&id).map_or("", |s| s.branch.as_str()).to_owned();
+            let _ = self.commit_game_branch(owner, id, &expected, &branch);
+            return;
+        }
+        self.apply_game_branch_projection(id, branch);
     }
 
     pub(crate) fn freeze_dlc_review(&self,ctx:&Ctx,draft:&DlcDraft,g:&InstalledGame)
@@ -18150,6 +18839,7 @@ impl Library {
                 game: g.clone(), steam_root: ctx.local.steam_root.clone() });
             return true;
         }
+        self.rejected_integrity_verify.remove(&g.app_id);
         self.pending_integrity_verify.insert(g.app_id, request.clone());
         ctx.send(Command::VerifyGameScoped { request });
         // Running toast only on matching worker acceptance, not dispatch.
