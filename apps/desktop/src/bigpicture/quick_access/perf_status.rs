@@ -36,9 +36,9 @@ const MIN_REPAINT_DELAY: Duration = Duration::from_millis(100);
 const MAX_SYSFS_BYTES: usize = 8 * 1024;
 #[cfg(target_os = "linux")]
 const MAX_POWER_SUPPLIES: usize = 32;
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
 const MAX_THERMAL_ZONES: usize = 128;
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
 const MAX_HWMON_DEVS: usize = 64;
 #[cfg(target_os = "linux")]
 const MAX_DRM_CONNECTORS: usize = 64;
@@ -1978,101 +1978,286 @@ fn collect_linux_battery() -> BatteryTelemetry {
     select_system_battery(rows.iter().map(String::as_str))
 }
 
-#[cfg(target_os = "linux")]
-struct ThermalSensorPath {
-    domain: ThermalDomain,
-    path: std::path::PathBuf,
+#[cfg(any(test, target_os = "linux"))]
+enum ThermalSensorIdentity {
+    Zone(std::path::PathBuf),
+    Hwmon {
+        name: std::path::PathBuf,
+        label: std::path::PathBuf,
+    },
 }
 
-#[cfg(target_os = "linux")]
-fn discover_linux_thermal_sensors() -> Vec<ThermalSensorPath> {
-    let mut sensors = Vec::new();
-    let mut has_cpu = false;
-    let mut has_gpu = false;
-    if let Ok(entries) = std::fs::read_dir("/sys/class/thermal") {
-        for entry in entries.flatten().take(MAX_THERMAL_ZONES) {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if !name.starts_with("thermal_zone") {
-                continue;
-            }
-            let dir = entry.path();
-            let Some(kind) = read_sysfs_readonly(&dir.join("type"), 128) else {
-                continue;
-            };
-            let Some(domain) = classify_thermal_zone(&kind) else {
-                continue;
-            };
-            let temp_path = dir.join("temp");
-            if read_sysfs_readonly(&temp_path, 64).is_some() {
-                match domain {
-                    ThermalDomain::Cpu => has_cpu = true,
-                    ThermalDomain::Gpu => has_gpu = true,
-                }
-                sensors.push(ThermalSensorPath { domain, path: temp_path });
-            }
-        }
-    }
-    if has_cpu && has_gpu {
-        return sensors;
-    }
+#[cfg(any(test, target_os = "linux"))]
+struct ThermalSensorPath {
+    input: std::path::PathBuf,
+    identity: ThermalSensorIdentity,
+}
 
-    // Fallback to hwmon for platforms where CPU/GPU sensors are exposed under hwmon.
-    if let Ok(entries) = std::fs::read_dir("/sys/class/hwmon") {
-        for entry in entries.flatten().take(MAX_HWMON_DEVS) {
-            let dir = entry.path();
-            let Some(dev_name) = read_sysfs_readonly(&dir.join("name"), 128) else {
-                continue;
-            };
-            let dev_name = dev_name.trim().to_owned();
-            for idx in 1..=8 {
-                let input = dir.join(format!("temp{idx}_input"));
-                if read_sysfs_readonly(&input, 64).is_none() {
-                    continue;
-                }
-                let label = read_sysfs_readonly(&dir.join(format!("temp{idx}_label")), 128)
-                    .map(|l| l.trim().to_owned())
-                    .filter(|l| !l.is_empty());
-                let domain = label
+#[cfg(any(test, target_os = "linux"))]
+impl ThermalSensorPath {
+    fn domain(&self, read: &impl Fn(&std::path::Path, usize) -> Option<String>) -> Option<ThermalDomain> {
+        match &self.identity {
+            ThermalSensorIdentity::Zone(kind) => classify_thermal_zone(&read(kind, 128)?),
+            ThermalSensorIdentity::Hwmon { name, label } => {
+                let name = read(name, 128)?;
+                read(label, 128)
                     .as_deref()
                     .and_then(classify_thermal_zone)
-                    .or_else(|| classify_thermal_zone(&dev_name));
-                let Some(domain) = domain else {
-                    continue;
-                };
-                if (domain == ThermalDomain::Cpu && !has_cpu)
-                    || (domain == ThermalDomain::Gpu && !has_gpu)
-                {
-                    sensors.push(ThermalSensorPath { domain, path: input });
-                }
+                    .or_else(|| classify_thermal_zone(&name))
             }
         }
     }
-    sensors
+
+    fn sample(
+        &self, expected: Option<ThermalDomain>,
+        read: &impl Fn(&std::path::Path, usize) -> Option<String>,
+    ) -> Option<(ThermalDomain, i16)> {
+        let domain = self.domain(read)?;
+        if expected.is_some_and(|expected| expected != domain) {
+            return None;
+        }
+        let tenths = parse_thermal_millic(&read(&self.input, 64)?)?;
+        // A class index may be rebound during the read. Never report a
+        // temperature if the metadata disagrees with this sample's domain.
+        (self.domain(read) == Some(domain)).then_some((domain, tenths))
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn record_thermal_sample(readings: &mut ThermalTelemetry, domain: ThermalDomain, tenths: i16) {
+    let hotspot = match domain {
+        ThermalDomain::Cpu => &mut readings.cpu_tenths_c,
+        ThermalDomain::Gpu => &mut readings.gpu_tenths_c,
+    };
+    *hotspot = Some(hotspot.map_or(tenths, |prev| prev.max(tenths)));
+}
+
+#[cfg(any(test, target_os = "linux"))]
+const THERMAL_RESCAN_INTERVAL: Duration = Duration::from_secs(6);
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Default)]
+struct ThermalProbe {
+    sensors: Vec<(ThermalSensorPath, ThermalDomain)>,
+    last_scan: Option<Instant>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl ThermalProbe {
+    fn collect(
+        &mut self, now: Instant, thermal: &std::path::Path, hwmon: &std::path::Path,
+        read: &impl Fn(&std::path::Path, usize) -> Option<String>,
+    ) -> ThermalTelemetry {
+        let mut readings = ThermalTelemetry::default();
+        let mut invalid = false;
+        for (sensor, expected) in &self.sensors {
+            if let Some((domain, tenths)) = sensor.sample(Some(*expected), read) {
+                record_thermal_sample(&mut readings, domain, tenths);
+            } else {
+                invalid = true;
+            }
+        }
+        let needs_scan = invalid || readings.cpu_tenths_c.is_none() || readings.gpu_tenths_c.is_none();
+        if needs_scan && self.last_scan.is_none_or(|at| now.duration_since(at) >= THERMAL_RESCAN_INTERVAL) {
+            self.last_scan = Some(now);
+            return self.rediscover(thermal, hwmon, read);
+        }
+        readings
+    }
+
+    fn rediscover(
+        &mut self, thermal: &std::path::Path, hwmon: &std::path::Path,
+        read: &impl Fn(&std::path::Path, usize) -> Option<String>,
+    ) -> ThermalTelemetry {
+        self.sensors.clear();
+        let mut readings = ThermalTelemetry::default();
+        if let Ok(entries) = std::fs::read_dir(thermal) {
+            for entry in entries.take(MAX_THERMAL_ZONES).flatten() {
+                if !entry.file_name().to_str().is_some_and(|name| name.starts_with("thermal_zone")) {
+                    continue;
+                }
+                let dir = entry.path();
+                let sensor = ThermalSensorPath {
+                    input: dir.join("temp"),
+                    identity: ThermalSensorIdentity::Zone(dir.join("type")),
+                };
+                if let Some((domain, tenths)) = sensor.sample(None, read) {
+                    record_thermal_sample(&mut readings, domain, tenths);
+                    self.sensors.push((sensor, domain));
+                }
+            }
+        }
+
+        let has_cpu = readings.cpu_tenths_c.is_some();
+        let has_gpu = readings.gpu_tenths_c.is_some();
+        if has_cpu && has_gpu {
+            return readings;
+        }
+
+        // Thermal zones keep priority, but sentinel or unreadable zones
+        // should not mask a usable hwmon channel of the same domain.
+        if let Ok(entries) = std::fs::read_dir(hwmon) {
+            for entry in entries.take(MAX_HWMON_DEVS).flatten() {
+                let dir = entry.path();
+                for idx in 1..=8 {
+                    let input = dir.join(format!("temp{idx}_input"));
+                    if !input.is_file() {
+                        continue;
+                    }
+                    let sensor = ThermalSensorPath {
+                        input,
+                        identity: ThermalSensorIdentity::Hwmon {
+                            name: dir.join("name"),
+                            label: dir.join(format!("temp{idx}_label")),
+                        },
+                    };
+                    if let Some((domain, tenths)) = sensor.sample(None, read) {
+                        if (domain == ThermalDomain::Cpu && !has_cpu)
+                            || (domain == ThermalDomain::Gpu && !has_gpu)
+                        {
+                            record_thermal_sample(&mut readings, domain, tenths);
+                            self.sensors.push((sensor, domain));
+                        }
+                    }
+                }
+            }
+        }
+        readings
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn collect_linux_thermals() -> ThermalTelemetry {
-    static THERMAL_SENSORS: std::sync::OnceLock<Vec<ThermalSensorPath>> =
-        std::sync::OnceLock::new();
-    let sensors = THERMAL_SENSORS.get_or_init(discover_linux_thermal_sensors);
-    let mut cpu: Option<i16> = None;
-    let mut gpu: Option<i16> = None;
-    for sensor in sensors {
-        let Some(raw) = read_sysfs_readonly(&sensor.path, 64) else {
-            continue;
-        };
-        let Some(tenths) = parse_thermal_millic(&raw) else {
-            continue;
-        };
-        match sensor.domain {
-            ThermalDomain::Cpu => cpu = Some(cpu.map_or(tenths, |prev| prev.max(tenths))),
-            ThermalDomain::Gpu => gpu = Some(gpu.map_or(tenths, |prev| prev.max(tenths))),
+    use std::{path::Path, sync::Mutex};
+    // Keep the throttle shared across blocking workers, not tied to a frame
+    // or to the lifetime of one tab visit.
+    static PROBE: Mutex<ThermalProbe> = Mutex::new(ThermalProbe { sensors: Vec::new(), last_scan: None });
+    let Ok(mut probe) = PROBE.lock() else { return ThermalTelemetry::default() };
+    probe.collect(Instant::now(), Path::new("/sys/class/thermal"), Path::new("/sys/class/hwmon"), &read_sysfs_readonly)
+}
+
+#[cfg(test)]
+mod thermal_probe_tests {
+    use super::*;
+    use std::{fs, path::{Path, PathBuf}};
+
+    #[cfg(target_os = "linux")]
+    use super::read_sysfs_readonly as read_fixture;
+
+    #[cfg(not(target_os = "linux"))]
+    fn read_fixture(path: &Path, limit: usize) -> Option<String> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        fs::File::open(path).ok()?.take(limit as u64).read_to_end(&mut bytes).ok()?;
+        String::from_utf8(bytes).ok()
+    }
+
+    struct Fixture {
+        _root: tempfile::TempDir,
+        thermal: PathBuf,
+        hwmon: PathBuf,
+        probe: ThermalProbe,
+        start: Instant,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let thermal = root.path().join("thermal");
+            let hwmon = root.path().join("hwmon");
+            fs::create_dir(&thermal).unwrap();
+            fs::create_dir(&hwmon).unwrap();
+            Self { _root: root, thermal, hwmon, probe: ThermalProbe::default(), start: Instant::now() }
+        }
+
+        fn zone(&self, id: usize, kind: &str, temp: &str) -> PathBuf {
+            let path = self.thermal.join(format!("thermal_zone{id}"));
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("type"), kind).unwrap();
+            fs::write(path.join("temp"), temp).unwrap();
+            path
+        }
+
+        fn hwmon(&self, name: &str, label: &str, temp: &str) {
+            let dir = self.hwmon.join("hwmon0");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("name"), name).unwrap();
+            fs::write(dir.join("temp1_label"), label).unwrap();
+            fs::write(dir.join("temp1_input"), temp).unwrap();
+        }
+
+        fn collect(&mut self, elapsed: Duration) -> ThermalTelemetry {
+            self.probe.collect(self.start + elapsed, &self.thermal, &self.hwmon, &read_fixture)
         }
     }
-    ThermalTelemetry {
-        cpu_tenths_c: cpu,
-        gpu_tenths_c: gpu,
+
+    #[test]
+    fn empty_start_recovers_once_after_cooldown() {
+        let mut f = Fixture::new();
+        assert_eq!(f.collect(Duration::ZERO), ThermalTelemetry::default());
+        f.zone(0, "cpu-thermal", "51200");
+        f.zone(1, "gpu-thermal", "40800");
+        for ms in [1, 10, 100, 500, 1_000, 5_999] {
+            assert_eq!(f.collect(Duration::from_millis(ms)), ThermalTelemetry::default());
+            assert_eq!(f.probe.last_scan, Some(f.start));
+        }
+        let due = THERMAL_RESCAN_INTERVAL;
+        assert_eq!(f.collect(due), ThermalTelemetry { cpu_tenths_c: Some(512), gpu_tenths_c: Some(408) });
+        assert_eq!(f.probe.last_scan, Some(f.start + due));
+        assert_eq!(f.collect(2 * due).gpu_tenths_c, Some(408));
+        assert_eq!(f.probe.last_scan, Some(f.start + due), "healthy samples do not scan");
+    }
+
+    #[test]
+    fn resume_renumbers_a_missing_zone_without_losing_cpu() {
+        let mut f = Fixture::new();
+        f.zone(2, "cpuss-0", "50000");
+        let gpu = f.zone(3, "gpuss-0", "45000");
+        assert_eq!(f.collect(Duration::ZERO).gpu_tenths_c, Some(450));
+        fs::rename(gpu, f.thermal.join("thermal_zone17")).unwrap();
+        assert_eq!(f.collect(Duration::from_secs(1)), ThermalTelemetry { cpu_tenths_c: Some(500), gpu_tenths_c: None });
+        assert_eq!(f.collect(THERMAL_RESCAN_INTERVAL).gpu_tenths_c, Some(450));
+    }
+
+    #[test]
+    fn reused_index_is_never_reported_as_the_old_domain() {
+        let mut f = Fixture::new();
+        f.zone(0, "cpu-thermal", "49000");
+        f.zone(1, "gpu-thermal", "46500");
+        assert_eq!(f.collect(Duration::ZERO).gpu_tenths_c, Some(465));
+        f.zone(1, "cpuss-1", "78100");
+        assert_eq!(f.collect(Duration::from_secs(1)), ThermalTelemetry { cpu_tenths_c: Some(490), gpu_tenths_c: None });
+        assert_eq!(f.collect(THERMAL_RESCAN_INTERVAL), ThermalTelemetry { cpu_tenths_c: Some(781), gpu_tenths_c: None });
+    }
+
+    #[test]
+    fn cpu_continues_while_gpu_recovers_via_hwmon_and_revalidates_label() {
+        let mut f = Fixture::new();
+        f.zone(0, "cpu-thermal", "43000");
+        f.zone(1, "gpu-thermal", "-273000");
+        assert_eq!(f.collect(Duration::ZERO), ThermalTelemetry { cpu_tenths_c: Some(430), gpu_tenths_c: None });
+        f.hwmon("generic", "adreno-thermal", "59200");
+        let due = THERMAL_RESCAN_INTERVAL;
+        assert_eq!(f.collect(due), ThermalTelemetry { cpu_tenths_c: Some(430), gpu_tenths_c: Some(592) });
+        f.hwmon("generic", "cpu-thermal", "86300");
+        assert_eq!(f.collect(due + Duration::from_secs(1)), ThermalTelemetry { cpu_tenths_c: Some(430), gpu_tenths_c: None });
+        assert_eq!(f.collect(2 * due), ThermalTelemetry { cpu_tenths_c: Some(430), gpu_tenths_c: None });
+    }
+
+    #[test]
+    fn discards_reading_if_domain_changes_during_the_sample() {
+        let mut f = Fixture::new();
+        f.zone(0, "cpuss-0", "47300");
+        let gpu = f.zone(1, "gpuss-0", "43000");
+        assert_eq!(f.collect(Duration::ZERO).gpu_tenths_c, Some(430));
+        let sample = f.probe.collect(f.start + Duration::from_secs(1), &f.thermal, &f.hwmon, &|path, limit| {
+            if path == gpu.join("temp") {
+                fs::write(gpu.join("type"), "cpuss-1").unwrap();
+                return Some("79300".to_owned());
+            }
+            read_fixture(path, limit)
+        });
+        assert_eq!(sample, ThermalTelemetry { cpu_tenths_c: Some(473), gpu_tenths_c: None });
     }
 }
 
