@@ -4667,15 +4667,45 @@ fn publish_screenshot_authority(app: &SteamApp, ctx: &egui::Context) {
     }
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootShotFeedback {
+    Unavailable,
+    TimedOut,
+    Cancelled,
+    CancelledAfterDispatch,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn root_shot_early_feedback(expired: bool, has_route: bool, requested: bool) -> Option<RootShotFeedback> {
+    if expired {
+        // A same-tick generic input flag is not a separate scoped result.
+        Some(RootShotFeedback::TimedOut)
+    } else {
+        (!has_route && requested).then_some(RootShotFeedback::Unavailable)
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn shot_unavailable(app: &mut SteamApp, ctx: &egui::Context) {
-    // Do not publish a guessed owner/app receipt. Visible overlay is still OPEN
-    // when no simultaneously authorized public overlay source exists.
+fn shot_root_feedback(app: &mut SteamApp, ctx: &egui::Context, feedback: RootShotFeedback) {
+    // Do not publish a guessed owner/app receipt. Keep the existing private QA
+    // and notification policy checks; these are not persistence acknowledgments.
     if client::ingame::parent_screenshot_allowed() && !app.demo
         && app.state.phase == client::state::Phase::LoggedIn
     {
-        app.toast_screenshot_result(ctx.input(|i| i.time), false, t!("Capture unavailable."));
+        let detail = match feedback {
+            RootShotFeedback::Unavailable => t!("Capture unavailable."),
+            RootShotFeedback::TimedOut => t!("Game screenshot timed out."),
+            RootShotFeedback::Cancelled => t!("Cancelled"),
+            RootShotFeedback::CancelledAfterDispatch => t!("Request cancelled after dispatch. Check the result before retrying."),
+        };
+        app.toast_screenshot_result(ctx.input(|i| i.time), false, detail);
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn shot_unavailable(app: &mut SteamApp, ctx: &egui::Context) {
+    shot_root_feedback(app, ctx, RootShotFeedback::Unavailable);
 }
 
 type PublicRenderProof = (HostedRenderIntent, ManagedRenderStatus);
@@ -4844,10 +4874,14 @@ fn w50_public_shot_requires_same_current_offer_lease_and_actual_hud() {
 // save already has a scoped worker whose terminal result may still be a
 // success. A public save loses its receipt with the proof, even mid-write.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn root_reports_shot_scope_loss(path: shot_route::ActivePath) -> bool {
+fn root_shot_scope_loss_feedback(
+    path: shot_route::ActivePath, same_identity: bool,
+) -> Option<RootShotFeedback> {
+    if !same_identity { return None; }
     match path {
-        shot_route::ActivePath::Native => false,
-        shot_route::ActivePath::Public { .. } => true,
+        shot_route::ActivePath::Native => None,
+        shot_route::ActivePath::Public { saving: false, .. } => Some(RootShotFeedback::Cancelled),
+        shot_route::ActivePath::Public { saving: true, .. } => Some(RootShotFeedback::CancelledAfterDispatch),
     }
 }
 
@@ -4858,7 +4892,7 @@ fn w52_native_scene_loss_leaves_one_scoped_worker_result() {
     let now = Instant::now();
     let game = Some((9, now));
     let key = CaptureKey::for_game(9, 8, game).unwrap();
-    assert!(!root_reports_shot_scope_loss(shot_route::ActivePath::Native));
+    assert_eq!(root_shot_scope_loss_feedback(shot_route::ActivePath::Native, true), None);
 
     // The scene can disappear before a failed save, after a successful
     // write, or while the worker is still outstanding at its deadline.
@@ -4904,11 +4938,32 @@ fn w52_public_scene_loss_needs_root_notice_even_during_save() {
             output_generation: 12, peer_pid: 14, peer_start_ticks: 15 },
         foreground_lease: (16, 17), connection: 18, chain: 19, level: PerfOverlayLevel::FpsOnly,
     };
-    for saving in [false, true] {
-        assert!(root_reports_shot_scope_loss(shot_route::ActivePath::Public {
-            proof, saving, synced_at: Instant::now(),
-        }));
+    for (saving, expected) in [
+        (false, RootShotFeedback::Cancelled),
+        (true, RootShotFeedback::CancelledAfterDispatch),
+    ] {
+        let path = shot_route::ActivePath::Public { proof, saving, synced_at: Instant::now() };
+        assert_eq!(root_shot_scope_loss_feedback(path, true), Some(expected));
+        assert_eq!(root_shot_scope_loss_feedback(path, false), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn m26l_shot_timeout_and_same_frame_request_emit_one_terminal_status() {
+    use RootShotFeedback::{TimedOut, Unavailable};
+
+    // Expired pending/public work always owns this tick's feedback. A fresh
+    // scoped ticket may coexist if the producer reacquires the route between
+    // expiry and consumption; it is serviced on a later tick, not relabelled.
+    for has_route in [false, true] {
+        for requested in [false, true] {
+            assert_eq!(root_shot_early_feedback(true, has_route, requested), Some(TimedOut));
+        }
+    }
+    assert_eq!(root_shot_early_feedback(false, false, true), Some(Unavailable));
+    assert_eq!(root_shot_early_feedback(false, false, false), None);
+    assert_eq!(root_shot_early_feedback(false, true, true), None);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4923,7 +4978,7 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
     let now = Instant::now();
     // Re-evaluate after all renderer/session transitions above this call.
     publish_screenshot_authority(app, ctx);
-    if shot_route::expire(now) { shot_unavailable(app, ctx); }
+    let expired = shot_route::expire(now);
     let pending = shot_route::pending(now);
     let active = shot_route::active();
     if !active.as_ref().is_some_and(|(_,_,path)|
@@ -4931,10 +4986,15 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
     {
         cancel_public_shot(app);
     }
-    if pending.is_none() && active.is_none() {
-        if requested { shot_unavailable(app, ctx); }
+    let has_route = pending.is_some() || active.is_some();
+    if let Some(feedback) = root_shot_early_feedback(expired, has_route, requested) {
+        shot_root_feedback(app, ctx, feedback);
+        if has_route {
+            ctx.request_repaint_after_for(shot_route::ROOT_TICK, egui::ViewportId::ROOT);
+        }
         return;
     }
+    if !has_route { return; }
     let Some(identity) = crate::bigpicture::screenshot_route_identity(app, ctx)
         .filter(|identity| overlay_capture_phase(app) == OverlayCapturePhase::Running(identity.app))
     else {
@@ -4957,7 +5017,9 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
         if ticket.identity != identity || scope.as_ref() != Some(&original) {
             shot_route::finish(ticket);
             cancel_public_shot(app);
-            if root_reports_shot_scope_loss(path) { shot_unavailable(app, ctx); }
+            if let Some(feedback) = root_shot_scope_loss_feedback(path, ticket.identity == identity) {
+                shot_root_feedback(app, ctx, feedback);
+            }
             return;
         }
         if let shot_route::ActivePath::Public {proof,saving,..}=path {
@@ -4966,7 +5028,9 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
             {
                 shot_route::finish(ticket);
                 cancel_public_shot(app);
-                shot_unavailable(app,ctx);
+                if let Some(feedback) = root_shot_scope_loss_feedback(path, true) {
+                    shot_root_feedback(app, ctx, feedback);
+                }
                 return;
             }
             if !saving {
