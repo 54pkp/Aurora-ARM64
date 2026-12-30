@@ -5284,14 +5284,16 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             // if the SaveClip arrived before the opener in that drain.
             let native_visible = odin_session && recording_visible && !opening && layer.drawer.is_none()
                 && layer.toast_layer.is_none() && !layer.paused;
+            let batch_allowed = super::recording_batch_entry_allowed(native_visible, shot_cover_edge,
+                super::input::menu_chords::guide_owns_frame(main, bp.guide_chord_sheet));
             if let Some(queued) = replay {
-                // Manual only: an actual live authenticated guard capture and
-                // no cover/Back/force-quit anywhere in this batch. Background
-                // retains its prior native/unbridged behavior.
+                // Back, confirmation/force-quit and Guide cover win the whole
+                // batch for both modes. Only Manual additionally requires the
+                // original live authenticated guard capture epoch.
                 let exact_manual=!queued.is_manual() || (from_bridge && !probe && !shot_cover_edge
                     && capture.as_ref().is_some_and(|epoch|
                         layer.controller.as_ref().is_some_and(|bridge|bridge.accepts_capture(epoch))));
-                super::trigger_scoped_replay(app, main_now, native_visible&&exact_manual, queued);
+                super::trigger_scoped_replay(app, main_now, batch_allowed&&exact_manual, queued);
             }
             if from_bridge {
                 bridge_instant_action = true;
