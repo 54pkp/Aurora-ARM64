@@ -18,7 +18,45 @@ BIN = driver["BIN"]
 TARGET = driver["TARGET"]
 
 
+def input_reload_receipt():
+    def load(phase, writes, revoked, **extra):
+        return dict(phase=phase, id=1, writes=writes, revoked=revoked, dismounted=True,
+                    wire=dict(connections=1, inventories=1, disabled_checks=1, calls=0,
+                              acknowledgements=2, emitted=0, closed=True), **extra)
+    return dict(case="input_reload", dismounted=True, loads=[
+        load("retired", 0, 1), load("reopened", 1, None, stale_rejected=True, replay_ignored=True)
+    ])
+
+
 class PreflightTests(unittest.TestCase):
+    def test_input_reload_needs_two_complete_distinct_generations(self):
+        verify = driver["verify_input_reload"]
+        case = input_reload_receipt()
+        verify(case)
+        retired, reopened = case["loads"]
+        for node, change in (
+            (case, {"loads": [retired]}), (case, {"loads": [retired, retired]}),
+            (case, {"loads": [reopened, retired]}), (retired, {"revoked": None}),
+            (retired, {"revoked": True}), (retired, {"writes": 1}),
+            (retired, {"dismounted": False}), (reopened, {"id": 2}),
+            (reopened, {"id": True}), (retired, {"id": 2}),
+            (reopened, {"revoked": 1}), (reopened, {"writes": 2}), (reopened, {"writes": True}),
+            (reopened, {"stale_rejected": 1}), (reopened, {"replay_ignored": False}),
+            (reopened, {"dismounted": 1}), (retired["wire"], {"connections": 2}),
+            (reopened["wire"], {"calls": 1}), (reopened["wire"], {"closed": 1}),
+        ):
+            with self.subTest(change=change), patch.dict(node, change), self.assertRaises(ValueError):
+                verify(case)
+        del reopened["revoked"]  # absent is not the confirmed null receipt
+        with self.assertRaises(ValueError):
+            verify(case)
+
+    def test_input_reload_failure_preserves_only_fixed_phase(self):
+        result = SimpleNamespace(stdout=b'{"failure":"input request missing"}', returncode=1,
+            stderr=b"running-case=input_reload\ninput-load=retired\ninput-load=reopened\ninput-load=private\n")
+        self.assertEqual(driver["failed_case"](result), dict(status="failed", stage="input_reload",
+                         failure="input request missing", code=1, input_load="reopened"))
+
     def test_exit_and_all_markers_required(self):
         verify = driver["verify_namespace"]
         ok = b"python\ngi\ngtk\nwebkit\n"
@@ -328,6 +366,7 @@ class DriverTests(unittest.TestCase):
                 dismounted=True,
                 pending_revoked=True,
                 wire={
+                    "connections": 1,
                     "inventories": 1,
                     "disabled_checks": 1,
                     "calls": 0,
@@ -348,6 +387,7 @@ class DriverTests(unittest.TestCase):
             "back": True,
             "frame": {"size": [480, 256], "label": "确认回执事件"},
             "wire": {
+                "connections": 1,
                 "inventories": 2,
                 "disabled_checks": 2,
                 "calls": 1,
@@ -363,17 +403,20 @@ class DriverTests(unittest.TestCase):
             idle("replayed_service", rejected_duplicate="service"),
             idle("watchdog_cancel", watchdog=True, back=True,
                  cancel_frame={"size": [480, 256], "cancelled": True}),
+            input_reload_receipt(),
         ]
         with self.assertRaisesRegex(ValueError, "missing service replay frame"):
             verify({"passed": True, "cases": cases})
         cases[3]["pending_frame"] = {"pending": True, "size": [480, 256]}
         verify({"passed": True, "cases": cases})
-        for broken in ([], [{}] * 5, cases[:4], cases[::-1]):
+        for broken in ([], [{}] * 6, cases[:5], cases[::-1]):
             with self.assertRaises(ValueError):
                 verify({"passed": True, "cases": broken})
         for node, change in [
             (good, {"back": False}),
             (good["wire"], {"acknowledgements": 4}),
+            (good["wire"], {"connections": True}),
+            (cases[5], {"loads": cases[5]["loads"][:1]}),
             (cases[2], {"pending_revoked": False}),
             (cases[2], {"pending_frame": cases[3]["pending_frame"]}),
             (cases[3]["pending_frame"], {"pending": 1}),
