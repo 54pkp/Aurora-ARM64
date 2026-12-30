@@ -184,6 +184,18 @@ impl Held {
     fn state(&self, key: &str) -> KeyState {
         KEYS.iter().position(|name| *name == key).map_or(UP, |i| self.keys[i])
     }
+
+    fn activity_is_current(&self, key: &str, call: PadCall, epoch: u64) -> bool {
+        if !call.valid() || epoch == 0 || epoch == RETIRED_EPOCH {
+            return false;
+        }
+        let held = self.state(key);
+        held.down && held.epoch == epoch && if PAD_KEYS.contains(&key) {
+            held.pad_call == Some(call)
+        } else {
+            self.root_binding == Some(key) && held.pad_call.is_none()
+        }
+    }
 }
 static HELD: std::sync::Mutex<Held> = std::sync::Mutex::new(Held::new());
 
@@ -231,6 +243,12 @@ pub fn publish_pad(generation:u64, call:PadCall, key:&str, down:bool) -> bool {
     HELD.lock().unwrap_or_else(|p| p.into_inner()).publish_pad(generation, call, key, down)
 }
 
+/// Read-only UI check for the same physical edge that produced actor speech.
+/// A current held level alone cannot relight a sample from before release.
+pub fn activity_is_current(key: &str, call: PadCall, epoch: u64) -> bool {
+    HELD.lock().unwrap_or_else(|p| p.into_inner()).activity_is_current(key, call, epoch)
+}
+
 pub fn is_down(key: &str) -> bool {
     HELD.lock().unwrap_or_else(|p| p.into_inner()).state(key).down
 }
@@ -246,6 +264,34 @@ pub(crate) fn with_key<R>(key: Option<&str>, f: impl FnOnce(KeyState) -> R) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m25f_activity_proof_dies_on_release_focus_cut_and_new_press() {
+        let call = PadCall { owner: 7, epoch: 8, generation: 9, target: PadTarget::Friend(42) };
+        let replacement = PadCall { generation: 10, ..call };
+        let mut h = Held::new();
+        let root = h.replace_root_binding(h.root_generation, Some("V")).unwrap();
+        assert!(h.publish_root(root, "V", true));
+        let first = h.state("V").epoch;
+        assert!(h.activity_is_current("V", call, first));
+        assert!(!h.activity_is_current("Mouse4", call, first));
+        assert!(h.publish_root(root, "V", false));
+        assert!(!h.activity_is_current("V", call, first));
+        assert!(h.publish_root(root, "V", true));
+        assert!(!h.activity_is_current("V", call, first));
+        let again = h.state("V").epoch;
+        assert!(h.activity_is_current("V", call, again));
+        h.retire_root(); // focus/panel loss also cuts a press with no release event
+        assert!(!h.activity_is_current("V", call, again));
+        assert!(!h.publish_root(root, "V", true));
+
+        assert!(h.publish_pad(h.pad_generation, call, "PadR3", true));
+        let pad = h.state("PadR3").epoch;
+        assert!(h.activity_is_current("PadR3", call, pad));
+        assert!(!h.activity_is_current("PadR3", replacement, pad));
+        h.reset(); // mute/call change cuts both producers
+        assert!(!h.activity_is_current("PadR3", call, pad));
+    }
 
     #[test]
     fn w22_root_publication_requires_current_epoch_and_binding() {
