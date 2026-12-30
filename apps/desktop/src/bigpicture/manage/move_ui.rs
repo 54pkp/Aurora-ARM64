@@ -1219,7 +1219,8 @@ fn show_stop_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, m
 
     let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(card));
     if fresh || !current || scrolling { buttons.disable(); }
-    let back = move_footer_target_visible(keep_rect, card).then(|| zoo::zoo_focus_button(
+    let back = move_footer_label_visible(ui, keep_rect, card.intersect(viewport), icons::X, keep, s)
+        .then(|| zoo::zoo_focus_button(
         &buttons, &mut bp.focus, keep_id, keep_rect, card,
         Some(icons::X), keep, zoo::ZooButtonState::Idle, false, true, s,
     ));
@@ -1914,7 +1915,7 @@ fn draw_move_target_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id,
     // covers the *whole* measured row, never a second overlapping control.
     let hit = super::steam_or_aurora_row(bp, ui, f, id, rect, icons::DRIVES,
         "", "", false, false);
-    let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(f.view).intersect(rect));
+    let p = ui.painter().with_clip_rect(move_target_clip(ui.clip_rect(), f.view, clip).intersect(rect));
     let ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL };
     let sub = if hit.focused { SpPalette::FOCUS_INK } else { zoo::CONTEXT_MENU_IDLE_INK };
     let top = rect.top() + (rect.height() - content_h)*0.5;
@@ -2587,7 +2588,8 @@ fn render_d01_move_modal(
 
     let mut cancel_ui = ui.new_child(egui::UiBuilder::new().max_rect(card));
     if fresh || !current { cancel_ui.disable(); }
-    let cancel_hit = move_footer_target_visible(cancel_rect, footer_clip).then(|| zoo::zoo_focus_button(
+    let cancel_hit = move_footer_label_visible(ui, cancel_rect, footer_clip, icons::X, t!("Cancel"), s)
+        .then(|| zoo::zoo_focus_button(
         &cancel_ui,
         &mut bp.focus,
         cancel_id,
@@ -3166,7 +3168,12 @@ pub(super) fn show(
         *y = row_rect.bottom() + move_gap;
         if compact {
             let full = format!("{}\n{status}", t!("Move to {path}", path = dest.display()));
-            hit.response = hit.response.take().map(|response| response.on_hover_text(full.clone()));
+            hit.response = hit.response.take().map(|response| {
+                // Same real row, no competing focus widget. An elided
+                // ordinal remains a full accessible destination/status.
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, selectable, full.as_str()));
+                response.on_hover_text(full.clone())
+            });
             if hit.focused { focused_target_path = Some(full); }
         }
         if hit.focused {
@@ -3617,6 +3624,21 @@ fn w52_move_compact_reason_and_second_library_touch_keep_exact_return() {
         assert!(returned.matches(origin, visit.wake, 27, true, Some(&chosen)));
         assert!(!returned.matches(move_origin(visit, &copy, &first), visit.wake, 27, true, Some(&chosen)));
         assert!(!returned.matches(origin, visit.wake, 27, true, Some(&select(22))));
+        // A scan that reorders identical-prefix rows changes the published
+        // list and inventory. Neither the old contact nor B may target the
+        // ordinal now occupying that location; the caller's rescan fallback
+        // receives the return instead. A newly reviewed exact row may proceed.
+        let reordered = TargetListStamp { inventory: 28, scale_bits: scale.to_bits(),
+            displayed: vec![second.clone(), first.clone()], scanned: vec![second.clone(), first.clone()] };
+        assert!(readiness_for_list(Some(&old), &reordered).is_none());
+        assert!(!release(continuous_target(readiness_for_list(Some(&old), &reordered), &copy, next, &second, &chosen)));
+        assert!(!returned.matches(origin, visit.wake, 28, true, Some(&chosen)));
+        assert!(!returned.matches(origin, visit.wake, 27, false, Some(&chosen)));
+        let insufficient = Err(StorageError::Insufficient { required: 64, available: 12 });
+        assert!(move_space_action_readable(Some(&insufficient), false), "error action is recheck only");
+        assert!(!move_space_action_readable(Some(&Ok(64)), false));
+        assert!(move_space_action_readable(Some(&Ok(64)), true));
+        assert!(!move_space_action_readable(None, true));
         assert!(take_move_return(&ctx).is_none());
     });
     out.textures_delta.clear();

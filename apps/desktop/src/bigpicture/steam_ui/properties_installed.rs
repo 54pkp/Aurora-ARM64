@@ -195,6 +195,61 @@
             (Some(manage_top), text_bottom.max(manage_top + height) + gap)
         }
 
+        // Stock info rows elide both captions at a fixed 55% value lane.
+        // Keep that face when the real measured strings fit, otherwise use
+        // the whole width and measured height for non-interactive text.
+        fn installed_info_inline(width: f32, row_h: f32, scale: f32,
+            title: Vec2, value: Vec2) -> bool {
+            let inner = (width - 28.0 * scale).max(1.0);
+            value.x <= inner * 0.55 && title.x + value.x + 12.0 * scale <= inner
+                && title.y.max(value.y) <= row_h
+        }
+        fn installed_info_galleys(p: &egui::Painter, title: &str, value: &str, width: f32, s: f32)
+            -> [std::sync::Arc<egui::Galley>; 2] {
+            let pad = (14.0 * s).min(width.max(0.0) * 0.12);
+            let galley = |text: &str, font: egui::FontId| {
+                let mut job = egui::text::LayoutJob::simple(text.to_owned(), font,
+                    Color32::PLACEHOLDER, (width - 2.0 * pad).max(1.0));
+                job.wrap.break_anywhere = true;
+                p.layout_job(job)
+            };
+            [galley(title, w::font(SpTypography::FIELD_LABEL * s)),
+                galley(value, w::font(SpTypography::ACTIVITY_META * s))]
+        }
+        fn paint_installed_info_row(ui: &Ui, left: f32, top: f32, width: f32, row_h: f32,
+            clip: Rect, title: &str, value: &str, s: f32) -> f32 {
+            let p = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
+            let title_size = p.layout_no_wrap(title.to_owned(), w::font(SpTypography::FIELD_LABEL * s),
+                Color32::PLACEHOLDER).size();
+            let value_size = p.layout_no_wrap(value.to_owned(), w::font(SpTypography::ACTIVITY_META * s),
+                Color32::PLACEHOLDER).size();
+            if installed_info_inline(width, row_h, s, title_size, value_size) {
+                let rect = Rect::from_min_size(pos2(left, top), vec2(width, row_h));
+                primitives::sp_row_info(&p, rect, title, value, s);
+                return rect.bottom();
+            }
+            let [label, info] = installed_info_galleys(&p, title, value, width, s);
+            let pad = (14.0 * s).min(width.max(0.0) * 0.12);
+            let inset = 6.0 * s;
+            let gap = 4.0 * s;
+            let h = (label.size().y + info.size().y + gap + 2.0 * inset).max(row_h);
+            let rect = Rect::from_min_size(pos2(left, top), vec2(width, h));
+            let row_p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+            let x = left + pad;
+            let value_top = top + inset + label.size().y + gap;
+            row_p.galley(pos2(x, top + inset), label, SpPalette::GREYNEUTRAL_12);
+            row_p.galley(pos2(x, value_top), info, SpPalette::HIGH_EMPHASIS);
+            row_p.line_segment([pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
+                Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR));
+            rect.bottom()
+        }
+        fn installed_action_visible(target: Rect, viewport: Rect) -> bool {
+            target.is_finite() && target.is_positive() && viewport.is_finite()
+                && target.width() + 0.01 >= paint::MIN_HIT_TARGET_PX
+                && target.height() + 0.01 >= paint::MIN_HIT_TARGET_PX
+                && viewport.contains_rect(target)
+        }
+
         fn installed_action_needs_reveal(target: Rect, viewport: Rect) -> bool {
             target.is_finite() && target.is_positive() && viewport.is_finite()
                 && target.height() <= viewport.height()
@@ -365,6 +420,12 @@
                 assert!(installed_action_needs_reveal(target(172.0, 48.0), viewport));
                 assert!(!installed_action_needs_reveal(target(24.0, 48.0), viewport));
                 assert!(!installed_action_needs_reveal(target(-16.0, 168.0), viewport));
+                assert!(installed_action_visible(target(24.0, 48.0), viewport));
+                assert!(!installed_action_visible(target(172.0, 48.0), viewport));
+                let painted = target(24.0, 48.0);
+                let child_clip = Rect::from_min_max(viewport.min, pos2(viewport.right(), painted.center().y));
+                assert!(!installed_action_visible(painted, viewport.intersect(child_clip)));
+                assert!(!installed_action_visible(Rect::from_center_size(painted.center(), vec2(8.0, 8.0)), viewport));
             }
             assert_eq!(installed_return_target(Some(scan),move_id,verify_id,manage_id,true,true,true,None),move_id);
             assert_eq!(installed_return_target(Some(scan),move_id,verify_id,manage_id,true,true,true,Some(scan)),scan);
@@ -440,6 +501,15 @@
                         value_job.wrap.break_anywhere = true;
                         let value_galley = p.layout_job(value_job);
                         assert!(value_galley.rows.len() > 1 && !value_galley.elided);
+                        // Same full content for Location and legacy path/capacity
+                        // fields, even a single unbroken synthetic folder.
+                        let location = "/fixture/".to_owned() + &"long-volume-name-no-spaces".repeat(24);
+                        let [heading, detail] = installed_info_galleys(p, "Location", &location, size_width, scale);
+                        assert!(!heading.elided && !detail.elided && detail.rows.len() > 1);
+                        assert_eq!(detail.text(), location.as_str());
+                        assert!(detail.size().x <= size_width + 1.0);
+                        assert!(!installed_info_inline(size_width, 48.0 * scale, scale,
+                            heading.size(), vec2(size_width * 2.0, detail.size().y)));
                         let label_galley = p.layout(format!("{}: ", t!("Size of installation")),
                             w::font(SpTypography::ACTIVITY_META * scale), Color32::PLACEHOLDER, size_width.max(1.0));
                         let top = 30.0;
@@ -1119,25 +1189,14 @@
                 }
                 y = next_y;
             } else {
-                primitives::sp_row_info(ui.painter(), Rect::from_min_size(pos2(left,y),vec2(width,row_h)),
+                y = paint_installed_info_row(ui, left, y, width, row_h, clip,
                     t!("Size of installation"), &storage, s);
-                y += row_h;
             }
 
-            let action_target = |rect: Rect| {
-                if odin_body {
-                    rect
-                } else {
-                    Rect::from_center_size(rect.center(), vec2(
-                        rect.width().max(paint::MIN_HIT_TARGET_PX),
-                        rect.height().max(paint::MIN_HIT_TARGET_PX),
-                    ))
-                }
-            };
-            let fully_visible = |target: Rect| {
-                target.is_finite() && target.is_positive()
-                    && clip.is_finite() && clip.contains_rect(target)
-            };
+            // The registered rectangle is the actual painted card or well.
+            // Never expand a hit rectangle outside a smaller painted button.
+            let installed_action_clip = clip.intersect(ui.clip_rect());
+            let fully_visible = |target: Rect| installed_action_visible(target, installed_action_clip);
 
             // Keep the official side-by-side card whenever all three text
             // lanes fit. At a narrow viewport or larger type, measure a
@@ -1155,9 +1214,11 @@
                 || row == scan_id || row == manage_id || row == manage_back);
             let verify_id = Id::unique(("bp-manage-verify", id));
             let reveal_root_action = |ui: &Ui, focus: &mut Focus, row: Id, target: Rect| {
-                // Move and Verify share the full-visibility requirement. If a long
-                // label displaced the well, the first controller edge only reveals it.
-                if odin_body && (row == verify_id || row == move_id) && fresh && ui.is_enabled() && ui.is_visible()
+                // A displaced action well can be registered for scroll reveal,
+                // but the first clipped controller edge never opens a child.
+                if (row == verify_id || row == move_id || row == manage_id || row == scan_id
+                    || row == move_back || row == manage_back || row == browse_id)
+                    && fresh && ui.is_enabled() && ui.is_visible()
                     && !ui.ctx().will_discard() && focus.last_dir.is_none() && !focus.moved
                     && focus.controller_press_on(row)
                     && installed_action_needs_reveal(target, clip.intersect(ui.clip_rect()))
@@ -1169,7 +1230,8 @@
             };
             let draw_action = |ui: &Ui, focus: &mut Focus, y: &mut f32, row: Id,
                                title: &str, caption: &str, disabled: Option<&str>| {
-                let base_h = if odin_body { card_detail_h } else { row_h };
+                let clip = clip.intersect(ui.clip_rect());
+                let base_h = (if odin_body { card_detail_h } else { row_h }).max(paint::MIN_HIT_TARGET_PX);
                 let font = w::font(SpTypography::FIELD_LABEL * s);
                 let desc = w::font(SpTypography::FIELD_DESC * s);
                 let p = ui.painter();
@@ -1192,7 +1254,7 @@
                 if !stacked || inner <= 0.0 || !inner.is_finite() {
                     let rect = Rect::from_min_size(pos2(left, *y), vec2(width, base_h));
                     *y += base_h + gap;
-                    let target = action_target(rect);
+                    let target = rect;
                     if inner <= 0.0 || !target.is_finite() || !target.is_positive() {
                         return (false, target);
                     }
@@ -1212,7 +1274,7 @@
                             None, Some(caption), false, s).activated
                     };
                     let hit = move_gesture.map_or(hit, |witness| witness.accept(ui,row,hit));
-                    return (hit && fully_visible(target), target);
+                    return (hit && installed_action_visible(target, clip), target);
                 }
 
                 let layout = |text: &str, font: egui::FontId, lane: f32| {
@@ -1229,8 +1291,10 @@
                 let inset_y = 8.0 * s;
                 let line_gap = 4.0 * s;
                 let reason_h = reason_g.as_ref().map_or(0.0, |g| line_gap + g.size().y);
-                let btn_w = (caption_g.size().x + 2.0 * button_pad_x).min(inner);
-                let btn_h = (caption_g.size().y + 2.0 * inset_y).max(40.0 * s);
+                let btn_w = (caption_g.size().x + 2.0 * button_pad_x)
+                    .max(paint::MIN_HIT_TARGET_PX).min(inner);
+                let btn_h = (caption_g.size().y + 2.0 * inset_y).max(40.0 * s)
+                    .max(paint::MIN_HIT_TARGET_PX);
                 let h = (2.0 * inset_y + title_g.size().y + reason_h + line_gap + btn_h).max(base_h);
                 let rect = Rect::from_min_size(pos2(left, *y), vec2(width, h));
                 let button_rect = Rect::from_min_size(
@@ -1239,7 +1303,7 @@
                 );
                 // The wrapped description may be taller than the viewport.
                 // Reveal and confirm the actual well, not the entire card.
-                let target = action_target(button_rect);
+                let target = button_rect;
                 *y += h + gap;
                 let shown = rect.intersect(clip);
                 if !target.is_finite() || !target.is_positive() {
@@ -1255,7 +1319,7 @@
                         resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     }
                     let pressed = move_gesture.map_or(hit.activated, |witness| witness.accept(ui,row,hit.activated));
-                    (hit.focused, pressed && fully_visible(target))
+                    (hit.focused, pressed && installed_action_visible(target, clip))
                 } else {
                     if focus.current == Some(row) {
                         focus.take_press();
@@ -1542,7 +1606,9 @@
                         && !bp.pin_modal_open() && !bp.is_lock_screen_active()
                         && !has_inline_confirm && !bp.cloud_conflict.is_open()
                         && !bp.activate_product.is_open() && !bp.guide_chord_sheet);
-                    paint_installed_manage_option(ui, &mut bp.focus, manage_id, rect, clip, galley, scope, s)
+                    reveal_root_action(ui, &mut bp.focus, manage_id, rect);
+                    paint_installed_manage_option(ui, &mut bp.focus, manage_id, rect,
+                        clip.intersect(ui.clip_rect()), galley, scope.filter(|_| fully_visible(rect)), s)
                 } else {
                     action(ui, &mut bp.focus, &mut y, manage_id, t!("Manage installed files"),
                            t!("Manage"), (!manage_ready).then(|| if conflicting_work { t!("Busy") }
@@ -1622,9 +1688,7 @@
             if let Some(FilePanel::Review(report)) = panel.as_ref() {
                 let label = t!("Move to {path}", path = report.target_library.display());
                 let status = format!("{} / {}", ui::bytes(report.game_bytes), ui::bytes(report.available_bytes));
-                let line = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                primitives::sp_row_info(ui.painter(), line, &label, &status, s);
-                y += row_h;
+                y = paint_installed_info_row(ui, left, y, width, row_h, clip, &label, &status, s);
                 bp.preferred = Some(move_back);
                 let cancel = action(ui, &mut bp.focus, &mut y, move_back, t!("Review move"),
                     t!("Cancel"), None) && fresh;
@@ -1703,10 +1767,8 @@
                 // Scoped cache & compatibility prefix cleanup (Cancel focused by default).
                 if matches!(panel.as_ref(), Some(FilePanel::Manage)) && next_panel.is_some() && !secondary {
                 let path = g.install_dir.display().to_string();
-                primitives::sp_row_info(ui.painter(),
-                    Rect::from_min_size(pos2(left,y),vec2(width,row_h)),
+                y = paint_installed_info_row(ui, left, y, width, row_h, clip,
                     t!("Location"), &path, s);
-                y += row_h;
                     let cleanup_locked =
                         busy || !base_enabled || !copy_live;
                     let shader_id = Id::unique(("bp-manage-clean-shader", id));
