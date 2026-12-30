@@ -6057,6 +6057,12 @@ pub(super) struct ThemePreviewPaint {
     pub(super) hits: Vec<ThemePreviewHit>,
 }
 
+impl ThemePreviewPaint {
+    pub(super) fn panel_rect(&self) -> Rect {
+        self.panel
+    }
+}
+
 /// Retain the paint-only API used by existing layout and frozen-theme tests.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn paint_theme_preview(
@@ -6064,7 +6070,7 @@ pub(super) fn paint_theme_preview(
 ) -> Option<Rect> {
     let mut preview = ThemePreviewState::make(prefs, false);
     paint_theme_preview_state(ui, t, screen, scale, &mut preview.state, false)
-        .map(|paint| paint.panel)
+        .map(|paint| paint.panel_rect())
 }
 
 fn paint_theme_preview_state(
