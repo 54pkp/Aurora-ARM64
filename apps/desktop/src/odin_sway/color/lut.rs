@@ -10,88 +10,96 @@
 #[path = "native.rs"]
 pub(super) mod native;
 #[path = "tuning.rs"]
-pub(super) mod tuning;
+mod tuning_math;
+use tuning_math::{Curve, GAMMA};
 
-const GAMMA: f64 = 2.2;
+pub(super) mod tuning {
+    pub(in super::super) use super::tuning_math::Tuning;
+
+    #[cfg(test)]
+    mod tests {
+        use super::Tuning;
+        use super::super::{Method, Tables};
+        fn t(s: &str) -> Tuning { Tuning::parse(s).unwrap() }
+
+        #[test]
+        fn native_settings_swatch_matches_every_quantized_tuned_cube_knot() {
+            for steps in [[8,2,4,0], [6,2,4,7], [10,4,6,19], [0,0,0,20]] {
+                let t = Tuning::from_steps(steps).unwrap();
+                let bytes = Tables::tuned_bytes(t).unwrap();
+                for blue in 0..17u8 { for green in 0..17u8 { for red in 0..17u8 {
+                    let pos = (257 + usize::from(red) + 17 * usize::from(green)
+                               + 289 * usize::from(blue)) * 16;
+                    let shown = t.swatch([red, green, blue]);
+                    for c in 0..3 {
+                        let at = pos + 4*c;
+                        let channel = u32::from_le_bytes(bytes[at..at+4].try_into().unwrap());
+                        assert_eq!(u32::from(shown[c]), ((channel / 65537) + 128) / 257);
+                    }
+                }}}
+            }
+        }
+
+        #[test]
+        fn tuned_g22_default_and_explicit_identity_are_exact_uniform_bytes() {
+            let old = Tables::build(100., 650., Method::Uniform).unwrap().bytes();
+            for id in ["g22-auto:neutral", "g22-auto:soft-highlights:sat=1,mid=1,shoulder=0,ev=0"] {
+                assert_eq!(Tables::tuned_bytes(t(id)).unwrap(), old);
+            }
+            for arg in ["g22-auto:soft-highlights", "g22-auto:neutral:ev=1", "g22-auto:neutral:mid=.8",
+                        "g22-auto:neutral:sat=0", "g22-auto:neutral:shoulder=0.7"] {
+                let out = Tables::tuned_bytes(t(arg)).unwrap();
+                assert_eq!(out.len(), 82_720);
+                assert_eq!(out[..257*16], old[..257*16]);
+                assert!(out.chunks_exact(16).all(|e| e[12..] == [0; 4]));
+                assert_ne!(out, old, "{arg}");
+            }
+        }
+
+        #[test]
+        fn tuned_g22_token_limits_and_rejections() {
+            for s in ["", "neutral:", "neutral:ev=2.001", "neutral:mid=0", "neutral:sat=1.51",
+                      "neutral:shoulder=-.01", "neutral:ev=1,ev=0", "neutral:other=1", "neutral:sat=NaN",
+                      "neutral:mid=inf", "neutral:ev=1e300", "neutral:ev=/tmp/a", "neutral:ev=1;cmd",
+                      "neutral:sat=1,", "neutral:mid= 1", "neutral:ev=-2.001", "neutral:shoulder=1.01"] {
+                assert!(Tuning::parse(&format!("g22-auto:{s}")).is_err(), "{s}");
+            }
+            assert!(Tuning::parse("uniform").is_err());
+            assert!(Tuning::parse(&format!("g22-auto:neutral:ev={}", "0".repeat(122))).is_err());
+            t("g22-auto:neutral:ev=-2,mid=.5,sat=1.5,shoulder=1");
+            t("g22-auto:neutral:ev=2,mid=2,sat=0,shoulder=0");
+        }
+
+        #[test]
+        fn tuned_g22_gray_monotonic_and_saturation_luma() {
+            for arg in ["g22-auto:soft-highlights","g22-auto:neutral:ev=2,mid=2,sat=1.5,shoulder=1",
+                        "g22-auto:neutral:ev=-2,mid=0.5,sat=0"] {
+                let t = t(arg);
+                let mut prev = 0.;
+                for i in 0..=4096 {
+                    let g = t.apply([i as f64 / 4096.; 3]);
+                    assert!(g[0].is_finite() && g[0] >= prev && g[0] <= 1.);
+                    assert_eq!(g,[g[0];3]);
+                    prev = g[0];
+                }
+                assert_eq!(t.apply([0.;3]),[0.;3]);
+                assert_eq!(prev,1.);
+            }
+            let rgb: [f64;3] = [0.8, 0.4, 0.1];
+            let y = |a: [f64;3]| 0.22897456406974875*a[0].powf(2.2)
+                + 0.6917385218365064*a[1].powf(2.2) + 0.079286914093745*a[2].powf(2.2);
+            let gray = t("g22-auto:neutral:sat=0").apply(rgb);
+            assert_eq!(gray, [gray[0]; 3]);
+            assert!((y(gray)-y(rgb)).abs() < 1e-12);
+            let high = t("g22-auto:neutral:sat=1.5,shoulder=1").apply(rgb);
+            assert!(high.into_iter().all(|v| (0.0..=1.0).contains(&v)));
+            assert!((y(high)-y(rgb)).abs() < 1e-12);
+        }
+    }
+}
 pub(super) const EDGE: usize = 17;
 pub(super) const IGC: usize = 257;
 type Rgb = [f64; 3];
-
-#[derive(Clone, Copy)]
-struct Curve {
-    sdr_range: f64,
-    hdr_range: f64,
-}
-
-impl Curve {
-    fn new(white: f64, peak: f64) -> Option<Self> {
-        if !(1.0..=1000.0).contains(&white) || !(white..=10_000.0).contains(&peak) {
-            return None;
-        }
-        let span = |nits: f64| 32.0 * (nits / 10_000.).powf(1.0 / 2.4);
-        Some(Self {
-            sdr_range: span(white),
-            hdr_range: span(peak),
-        })
-    }
-
-    // Invert the three segments of the neutral BT.2446 A compression.
-    // The tabulated knots are rounded. Keep gaps at the join flat to
-    // avoid a reversal near the shoulders of the curve.
-    fn expand(self, linear: f64) -> f64 {
-        if linear <= 0.0 {
-            return 0.;
-        }
-        if linear >= 1.0 {
-            return 1.;
-        }
-        let c = (self.sdr_range * linear.powf(1.0 / 2.4)).ln_1p() / self.sdr_range.ln_1p();
-        const LO: f64 = 0.7399;
-        const HI: f64 = 0.9909;
-        let code = if c <= 1.077 * LO {
-            c / 1.077
-        } else if c >= 0.5 * (1. + HI) {
-            2. * c - 1.
-        } else {
-            let d = 2.7811_f64.powi(2) - 4. * 1.151 * (0.6302 + c);
-            (2. * (0.6302 + c) / (2.7811 + d.sqrt())).clamp(LO, HI)
-        };
-        ((code * self.hdr_range.ln_1p()).exp_m1() / self.hdr_range).powf(2.4)
-    }
-
-    fn channel(self, x: f64) -> f64 {
-        self.expand(x.powf(GAMMA)).powf(GAMMA.recip())
-    }
-
-    fn map(self, rgb: Rgb) -> Rgb {
-        // One gain for all three linear components avoids introducing a
-        // different hue for channels below the peak. Using the same gamma
-        // on both ends allows that gain to be expressed in encoded space.
-        let max = rgb.into_iter().fold(0.0, f64::max);
-        if max == 0.0 {
-            return [0.; 3];
-        }
-        // Divide first so every peak channel stays exactly one on the flat joins.
-        let peak = self.channel(max);
-        rgb.map(|x| (x / max).clamp(0., 1.) * peak)
-    }
-
-    fn inverse(self, encoded: f64) -> f64 {
-        if encoded == 0. || encoded == 1. {
-            return encoded;
-        }
-        let (mut a, mut b) = (0., 1.);
-        for _ in 0..48 {
-            let mid = 0.5 * (a + b);
-            if self.channel(mid) < encoded {
-                a = mid;
-            } else {
-                b = mid;
-            }
-        }
-        (a + b) * 0.5
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Method {
@@ -148,8 +156,8 @@ impl Tables {
         for blue in knots {
             for green in knots {
                 for red in knots {
-                    let native = curve.map([red, green, blue]);
-                    cube.push(entry(tune.map_or(native, |t| t.apply(native))));
+                    let rgb = [red, green, blue];
+                    cube.push(entry(tune.map_or_else(|| curve.map(rgb), |t| t.map_source(curve, rgb))));
                 }
             }
         }
