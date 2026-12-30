@@ -512,6 +512,7 @@ pub(crate) struct PinLockModal {
     clear_batch: PinClearBatch,
     held_confirm: PinHeldConfirm,
     entry_surface: Option<PinEntrySurface>,
+    controller_count: Option<usize>,
     cooldown_reentry: PinCooldownReentry,
     feedback: Option<PinFeedback>,
     feedback_presentation: Option<PinFeedbackPresentation>,
@@ -598,6 +599,7 @@ impl PinLockModal {
             clear_batch: PinClearBatch::default(),
             held_confirm: PinHeldConfirm::default(),
             entry_surface: None,
+            controller_count: None,
             cooldown_reentry: PinCooldownReentry::default(),
             feedback: None,
             feedback_presentation: None,
@@ -681,6 +683,25 @@ impl PinLockModal {
             self.observed_press_frame = Some(frame);
         }
         changed
+    }
+
+    /// A changed controller inventory is only a reason to discard input.
+    /// It must never decide access or reset the controller's cooldown.
+    fn observe_controller_count(&mut self, count: usize) -> bool {
+        let changed = self.controller_count.replace(count).is_some_and(|old| old != count);
+        if changed {
+            self.retire_controller_entry(count);
+        }
+        changed
+    }
+
+    fn retire_controller_entry(&mut self, count: usize) {
+        self.controller_count = Some(count);
+        // The same page's existing return target is still subject to its
+        // normal owner/visit checks. Only the temporary entry is retired.
+        let origin = self.return_origin;
+        self.retire_entry();
+        self.return_origin = origin;
     }
 
     /// A skipped ROOT frame, hidden/clipped view or focus loss may leave old
@@ -1670,7 +1691,9 @@ impl PinLockModal {
         let visibility_retired = self.observe_entry_visibility(frame_nr, visible);
         let surface_retired = surface.filter(|_| visible)
             .is_some_and(|surface| self.observe_entry_surface(frame_nr, surface));
-        let retired = visibility_retired || surface_retired;
+        let controller_retired = ctx.viewport_id() == egui::ViewportId::ROOT
+            && self.observe_controller_count(bp.pads);
+        let retired = visibility_retired || surface_retired || controller_retired;
         if retired {
             bp.retire_pin_input();
             ctx.stop_dragging();
@@ -3859,6 +3882,61 @@ mod tests {
         assert!(!modal.observe_entry_visibility(12, true)); // duplicate pass
         assert!(modal.observe_entry_visibility(14, true)); // skipped presentation
         assert!(modal.digits.is_empty());
+    }
+
+    #[test]
+    fn w53_pin_controller_count_boundary_clears_both_drafts_and_fences_recovery() {
+        let mut modal = PinLockModal::open(PinModalPurpose::ConfigureNew, 1);
+        assert!(!modal.observe_controller_count(1));
+        modal.stage = ConfigureStage::ConfirmSecond {
+            first_digits: vec![PinInputKey::Digit(1); MIN_PIN_LEN],
+        };
+        modal.digits.push(PinInputKey::Digit(2));
+        modal.focus = KeypadCell::Confirm;
+        modal.feed_presses(&[], 10);
+        assert_eq!(modal.mandatory_frame_armed(11, true, true), (false, true));
+        modal.feed_presses(&[(Press::A, false)], 12);
+        assert!(!modal.pending_presses.is_empty());
+        assert!(modal.observe_controller_count(0));
+        assert!(modal.stage == ConfigureStage::EnterFirst && modal.digits.is_empty());
+        assert_eq!(modal.focus, KeypadCell::Digit(1));
+        assert!(modal.pending_presses.is_empty());
+        assert!(modal.observe_controller_count(1));
+        assert!(!modal.observe_controller_count(1));
+        modal.feed_presses(&[(Press::A, false)], 13);
+        assert!(modal.pending_presses.is_empty());
+        assert!(!modal.entry_neutral(13, true));
+        assert_eq!(modal.mandatory_frame_armed(13, true, false), (false, false));
+        assert_eq!(modal.mandatory_frame_armed(14, true, true), (false, true));
+        assert_eq!(modal.mandatory_frame_armed(14, true, true), (false, false));
+        assert_eq!(modal.mandatory_frame_armed(15, true, false), (true, false));
+    }
+
+    #[test]
+    fn w53_pin_controller_boundary_never_retires_cooldown_or_lock() {
+        let mut ctrl = configured_controller("1234"); // synthetic fixture, never persisted
+        let mut modal = PinLockModal::open(PinModalPurpose::Unlock, 100);
+        assert!(!modal.observe_controller_count(2));
+        for now in 100..103 {
+            for _ in 0..MIN_PIN_LEN {
+                assert!(modal.push_digit(9, &ctrl, now));
+            }
+            assert_eq!(modal.submit(&mut ctrl, now), PinModalOutcome::Pending);
+        }
+        let remaining = ctrl.remaining_cooldown_secs(103);
+        let attempts = ctrl.failed_attempts();
+        let locked = ctrl.state();
+        assert!(remaining > 0 && attempts == 3);
+        assert!(modal.observe_controller_count(1));
+        modal.keep_focus_visible(true);
+        assert_eq!(modal.focus, KeypadCell::Cancel);
+        assert_eq!(modal.entered_len(), 0);
+        assert!(matches!(modal.feedback, Some(PinFeedback::Cooldown { .. })));
+        assert_eq!(ctrl.remaining_cooldown_secs(103), remaining);
+        assert_eq!(ctrl.failed_attempts(), attempts);
+        assert_eq!(ctrl.state(), locked);
+        assert_eq!(modal.handle_back(), PinModalOutcome::Cancelled);
+        assert_eq!(ctrl.state(), locked);
     }
 
     #[test]
