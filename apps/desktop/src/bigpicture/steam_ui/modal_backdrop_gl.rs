@@ -262,24 +262,34 @@ fn key(power: bool) -> Id {
 pub(crate) struct PowerBackdrop(Option<State>);
 impl PowerBackdrop {
     pub(crate) fn new(ctx: &Context, has_glow: bool) -> Self {
+        // A new renderer admission supersedes both keys even when the
+        // replacement cannot use Glow. Delayed callbacks holding the old
+        // Arc must fail closed; only its old owner may destroy GL handles.
+        if let Some(previous) = ctx.data(|d| d.get_temp::<State>(key(false))) {
+            if let Ok(mut old) = previous.lock() {
+                old.retire();
+            }
+        }
         let state = has_glow.then(State::default);
-        if let Some(state) = &state {
-            let power = std::env::var_os("AURORA_EXPERIMENTAL_POWER_BACKDROP").as_deref()
-                == Some(std::ffi::OsStr::new("1"));
-            ctx.data_mut(|d| {
+        let power = std::env::var_os("AURORA_EXPERIMENTAL_POWER_BACKDROP").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        ctx.data_mut(|d| {
+            d.remove::<State>(key(false));
+            d.remove::<State>(key(true));
+            if let Some(state) = &state {
                 d.insert_temp(key(false), state.clone());
                 if power {
                     d.insert_temp(key(true), state.clone());
                 }
-            });
-        }
+            }
+        });
         Self(state)
     }
 
     pub(crate) fn on_exit(&mut self, gl: Option<&glow::Context>) {
         let Some(state) = self.0.take() else { return };
         let Ok(mut cache) = state.lock() else { return };
-        cache.failed = true;
+        cache.retire();
         let Some(resources) = cache.resources.take() else {
             return;
         };
@@ -518,6 +528,40 @@ fn exact_callback_ppp(expected: f32, actual: f32) -> bool {
     expected.is_finite() && expected > 0.0 && expected.to_bits() == actual.to_bits()
 }
 
+/// The full viewport (not this marker's clipped rectangle or safe area) is
+/// the drawable mapping. The exact currently completed frame and pass are
+/// required as well: stale work from another scene is not a current sample.
+#[derive(Clone, Copy)]
+struct RootCallbackStamp {
+    frame: u64,
+    pass: u64,
+    root_size_px: [u32; 2],
+    ppp: f32,
+}
+
+impl RootCallbackStamp {
+    fn new(frame: u64, pass: u64, root: Rect, ppp: f32) -> Option<Self> {
+        if !root.is_finite() || !root.is_positive() || !ppp.is_finite() || ppp <= 0.0 {
+            return None;
+        }
+        let size = [root.width(), root.height()].map(|v| (v * ppp).round());
+        if size.into_iter().any(|v| !v.is_finite() || v < 1.0 || v >= i32::MAX as f32) {
+            return None;
+        }
+        Some(Self { frame, pass, root_size_px: size.map(|v| v as u32), ppp })
+    }
+
+    fn permits(self, completed_frame: u64, completed_pass: u64,
+        actual_size: [u32; 2], actual_ppp: f32) -> bool {
+        // egui 0.37 increments frame once at run_ui completion and pass
+        // once at end_pass. Only the final output's own pass can render.
+        self.frame.checked_add(1) == Some(completed_frame)
+            && self.pass.checked_add(1) == Some(completed_pass)
+            && self.root_size_px == actual_size
+            && exact_callback_ppp(self.ppp, actual_ppp)
+    }
+}
+
 /// A confirmed paired footer cannot use an independent capture after its
 /// first marker: that root may already contain the body Gaussian. Missing,
 /// wrong mapping or consumed receipt means the existing dim-only fallback.
@@ -620,6 +664,11 @@ fn same_frame_callback(
         }
         return None;
     }
+    let ctx = p.ctx().clone();
+    let expected = RootCallbackStamp::new(
+        ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr(),
+        ctx.input(|i| i.viewport_rect()), expected_ppp,
+    )?;
     let Some(state) = p
         .ctx()
         .data(|d| d.get_temp::<State>(key(matches!(surface, Surface::Power))))
@@ -646,17 +695,22 @@ fn same_frame_callback(
         record_test_glass_sigma(p.ctx(), blur.sigma_points());
     }
     Some(Arc::new(CallbackFn::new(move |info, painter| {
-        let kernel = blur.kernel(info.pixels_per_point);
+        // Check the render mapping before claiming a diagnostic readback
+        // or trying to use/reallocate the underlying GL resources.
+        let current = expected.permits(ctx.cumulative_frame_nr_for(ViewportId::ROOT),
+            ctx.cumulative_pass_nr_for(ViewportId::ROOT), info.screen_size_px,
+            info.pixels_per_point);
+        let kernel = current.then(|| blur.kernel(info.pixels_per_point)).flatten();
         let metrics = (info.screen_size_px, info.pixels_per_point);
         static CLAIMED: AtomicBool = AtomicBool::new(false);
         let mode = if qam { qam_trace_mode() } else { TraceMode::Off };
-        let mut probe = claim_probe(mode, settled, &CLAIMED).then(|| FrameProbe {
+        let mut probe = (current && claim_probe(mode, settled, &CLAIMED)).then(|| FrameProbe {
             roi_enabled: matches!(mode, TraceMode::RoiOnce | TraceMode::StagesOnce),
             stages_enabled: mode == TraceMode::StagesOnce, ..FrameProbe::default()
         });
         let radius = kernel.as_ref().map(|kernel| kernel.radius);
         let pass = match state.lock() {
-            Ok(mut state) if !exact_callback_ppp(expected_ppp, info.pixels_per_point) => {
+            Ok(mut state) if !current => {
                 let _ = state.retire_side_source();
                 Pass::Mapping
             }
@@ -1224,6 +1278,11 @@ impl Resources {
     }
 }
 impl Cache {
+    fn retire(&mut self) {
+        self.failed = true;
+        let _ = self.retire_side_source();
+    }
+
     fn retire_side_source(&mut self) -> Option<SavedSideSource> {
         self.resources.as_mut().and_then(|r| r.side_source.take())
     }
@@ -1281,6 +1340,101 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m27a_modal_callback_rejects_old_size_same_dpr_and_stale_frame_or_pass() {
+        use egui::{RawInput, pos2};
+        let root = Rect::from_min_max(pos2(0.0, 0.0), pos2(320.0, 160.0));
+        let stamp = RootCallbackStamp::new(7, 11, root, 1.25).unwrap();
+        assert!(stamp.permits(8, 12, [400, 200], 1.25));
+        assert!(!stamp.permits(8, 12, [399, 200], 1.25));
+        assert!(!stamp.permits(8, 12, [400, 200], 1.5));
+        assert!(!stamp.permits(9, 12, [400, 200], 1.25));
+        assert!(!stamp.permits(8, 13, [400, 200], 1.25));
+        assert!(RootCallbackStamp::new(7, 11, root, f32::NAN).is_none());
+        assert!(RootCallbackStamp::new(7, 11, Rect::NOTHING, 1.0).is_none());
+
+        // The real egui run_ui counters advance after the plan, before
+        // the renderer receives the callback; a later scene is not accepted.
+        let ctx = Context::default();
+        let mut planned = None;
+        let mut output = ctx.run_ui(RawInput { screen_rect: Some(root), ..Default::default() }, |ui| {
+            let c = ui.ctx();
+            planned = RootCallbackStamp::new(c.cumulative_frame_nr(), c.cumulative_pass_nr(),
+                c.input(|i| i.viewport_rect()), c.pixels_per_point());
+        });
+        output.textures_delta.clear();
+        let planned = planned.unwrap();
+        let done = (ctx.cumulative_frame_nr_for(ViewportId::ROOT),
+            ctx.cumulative_pass_nr_for(ViewportId::ROOT));
+        assert!(planned.permits(done.0, done.1, planned.root_size_px, planned.ppp));
+        let mut next = ctx.run_ui(RawInput { screen_rect: Some(root.with_max_x(360.0)),
+            ..Default::default() }, |_| {});
+        next.textures_delta.clear();
+        assert!(!planned.permits(ctx.cumulative_frame_nr_for(ViewportId::ROOT),
+            ctx.cumulative_pass_nr_for(ViewportId::ROOT), planned.root_size_px, planned.ppp));
+    }
+
+    #[test]
+    fn m27a_replaced_renderer_retires_fake_resources_without_reusing_old_admission() {
+        let ctx = Context::default();
+        let mut first = PowerBackdrop::new(&ctx, true);
+        let old = ctx.data(|d| d.get_temp::<State>(key(false))).unwrap();
+        let pair = Arc::new(AtomicBool::new(true));
+        old.lock().unwrap().resources = Some(Resources {
+            side_source: Some(SavedSideSource { pair, mapping: RenderMapping::new([80, 60], 1.0, glow::BACK),
+                blitted: false }),
+            ..Default::default()
+        });
+        let _no_renderer = PowerBackdrop::new(&ctx, false);
+        {
+            let old = old.lock().unwrap();
+            assert!(old.failed);
+            assert!(old.resources.as_ref().unwrap().side_source.is_none());
+        }
+        assert!(ctx.data(|d| d.get_temp::<State>(key(false))).is_none());
+        assert!(ctx.data(|d| d.get_temp::<State>(key(true))).is_none());
+
+        let _new_owner = PowerBackdrop::new(&ctx, true);
+        let current = ctx.data(|d| d.get_temp::<State>(key(false))).unwrap();
+        assert!(!Arc::ptr_eq(&old, &current));
+        assert!(!current.lock().unwrap().failed);
+        // Without a real GL context no handle is destroyed through it.
+        // The old owner retires its fake resource independently.
+        first.on_exit(None);
+        assert!(old.lock().unwrap().resources.is_none());
+        assert!(!current.lock().unwrap().failed);
+    }
+
+    #[test]
+    fn m27a_modal_software_crop_matches_gl_px_after_resize_and_scale() {
+        use egui::{pos2, vec2};
+        for (logical, ppp, size) in [([80.0, 60.0], 1.0, [80, 60]),
+            ([100.0, 70.0], 1.25, [125, 88]), ([60.0, 45.0], 2.0, [120, 90])]
+        {
+            let root = Rect::from_min_size(pos2(0.0, 0.0), vec2(logical[0], logical[1]));
+            let clip = root.intersect(Rect::from_min_max(pos2(3.4, 9.1), pos2(42.7, 35.6)));
+            let expected = RootCallbackStamp::new(0, 0, root, ppp).unwrap();
+            assert_eq!(expected.root_size_px, size);
+            let px = PaintCallbackInfo { viewport: root, clip_rect: clip,
+                pixels_per_point: ppp, screen_size_px: size }.clip_rect_in_pixels();
+            let [w, h] = size.map(|v| v as usize);
+            let top = h as i32 - px.from_bottom_px - px.height_px;
+            let gpu_crop = Rect::from_min_size(pos2(px.left_px as f32, top as f32),
+                vec2(px.width_px as f32, px.height_px as f32));
+            let sw_crop = Rect::from_min_max(pos2(clip.left() * ppp, clip.top() * ppp),
+                pos2(clip.right() * ppp, clip.bottom() * ppp));
+            let mut a = vec![0u8; w * h * 4];
+            for (i, dst) in a.chunks_exact_mut(4).enumerate() {
+                dst.copy_from_slice(&[(i % 255) as u8, 70, (i % 63) as u8, (i % 179) as u8]);
+            }
+            let mut b = a.clone();
+            let kernel = BlurKernel::new(1.5, ppp).unwrap();
+            assert!(shared::blur_rgba8(&mut a, w, h, gpu_crop, &kernel));
+            assert!(shared::blur_rgba8(&mut b, w, h, sw_crop, &kernel));
+            assert_eq!(a, b);
+        }
+    }
 
     #[test]
     fn pixel_probe_is_explicit_once_and_not_spent_by_animation_or_legacy_trace() {

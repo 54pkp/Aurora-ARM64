@@ -2,7 +2,7 @@
 //! The renderer supplies a callback for its actual composited pixels. No saved
 //! image, previous frame or reference PNG is ever an input to this effect.
 use egui::{Color32, Painter, Rect};
-use std::{any::Any, sync::Arc};
+use std::{any::Any, sync::{Arc, Weak}};
 
 pub(crate) const D01_DIM: f32 = 0.85;
 const D01_BLUR_CSS_PX: f32 = 3.0;
@@ -58,7 +58,53 @@ pub(crate) fn paint_power_backdrop(
     extent: f32,
     callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
 ) {
-    paint_dimmed_backdrop(painter, rect, points_per_css_px, extent, D01_DIM, D01_BLUR_CSS_PX, false, None, callback);
+    let _ = paint_dimmed_backdrop(painter, rect, points_per_css_px, extent, D01_DIM, D01_BLUR_CSS_PX, false, None, callback);
+}
+
+type DrawCallback = dyn Any + Send + Sync;
+
+#[derive(Clone)]
+struct BackdropShapes {
+    // Weak because the native callback may hold the context itself. Never
+    // keep a strong callback in context data across passes.
+    marker: Option<(egui::layers::ShapeIdx, Weak<DrawCallback>)>,
+    veil: egui::layers::ShapeIdx,
+}
+
+#[derive(Clone)]
+struct RootDialogVeil {
+    frame: u64,
+    pass: u64,
+    rect: Rect,
+    layer: egui::LayerId,
+    shapes: BackdropShapes,
+}
+
+fn root_dialog_veil_alive(ctx: &egui::Context, receipt: &RootDialogVeil) -> bool {
+    ctx.graphics(|g| g.get(receipt.layer).and_then(|list|
+        list.all_entries().nth(receipt.shapes.veil.0)).is_some_and(|entry| {
+        matches!(&entry.shape, egui::Shape::Rect(r)
+            if r.rect == receipt.rect && r.fill.r() == 0 && r.fill.g() == 0
+                && r.fill.b() == 0 && r.fill.a() > 0)
+    }))
+}
+
+/// A replaced shape is not evidence that a veil is still displayed. Retire
+/// only our own surviving callback, not a shape merely at the same index.
+fn retire_root_dialog_marker(ctx: &egui::Context, receipt: &RootDialogVeil) {
+    if let Some((index, callback)) = &receipt.shapes.marker
+        && let Some(callback) = callback.upgrade()
+    {
+        ctx.graphics_mut(|g| {
+            let list = g.entry(receipt.layer);
+            let same = list.all_entries().nth(index.0).is_some_and(|entry|
+                matches!(&entry.shape, egui::Shape::Callback(mark)
+                    if mark.rect == receipt.rect && Arc::ptr_eq(&mark.callback, &callback)));
+            if same {
+                list.mutate_shape(*index, |entry| entry.shape = egui::Shape::Noop);
+            }
+        });
+    }
 }
 
 /// D01 dialog has the same verified dim and narrow Gaussian as Power; its
@@ -70,7 +116,43 @@ pub(crate) fn paint_dialog_backdrop(
     extent: f32,
     callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
 ) {
-    paint_dialog_backdrop_at(painter, rect, points_per_css_px, extent, None, callback);
+    let ctx = painter.ctx();
+    let e = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
+    // Only ordinary visible full ROOT dialogs participate. Cropped/child
+    // dialogs, Power and explicit reserved QAM slots keep their own policy.
+    let full_root = ctx.viewport_id() == egui::ViewportId::ROOT
+        && rect.is_finite() && rect.is_positive()
+        && (rect == ctx.content_rect() || rect == ctx.input(|i| i.viewport_rect()))
+        && painter.clip_rect().contains_rect(rect) && painter.opacity().is_finite()
+        && painter.opacity() > 0.0 && (255.0 * D01_DIM * e).round() > 0.0;
+    if !full_root {
+        paint_dialog_backdrop_at(painter, rect, points_per_css_px, extent, None, callback);
+        return;
+    }
+    let key = egui::Id::unique(("ordinary-root-d01-veil", ctx.viewport_id()));
+    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    if let Some(prior) = ctx.data(|d| d.get_temp::<RootDialogVeil>(key))
+        && prior.frame == frame && prior.pass == pass
+    {
+        if root_dialog_veil_alive(ctx, &prior) {
+            // A changed aperture is replanned on the next actual layout
+            // pass; don't stack opacity or schedule a perpetual repaint
+            // when the viewport and safe content area differ.
+            // A faded first veil is also a real claim: adding a fresh
+            // blur above it would sample already dimmed content.
+            return;
+        }
+        retire_root_dialog_marker(ctx, &prior);
+    }
+
+    if let Some(shapes) = paint_dimmed_backdrop(painter, rect, points_per_css_px, extent,
+        D01_DIM, D01_BLUR_CSS_PX, true, None, callback)
+    {
+        ctx.data_mut(|d| d.insert_temp(key, RootDialogVeil {
+            frame, pass, rect, layer: painter.layer_id(), shapes,
+        }));
+    }
 }
 
 pub(crate) fn paint_dialog_backdrop_at(
@@ -78,7 +160,7 @@ pub(crate) fn paint_dialog_backdrop_at(
     slots: Option<[egui::layers::ShapeIdx; 2]>,
     callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
 ) {
-    paint_dimmed_backdrop(painter, rect, points_per_css_px, extent, D01_DIM, D01_BLUR_CSS_PX, true, slots, callback);
+    let _ = paint_dimmed_backdrop(painter, rect, points_per_css_px, extent, D01_DIM, D01_BLUR_CSS_PX, true, slots, callback);
 }
 
 fn paint_dimmed_backdrop(
@@ -91,33 +173,41 @@ fn paint_dimmed_backdrop(
     preserve_destination_alpha: bool,
     slots: Option<[egui::layers::ShapeIdx; 2]>,
     callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
-) {
+) -> Option<BackdropShapes> {
     let rect = rect.intersect(painter.clip_rect());
     if !rect.is_finite() || !rect.is_positive() {
-        return;
+        return None;
     }
     // Preserve the previous D01 dim fallback even if animation timing is unavailable.
     let extent = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
     if extent == 0.0 {
-        return;
+        return None;
     }
     let p = painter.with_clip_rect(rect);
     let emit = |index: usize, shape: egui::Shape| {
-        if let Some(slots) = slots { p.set(slots[index], shape); } else { p.add(shape); }
+        if let Some(slots) = slots {
+            p.set(slots[index], shape);
+            slots[index]
+        } else {
+            p.add(shape)
+        }
     };
+    let mut marker = None;
     let sigma_points = blur_css_px * points_per_css_px * extent;
     // Native callbacks do not inherit Painter's opacity. A faded/occluded
     // modal must not blur at full strength while its ordinary veil fades.
     // As for BackgroundGlass, keep only the honest opacity-scaled dim.
     if p.opacity() >= 0.999 && sigma_points.is_finite() && sigma_points > 0.0 {
         if let Some(callback) = callback(BackdropBlur { sigma_points, launcher_qam: false, preserve_destination_alpha }) {
-            emit(0, egui::Shape::Callback(egui::PaintCallback { rect, callback }));
+            let weak = Arc::downgrade(&callback);
+            marker = Some((emit(0, egui::Shape::Callback(egui::PaintCallback { rect, callback })), weak));
         }
     }
     // Explicit fallback when the renderer cannot sample the current frame.
-    emit(1, egui::Shape::rect_filled(
+    let veil = emit(1, egui::Shape::rect_filled(
         rect, 0.0, Color32::from_black_alpha((255.0 * dim * extent).round() as u8),
     ));
+    Some(BackdropShapes { marker, veil })
 }
 
 /// Verified SteamOS launcher QAM dim factor (`rgba(0,0,0,0.70)`, `BackgroundGlass .darkblur`).
@@ -384,6 +474,87 @@ pub(crate) use software::blur_rgba8;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn m27a_nested_root_dialog_uses_one_current_veil_and_marker_across_layers_and_resize() {
+        use egui::{Id, LayerId, Order, RawInput, Shape, pos2};
+        for has_glow in [false, true] {
+            let ctx = egui::Context::default();
+            for root in [Rect::from_min_max(pos2(0.0, 0.0), pos2(120.0, 90.0)),
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(160.0, 100.0))]
+            {
+                let make = |_: BackdropBlur| -> Option<Arc<DrawCallback>> {
+                    has_glow.then(|| Arc::new(()) as Arc<DrawCallback>)
+                };
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(root), ..Default::default() }, |ui| {
+                    let first = ui.painter().with_clip_rect(root);
+                    let second = ui.ctx().layer_painter(LayerId::new(Order::Foreground,
+                        Id::new("m27a-child-dialog"))).with_clip_rect(root);
+                    paint_dialog_backdrop(&first, root, 1.0, 1.0, make);
+                    first.rect_filled(root.shrink(24.0), 0.0, Color32::GREEN);
+                    // Only the shared backdrop is deduplicated, not the
+                    // foreground card, pointer or focus control.
+                    paint_dialog_backdrop(&second, root, 1.25, 1.0, make);
+                    second.rect_filled(root.shrink(32.0), 0.0, Color32::BLUE);
+                });
+                let dim = Color32::from_black_alpha((255.0 * D01_DIM).round() as u8);
+                assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+                    Shape::Rect(r) if r.rect == root && r.fill == dim)).count(), 1);
+                assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+                    Shape::Callback(m) if m.rect == root)).count(), usize::from(has_glow));
+                for color in [Color32::GREEN, Color32::BLUE] {
+                    assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == color)));
+                }
+                out.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn m27a_nested_faded_parent_keeps_dim_only_without_resampling() {
+        use egui::{RawInput, Shape, pos2};
+        let ctx = egui::Context::default();
+        let root = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 60.0));
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(root), ..Default::default() }, |ui| {
+            let p = ui.painter().with_clip_rect(root);
+            let mut faded = p.clone();
+            faded.set_opacity(0.5);
+            paint_dialog_backdrop(&faded, root, 1.0, 1.0, |_| {
+                panic!("a faded callback must not sample at full strength")
+            });
+            paint_dialog_backdrop(&p, root, 1.0, 1.0, |_| {
+                panic!("a later modal must not sample a dimmed root")
+            });
+        });
+        assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, Shape::Rect(r)
+            if r.rect == root && r.fill.r() == 0 && r.fill.g() == 0
+                && r.fill.b() == 0 && r.fill.a() > 0)).count(), 1);
+        assert!(!out.shapes.iter().any(|s| matches!(&s.shape, Shape::Callback(_))));
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn m27a_retired_root_veil_replaces_its_own_marker_without_hiding_new_dialog() {
+        use egui::{RawInput, Shape, pos2};
+        let ctx = egui::Context::default();
+        let root = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 60.0));
+        let make = |_: BackdropBlur| -> Option<Arc<DrawCallback>> { Some(Arc::new(())) };
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(root), ..Default::default() }, |ui| {
+            let p = ui.painter().with_clip_rect(root);
+            paint_dialog_backdrop(&p, root, 1.0, 1.0, make);
+            let key = egui::Id::unique(("ordinary-root-d01-veil", ctx.viewport_id()));
+            let prior = ctx.data(|d| d.get_temp::<RootDialogVeil>(key)).unwrap();
+            // Simulate a same-pass owner withdrawing just its own veil.
+            p.set(prior.shapes.veil, Shape::Noop);
+            paint_dialog_backdrop(&p, root, 1.0, 1.0, make);
+        });
+        let dim = Color32::from_black_alpha((255.0 * D01_DIM).round() as u8);
+        assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+            Shape::Rect(r) if r.rect == root && r.fill == dim)).count(), 1);
+        assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+            Shape::Callback(m) if m.rect == root)).count(), 1);
+        out.textures_delta.clear();
+    }
+
     #[test]
     fn w41_d01_dialog_alpha_policy_matches_its_kernel_without_changing_blur_or_dim() {
         let ctx = egui::Context::default();
