@@ -456,6 +456,20 @@ fn game_cancel_touch_interrupted(events: &[egui::Event]) -> bool {
     false
 }
 
+// A repeat is a continuation of the down edge actually adopted by this
+// editor, never permission to move from local spelling into committed text.
+// Only UI-state witnesses are retained; no text/candidate bytes.
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct GameBackspaceDomain {
+    language:&'static str, local:bool, caret:usize, selected_all:bool, symbols:bool, emoji:bool,
+}
+impl GameBackspaceDomain {
+    fn current(osk:&OskState)->Self {
+        Self { language:osk.qa_language(), local:osk.composing(),caret:osk.caret,selected_all:osk.selected_all,
+            symbols:osk.symbols,emoji:osk.emoji_mode }
+    }
+}
+
 pub(super) struct Editor {
     osk: OskState,
     cancel_touch: Option<GameCancelTouch>,
@@ -468,6 +482,7 @@ pub(super) struct Editor {
     cancel_touch_frame: Option<f64>,
     prefs_cache: OskPrefsCache,
     physical: DraftTextInput,
+    physical_backspace: Option<GameBackspaceDomain>,
     // egui may replay the same RawInput across layout passes.
     retired_native_frame: Option<u64>,
     // A native viewport can lose keyboard focus before the text protocol
@@ -514,6 +529,7 @@ impl Editor {
             cancel_touch_frame: None,
             prefs_cache: OskPrefsCache::new(),
             physical: DraftTextInput::default(),
+            physical_backspace: None,
             retired_native_frame: None,
             native_blurred: false,
             native_refocus_frame: None,
@@ -578,6 +594,7 @@ impl Editor {
             cancel_touch_frame: None,
             prefs_cache: OskPrefsCache::new(),
             physical: DraftTextInput::default(),
+            physical_backspace: None,
             retired_native_frame: None,
             native_blurred: false,
             native_refocus_frame: None,
@@ -731,6 +748,7 @@ impl Editor {
     // A close can precede dispatch of a Steamworks reply. Freeze text but
     // retire all physical/pointer state immediately, not when it is consumed.
     fn release_input(&mut self) {
+        self.physical_backspace=None;
         self.draft_touch = None;
         self.draft_touch_frame = None;
         self.draft_surface = None;
@@ -759,6 +777,7 @@ impl Editor {
     }
 
     fn discard_draft(&mut self) {
+        self.physical_backspace=None;
         self.draft_touch = None;
         self.draft_touch_frame = None;
         self.draft_surface = None;
@@ -1412,6 +1431,16 @@ impl Editor {
         let escape = ui.input(|i| i.events.iter().any(osk::draft_escape_edge));
         let accept_physical = !retired && !self.is_password() && !input.back && !escape
             && ui.is_enabled() && ui.is_visible() && self.osk.accepts_input(ui.ctx());
+        // Distinct user streams cannot transfer a held Backspace. In
+        // particular a layout/preedit change can emit no OverlayAction.
+        let distinct_input=input.back || input.confirm || input.dir.is_some() || input.x || input.y
+            || input.toggle || input.l3 || input.lt || input.lb || input.rb || ui.input(|i|i.raw.events.iter().any(|e|matches!(e,
+                egui::Event::PointerButton{pressed:true,..} | egui::Event::Touch{phase:egui::TouchPhase::Start,..}
+                | egui::Event::Ime(_) | egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut
+                | egui::Event::WindowFocused(false))
+                || matches!(e,egui::Event::Key{key,pressed:true,..} if *key!=egui::Key::Backspace && *key!=egui::Key::Enter)));
+        if !accept_physical || distinct_input || self.physical_backspace.is_some_and(|old|
+            old!=GameBackspaceDomain::current(&self.osk)) { self.physical_backspace=None; }
         let (physical_edits, physical_typing) = self.physical.take_edits(ui.ctx(), accept_physical);
         if physical_typing {
             self.osk.reserve_physical_draft_frame(ui.ctx());
@@ -1738,6 +1767,8 @@ impl Editor {
             });
         self.draft_surface = draft_hit.as_ref().filter(|_| unobscured)
             .map(|(id, cap, _, _)| (frame, *id, *cap));
+        let mut rejected_literal_this_frame=false;
+        if draft_owned || cancel_owned_frame || !actions.is_empty() { self.physical_backspace=None; }
         if draft_owned {
             // A caret tap is not an edit, confirm, focus change or callback.
             if !unobscured { self.draft_touch = None; }
@@ -1750,22 +1781,37 @@ impl Editor {
                 for edit in physical_edits {
                     match edit {
                         DraftEdit::Literal(text) => {
-                            self.osk.retire_for_physical_text();
+                            self.physical_backspace=None;
                             let max_chars = self.effective_max_chars();
                             let used = if self.osk.selected_all { 0 } else { self.draft.chars().count() };
                             if used + text.chars().count() > max_chars {
                                 self.too_long = true;
+                                rejected_literal_this_frame=true;
+                                // Rejected literal did not commit any text:
+                                // keep the spelling, page, caret and selection,
+                                // but retire old touch/confirmation capabilities.
+                                self.osk.cancel_confirm();
+                                self.osk.discard_presses();
                             } else if osk::insert_text_at_caret(
                                 &mut self.osk, &mut self.draft, &text, Some(max_chars), false,
                             ) {
+                                self.osk.retire_for_physical_text();
                                 self.delivery_rejected = false;
                                 self.too_long = false;
                             }
                         }
-                        DraftEdit::Backspace => {
+                        DraftEdit::Backspace {repeat} => {
+                            let domain=GameBackspaceDomain::current(&self.osk);
+                            if repeat && self.physical_backspace!=Some(domain) {
+                                self.physical_backspace=None;
+                                continue;
+                            }
                             let before = self.osk.draft_spelling();
                             let deletion = self.osk.physical_draft_backspace();
                             self.finish_frame(before, &deletion);
+                            let after=GameBackspaceDomain::current(&self.osk);
+                            self.physical_backspace=(!domain.selected_all && domain.local==after.local
+                                && domain.language==after.language && !self.closed).then_some(after);
                         }
                     }
                     ui.ctx().request_repaint();
@@ -1788,7 +1834,7 @@ impl Editor {
             actions.retain(|a| *a != osk::OverlayAction::Submit);
         }
         let osk_h_after = osk::overlay_height_for_ctx(ui.ctx(), screen, overlay_s, &self.osk);
-        if self.finish_frame(spelling, &actions) || (osk_h_after - osk_h).abs() > 0.5 {
+        if rejected_literal_this_frame || self.finish_frame(spelling, &actions) || (osk_h_after - osk_h).abs() > 0.5 {
             ui.ctx().request_repaint();
         }
         if self.closed {
@@ -4757,6 +4803,127 @@ mod tests {
                 assert!(!ed.closed && ed.take_submission().is_none());
                 assert_eq!(ed.draft, text);
                 assert_eq!(ed.osk.caret, text.chars().count());
+            }
+        }
+    }
+
+    fn w53_game_frame(ctx:&egui::Context,ed:&mut Editor,scale:f32,now:f64,mut keys:Vec<Press>,
+        events:Vec<egui::Event>,language:OskInputLanguage) {
+        use OskInputLanguage::{EnUsQwerty,ZhCnPinyin};
+        ctx.data_mut(|d|{
+            d.insert_temp(Id::unique("aurora_active_skin"),crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+            d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY),OskPreferences{
+                enabled_languages:vec![ZhCnPinyin,EnUsQwerty],current_layout:Some(language),..Default::default()
+            });
+        });
+        let screen=Rect::from_min_size(pos2(0.,0.),vec2(1280.,720.));
+        let mut raw=egui::RawInput{screen_rect:Some(screen),time:Some(now),focused:true,events,..Default::default()};
+        let viewport=raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+        viewport.native_pixels_per_point=Some(scale);viewport.focused=Some(true);
+        // TestUi uses the Context's real resident texture consumer for every
+        // prewarm/visible/return frame. Actual Editor::frame→frame_with_wait.
+        ctx.run_unrendered(raw,|ui| ed.frame(ui,screen,scale,&Theme::default(),now,&mut keys));
+    }
+
+    fn w53_native_fixture(text:&str)->Editor {
+        let mut ed=Editor::for_game_layer();assert!(ed.change(Status::Active));
+        ed.draft=text.into();ed.osk.caret=text.chars().count();
+        ed.osk.instant_menus=true;ed.osk.nav_sounds=false;ed
+    }
+
+    #[test]
+    fn w53_game_draft_backspace_repeat_stays_in_local_preedit_domain() {
+        use super::super::super::osk_draft_text::tests::backspace;
+        use OskInputLanguage::{EnUsQwerty,ZhCnPinyin};
+        use egui::{Event,Key,Modifiers};
+        for scale in [1.0,1.5] {
+            let ctx=egui::Context::default();
+            let original="前👩‍💻尾";
+            let mut ed=w53_native_fixture(original);
+            let mut now=1.0;
+            let mut frame=|ed:&mut Editor,keys,events,language| { now+=0.2;w53_game_frame(&ctx,ed,scale,now,keys,events,language); };
+            for _ in 0..4 {frame(&mut ed,vec![],vec![],ZhCnPinyin);}
+            ed.osk.focus.current=Some(Id::unique(("bp-osk-k",3usize,6usize)));
+            frame(&mut ed,vec![Press::A],vec![],ZhCnPinyin);
+            assert_eq!(ed.osk.demo_composition().map(|(s,_)|s),Some("n"));
+            let cursor=ed.osk.caret;
+            frame(&mut ed,vec![],vec![backspace(true,false)],ZhCnPinyin);
+            assert!(!ed.osk.composing());
+            for _ in 0..2 {
+                frame(&mut ed,vec![Press::Rt],vec![backspace(true,true)],ZhCnPinyin);
+                assert_eq!((ed.draft.as_str(),ed.osk.caret,ed.osk.selected_all),(original,cursor,false));
+                assert!(!ed.closed && ed.take_submission().is_none());
+            }
+            frame(&mut ed,vec![],vec![],EnUsQwerty);
+            frame(&mut ed,vec![],vec![],ZhCnPinyin);
+            frame(&mut ed,vec![Press::Rt],vec![backspace(true,true)],ZhCnPinyin);
+            assert_eq!(ed.draft,original);assert!(ed.take_submission().is_none());
+            frame(&mut ed,vec![],vec![backspace(false,false)],ZhCnPinyin);
+            frame(&mut ed,vec![],vec![Event::Key{key:Key::Backspace,physical_key:None,pressed:true,
+                repeat:false,modifiers:Modifiers{shift:true,..Modifiers::NONE}}],ZhCnPinyin);
+            frame(&mut ed,vec![Press::Rt],vec![backspace(true,true)],ZhCnPinyin);
+            assert_eq!(ed.draft,original);
+            frame(&mut ed,vec![],vec![backspace(false,false)],ZhCnPinyin);
+            frame(&mut ed,vec![],vec![backspace(true,false)],ZhCnPinyin);
+            assert_eq!(ed.draft,"前👩‍💻");
+            frame(&mut ed,vec![],vec![backspace(true,true)],ZhCnPinyin);
+            assert_eq!(ed.draft,"前","entire ZWJ cluster deleted by fresh committed-text hold");
+            frame(&mut ed,vec![],vec![backspace(false,false)],ZhCnPinyin);
+            ed.draft=original.into();ed.osk.caret=original.chars().count();
+            frame(&mut ed,vec![],vec![],ZhCnPinyin);
+            ed.osk.focus.current=Some(Id::unique(("bp-osk-k",3usize,6usize)));
+            frame(&mut ed,vec![Press::A],vec![],ZhCnPinyin);
+            frame(&mut ed,vec![],vec![],ZhCnPinyin);
+            ed.osk.focus.current=Some(Id::unique(("bp-osk-k",1usize,8usize)));
+            frame(&mut ed,vec![Press::A],vec![],ZhCnPinyin);
+            assert_eq!(ed.osk.demo_composition().map(|(s,_)|s),Some("ni"));
+            frame(&mut ed,vec![],vec![backspace(true,false)],ZhCnPinyin);
+            assert_eq!(ed.osk.demo_composition().map(|(s,_)|s),Some("n"));
+            frame(&mut ed,vec![Press::Rt],vec![backspace(true,true)],ZhCnPinyin);
+            assert!(!ed.osk.composing());
+            frame(&mut ed,vec![Press::Rt],vec![backspace(true,true)],ZhCnPinyin);
+            assert_eq!(ed.draft,original);assert!(ed.take_submission().is_none());
+            ed.cancel(); let mut replacement=w53_native_fixture(original);
+            frame(&mut replacement,vec![Press::Rt],vec![backspace(true,true)],ZhCnPinyin);
+            frame(&mut replacement,vec![Press::Rt],vec![backspace(true,true)],ZhCnPinyin);
+            assert_eq!(replacement.draft,original);assert!(replacement.take_submission().is_none());
+        }
+    }
+
+    #[test]
+    fn w53_rejected_physical_literal_preserves_game_preedit_and_limit_receipt() {
+        use OskInputLanguage::ZhCnPinyin;
+        use egui::{Event,ImeEvent};
+        for scale in [1.0,1.5] {
+            for platform in [false,true] {
+                let ctx=egui::Context::default();
+                let original=format!("{}e\u{301}","a".repeat(MAX_CHARS-3));
+                let mut ed=w53_native_fixture(&original);
+                let mut now=1.0;
+                let mut frame=|ed:&mut Editor,keys,events| {now+=0.2;
+                    w53_game_frame(&ctx,ed,scale,now,keys,events,ZhCnPinyin);};
+                for _ in 0..4 {frame(&mut ed,vec![],vec![]);}
+                ed.osk.focus.current=Some(Id::unique(("bp-osk-k",3usize,6usize)));
+                frame(&mut ed,vec![Press::A],vec![]);
+                frame(&mut ed,vec![],vec![]);
+                ed.osk.focus.current=Some(Id::unique(("bp-osk-k",1usize,8usize)));
+                frame(&mut ed,vec![Press::A],vec![]);
+                assert_eq!(ed.osk.demo_composition().map(|(s,_)|s),Some("ni"));
+                let page=ed.osk.demo_composition().unwrap().1;
+                let cursor=ed.osk.caret;
+                if platform {frame(&mut ed,vec![],vec![super::super::super::osk_draft_text::tests::preedit("candidate")]);}
+                let mut events=vec![Event::Text("🧪Z".into())];
+                if platform {events.insert(0,Event::Ime(ImeEvent::Commit("🧪Z".into())));}
+                frame(&mut ed,vec![Press::Rt],events);
+                assert_eq!(ed.draft,original);
+                assert_eq!(ed.osk.demo_composition(),Some(("ni",page)));
+                assert_eq!((ed.osk.caret,ed.osk.selected_all),(cursor,false));
+                assert!(ed.too_long && !ed.closed && ed.take_submission().is_none());
+                frame(&mut ed,vec![],vec![]);
+                assert!(ed.too_long,"empty action batch must preserve the actual limit warning");
+                frame(&mut ed,vec![],vec![Event::Text("Z".into())]);
+                assert_eq!(ed.draft,format!("{original}Z"));
+                assert!(!ed.osk.composing() && !ed.too_long && ed.take_submission().is_none());
             }
         }
     }

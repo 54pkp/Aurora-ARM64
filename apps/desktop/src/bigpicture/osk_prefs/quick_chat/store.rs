@@ -143,7 +143,30 @@ pub(super) fn verify_unchanged(
     Ok(current)
 }
 
-pub(super) fn commit(owner: u64, before: &Record, after: &Record, engine: &Engine, epoch: u64) -> io::Result<Record> {
+/// Once rename has succeeded, an error is not a failed publication.
+pub(super) enum Publication {
+    Verified(Record),
+    Uncertain,
+    Replaced(Record),
+}
+fn finish_published(expected: &Record, sync: impl FnOnce()->io::Result<()>,
+    read: impl FnOnce()->io::Result<Record>) -> Publication {
+    if sync().is_err() { return Publication::Uncertain; }
+    match read() {
+        Ok(record) if &record == expected => Publication::Verified(record),
+        Ok(record) => Publication::Replaced(record),
+        Err(_) => Publication::Uncertain,
+    }
+}
+
+pub(super) fn confirm(owner: u64) -> io::Result<Record> {
+    if owner == 0 { return Err(denied(io::ErrorKind::PermissionDenied)); }
+    #[cfg(target_os="linux")]
+    { native::confirm(owner) }
+    #[cfg(not(target_os="linux"))]
+    { Err(denied(io::ErrorKind::Unsupported)) }
+}
+pub(super) fn commit(owner: u64, before: &Record, after: &Record, engine: &Engine, epoch: u64) -> io::Result<Publication> {
     if owner == 0 || before.owner != owner || after.owner != owner {
         return Err(denied(io::ErrorKind::PermissionDenied))
     }
@@ -308,7 +331,7 @@ mod native {
         }
     }
 
-    pub(super) fn commit(owner: u64, before: &Record, after: &Record, engine: &Engine, epoch: u64) -> io::Result<Record> {
+    pub(super) fn commit(owner: u64, before: &Record, after: &Record, engine: &Engine, epoch: u64) -> io::Result<Publication> {
         let dir = locked(true, true)?.ok_or_else(invalid)?;
         if read_at(&dir, owner)? != *before { return Err(denied(io::ErrorKind::WouldBlock)) }
         let bytes = after.bytes()?;
@@ -340,10 +363,15 @@ mod native {
             }
             pending.kept = true;
         }
+        Ok(finish_published(after, || dir.sync_all().map_err(io_failed), || read_at(&dir, owner)))
+    }
+
+    // Durable confirmation only: pin and lock the existing directory,
+    // synchronize it, and read the exact record. Never create or rename.
+    pub(super) fn confirm(owner: u64) -> io::Result<Record> {
+        let dir = locked(false, false)?.ok_or_else(invalid)?;
         dir.sync_all().map_err(io_failed)?;
-        let verified = read_at(&dir, owner)?;
-        if verified != *after { return Err(invalid()) }
-        Ok(verified)
+        read_at(&dir,owner)
     }
 }
 
@@ -351,6 +379,23 @@ mod native {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn w53_quick_chat_publication_stage_preserves_exact_post_rename_status() {
+        use std::cell::Cell;
+        let base=Record::blank(17);
+        let before=base.snapshot(1,i18n::Lang::English);
+        let mut desired=before.clone(); desired.slots[7]="synthetic fixture".into();
+        let expected=base.edited(&before,&desired).unwrap().unwrap();
+        let reads=Cell::new(0);
+        assert!(matches!(finish_published(&expected,||Err(denied(io::ErrorKind::Other)),||{
+            reads.set(reads.get()+1); Ok(expected.clone())
+        }),Publication::Uncertain));
+        assert_eq!(reads.get(),0);
+        assert!(matches!(finish_published(&expected,||Ok(()),||Err(denied(io::ErrorKind::Other))),Publication::Uncertain));
+        assert!(matches!(finish_published(&expected,||Ok(()),||Ok(expected.clone())),Publication::Verified(r) if r==expected));
+        assert!(matches!(finish_published(&expected,||Ok(()),||Ok(base.clone())),Publication::Replaced(r) if r==base));
+    }
 
     #[test]
     fn w50_quick_chat_private_schema_revision_owner_and_unknown_retention() {

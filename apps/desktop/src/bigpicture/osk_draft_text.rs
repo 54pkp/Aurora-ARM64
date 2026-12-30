@@ -7,10 +7,10 @@ use egui::{Context, Event, Id, ImeEvent, Key};
 /// Admitted edits from one physical frame; never cached across owners or frames.
 pub(super) enum DraftEdit {
     Literal(String),
-    Backspace,
+    Backspace { repeat: bool },
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct DraftTextInput {
     frame: Option<u64>,
     inhibits_confirmation: bool,
@@ -55,7 +55,7 @@ impl DraftTextInput {
     /// Consume this owner's text while it owns the keyboard, even when the
     /// opening edge, a blur or a protected field must discard the text.
     pub(super) fn take_frame(&mut self, ctx: &Context, accept: bool) -> (String, bool) {
-        let (edits, blocked) = self.read_frame(ctx, accept, false);
+        let (edits, blocked) = self.read_frame(ctx, accept, false, false);
         let mut text = String::new();
         for edit in edits {
             if let DraftEdit::Literal(part) = edit { text.push_str(&part); }
@@ -64,10 +64,23 @@ impl DraftTextInput {
     }
 
     pub(super) fn take_edits(&mut self, ctx: &Context, accept: bool) -> (Vec<DraftEdit>, bool) {
-        self.read_frame(ctx, accept, true)
+        self.read_frame(ctx, accept, true, false)
     }
 
-    fn read_frame(&mut self, ctx: &Context, accept: bool, take_backspace: bool) -> (Vec<DraftEdit>, bool) {
+    /// Native IME only: keep ordinary Text/keys for the already-authorized
+    /// private field's local composition path; adjacent native echoes and
+    /// terminal frames belong solely to this reader. Preserve the exact
+    /// commit so the field can reject a whole invalid/multiline transaction.
+    pub(super) fn take_native_ime(&mut self, ctx: &Context, accept: bool) -> (String,bool) {
+        let (edits,blocked)=self.read_frame(ctx,accept,false,true);
+        let mut text=String::new();
+        for edit in edits { if let DraftEdit::Literal(part)=edit { text.push_str(&part); } }
+        (text,blocked)
+    }
+
+    pub(super) fn composing(&self) -> bool { self.platform_preedit }
+
+    fn read_frame(&mut self, ctx: &Context, accept: bool, take_backspace: bool, native_only: bool) -> (Vec<DraftEdit>, bool) {
         let frame = ctx.cumulative_frame_nr();
         // Keep only a Boolean ownership fence in the same viewport. A new
         // draft can replace this struct on close before the platform's
@@ -113,6 +126,16 @@ impl DraftTextInput {
                     Event::Text(_) if replacement || echoes.peek() == Some(&at) => {
                         if !replacement { echoes.next(); }
                         return false;
+                    }
+                    Event::Text(_) if native_only => {
+                        if self.platform_preedit {
+                            self.inhibits_confirmation = true;
+                            return false;
+                        }
+                        // A retired preedit's adjacent echo is handled
+                        // above. Independent ordinary Text still uses the
+                        // local Pinyin path after cancellation.
+                        return true;
                     }
                     Event::Text(text) => text,
                     Event::Ime(ImeEvent::Commit(text)) => {
@@ -198,9 +221,11 @@ impl DraftTextInput {
                 };
                 self.inhibits_confirmation = true;
                 if accept && !replay {
-                    let literal: String = committed.chars().filter(|c| {
-                        !c.is_control() && !matches!(*c, '\u{2028}' | '\u{2029}')
-                    }).collect();
+                    let literal: String = if native_only { committed.to_owned() } else {
+                        committed.chars().filter(|c| {
+                            !c.is_control() && !matches!(*c, '\u{2028}' | '\u{2029}')
+                        }).collect()
+                    };
                     if !literal.is_empty() { ordered.push((at, DraftEdit::Literal(literal))); }
                 }
                 false
@@ -215,21 +240,31 @@ impl DraftTextInput {
             input.events.retain(|event| match event {
                 Event::Key { key: Key::Enter, .. } => !self.inhibits_confirmation,
                 Event::Key { key: Key::Backspace, pressed, repeat, modifiers, .. } => {
+                    if native_only {
+                        return editable && !replay;
+                    }
                     let at = backspace_ordinals.pop_front();
                     if !editable || replay { return false; }
-                    if *pressed && *repeat {
-                        if !self.draft_backspace_down { return false; }
-                    } else {
-                        self.draft_backspace_down = *pressed;
+                    let unmodified = modifiers.is_none();
+                    if !*pressed {
+                        self.draft_backspace_down = false;
+                        return !take_backspace;
                     }
-                    if let Some(at) = at
-                        && *pressed && modifiers.matches_logically(egui::Modifiers::NONE)
-                    {
-                        ordered.push((at, DraftEdit::Backspace));
-                        self.inhibits_confirmation = true;
+                    if !take_backspace { return true; }
+                    // Any rejected physical edge still owns its confirmation
+                    // frame; a modified down never arms unmodified repeats.
+                    self.inhibits_confirmation = true;
+                    if !unmodified {
+                        self.draft_backspace_down = false;
                         return false;
                     }
-                    true
+                    if *repeat {
+                        if !self.draft_backspace_down { return false; }
+                    } else {
+                        self.draft_backspace_down = true;
+                    }
+                    if let Some(at) = at { ordered.push((at, DraftEdit::Backspace { repeat:*repeat })); }
+                    false
                 }
                 _ => true,
             });
@@ -404,7 +439,7 @@ pub(super) mod tests {
                     let (edits, reserved) = input.take_edits(ui.ctx(), accept);
                     let ops = edits.into_iter().map(|e| match e {
                         DraftEdit::Literal(s) => Some(s),
-                        DraftEdit::Backspace => None,
+                        DraftEdit::Backspace { .. } => None,
                     }).collect::<Vec<_>>();
                     let enter_left = ui.input(|i| i.events.iter().any(|event| matches!(
                         event, Event::Key { key: Key::Enter, .. }
