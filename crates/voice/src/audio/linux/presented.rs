@@ -91,6 +91,16 @@ impl PresentedQueue {
             self.clear_before(next);
         }
     }
+    fn cut_locked(&self,slot:&mut Slot,epoch:u64) {
+        let Some(next)=epoch.checked_add(1) else {
+            self.closed.store(true,Ordering::Release);slot.clear();return;
+        };
+        if self.epoch.compare_exchange(epoch,next,Ordering::AcqRel,Ordering::Acquire).is_ok() {
+            if slot.epoch<next { slot.reset(next); }
+        } else {
+            let _=self.sync(slot);
+        }
+    }
     // An arm can finish between atomic invalidation and this best-effort
     // wipe. Never clear a later activation or move its observed epoch back.
     fn clear_before(&self,next:u64) {
@@ -132,12 +142,12 @@ impl PresentedQueue {
         let step=if let Some((last,ended))=s.last {
             let Some(delta)=window.first_sample.checked_sub(last) else{return false;};
             if delta==0 {return false;}
-            if delta%(FRAME as u64)!=0 {self.cut_ticket(ticket.epoch);return false;}
+            if delta%(FRAME as u64)!=0 {self.cut_locked(&mut s,ticket.epoch);return false;}
             // Missing blocks advance the sequence by their actual position gap.
-            let Some(dt)=elapsed(window.ended,ended) else{self.cut_ticket(ticket.epoch);return false;};
-            let Some(ns)=delta.checked_mul(1_000_000_000) else{self.cut_ticket(ticket.epoch);return false;};
+            let Some(dt)=elapsed(window.ended,ended) else{self.cut_locked(&mut s,ticket.epoch);return false;};
+            let Some(ns)=delta.checked_mul(1_000_000_000) else{self.cut_locked(&mut s,ticket.epoch);return false;};
             if dt.abs_diff(Duration::from_nanos(ns/48_000))>=Duration::from_millis(2) {
-                self.cut_ticket(ticket.epoch);return false;
+                self.cut_locked(&mut s,ticket.epoch);return false;
             }
             delta/FRAME as u64
         }else{2}; // First receipt after a cutoff is discontinuous.
@@ -275,5 +285,46 @@ mod tests {
         assert!(q.publish_clocked(next,newer,&pcm));q.discard();assert!(q.try_copy(s,newer.observed,&mut out).is_none());
         assert!(q.arm_scope(scope(15)));assert!(q.arm_scope(s));assert!(!q.publish_clocked(next,newer,&pcm));
         q.retire_source();assert!(!q.arm_scope(s));assert!(!q.attach_once());assert!(q.begin_at(base).is_none());
+    }
+    #[test]
+    fn w52_m28c_locked_discontinuity_scrubs_slot_immediately_and_isolates_replacement() {
+        for bad_stride in [true, false] {
+            let old = PresentedQueue::new();
+            assert!(old.attach_once());
+            let s = scope(14);
+            assert!(old.arm_scope(s));
+            let base = PcmTime::now();
+            let ticket = old.begin_at(base).unwrap();
+            let first = window(base, 0, Duration::ZERO);
+            let pcm = [0.375; PLAYED_WINDOW];
+            assert!(old.publish_clocked(ticket, first, &pcm));
+            // A misaligned sample stride or rate/delay jump while publishing
+            // must scrub the buffered PCM inside the same lock acquisition.
+            let bad = if bad_stride {
+                window(base, FRAME as u64 / 2, Duration::from_millis(10))
+            } else {
+                window(base, FRAME as u64, Duration::from_millis(25))
+            };
+            assert!(!old.publish_clocked(ticket, bad, &pcm));
+            {
+                let slot = old.slot.lock().unwrap();
+                assert!(slot.receipt.is_none() && slot.origin.is_none());
+                assert!(slot.pcm.iter().all(|&v| v == 0.0));
+            }
+            let mut out = [f32::NAN; PLAYED_WINDOW];
+            assert!(old.try_copy(s, first.observed, &mut out).is_none());
+            assert!(old.begin_at(base).is_none());
+
+            // A replacement stream's queue is completely independent.
+            let fresh = PresentedQueue::new();
+            let s2 = scope(15);
+            assert!(fresh.attach_once() && fresh.arm_scope(s2));
+            let t2 = fresh.begin_at(base).unwrap();
+            let muted = [0.0; PLAYED_WINDOW];
+            assert!(fresh.publish_clocked(t2, first, &muted));
+            old.retire_source();
+            assert!(fresh.try_copy(s2, first.observed, &mut out).is_some());
+            assert_eq!(out, muted);
+        }
     }
 }

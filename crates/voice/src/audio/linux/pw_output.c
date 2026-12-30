@@ -110,7 +110,7 @@ static void registry_global(void *data,uint32_t id,uint32_t permissions,
     const char *type,uint32_t version,const struct spa_dict *props) {
     (void)permissions;
     struct aurora_pw *s=data;
-    if (s->fault || strcmp(type,PW_TYPE_INTERFACE_Link)!=0) return;
+    if (s->fault || !type || strcmp(type,PW_TYPE_INTERFACE_Link)!=0) return;
     uint32_t from=0,to=0;
     if (!prop_id(props,PW_KEY_LINK_OUTPUT_NODE,&from) || from!=s->own_node) return;
     if (!prop_id(props,PW_KEY_LINK_INPUT_NODE,&to) || to!=s->target_node ||
@@ -163,24 +163,35 @@ static void state_changed(void *data, enum pw_stream_state old_state,
     (void)old_state;(void)error;
     struct aurora_pw *s=data;
     s->streaming=(state==PW_STREAM_STATE_STREAMING);
-    if (state==PW_STREAM_STATE_ERROR || (s->ever_streaming && !s->streaming))
+    if (state==PW_STREAM_STATE_ERROR || (s->ever_streaming && !s->streaming)) {
         s->fault=1; /* a new engine activation is required after a cut */
+        s->ready=0;
+    }
     if (s->streaming) s->ever_streaming=1;
 }
 static void param_changed(void *data, uint32_t id, const struct spa_pod *param) {
     struct aurora_pw *s=data;
     if (id!=SPA_PARAM_Format) return;
     if (!param) {
-        if (s->format_ok || s->ever_streaming) s->fault=1;
+        if (s->format_ok || s->ever_streaming || s->route_ready || s->pending) {
+            s->fault=1;s->ready=0;
+        }
         s->format_ok=0;
+        return;
+    }
+    /* Mid-stream format renegotiation (e.g. BT profile or rate/channel switch)
+     * invalidates the buffer ring and requires an explicit fresh stream. */
+    if (s->ever_streaming || s->route_ready || s->pending) {
+        s->fault=1;s->format_ok=0;s->ready=0;
         return;
     }
     struct spa_audio_info_raw audio={0};
     if (spa_format_audio_raw_parse(param,&audio)<0 ||
+        (audio.flags & SPA_AUDIO_FLAG_UNPOSITIONED) ||
         audio.format!=SPA_AUDIO_FORMAT_S16 || audio.rate!=AURORA_RATE ||
         audio.channels!=2 || audio.position[0]!=SPA_AUDIO_CHANNEL_FL ||
         audio.position[1]!=SPA_AUDIO_CHANNEL_FR) {
-        s->fault=1;return;
+        s->fault=1;s->ready=0;return;
     }
     s->format_ok=1;
     uint8_t pod[1024];
@@ -191,7 +202,14 @@ static void param_changed(void *data, uint32_t id, const struct spa_pod *param) 
         SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
         SPA_PARAM_BUFFERS_size, SPA_POD_CHOICE_RANGE_Int((int)(AURORA_PREFERRED_FRAMES*AURORA_STRIDE),(int)AURORA_STRIDE,(int)(AURORA_MAX_FRAMES*AURORA_STRIDE)),
         SPA_PARAM_BUFFERS_stride, SPA_POD_Int((int)AURORA_STRIDE));
-    if (!params[0] || pw_stream_update_params(s->stream,params,1)<0) s->fault=1;
+    if (!params[0] || pw_stream_update_params(s->stream,params,1)<0) {
+        s->fault=1;s->ready=0;
+    }
+}
+static void remove_buffer(void *data, struct pw_buffer *buffer) {
+    struct aurora_pw *s=data;
+    if (s->pending==buffer) { s->pending=NULL; s->pending_frames=0; }
+    if (s->ever_streaming || s->route_ready) { s->fault=1; s->ready=0; }
 }
 static void process(void *data) {
     /* No RT_PROCESS flag. Rust dequeues/fills/queues on the same loop
@@ -200,13 +218,14 @@ static void process(void *data) {
 }
 static const struct pw_stream_events stream_events={
     .version=PW_VERSION_STREAM_EVENTS,.state_changed=state_changed,
-    .param_changed=param_changed,.process=process
+    .param_changed=param_changed,.remove_buffer=remove_buffer,.process=process
 };
 
 void aurora_pw_init(void) { pw_init(NULL,NULL); }
 
 void aurora_pw_close(struct aurora_pw *s) {
     if (!s) return;
+    s->fault=1;s->ready=0;
     for (uint32_t i=0;i<s->link_count;i++)
         if (s->links[i].proxy) pw_proxy_destroy((struct pw_proxy *)s->links[i].proxy);
     if (s->registry) pw_proxy_destroy((struct pw_proxy *)s->registry);
@@ -268,14 +287,14 @@ int aurora_pw_iterate(struct aurora_pw *s,int timeout_ms) {
     return (r<0 || s->fault) ? -1 : 0;
 }
 int aurora_pw_identity(struct aurora_pw *s,uint32_t *cookie,uint32_t *node) {
-    if (!s || s->fault) return -1;
+    if (!s || s->fault || !cookie || !node) return -1;
     uint32_t id=pw_stream_get_node_id(s->stream);
     if (!s->streaming || !s->format_ok || !s->cookie || !id || id==PW_ID_ANY) return 0;
     if (!exact_links(s,id)) return s->fault ? -1 : 0;
     *cookie=s->cookie;*node=id;return 1;
 }
 int aurora_pw_clock(struct aurora_pw *s,struct aurora_pw_clock *out) {
-    if (!s || s->fault || !s->streaming || !s->format_ok || !s->route_ready) return 0;
+    if (!s || !out || s->fault || !s->streaming || !s->format_ok || !s->route_ready) return 0;
     struct pw_time report={0};
     if (pw_stream_get_time_n(s->stream,&report,sizeof(report))<0) return 0;
     out->observed_ns=pw_stream_get_nsec(s->stream);
@@ -295,7 +314,7 @@ static uint32_t output_frames(uint32_t capacity_bytes,uint64_t requested) {
 }
 
 int aurora_pw_begin(struct aurora_pw *s,uint32_t *nframes) {
-    if (!s || s->fault) return -1;
+    if (!s || s->fault || !nframes) return -1;
     if (!s->ready || !s->streaming || !s->format_ok || !s->route_ready || s->pending) return 0;
     s->ready=0;
     struct pw_buffer *b=pw_stream_dequeue_buffer(s->stream);
@@ -311,10 +330,11 @@ invalid:
     s->fault=1;return -1; /* owner destroys stream, never submits invalid PCM */
 }
 void aurora_pw_abort(struct aurora_pw *s) {
-    if (s && s->pending) {
+    if (s) {
         /* Stable 1.0.5 has no return_buffer. A terminal abort destroys
          * the stream rather than queueing an unadmitted old buffer. */
         s->fault=1;
+        s->ready=0;
     }
 }
 /* Rust holds the exact per-stream media admission across this queue call.
@@ -322,15 +342,15 @@ void aurora_pw_abort(struct aurora_pw *s) {
  * the accepted sample counter against a later streaming clock report. */
 int aurora_pw_submit(struct aurora_pw *s,const int16_t *samples,uint32_t n,uint64_t *accepted_ns) {
     if (!s || s->fault || !s->streaming || !s->format_ok || !s->route_ready || !s->pending ||
-        !samples || !n || n!=s->pending_frames || n>AURORA_MAX_FRAMES) return -1;
+        !samples || !accepted_ns || !n || n!=s->pending_frames || n>AURORA_MAX_FRAMES) return -1;
     struct pw_buffer *b=s->pending;
     struct spa_data *d=&b->buffer->datas[0];
-    if (!d->data || !d->chunk || n*AURORA_STRIDE>d->maxsize) return -1;
+    if (!d->data || !d->chunk || n*AURORA_STRIDE>d->maxsize) {s->fault=1;return -1;}
     memcpy(d->data,samples,n*AURORA_STRIDE);
     d->chunk->offset=0;d->chunk->stride=AURORA_STRIDE;d->chunk->size=n*AURORA_STRIDE;
     b->size=n; /* pw_time.queued is now in actual application frames */
     s->pending=NULL;s->pending_frames=0;
-    if (pw_stream_queue_buffer(s->stream,b)<0) {s->fault=1;return -1;}
+    if (pw_stream_queue_buffer(s->stream,b)<0 || s->fault) {s->fault=1;return -1;}
     *accepted_ns=pw_stream_get_nsec(s->stream);
     return 1;
 }
