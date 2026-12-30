@@ -5144,10 +5144,18 @@ impl Panel {
         // Re-resolve after the per-game checkbox; a scope switch takes effect this frame.
         let scope = self.store.active_scope(active_app);
         let configured_armada = profile.armada_power_profile.or(self.store.global.armada_power_profile);
-        let displayed_armada = if scope_changed || pre_launch_target(active_app, state.playing).is_some() {
+        let projected_armada = if scope_changed || pre_launch_target(active_app, state.playing).is_some() {
             configured_armada.map(armada_from_preset).unwrap_or_default()
         } else {
             self.displayed_armada(configured_armada, scope, state.playing)
+        };
+        // Advanced edits the selected profile, not the daemon's current mode.
+        // A fresh but different readback belongs in telemetry, not under the
+        // dropdown cursor or at the origin of the next left/right step.
+        let displayed_armada = if steam_skin && !self.steam_basic_view {
+            configured_armada.map(armada_from_preset).unwrap_or(projected_armada)
+        } else {
+            projected_armada
         };
         let owner = self.armada_owner(state, active_app);
         let pending = self.preset_preview.take_selection(owner);
@@ -5194,7 +5202,9 @@ impl Panel {
             scope_changed |= edited;
             let owns_live = self.store.scope_applies_live(scope, state.playing)
                 && pre_launch_target(active_app, state.playing).is_none();
-            let request_live = edited || next != displayed_armada;
+            // A deliberate selection may retry a saved setting the device
+            // has not applied. Merely painting or switching scope is no retry.
+            let request_live = edited || next != projected_armada;
             live_edit |= request_live && owns_live && state.playing.is_some();
             if request_live && owns_live && state.playing.is_none() {
                 apply = Some(next);
@@ -10157,6 +10167,7 @@ mod tests {
         state.playing = game;
         let mut drawer = qa::QuickAccess::new(0.0, qa::Section::Performance);
         let mut panel = Panel::default();
+        panel.store.global.armada_power_profile = Some(PowerProfilePreset::Eco);
         let global = panel.store.global.clone();
         let mut focus = Focus::default();
         let tab = qa::SteamRailTab::Performance.tab_id();
@@ -10294,6 +10305,55 @@ mod tests {
         assert!(panel.store.per_game[&553420].enabled);
         assert!(panel.store.per_game[&553420].profile.armada_power_profile.is_some());
         assert_ne!(panel.store.per_game[&553420].profile.armada_power_profile, global.armada_power_profile);
+        assert_eq!(panel.store.per_game[&553420].profile.armada_power_profile,
+            Some(preset_from_armada(stepped(&ArmadaPowerProfile::ALL, ArmadaPowerProfile::Eco, 1))),
+            "Right steps the inherited Eco selection, not the fresh Balanced device readback");
+    }
+
+    #[test]
+    fn w52_advanced_power_scope_round_trip_keeps_saved_choices_and_real_readback_separate() {
+        use crate::bigpicture::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let mut panel = Panel::default();
+        panel.steam_basic_view = false;
+        let game = Some(42);
+        let mut state = client::State::default();
+        state.playing = game;
+        panel.store.global.armada_power_profile = Some(PowerProfilePreset::Performance);
+        assert!(edit_scope(&mut panel.store, game, game, ScopeEdit::PerGame(true)).0);
+        assert!(store_armada_choice(&mut panel.store, game, ArmadaPowerProfile::Eco));
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+        let theme = ui::Theme::daylight();
+
+        for (per_game, selected) in [(false, ArmadaPowerProfile::Performance),
+            (true, ArmadaPowerProfile::Eco), (false, ArmadaPowerProfile::Performance)]
+        {
+            assert!(edit_scope(&mut panel.store, game, game, ScopeEdit::PerGame(per_game)).0);
+            let owner = panel.armada_owner(&state, game);
+            armada_fixture_panel_sample(&mut panel, owner, ArmadaPowerTelemetry {
+                profile: Some(ArmadaPowerProfile::Balanced), ..Default::default()
+            });
+            // Paint settled frames after the handoff, not just the checkbox frame.
+            for _ in 0..2 {
+                let mut focus = Focus::default();
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.begin(ui, None, false);
+                    let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen,
+                        span: egui::Rangef::new(30.0, 800.0), y: 20.0, s: 1.0, active: true,
+                        place: Place::Page, open_style: true };
+                    let edit = panel.profile_header(&mut rows, Step { item: None, delta: 0 }, game, &state, true, false);
+                    assert_eq!(edit.displayed_armada, selected);
+                    assert!(!edit.changed && !edit.live_edit && edit.apply.is_none());
+                });
+                out.textures_delta.clear();
+                assert_eq!(panel.armada.observed_power_policy_at(owner, Instant::now(), super::super::current_wake_epoch()),
+                    Some(ArmadaPowerProfile::Balanced));
+                assert_eq!(panel.store.global.armada_power_profile, Some(PowerProfilePreset::Performance));
+                assert_eq!(panel.store.per_game[&42].profile.armada_power_profile, Some(PowerProfilePreset::Eco));
+            }
+        }
     }
 
     #[test]

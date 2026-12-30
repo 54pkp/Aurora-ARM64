@@ -213,13 +213,14 @@ impl RoomJoinDelivery {
         Some(self)
     }
 
-    fn settle(self, call: VoiceCallScope, wire: RoomJoinResult, current: bool) {
+    fn settle(self, call: VoiceCallScope, wire: RoomJoinResult, current: bool, adopted_chat: Option<u64>) {
         if *self.result.borrow() != RoomJoinStatus::Submitted(call) { return; }
         self.result.send_replace(match wire {
             RoomJoinResult::Unknown => RoomJoinStatus::Unconfirmed(call),
             _ if !current => RoomJoinStatus::Retired(call),
             RoomJoinResult::NotSent | RoomJoinResult::Rejected => RoomJoinStatus::Rejected(Some(call)),
-            RoomJoinResult::Joined(_) => RoomJoinStatus::Admitted(call),
+            RoomJoinResult::Joined(id) if adopted_chat == Some(id.get()) => RoomJoinStatus::Admitted(call),
+            RoomJoinResult::Joined(_) => RoomJoinStatus::Rejected(Some(call)),
         });
     }
 }
@@ -651,7 +652,27 @@ fn parse(method: &str, p: &Packet) -> Option<Result<Vec<Wire>, net::Error>> {
             .map(|n| only(status(&n))),
         "VoiceChatClient.NotifyAllUsersVoiceStatus" => p
             .body::<CVoiceChatAllMembersStatusNotification>()
-            .map(|n| n.users.iter().map(|s| Wire::Call(status(s))).collect()),
+            .map(|n| {
+                // A bulk status describes ONE chat. Do not let an inner ID
+                // redirect a retired room's members into the active call.
+                let chat = match n.voice_chatid {
+                    Some(0) => return Vec::new(),
+                    Some(id) => id,
+                    None => {
+                        // Older packets can be self-contained per row. Keep
+                        // them only when the explicit row identities agree;
+                        // never fill missing rows from a sibling/current call.
+                        let mut ids = n.users.iter().filter_map(|s| s.voice_chatid.filter(|id| *id != 0));
+                        let Some(id) = ids.next() else { return Vec::new() };
+                        if ids.any(|other| other != id) { return Vec::new(); }
+                        id
+                    }
+                };
+                // The envelope constrains row authority; it never supplies a
+                // missing per-member chat identity that the old path required.
+                n.users.iter().filter(|s| s.voice_chatid == Some(chat))
+                    .map(|s| Wire::Call(status(s))).collect()
+            }),
         "VoiceChatClient.NotifyVoiceChatEnded" => {
             p.body::<CVoiceChatVoiceChatEndedNotification>().map(|n| {
                 only(Notice::Ended {
@@ -2189,11 +2210,12 @@ impl Runner {
         // The membership registry can change before its notification arrives.
         self.end_unauthorized_room(machine);
         let Some(leave) = self.room_wire.joined(call, result) else { return };
-        if let Some(d) = delivery { d.settle(call, result, machine.call_scope() == Some(call)); }
+        let current = self.is_current(machine, call.session) && machine.call_scope() == Some(call);
+        let awaiting = machine.expects_chat_receipt(call, true);
         if let Some(original) = leave {
             self.start_room_leave(original);
         }
-        if machine.call_scope() == Some(call) {
+        if current {
             let reply = match result {
                 RoomJoinResult::Joined(id) => Ok(id.get()),
                 RoomJoinResult::NotSent => Err("The voice room authorization changed before joining".into()),
@@ -2205,6 +2227,14 @@ impl Runner {
             // A late successful Join still established a real remote chat ID.
             // Keep it retired even though the scoped local call is gone.
             self.remember_retired(id.get());
+        }
+        if let Some(d) = delivery {
+            // Wire membership and this user's admission are different. The
+            // reducer may have rejected a reused chat ID, wrong phase or lost
+            // lease. Publish success only after its exact local binding.
+            let adopted_chat = self.voice_chat.filter(|_| awaiting && machine.call_scope() == Some(call)
+                && self.is_current(machine, call.session));
+            d.settle(call, result, current, adopted_chat);
         }
     }
 
@@ -5076,6 +5106,97 @@ mod tests {
     }
 
     #[test]
+    fn m25n_room_progress_requires_the_adopted_chat_after_same_room_rejoin() {
+        let session = VoiceSessionScope { account: 1, epoch: 2 };
+        for returned in [77_u64, 78] {
+            let (mut runner, mut rx, _) = offline_friend_runner(session.epoch);
+            let groups = w52_room_permission(&mut runner);
+            let ticket = VoiceRoomTicket { session, group: 3, room: 4, lease: groups.voice_room_lease(3, 4).unwrap() };
+            let (mut machine, old) = w52_synthetic_voice_room(session);
+            runner.voice_chat = Some(77);
+            assert!(runner.room_wire.begin(old));
+            assert_eq!(runner.room_wire.joined(old, joined_room()), Some(None));
+
+            // Acknowledge just this original Leave on the fake wire. All
+            // other local effects go through the real actor without an engine.
+            let effects = machine.handle_session(session, Input::Op(VoiceOp::Leave));
+            assert!(effects.contains(&Action::Transmit(false)));
+            for effect in effects {
+                match effect {
+                    Action::RetireRoom(owner) => {
+                        assert_eq!(runner.room_wire.retire(owner), Some(old));
+                        runner.room_wire.left(old, true);
+                    }
+                    other => runner.actions(vec![other], &machine),
+                }
+            }
+            assert!(runner.retired.contains(&77));
+            assert!(!runner.room_wire.blocks(session, 3, 4));
+
+            machine.handle_session(session, Input::Op(VoiceOp::JoinRoom { group: 3, room: 4 }));
+            let next = machine.call_scope().unwrap();
+            assert!(next.generation > old.generation);
+            runner.room_lease = Some((3, 4, ticket.lease));
+            w52_room_await_join(&mut machine, next);
+            assert!(runner.room_wire.begin(next));
+            let (d, progress) = RoomJoinDelivery::new(ticket);
+            let d = d.bind(next).unwrap().submit(next).unwrap();
+            assert_eq!(progress.status_for(ticket), Some(RoomJoinStatus::Submitted(next)));
+            runner.room_join_settled(&mut machine, next,
+                RoomJoinResult::Joined(std::num::NonZeroU64::new(returned).unwrap()), Some(d));
+            runner.deliver(&mut machine, old, Input::Engine(voice::EngineEvent::MediaBack));
+            runner.deliver(&mut machine, old, Input::Reply(Reply::Reported(Ok(()))));
+            assert!(machine.muted() && !machine.microphone_authorized() && runner.capture_ticket.is_none());
+            if returned == 77 {
+                assert!(machine.call_scope().is_none() && runner.voice_chat.is_none());
+                assert_eq!(progress.status_for(ticket), Some(RoomJoinStatus::Rejected(Some(next))));
+                assert!(rx.try_recv().is_err(), "rejected retired chat scheduled no Report");
+            } else {
+                assert_eq!(machine.call_scope(), Some(next));
+                assert_eq!(runner.voice_chat, Some(returned));
+                assert_eq!(progress.status_for(ticket), Some(RoomJoinStatus::Admitted(next)));
+                assert!(matches!(rx.try_recv(), Ok(Msg::ForCall(owner, Input::Reply(Reply::Reported(Err(_))))) if owner == next));
+                assert_eq!(machine.state().call.unwrap().phase, CallPhase::Connecting);
+            }
+        }
+    }
+
+    #[test]
+    fn m25n_bulk_member_status_cannot_redirect_a_retired_envelope_to_the_current_call() {
+        use prost::Message;
+        let session = VoiceSessionScope { account: 1, epoch: 2 };
+        let (mut runner, mut rx, _) = offline_friend_runner(session.epoch);
+        let (mut machine, call) = w52_synthetic_voice_room(session);
+        w52_room_permission(&mut runner);
+        runner.voice_chat = Some(77);
+        runner.remember_retired(66);
+        let row = |chat, user| CVoiceChatUserVoiceStatusNotification {
+            voice_chatid: chat, user_steamid: Some(user), user_muted_mic_locally: Some(false),
+            user_muted_output_locally: Some(true), ..Default::default()
+        };
+        let mut send = |outer, rows| {
+            let message = CVoiceChatAllMembersStatusNotification { voice_chatid: outer, users: rows };
+            let packet = Packet { emsg: 0, header: Default::default(), body: message.encode_to_vec() };
+            for wire in parse("VoiceChatClient.NotifyAllUsersVoiceStatus", &packet).unwrap().unwrap() {
+                runner.notice(&mut machine, session, wire);
+            }
+        };
+        send(Some(66), vec![row(Some(77), 20), row(None, 21)]);
+        send(Some(77), vec![row(Some(66), 22), row(None, 23), row(Some(77), 24), row(Some(0), 25)]);
+        send(None, vec![row(Some(77), 26), row(Some(66), 27)]);
+        send(None, vec![row(Some(77), 28), row(None, 29)]);
+        send(Some(0), vec![row(Some(77), 30)]);
+        drop(send);
+        assert_eq!(machine.call_scope(), Some(call));
+        let people = machine.state().call.unwrap().people;
+        assert_eq!(people.iter().map(|p| p.steam_id).collect::<Vec<_>>(), [1, 24, 28]);
+        assert!(people.iter().skip(1).all(|p| p.deaf && p.stream_revision == 0));
+        assert!(machine.muted() && !machine.microphone_authorized());
+        assert!(machine.receive_members().is_empty() && runner.capture_ticket.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn w52_room_admission_failure_before_wire_and_late_same_room_reply_are_isolated() {
         let session = VoiceSessionScope { account: 1, epoch: 2 };
         let (mut runner, mut rx, _seen) = offline_friend_runner(session.epoch);
@@ -5118,7 +5239,7 @@ mod tests {
         runner.room_join_settled(&mut machine, owner, result, delivery);
         assert_eq!(b.status_for(ticket), Some(RoomJoinStatus::Rejected(Some(fresh))));
         // Deliberately deliver the older callback last. The new channel and new generation cannot change.
-        old_reply.settle(old, RoomJoinResult::Rejected, false);
+        old_reply.settle(old, RoomJoinResult::Rejected, false, None);
         assert_eq!(a.status_for(ticket), Some(RoomJoinStatus::Retired(old)));
         assert_eq!(b.status_for(ticket), Some(RoomJoinStatus::Rejected(Some(fresh))));
         assert!(rx.try_recv().is_err());
@@ -5139,11 +5260,11 @@ mod tests {
         let (d, refused) = RoomJoinDelivery::new(ticket);
         let exact = d.bind(call).unwrap().submit(call).unwrap();
         let denied = classify_room_join(Err(net::Error::EResult(net::eresult::ACCESS_DENIED, "fixture".into())));
-        exact.settle(call, denied, true);
+        exact.settle(call, denied, true, None);
         assert_eq!(refused.status_for(ticket), Some(RoomJoinStatus::Rejected(Some(call))));
         assert_eq!(lost.status_for(ticket), Some(RoomJoinStatus::Unconfirmed(call)));
         let (d, stale) = RoomJoinDelivery::new(ticket);
-        d.bind(call).unwrap().submit(call).unwrap().settle(VoiceCallScope { generation: 9, ..call }, denied, true);
+        d.bind(call).unwrap().submit(call).unwrap().settle(VoiceCallScope { generation: 9, ..call }, denied, true, None);
         assert_eq!(stale.status_for(ticket), Some(RoomJoinStatus::Unconfirmed(call)));
         assert_eq!(stale.status_for(VoiceRoomTicket { lease: 9, ..ticket }), None);
     }
