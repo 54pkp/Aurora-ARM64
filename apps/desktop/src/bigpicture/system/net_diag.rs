@@ -607,11 +607,7 @@ impl WifiRouteWitness {
         if self.ip6.is_none() || !self.default6 {
             ipv6.gateway = None;
         }
-        detail.dns.retain(|server| match server.parse::<std::net::IpAddr>() {
-            Ok(std::net::IpAddr::V4(_)) => self.ip4.is_some(),
-            Ok(std::net::IpAddr::V6(_)) => self.ip6.is_some(),
-            Err(_) => false,
-        });
+        bound_scoped_dns(&mut detail.dns, [self.ip4.is_some(), self.ip6.is_some()]);
         ScopedWifiReadback {
             network: WifiNetworkDetails { detail, proxy },
             ap: self.ap.as_ref().and(ap),
@@ -811,6 +807,15 @@ pub(crate) fn is_valid_net_device(device: &str) -> bool {
         && device
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// An independently observed default for this address family can disprove
+/// a cached gateway's current default ownership. Missing/invalid interface
+/// evidence is not a replacement route, and never assigns link reachability.
+pub(crate) fn default_route_conflicts(owner: Option<&str>, observed: Option<&str>) -> bool {
+    owner.filter(|name| is_valid_net_device(name))
+        .zip(observed.filter(|name| is_valid_net_device(name)))
+        .is_some_and(|(owner, observed)| owner != observed)
 }
 
 /// Format an ephemeral `nmcli` `passwd-file` payload (`802-11-wireless-security.psk:<psk>\n`).
@@ -1065,11 +1070,7 @@ pub(super) fn project_ethernet(
                 if !witness.default6 || witness.ip6.is_none() {
                     scoped.gateway6 = None;
                 }
-                scoped.dns.retain(|server| match server.parse::<std::net::IpAddr>() {
-                    Ok(std::net::IpAddr::V4(_)) => witness.ip4.is_some(),
-                    Ok(std::net::IpAddr::V6(_)) => witness.ip6.is_some(),
-                    Err(_) => false,
-                });
+                bound_scoped_dns(&mut scoped.dns, [witness.ip4.is_some(), witness.ip6.is_some()]);
                 // Keep the route claim separate from the address/config payload.
                 // A competing default with incomplete IP data still prevents
                 // choosing the wrong port as the sole default.
@@ -1188,6 +1189,44 @@ mod w49_ethernet_projection_tests {
             .replace("2001:db8::", "2001:db8:1::")
             .replace("fe80::1", "fe80::2");
         ethernet_samples(&format!("{WIFI}{WIRED}{usb}")).unwrap()
+    }
+
+    #[test]
+    fn w52_dualstack_dns_budgets_follow_current_same_interface_config() {
+        let mut resolvers = String::new();
+        for i in 1..=9 {
+            resolvers.push_str(&format!("IP4.DNS[{i}]:192.0.2.{i}\n"));
+        }
+        resolvers.push_str("IP6.DNS[1]:fe80::53%eth-fixture\nIP6.DNS[2]:fe80::99%vpn-fixture\n");
+        let base = WIRED.split("IP4.DNS[1]").next().unwrap();
+        let raw_wired = format!("{base}{resolvers}");
+        let raw_wifi = raw_wired.replace("GENERAL.TYPE:ethernet", "GENERAL.TYPE:wifi");
+        let vpn = "GENERAL.DEVICE:vpn-fixture\nGENERAL.TYPE:tun\nGENERAL.STATE:100\nIP6.DNS[1]:2001:db8::99\n";
+        let wired = ethernet_samples(&format!("{vpn}{raw_wired}")).unwrap();
+        let (_, wifi, ipv6) = scoped_wifi_lease(&format!("{vpn}{raw_wifi}")).unwrap();
+        assert_eq!(wifi.dns.len(), 9);
+        assert_eq!(parse_nmcli_device_detail(&raw_wifi).unwrap().dns.last().unwrap(), "fe80::53");
+        for ip4 in [false, true] {
+            for ip6 in [false, true] {
+                let mut eth_proof = witness(true, [4, 4]);
+                if !ip4 { eth_proof.ip4 = None; }
+                if !ip6 { eth_proof.ip6 = None; }
+                let wifi_proof = WifiRouteWitness {
+                    ap: None, ip4: eth_proof.ip4.clone(), ip6: eth_proof.ip6.clone(),
+                    default4: ip4, default6: ip6, connectivity: [None; 2],
+                };
+                let wired = project_ethernet(wired.clone(), vec![eth_proof]).unwrap().routes.unwrap();
+                let wireless = wifi_proof.finish(wifi.clone(), ipv6.clone(), HttpProxyState::Unknown, None);
+                let dns = &wireless.network.detail.dns;
+                assert_eq!(&wired.dns, dns);
+                assert_eq!(dns.len(), if ip4 { 8 } else { usize::from(ip6) });
+                assert_eq!(dns.last().is_some_and(|ip| ip == "fe80::53"), ip6);
+                assert!(dns.iter().all(|ip| ip.starts_with("192.0.2.") || ip == "fe80::53"));
+                if ip4 && ip6 {
+                    assert_eq!(&dns[..7], &(1..=7).map(|i| format!("192.0.2.{i}")).collect::<Vec<_>>());
+                }
+            }
+        }
     }
 
     #[test]
@@ -1440,6 +1479,31 @@ impl NmcliDeviceSample {
     }
 }
 
+// Keep the existing public bound, but only after authenticating each
+// family's config on this interface. Keep input order and let a lone
+// resolver from the other admitted family displace the last entry if needed.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn bound_scoped_dns(dns: &mut Vec<String>, config_present: [bool; 2]) {
+    use std::net::IpAddr;
+    const DISPLAY_LIMIT: usize = 8;
+    dns.retain(|server| match server.parse::<IpAddr>() {
+        Ok(IpAddr::V4(_)) => config_present[0],
+        Ok(IpAddr::V6(_)) => config_present[1],
+        Err(_) => false,
+    });
+    if dns.len() > DISPLAY_LIMIT {
+        // Every retained string parses; ':' distinguishes canonical IPv6
+        // (including embedded IPv4 syntax) from an IPv4 literal.
+        let first_v6 = dns[0].contains(':');
+        if dns[..DISPLAY_LIMIT].iter().all(|ip| ip.contains(':') == first_v6)
+            && let Some(later) = (DISPLAY_LIMIT..dns.len()).find(|i| dns[*i].contains(':') != first_v6)
+        {
+            dns.swap(DISPLAY_LIMIT - 1, later);
+        }
+        dns.truncate(DISPLAY_LIMIT);
+    }
+}
+
 /// Reduce a single read to the latest whole record per interface. The
 /// Ethernet consumer also rejects duplicate device records within that read.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1606,7 +1670,7 @@ fn nmcli_device_samples(raw: &str) -> std::collections::BTreeMap<String, NmcliDe
             "IP6.GATEWAY" => {
                 row.ipv6.gateway = ipv6(value, &row.detail.device);
             }
-            _ if row.detail.dns.len() < 8 => {
+            _ if row.detail.dns.len() < 16 => {
                 let v4 = indexed(key, "IP4.DNS");
                 let v6 = indexed(key, "IP6.DNS");
                 let ip = if v4 {
@@ -1617,7 +1681,11 @@ fn nmcli_device_samples(raw: &str) -> std::collections::BTreeMap<String, NmcliDe
                 } else { None };
                 if let Some(ip) = ip {
                     let server = ip.to_string();
-                    if !row.detail.dns.contains(&server) {
+                    // Reserve independent capacity while the family proofs
+                    // are pending; a long v4 list must not consume all v6 slots.
+                    if !row.detail.dns.contains(&server)
+                        && row.detail.dns.iter().filter(|s| s.contains(':') == v6).count() < 8
+                    {
                         row.detail.dns.push(server);
                     }
                 }
@@ -1678,7 +1746,7 @@ pub(crate) fn nmcli_wifi_readback_with_dns(
     failed: Option<WifiDnsFailure<'_>>,
     now: std::time::Instant,
 ) -> WifiLinkReadback {
-    let s = match select_nmcli_wifi(raw) {
+    let mut s = match select_nmcli_wifi(raw) {
         Ok(sample) => sample,
         Err(link) => return link,
     };
@@ -1698,6 +1766,7 @@ pub(crate) fn nmcli_wifi_readback_with_dns(
     // rules out presenting the other family's "none" / limited as link-wide.
     let mut connectivity = s.connectivity;
     if connectivity[1] == Some(4) && !s.ipv6.has_global_address() { connectivity[1] = None; }
+    bound_scoped_dns(&mut s.detail.dns, [true, true]);
     match WifiReachability::classify(connectivity) {
         WifiReachability::NoInternet => WifiLinkReadback::NoInternet(s.detail),
         WifiReachability::Portal => WifiLinkReadback::Portal(s.detail),
