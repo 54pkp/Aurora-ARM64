@@ -4,15 +4,16 @@
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 
-// Retain recent preview receipts through a transport reconnect without changing
-// the inbox snapshot, unread counter, or the authority to read any item.
+// Retain recent preview receipts across reconnects and account switches without
+// changing the inbox snapshot, unread counter, or authority to read any item.
 const PREVIEW_HISTORY: usize = 1024;
 
 #[derive(Default)]
 pub(crate) struct PreviewHistory {
-    owner: model::SteamId,
-    order: VecDeque<u64>,
-    seen: HashSet<u64>,
+    // One bounded budget for the actor, but a receipt only deduplicates its
+    // authenticated owner. No payload is retained for any account.
+    order: VecDeque<(model::SteamId, u64)>,
+    seen: HashSet<(model::SteamId, u64)>,
 }
 
 impl PreviewHistory {
@@ -25,19 +26,17 @@ impl PreviewHistory {
         if owner == 0 {
             return Vec::new();
         }
-        if self.owner != owner {
-            *self = Self { owner, ..Self::default() };
-        }
         let mut previews = Vec::new();
         for row in rows.iter().filter(|row| !row.read()) {
             let id = row.notification_id();
             // No stable service ID means no replay key. Preserve the existing
             // preview behavior rather than deriving one from private message data.
             if id != 0 {
-                if !self.seen.insert(id) {
+                let receipt = (owner, id);
+                if !self.seen.insert(receipt) {
                     continue;
                 }
-                self.order.push_back(id);
+                self.order.push_back(receipt);
                 if self.order.len() > PREVIEW_HISTORY
                     && let Some(oldest) = self.order.pop_front()
                 {
@@ -257,13 +256,27 @@ mod preview_tests {
     }
 
     #[test]
+    fn w52_notification_preview_reentry_does_not_replay_suppressed_owner_receipt() {
+        let mut history = PreviewHistory::default();
+        let old = row(7, false);
+        assert!(history.popup_previews(1, std::slice::from_ref(&old), |_| Some(0)).is_empty());
+        assert_eq!(wire_previews(&mut history, 2, std::slice::from_ref(&old))[0].id, 7);
+        assert!(history.popup_previews(1, std::slice::from_ref(&old), |_| Some(0x08)).is_empty());
+        let inbox_rows = [old, row(8, false)];
+        let visible = wire_previews(&mut history, 1, &inbox_rows);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, 8);
+        assert!(!inbox_rows[0].read(), "delivery does not change inbox read state");
+    }
+
+    #[test]
     fn w52_notification_preview_receipts_are_bounded_and_do_not_guess_an_id() {
         let mut history = PreviewHistory::default();
         assert!(wire_previews(&mut history, 3, &[row(9, true)]).is_empty());
         assert_eq!(wire_previews(&mut history, 3, &[row(9, false)]).len(), 1);
         assert_eq!(wire_previews(&mut history, 3, &[row(0, false)])[0].id, 0);
         for id in 10..10 + PREVIEW_HISTORY as u64 {
-            assert_eq!(wire_previews(&mut history, 3, &[row(id, false)]).len(), 1);
+            assert_eq!(wire_previews(&mut history, 3 + id % 2, &[row(id, false)]).len(), 1);
         }
         assert_eq!(history.order.len(), PREVIEW_HISTORY);
         assert_eq!(history.seen.len(), PREVIEW_HISTORY);

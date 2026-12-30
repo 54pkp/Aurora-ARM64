@@ -1212,6 +1212,12 @@ fn live_property_language_access(
     }
 }
 
+// The Keep entry is not a second language. Still let an existing override
+// (including one the catalog no longer offers) be explicitly cleared.
+fn property_language_single_choice(saved: &str, catalog: Option<&[String]>) -> bool {
+    saved.is_empty() && catalog.is_some_and(|choices| choices.len() == 1)
+}
+
 /// Prefer native depot choices, never infer a writable game language from UI locale.
 fn property_language_tokens(app: &model::OwnedApp, saved: &str) -> (Vec<String>, usize) {
     let mut codes = vec![String::new()]; // clear the per-game override
@@ -7425,17 +7431,17 @@ fn properties_language_band(form: general_fold::Fold, access: PropertyLanguageAc
     (Some(rect), general_fold::Fold { top: form.top + rect.height() + gap, ..form })
 }
 
-// Same official 250..290 CSS value well as the Properties resolution card;
-// preserve the half-row cap and grow/wrap the measured language value.
-fn property_language_well_width(p: &egui::Painter, width: f32, s: f32, value: &str) -> f32 {
+// Official General language value well is 250 CSS points wide. Use the same
+// width for every caption/access state; wrap long labels rather than shifting
+// the control. Preserve the half-row cap on narrow forms.
+fn property_language_well_width(width: f32, s: f32) -> f32 {
     let pad = (12.0 * s).min(width * 0.08);
     let inner_w = (width - 2.0 * pad).max(1.0);
-    let need = paint::text_width(p, value, w::font(SpTypography::FIELD_LABEL * s)) + 48.0 * s;
-    need.clamp(250.0 * s, 290.0 * s).min(inner_w * 0.5)
+    (250.0 * s).min(inner_w * 0.5)
 }
 
 fn property_language_height(p: &egui::Painter, width: f32, s: f32, value: &str) -> f32 {
-    let well = property_language_well_width(p, width, s, value);
+    let well = property_language_well_width(width, s);
     let inner = (16.0 * s).min(well * 0.13);
     let glyph = (6.0 * s).min(well * 0.08);
     let text_width = (well - 2.0 * inner - 3.0 * glyph).max(1.0);
@@ -7530,7 +7536,7 @@ fn paint_property_language_face(
     if !rect.is_positive() { return; }
     // Match the other Properties value controls, including the native
     // resolution cell. Narrow forms reserve half the row for the label.
-    let value_w = property_language_well_width(&p, rect.width(), s, value);
+    let value_w = property_language_well_width(rect.width(), s);
     // In the narrow half-row case value_w is exactly half of the inner row:
     // the well meets the row centre. The two f32 subtractions below can round
     // a few ULPs left of centre, so clamp the centre to the right half.
@@ -8983,6 +8989,7 @@ fn draw_properties_inner(
         .and_then(client::game_language::canonical_token);
     let language_catalog_current = f.app.state.has_current_catalog_license(id);
     let language_catalog = language_catalog_current.then(|| owned.as_ref().map(client::game_language::choices)).flatten();
+    let language_single_choice = property_language_single_choice(&snap.language, language_catalog.as_deref());
     let language_available = if language_catalog_current && !snap.language.is_empty()
         && let Some(app) = owned.as_ref()
         && client::game_language::canonical_token(&snap.language)
@@ -9547,7 +9554,7 @@ fn draw_properties_inner(
         // A picker may lose its options, owner or installation between frames.
         // Fail closed rather than applying an index from the previous catalog.
         let (language_codes, language_selected) = if dd_kind == PropertiesDropdownKind::Language {
-            if language_write_ready && language_catalog_current
+            if language_write_ready && language_catalog_current && !language_single_choice
                 && let Some(app) = owned.as_ref().filter(|_| dropdown_owner.is_some())
                 && property_language_access(Some(app), has_manage_snapshot, &snap.language,
                     installed_language.is_some() || observed_language.is_some()) == PropertyLanguageAccess::Select
@@ -9892,15 +9899,18 @@ fn draw_properties_inner(
         ).is_some(),
         game_language::language_hold(&f.app.state, id, op_busy, launch_pending),
     );
-    let language_has_change = language_access != PropertyLanguageAccess::Select || language_app.is_some_and(|app| {
+    let language_has_change = language_access != PropertyLanguageAccess::Select
+        || (!language_single_choice && language_app.is_some_and(|app| {
         let (codes, selected) = property_language_tokens(app, &snap.language);
         // Stop at the first real change. Rendering the ordinary row must
         // not plan every possible language depot on every frame.
         codes.iter().enumerate().any(|(index, code)| index != selected &&
             property_language_change_allowed(code,
                 game_language::choice_readback(bp, f, id, code, installed_language.as_deref()).0))
-    });
+    }));
     if !language_has_change { language_access = PropertyLanguageAccess::ReadOnly; }
+    let single_language_reason = language_single_choice.then(||
+        format!("{} / {}: 1", t!("Read only"), t!("Language options")));
     let language_block_reason = match language_access {
         PropertyLanguageAccess::Deferred(hold) => Some(hold.notice()),
         PropertyLanguageAccess::ReadOnly => Some(if !has_manage_snapshot {
@@ -9909,6 +9919,8 @@ fn draw_properties_inner(
             t!("The current account could not be verified.")
         } else if !language_catalog_current {
             t!("Language options could not be verified for this account.")
+        } else if let Some(reason) = single_language_reason.as_deref() {
+            reason
         } else if language_base == PropertyLanguageAccess::ReadOnly || !language_has_change {
             t!("No supported language choices are available.")
         } else {
@@ -16678,7 +16690,8 @@ mod tests {
             let sheet = PropertiesDropdownSession {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key, resolution_more: false,
-                language_review: None,
+                language_review: (kind == PropertiesDropdownKind::Language).then(||
+                    game_language::PreferenceReview::stage(Id::new("language-review-before-back"), 1, frame)),
                 // Non-controller fixture retains the M22S device review
                 // boundary; Updates uses the exact new synthetic policy.
                 steam_input_review: None, steam_input_devices: None,
@@ -16698,6 +16711,8 @@ mod tests {
                 "wrong viewer must not retire the current sheet"
             );
             assert!(dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(7)));
+            assert!(ctx.data(|d| d.get_temp::<PropertiesDropdownSession>(properties_dropdown_key())).is_none(),
+                "Back retires the entire sheet, including any stage-only language review");
             assert!(matches!(bp.page(), Page::GameManage(42)));
             assert_eq!(bp.focus.current, Some(kind.tab().id()), "the live parent verifies before restoring");
             let opener = properties_picker_return_opener(&bp, &ctx, Some(scope), 1).unwrap();
@@ -18886,6 +18901,43 @@ mod tests {
             if text.galley.job.text == "Not verified")));
         assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(_))),
             "unknown draws a neutral outline/dash rather than an invented on/off thumb");
+    }
+
+    #[test]
+    fn m26u_single_language_well_keeps_its_width_and_never_arms_input() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 850.0));
+        let row_id = Id::new("m26u-language-well");
+        let one = [String::from("schinese")];
+        let two = [String::from("schinese"), String::from("english")];
+        assert!(property_language_single_choice("", Some(&one)));
+        assert!(!property_language_single_choice("legacy", Some(&one)), "an existing override can still clear");
+        assert!(!property_language_single_choice("", Some(&two)));
+        assert!(!property_language_single_choice("", None), "no current catalog is not a single language");
+        for size in [1.0_f32, 1.25, 1.5] {
+            for width in [275.0_f32, 1000.0] {
+                let pad = (12.0 * size).min(width * 0.08_f32);
+                let expected = (250.0 * size).min((width - 2.0 * pad) * 0.5);
+                for (value, detail, access) in [
+                    ("Very long pending locale caption", None, PropertyLanguageAccess::Select),
+                    ("Simplified Chinese", Some("Only one supported language is available."), PropertyLanguageAccess::ReadOnly),
+                ] {
+                    let mut focus = Focus::default();
+                    let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        focus.begin(ui, None, false);
+                        let h = property_language_entry_height(ui.painter(), width, size, value, detail);
+                        let row = Rect::from_min_size(pos2(20.0, 40.0), vec2(width, h));
+                        assert!(!paint_property_language_entry(
+                            ui, &mut focus, row_id, row, screen, value, detail, size, access, true));
+                        assert_eq!(focus.exists(row_id), access == PropertyLanguageAccess::Select);
+                    });
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(well)
+                        if (well.fill == Color32::from_rgb(0x44, 0x46, 0x4d) || well.fill == SpPalette::FOCUS_BG)
+                            && (well.rect.width() - expected).abs() < 0.01)));
+                }
+            }
+        }
     }
 
     #[test]

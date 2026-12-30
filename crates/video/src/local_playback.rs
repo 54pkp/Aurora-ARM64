@@ -98,13 +98,13 @@ mod tests {
         let indexed=tail.unwrap();
         assert_eq!(indexed.start,1);
         assert_eq!(indexed.plan_for(7_032_999),Some(super::TailPlan{start:1,prefix_end:6_990_000}));
-        assert_eq!(super::seek_start(&track,7_032_999),3, "PTS-only key choice can omit the last picture");
+        assert_eq!(super::seek_start(&track,7_032_999, || true),Some(3), "PTS-only key choice can omit the last picture");
         assert!(indexed.plan_for(6_989_999).is_none());
         assert!(indexed.plan_for(7_033_000).is_none());
 
         let bounds = crate::native_file::SelectionBounds { start_us: 7_000_000, end_us: 7_010_000 };
         assert!(covered_selection(&spans, bounds));
-        assert_eq!(super::seek_start(&track, bounds.start_us), 3);
+        assert_eq!(super::seek_start(&track, bounds.start_us, || true), Some(3));
         assert_eq!(super::selection_seek_start(&track, &spans, bounds.start_us, bounds, || true), Some(1));
         assert_eq!(super::selection_seek_start(&track, &spans, bounds.end_us - 1, bounds, || true), Some(1));
         assert_eq!(super::selection_seek_start(&track, &spans, bounds.end_us, bounds, || true), None);
@@ -157,7 +157,7 @@ mod tests {
         assert!(covered_selection(&spans, bounds));
         // Before the PTS boundary both pictures are required; inside the
         // reordered picture the same earlier key is its decode predecessor.
-        assert_eq!(super::seek_start(&track, 4_990_000), 3);
+        assert_eq!(super::seek_start(&track, 4_990_000, || true), Some(3));
         for target in [4_980_000, 4_989_999, 4_990_000, 5_019_999] {
             assert_eq!(super::selection_seek_start(&track, &spans, target, bounds, || true), Some(1));
         }
@@ -167,6 +167,64 @@ mod tests {
         assert!(!covered_selection(&spans, gap));
         assert_eq!(super::selection_seek_start(&track, &spans, gap.start_us, gap, || true), None);
         assert_eq!(super::selection_seek_start(&track, &spans, bounds.start_us, bounds, || false), None);
+    }
+
+    #[test]
+    fn w52_eof_head_tail_burst_retires_index_work_without_caching_a_miss() {
+        use crate::mp4::{Codec, Sample, Track};
+        use std::{cell::Cell, sync::atomic::Ordering};
+        let sh = crate::Player::new_shared(&egui::Context::default(), Default::default(), None);
+        let seek = |target| {
+            let mut st = sh.lock();
+            st.duration = 256.0;
+            st.restart(target);
+            sh.epoch.store(st.epoch, Ordering::Release);
+            st.epoch
+        };
+        let mut t = Track::local_index(1, 1, Codec::H264 {
+            nal_len: 4, sps: vec![], pps: vec![],
+        }, 16, 16).unwrap();
+        t.duration = 256;
+        t.samples = (0..256).map(|i| Sample { offset: i, size: 1, dts: i as i64,
+            cts: 0, duration: 1, key: i % 4 == 0 }).collect();
+        let spans = super::presentation_spans(&t, || true).unwrap();
+        sh.lock().video_eos = true;
+        let old = seek(250.0);
+        let visits = Cell::new(0);
+        let mut cache = None;
+        assert!(!super::TailPlan::cache_for_epoch(&mut cache, &t, &spans, || {
+            visits.set(visits.get() + 1);
+            if visits.get() == 12 { seek(0.0); }
+            super::current(&sh, old)
+        }));
+        assert!(visits.get() < 20 && cache.is_none());
+        let head = sh.epoch();
+        let head_reads = Cell::new(0);
+        assert_eq!(super::seek_start(&t, 0, || {
+            head_reads.set(head_reads.get() + 1);
+            super::current(&sh, head)
+        }), Some(0));
+        assert_eq!(head_reads.get(), 1);
+        let reverse_reads = Cell::new(0);
+        assert_eq!(super::seek_start(&t, 1_000_000, || {
+            reverse_reads.set(reverse_reads.get() + 1);
+            if reverse_reads.get() == 4 { seek(250.0); }
+            super::current(&sh, head)
+        }), None);
+        assert_eq!(reverse_reads.get(), 4);
+        let latest = sh.epoch();
+        assert!(super::TailPlan::cache_for_epoch(&mut cache, &t, &spans,
+            || super::current(&sh, latest)));
+        assert_eq!(cache.flatten().unwrap().start_for(255_000_000), Some(248));
+        for (epoch, ink) in [(old, 11), (head, 22), (latest, 33)] {
+            super::picture(&sh, epoch, (250_000_000, 251_000_000), crate::local_codec::VideoFrame {
+                pts_us: Some(250_000_000), width: 1, height: 1, rgba: vec![ink, 0, 0, 255],
+            }).unwrap();
+        }
+        let st = sh.lock();
+        assert!(!st.video_eos);
+        assert_eq!(st.frames.len(), 1);
+        assert_eq!(st.frames[0].image.pixels[0].r(), 33);
     }
 
     #[test]
@@ -821,9 +879,22 @@ fn avc_packet(raw: &[u8], n: usize, headers: Option<(&[Vec<u8>], &[Vec<u8>])>, o
     true
 }
 
-fn seek_start(track: &Track, target: i64) -> usize {
-    track.samples.iter().rposition(|s| (!track.is_video() || s.key)
-        && times(s,track.delay,track.timescale).is_some_and(|(pts,_)|pts<=target)).unwrap_or(0)
+fn seek_start(track: &Track, target: i64, live: impl Fn() -> bool) -> Option<usize> {
+    if !live() { return None; }
+    let video = track.is_video();
+    let eligible = |s: &mp4::Sample| !video || s.key;
+    // A confirmed key/sample at presentation zero needs no reverse walk.
+    if target == 0 && track.samples.first().is_some_and(|s|
+        eligible(s) && times(s, track.delay, track.timescale).is_some_and(|(pts, _)| pts == 0)) {
+        return Some(0);
+    }
+    for (i, s) in track.samples.iter().enumerate().rev() {
+        if !live() { return None; }
+        if eligible(s) && times(s, track.delay, track.timescale).is_some_and(|(pts, _)| pts <= target) {
+            return Some(i);
+        }
+    }
+    live().then_some(0)
 }
 
 /// Select a decode start for an exact, already verified selection. A key
@@ -872,7 +943,8 @@ fn run_epoch(
     sh: &Shared, epoch: u64, track: &Track, bytes: &[u8], target: i64,
     dec: &mut codec::Decoder, output: impl FnMut(codec::Frame) -> Result<bool, String>,
 ) -> Result<(), String> {
-    run_epoch_from(sh, epoch, track, bytes, seek_start(track, target), dec, output).map(|_| ())
+    let Some(start) = seek_start(track, target, || current(sh, epoch)) else { return Ok(()); };
+    run_epoch_from(sh, epoch, track, bytes, start, dec, output).map(|_| ())
 }
 
 // True means the decoder acknowledged EOF after the last AU and all delayed
@@ -1010,6 +1082,19 @@ impl TailPlan {
             prefix_end = prefix_end.max(spans[i].1.max(pts));
         }
         live().then_some(Self { start, prefix_end })
+    }
+
+    // Outer None means unexamined; Some(None) means a *completed* scan found
+    // no safe suffix. An abandoned scan must not poison the verified source.
+    fn cache_for_epoch(cache: &mut Option<Option<Self>>, track: &Track, spans: &[(i64, i64)],
+        live: impl Fn() -> bool) -> bool {
+        if !live() { return false; }
+        if cache.is_none() {
+            let plan = Self::new(track, spans, &live);
+            if !live() { return false; }
+            *cache = Some(plan);
+        }
+        true
     }
 
     fn start_for(self, target: i64) -> Option<usize> {
@@ -1171,8 +1256,7 @@ fn video(sh:&Shared,t:&Track,b:&[u8],spans:&[(i64,i64)],
     indexed_tail: Option<IndexedTail>)->Result<(),String>{
     let mut dec=codec::Decoder::h264().map_err(|e|e.to_string())?;
     let selection = sh.local.as_ref().and_then(|c| c.selection_bounds());
-    let mut tail_plan = None;
-    let mut planned_once = false;
+    let mut cached_tail = None;
     let mut retry = None;
     while !sh.stopped(){
         let (epoch,target)={
@@ -1185,10 +1269,11 @@ fn video(sh:&Shared,t:&Track,b:&[u8],spans:&[(i64,i64)],
         // not an extra predecode of the file. Keep the bounded optional suffix
         // recovery for unproved tails/interior requests, as before.
         let indexed_plan = indexed_tail.and_then(|tail| tail.plan_for(target));
-        if selection.is_none() && target > 0 && indexed_plan.is_none() && !planned_once {
-            tail_plan = TailPlan::new(t, spans, || !sh.stopped());
-            planned_once = true;
+        if selection.is_none() && target > 0 && indexed_plan.is_none()
+            && !TailPlan::cache_for_epoch(&mut cached_tail, t, spans, || current(sh, epoch)) {
+            continue;
         }
+        let tail_plan = cached_tail.flatten();
         let plan = indexed_plan.or(tail_plan);
         let retry_start = retry.take().and_then(|(generation, start)| (generation == epoch).then_some(start));
         let planned = indexed_plan.map(|plan| plan.start)
@@ -1199,7 +1284,9 @@ fn video(sh:&Shared,t:&Track,b:&[u8],spans:&[(i64,i64)],
             let Some(start) = decode_epoch_result(sh, epoch, selected)? else { continue; };
             start
         } else {
-            retry_start.or(planned).unwrap_or_else(|| seek_start(t,target))
+            let Some(start) = retry_start.or(planned)
+                .or_else(|| seek_start(t, target, || current(sh, epoch))) else { continue; };
+            start
         };
         match codec_epoch_call(sh, epoch, || dec.flush().map_err(|e| e.to_string())) {
             Ok(Some(())) => {}
@@ -1475,6 +1562,20 @@ impl SinkRetirement {
     }
 }
 
+// Volume preparation and native start are separate operations: start can
+// release buffered PCM. Never enter it on a retired seek, or report a
+// successful start that returned after its epoch was replaced.
+#[cfg(any(test, target_os="linux"))]
+fn activate_pcm<S>(sink: &mut S, live: impl Fn(&S) -> bool,
+    volume: impl FnOnce(&mut S) -> Result<(), String>,
+    start: impl FnOnce(&mut S) -> Result<(), String>) -> Result<bool, String> {
+    if !live(sink) { return Ok(false); }
+    volume(sink)?;
+    if !live(sink) { return Ok(false); }
+    start(sink)?;
+    Ok(live(sink))
+}
+
 #[cfg(target_os="linux")]
 struct Pcm {
     base:i64,
@@ -1534,12 +1635,21 @@ impl Pcm {
                 return Ok(false);
             }
             if !self.allowed(sh,epoch) { return Ok(false); }
-            if self.out.is_none(){self.out=Some(crate::pulse::Output::new(48000,2)?);}
-            if !self.allowed(sh,epoch){return Ok(false);}
-            let out=self.out.as_mut().ok_or("No local PCM output")?;
-            out.set_volume(volume)?;
-            if !self.started{out.start()?;self.started=true;}
-            return Ok(true);
+            if self.out.is_none() {
+                self.out = Some(crate::pulse::Output::new(48000, 2)?);
+                // Opening the device may have spanned a seek, pause, changed
+                // gain, or loss of the painted viewport. Reread all gates.
+                continue;
+            }
+            return activate_pcm(self, |s| s.allowed(sh, epoch),
+                |s| s.out.as_mut().ok_or("No local PCM output")?.set_volume(volume),
+                |s| {
+                    if !s.started {
+                        s.out.as_mut().ok_or("No local PCM output")?.start()?;
+                        s.started = true;
+                    }
+                    Ok(())
+                });
         }
         Ok(false)
     }
@@ -1635,6 +1745,26 @@ impl Pcm {
 #[cfg(test)]
 mod playback_contract {
     use super::*;
+
+    #[test]
+    fn w52_retired_pcm_activation_never_releases_held_samples_after_seek() {
+        use std::cell::Cell;
+        let epoch = Cell::new(1);
+        let mut sent = Vec::new();
+        assert!(!activate_pcm(&mut sent, |_| epoch.get() == 1, |_| {
+            epoch.set(2); // seek to beginning
+            epoch.set(3); // return to identical time in another epoch
+            Ok(())
+        }, |s| { s.push(1); Ok(()) }).unwrap());
+        assert!(sent.is_empty());
+        assert!(!activate_pcm(&mut sent, |_| epoch.get() == 2,
+            |_| panic!("retired epoch cannot set volume"), |_| panic!("cannot start")).unwrap());
+        assert!(!activate_pcm(&mut sent, |_| epoch.get() == 3, |_| Ok(()),
+            |s| { s.push(3); epoch.set(4); Ok(()) }).unwrap()); // start already in flight
+        assert!(activate_pcm(&mut sent, |_| epoch.get() == 4, |_| Ok(()),
+            |s| { s.push(4); Ok(()) }).unwrap());
+        assert_eq!(sent, [3, 4]); // never pretend a submitted native call can be undone
+    }
 
     #[test]
     fn w52_pcm_retirement_failure_survives_early_clear_and_empty_outer_cleanup() {

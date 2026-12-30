@@ -472,6 +472,36 @@ impl RecordingPropertyPickerWitness {
     }
 }
 
+/// Only the fully painted parent body can supply a scroll extent. The
+/// picker paints no body, so its height cannot replace the parent's extent.
+#[derive(Clone, Copy)]
+pub(in crate::bigpicture) struct RecordingPropertyPickerParent {
+    geometry: Id,
+    frame: u64,
+    pub extent: f32,
+    pub offset: f32,
+}
+
+impl RecordingPropertyPickerParent {
+    pub(in crate::bigpicture) fn new(geometry: Id, frame: u64, extent: f32,
+        viewport_height: f32, offset: f32) -> Option<Self>
+    {
+        if !extent.is_finite() || !viewport_height.is_finite() || viewport_height <= 0.0
+            || extent < viewport_height || !offset.is_finite()
+        {
+            return None;
+        }
+        let offset = offset.clamp(0.0, extent - viewport_height);
+        Some(Self { geometry, frame, extent, offset })
+    }
+
+    pub(in crate::bigpicture) fn reobserve(self, geometry: Option<Id>, frame: u64) -> Option<Self> {
+        (geometry == Some(self.geometry)
+            && frame.checked_sub(self.frame).is_some_and(|age| age <= 1))
+            .then_some(Self { frame, ..self })
+    }
+}
+
 /// The manager's saved setting governs the next background authorization.
 /// This is not available history, a live grant, or the 30-second shortcut.
 pub(in crate::bigpicture) fn recording_property_replay_retention(
@@ -1515,6 +1545,32 @@ mod tests {
             assert!(!picker.is_current(Some(stale), Some(inherit)));
             assert!(!picker.owns_opener(Some(stale)));
         }
+    }
+
+    #[test]
+    fn w52_recording_picker_preserves_only_its_live_parent_scroll() {
+        use super::RecordingPropertyPickerParent as Parent;
+
+        let geometry = Id::new(("scope", 1.42f32.to_bits(), 1000));
+        let modal = Parent::new(geometry, 10, 1250.0, 800.0, 380.0).unwrap();
+        // Open, idle across multiple modal frames, then close to the same
+        // long parent. Modal repaint passes do not shrink that parent's body.
+        let mut origin = modal;
+        for frame in [11, 12, 12, 13, 14] {
+            origin = origin.reobserve(Some(geometry), frame).unwrap();
+            assert_eq!((origin.extent, origin.offset), (1250.0, 380.0));
+        }
+        assert!(origin.reobserve(Some(geometry), 16).is_none());
+        assert!(origin.reobserve(Some(geometry), 13).is_none());
+        assert!(origin.reobserve(None, 15).is_none());
+        for changed in [Id::new(("other owner", 1.42f32.to_bits(), 1000)),
+            Id::new(("scope", 1.5f32.to_bits(), 1000)), Id::new(("scope", 1.42f32.to_bits(), 800))]
+        {
+            assert!(origin.reobserve(Some(changed), 15).is_none());
+        }
+        assert_eq!(Parent::new(geometry, 10, 1250.0, 800.0, 500.0).unwrap().offset, 450.0);
+        assert!(Parent::new(geometry, 10, 799.0, 800.0, 0.0).is_none());
+        assert!(Parent::new(geometry, 10, 1250.0, 800.0, f32::NAN).is_none());
     }
 
     #[test]

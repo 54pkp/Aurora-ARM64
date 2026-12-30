@@ -25,8 +25,9 @@ use super::super::{Tab, menu, paint, ui_motion};
 use super::{chrome, primitives};
 pub(crate) use super::main_menu_row_paint::compute_main_menu_width;
 use super::main_menu_row_paint::{
-    LAUNCHER_BACKDROP_BLUR_CSS_PX, MenuPane, launcher_exposed_backdrop_rect,
-    paint_launcher_dark_tint, paint_main_menu_bottom_shadow, paint_main_menu_row_face, running_control_row_height,
+    LAUNCHER_BACKDROP_BLUR_CSS_PX, MenuPane, MenuTitle, launcher_exposed_backdrop_rect,
+    paint_launcher_dark_tint, paint_main_menu_bottom_shadow, paint_main_menu_row_face,
+    running_control_row_height, shortcut_title_row_height,
 };
 #[cfg(test)]
 use super::main_menu_row_paint::{menu_label_top, menu_trailing_inset};
@@ -875,7 +876,11 @@ fn paint_menu_row(
     }
     paint_main_menu_row_face(
         &ink, rect, pane, s, &row.label, row.end_mark, row.icon, row.danger,
-        row.active_route, matches!(row.target, MainMenuTarget::OpenRunningGame(_) | MainMenuTarget::OpenRunningShortcut(_)),
+        row.active_route, match row.target {
+            MainMenuTarget::OpenRunningGame(_) => MenuTitle::SteamGame,
+            MainMenuTarget::OpenRunningShortcut(_) => MenuTitle::Shortcut,
+            _ => MenuTitle::Ordinary,
+        },
         focused, glow, high_contrast, content_scale,
         |icon_rect| icon_uri.is_some_and(|uri| w::paint_cover(ui, icon_rect, uri, CornerRadius::ZERO)),
     );
@@ -1101,6 +1106,14 @@ pub(crate) fn draw_with_shortcut(
 
     let pad_y = 12.0 * s;
     let row_h = layout.row_height;
+    let shortcut_card = shortcut.map(|running| {
+        let row = shortcut_entry(running, running_panel);
+        let height = shortcut_title_row_height(
+            body_ui.painter(), viewport.width(), s, &row.label, row.end_mark, row_h, viewport.height(),
+        );
+        (row, height)
+    });
+    let card_height = shortcut_card.as_ref().map_or(row_h, |(_, height)| *height);
     // The eight reference rows form one contiguous grid, including Downloads → Settings.
     let row_gap = if idle_grid.is_some() { 0.0 } else { 2.0 * s };
     let divider_h = if idle_grid.is_some() { 0.0 } else { 16.0 * s };
@@ -1108,7 +1121,7 @@ pub(crate) fn draw_with_shortcut(
         + (idle_rows.len() as f32) * row_h
         + (idle_rows.len().saturating_sub(2) as f32) * row_gap
         + divider_h
-        + if has_running { row_h + divider_h } else { 0.0 };
+        + if has_running { card_height + divider_h } else { 0.0 };
     let center_h = idle_grid.map_or(viewport.height(), |g| g.center_height);
     let top_offset = root_center_offset(viewport.height(),center_h,content_h,
         idle_grid.map_or(0.0, |_| IDLE_MENU_CENTER_BIAS_CSS * s));
@@ -1145,6 +1158,12 @@ pub(crate) fn draw_with_shortcut(
         use std::hash::{Hash, Hasher};
         let mut layout = std::collections::hash_map::DefaultHasher::new();
         running_panel.hash(&mut layout);
+        if !running_panel {
+            if let Some((row, height)) = &shortcut_card {
+                row.id.hash(&mut layout);
+                height.to_bits().hash(&mut layout);
+            }
+        }
         ui.ctx().pixels_per_point().to_bits().hash(&mut layout);
         if let Some((rows, _)) = &controls {
             for (row, h) in rows {
@@ -1219,16 +1238,15 @@ pub(crate) fn draw_with_shortcut(
         y += divider_h;
     }
 
-    if let Some(running) = shortcut {
-        let entry = shortcut_entry(running, running_panel);
-        let rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
+    if let Some((entry, height)) = &shortcut_card {
+        let rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), *height));
         if paint_menu_row(
-            &body_ui, (!running_panel).then_some(&mut *focus), &entry, MenuPane::Root,
+            &body_ui, (!running_panel).then_some(&mut *focus), entry, MenuPane::Root,
             rect, body_clip, s, active, None, None, Some(&mut admission),
         ) {
             record_menu_target(&mut activated, &mut ambiguous, entry.target);
         }
-        y += row_h;
+        y += *height;
         let divider = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), divider_h));
         paint_menu_divider(body_ui.painter(), divider, s);
         y += divider_h;
@@ -1335,6 +1353,84 @@ pub(crate) fn draw_with_shortcut(
 mod tests {
     use super::*;
     use super::super::super::focus::Dir;
+
+    #[test]
+    fn m26s_local_running_title_uses_its_measured_row_and_keeps_the_footer_clear() {
+        let screen = Rect::from_min_size(pos2(19.0, 13.0), vec2(640.0, 360.0));
+        for s in [1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let identity = ShortcutRunningIdentity { owner: 1, login: 8, key: Id::new("m26s"), serial: 10 };
+            let shortcut = MainMenuRunningShortcut {
+                identity, name: "\u{661f}\u{96f2}\u{1f680} long local title ".repeat(16),
+                in_game: true, details_available: false,
+            };
+            let mut focus = Focus::default();
+            focus.current = Some(running_shortcut_item_id(identity));
+            let mut selection = MainMenuSelection::default();
+            let mut scroll = Scroller::default();
+            let body = compute_main_menu_layout(screen, s, true).bounds;
+            let model = sample_idle_model(MainMenuRoute::Home);
+            let mut open = None;
+            let mut frame_time = 0.0;
+            let mut frame = |dir, press, running_panel| {
+                frame_time += 1.0 / 30.0;
+                let out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(frame_time), ..Default::default()
+                }, |ui| {
+                    focus.begin_drawer(ui, dir, press, |_| false, true);
+                    open = draw_with_shortcut(
+                        &mut focus, &mut scroll, &mut selection, MainMenuScope::default(), ui,
+                        screen, s, 1.0, 0.0, false, true, true, running_panel, &model,
+                        Some(&shortcut), None, None, false,
+                    ).0;
+                });
+                let card = selection.previous.iter().find(|r| r.id == running_shortcut_item_id(identity))
+                    .map(|r| r.rect);
+                let home = selection.previous.iter().find(|r| r.id == main_menu_item_id("home"))
+                    .map(|r| r.rect);
+                let resume = build_running_shortcut_rows(&shortcut)[0].id;
+                let resume = selection.previous.iter().find(|r| r.id == resume).map(|r| r.rect);
+                (out, open, card, home, resume, focus.current, focus.focused().map(|(r, _)| r), scroll.pos)
+            };
+            frame(None, false, false);
+            let (painted, action, card, home, _, _, _, _) = frame(None, false, false);
+            assert_eq!(action, None);
+            let (card, home) = (card.expect("registered local card"), home.expect("registered Home"));
+            let (title, clip) = painted.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == shortcut.name => Some((text, shape.clip_rect)),
+                _ => None,
+            }).expect("production title paint");
+            assert_eq!(title.galley.rows.len(), 2, "s={s}");
+            assert!(title.galley.elided);
+            assert!(title.pos.y >= card.top() && title.pos.y + title.galley.size().y <= card.bottom());
+            assert!(card.contains_rect(clip) && body.contains_rect(card));
+            assert!((home.top() - card.bottom() - 16.0 * s).abs() < 0.01);
+            assert_eq!(frame(None, true, false).1, Some(MainMenuTarget::OpenRunningShortcut(identity)));
+
+            let (_, action, _, _, resume, _, _, _) = frame(None, false, true);
+            assert_eq!(action, None);
+            assert!(body.contains_rect(resume.expect("registered right-pane Resume")));
+            // Returning to the root still uses the same typed card. Move through
+            // real drawer focus and let the same measured canvas bring Power up.
+            let (_, action, _, _, _, current, _, _) = frame(None, false, false);
+            assert_eq!(action, None);
+            assert_eq!(current, Some(running_shortcut_item_id(identity)));
+            for row in build_idle_menu_rows(&model) {
+                let (_, action, _, _, _, current, _, _) = frame(Some(Dir::Down), false, false);
+                assert_eq!(action, None);
+                assert_eq!(current, Some(row.id));
+            }
+            for _ in 0..90 {
+                frame(None, false, false);
+            }
+            let (_, action, _, _, _, current, focused, scroll) = frame(None, false, false);
+            assert_eq!(action, None);
+            assert_eq!(current, Some(main_menu_item_id("power")));
+            assert!(body.contains_rect(focused.expect("visible Power row")));
+            assert!(scroll > 0.0);
+        }
+    }
 
     #[test]
     fn w30_shortcut_actions_use_local_identity_and_exclusive_surface() {
