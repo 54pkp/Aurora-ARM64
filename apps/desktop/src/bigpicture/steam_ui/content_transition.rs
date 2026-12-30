@@ -656,6 +656,7 @@ fn translate_fade(c: &mut ClippedShape, body: Rect, dx: f32, alpha: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
     #[test]
     fn mt14_css_timeline() {
         assert_eq!(phase(0., 1.), Phase::Exit(0., 1.));
@@ -677,15 +678,15 @@ mod tests {
     // The first pass represents a real tab edge, and the next pass the
     // committed current tab. Discard the unsubmitted test texture delta.
     fn motion_frame(
-        ctx: &Context, key: Id, scope: Option<Id>, now: f64,
+        ctx: &Context, textures: &mut FrameTextures, key: Id, scope: Option<Id>, now: f64,
         current: u32, switch: Option<(u32, f32)>, color: egui::Color32,
         events: Vec<egui::Event>,
     ) -> (bool, bool, Option<(Rect, egui::Color32)>) {
-        motion_frame_with_retention(ctx, key, scope, now, current, switch, color, events, true)
+        motion_frame_with_retention(ctx, textures, key, scope, now, current, switch, color, events, true)
     }
 
     fn motion_frame_with_retention(
-        ctx: &Context, key: Id, scope: Option<Id>, now: f64,
+        ctx: &Context, textures: &mut FrameTextures, key: Id, scope: Option<Id>, now: f64,
         current: u32, switch: Option<(u32, f32)>, color: egui::Color32,
         events: Vec<egui::Event>, retain: bool,
     ) -> (bool, bool, Option<(Rect, egui::Color32)>) {
@@ -710,13 +711,13 @@ mod tests {
                 motion.finish(ui, false);
             }
         });
+        textures.finish(&mut frame);
         let ink = frame.shapes.iter().find_map(|c| match &c.shape {
             Shape::Rect(r) if (r.rect.top() - ink.top()).abs() < 0.01 && (r.rect.width() - ink.width()).abs() < 0.01 => {
                 Some((r.rect, r.fill))
             }
             _ => None,
         });
-        frame.textures_delta.clear();
         assert!(!first);
         (active, blocked, ink)
     }
@@ -732,25 +733,26 @@ mod tests {
     #[test]
     fn mt14_onward_switch_keeps_original_exit_and_restarts_from_live_enter_sample() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let key = Id::new("mt14-continuous");
         let scope = Some(Id::new("owner-visit"));
         let red = egui::Color32::RED;
         let green = egui::Color32::GREEN;
         let blue = egui::Color32::BLUE;
-        let first = motion_frame(&ctx, key, scope, 0.0, 0, Some((1, 1.0)), red, vec![]);
+        let first = motion_frame(&ctx, &mut textures, key, scope, 0.0, 0, Some((1, 1.0)), red, vec![]);
         assert!(first.0 && !first.1);
         assert_sampled_ink(first.2, 0.0, 1.0, red);
 
-        let onward = motion_frame(&ctx, key, scope, 0.04, 1, Some((2, 1.0)), green, vec![]);
+        let onward = motion_frame(&ctx, &mut textures, key, scope, 0.04, 1, Some((2, 1.0)), green, vec![]);
         let Phase::Exit(off, alpha) = phase(0.04, 1.0) else { panic!() };
         assert_sampled_ink(onward.2, off, alpha, red);
         let p = ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().unwrap());
         assert_eq!((p.from, p.to, p.timeline.start), (0, 2, 0.0));
 
-        let enter = motion_frame(&ctx, key, scope, 0.12, 2, None, blue, vec![]);
+        let enter = motion_frame(&ctx, &mut textures, key, scope, 0.12, 2, None, blue, vec![]);
         let Phase::Enter(off, alpha) = phase(0.12, 1.0) else { panic!() };
         assert_sampled_ink(enter.2, off, alpha, blue);
-        let reroute = motion_frame(&ctx, key, scope, 0.14, 2, Some((1, -1.0)), blue, vec![]);
+        let reroute = motion_frame(&ctx, &mut textures, key, scope, 0.14, 2, Some((1, -1.0)), blue, vec![]);
         let Phase::Enter(off, alpha) = phase(0.14, 1.0) else { panic!() };
         assert_sampled_ink(reroute.2, off, alpha, blue);
         let p = ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().unwrap());
@@ -759,7 +761,7 @@ mod tests {
 
         // A delayed low-rate frame will settle by the absolute deadline,
         // rather than advancing a fixed number of frames or resurrecting ink.
-        let final_frame = motion_frame(&ctx, key, scope, 0.55, 1, None, green, vec![]);
+        let final_frame = motion_frame(&ctx, &mut textures, key, scope, 0.55, 1, None, green, vec![]);
         assert!(!final_frame.0 && !final_frame.1);
         assert_sampled_ink(final_frame.2, 0.0, 1.0, green);
         assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
@@ -768,6 +770,7 @@ mod tests {
     #[test]
     fn w52_tab_redirect_on_clear_boundary_has_no_second_invisible_exit() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let key = Id::new("w52-clear-redirect");
         let scope = Some(Id::new("owner-visit"));
         let red = egui::Color32::RED;
@@ -775,9 +778,9 @@ mod tests {
         let blue = egui::Color32::BLUE;
         let start = 1.0;
         let clear = start + EXIT;
-        motion_frame(&ctx, key, scope, start, 0, Some((1, 1.0)), red, vec![]);
+        motion_frame(&ctx, &mut textures, key, scope, start, 0, Some((1, 1.0)), red, vec![]);
 
-        let switched = motion_frame(&ctx, key, scope, clear, 1, Some((2, -1.0)), green, vec![]);
+        let switched = motion_frame(&ctx, &mut textures, key, scope, clear, 1, Some((2, -1.0)), green, vec![]);
         assert!(switched.0 && switched.2.is_none(), "do not flash the invisible predecessor");
         let pending = ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().unwrap());
         assert_eq!((pending.from, pending.to), (1, 2));
@@ -787,12 +790,12 @@ mod tests {
         let tick = clear + 1.0 / 120.0;
         let Phase::Enter(off, alpha) = pending.timeline.sample(tick) else { panic!() };
         assert!(off > -0.1 && off < 0.0 && alpha == 1.0);
-        let incoming = motion_frame(&ctx, key, scope, tick, 2, None, blue, vec![]);
+        let incoming = motion_frame(&ctx, &mut textures, key, scope, tick, 2, None, blue, vec![]);
         assert_sampled_ink(incoming.2, off, 1.0, blue);
 
         let settled_at = clear + ENTER + 0.001;
         assert!(pending.timeline.next_delay(settled_at).is_none());
-        let settled = motion_frame(&ctx, key, scope, settled_at, 2, None, blue, vec![]);
+        let settled = motion_frame(&ctx, &mut textures, key, scope, settled_at, 2, None, blue, vec![]);
         assert!(!settled.0 && !settled.1);
         assert_sampled_ink(settled.2, 0.0, 1.0, blue);
         assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
@@ -801,6 +804,7 @@ mod tests {
     #[test]
     fn w52_tab_text_scale_change_retires_old_ink_without_native_pixel_resize() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let key = Id::new("w52-text-reflow");
         let scope = Some(Id::new("owner-visit"));
         let red = egui::Color32::RED;
@@ -808,16 +812,16 @@ mod tests {
         for (i, (before, after)) in [(100, 125), (125, 150), (150, 100)].into_iter().enumerate() {
             let t = i as f64 + 1.0;
             super::super::settings_paint::publish_native_text_scale(&ctx, before);
-            assert!(motion_frame(&ctx, key, scope, t, 0, Some((1, 1.0)), red, vec![]).0);
+            assert!(motion_frame(&ctx, &mut textures, key, scope, t, 0, Some((1, 1.0)), red, vec![]).0);
             let ppp = ctx.pixels_per_point();
             let Phase::Exit(off, alpha) = Timeline::new(t, 1.0, (0.0, 1.0)).sample(t + 0.02)
                 else { panic!() };
-            let same = motion_frame(&ctx, key, scope, t + 0.02, 1, None, green, vec![]);
+            let same = motion_frame(&ctx, &mut textures, key, scope, t + 0.02, 1, None, green, vec![]);
             assert_sampled_ink(same.2, off, alpha, red);
 
             super::super::settings_paint::publish_native_text_scale(&ctx, after);
             assert_eq!(ctx.pixels_per_point(), ppp);
-            let reflow = motion_frame(&ctx, key, scope, t + 0.04, 1, None, green, vec![]);
+            let reflow = motion_frame(&ctx, &mut textures, key, scope, t + 0.04, 1, None, green, vec![]);
             assert!(!reflow.0 && !reflow.1);
             assert_sampled_ink(reflow.2, 0.0, 1.0, green);
             assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
@@ -827,12 +831,13 @@ mod tests {
     #[test]
     fn mt14_reverse_exit_is_continuous_and_never_restarts_from_transparent() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let key = Id::new("mt14-reverse");
         let scope = Some(Id::new("owner-visit"));
         let red = egui::Color32::RED;
         let green = egui::Color32::GREEN;
-        motion_frame(&ctx, key, scope, 0.0, 0, Some((1, 1.0)), red, vec![]);
-        let reverse = motion_frame(&ctx, key, scope, 0.04, 1, Some((0, -1.0)), green, vec![]);
+        motion_frame(&ctx, &mut textures, key, scope, 0.0, 0, Some((1, 1.0)), red, vec![]);
+        let reverse = motion_frame(&ctx, &mut textures, key, scope, 0.04, 1, Some((0, -1.0)), green, vec![]);
         let Phase::Exit(off, alpha) = phase(0.04, 1.0) else { panic!() };
         assert_sampled_ink(reverse.2, off, alpha, red);
         let p = ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().unwrap());
@@ -840,11 +845,11 @@ mod tests {
         let tick = 0.04 + 1.0 / 120.0;
         let Phase::Enter(next_off, next_alpha) = p.timeline.sample(tick) else { panic!() };
         assert!(next_off > off && next_off <= 0.0 && next_alpha > alpha);
-        let restored = motion_frame(&ctx, key, scope, tick, 0, None, red, vec![]);
+        let restored = motion_frame(&ctx, &mut textures, key, scope, tick, 0, None, red, vec![]);
         assert_sampled_ink(restored.2, next_off, next_alpha, red);
         assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().unwrap().old.is_empty()));
         let t = 0.04 + p.timeline.enter_secs + 0.001;
-        let final_frame = motion_frame(&ctx, key, scope, t, 0, None, red, vec![]);
+        let final_frame = motion_frame(&ctx, &mut textures, key, scope, t, 0, None, red, vec![]);
         assert!(!final_frame.0);
         assert_sampled_ink(final_frame.2, 0.0, 1.0, red);
     }
@@ -877,6 +882,7 @@ mod tests {
     #[test]
     fn w52_tab_three_shoulder_reversals_use_the_visible_pose_each_time() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let scope = Some(Id::new("owner-visit"));
         let key = Id::new("w52-tab-three-edges");
         let previous = egui::Color32::RED;
@@ -887,25 +893,25 @@ mod tests {
         // not half of the 80 pt horizontal translation.
         let rb = direction(0, 1, 2, false, true);
         let lb = direction(1, 0, 2, true, false);
-        let start = motion_frame(&ctx, key, scope, 0.0, 0, Some((1, rb)), previous, vec![]);
+        let start = motion_frame(&ctx, &mut textures, key, scope, 0.0, 0, Some((1, rb)), previous, vec![]);
         assert_sampled_ink(start.2, 0.0, 1.0, previous);
-        let first = motion_frame(&ctx, key, scope, 0.040, 1, Some((0, lb)), next, vec![]);
+        let first = motion_frame(&ctx, &mut textures, key, scope, 0.040, 1, Some((0, lb)), next, vec![]);
         assert_sampled_ink(first.2, -0.023_401_13, 0.765_988_7, previous);
-        let second = motion_frame(&ctx, key, scope, 0.052, 0, Some((1, rb)), previous, vec![]);
+        let second = motion_frame(&ctx, &mut textures, key, scope, 0.052, 0, Some((1, rb)), previous, vec![]);
         assert_sampled_ink(second.2, -0.011_796_78, 0.882_032_16, previous);
-        let third = motion_frame(&ctx, key, scope, 0.068, 1, Some((0, lb)), next, vec![]);
+        let third = motion_frame(&ctx, &mut textures, key, scope, 0.068, 1, Some((0, lb)), next, vec![]);
         assert_sampled_ink(third.2, -0.015_068_43, 0.849_315_64, previous);
-        let live = motion_frame(&ctx, key, scope, 0.088, 0, None, previous, vec![]);
+        let live = motion_frame(&ctx, &mut textures, key, scope, 0.088, 0, None, previous, vec![]);
         assert_sampled_ink(live.2, -0.002_906_81, 0.970_931_95, previous);
         for frame in [start, first, second, third, live] {
             assert!(frame.0 && !frame.1);
         }
 
         // Both page exit and reduced motion revoke the existing render scope.
-        let cancelled = motion_frame(&ctx, key, None, 0.094, 0, None, previous, vec![]);
+        let cancelled = motion_frame(&ctx, &mut textures, key, None, 0.094, 0, None, previous, vec![]);
         assert!(!cancelled.0 && !cancelled.1);
         assert_sampled_ink(cancelled.2, 0.0, 1.0, previous);
-        let resumed = motion_frame(&ctx, key, scope, 0.100, 0, None, previous, vec![]);
+        let resumed = motion_frame(&ctx, &mut textures, key, scope, 0.100, 0, None, previous, vec![]);
         assert!(!resumed.0 && !resumed.1);
         assert_sampled_ink(resumed.2, 0.0, 1.0, previous);
     }
@@ -913,12 +919,13 @@ mod tests {
     #[test]
     fn w52_tab_no_paint_or_no_visible_body_holds_no_repaint_lease() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let scope = Some(Id::new("owner-visit"));
         let key = Id::new("w52-tab-hidden");
         let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
         let body = Rect::from_min_max(egui::pos2(0.0, 120.0), view.max);
         let header_clip = Rect::from_min_max(view.min, egui::pos2(800.0, 100.0));
-        let run = |time, clip, invisible, current, switch, draw| {
+        let mut run = |time, clip, invisible, current, switch, draw| {
             let mut active = false;
             let mut frame = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(view), time: Some(time), ..Default::default()
@@ -937,10 +944,10 @@ mod tests {
                 }
                 if let Some(motion) = motion { motion.finish(&child, false); }
             });
+            textures.finish(&mut frame);
             let pending = ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_some());
             let repaint = frame.viewport_output.get(&egui::ViewportId::ROOT)
                 .expect("root repaint output").repaint_delay;
-            frame.textures_delta.clear();
             (active, pending, repaint)
         };
 
@@ -967,11 +974,12 @@ mod tests {
         for hz in [60.0, 120.0] {
             for edge in 0..4 {
                 let ctx = Context::default();
+                let mut textures = FrameTextures::default();
                 let key = Id::new("m26c-live-tab-ink");
                 let scope = Some(Id::new("same-visit"));
                 let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
                 let narrow = Rect::from_min_max(egui::pos2(300.0, 0.0), view.max);
-                let paint = |time, clip, current, switch, kind: u8| {
+                let mut paint = |time, clip, current, switch, kind: u8| {
                     let mut first = true;
                     let mut output = ctx.run_ui(egui::RawInput {
                         time: Some(time),
@@ -1002,6 +1010,7 @@ mod tests {
                         }
                         if let Some(motion) = motion { motion.finish(&child, false); }
                     });
+                    textures.finish(&mut output);
                     let old_ink = output.shapes.iter().any(|s| {
                         matches!(&s.shape, Shape::Rect(r) if r.rect.top() == 200.0)
                     });
@@ -1009,7 +1018,6 @@ mod tests {
                         matches!(&s.shape, Shape::Rect(r) if r.rect.top() == 260.0)
                     });
                     let lease = ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_some());
-                    output.textures_delta.clear();
                     (old_ink, current_ink, lease)
                 };
                 assert_eq!(paint(1.0, view, 0, Some((1, 1.0)), 0), (true, false, true));
@@ -1024,13 +1032,14 @@ mod tests {
     #[test]
     fn mt14_home_live_redirect_never_retains_viewer_ink() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let key = Id::new("mt14-home-private");
         let scope = Some(Id::new("owner-visit"));
         let red = egui::Color32::RED;
         let green = egui::Color32::GREEN;
-        let run = |now, current, switch, color| {
+        let mut run = |now, current, switch, color| {
             let frame = motion_frame_with_retention(
-                &ctx, key, scope, now, current, switch, color, vec![], false,
+                &ctx, &mut textures, key, scope, now, current, switch, color, vec![], false,
             );
             assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none_or(|p| p.old.is_empty())));
             frame
@@ -1061,18 +1070,19 @@ mod tests {
     fn mt14_modal_reduced_or_revoked_scope_discards_old_pointer_fence() {
         for new_scope in [None, Some(Id::new("new-account-or-visit"))] {
             let ctx = Context::default();
+            let mut textures = FrameTextures::default();
             let key = Id::new("mt14-retirement");
             let scope = Some(Id::new("old-owner-visit"));
-            motion_frame(&ctx, key, scope, 0.0, 0, Some((1, 1.0)), egui::Color32::RED, vec![]);
+            motion_frame(&ctx, &mut textures, key, scope, 0.0, 0, Some((1, 1.0)), egui::Color32::RED, vec![]);
             let click = egui::Event::PointerButton {
                 pos: egui::pos2(120.0, 220.0), button: egui::PointerButton::Primary,
                 pressed: true, modifiers: egui::Modifiers::NONE,
             };
-            let retired = motion_frame(&ctx, key, new_scope, 0.04, 1, None, egui::Color32::GREEN, vec![click]);
+            let retired = motion_frame(&ctx, &mut textures, key, new_scope, 0.04, 1, None, egui::Color32::GREEN, vec![click]);
             assert!(!retired.0 && !retired.1);
             assert_sampled_ink(retired.2, 0.0, 1.0, egui::Color32::GREEN);
             assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
-            let live = motion_frame(&ctx, key, scope, 0.06, 1, None, egui::Color32::GREEN, vec![]);
+            let live = motion_frame(&ctx, &mut textures, key, scope, 0.06, 1, None, egui::Color32::GREEN, vec![]);
             assert!(!live.0 && !live.1);
         }
     }
@@ -1080,21 +1090,22 @@ mod tests {
     #[test]
     fn mt14_terminal_pointer_snap_fences_once_and_does_not_consume_events() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let key = Id::new("mt14-terminal-fence");
         let scope = Some(Id::new("owner-visit"));
-        motion_frame(&ctx, key, scope, 0.0, 0, Some((1, 1.0)), egui::Color32::RED, vec![]);
-        motion_frame(&ctx, key, scope, 0.39, 1, None, egui::Color32::GREEN, vec![]);
+        motion_frame(&ctx, &mut textures, key, scope, 0.0, 0, Some((1, 1.0)), egui::Color32::RED, vec![]);
+        motion_frame(&ctx, &mut textures, key, scope, 0.39, 1, None, egui::Color32::GREEN, vec![]);
         // The current press is based on the preceding shifted paint even
         // though now is past the deadline. Fence until settled, not forever.
         let event = egui::Event::PointerButton {
             pos: egui::pos2(120.0, 220.0), button: egui::PointerButton::Primary,
             pressed: true, modifiers: egui::Modifiers::NONE,
         };
-        let terminal = motion_frame(&ctx, key, scope, 0.41, 1, None, egui::Color32::GREEN, vec![event]);
+        let terminal = motion_frame(&ctx, &mut textures, key, scope, 0.41, 1, None, egui::Color32::GREEN, vec![event]);
         assert!(!terminal.0 && terminal.1);
         assert_sampled_ink(terminal.2, 0.0, 1.0, egui::Color32::GREEN);
         assert!(ctx.input(|i| i.pointer.any_down()));
-        let next = motion_frame(&ctx, key, scope, 0.42, 1, None, egui::Color32::GREEN, vec![]);
+        let next = motion_frame(&ctx, &mut textures, key, scope, 0.42, 1, None, egui::Color32::GREEN, vec![]);
         assert!(!next.0 && !next.1);
         assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
     }
@@ -1102,11 +1113,12 @@ mod tests {
     #[test]
     fn w51_tab_snap_fence_survives_real_same_frame_repaint_then_retires() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let key = Id::new("mt14-snap-repaint");
         let scope = Some(Id::new("owner-visit"));
         let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
         let ink = Rect::from_min_size(egui::pos2(100.0, 200.0), vec2(40.0, 40.0));
-        motion_frame(&ctx, key, scope, 1.0, 0, Some((1, 1.0)), egui::Color32::RED, vec![]);
+        motion_frame(&ctx, &mut textures, key, scope, 1.0, 0, Some((1, 1.0)), egui::Color32::RED, vec![]);
         ctx.options_mut(|opts| opts.max_passes = std::num::NonZeroUsize::new(2).unwrap());
         let click = egui::Event::PointerButton {
             pos: ink.center(), button: egui::PointerButton::Primary,
@@ -1125,10 +1137,10 @@ mod tests {
             if passes == 0 { ui.ctx().request_discard("synthetic same-frame tab snap"); }
             passes += 1;
         });
+        textures.finish(&mut output);
         assert_eq!(passes, 2);
         assert!(ctx.input(|i| i.pointer.any_down()), "do not consume the pointer");
-        output.textures_delta.clear();
-        let settled = motion_frame(&ctx, key, scope, 1.06, 1, None, egui::Color32::GREEN, vec![]);
+        let settled = motion_frame(&ctx, &mut textures, key, scope, 1.06, 1, None, egui::Color32::GREEN, vec![]);
         assert!(!settled.0 && !settled.1);
         assert_sampled_ink(settled.2, 0.0, 1.0, egui::Color32::GREEN);
         assert!(ctx.data(|d| d.get_temp::<Option<PointerFence>>(key).flatten().is_none()));
@@ -1138,6 +1150,7 @@ mod tests {
     #[test]
     fn w51_discarded_capture_never_replays_unpresented_outgoing_ink() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         ctx.options_mut(|opts| opts.max_passes = std::num::NonZeroUsize::new(2).unwrap());
         let key = Id::new("mt14-discarded-capture");
         let scope = Some(Id::new("owner-visit"));
@@ -1162,19 +1175,20 @@ mod tests {
             if switched { ui.ctx().request_discard("synthetic late discard"); }
             passes += 1;
         });
+        textures.finish(&mut output);
         assert_eq!(passes, 2);
         let painted = output.shapes.iter().find_map(|c| match &c.shape {
             Shape::Rect(r) if r.rect == ink => Some((r.rect, r.fill)),
             _ => None,
         });
         assert_sampled_ink(painted, 0.0, 1.0, egui::Color32::GREEN);
-        output.textures_delta.clear();
         assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
     }
 
     #[test]
     fn w52_tab_discarded_capture_cannot_cross_an_unmounted_replacement_pass() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         ctx.options_mut(|opts| opts.max_passes = std::num::NonZeroUsize::new(2).unwrap());
         let key = Id::new("tab-unmounted-replacement");
         let scope = Some(Id::new("owner-visit"));
@@ -1197,9 +1211,9 @@ mod tests {
             }
             passes += 1;
         });
+        textures.finish(&mut output);
         assert_eq!(passes, 2);
-        output.textures_delta.clear();
-        let next = motion_frame(&ctx,key,scope,1.02,1,None,egui::Color32::GREEN,vec![]);
+        let next = motion_frame(&ctx,&mut textures,key,scope,1.02,1,None,egui::Color32::GREEN,vec![]);
         assert!(!next.0 && !next.1);
         assert_sampled_ink(next.2,0.0,1.0,egui::Color32::GREEN);
     }
@@ -1207,6 +1221,7 @@ mod tests {
     #[test]
     fn w52_tab_touch_skip_and_retired_release_follow_current_focus() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let key = Id::new("tab-touch-skip");
         let scope = Some(Id::new("owner-visit"));
         let red = egui::Color32::RED;
@@ -1216,67 +1231,69 @@ mod tests {
             pos: egui::pos2(120.0, 220.0), button:egui::PointerButton::Primary,
             pressed, modifiers:egui::Modifiers::NONE,
         };
-        motion_frame(&ctx,key,scope,1.0,0,Some((1,1.0)),red,vec![]);
+        motion_frame(&ctx,&mut textures,key,scope,1.0,0,Some((1,1.0)),red,vec![]);
         // Real tap selects tab 3 skipping 2 while tab 0 is still exiting.
-        let skip = motion_frame(&ctx,key,scope,1.04,1,Some((3,1.0)),green,vec![touch(true),touch(false)]);
+        let skip = motion_frame(&ctx,&mut textures,key,scope,1.04,1,Some((3,1.0)),green,vec![touch(true),touch(false)]);
         assert!(skip.0 && skip.1);
         let Phase::Exit(off,alpha) = Timeline::new(1.0,1.0,(0.0,1.0)).sample(1.04) else {panic!()};
         assert_sampled_ink(skip.2,off,alpha,red);
-        let enter = motion_frame(&ctx,key,scope,1.10,3,None,blue,vec![]);
+        let enter = motion_frame(&ctx,&mut textures,key,scope,1.10,3,None,blue,vec![]);
         let Phase::Enter(off,alpha) = Timeline::new(1.0,1.0,(0.0,1.0)).sample(1.10) else {panic!()};
         assert_sampled_ink(enter.2,off,alpha,blue);
         // New down on translated content must not release onto newly
         // stationary geometry, even if the current page reflows meanwhile.
-        let down = motion_frame(&ctx,key,scope,1.14,3,None,blue,vec![touch(true)]);
+        let down = motion_frame(&ctx,&mut textures,key,scope,1.14,3,None,blue,vec![touch(true)]);
         assert!(!down.0 && down.1);
-        let held = motion_frame(&ctx,key,scope,1.16,3,None,blue,vec![]);
+        let held = motion_frame(&ctx,&mut textures,key,scope,1.16,3,None,blue,vec![]);
         assert!(!held.0 && !held.1);
         super::super::settings_paint::publish_native_text_scale(&ctx,150);
-        let up = motion_frame(&ctx,key,scope,1.18,3,None,blue,vec![touch(false)]);
+        let up = motion_frame(&ctx,&mut textures,key,scope,1.18,3,None,blue,vec![touch(false)]);
         assert!(!up.0 && up.1);
         assert_sampled_ink(up.2,0.0,1.0,blue);
         assert!(ctx.input(|i|i.pointer.any_released()));
-        let fresh = motion_frame(&ctx,key,scope,1.20,3,None,blue,vec![touch(true)]);
+        let fresh = motion_frame(&ctx,&mut textures,key,scope,1.20,3,None,blue,vec![touch(true)]);
         assert!(!fresh.0 && !fresh.1);
-        let reduced = motion_frame(&ctx,key,None,1.22,3,None,blue,vec![touch(false)]);
+        let reduced = motion_frame(&ctx,&mut textures,key,None,1.22,3,None,blue,vec![touch(false)]);
         assert!(!reduced.0 && !reduced.1);
     }
 
     #[test]
     fn w52_tab_reflow_retires_old_snapshot_but_fences_its_new_contact() {
         let ctx=Context::default();
+        let mut textures = FrameTextures::default();
         let key=Id::new("tab-reflow-contact");
         let scope=Some(Id::new("same-owner-visit"));
         let red=egui::Color32::RED;
         let green=egui::Color32::GREEN;
         super::super::settings_paint::publish_native_text_scale(&ctx,100);
-        motion_frame(&ctx,key,scope,1.0,0,Some((1,1.0)),red,vec![]);
+        motion_frame(&ctx,&mut textures,key,scope,1.0,0,Some((1,1.0)),red,vec![]);
         super::super::settings_paint::publish_native_text_scale(&ctx,150);
         let touch=|pressed|egui::Event::PointerButton {
             pos:egui::pos2(120.0,220.0),button:egui::PointerButton::Primary,
             pressed,modifiers:egui::Modifiers::NONE,
         };
-        let down=motion_frame(&ctx,key,scope,1.04,1,None,green,vec![touch(true)]);
+        let down=motion_frame(&ctx,&mut textures,key,scope,1.04,1,None,green,vec![touch(true)]);
         assert!(!down.0&&down.1);
         assert_sampled_ink(down.2,0.0,1.0,green);
         assert!(ctx.data(|d|d.get_temp::<Option<Pending>>(key).flatten().is_none()));
-        let release=motion_frame(&ctx,key,scope,1.06,1,None,green,vec![touch(false)]);
+        let release=motion_frame(&ctx,&mut textures,key,scope,1.06,1,None,green,vec![touch(false)]);
         assert!(!release.0&&release.1);
         assert!(ctx.input(|i|i.pointer.any_released()));
-        let fresh=motion_frame(&ctx,key,scope,1.08,1,None,green,vec![touch(true)]);
+        let fresh=motion_frame(&ctx,&mut textures,key,scope,1.08,1,None,green,vec![touch(true)]);
         assert!(!fresh.0&&!fresh.1);
     }
 
     #[test]
     fn w51_native_tab_boundary_retires_ink_even_without_intervening_paint() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let (input, notify) = crate::odin_resume::Input::test_pair();
         ctx.data_mut(|d| d.insert_temp(Id::NULL, input));
         let key = Id::new("mt14-native-boundary");
         let scope = Some(Id::new("same-owner-visit"));
         let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
         let ink = Rect::from_min_size(egui::pos2(100.0, 200.0), vec2(40.0, 40.0));
-        let run = |time, wake, current, switch, color, expected, screen: Rect| {
+        let run = |textures: &mut FrameTextures, time, wake, current, switch, color, expected, screen: Rect| {
             let mut first = true;
             let mut output = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(time), ..Default::default()
@@ -1293,31 +1310,31 @@ mod tests {
                     motion.finish_at_boundary(ui, false, boundary, blocked);
                 }
             });
+            textures.finish(&mut output);
             let actual = output.shapes.iter().find_map(|c| match &c.shape {
                 Shape::Rect(r) if r.rect == ink => Some((r.rect, r.fill)),
                 _ => None,
             });
-            output.textures_delta.clear();
             actual
         };
         let red = egui::Color32::RED;
         let green = egui::Color32::GREEN;
-        assert_sampled_ink(run(2.0, 7, 0, Some((1, 1.0)), red, true, view), 0.0, 1.0, red);
+        assert_sampled_ink(run(&mut textures, 2.0, 7, 0, Some((1, 1.0)), red, true, view), 0.0, 1.0, red);
         // No frame was drawn during the native prepare/resume. GUI time is
         // still inside EXIT. Even with identical owner/page geometry the
         // monitor's new generation invalidates captured red ink.
         notify(crate::odin_resume::Action::PrepareForSleep);
         notify(crate::odin_resume::Action::Resume);
-        assert_sampled_ink(run(2.04, 7, 1, None, green, false, view), 0.0, 1.0, green);
-        assert_sampled_ink(run(2.06, 7, 1, Some((0, -1.0)), green, true, view), 0.0, 1.0, green);
+        assert_sampled_ink(run(&mut textures, 2.04, 7, 1, None, green, false, view), 0.0, 1.0, green);
+        assert_sampled_ink(run(&mut textures, 2.06, 7, 1, Some((0, -1.0)), green, true, view), 0.0, 1.0, green);
         // The process-wide wake epoch can advance independently of the
         // monitor; this is still an actual boundary, not elapsed CSS time.
-        assert_sampled_ink(run(2.08, 8, 0, None, red, false, view), 0.0, 1.0, red);
-        assert_sampled_ink(run(2.10, 8, 0, Some((1, 1.0)), red, true, view), 0.0, 1.0, red);
+        assert_sampled_ink(run(&mut textures, 2.08, 8, 0, None, red, false, view), 0.0, 1.0, red);
+        assert_sampled_ink(run(&mut textures, 2.10, 8, 0, Some((1, 1.0)), red, true, view), 0.0, 1.0, red);
         let resized = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 720.0));
-        assert_sampled_ink(run(2.12, 8, 1, None, green, false, resized), 0.0, 1.0, green);
+        assert_sampled_ink(run(&mut textures, 2.12, 8, 1, None, green, false, resized), 0.0, 1.0, green);
         notify(crate::odin_resume::Action::PrepareForSleep);
-        assert_sampled_ink(run(2.14, 8, 1, Some((0, -1.0)), green, false, resized), 0.0, 1.0, green);
+        assert_sampled_ink(run(&mut textures, 2.14, 8, 1, Some((0, -1.0)), green, false, resized), 0.0, 1.0, green);
         assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
 
         // A boundary may also arrive *during* the existing body paint,
@@ -1341,25 +1358,26 @@ mod tests {
             motion.expect("initially admitted").finish_at_boundary(ui, false, boundary, blocked);
             assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
         });
+        textures.finish(&mut output);
         let actual = output.shapes.iter().find_map(|c| match &c.shape {
             Shape::Rect(r) if r.rect == ink => Some((r.rect, r.fill)),
             _ => None,
         });
         assert_sampled_ink(actual, 0.0, 1.0, green);
-        output.textures_delta.clear();
     }
 
     #[test]
     fn mt14_exit_interruption_never_consumes_the_current_key_edge() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let key = Id::new("mt14-key-edge");
         let scope = Some(Id::new("owner-visit"));
-        motion_frame(&ctx, key, scope, 0.0, 0, Some((1, 1.0)), egui::Color32::RED, vec![]);
+        motion_frame(&ctx, &mut textures, key, scope, 0.0, 0, Some((1, 1.0)), egui::Color32::RED, vec![]);
         let key_event = egui::Event::Key {
             key: egui::Key::F2, physical_key: Some(egui::Key::F2),
             pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
         };
-        let stopped = motion_frame(&ctx, key, scope, 0.04, 1, None, egui::Color32::GREEN, vec![key_event]);
+        let stopped = motion_frame(&ctx, &mut textures, key, scope, 0.04, 1, None, egui::Color32::GREEN, vec![key_event]);
         assert!(!stopped.0 && !stopped.1);
         assert_sampled_ink(stopped.2, 0.0, 1.0, egui::Color32::GREEN);
         assert!(ctx.input(|i| i.key_pressed(egui::Key::F2)));
@@ -1398,6 +1416,7 @@ mod tests {
     #[test]
     fn mt14_wheel_drops_the_pending_paint_without_consuming_scroll() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let view = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         let key = Id::new("mt14-wheel-test");
         for (index, time) in [1.0, 1.04, 1.07].into_iter().enumerate() {
@@ -1428,7 +1447,7 @@ mod tests {
                 ui.painter().rect_filled(view, 0.0, egui::Color32::WHITE);
                 if let Some(paint) = paint { paint.finish(ui, interrupted); }
             });
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
             assert!(!first);
         }
     }

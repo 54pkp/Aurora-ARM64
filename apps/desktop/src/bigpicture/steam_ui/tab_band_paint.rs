@@ -710,6 +710,7 @@ mod w37_tab_band_tests {
         });
         for (scale, dpr) in [(1.0, 1.0), (1.25, 1.0), (1.5, 1.5), (1.42, 1.42)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.set_pixels_per_point(dpr);
             for (width, selected) in [(0.0, 0), (1.0, 3), (65.0, 2), (150.0, 1), (600.0, 0)] {
                 let band = Rect::from_min_size(pos2(35.0, 40.0), vec2(width, 32.0 * scale));
@@ -726,6 +727,7 @@ mod w37_tab_band_tests {
                         },
                     );
                 });
+                textures.finish(&mut output);
                 if width == 0.0 {
                     assert!(hits.is_empty());
                 } else {
@@ -742,7 +744,6 @@ mod w37_tab_band_tests {
                         _ => false,
                     }), "selected ink must track the currently registered lane: {width}@{scale}");
                 }
-                output.textures_delta.clear();
             }
         }
     }
@@ -752,6 +753,7 @@ mod w37_tab_band_tests {
         use egui::epaint::Shape;
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(20.0, 15.0), vec2(940.0, 500.0));
         let labels = ["Installed titles", "A long translated category", "Collections", "Non-Steam"];
         let tabs = labels.map(|label| SpTabItem {
@@ -763,7 +765,7 @@ mod w37_tab_band_tests {
                 band.min + vec2(105.0, 9.0),
                 band.max - vec2(50.0, 0.0),
             );
-            let sample = |clip: Rect, active: usize, focus: usize| {
+            let mut sample = |clip: Rect, active: usize, focus: usize| {
                 let mut hits: Vec<Rect> = Vec::new();
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
                     ..Default::default() }, |ui| {
@@ -778,6 +780,7 @@ mod w37_tab_band_tests {
                         },
                     );
                 });
+                textures.finish(&mut out);
                 let faces: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
                     Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG
                         || r.fill == SpPalette::SURFACE_TRANSLUCENT_15 => {
@@ -786,7 +789,6 @@ mod w37_tab_band_tests {
                         }
                     _ => None,
                 }).collect();
-                out.textures_delta.clear();
                 assert_eq!(faces.len(), 2);
                 assert!(faces.contains(&(hits[active].center(), SpPalette::SURFACE_TRANSLUCENT_15)));
                 assert!(faces.contains(&(hits[focus].center(), SpPalette::FOCUS_BG)));
@@ -806,6 +808,7 @@ mod w37_tab_band_tests {
         });
         for scale in [1.0,1.5] {
             let ctx=egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let band=Rect::from_min_size(pos2(18.0,40.0),vec2(600.0,60.0*scale));
             for detail in [false,true] {
                 let mut hits=Vec::new();
@@ -824,6 +827,7 @@ mod w37_tab_band_tests {
                             SpTabStyle::Standard,false,[SteamGlyph::Lb,SteamGlyph::Rb],state);
                     }
                 });
+                textures.finish(&mut output);
                 assert_eq!(hits.len(),4);
                 let faces:Vec<_>=output.shapes.iter().filter_map(|s| match &s.shape {
                     Shape::Rect(r) if r.fill==SpPalette::FOCUS_BG=>Some(r.rect),
@@ -831,7 +835,6 @@ mod w37_tab_band_tests {
                 }).collect();
                 assert_eq!(faces.len(),1);
                 assert!((faces[0].center().x-hits[3].center().x).abs()<0.01);
-                output.textures_delta.clear();
             }
         }
     }
@@ -839,6 +842,7 @@ mod w37_tab_band_tests {
     #[test]
     fn w52_detail_tab_selected_receipt_only_from_complete_visible_actual_galley(){
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let labels=["Activity","Your stuff","Community","Game info"];
         let tabs=labels.map(|label|SpTabItem{id:Id::new(label),label,count:None,unread_dot:false});
         let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1600.0,900.0));
@@ -850,7 +854,7 @@ mod w37_tab_band_tests {
                     result=paint_detail_tab_strip(ui.painter(),strip,screen,&tabs,selected,GlyphFamily::Keyboard,
                         DetailTabStyle{scale,high_contrast:false,native_rail:true},None,|_,_,_|TabState::default());
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert!(result,"selected {selected} at {scale}");
                 assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t)
                     if t.galley.text()==labels[selected].to_uppercase() && !t.galley.elided)));
@@ -864,7 +868,7 @@ mod w37_tab_band_tests {
                 result=paint_detail_tab_strip(ui.painter(),strip,clip,&tabs,1,GlyphFamily::Keyboard,
                     DetailTabStyle{scale:1.5,high_contrast:false,native_rail:true},None,|_,_,_|TabState::default());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(!result,"elided or clipped selection cannot publish");
         }
     }
@@ -874,6 +878,7 @@ mod w37_tab_band_tests {
         use egui::epaint::Shape;
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let labels = ["Activity long label", "Your stuff", "Community", "Game info"];
         let tabs = labels.map(|label| SpTabItem {
             id: Id::new(label), label, count: None, unread_dot: false,
@@ -887,13 +892,13 @@ mod w37_tab_band_tests {
                     None, |_, _, _| TabState::default(),
                 );
             });
+            textures.finish(&mut out);
             let text: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
                 Shape::Text(t) if t.galley.job.text == "ACTIVITY LONG LABEL" => {
                     Some(shape.clip_rect)
                 }
                 _ => None,
             }).collect();
-            out.textures_delta.clear();
             assert_eq!(text.len(), 1);
             assert!(strip.contains_rect(text[0]));
             assert!(text[0].height() < strip.height());

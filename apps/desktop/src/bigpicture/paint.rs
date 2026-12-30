@@ -1144,6 +1144,7 @@ mod tests {
     #[test]
     fn steam_skin_focus_ring_uses_crisp_white_without_aurora_halo() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.data_mut(|d| {
             d.insert_temp(
                 egui::Id::unique("aurora_active_skin"),
@@ -1155,7 +1156,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             focus_ring(ui.painter(), &Theme::default(), card, 12.0, 1.0, 1.0);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let strokes: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Rect(r) if r.stroke.width > 0.0 => Some((r.stroke.color, r.corner_radius)),
             _ => None,
@@ -1169,13 +1170,14 @@ mod tests {
     #[test]
     fn sheen_suppressed_under_reduced_motion() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 200.0));
         let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(120.0, 60.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             sheen(ui.painter(), rect, 0.5);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let meshes = out.shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).count();
         assert_eq!(meshes, 0);
     }
@@ -1202,6 +1204,7 @@ mod tests {
         assert!(up[2].x < up[0].x && up[0].x < up[1].x);
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 200.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             chevron_triangle(ui.painter(), center, 12.0, false, Color32::WHITE);
@@ -1212,7 +1215,7 @@ mod tests {
             chevron_triangle(ui.painter(), center, f32::NAN, true, Color32::WHITE);
             chevron_triangle_up(ui.painter(), center, 12.0, Color32::TRANSPARENT);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let triangles = out
             .shapes
             .iter()
@@ -1247,6 +1250,7 @@ mod tests {
     #[test]
     fn steam_focus_ring_animated_paints_flash_and_collapsing_outline_and_guards_nan() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 200.0));
         let card = Rect::from_min_size(pos2(40.0, 40.0), vec2(120.0, 60.0));
         let collapsing = super::super::ui_motion::SteamFocusRingSample {
@@ -1258,7 +1262,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             steam_focus_ring_animated(ui.painter(), card, 4.0, 1.0, collapsing);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let fills = out
             .shapes
             .iter()
@@ -1293,7 +1297,7 @@ mod tests {
                 collapsing,
             );
         });
-        nan_out.textures_delta.clear();
+        textures.finish(&mut nan_out);
         assert!(nan_out.shapes.is_empty(), "non-finite sample/rect must emit zero shapes");
     }
 
@@ -1302,6 +1306,7 @@ mod tests {
         use crate::bigpicture::steam_skin_switch::{SkinPreferenceStore, publish_active_skin};
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let old = SkinPreferenceStore::from_json(r#"{"active_skin":"aurora_default"}"#).unwrap();
         publish_active_skin(&ctx, old.active_skin());
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 200.0));
@@ -1309,7 +1314,7 @@ mod tests {
         let theme = Theme::daylight();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| skeleton(ui, &theme, rect, CornerRadius::same(10)));
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|shape| match &shape.shape {
             egui::Shape::Rect(s) => s.rect == rect && s.fill == SpPalette::GREYNEUTRAL_5,
             _ => false,
@@ -1325,12 +1330,13 @@ mod tests {
 
         // SteamGameMode uses SpPalette tokens.
         let steam_ctx = egui::Context::default();
+        let mut steam_textures = crate::test_textures::FrameTextures::default();
         // No publication on frame zero: paint must already use the Steam palette.
         let mut steam_out = steam_ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             skeleton(ui, &theme, skel_rect, CornerRadius::same(4));
             level_bar(ui.painter(), &theme, bar_rect, 0.5, true);
         });
-        steam_out.textures_delta.clear();
+        steam_textures.finish(&mut steam_out);
         let has_steam_skel = steam_out.shapes.iter().any(|s| match &s.shape {
             egui::Shape::Rect(r) => r.rect == skel_rect && r.fill == SpPalette::GREYNEUTRAL_5,
             _ => false,
@@ -1344,6 +1350,7 @@ mod tests {
 
         // AuroraDefault remains untouched (uses Theme::nevko surface & 8px glyph radius).
         let aurora_ctx = egui::Context::default();
+        let mut aurora_textures = crate::test_textures::FrameTextures::default();
         crate::bigpicture::steam_skin_switch::publish_active_skin(
             &aurora_ctx, crate::bigpicture::steam_skin_switch::ActiveSkin::AuroraDefault,
         );
@@ -1352,7 +1359,7 @@ mod tests {
             level_bar(ui.painter(), &theme, bar_rect, 0.5, true);
             let _ = glyph(ui.painter(), &theme, pos2(10.0, 130.0), "LB", false, 1.0, 0.0);
         });
-        aurora_out.textures_delta.clear();
+        aurora_textures.finish(&mut aurora_out);
         let has_aurora_skel = aurora_out.shapes.iter().any(|s| match &s.shape {
             egui::Shape::Rect(r) => r.rect == skel_rect && r.fill == theme.surface,
             _ => false,
@@ -1459,6 +1466,7 @@ mod w28_control_tests {
 
         i18n::set_language(i18n::Lang::SimplifiedChinese);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0., 0.), vec2(360., 200.));
         let row = Rect::from_min_size(pos2(20., 20.), vec2(300., 40.));
         let mut out = ctx.run_ui(
@@ -1497,7 +1505,7 @@ mod w28_control_tests {
                 qa_begin_frame(false);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         println!("{DONE}");
     }
     #[test]
