@@ -190,7 +190,7 @@ impl Job {
 // A Properties Back or navigation may leave this view without another
 // runtime-choice paint. Drop its receipt on the first unpainted frame of its
 // viewport; no stale result can reopen the picker or keep a queued read alive.
-pub(super) fn observe_page(ctx: &egui::Context, key: Id) {
+pub(super) fn observe_page(ctx: &egui::Context, key: Id, picker_key: Id, origin_key: Id) {
     let marker = key.with("lifecycle");
     if ctx.data(|d| d.get_temp::<bool>(marker)).unwrap_or(false) { return; }
     ctx.data_mut(|d| d.insert_temp(marker,true));
@@ -201,7 +201,19 @@ pub(super) fn observe_page(ctx: &egui::Context, key: Id) {
         let frame = ctx.cumulative_frame_nr();
         let absent = ctx.data(|d| d.get_temp::<Job>(key)
             .is_some_and(|job| job.seen_frame != frame));
-        if absent { ctx.data_mut(|d| d.remove::<Job>(key)); }
+        let picker_absent = ctx.data(|d| d.get_temp::<Picker>(picker_key)
+            .is_some_and(|picker| picker.seen_frame != frame));
+        let painted_job = ctx.data(|d| d.get_temp::<Job>(key)
+            .is_some_and(|job| job.seen_frame == frame));
+        ctx.data_mut(|d| {
+            if absent { d.remove::<Job>(key); }
+            if picker_absent { d.remove::<Picker>(picker_key); }
+            // An origin can belong to a current read/return instead of the
+            // old picker. Keep it only while a current view or job owns it.
+            if !painted_job && d.get_temp::<Picker>(picker_key).is_none() {
+                d.remove::<ReviewOrigin>(origin_key);
+            }
+        });
     }));
 }
 
@@ -259,6 +271,49 @@ mod tests {
         job.fail(Issue::Storage,21);
         assert_eq!(job.failure(),Some((Issue::Storage,21)));
         assert!(job.receipt().is_none());
+    }
+
+    #[test]
+    fn w52_runtime_back_unpainted_frame_retires_old_picker_origin_and_catalog_receipt() {
+        let ctx=egui::Context::default();
+        let key=Id::new("synthetic-back-picker");
+        let catalog_key=key.with("catalog");
+        let origin_key=key.with("origin");
+        let visit=key.with(("app",42,1));
+        let opener=visit.with("choice");
+        let mut output=ctx.run_ui(egui::RawInput::default(),|ui|{
+            let frame=ui.ctx().cumulative_frame_nr();
+            observe_page(ui.ctx(),catalog_key,key,origin_key);
+            let picker=Picker {
+                visit, first_frame:frame, seen_frame:frame, review_opened:frame,
+                opener:Some(opener), review_scroll:0.0, saved:synthetic_check(),
+                catalog:Vec::new(), default_check:None, draft:Some(synthetic_check()),
+                changed:false, save_failed:false, device_error:false,aux_return:None,
+                dependency_visit:visit.with("deps"), draft_dependency:Some(visit.with("draft-deps")),
+            };
+            let rect=Rect::from_min_size(pos2(20.0,20.0),vec2(100.0,40.0));
+            let origin=ReviewOrigin::capture(visit,opener,rect,rect).unwrap();
+            ui.ctx().data_mut(|d|{
+                d.insert_temp(key,picker);
+                d.insert_temp(catalog_key,Job::new(visit,frame,Some(opener),false,request()));
+                d.insert_temp(origin_key,origin);
+            });
+        });
+        output.textures_delta.clear();
+        assert!(ctx.data(|d|d.get_temp::<Picker>(key)).is_some());
+        assert!(ctx.data(|d|d.get_temp::<Job>(catalog_key)).is_some());
+        assert!(ctx.data(|d|d.get_temp::<ReviewOrigin>(origin_key)).is_some());
+        // Back to actual parent page: no picker paint this settled frame.
+        let mut output=ctx.run_ui(egui::RawInput::default(),|_|{});
+        output.textures_delta.clear();
+        assert!(ctx.data(|d|d.get_temp::<Picker>(key)).is_none());
+        assert!(ctx.data(|d|d.get_temp::<Job>(catalog_key)).is_none());
+        assert!(ctx.data(|d|d.get_temp::<ReviewOrigin>(origin_key)).is_none());
+        // New visit (even consecutive frame) can't reuse old app/version/row.
+        let next=key.with(("app",43,2));
+        assert!(!picker_continues(visit,next,1,2));
+        assert_ne!(opener,next.with("choice"));
+        assert!(!picker_input_ready(0,2,2,false));
     }
 
     #[test]
