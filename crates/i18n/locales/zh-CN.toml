@@ -6792,6 +6792,7 @@
 "Unable to read tracks." = "无法读取音轨。"
 "Listening" = "正在播放"
 "{used} of {total} copies in use by other family members" = "其他家庭成员占用的副本：{used}/{total}"
+"Copies not in use by other family members: {available} of {total}" = "未被其他家庭成员占用的副本：{available}/{total}"
 "Review a copy not in use by another family member." = "请查看未被其他家庭成员占用的副本。"
 "Wait for a family copy to become available, then refresh." = "请等待家庭副本可用后再刷新。"
 

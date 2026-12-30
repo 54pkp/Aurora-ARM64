@@ -864,6 +864,7 @@ impl BigPicture {
         {
             // B is a dismissal, not a page pop or an activation of the opener.
             sheet.closing = true;
+            sheet.open_chooser = false;
             self.focus.pause_frame();
             return true;
         }
@@ -1061,33 +1062,92 @@ fn visible_copies(state: &State, key: Key) -> VisibleCopies {
     VisibleCopies { report, sole }
 }
 
-// This observation can open a dismiss-only information sheet, never a launch
-// or preference grant. Bind the exact report (including its replacement
-// revision), current account/family authority, visit and AppID.
+// The sheet is a read-only projection, never a launch or preference grant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BlockWitness {
     authority: family::ScopedValue<()>,
     epoch: u64,
-    lender: SteamId,
+    owners: Vec<SteamId>,
     pool: CopyOccupancy,
 }
 
 impl BlockWitness {
     fn read(state: &State, key: Key) -> Option<(Self, Instant)> {
-        let visible = visible_copies(state, key);
-        if !visible.sole?.wait_for_availability() {
-            return None;
-        }
-        let family::CopySource::Sole(lender) = family::copy_source(state, key.1) else { return None };
-        let report = visible.report?;
-        if lender == 0 || lender == key.0 || !report.pool.matches_owners(&[lender])
-            || crate::builtin::library::family_launch_block(state, key.1)
-                != Some(crate::builtin::library::FamilyLaunchBlock::AllCopiesInUse)
+        use crate::builtin::library::{FamilyLaunchBlock, family_launch_block};
+        let (current, deadline) = Self::current(state, key)?;
+        (family_launch_block(state, key.1) == Some(FamilyLaunchBlock::AllCopiesInUse)
+            && current.available() == 0).then_some((current, deadline))
+    }
+
+    fn current(state: &State, key: Key) -> Option<(Self, Instant)> {
+        if identity::viewer(state) != Some(key.0) || !state.online()
+            || !family::family_guard_scope(state).is_some_and(|scope| scope.has_connection_identity())
         {
             return None;
         }
+        // Use the existing live ownership and occupancy, not inferred seats
+        // or a substitute copy. Keep personal copies out of this borrowed flow.
+        let family::Ownership::Borrowed { owners, .. } = family::inspect(state, key.1).ownership else {
+            return None;
+        };
+        let observed_at = Instant::now();
+        let (pool, remaining) = family::copy_occupancy_with_lifetime(state, key.1)?;
+        let deadline = observed_at.checked_add(remaining)?;
+        if owners.is_empty() || owners.contains(&key.0) || !pool.matches_owners(&owners) {
+            return None;
+        }
         Some((Self { authority: family::ScopedValue::new(state, ())?, epoch: state.launch_epoch,
-            lender, pool: report.pool }, report.deadline))
+            owners, pool }, deadline))
+    }
+
+    fn available(&self) -> usize {
+        self.owners.len().saturating_sub(self.pool.in_use_by_others())
+    }
+
+    fn can_review(&self, state: &State, key: Key) -> bool {
+        self.available() != 0 && self.owners.len() > 1
+            && Catalog::read(state, key).is_some_and(|book| !chooser_actions(&book).is_empty())
+    }
+
+    fn owner_lines(&self, state: &State) -> Vec<String> {
+        self.owners.iter().map(|&owner| {
+            let member = identity::label(state, owner);
+            format!("{member} · {}", copy_use_note(self.pool.copy_use(owner)))
+        }).collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockAction { Close, Review }
+
+#[derive(Clone, Copy)]
+struct BlockButtons {
+    frame: u64,
+    viewport: egui::ViewportId,
+    wake: Option<InputStamp>,
+    close: Rect,
+    review: Option<Rect>,
+    held: Option<BlockAction>,
+}
+
+impl BlockButtons {
+    fn follows(self, next: Self) -> bool {
+        self.frame.checked_add(1) == Some(next.frame) && self.viewport == next.viewport
+            && self.wake == next.wake && self.close == next.close && self.review == next.review
+    }
+
+    fn gesture(self, pointer: &OwnerPointer, action: BlockAction, down_on_row: bool) -> (bool, bool) {
+        let rect = match action {
+            BlockAction::Close => self.close,
+            BlockAction::Review => match self.review { Some(rect) => rect, None => return (false, false) },
+        };
+        let bound = match pointer.down {
+            Some(pos) => self.held.is_none() && rect.contains(pos),
+            None => self.held == Some(action),
+        };
+        let released = pointer.valid && bound && pointer.up.is_some_and(|pos| rect.contains(pos));
+        let held = pointer.valid && bound && pointer.held && pointer.up.is_none() && down_on_row;
+        (released, held)
     }
 }
 
@@ -1097,29 +1157,37 @@ pub(super) struct BlockSheet {
     opened: u64,
     witness: Option<BlockWitness>,
     closing: bool,
+    open_chooser: bool,
     origin_scroll: Scroller,
     offset: f32,
-    last_close: Option<(u64, Rect, egui::ViewportId, Option<InputStamp>)>,
+    last_buttons: Option<BlockButtons>,
 }
 
 impl BlockSheet {
     fn open(state: &State, key: Key, visit: u64, frame: u64) -> Option<Self> {
         let (witness, _) = BlockWitness::read(state, key)?;
-        Some(Self { key, visit, opened: frame, witness: Some(witness),
-            closing: false, origin_scroll: Scroller::default(), offset: 0.0, last_close: None })
+        Some(Self { key, visit, opened: frame, witness: Some(witness), closing: false,
+            open_chooser: false, origin_scroll: Scroller::default(), offset: 0.0, last_buttons: None })
     }
 
     fn observe(&mut self, state: &State) -> Option<Instant> {
         let presented = self.witness.as_ref()?;
-        if let Some((current, deadline)) = BlockWitness::read(state, self.key)
-            && &current == presented
+        if let Some((current, deadline)) = BlockWitness::current(state, self.key)
+            && current.authority == presented.authority && current.epoch == presented.epoch
+            && current.owners == presented.owners
         {
+            if &current != presented {
+                // A report replacement changes the action surface even when
+                // the same row is still under the original A/touch.
+                self.witness = Some(current);
+                self.last_buttons = None;
+                self.offset = 0.0;
+            }
             return Some(deadline);
         }
-        // Once invalidated, a later login/rejoin/reordered pool cannot revive
-        // the old presentation, even if its numeric owner or holder returns.
+        // A later account/rejoin/roster replacement cannot revive this sheet.
         self.witness = None;
-        self.last_close = None;
+        self.last_buttons = None;
         self.offset = 0.0;
         None
     }
@@ -1149,17 +1217,25 @@ impl BigPicture {
     }
 }
 
-fn block_sheet_layout(view: Rect, s: f32, text_h: f32) -> (Rect, Rect, Rect) {
+fn block_sheet_layout(view: Rect, s: f32, text_h: f32, review: bool) -> (Rect, Rect, Rect, Option<Rect>) {
     let width = super::super::steam_ui::modals::confirm_card_width(view, s).min(view.width());
     let pad = (24.0 * s).min(width * 0.12).min(view.height() * 0.08);
     let gap = 8.0 * s;
-    let button_h = (48.0 * s).max(paint::MIN_HIT_TARGET_PX);
-    let height = (2.0 * pad + text_h + gap + button_h).min(view.height());
+    let rows = if review { 2.0 } else { 1.0 };
+    let button_h = (48.0 * s).min((view.height() - 2.0 * pad - rows * gap) / (rows + 1.0))
+        .max(paint::MIN_HIT_TARGET_PX);
+    let height = (2.0 * pad + text_h + rows * (gap + button_h)).min(view.height());
     let card = Rect::from_center_size(view.center(), vec2(width, height));
     let inner = card.shrink(pad);
-    let button = Rect::from_min_max(pos2(inner.left(), (inner.bottom() - button_h).max(inner.top())), inner.max);
-    let body = Rect::from_min_max(inner.min, pos2(inner.right(), (button.top() - gap).max(inner.top())));
-    (card, body, button)
+    let lower = Rect::from_min_max(pos2(inner.left(), (inner.bottom() - button_h).max(inner.top())), inner.max);
+    let close = if review {
+        let bottom = (lower.top() - gap).max(inner.top());
+        Rect::from_min_max(pos2(inner.left(), (bottom - button_h).max(inner.top())), pos2(inner.right(), bottom))
+    } else {
+        lower
+    };
+    let body = Rect::from_min_max(inner.min, pos2(inner.right(), (close.top() - gap).max(inner.top())));
+    (card, body, close, review.then_some(lower))
 }
 
 pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, app: AppId) -> bool {
@@ -1167,15 +1243,24 @@ pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
     use super::super::steam_ui::modals::zoo;
     let Some(mut sheet) = bp.manage.family_block_sheet.take() else { return false };
     let same_visit = sheet.key.1 == app && bp.page() == Page::GameManage(app)
-        && bp.page_since.to_bits() == sheet.visit;
+        && bp.page_since.to_bits() == sheet.visit
+        && bp.family_copy_panel_key() == Some(sheet.key)
+        && identity::viewer(&f.app.state) == Some(sheet.key.0);
     if !same_visit || sheet.closing {
         bp.focus.pause_frame();
-        if same_visit && bp.family_copy_panel_key() == Some(sheet.key)
-            && identity::viewer(&f.app.state) == Some(sheet.key.0)
-        {
+        if same_visit {
+            if sheet.open_chooser && sheet.witness.as_ref().is_some_and(|w| {
+                w.authority.get(&f.app.state).is_some() && w.epoch == f.app.state.launch_epoch
+                    && BlockWitness::current(&f.app.state, sheet.key)
+                        .is_some_and(|(current, _)| current == *w && current.can_review(&f.app.state, sheet.key))
+            }) {
+                // Restore the inline chooser, never the old press or a pending review.
+                bp.manage.family_copy.retired_input = true;
+                bp.manage.family_copy.chooser_paint = None;
+            } else {
+                bp.manage.dismiss_family();
+            }
             let origin = Id::unique(("family-source", sheet.key));
-            // The host clamps a modal-height page. Restore on the first actual
-            // Properties paint, using its existing same-owner/app return path.
             bp.manage.review_return.get_or_insert((sheet.key.0, app, origin, sheet.origin_scroll));
             bp.focus.current = Some(origin);
             bp.preferred = Some(origin);
@@ -1184,27 +1269,47 @@ pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
         ui.ctx().request_repaint();
         return true; // Return frame never paints or activates a replacement row.
     }
-    if f.app.demo || f.app.exiting { sheet.witness = None; }
+    if f.app.demo || f.app.exiting {
+        sheet.witness = None;
+        sheet.last_buttons = None;
+    }
     let deadline = sheet.observe(&f.app.state);
-    let (title, detail, hint) = if let Some(w) = &sheet.witness {
-        let detail = w.pool.reported_holder(w.lender).filter(|id| *id != 0 && *id != sheet.key.0)
-            .map(|id| t!("{member} is currently playing this game.", member = identity::label(&f.app.state, id)))
-            .unwrap_or_else(|| t!("In use by another family member").to_owned());
-        (t!("Borrowed copy in use"), detail, wait_for_copy_note())
+    let (title, details, review) = if let Some(w) = &sheet.witness {
+        use crate::builtin::library::{FamilyLaunchBlock, family_launch_block};
+        let title = match family_launch_block(&f.app.state, app) {
+            Some(FamilyLaunchBlock::AllCopiesInUse) if w.owners.len() == 1 => t!("Borrowed copy in use"),
+            Some(FamilyLaunchBlock::AllCopiesInUse) => t!("All family copies in use"),
+            Some(FamilyLaunchBlock::PreferredLenderBusy) => t!("Preferred copy in use"),
+            None => t!("Steam Family"),
+        };
+        let mut lines = vec![t!("Copies not in use by other family members: {available} of {total}",
+            available = w.available(), total = w.owners.len())];
+        let can_review = w.can_review(&f.app.state, sheet.key);
+        if w.available() == 0 {
+            lines.push(wait_for_copy_note().to_owned());
+        } else if can_review {
+            lines.push(t!("Review a copy not in use by another family member.").to_owned());
+        }
+        if let [lender] = w.owners.as_slice() {
+            if let Some(holder) = w.pool.reported_holder(*lender) {
+                lines.push(t!("{member} is currently playing this game.", member = identity::label(&f.app.state, holder)));
+            }
+        } else {
+            lines.extend(w.owner_lines(&f.app.state));
+        }
+        (title, lines, can_review)
     } else {
-        (t!("Copy availability unknown"), t!("Family details changed. Review the copies again.").to_owned(), "")
+        (t!("Copy availability unknown"), vec![t!("Family details changed. Review the copies again.").to_owned()], false)
     };
     identity::request_family_display_at(ui.ctx(), deadline);
     let view = f.view.intersect(ui.clip_rect());
     if view.is_positive() {
         let s = f.s;
-        let (_, measure, _) = block_sheet_layout(view, s, 1.0);
+        let (_, measure, _, _) = block_sheet_layout(view, s, 1.0, review);
+        let texts = std::iter::once((title, w::font_semibold(23.0 * s), SpPalette::HIGH_EMPHASIS))
+            .chain(details.iter().map(|text| (text.as_str(), w::font(18.0 * s), SpPalette::GREYNEUTRAL_12)));
         let mut rows = Vec::new();
-        for (text, font, color) in [(title, w::font_semibold(23.0 * s), SpPalette::HIGH_EMPHASIS),
-            (detail.as_str(), w::font(18.0 * s), SpPalette::GREYNEUTRAL_12),
-            (hint, w::font(18.0 * s), SpPalette::GREYNEUTRAL_12)]
-        {
-            if text.is_empty() { continue; }
+        for (text, font, color) in texts {
             let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, measure.width().max(1.0));
             job.wrap.break_anywhere = true;
             rows.push((ui.painter().layout_job(job), color));
@@ -1212,49 +1317,62 @@ pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
         let gap = 8.0 * s;
         let text_h = rows.iter().map(|(g, _)| g.size().y).sum::<f32>()
             + gap * rows.len().saturating_sub(1) as f32;
-        let (card, body, close) = block_sheet_layout(view, s, text_h);
+        let (card, body, close, review_rect) = block_sheet_layout(view, s, text_h, review);
         let id = Id::unique(("family-block-close", sheet.key, sheet.visit, sheet.opened));
+        let review_id = id.with("review");
         let ctx = ui.ctx().clone();
-        let frame = ctx.cumulative_frame_nr();
-        let viewport = ctx.viewport_id();
         let wake = ctx.data(|d| d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
         let current = ctx.current_pass_index() == 0 && !ctx.will_discard();
+        let valid = |r: Rect| card.contains_rect(r) && r.width() >= paint::MIN_HIT_TARGET_PX
+            && r.height() >= paint::MIN_HIT_TARGET_PX;
         let active = current && ui.is_enabled() && ui.is_visible() && handoff::focused(&ctx)
             && !f.app.demo && !f.app.exiting && bp.menu.is_none() && bp.quick_access.is_none()
-            && !bp.launch_dialog && !bp.pin_modal_open() && card.contains_rect(close)
-            && close.width() >= paint::MIN_HIT_TARGET_PX && close.height() >= paint::MIN_HIT_TARGET_PX;
-        let armed = active && sheet.last_close.is_some_and(|(prior, rect, vp, stamp)|
-            prior.checked_add(1) == Some(frame) && rect == close && vp == viewport && stamp == wake)
-            && bp.focus.current == Some(id);
-        if !armed {
+            && !bp.launch_dialog && !bp.pin_modal_open() && valid(close)
+            && review_rect.is_none_or(valid);
+        let mut next = BlockButtons { frame: ctx.cumulative_frame_nr(), close, review: review_rect,
+            viewport: ctx.viewport_id(), wake, held: None };
+        let prior = sheet.last_buttons.filter(|prior| active && prior.follows(next));
+        if prior.is_none() {
             bp.focus.take_press();
             bp.focus.current = Some(id);
             bp.focus.moved = true;
         }
         bp.preferred = Some(id);
-        // No outside action and no second "Continue" control.
         zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, false);
         let scrolling = super::move_ui::paint_move_review_body(ui, body, id.with("text"),
             rows, text_h, gap, f.stick_scroll, active, false, &mut sheet.offset);
+        let pointer = ui.input(|i| OwnerPointer::from_events(&i.events, prior.is_some_and(|p| p.held.is_some())));
         let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(card));
-        // Register Close on the first paint for navigation; ignore its activation
-        // until the very same visible control was registered in a prior frame.
         if !active || scrolling { buttons.disable(); }
-        let hit = zoo::zoo_focus_button(&buttons, &mut bp.focus, id, close, card, Some(icons::X),
-            t!("Close"), zoo::ZooButtonState::Idle, false, active && !scrolling, s);
-        if armed && !scrolling && hit.activated {
-            sheet.closing = true;
-            bp.focus.pause_frame();
-            ctx.request_repaint();
+        for (action, button_id, rect, icon, label, idle) in [
+            (BlockAction::Close, id, Some(close), icons::X, t!("Close"), zoo::ZooButtonState::Idle),
+            (BlockAction::Review, review_id, review_rect, icons::STACK, t!("View copies"), zoo::ZooButtonState::MutedSecondary),
+        ] {
+            let Some(rect) = rect else { continue };
+            let already_focused = bp.focus.current == Some(button_id);
+            let hit = zoo::zoo_focus_button(&buttons, &mut bp.focus, button_id, rect, card,
+                Some(icon), label, idle, false, active && !scrolling, s);
+            if let Some(prior) = prior.filter(|_| !scrolling) {
+                let down = hit.response.as_ref().is_some_and(egui::Response::is_pointer_button_down_on);
+                let (released, held) = prior.gesture(&pointer, action, down);
+                if held { next.held = Some(action); }
+                let clicked = hit.response.as_ref().is_some_and(egui::Response::clicked);
+                let deliberate = if clicked { released } else { already_focused && !bp.focus.moved };
+                if hit.activated && deliberate {
+                    sheet.closing = true;
+                    sheet.open_chooser = action == BlockAction::Review;
+                    bp.focus.pause_frame();
+                    ctx.request_repaint();
+                    break;
+                }
+            }
         }
-        // Register only committed, visible geometry. A new contact/press is
-        // required after a covered sheet, scroll, re-layout or lost scope.
         if current {
-            if active && sheet.last_close.is_none() { ctx.request_repaint(); }
-            sheet.last_close = (active && !scrolling).then_some((frame, close, viewport, wake));
+            if active && prior.is_none() { ctx.request_repaint(); }
+            sheet.last_buttons = (active && !scrolling).then_some(next);
         }
     } else {
-        sheet.last_close = None;
+        sheet.last_buttons = None;
     }
     bp.manage.family_block_sheet = Some(sheet);
     true
@@ -2726,7 +2844,7 @@ mod tests {
         let sheet = bp.manage.family_block_sheet.as_mut().unwrap();
         assert!(sheet.observe(&state).is_some());
         let witness = sheet.witness.as_ref().unwrap();
-        assert_eq!(witness.pool.reported_holder(witness.lender), Some(9));
+        assert_eq!(witness.pool.reported_holder(witness.owners[0]), Some(9));
         assert!(identity::label(&state, 9).chars().count() < 50, "retain ID and sanitize long name");
         assert!(Catalog::read(&state, key).is_none());
         assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::AllCopiesInUse));
@@ -2779,13 +2897,85 @@ mod tests {
     }
 
     #[test]
+    fn w52_family_occupied_sheet_handles_release_and_same_named_owners() {
+        use crate::builtin::library::{family_launch_block, FamilyLaunchBlock};
+        let key = (7, 91);
+        let (mut state, _) = w47_copy_fixture(&[8, 9]);
+        for owner in [8, 9] {
+            state.personas.insert(owner, model::Persona { steam_id: owner, name: "同名 emprunteur заёмщик".repeat(4),
+                ..Default::default() });
+        }
+        let held = model::FamilyPlayingMember { member: 8, owner: 8 };
+        let other = model::FamilyPlayingMember { member: 9, owner: 9 };
+        w47_copy_running(&mut state, key.1, vec![held, other]);
+        assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::AllCopiesInUse));
+        let mut sheet = BlockSheet::open(&state, key, 11, 20).expect("full multi-copy pool opens the real sheet");
+        let full = sheet.witness.as_ref().unwrap();
+        assert_eq!(full.available(), 0);
+        assert!(!full.can_review(&state, key));
+        let names = full.owner_lines(&state);
+        assert_eq!(names.len(), 2);
+        assert!(names[0].starts_with("#8 ") && names[1].starts_with("#9 "));
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 50.0));
+        sheet.last_buttons = Some(BlockButtons { frame: 20, viewport: egui::ViewportId::ROOT,
+            wake: None, close: rect, review: None, held: Some(BlockAction::Close) });
+
+        w47_copy_running(&mut state, key.1, vec![held]);
+        assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::PreferredLenderBusy));
+        assert!(sheet.observe(&state).is_some());
+        assert!(sheet.last_buttons.is_none(), "the old close press cannot open the chooser");
+        let released = sheet.witness.as_ref().unwrap();
+        assert_eq!(released.available(), 1);
+        assert!(released.can_review(&state, key));
+        assert_eq!(chooser_actions(&Catalog::read(&state, key).unwrap()), vec![9]);
+        assert_eq!(family::copy_source(&state, key.1), family::CopySource::Preferred(8));
+        assert!(BlockSheet::open(&state, key, 11, 21).is_none(), "a partial pool cannot open a new block");
+
+        // A report may prove capacity without identifying the unused copy.
+        w47_copy_running(&mut state, key.1, vec![model::FamilyPlayingMember { member: 8, owner: 0 }]);
+        assert!(sheet.observe(&state).is_some());
+        let ambiguous = sheet.witness.as_ref().unwrap();
+        assert_eq!(ambiguous.available(), 1);
+        assert!(!ambiguous.can_review(&state, key));
+        state.apply(&Event::LoggedIn { steam_id: 10, account: "replacement fixture".into() });
+        assert!(sheet.observe(&state).is_none() && sheet.witness.is_none());
+        assert!(sheet.last_buttons.is_none());
+    }
+
+    #[test]
+    fn w52_family_occupied_sheet_requires_a_new_contact_for_the_review_button() {
+        let close = Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 50.0));
+        let review = close.translate(vec2(0.0, 60.0));
+        let previous = BlockButtons { frame: 3, viewport: egui::ViewportId::ROOT, wake: None,
+            close, review: None, held: Some(BlockAction::Close) };
+        let current = BlockButtons { frame: 4, review: Some(review), held: None, ..previous };
+        assert!(!previous.follows(current), "new actions retire prior geometry");
+        let stale = OwnerPointer { up: Some(review.center()), valid: true, ..Default::default() };
+        assert_eq!(current.gesture(&stale, BlockAction::Review, false), (false, false));
+        let tap = OwnerPointer { down: Some(review.center()), up: Some(review.center()),
+            valid: true, ..Default::default() };
+        assert_eq!(current.gesture(&tap, BlockAction::Review, false), (true, false));
+        assert_eq!(current.gesture(&tap, BlockAction::Close, false), (false, false));
+        let down = OwnerPointer { down: Some(review.center()), held: true, valid: true, ..Default::default() };
+        assert_eq!(current.gesture(&down, BlockAction::Review, true), (false, true));
+        let bound = BlockButtons { held: Some(BlockAction::Review), ..current };
+        assert_eq!(bound.gesture(&stale, BlockAction::Review, false), (true, false));
+    }
+
+    #[test]
     fn w52_block_sheet_keeps_wrapped_body_separate_from_close_at_ui_scales() {
         for (width, height, s) in [(320.0, 200.0, 1.5), (768.0, 432.0, 1.0), (1353.0, 761.0, 1.42)] {
             let view = Rect::from_min_size(pos2(5.0, 22.0), vec2(width, height));
-            let (card, body, close) = block_sheet_layout(view, s, 2000.0);
-            assert!(view.contains_rect(card) && card.contains_rect(body) && card.contains_rect(close));
-            assert!(body.height() > 0.0 && body.bottom() < close.top());
-            assert!(close.height() >= paint::MIN_HIT_TARGET_PX);
+            for review in [false, true] {
+                let (card, body, close, second) = block_sheet_layout(view, s, 2000.0, review);
+                assert!(view.contains_rect(card) && card.contains_rect(body) && card.contains_rect(close));
+                assert!(body.height() > 0.0 && body.bottom() < close.top());
+                assert!(close.height() >= paint::MIN_HIT_TARGET_PX);
+                if let Some(second) = second {
+                    assert!(card.contains_rect(second) && close.bottom() < second.top());
+                    assert!(second.height() >= paint::MIN_HIT_TARGET_PX);
+                }
+            }
         }
     }
 

@@ -640,6 +640,9 @@ impl Catalog {
                 ctx.request_repaint_after(until_stale);
                 let used = t!("{used} in use by other family members", used = pool.in_use_by_others());
                 value.push_str(&used);
+                value.push('\n');
+                value.push_str(&t!("Copies not in use by other family members: {available} of {total}",
+                    available = n.saturating_sub(pool.in_use_by_others()), total = n));
                 // The total still describes occupied capacity. An anonymous
                 // playing record cannot say which remaining copy is unused.
                 let unknown = title.owners.iter()
@@ -776,7 +779,7 @@ mod tests {
         };
         let playing = vec![model::FamilyPlayingMember { member: 9, owner: 9 }];
         let none = ("Shared fixture".into(), "2 copies · Copy use not verified".into());
-        let occupied = ("Shared fixture".into(), "2 copies · 1 in use by other family members".into());
+        let occupied = ("Shared fixture".into(), "2 copies · 1 in use by other family members\nCopies not in use by other family members: 1 of 2".into());
 
         apply(&mut page, &mut state, login(7), None, now);
         apply(&mut page, &mut state, Event::Link(Link::Online), None, now);
@@ -788,11 +791,11 @@ mod tests {
         assert!(read(&mut page, &state).contains(&occupied));
         apply(&mut page, &mut state, report(41, vec![model::FamilyPlayingMember { member: 9, owner: 0 }]), None, now);
         let ambiguous = ("Shared fixture".into(),
-            "2 copies · 1 in use by other family members\nCopy use not verified: 2".into());
+            "2 copies · 1 in use by other family members\nCopies not in use by other family members: 1 of 2\nCopy use not verified: 2".into());
         assert!(read(&mut page, &state).contains(&ambiguous));
         apply(&mut page, &mut state, report(41, vec![]), None, now);
         assert!(read(&mut page, &state).contains(&(
-            "Shared fixture".into(), "2 copies · 0 in use by other family members".into())));
+            "Shared fixture".into(), "2 copies · 0 in use by other family members\nCopies not in use by other family members: 2 of 2".into())));
         assert!(!read(&mut page, &state).contains(&ambiguous));
 
         // The replacement connection has its own valid report, but may not
@@ -837,7 +840,7 @@ mod tests {
         apply(&mut page,&mut state,Event::FamilyRunningApps{steam_id:7,family_id:41,
             apps:vec![model::FamilyRunningApp{app_id:71,playing_members:vec![model::FamilyPlayingMember{member:9,owner:9}]}]},None,now);
         let rows=english(||page.rows(&ctx,&state,now));
-        assert!(rows.contains(&("Shared fixture (1)".into(),"2 copies · 1 in use by other family members".into())));
+        assert!(rows.contains(&("Shared fixture (1)".into(),"2 copies · 1 in use by other family members\nCopies not in use by other family members: 1 of 2".into())));
         assert!(rows.contains(&second) && !rows.contains(&first));
         assert!(!rows.iter().any(|(label,_)|label.contains('#')));
     }
@@ -893,7 +896,7 @@ mod tests {
         let rows = english(|| page.rows(&ctx, &state, now));
         assert!(rows.contains(&("Outgoing invitations".into(), "Unavailable".into())));
         assert!(rows.contains(&(format!("(1) {prefix}…"), "2 copies · Copy use not verified".into())));
-        assert!(rows.contains(&(format!("(2) {prefix}…"), "1 copy · 1 in use by other family members".into())));
+        assert!(rows.contains(&(format!("(2) {prefix}…"), "1 copy · 1 in use by other family members\nCopies not in use by other family members: 0 of 1".into())));
         status.family.as_mut().unwrap().shared_available = false;
         apply(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(status) }, Some(now), now);
         let rows = english(|| page.rows(&ctx, &state, now));
@@ -1003,7 +1006,7 @@ mod tests {
         }, None, at);
         apply(&mut page, &mut state, original(), Some(at), at);
         apply(&mut page, &mut state, report(vec![model::FamilyPlayingMember { member: 9, owner: 9 }]), None, at);
-        let occupied = ("Shared fixture".into(), "2 copies · 1 in use by other family members".into());
+        let occupied = ("Shared fixture".into(), "2 copies · 1 in use by other family members\nCopies not in use by other family members: 1 of 2".into());
         assert!(english(|| page.rows(&ctx, &state, at)).contains(&occupied));
 
         assert!(page.begin_refresh(&state, requested, true));
@@ -1022,7 +1025,7 @@ mod tests {
             .contains(&("Shared fixture".into(), "1 copy · Copy use not verified".into())));
         apply(&mut page, &mut state, report(vec![]), None, after);
         assert!(english(|| page.rows(&ctx, &state, after))
-            .contains(&("Shared fixture".into(), "1 copy · 0 in use by other family members".into())));
+            .contains(&("Shared fixture".into(), "1 copy · 0 in use by other family members\nCopies not in use by other family members: 1 of 1".into())));
     }
 
     #[test]
