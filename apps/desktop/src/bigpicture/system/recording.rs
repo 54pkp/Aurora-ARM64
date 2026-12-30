@@ -6565,6 +6565,14 @@ fn measured_container_duration_while(probe:&Path,path:&Path,current:&impl Fn()->
     let secs=text.trim().parse::<f64>().ok()?;
     (secs.is_finite()&&secs>0.0&&secs<=f64::from(u32::MAX)).then(||(secs*1000.0).round() as u64).filter(|v|*v>0)
 }
+// These workers only publish one explicitly authorized game track or no
+// audio. Use a mandatory map so a lost track cannot silently become a
+// video-only output, and never map unexpected audio for video-only capture.
+#[cfg(any(target_os = "linux", test))]
+fn scoped_clip_audio_map(expected: bool) -> &'static [&'static str] {
+    if expected { &["-map", "0:a:0"] } else { &["-an"] }
+}
+
 #[cfg(target_os="linux")]
 fn encoded_game_audio(probe:&Path,path:&Path,current:&impl Fn()->bool)->Option<bool>{
     let text=bounded_media_output_while(media_command(probe).args(["-v","error","-protocol_whitelist","file",
@@ -7796,7 +7804,10 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
         cmd.args(["-nostdin","-n","-v","error","-xerror","-protocol_whitelist","file","-f","concat","-safe","1","-i"]).arg(&list)
             // Keep the native millisecond PTS grid, not the TS header's nominal
             // rate, so distinct VFR presentations do not quantize to one tick.
-            .args(["-ss",&offset,"-t",&duration,"-map","0:v:0","-map","0:a:0?","-c:a","aac","-c:v",export_encoder.name()])
+            .args(["-ss",&offset,"-t",&duration,"-map","0:v:0"])
+            .args(scoped_clip_audio_map(expected_audio));
+        if expected_audio { cmd.args(["-c:a","aac"]); }
+        cmd.args(["-c:v",export_encoder.name()])
             .args(REPLAY_MP4_VIDEO_ARGS).arg(&stage);
         if bounded_media_output_while(&mut cmd,Duration::from_secs((length/1000).saturating_mul(4).clamp(30,240)),&current).is_none() {
             // A failed/aborted export must not keep an unusable cached hint.
@@ -7997,7 +8008,8 @@ fn publish_closed_manual(receipt:ManualCaptureReceipt,staging:Option<PathBuf>,ou
     permit.advance_save_job(SaveJobPhase::WritingClip);
     let remux=bounded_media_output_while(media_command(&ffmpeg)
         .args(["-nostdin","-n","-v","error","-protocol_whitelist","file","-f","matroska","-i"]).arg(&part)
-        .args(["-map","0:v:0","-map","0:a:0?","-c","copy","-movflags","+faststart"]).arg(&tmp),Duration::from_secs((raw_ms/1000+15).clamp(30,240)),&current).is_some();
+        .args(["-map","0:v:0"]).args(scoped_clip_audio_map(receipt.audio))
+        .args(["-c","copy","-movflags","+faststart"]).arg(&tmp),Duration::from_secs((raw_ms/1000+15).clamp(30,240)),&current).is_some();
     if TrimSourceStamp::read(&part)?!=stamp{return Err("Recording source changed during export");}
     if !current(){return Err("Recording publication authorization revoked");}
     permit.advance_save_job(SaveJobPhase::VerifyingClip);
@@ -8322,6 +8334,12 @@ fn stop_child_gracefully(child: &mut std::process::Child) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn w52_scoped_clip_export_never_defaults_or_accepts_missing_audio() {
+        assert_eq!(super::scoped_clip_audio_map(true), ["-map", "0:a:0"]);
+        assert_eq!(super::scoped_clip_audio_map(false), ["-an"]);
+    }
 
     #[test]
     fn w52_surface_rotation_delayed_claim_cannot_acquire_a_replacement() {

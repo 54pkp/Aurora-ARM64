@@ -796,6 +796,11 @@ pub(super) fn steam_popup_curve(time: f64) -> f32 {
 pub(crate) struct SteamToastPose { pub dx: f32, pub alpha: f32, next_ms: u32 }
 
 impl SteamToastPose {
+    /// Signed outer edge of the entry-animation sweep.
+    pub(crate) fn entry_dx(corner: Align2, reduced: bool) -> f32 {
+        if reduced { 0.0 } else if corner.x() == egui::Align::Min { -300.0 } else { 300.0 }
+    }
+
     fn sample(elapsed: u32, duration: u32, corner: Align2, reduced: bool) -> Option<Self> {
         let remaining = duration.checked_sub(elapsed).filter(|&ms| ms > 0)?;
         let phase = 300.min(duration / 2);
@@ -803,9 +808,8 @@ impl SteamToastPose {
         let (dx, alpha, next_ms) = if reduced || phase == 0 {
             (0.0, 1.0, remaining)
         } else if elapsed < phase {
-            let direction = if corner.x() == egui::Align::Min { -1.0 } else { 1.0 };
             let t = steam_popup_curve(f64::from(elapsed) / f64::from(phase));
-            (direction * 300.0 * (1.0 - t), 1.0, 16.min(phase - elapsed))
+            (Self::entry_dx(corner,reduced) * (1.0 - t), 1.0, 16.min(phase - elapsed))
         } else if elapsed < exit {
             (0.0, 1.0, exit - elapsed)
         } else {
@@ -1023,6 +1027,7 @@ pub(crate) fn handle_launcher_toast_overflow(
         || crate::shell::painted_qam_panel_rect(ctx).is_some()
         || crate::shell::painted_controller_notice_row(ctx).is_some()
         || crate::shell::painted_controller_view_tabs(ctx).is_some()
+        || crate::shell::painted_controller_view_empty(ctx).iter().any(Option::is_some)
     {
         return false;
     }

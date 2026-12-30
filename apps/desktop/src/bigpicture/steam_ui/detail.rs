@@ -161,6 +161,8 @@ pub(crate) enum PrimaryCtaKind {
     /// Non-progress operations (e.g. sync, uninstall, held failure).
     Status { label: String, icon: &'static str },
     Running { can_resume: bool },
+    /// The current instance has a real actor Closing receipt, not merely a submitted request.
+    Exiting { label: String },
     /// Another game is active; this is that game's menu, not this game's Stop.
     CurrentGameMenu,
     /// Soundtracks strictly expose `Browse files` (or `Store Page` if not downloaded).
@@ -309,10 +311,11 @@ impl StatusDraftKey {
     pub(crate) fn session(self) -> (SteamId, u64) { (self.owner, self.login) }
 }
 
-// Only text and the delivery uncertainty cross a navigation boundary. A page
+// Only text, its scalar selection and delivery uncertainty cross navigation. A page
 // visit, gesture, review, or live request handle must not be rehydrated.
 pub(crate) struct ParkedStatusDraft {
     text: String,
+    cursor: Option<crate::bigpicture::osk::ActivityCursor>,
     uncertain: bool,
 }
 
@@ -320,6 +323,7 @@ impl ParkedStatusDraft {
     pub(crate) fn reopen(self, scope: StatusScope, serial: u64) -> DetailStatusDraft {
         let mut draft = DetailStatusDraft::new(scope, serial);
         draft.text = self.text;
+        draft.cursor = self.cursor;
         if self.uncertain {
             draft.editing = false;
             draft.feedback = StatusFeedback::Unknown;
@@ -347,6 +351,7 @@ pub(crate) struct DetailStatusDraft {
     pub(crate) serial: u64,
     pub(crate) revision: u64,
     pub(crate) text: String,
+    pub(crate) cursor: Option<crate::bigpicture::osk::ActivityCursor>,
     pub(crate) editing: bool,
     pub(crate) reviewed: bool,
     pub(crate) feedback: StatusFeedback,
@@ -358,7 +363,7 @@ pub(crate) struct DetailStatusDraft {
 impl DetailStatusDraft {
     pub(crate) const MAX_CHARS: usize = 1000;
     pub(crate) fn new(scope: StatusScope, serial: u64) -> Self {
-        Self { scope, serial, revision: 0, text: String::new(), editing: true, reviewed: false,
+        Self { scope, serial, revision: 0, text: String::new(), cursor: None, editing: true, reviewed: false,
             feedback: StatusFeedback::None, pending: None, submitted: None, reason: None }
     }
     pub(crate) fn submission_len(&self) -> usize { self.text.trim().chars().count() }
@@ -405,7 +410,7 @@ impl DetailStatusDraft {
             || matches!(self.feedback, StatusFeedback::Sending | StatusFeedback::Unknown);
         // If there is a pending handle, dropping it revokes local delivery.
         // That does not prove an in-flight request did not reach Steam.
-        (uncertain || !self.text.is_empty()).then(|| ParkedStatusDraft { text: self.text, uncertain })
+        (uncertain || !self.text.is_empty()).then(|| ParkedStatusDraft { text: self.text, cursor: if uncertain { None } else { self.cursor }, uncertain })
     }
     pub(crate) fn start_edit(&mut self, intent: StatusIntent) -> bool {
         if intent.action != StatusAction::Edit || !self.matches(intent) || self.editing
@@ -1178,6 +1183,7 @@ fn detail_paint_version(model: &GameDetailModel, view: Rect, style: DetailPaintS
         PrimaryCtaKind::Downloading { progress, label } => (progress.to_bits(), label).hash(&mut h),
         PrimaryCtaKind::Launching { label, cancelable } => (label, cancelable).hash(&mut h),
         PrimaryCtaKind::Status { label, icon } => (label, icon).hash(&mut h),
+        PrimaryCtaKind::Exiting { label } => label.hash(&mut h),
         PrimaryCtaKind::Running { can_resume } => can_resume.hash(&mut h),
         PrimaryCtaKind::SoundtrackBrowse { downloaded } => downloaded.hash(&mut h),
         _ => {}
@@ -3346,7 +3352,7 @@ fn draw_inner_observed(
         // fallback may then admit Downloads or Store, but this particular
         // face says "Playing now", not that other action. Stop is separate.
         None => (model.is_soundtrack || !matches!(model.primary_cta,
-            PrimaryCtaKind::Running { can_resume: false }))
+            PrimaryCtaKind::Running { can_resume: false } | PrimaryCtaKind::Exiting { .. }))
             && (scope.is_some_and(|scope| scope.actionable) || fixture),
     } && !gear_owns_input && ui.is_enabled() && (fixture || input.secondary_scope.is_some());
     let binding = scope.zip(input.secondary_scope).map(|(scope, view_scope)| private_ui_id((
@@ -4011,6 +4017,9 @@ fn resolve_primary_cta(model: &GameDetailModel) -> (Option<&'static str>, String
                 Some(frac),
             )
         }
+        PrimaryCtaKind::Exiting { label } => (
+            Some(icons::CLOCK), label.to_uppercase(), SpButtonKind::Neutral, None,
+        ),
         PrimaryCtaKind::CurrentGameMenu => (
             Some(icons::LIST), t!("Current game menu").to_uppercase(), SpButtonKind::Neutral, None,
         ),
@@ -4092,6 +4101,9 @@ fn detail_transfer_copy(model: &GameDetailModel) -> Option<(&str, &str)> {
         // Busy without a denominator has the pair but no gauge. Held or
         // failed downloads retain their real reason without inventing one.
         PrimaryCtaKind::Status { label, icon } if *icon == icons::DOWNLOAD => {
+            // An app-level pending operation without a matching installation
+            // owns a destination only. It is not a second progress/phase label.
+            if label == command { return None; }
             if tail(label) { &label[command.len() + " · ".len()..] } else { label.as_str() }
         }
         _ => return None,
@@ -13246,6 +13258,97 @@ mod tests {
         assert_eq!(frame(&mut bp, &model, Some(later), 0.0, None, false, vec![pointer(false)]).0,
             Some(GameDetailAction::ToggleFavorite));
     }
+
+    #[test]
+    fn w52_detail_unmatched_download_has_one_destination_and_no_phase() {
+        let command = t!("View Downloads");
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.primary_cta = PrimaryCtaKind::Status { label: command.into(), icon: icons::DOWNLOAD };
+        assert_eq!(detail_transfer_copy(&model), None);
+        let (icon, label, _, gauge) = resolve_primary_cta(&model);
+        assert_eq!(icon, Some(icons::DOWNLOAD));
+        assert_eq!(label, command.to_uppercase());
+        assert_eq!(gauge, None);
+    }
+
+    #[test]
+    fn w52_detail_operation_row_retires_old_focus_and_measurements_in_the_full_view() {
+        use super::super::super::screens::synthetic_detail_operation_scope;
+        let app = 42;
+        let other = 43;
+        // Use the same context, focus stack and live row registration for every
+        // transition. New/per-stage contexts would hide stale hits or paint.
+        for scale in [1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let view = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+            let mut bp = BigPicture::default();
+            let download = format!("{} · Downloading 91%", t!("View Downloads"));
+            let verify = format!("{} · Vérification des fichiers de l’installation en cours 13%", t!("View Downloads"));
+            let mut frame = |id: AppId, stage: u8, online: bool, cta: PrimaryCtaKind, actionable: bool,
+                             measured: Option<f32>, focused: Id, press: bool, expect_stop: bool| {
+                let mut model = sample_game_model(DetailTab::Activity);
+                model.app_id = id;
+                model.primary_cta = cta;
+                model.cloud_syncing = stage == 3 && online;
+                model.cloud_requires_attention = model.cloud_syncing || !online;
+                model.cloud_status = if !online { t!("Offline") } else { "" }.into();
+                let key = Id::new(("w52-detail-full-flow", id, online, stage));
+                let play = detail_play_id(id);
+                let stop = detail_stop_id(id);
+                let mut result = None;
+                bp.focus.current = Some(focused);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(view), focused: true, ..Default::default()
+                }, |ui| {
+                    bp.recording_fresh_a = press;
+                    bp.focus.begin(ui, None, press);
+                    let style = DetailPaintStyle::for_frame(ui, scale, Some(false));
+                    let prepared = detail_paint_model(ui, &model, view, style, true, bp.focus.current, false, None);
+                    assert_eq!(prepared.cta.3, measured);
+                    assert!(!prepared.facts.iter().any(|fact| fact.cloud && fact.progress.is_some()));
+                    let (_, actual) = draw_inner(&mut bp, ui, DetailDrawInput {
+                        view, top: 0.0, scale, lb: false, rb: false, start: false, glyph_family: GlyphFamily::SteamDeck,
+                        logo_anchor: None, interface_high_contrast: Some(false),
+                        steam_launcher: true, standard_text_scale: false, steam_art: None,
+                        store_shots: Vec::new(), social: None, share: None, family: None,
+                        primary_scope: Some(synthetic_detail_operation_scope(key, actionable)), secondary_scope: Some(key),
+                    }, &model);
+                    result = actual;
+                    assert_eq!(bp.focus.exists(stop), expect_stop);
+                    assert_eq!(bp.focus.exists(play), actionable);
+                    if !actionable { assert_ne!(bp.focus.current, Some(play)); }
+                    if id == other {
+                        assert!(!bp.focus.exists(detail_play_id(app)) && !bp.focus.exists(detail_stop_id(app)));
+                    }
+                });
+                // A phase presentation never borrows the previous fraction.
+                if let Some((_, expected)) = detail_transfer_copy(&model).and_then(|(_, phase)| phase.rsplit_once(' ')) {
+                    assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == expected)));
+                }
+                out.textures_delta.clear();
+                result
+            };
+            let play = detail_play_id(app);
+            let stop = detail_stop_id(app);
+            assert_eq!(frame(app, 1, true, PrimaryCtaKind::Downloading { progress: 0.91, label: download },
+                true, Some(0.91), play, false, false), None);
+            assert_eq!(frame(app, 2, true, PrimaryCtaKind::Downloading { progress: 0.13, label: verify },
+                true, Some(0.13), play, true, false), None, "old transfer press cannot act on Verify");
+            assert_eq!(frame(app, 3, true, PrimaryCtaKind::Status { label: t!("Syncing Steam Cloud…").into(), icon: icons::CLOUD_CHECK },
+                false, None, play, true, false), None);
+            assert_eq!(frame(app, 4, false, PrimaryCtaKind::Play, true, None, play, true, false), None);
+            assert_eq!(frame(app, 5, true, PrimaryCtaKind::Running { can_resume: true },
+                true, None, stop, false, true), None);
+            assert_eq!(frame(app, 6, true, PrimaryCtaKind::Exiting { label: t!("Exiting game...").into() },
+                false, None, stop, true, false), None, "retired Stop must not turn into another command");
+            assert_eq!(frame(other, 7, false, PrimaryCtaKind::Play, true, None, detail_play_id(other), true, false),
+                None, "first paint after a game change cannot launch");
+        }
+    }
+
 
     #[test]
     fn w34_detail_game_secondary_controls_reveal_before_dispatch() {

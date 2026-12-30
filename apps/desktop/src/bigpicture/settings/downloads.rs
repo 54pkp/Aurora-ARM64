@@ -6,9 +6,9 @@ use crate::bigpicture::steam_skin::SpPalette;
 use crate::builtin::downloads::RegionProbeStatus;
 use crate::builtin::settings::{UpdateDefaultReview, automatic_gate_detail, automatic_gate_label, update_default_detail};
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[path = "../download_rate.rs"]
 mod download_rate;
+use download_rate::{CAP_INPUT_MAX_BYTES, MAX_CAP_KIB, MIN_CAP_KIB, cap_input_is_bounded, cap_milli_per_kib};
 pub(super) mod queue_readout;
 
 pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
@@ -481,41 +481,40 @@ fn shown_download_speed(kib: u32) -> String {
     download_limit_text(kib, client::STANDALONE_ARM)
 }
 
-// The authoritative cap is whole KiB/s. Decimal rates are exact at six
-// fractional digits in both units, derived from that integer rather than
-// from a rounded wire-rate label.
+// The official settings input uses kilo units, not the queue's rounded
+// Mbps/MB/s labels. Every stored KiB/s has an exact value at three decimals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DownloadRateUnit { Megabits, Megabytes }
+enum DownloadRateUnit { Kilobits, Kilobytes }
 
 impl DownloadRateUnit {
     fn for_bits(show_bits: bool) -> Self {
-        if show_bits { Self::Megabits } else { Self::Megabytes }
+        if show_bits { Self::Kilobits } else { Self::Kilobytes }
     }
-    fn micro_per_kib(self) -> u64 {
-        match self { Self::Megabits => 8192, Self::Megabytes => 1024 }
+    fn milli_per_kib(self) -> u64 {
+        cap_milli_per_kib(self == Self::Kilobits)
     }
     fn label(self) -> &'static str {
-        match self { Self::Megabits => "Mbps", Self::Megabytes => "MB/s" }
+        match self { Self::Kilobits => "Kbps", Self::Kilobytes => "KB/s" }
     }
     fn uses_decimal_comma(lang: i18n::Lang) -> bool {
         matches!(lang, i18n::Lang::French | i18n::Lang::Spanish | i18n::Lang::Russian)
     }
     fn decimal(self, kib: u32, lang: i18n::Lang) -> String {
-        let micro = u64::from(kib) * self.micro_per_kib();
-        let whole = micro / 1_000_000;
-        let fraction = micro % 1_000_000;
+        let milli = u64::from(kib) * self.milli_per_kib();
+        let whole = milli / 1_000;
+        let fraction = milli % 1_000;
         if fraction == 0 { return whole.to_string(); }
-        let fraction = format!("{fraction:06}");
+        let fraction = format!("{fraction:03}");
         let radix = if Self::uses_decimal_comma(lang) { ',' } else { '.' };
         format!("{whole}{radix}{}", fraction.trim_end_matches('0'))
     }
     fn display(self, kib: u32, lang: i18n::Lang) -> String {
         format!("{} {}", self.decimal(kib, lang), self.label())
     }
-    // One quantization to the nearest representable whole KiB/s. Reject
-    // the raw decimal if outside the real engine bounds BEFORE rounding.
-    // The editor can show this exact resulting cap before confirmation.
+    // The requested number is a ceiling: once checked against the worker's
+    // real bounds, round down exactly once into whole KiB/s, never above it.
     fn parse(self, text: &str, lang: i18n::Lang) -> Option<u32> {
+        if !cap_input_is_bounded(text) { return None; }
         let comma = Self::uses_decimal_comma(lang);
         let fullwidth = lang == i18n::Lang::SimplifiedChinese;
         let mut whole = 0_u64;
@@ -537,20 +536,22 @@ impl DownloadRateUnit {
                 _ => return None,
             };
             if radix_seen {
-                if fraction_len == 6 { return None; }
+                if fraction_len == 3 { return None; }
                 fraction_len += 1;
                 fraction = fraction * 10 + digit;
             } else {
-                if whole_len == 4 { return None; }
+                if whole_len == 6 { return None; }
                 whole_len += 1;
                 whole = whole * 10 + digit;
             }
         }
         if whole_len == 0 || (radix_seen && fraction_len == 0) { return None; }
-        let micro = whole * 1_000_000 + fraction * 10_u64.pow(6 - fraction_len);
-        let factor = self.micro_per_kib();
-        if !(256 * factor..=100_000 * factor).contains(&micro) { return None; }
-        u32::try_from((micro + factor / 2) / factor).ok()
+        let milli = whole * 1_000 + fraction * 10_u64.pow(3 - fraction_len);
+        let factor = self.milli_per_kib();
+        if !(u64::from(MIN_CAP_KIB) * factor..=u64::from(MAX_CAP_KIB) * factor).contains(&milli) {
+            return None;
+        }
+        u32::try_from(milli / factor).ok()
     }
 }
 
@@ -575,7 +576,7 @@ impl DownloadCapOffer {
     pub(super) fn editable(self) -> bool {
         self.scope.online && self.scope.owner != 0 && self.scope.login_epoch != 0
             && self.scope.preference_origin.is_some()
-            && (256..=100_000).contains(&self.before)
+            && (MIN_CAP_KIB..=MAX_CAP_KIB).contains(&self.before)
     }
 
     pub(super) fn display(self) -> String {
@@ -755,6 +756,17 @@ pub(super) fn draw_cap_editor(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, scree
     let mut confirm = false;
     let mut cancel = false;
     if active && let Some(nav) = nav {
+        // Reject an overlong or multiline paste atomically instead of letting
+        // the generic OSK normalize it into a different, seemingly valid cap.
+        let mut rejected = false;
+        ctx.input_mut(|input| input.events.retain(|event| {
+            if matches!(event, egui::Event::Paste(text) | egui::Event::Text(text)
+                if !cap_input_is_bounded(text))
+            {
+                rejected = true;
+                false
+            } else { true }
+        }));
         let (changed, _) = osk::edit_physical_segment(&mut editor.keyboard, &mut editor.text, ctx, true, false, false, false);
         editor.invalid &= !changed;
         let actions = osk::draw_overlay(&mut editor.keyboard, ui, &f.t, f.s, screen, f.now, t!("Confirm"), nav);
@@ -762,10 +774,17 @@ pub(super) fn draw_cap_editor(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, scree
         cancel = actions.iter().any(|action| matches!(action, osk::OverlayAction::Hide | osk::OverlayAction::Escape));
         if !cancel {
             for action in actions {
-                let result = osk::apply_overlay_action(&mut editor.keyboard, &mut editor.text, action, Some(32), false);
+                let result = osk::apply_overlay_action(&mut editor.keyboard, &mut editor.text, action, Some(CAP_INPUT_MAX_BYTES), false);
                 editor.invalid &= !result.changed;
                 if result.submitted { confirm = true; break; }
             }
+        }
+        if rejected || !cap_input_is_bounded(&editor.text) {
+            editor.text.clear();
+            editor.keyboard.caret = 0;
+            editor.keyboard.selected_all = false;
+            editor.invalid = true;
+            confirm = false;
         }
     } else {
         // No root input receipt on the opening frame. Paint the field but
@@ -774,7 +793,7 @@ pub(super) fn draw_cap_editor(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, scree
     }
     // Overlay layout itself can request a rerun. A discarded pass is
     // never a valid source of an affirmative write.
-    confirm &= !ctx.will_discard();
+    confirm &= !ctx.will_discard() && cap_draft_rect(ui, f.s, screen).is_some();
     if cancel {
         restore_cap_row(bp, ctx, visit, true);
         return;
@@ -797,7 +816,7 @@ pub(super) fn draw_cap_editor(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, scree
                 // was written; Back still discards its whole input batch.
                 editor.invalid = true;
                 f.actions.push(Action::Toast(format!("{}: {}–{}", t!("Invalid value"),
-                    offer.unit.decimal(256, offer.lang), offer.unit.display(100_000, offer.lang))));
+                    offer.unit.decimal(MIN_CAP_KIB, offer.lang), offer.unit.display(MAX_CAP_KIB, offer.lang))));
                 ctx.request_repaint();
             }
             Some(DownloadCapConfirmation::Stale) | None => {
@@ -811,11 +830,14 @@ pub(super) fn draw_cap_editor(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, scree
     bp.settings.download_cap_editor = Some(editor);
 }
 
-fn paint_cap_draft(editor: &mut DownloadCapEditor, ui: &Ui, f: &Frame, screen: Rect, active: bool) {
-    use super::super::osk;
-    let ctx = ui.ctx();
-    let scale = primitives::sanitize_scale(f.s);
-    let keyboard = osk::painted_keyboard_rect(ctx).map(|r| r.intersect(screen)).filter(|r| r.is_positive());
+fn cap_panel_size(available_width: f32, gap: f32, scale: f32) -> Option<(f32, f32)> {
+    let height = (74.0 * scale).min(gap - 8.0);
+    let width = (380.0 * scale).min(available_width - 16.0);
+    (height >= 44.0 && width >= 144.0).then_some((width, height))
+}
+
+fn cap_panel_bounds(screen: Rect, keyboard: Option<Rect>, scale: f32) -> Option<Rect> {
+    let keyboard = keyboard.map(|r| r.intersect(screen)).filter(|r| r.is_positive());
     let (top, bottom) = keyboard.map_or((screen.top(), screen.center().y), |r| {
         if r.top() - screen.top() >= screen.bottom() - r.bottom() {
             (screen.top(), r.top())
@@ -823,10 +845,24 @@ fn paint_cap_draft(editor: &mut DownloadCapEditor, ui: &Ui, f: &Frame, screen: R
             (r.bottom(), screen.bottom())
         }
     });
-    let height = (74.0 * scale).min(bottom - top - 8.0);
-    let width = (380.0 * scale).min(screen.width() - 16.0);
-    if height < 44.0 || width < 144.0 { return; }
+    let (width, height) = cap_panel_size(screen.width(), bottom - top, scale)?;
     let pos = pos2(screen.center().x - width * 0.5, (top + bottom - height) * 0.5);
+    Some(Rect::from_min_size(pos, vec2(width, height)))
+}
+
+fn cap_draft_rect(ui: &Ui, scale: f32, screen: Rect) -> Option<Rect> {
+    cap_panel_bounds(screen, super::super::osk::painted_keyboard_rect(ui.ctx()),
+        primitives::sanitize_scale(scale))
+}
+
+fn paint_cap_draft(editor: &mut DownloadCapEditor, ui: &Ui, f: &Frame, screen: Rect, active: bool) {
+    use super::super::osk;
+    let ctx = ui.ctx();
+    let scale = primitives::sanitize_scale(f.s);
+    let Some(bounds) = cap_draft_rect(ui, f.s, screen) else { return; };
+    let width = bounds.width();
+    let height = bounds.height();
+    let pos = bounds.min;
     egui::Area::new(editor.id.with("draft")).order(egui::Order::Foreground)
         .fixed_pos(pos).show(ctx, |panel| {
             let (rect, _) = panel.allocate_exact_size(vec2(width, height), egui::Sense::hover());
@@ -884,11 +920,11 @@ impl DownloadEdit {
         match self {
             Self::WhilePlaying(old) if current.while_playing == old => current.while_playing = !old,
             Self::LimitEnabled { enabled, kib }
-                if (current.limit_bandwidth, current.limit_kbps) == (enabled, kib) && (256..=100_000).contains(&kib) => current.limit_bandwidth = !enabled,
+                if (current.limit_bandwidth, current.limit_kbps) == (enabled, kib) && (MIN_CAP_KIB..=MAX_CAP_KIB).contains(&kib) => current.limit_bandwidth = !enabled,
             Self::Limit { before, after, show_bits }
                 if current.limit_bandwidth && current.limit_kbps == before && before != after
                     && current.show_bits == show_bits
-                    && (256..=100_000).contains(&after) => current.limit_kbps = after,
+                    && (MIN_CAP_KIB..=MAX_CAP_KIB).contains(&after) => current.limit_kbps = after,
             Self::ScheduleEnabled { enabled, from, to }
                 if (current.schedule, current.schedule_from, current.schedule_to) == (enabled, from, to)
                     && from < 24 && to < 24 => current.schedule = !enabled,
@@ -1175,19 +1211,19 @@ mod extension_availability_tests {
     fn w52_download_cap_unit_preserves_every_representable_native_rate() {
         let en = i18n::Lang::English;
         for kib in 256..=100_000 {
-            for unit in [DownloadRateUnit::Megabits, DownloadRateUnit::Megabytes] {
+            for unit in [DownloadRateUnit::Kilobits, DownloadRateUnit::Kilobytes] {
                 assert_eq!(unit.parse(&unit.decimal(kib, en), en), Some(kib));
             }
         }
-        assert_eq!(shown_download_cap(712, true, true, en), "5.832704 Mbps");
-        assert_eq!(shown_download_cap(712, false, true, en), "0.729088 MB/s");
-        assert_eq!(DownloadRateUnit::Megabytes.parse("1.001", en), Some(978));
-        for invalid in ["", " ", ".5", "1.", "-1", "+1", "NaN", "1e3", "1,2", "1.0000001",
-            "0.262143", "102.400001"] {
-            assert_eq!(DownloadRateUnit::Megabytes.parse(invalid, en), None, "{invalid}");
+        assert_eq!(shown_download_cap(712, true, true, en), "5832.704 Kbps");
+        assert_eq!(shown_download_cap(712, false, true, en), "729.088 KB/s");
+        assert_eq!(DownloadRateUnit::Kilobytes.parse("1001", en), Some(977));
+        for invalid in ["", " ", ".5", "1.", "-1", "+1", "NaN", "1e3", "1,2", "1000.0001",
+            "262.143", "102400.001"] {
+            assert_eq!(DownloadRateUnit::Kilobytes.parse(invalid, en), None, "{invalid}");
         }
-        for invalid in ["2.097151", "819.200001"] {
-            assert_eq!(DownloadRateUnit::Megabits.parse(invalid, en), None, "{invalid}");
+        for invalid in ["2097.151", "819200.001"] {
+            assert_eq!(DownloadRateUnit::Kilobits.parse(invalid, en), None, "{invalid}");
         }
     }
 
@@ -1237,9 +1273,9 @@ mod extension_availability_tests {
         };
         let offer = cap_offer_for(&old);
         assert!(offer.editable());
-        assert_eq!(offer.display(), "0.512 MB/s");
+        assert_eq!(offer.display(), "512 KB/s");
         let mut writes = 0;
-        let result = offer.confirm("0.729088", old.clone(), |next| {
+        let result = offer.confirm("729.088", old.clone(), |next| {
             writes += 1;
             assert_eq!(next.limit_kbps, 712);
             assert_eq!(next.region, "42");
@@ -1247,22 +1283,22 @@ mod extension_availability_tests {
             DownloadSettings { limit_kbps: 713, ..next }
         });
         assert_eq!(writes, 1);
-        assert_eq!(result, DownloadCapConfirmation::Readback("0.730112 MB/s".into()));
+        assert_eq!(result, DownloadCapConfirmation::Readback("730.112 KB/s".into()));
 
         let actual = DownloadSettings { limit_kbps: 712, ..old };
-        assert_eq!(offer.confirm("0.729088", actual.clone(), |_| panic!("old offer wrote again")),
+        assert_eq!(offer.confirm("729.088", actual.clone(), |_| panic!("old offer wrote again")),
             DownloadCapConfirmation::Stale);
         let fresh = cap_offer_for(&actual);
-        assert_eq!(fresh.display(), "0.729088 MB/s");
-        assert_eq!(fresh.confirm("0.729088", actual, |_| panic!("unchanged input wrote")),
-            DownloadCapConfirmation::Readback("0.729088 MB/s".into()));
+        assert_eq!(fresh.display(), "729.088 KB/s");
+        assert_eq!(fresh.confirm("729.088", actual, |_| panic!("unchanged input wrote")),
+            DownloadCapConfirmation::Readback("729.088 KB/s".into()));
     }
 
     #[test]
     fn w52_cap_rejects_invalid_or_obsolete_numeric_drafts() {
         let old = DownloadSettings { limit_bandwidth: true, limit_kbps: 712, show_bits: false, ..Default::default() };
         let offer = cap_offer_for(&old);
-        for text in ["", " ", "-1", "NaN", "1e3", "0.262143", "102.400001"] {
+        for text in ["", " ", "-1", "NaN", "1e3", "262.143", "102400.001"] {
             assert_eq!(offer.confirm(text, old.clone(), |_| panic!("invalid cap wrote")),
                 DownloadCapConfirmation::Invalid, "{text}");
         }
@@ -1270,9 +1306,9 @@ mod extension_availability_tests {
         assert_eq!(offer.confirm("1.25", bits.clone(), |_| panic!("old unit wrote")),
             DownloadCapConfirmation::Stale);
         let new_offer = cap_offer_for(&bits);
-        assert_eq!(new_offer.display(), "5.832704 Mbps");
-        assert_eq!(new_offer.confirm("5.832704", bits, |_| panic!("changing unit rewrote rate")),
-            DownloadCapConfirmation::Readback("5.832704 Mbps".into()));
+        assert_eq!(new_offer.display(), "5832.704 Kbps");
+        assert_eq!(new_offer.confirm("5832.704", bits, |_| panic!("changing unit rewrote rate")),
+            DownloadCapConfirmation::Readback("5832.704 Kbps".into()));
         let returned = offer.scope.with_preference_origin(None)
             .with_preference_origin(offer.scope.preference_origin);
         assert!(!offer.scope.accepts_policy_origin(returned), "a vanished provider cannot rearm the old session");
@@ -1281,37 +1317,72 @@ mod extension_availability_tests {
     #[test]
     fn w52_cap_localizes_decimal_without_accepting_grouping_or_changing_units() {
         use i18n::Lang::{English, French, Russian, SimplifiedChinese, Spanish};
-        let mbytes = DownloadRateUnit::Megabytes;
+        let kbytes = DownloadRateUnit::Kilobytes;
         for lang in [French, Spanish, Russian] {
-            assert_eq!(mbytes.decimal(712, lang), "0,729088");
-            assert_eq!(mbytes.parse("0,729088", lang), Some(712));
-            assert_eq!(mbytes.parse("0.729088", lang), Some(712));
-            assert_eq!(mbytes.parse("0,262144", lang), Some(256));
-            assert_eq!(mbytes.parse("102,4", lang), Some(100_000));
-            for bad in ["0,262143", "102,400001", "1,2.3", "1,2,3", "1 024", "1\u{202f}024,3",
-                "1\u{a0}024,3", "1,", "0,0000001", "+1,2", "1e0", "1,2 MB/s"]
+            assert_eq!(kbytes.decimal(712, lang), "729,088");
+            assert_eq!(kbytes.parse("729,088", lang), Some(712));
+            assert_eq!(kbytes.parse("729.088", lang), Some(712));
+            assert_eq!(kbytes.parse("262,144", lang), Some(256));
+            assert_eq!(kbytes.parse("102400", lang), Some(100_000));
+            for bad in ["262,143", "102400,001", "1,2.3", "1,2,3", "1 024", "1\u{202f}024,3",
+                "1\u{a0}024,3", "1,", "1000,0001", "+1,2", "1e0", "1,2 KB/s"]
             {
-                assert_eq!(mbytes.parse(bad, lang), None, "{bad}");
+                assert_eq!(kbytes.parse(bad, lang), None, "{bad}");
             }
         }
-        assert_eq!(mbytes.parse("0,729088", English), None);
-        assert_eq!(mbytes.parse("0,729088", SimplifiedChinese), None);
-        let fullwidth = "\u{ff10}\u{ff0e}\u{ff17}\u{ff12}\u{ff19}\u{ff10}\u{ff18}\u{ff18}";
-        assert_eq!(mbytes.parse(fullwidth, SimplifiedChinese), Some(712));
-        assert_eq!(mbytes.parse(fullwidth, English), None);
-        assert_eq!(mbytes.parse("\u{ff11}\u{ff0e}.5", SimplifiedChinese), None);
+        assert_eq!(kbytes.parse("729,088", English), None);
+        assert_eq!(kbytes.parse("729,088", SimplifiedChinese), None);
+        let fullwidth = "\u{ff17}\u{ff12}\u{ff19}\u{ff0e}\u{ff10}\u{ff18}\u{ff18}";
+        assert_eq!(kbytes.parse(fullwidth, SimplifiedChinese), Some(712));
+        assert_eq!(kbytes.parse(fullwidth, English), None);
+        assert_eq!(kbytes.parse("\u{ff11}\u{ff0e}.5", SimplifiedChinese), None);
         let old = DownloadSettings {
             limit_bandwidth: true, limit_kbps: 500, show_bits: true, ..Default::default()
         };
         let offer = DownloadCapOffer { lang: French, ..cap_offer_for(&old) };
-        assert_eq!(offer.display(), "4,096 Mbps");
-        assert_eq!(offer.confirm("5,832.704", old.clone(), |_| panic!("invalid draft wrote")),
+        assert_eq!(offer.display(), "4096 Kbps");
+        assert_eq!(offer.confirm("5832,7.04", old.clone(), |_| panic!("invalid draft wrote")),
             DownloadCapConfirmation::Invalid);
-        assert_eq!(offer.confirm("5,832704", old, |after| {
+        assert_eq!(offer.confirm("5832,704", old, |after| {
             assert_eq!(after.limit_kbps, 712);
             assert!(after.show_bits);
             after
-        }), DownloadCapConfirmation::Readback("5,832704 Mbps".into()));
+        }), DownloadCapConfirmation::Readback("5832,704 Kbps".into()));
+    }
+
+    #[test]
+    fn w52_cap_real_ceiling_restores_exact_kib_after_unlimited_and_unit_switch() {
+        let en = i18n::Lang::English;
+        let bytes = DownloadRateUnit::Kilobytes;
+        let bits = DownloadRateUnit::Kilobits;
+        assert_eq!(bytes.parse("262.144", en), Some(256));
+        assert_eq!(bits.parse("2097.152", en), Some(256));
+        assert_eq!(bytes.parse("1001", en), Some(977)); // 1,000,448 B/s, not 1,001,472
+        assert_eq!(bits.parse("8008", en), Some(977));
+        assert_eq!(bytes.parse("102400", en), Some(MAX_CAP_KIB));
+        assert_eq!(bits.parse("819200", en), Some(MAX_CAP_KIB));
+        assert_eq!(bytes.parse("729.088\r\n900", en), None);
+        assert_eq!(bytes.parse(&format!("{}729.088", " ".repeat(4096)), en), None);
+
+        let mut settings = DownloadSettings { limit_bandwidth: true, limit_kbps: 977,
+            show_bits: false, ..Default::default() };
+        assert!(DownloadEdit::LimitEnabled { enabled: true, kib: 977 }.apply(&mut settings));
+        assert!(!settings.limit_bandwidth);
+        assert!(DownloadEdit::ShowBits(false).apply(&mut settings));
+        assert_eq!(settings.limit_kbps, 977);
+        assert!(DownloadEdit::LimitEnabled { enabled: false, kib: 977 }.apply(&mut settings));
+        assert_eq!(cap_offer_for(&settings).display(), "8003.584 Kbps");
+    }
+
+    #[test]
+    fn w52_cap_draft_150pct_keeps_narrow_field_clear_of_keyboard() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 240.0));
+        let keyboard = Rect::from_min_max(pos2(0.0, 90.0), screen.max);
+        let field = cap_panel_bounds(screen, Some(keyboard), 1.5).expect("narrow numeric panel");
+        assert!(screen.contains_rect(field));
+        assert_eq!(field.width(), 304.0);
+        assert!(field.height() >= 44.0 && field.bottom() < keyboard.top());
+        assert!(cap_panel_bounds(screen, Some(screen), 1.5).is_none());
     }
 
     #[test]

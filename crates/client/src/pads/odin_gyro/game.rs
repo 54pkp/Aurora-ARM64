@@ -36,6 +36,9 @@ struct Arm {
     // A new compositor grant may renew focus, never follow a replacement
     // process, surface or seat with the old selection.
     target: Option<(String, u32, u32)>,
+    // Packet-source revision only: explicit bias transitions cannot reuse
+    // the old packet even when Start/Cancel returns to the same numeric bias.
+    source_revision: u64,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     bias: GameBias,
 }
@@ -242,6 +245,9 @@ fn supported_activation(c: GyroConfig) -> bool {
 /// non-reused connection generation before constructing it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OwnedAnalogTicket {
+    // An actual same-source match cannot be assembled from public numeric IDs.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    reader_match: Option<super::target_identity::ReaderMatch>,
     pub launch: (u64, u64, u32, u64),
     pub reader_generation: u64,
     /// Generation of the actual existing pad in the game-side input reader.
@@ -256,6 +262,47 @@ pub struct OwnedAnalogTicket {
 }
 
 impl OwnedAnalogTicket {
+    /// For a *future* already-authorized native game consumer: join the real
+    /// managed Reader with the independently held DeckProof, not a second
+    /// pad or a compositor display receipt. This matches source only. The
+    /// caller still needs its independently authenticated live game, focus,
+    /// arm and consumption boundary. Today no such native consumer calls it;
+    /// in particular the managed fallback excludes the SDL Deck path.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::pads) fn bind_current_source(
+        launch: Key, reader_generation: u64, consumer_generation: u64, arm_generation: u64,
+        compositor_instance: String, foreground_epoch: u32, surface: u32, seat: u32,
+        proof: &pads::deck_uhid_identity::DeckProof, now: Instant,
+    ) -> Option<Self> {
+        if !odin_gyro_game_available(reader_generation, launch) || pads::inspection::active() { return None; }
+        let (binding, target, pad_generation, owner_expires, witness) = proof.current_binding(now)?;
+        let (source, expires) = super::managed::current_source(reader_generation, now)?;
+        let reader_match = source.match_consumer(reader_generation, binding, target,
+            pad_generation, witness, now, expires.min(owner_expires))?;
+        let ticket = Self {
+            reader_match: Some(reader_match), launch, reader_generation,
+            pad_generation: u64::from(pad_generation), consumer_generation, arm_generation,
+            compositor_instance, foreground_epoch, surface, seat,
+        };
+        ticket.complete().then_some(ticket)
+    }
+
+    fn source_current(&self, now: Instant) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let Some(matched) = self.reader_match.as_ref() else { return false; };
+            if u64::from(matched.pad_generation) != self.pad_generation
+                || !odin_gyro_game_available(self.reader_generation, self.launch) || pads::inspection::active() {
+                return false;
+            }
+            super::managed::current_source(self.reader_generation, now).is_some_and(|(current, _)|
+                matched.current(&current, self.reader_generation, now))
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { let _ = now; false }
+    }
+
     fn complete(&self) -> bool {
         let (owner, login, app, launch) = self.launch;
         owner != 0 && login != 0 && app != 0 && launch != 0
@@ -301,6 +348,12 @@ pub struct OwnedAnalogPhysicalFrame<'a> {
 /// Windows-only XInput shared mapping into this boundary.
 pub struct OwnedAnalogConsumer {
     ticket: OwnedAnalogTicket,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    source_arm: Option<(u64,u64,u64)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    source_deadline: Option<Instant>,
+    #[cfg(test)]
+    fixture: bool,
     aim: pads::gyro::AimStream,
     retired: bool,
     manual: bool,
@@ -320,6 +373,22 @@ impl OwnedAnalogConsumer {
     pub fn new(
         ticket: OwnedAnalogTicket, config: GyroConfig, bias: pads::gyro::GyroBias, now: Instant,
     ) -> Option<Self> {
+        if !ticket.source_current(now) { return None; }
+        Self::new_inner(ticket, config, bias, now)
+    }
+
+    // Only the unit tests can exercise the existing pure receiver without an
+    // actual native producer/consumer match. Production cannot opt into it.
+    #[cfg(test)]
+    fn new_fixture(ticket: OwnedAnalogTicket, config: GyroConfig, bias: pads::gyro::GyroBias,
+        now: Instant) -> Option<Self> {
+        let mut consumer = Self::new_inner(ticket, config, bias, now)?;
+        consumer.fixture = true;
+        Some(consumer)
+    }
+
+    fn new_inner(ticket: OwnedAnalogTicket, config: GyroConfig, bias: pads::gyro::GyroBias,
+        now: Instant) -> Option<Self> {
         if !ticket.complete() || config.behavior != GyroBehavior::AsRightStick
             || !supported_activation(config)
             || !bias.offset_deg_s.iter().all(|axis| axis.is_finite())
@@ -331,7 +400,14 @@ impl OwnedAnalogConsumer {
         aim.configure(ticket.launch.2, Some(config), bias);
         aim.retire_scope();
         Some(Self {
-            ticket, aim, retired: false, manual: false, last_poll: now, after: now,
+            ticket,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            source_arm: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            source_deadline: None,
+            #[cfg(test)]
+            fixture: false,
+            aim, retired: false, manual: false, last_poll: now, after: now,
             last_report: None, projected: None,
         })
     }
@@ -355,7 +431,77 @@ impl OwnedAnalogConsumer {
     /// cached at the producer. Missing physical read isn't a centered stick:
     /// return None and permanently retire this contribution. The caller must
     /// still apply its ordinary disconnect semantics.
+    pub fn consume_native_read(
+        &mut self, current: Option<&OwnedAnalogTicket>,
+        physical: Option<OwnedAnalogPhysicalFrame<'_>>,
+    ) -> Option<[i16; 2]> {
+        let now = Instant::now();
+        let Some(frame) = physical.filter(|p| now.checked_duration_since(p.observed_at)
+            .is_some_and(|age| age < Self::MAX_AGE)) else { self.revoke(); return None; };
+        let original = frame.axes;
+        let observed_at = frame.observed_at;
+        if !super::analog_consumer::may_take(self.retired, self.last_poll, now) {
+            self.revoke();
+            return Some(original);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let value = current.filter(|t| *t == &self.ticket && frame.ticket == *t).and_then(|ticket| {
+            let matched = ticket.reader_match.as_ref()?;
+            let (reader, _) = super::managed::current_source(ticket.reader_generation, now)?;
+            with_current_same_report_scope(ticket, |scope, at| {
+                if !matched.current(&reader, ticket.reader_generation, at)
+                    || !super::analog_consumer::same_source_arm(&mut self.source_arm,
+                        scope.reader_generation, scope.source_grant_epoch, scope.source_revision) {
+                    return None;
+                }
+                let packet = matched.take_same_game_report(&reader, scope, at);
+                // The producer's raw stick bytes must never stand in for this
+                // game's actual calibrated physical read or its manual mapping.
+                let report = if let Some(p) = packet {
+                    if !p.fields.motion_changed || p.received_at > observed_at {
+                        self.source_deadline = None;
+                        self.clear_at(at);
+                        None
+                    } else {
+                        self.source_deadline = Some(p.expires);
+                        Some(OwnedAnalogReport { ticket, sequence: p.delivery_sequence, host_event_ns: p.host_event_ns,
+                            received_at: p.received_at, raw_degrees_per_second: p.fields.raw_degrees_per_second,
+                            trigger: p.fields.trigger })
+                    }
+                } else {
+                    if self.source_deadline.is_none_or(|end| at >= end) { self.clear_at(at); }
+                    None
+                };
+                let projected = self.reduce_frame(Some(ticket), Some(frame), report, at)?;
+                let after = Instant::now();
+                if !matched.current(&reader, ticket.reader_generation, after) { return None; }
+                Some(if self.source_deadline.is_some_and(|end| after < end) { projected } else { original })
+            })
+        });
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let value = { let _ = current; None };
+        // The native reader/foreground must still be live after the reduction.
+        // Failure revokes only this consumer, never the ordinary gamepad.
+        if value.is_none() { self.revoke(); }
+        let final_read = super::analog_consumer::finish_read(original, observed_at, Instant::now(), Self::MAX_AGE, value);
+        if final_read.is_none() { self.revoke(); }
+        final_read
+    }
+
+    /// Compatibility entry. A production caller cannot introduce arbitrary
+    /// rates, relabel a packet, supply a made-up observation time or bypass
+    /// the live native read. Only the test-only fixture may inject input.
     pub fn consume_frame(
+        &mut self, current: Option<&OwnedAnalogTicket>, physical: Option<OwnedAnalogPhysicalFrame<'_>>,
+        report: Option<OwnedAnalogReport<'_>>, now: Instant,
+    ) -> Option<[i16; 2]> {
+        #[cfg(test)]
+        if self.fixture { return self.reduce_frame(current,physical,report,now); }
+        let _ = (report, now);
+        self.consume_native_read(current, physical)
+    }
+
+    fn reduce_frame(
         &mut self,
         current: Option<&OwnedAnalogTicket>,
         physical: Option<OwnedAnalogPhysicalFrame<'_>>,
@@ -368,8 +514,14 @@ impl OwnedAnalogConsumer {
             self.revoke();
             return None;
         };
+        // A renewed current consumer ticket may have fresh independently
+        // observed deadlines but must retain the exact source identity. Both
+        // reader replacement/retirement and an expired consumer proof revoke.
+        let source_current = current.is_some_and(|ticket| ticket.source_current(now));
+        #[cfg(test)]
+        let source_current = self.fixture || source_current;
         if self.retired || now < self.last_poll || current != Some(&self.ticket)
-            || physical.ticket != &self.ticket
+            || !source_current || physical.ticket != &self.ticket
         {
             self.revoke();
             return Some(physical.axes);
@@ -452,6 +604,7 @@ mod owned_analog_tests {
 
     fn ticket() -> OwnedAnalogTicket {
         OwnedAnalogTicket {
+            reader_match: None,
             launch: (1, 2, 3, 4), reader_generation: 7, pad_generation: 6, consumer_generation: 8,
             arm_generation: 12,
             compositor_instance: "fixture".into(), foreground_epoch: 9, surface: 10, seat: 11,
@@ -496,7 +649,7 @@ mod owned_analog_tests {
         let base = Instant::now();
         let cfg = config();
         let bias = pads::gyro::GyroBias { calibrated: true, offset_deg_s: [0., -10., 0.] };
-        let mut c = OwnedAnalogConsumer::new(t.clone(), cfg, bias, base).unwrap();
+        let mut c = OwnedAnalogConsumer::new_fixture(t.clone(), cfg, bias, base).unwrap();
         assert_eq!(frame(&mut c, &t, base, 1, [0, 0], true), [0, 0]);
         let got = frame(&mut c, &t, base, 2, [0, 0], true);
         let pads::gyro::GyroOutput::RightStick { x, y } = pads::gyro::GyroProcessor::with_bias(cfg, bias, true)
@@ -527,7 +680,7 @@ mod owned_analog_tests {
     fn w52_owned_analog_receiver_rejects_stale_replacement_and_missing_physical_read() {
         let t = ticket();
         let base = Instant::now();
-        let new = || OwnedAnalogConsumer::new(t.clone(), config(), Default::default(), base).unwrap();
+        let new = || OwnedAnalogConsumer::new_fixture(t.clone(), config(), Default::default(), base).unwrap();
         let mut variants = Vec::new();
         for (i, launch) in [(0, (9, 2, 3, 4)), (1, (1, 9, 3, 4)),
             (2, (1, 2, 9, 4)), (3, (1, 2, 3, 9))] {
@@ -592,7 +745,7 @@ mod owned_analog_tests {
     fn w52_owned_analog_receiver_rejects_pregrant_replay_and_bad_packets() {
         let t = ticket();
         let base = Instant::now();
-        let mut c = OwnedAnalogConsumer::new(t.clone(), config(), Default::default(), base).unwrap();
+        let mut c = OwnedAnalogConsumer::new_fixture(t.clone(), config(), Default::default(), base).unwrap();
         let old_base = base - Duration::from_millis(1);
         assert_eq!(c.consume_frame(Some(&t), axes(&t, base, [0, 0]), Some(report(&t, old_base, 1, true)), base),
             Some([0, 0])); // pregrant boundary
@@ -619,7 +772,7 @@ mod owned_analog_tests {
             base + Duration::from_millis(11)), Some([0, 0]));
         assert_eq!(frame(&mut c, &t, base, 12, [0, 0], true), [0, 0]);
         assert_eq!(frame(&mut c, &t, base, 13, [0, 0], true), got);
-        let mut c = OwnedAnalogConsumer::new(t.clone(), config(), Default::default(), base).unwrap();
+        let mut c = OwnedAnalogConsumer::new_fixture(t.clone(), config(), Default::default(), base).unwrap();
         assert_eq!(frame(&mut c, &t, base, 1, [0, 0], true), [0, 0]);
         // A gap while still waiting for the first output must also re-anchor.
         assert_eq!(frame(&mut c, &t, base, 21, [0, 0], true), [0, 0]);
@@ -631,20 +784,27 @@ mod owned_analog_tests {
     }
 
     #[test]
+    fn w52_owned_analog_production_constructor_requires_real_source_not_numeric_ticket() {
+        let t = ticket(); // Every numeric field is nonzero but no native match.
+        assert!(t.complete());
+        assert!(OwnedAnalogConsumer::new(t, config(), Default::default(), Instant::now()).is_none());
+    }
+
+    #[test]
     fn w52_owned_analog_receiver_has_no_relative_or_unproven_activation_fallback() {
         let t = ticket();
         let base = Instant::now();
         for behavior in [GyroBehavior::AsMouse, GyroBehavior::AsLeftStick, GyroBehavior::AsDpad, GyroBehavior::Off] {
-            assert!(OwnedAnalogConsumer::new(t.clone(), GyroConfig { behavior, ..config() },
+            assert!(OwnedAnalogConsumer::new_fixture(t.clone(), GyroConfig { behavior, ..config() },
                 Default::default(), base).is_none());
         }
         for activation in [GyroActivation::StickTouch, GyroActivation::BackPaddle] {
-            assert!(OwnedAnalogConsumer::new(t.clone(), GyroConfig { activation, ..config() },
+            assert!(OwnedAnalogConsumer::new_fixture(t.clone(), GyroConfig { activation, ..config() },
                 Default::default(), base).is_none());
         }
         let mut incomplete = t.clone();
         incomplete.consumer_generation = 0;
-        assert!(OwnedAnalogConsumer::new(incomplete, config(), Default::default(), base).is_none());
+        assert!(OwnedAnalogConsumer::new_fixture(incomplete, config(), Default::default(), base).is_none());
         assert_eq!(managed_output_capability(true, true), pads::GyroOutputCapability::RelativeOnly);
         assert!(!supported(config()));
     }
@@ -744,7 +904,7 @@ fn w52_game_tuning_cannot_replace_or_extend_the_exact_pending_arm() {
     let key = (1, 2, 3, 4);
     let mut arm = Arm {
         selection: Selection { key, generation: 5, config: cfg },
-        live: None, target: None, bias: GameBias::default(),
+        live: None, target: None, source_revision: 1, bias: GameBias::default(),
     };
     assert_eq!(arm_tune(Some(&arm), 5, key, next), ArmTune::Replace);
     assert_eq!(arm.bias.control(BiasAction::Start, None, now), BiasState::Waiting);
@@ -791,6 +951,7 @@ pub fn odin_gyro_game_enable(generation: u64, key: Key, config: GyroConfig) -> b
         },
         live: None,
         target: None,
+        source_revision: 1,
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         bias: GameBias::default(),
     });
@@ -825,6 +986,7 @@ pub fn odin_gyro_game_calibration(
             || pads::inspection::active()
         {
             arm.bias = GameBias::Idle;
+            arm.source_revision = if arm.source_revision != 0 { arm.source_revision.checked_add(1).unwrap_or(0) } else { 0 };
             out.cancel_pending_relative();
             return None;
         }
@@ -832,6 +994,9 @@ pub fn odin_gyro_game_calibration(
         let epoch = live_target_epoch(arm, &out, now);
         let before = arm.bias.state();
         let state = arm.bias.control(action, epoch, now);
+        if before != state || matches!(action, BiasAction::Cancel | BiasAction::Clear) {
+            arm.source_revision = if arm.source_revision != 0 { arm.source_revision.checked_add(1).unwrap_or(0) } else { 0 };
+        }
         if before != state {
             // Expiry/foreground loss seen during Inspect is fail-closed too;
             // it never starts or renews sampling.
@@ -864,6 +1029,38 @@ fn live_target_epoch(arm: &Arm, out: &pads::GyroOutputState, now: Instant) -> Op
         && t.relative.is_some() && arm.target.is_some()
         && arm.live.as_ref().is_some_and(|live| live()))
         .then_some(t.epoch)
+}
+
+/// Source readout is valid only while the *actual* current game drain's
+/// original grant and arm still exist. This is not an analog permission or
+/// a new foreground ticket. Try-lock so a competing reader fails closed.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn with_current_same_report_scope<T>(
+    ticket: &OwnedAnalogTicket,
+    take: impl FnOnce(super::target_identity::GameReportScope, Instant) -> Option<T>,
+) -> Option<T> {
+    // The independently bound native consumer owns the analog arm. The
+    // source arm below only qualifies packet data; it never grants output.
+    let guard = ARMED.try_lock().ok()?;
+    let out = output().try_lock().ok()?;
+    let arm = guard.as_ref()?;
+    let target = arm.target.as_ref()?;
+    if !arm.selection.matches(ticket.reader_generation, ticket.launch)
+        || target.0.as_str() != ticket.compositor_instance || target.1 != ticket.surface || target.2 != ticket.seat
+        || !supported(arm.selection.config) || arm.source_revision == 0 || arm.bias.sampling() {
+        return None;
+    }
+    super::analog_consumer::on_same_grant(|| {
+        if pads::inspection::active() || !odin_gyro_game_available(ticket.reader_generation, ticket.launch) {
+            return None;
+        }
+        live_target_epoch(arm, &out, Instant::now())
+    }, |epoch| {
+        let scope = super::target_identity::GameReportScope { launch: ticket.launch,
+            reader_generation: ticket.reader_generation, source_grant_epoch: epoch,
+            source_revision: arm.source_revision, config: arm.selection.config };
+        take(scope, Instant::now())
+    })
 }
 
 pub fn odin_gyro_game_disable() {
@@ -966,6 +1163,7 @@ pub(super) fn roster(generation: Option<u64>, has_gravity: bool) -> bool {
                 && !matches!(arm.bias.state(), BiasState::Idle)
             {
                 arm.bias = GameBias::Idle;
+                arm.source_revision = if arm.source_revision != 0 { arm.source_revision.checked_add(1).unwrap_or(0) } else { 0 };
                 if let Ok(mut out) = output().lock() { out.cancel_pending_relative(); }
             }
             return true;
@@ -993,6 +1191,8 @@ pub(super) mod motion {
     use super::*;
     use crate::pads::gyro::{AimStream, MotionClock, TimedRate};
     use crate::pads::odin_gyro::evidence::{HostEvents, Reports};
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    use crate::pads::odin_gyro::target_identity::{GameReportScope, ReaderSource};
     use std::time::Duration;
 
     #[derive(Default)]
@@ -1116,9 +1316,11 @@ pub(super) mod motion {
             generation: u64,
             has_gravity: bool,
             file: &mut std::fs::File,
+            source: Option<&Arc<ReaderSource>>, owner_expires: Instant,
             current: impl Fn() -> bool,
         ) -> Option<Option<(super::super::OdinGyroStatus, Instant)>> {
             use std::os::fd::AsRawFd;
+            self.events.discard_same_report();
             let mut guard = ARMED.lock().ok()?;
             let mut out = output().lock().ok()?;
             let Some(arm) = guard.as_mut().filter(|a| a.selection.generation == generation) else {
@@ -1185,6 +1387,7 @@ pub(super) mod motion {
                 &mut self.events, &mut self.reports, generation, ready, ns, now,
             ) { return None; }
             let sample = self.events.take(generation, now);
+            let same_report = self.events.take_same_report(generation, now);
             let trigger = self.reports.game_trigger.take();
 
             if !valid() || live_target_epoch(arm, &out, Instant::now()) != Some(epoch) {
@@ -1209,11 +1412,28 @@ pub(super) mod motion {
             self.consume(s, &mut out, now, trigger, sample);
             // Relative input's existing ACK and same-target checks still own
             // all writes. A failed output fence also revokes the game bias.
-            if !valid() || live_target_epoch(arm, &out, Instant::now()) != Some(epoch) {
+            // Reuse that very same final observation for the data source;
+            // never perform an extra native validity/sysfs query per report.
+            let source_live = valid();
+            let publish_at = Instant::now();
+            if !source_live || live_target_epoch(arm, &out, publish_at) != Some(epoch) {
                 arm.bias = GameBias::Idle;
                 out.clear();
                 *self = Self::default();
                 return Some(None);
+            }
+            // Actual same-report source publication. The existing relative
+            // path above is unchanged and remains the only granted output.
+            // The source packet cannot outlive the original game/reader
+            // lease, and is cleared at every Reader poll including quiet,
+            // activity test, loss of focus, bias change or invalid drain.
+            if let (Some(source), Some(report)) = (source, same_report)
+                && let Some(target) = out.target.as_ref()
+            {
+                source.publish_game_report(GameReportScope {
+                    launch: s.key, reader_generation: generation, source_grant_epoch: epoch,
+                    config: s.config, source_revision: arm.source_revision,
+                }, report, owner_expires.min(target.expires), publish_at);
             }
             Some(Some(status))
         }

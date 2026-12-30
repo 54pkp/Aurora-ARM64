@@ -71,6 +71,8 @@ struct Reader {
     scale: f32,
     last_focus: Option<Id>,
     first_draw: bool,
+    resume_pending: bool,
+    editor_scroll: Option<(Scroller, f32)>,
     stage: Stage,
     rows: Vec<FriendThreadComment>,
     cursor: Option<FriendThreadCursor>,
@@ -80,6 +82,38 @@ struct Reader {
     actions: Actions,
 }
 
+// Small, in-memory, visit-local cache. Store only committed local text,
+// scalar selection and numeric scroll positions, never a grant or gesture.
+#[derive(Clone)]
+struct ParkedReply {
+    origin: Origin, text: String, cursor: Option<crate::bigpicture::osk::ActivityCursor>,
+    pos: f32, target: f32, scale: f32,
+}
+
+impl Origin {
+    fn same_thread(self, other: Self) -> bool {
+        self.nav == other.nav && self.target == other.target
+            && self.login == other.login && self.snapshot == other.snapshot
+    }
+}
+fn parked_key(ctx: &Context) -> Id { Id::unique(("detail-local-reply-bookmarks",ctx.viewport_id())) }
+fn take_parked(ctx: &Context, origin: Origin) -> Option<ParkedReply> {
+    let key=parked_key(ctx);
+    ctx.data_mut(|d| {
+        let list=d.get_temp_mut_or_default::<Vec<ParkedReply>>(key);
+        let i=list.iter().position(|p| p.origin.same_thread(origin))?;
+        Some(list.remove(i))
+    })
+}
+fn put_parked(ctx: &Context, parked: ParkedReply) {
+    let key=parked_key(ctx);
+    ctx.data_mut(|d| {
+        let list=d.get_temp_mut_or_default::<Vec<ParkedReply>>(key);
+        list.retain(|p| !p.origin.same_thread(parked.origin));
+        if list.len() >= 8 { list.remove(0); }
+        list.push(parked);
+    });
+}
 type Stored = Arc<Mutex<Reader>>;
 fn key(ctx: &Context) -> Id { Id::unique(("detail-friend-thread-visit", ctx.viewport_id())) }
 fn back_key(ctx: &Context) -> Id { Id::unique(("detail-friend-thread-back-fence", ctx.viewport_id())) }
@@ -165,6 +199,7 @@ pub(super) fn open(bp: &mut BigPicture, ui: &Ui, f: &Frame, nav: DetailNavScope,
     let key = key(ctx);
     ctx.data_mut(|d| d.insert_temp(key, Arc::new(Mutex::new(Reader {
         origin, visit, parent_scroll, parent_key, scale: f.s, last_focus: None, first_draw: true,
+        resume_pending: true, editor_scroll: None,
         stage: Stage::Initial, rows: Vec::new(), cursor: None, pending: None,
         access: None, revision: 0, actions: Actions::default(),
     }))));
@@ -268,6 +303,7 @@ impl Reader {
             }
             FriendThreadActionReply::Confirmed(FriendThreadActionEffect::ReplyPosted{..}) if sending=>{
                 self.actions.draft.clear();
+                self.actions.cursor=None;
                 self.actions.feedback=Some("Reply posted");
                 bp.focus.current=Some(self.actions.focus(self.origin.screen()));
                 bp.focus.by_pointer=false;
@@ -320,7 +356,8 @@ impl Reader {
         if choice==Choice::Edit && self.actions.availability.0==Some(true) && self.actions.offer.is_none() {
             self.visit.cancel_actions();
             self.actions.set_return(Choice::Edit);
-            self.actions.open_editor(ctx,screen);
+            self.editor_scroll=Some((*bp.scroller("page"),f.s));
+            self.actions.open_detail_editor(ctx,screen);
             self.actions.feedback=None;
             return;
         }
@@ -410,6 +447,13 @@ pub(super) fn owns_page(bp: &BigPicture, ctx: &Context) -> bool {
 pub(super) fn retire_elsewhere(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> Option<f32> {
     let ctx = ui.ctx();
     if !real_pass(ctx) { return None; }
+    // Navigation/logout/source replacement must retire hidden drafts too.
+    let park=parked_key(ctx);
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Vec<ParkedReply>>(park).retain(|p| p.origin.same_page(bp,f.app)
+            && p.origin.source(&f.app.state).is_some_and(|post|
+                DetailFriendThreadVisit::source_revision(&f.app.state,post,p.origin.nav.language)==Some(p.origin.snapshot)));
+    });
     let stored = saved(ctx)?;
     let Ok(mut reader) = stored.lock() else {
         let key = key(ctx);
@@ -466,7 +510,10 @@ pub(super) fn consume_back(bp: &mut BigPicture, ctx: &Context, app: &SteamApp, f
     let mut reader = stored.lock().ok()?;
     if !reader.origin.same_page(bp, app) { return None; }
     if !fresh_key { return Some(FriendOverflowBack::Duplicate); }
-    if reader.actions.engaged() {
+    // capture_editor is the only owner of editor B; a redispatch in this
+    // frame cannot skip its popup/IME or erase the draft underneath it.
+    if reader.actions.editor.is_some() {return Some(FriendOverflowBack::Duplicate);}
+    if reader.actions.pending.is_some() || reader.actions.offer.is_some() || reader.actions.sending {
         let uncertain=reader.actions.sending;
         reader.visit.cancel_actions();
         reader.actions.cancel();
@@ -481,6 +528,16 @@ pub(super) fn consume_back(bp: &mut BigPicture, ctx: &Context, app: &SteamApp, f
         bp.focus.take_press();
         bp.focus.moved=true;
         return Some(FriendOverflowBack::Collapsed(restore));
+    }
+    // Back from the reader parks only a still-authorized local draft for
+    // this exact thread in this parent visit. Cancel on the card still erases it.
+    if !reader.actions.draft.is_empty() && current_source(&reader,app)
+        && reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current)
+        && reader.actions.availability.0 == Some(true) {
+        let scroll=*bp.scroller("page");
+        let parked=ParkedReply { origin:reader.origin, text:std::mem::take(&mut reader.actions.draft),
+            cursor:reader.actions.cursor.take(), pos:scroll.pos,target:scroll.target,scale };
+        put_parked(ctx,parked);
     }
     let restore = reader.restore(bp, app, Some(scale));
     reader.fail(Stage::Unavailable);
@@ -554,9 +611,32 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
         }
     }
     let display = reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current);
+    if real_pass(ctx) && display && reader.resume_pending {
+        reader.resume_pending=false;
+        if let Some(parked)=take_parked(ctx,reader.origin)
+            && reader.actions.availability.0==Some(true) {
+            reader.actions.draft=parked.text;
+            reader.actions.cursor=parked.cursor;
+            reader.actions.set_return(Choice::Edit);
+            let mut scroll=Scroller::default(); scroll.pos=parked.pos; scroll.target=parked.target;
+            reader.editor_scroll=Some((scroll,parked.scale));
+            bp.focus.current=Some(reader.actions.focus(reader.origin.screen()));
+            bp.focus.by_pointer=false;
+            bp.focus.take_press();
+        }
+    }
     if reader.actions.editor.is_some() && display {
         reader.actions.draw_editor(bp,ui,f,screen);
         return Some(f.view.height());
+    }
+    // The editor temporarily reports a viewport-sized page. Restore the
+    // underlying scroll only when the reader can paint its real content.
+    let mut top=top;
+    if real_pass(ctx) && display && let Some((scroll,old_scale))=reader.editor_scroll.take() {
+        let before=bp.scroller("page").pos;
+        let restored=restored_scroll(scroll,old_scale,Some(f.s));
+        *bp.scroller("page")=restored;
+        top += before-restored.pos;
     }
     let rows = if display { &reader.rows[..] } else { &[] };
     let stage = if !display && reader.stage.has_verified_content() { Stage::Unknown } else { reader.stage };
@@ -689,6 +769,25 @@ mod tests {
         assert_eq!((scaled.pos, scaled.target), (264.0, 270.0));
         let unknown = restored_scroll(scroll, 1.0, Some(f32::NAN));
         assert_eq!((unknown.pos, unknown.target), (176.0, 180.0));
+    }
+
+    #[test]
+    fn w52_activity_replies_return_only_to_the_same_real_thread_and_visit() {
+        let ctx=Context::default();
+        let target=DetailActivityTarget {actor:model::account_to_steam_id(8),event:Id::new("fixture-A")};
+        let a=Origin {nav:origin(),target,login:10,snapshot:3,opened:1};
+        let text="中Ab👩‍🚀".repeat(42);
+        let cursor=crate::bigpicture::osk::ActivityCursor::capture(&text,6,Some(3),false);
+        put_parked(&ctx,ParkedReply {origin:a,text:text.clone(),cursor:Some(cursor),pos:112.0,target:128.0,scale:1.25});
+        for other in [Origin {target:DetailActivityTarget{event:Id::new("fixture-B"),..target},..a},
+            Origin {login:11,..a},Origin {snapshot:4,..a},
+            Origin {nav:DetailNavScope{visit:7,..a.nav},..a}] {
+            assert!(take_parked(&ctx,other).is_none());
+        }
+        let restored=take_parked(&ctx,Origin{opened:99,..a}).unwrap();
+        assert_eq!(restored.text,text); assert_eq!(restored.cursor,Some(cursor));
+        assert_eq!((restored.pos,restored.target,restored.scale),(112.0,128.0,1.25));
+        assert!(take_parked(&ctx,a).is_none());
     }
 
     #[test]

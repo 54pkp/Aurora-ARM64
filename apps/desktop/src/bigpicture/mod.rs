@@ -11343,13 +11343,18 @@ impl BigPicture {
         // Consume at most once before the physical Tab loop binds another
         // field. Invalid/closed visits drop only their own response ticket.
         let mut launcher_paste = self.osk.take_launcher_paste(&ctx, launcher_paste_scope);
+        let activity_draft = status_input_origin.is_some() && matches!(page, Page::Game(_));
+        let activity_cursor = self.detail_status.as_ref().and_then(|d| d.cursor);
         while typing && (!(owns_launch_edit || status_typing || achievement_typing) || handoff::focused(&ctx))
             && (activate_open || !matches!(page, Page::Chat(target)
                 if !self.drafts.accepts_editor_input_for(&app.state, target)))
             && let Some(id) = typing_target_id(self, &page)
             && let Some((osk, field)) = split_osk_field(self, &page)
         {
-            osk.sync_target(id, field);
+            if activity_draft && status_input_origin == Some(id) {
+                osk.bind_activity_cursor(id, field, activity_cursor);
+                osk.route_activity_ime(&ctx,id);
+            } else { osk.sync_target(id, field); }
             let (edited, tab) = match page {
                 Page::Chat(target) if !activate_open && id == Id::unique(("bp-osk-chat", target)) =>
                     osk::edit_launcher_chat_physical(osk, field, &ctx, osk_active || !field_focused, target,
@@ -11379,6 +11384,10 @@ impl BigPicture {
                 self.device = Device::Keyboard;
             }
         }
+        if activity_draft && typing && let Some(id) = status_input_origin
+            && let Some(draft) = self.detail_status.as_mut()
+            && let Some(cursor) = self.osk.activity_cursor(id, &draft.text)
+        { draft.cursor = Some(cursor); }
         let family = matches!(&page, Page::Embedded(p, _) if p == "bp-family-management");
         let family_owns_input = family && !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open && !self.launch_dialog;
         let embedded_typing = matches!(page, Page::Embedded(..)) && !drawer_open && ctx.egui_wants_keyboard_input()
@@ -12001,7 +12010,8 @@ impl BigPicture {
                         ctx.request_repaint();
                         break;
                     }
-                    Press::B if handoff::focused(&ctx) && self.consume_status_back(app) => {
+                    Press::B if handoff::focused(&ctx) && !steam_ui::detail::status_reader_open(self,&ctx)
+                        && self.consume_status_back(app) => {
                         press = false;
                         dir = None;
                         submit = false;
@@ -12627,8 +12637,12 @@ impl BigPicture {
         };
         let mut page_view = view.translate(vec2(dx, 0.0));
         if osk_active && (status_typing || page.library_field() || matches!(page, Page::GameManage(_) | Page::Profile(_) | Page::ProfileGames(_) | Page::ProfileEdit)) {
-            let visible_bottom = screen.bottom() - osk::overlay_height_for_ctx(&ctx, screen, s, &self.osk);
-            page_view.max.y = page_view.bottom().min(visible_bottom).max(page_view.top());
+            let height=osk::overlay_height_for_ctx(&ctx, screen, s, &self.osk);
+            if activity_draft && osk::overlay_dock_at_top_for_ctx(&ctx,screen,s,&self.osk) {
+                page_view.min.y=page_view.top().max(screen.top()+height).min(page_view.bottom());
+            } else {
+                page_view.max.y=page_view.bottom().min(screen.bottom()-height).max(page_view.top());
+            }
         }
         content.set_clip_rect(Rect::from_min_max(
             pos2(screen.left(), clip_top),
@@ -13313,19 +13327,29 @@ impl BigPicture {
             if status_keyboard && let Some(draft) = self.detail_status.as_ref() {
                 // A real, scale-aware editor immediately above the OSK even
                 // when the Activity entry is below today's page scroll.
-                let keyboard_top = screen.bottom() - osk::overlay_height_for_ctx(&ctx, screen, s, &self.osk);
-                let width = (820.0*s).min(screen.width()-24.0*s).max(1.0);
-                let bottom = keyboard_top.max(screen.top()+1.0);
-                let rect = Rect::from_min_max(pos2(screen.center().x-width/2.0,(bottom-76.0*s).max(screen.top())),
-                    pos2(screen.center().x+width/2.0,bottom));
+                let h = osk::overlay_height_for_ctx(&ctx, screen, s, &self.osk);
+                let dock_top = draft.scope.app_id.is_some() && osk::overlay_dock_at_top_for_ctx(&ctx,screen,s,&self.osk);
+                let band = osk::activity_editor_band(screen,h,dock_top);
+                let width = (820.0*s).min((screen.width()-24.0*s).max(0.0));
+                let height = (76.0*s).min(band.height());
+                let y = if dock_top { band.top() } else { band.bottom()-height };
+                let rect = Rect::from_min_size(pos2(screen.center().x-width/2.0,y),vec2(width,height));
                 let p = ui.painter().with_clip_rect(rect);
                 p.rect_filled(rect, egui::CornerRadius::ZERO, Color32::from_rgb(27,31,40));
                 paint::line(&p,pos2(rect.left()+10.0*s,rect.top()+4.0*s),Align2::LEFT_TOP,
                     t!("Status draft · Friends"), w::font(15.0*s),Color32::WHITE,(width-20.0*s).max(1.0));
                 let inner = Rect::from_min_max(pos2(rect.left()+10.0*s,(rect.top()+27.0*s).min(rect.bottom())),
                     pos2((rect.right()-10.0*s).max(rect.left()+10.0*s),rect.bottom()));
-                osk::paint_single_line_field(&p,inner,&draft.text,t!("Write your status…"),w::font(18.0*s),
-                    &t,now,true,self.osk.caret,self.osk.selected_all);
+                if draft.scope.app_id.is_some() && let Some(id) = self.status_osk_target(&overlay_page) {
+                    if !ctx.will_discard() && ctx.current_pass_index() == 0 && inner.is_positive()
+                        && ui.clip_rect().contains_rect(inner) && status_input_origin == Some(id)
+                    { self.osk.observe_activity_selection(&ctx, id); }
+                    osk::paint_single_line_selection(&p,inner,&draft.text,t!("Write your status…"),w::font(18.0*s),
+                        &t,now,true,self.osk.caret,self.osk.activity_selection_range(&draft.text));
+                } else {
+                    osk::paint_single_line_field(&p,inner,&draft.text,t!("Write your status…"),w::font(18.0*s),
+                        &t,now,true,self.osk.caret,self.osk.selected_all);
+                }
             }
             if let Some(edit)=self.launcher_achievement_edit.as_ref().filter(|e|e.scope.page_current(self)){
                 let keyboard_top=screen.bottom()-osk::overlay_height_for_ctx(&ctx,screen,s,&self.osk);
@@ -15433,18 +15457,29 @@ fn apply_launcher_field_edit(
     ctx: &egui::Context,
 ) -> Option<osk::EditOutcome> {
     let copy_allowed = !bp.activate_product.is_open() && bp.launcher_achievement_edit.is_none();
+    let activity_target = (!bp.activate_product.is_open() && bp.launcher_achievement_edit.is_none()
+        && matches!(page, Page::Game(_))).then(|| bp.status_osk_target(page)).flatten();
     let (osk, field) = split_osk_field(bp, page)?;
+    // Only the selected Unicode range is copied/cut when the existing
+    // clipboard owner is the actual activity field, never the whole draft.
+    let range = activity_target.and_then(|_| osk.chat_selection_range(field));
     let mut outcome = osk::apply_overlay_action(osk, field, action, None, false);
+    if range.is_some() && matches!(action, osk::OverlayAction::Cut) && copy_allowed {
+        outcome.copy = true; outcome.cut = true;
+    }
     if !copy_allowed {
         outcome.copy = false;
         outcome.cut = false;
     }
     if outcome.copy {
-        ctx.copy_text(field.clone());
+        if let Some(span) = range {
+            ctx.copy_text(field[osk::char_to_byte(field,span.start)..osk::char_to_byte(field,span.end)].to_owned());
+        } else { ctx.copy_text(field.clone()); }
     }
-    if outcome.cut {
-        outcome.changed = osk::delete_before_caret(osk, field, false);
-    }
+    if outcome.cut { outcome.changed = osk::delete_before_caret(osk, field, false); }
+    if !outcome.submitted && !outcome.hide && let Some(id) = activity_target
+        && let Some(cursor) = osk.activity_cursor(id, field) && let Some(d) = bp.detail_status.as_mut()
+    { d.cursor = Some(cursor); }
     Some(outcome)
 }
 

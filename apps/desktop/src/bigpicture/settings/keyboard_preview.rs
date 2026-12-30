@@ -1,5 +1,5 @@
-//! Visit-bound Settings theme preview. This child cannot emit keyboard input or
-//! save preferences; the regular OSK renderer supplies only the actual caps.
+//! Visit-bound Settings theme preview. Actual OSK caps and candidates are
+//! painted with a private sample; no input or preferences leave the preview.
 use super::*;
 use crate::bigpicture::{Press, osk};
 use egui::{Color32, Stroke, StrokeKind};
@@ -47,6 +47,50 @@ pub(super) fn scope(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<S
 #[derive(Clone, Copy)]
 struct Touch { rect: Rect, frame: u64 }
 
+#[derive(Clone, Copy)]
+enum PreviewEdge { Direction(Dir), Confirm }
+
+#[derive(Default)]
+struct PreviewKeys {
+    keyboard: Option<osk::ThemePreviewState>,
+    surface: Option<(u64, osk::ThemePreviewPaint)>,
+    focus: Option<Id>,
+    held: Option<(osk::ThemePreviewHit, u64)>,
+    edge: Option<(u64, PreviewEdge)>,
+}
+
+impl PreviewKeys {
+    fn retire_hits(&mut self) {
+        self.surface = None;
+        self.focus = None;
+        self.held = None;
+        self.edge = None;
+    }
+
+    fn same_surface(prior: &osk::ThemePreviewPaint, current: &osk::ThemePreviewPaint) -> bool {
+        prior.layout == current.layout
+            && prior.composition_revision == current.composition_revision
+            && prior.hits == current.hits
+    }
+
+    fn actual_touch(
+        &mut self, frame: u64, hit: Option<osk::ThemePreviewHit>,
+        pressed: bool, down: bool, released: bool,
+    ) -> Option<osk::ThemePreviewHit> {
+        let Some(hit) = hit else { self.held = None; return None; };
+        if pressed {
+            self.held = (!released).then_some((hit, frame));
+            return None;
+        }
+        if released {
+            return self.held.take()
+                .filter(|(start, at)| *start == hit && *at < frame).map(|_| hit);
+        }
+        if !down || self.held.is_some_and(|(start, _)| start != hit) { self.held = None; }
+        None
+    }
+}
+
 struct Visit {
     scope: Scope,
     prefs: OskPreferences,
@@ -56,6 +100,7 @@ struct Visit {
     back: bool,
     touch: Option<Touch>,
     geometry: SettingsPickerGeometry,
+    keys: PreviewKeys,
 }
 impl Visit {
     fn fresh(&self, frame: u64) -> bool {
@@ -158,7 +203,7 @@ pub(super) fn open(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context) -> bool 
     let scroll = bp.scroller("rows");
     let scroll = (scroll.pos, scroll.target);
     bp.settings.keyboard_preview.visit = Some(Visit { scope, prefs: bp.settings.osk_prefs.clone(),
-        scroll, opened: ctx.cumulative_frame_nr(), painted: None, back: false, touch: None, geometry: Default::default() });
+        scroll, opened: ctx.cumulative_frame_nr(), painted: None, back: false, touch: None, geometry: Default::default(), keys: Default::default() });
     restore_listed_choice(bp, KEYBOARD, osk_position_dropdown::theme_preview_focus_id());
     ctx.request_repaint();
     true
@@ -186,6 +231,13 @@ pub(super) fn capture(bp: &mut BigPicture, ctx: &egui::Context,
             egui::Event::Key { key: egui::Key::Escape, pressed:true, repeat:false,.. })));
         let back = presses.iter().any(|&(p,repeat)| p==Press::B && !repeat);
         if escape || back { visit.back = true; }
+        let mut edges = presses.iter().filter_map(|&(press, repeat)| match press {
+            Press::Move(dir) => Some(PreviewEdge::Direction(dir)),
+            Press::A if !repeat => Some(PreviewEdge::Confirm),
+            _ => None,
+        });
+        let edge = edges.next().filter(|_| edges.next().is_none() && !escape && !back);
+        visit.keys.edge = edge.map(|edge| (ctx.cumulative_frame_nr(), edge));
     }
     presses.clear();
     SettingsDropdownFrame { blocks_background:true, ..Default::default() }
@@ -223,6 +275,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
     if stable && !contact && back { finish(bp,&ctx,visit,true); return; }
     if !screen.is_finite() || !screen.is_positive() {
         visit.touch = None; visit.painted = None;
+        visit.keys.retire_hits();
         bp.settings.keyboard_preview.visit = Some(visit);
         return;
     }
@@ -235,18 +288,25 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
     let g = p.layout(title.clone(),font,Color32::WHITE,(card.width()-pad*2.).max(1.));
     let header = card.top()+pad;
     p.galley(pos2(card.left()+pad, header),g.clone(),Color32::WHITE);
-    // Explicit preview label above the actual keyboard; no editable field.
+    // The sample is owned by this visit, never an editable field or copied
+    // from the user's active text target. One line cannot crowd out the board.
+    let keyboard = visit.keys.keyboard.get_or_insert_with(|| osk::ThemePreviewState::new(&visit.prefs));
     title = t!("Preview").to_owned();
-    let desc = p.layout(title,w::font((16.0*s).min(card.height()*0.035)),Color32::LIGHT_GRAY,
-        (card.width()-pad*2.).max(1.));
+    if !keyboard.sample().is_empty() {
+        title.push_str(": ");
+        title.push_str(keyboard.sample());
+    }
+    let desc = p.layout_no_wrap(title,w::font((16.0*s).min(card.height()*0.035)),Color32::LIGHT_GRAY);
     let label_y=header+g.size().y+pad*0.5;
-    p.galley(pos2(card.left()+pad,label_y),desc.clone(),Color32::LIGHT_GRAY);
+    let desc_rect = Rect::from_min_size(pos2(card.left()+pad,label_y),
+        vec2((card.width()-pad*2.).max(1.),desc.size().y));
+    p.with_clip_rect(desc_rect.intersect(p.clip_rect())).galley(desc_rect.min,desc.clone(),Color32::LIGHT_GRAY);
     let footer_h=(44.0*s).min(card.height()*0.15);
     let close = Rect::from_min_size(pos2(card.left()+pad, card.bottom()-pad-footer_h),
         vec2((120.0*s).min(card.width()-2.*pad),footer_h));
     let board = Rect::from_min_max(pos2(card.left()+pad,label_y+desc.size().y+pad*0.5),
         pos2(card.right()-pad,close.top()-pad));
-    let painted = osk::paint_theme_preview(ui,&f.t,board,s,&visit.prefs).is_some();
+    let painted = keyboard.paint(ui, &f.t, board, s);
     p.rect_filled(close,paint::radius(2.0*s),steam_skin_settings::COLOR_SETTING_SELECTOR);
     p.rect_stroke(close,paint::radius(2.0*s),Stroke::new(1.0,Color32::WHITE),StrokeKind::Inside);
     p.text(close.center(),Align2::CENTER_CENTER,t!("Back"),w::font((16.0*s).min(footer_h*0.5)),Color32::WHITE);
@@ -255,7 +315,62 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
     let hit = close.is_positive() && card.contains_rect(close) && ui.clip_rect().contains_rect(close);
     let close_now = visit.touch_close(frame,close,pos,pressed,down,released,stable && hit);
     if close_now { finish(bp,&ctx,visit,true); return; }
-    if painted || hit { visit.painted=Some(frame); }
+    if let Some(painted) = painted {
+        if ui.is_visible() && !ctx.will_discard() && ctx.current_pass_index() == 0 {
+            let keys = &mut visit.keys;
+            let exact = stable && keys.surface.as_ref().is_some_and(|(seen, previous)|
+                seen.checked_add(1) == Some(frame) && PreviewKeys::same_surface(previous, &painted));
+            if !exact { keys.held = None; }
+            // Preserve focus through a simple composition update if the cap
+            // survives, but re-anchor when changing layout or losing its cap.
+            let same_layout = keys.surface.as_ref().is_none_or(|(_, previous)|
+                previous.layout == painted.layout);
+            if !same_layout || keys.focus.is_none_or(|id| !painted.hits.iter().any(|h| h.id == id)) {
+                keys.focus = painted.hits.first().map(|h| h.id);
+            }
+            let at_pointer = (exact && !back)
+                .then(|| pos.and_then(|pos| painted.hits.iter().find(|h| h.rect.contains(pos)).copied()))
+                .flatten();
+            let chosen = keys.actual_touch(frame, at_pointer, pressed, down, released);
+            let edge = keys.edge.take().filter(|(seen, _)|
+                *seen == frame && exact && !contact && !back && keys.held.is_none());
+            let chosen = match (chosen, edge.map(|(_, edge)| edge)) {
+                (Some(hit), _) => Some(hit),
+                (None, Some(PreviewEdge::Confirm)) =>
+                    painted.hits.iter().find(|h| Some(h.id) == keys.focus).copied(),
+                (None, Some(PreviewEdge::Direction(dir))) => {
+                    let rects: Vec<_> = painted.hits.iter().map(|h| (h.id, h.rect)).collect();
+                    if let Some(id) = osk::keyboard_neighbor(&rects, keys.focus, dir, keys.focus) {
+                        keys.focus = Some(id);
+                        ctx.request_repaint();
+                    }
+                    None
+                }
+                _ => None,
+            };
+            if let Some(focus) = painted.hits.iter().find(|h| Some(h.id) == keys.focus) {
+                p.rect_stroke(focus.rect.shrink(1.0), paint::radius(2.0*s),
+                    Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
+            }
+            if let Some(chosen) = chosen {
+                let keyboard = keys.keyboard.as_mut().expect("painted preview has local state");
+                if keyboard.activate(chosen) { finish(bp,&ctx,visit,true); return; }
+                // Repaint before admitting any later action. Even same-position
+                // Pinyin words or identical key IDs in the new language are not
+                // interchangeable with what the frame just showed.
+                keys.focus = Some(chosen.id);
+                keys.held = None;
+                keys.edge = None;
+                visit.touch = None;
+                ctx.request_repaint();
+            }
+            keys.surface = Some((frame, painted));
+        }
+        visit.painted = Some(frame);
+    } else {
+        visit.keys.retire_hits();
+        if hit { visit.painted = Some(frame); }
+    }
     bp.settings.keyboard_preview.visit=Some(visit);
 }
 
@@ -267,7 +382,7 @@ mod tests {
     fn w52_theme_preview_touch_requires_fresh_exact_button_and_never_replays_open_edge() {
         let mut v=Visit { scope:Scope { visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(
             &BigPicture::default(),&egui::Context::default()),owner:42,epoch:1,wake:0 },
-            prefs:OskPreferences::default(),scroll:(17.,23.),opened:1,painted:Some(1),back:false,touch:None,geometry:Default::default() };
+            prefs:OskPreferences::default(),scroll:(17.,23.),opened:1,painted:Some(1),back:false,touch:None,geometry:Default::default(),keys:Default::default() };
         let r=Rect::from_min_size(pos2(20.,20.),vec2(70.,60.));
         let p=Some(r.center());
         assert!(!v.fresh(1));
@@ -316,7 +431,7 @@ mod tests {
         let make=|bp:&BigPicture|Visit {scope:Scope {
             visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(bp,&ctx),
             owner:42,epoch:1,wake:0},prefs:OskPreferences::default(),scroll:(37.,51.),
-            opened:0,painted:Some(1),back:true,touch:None,geometry:Default::default()};
+            opened:0,painted:Some(1),back:true,touch:None,geometry:Default::default(),keys:Default::default()};
         let first=make(&bp);
         finish(&mut bp,&ctx,first,true);
         assert_eq!(bp.settings.last_focus,Some(osk_position_dropdown::theme_preview_focus_id()));
@@ -428,6 +543,34 @@ mod tests {
             });
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn w52_preview_stale_language_and_composition_retire_same_position_targets() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let prefs = OskPreferences { current_layout: Some(OskInputLanguage::EnUsQwerty), ..Default::default() };
+        let screen = Rect::from_min_size(pos2(5., 8.), vec2(940., 700.));
+        let board = screen.shrink2(vec2(20., 110.));
+        let mut state = osk::ThemePreviewState::new(&prefs);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let prior = state.paint(ui, &ui::Theme::default(), board, 1.5).unwrap();
+            let mut next = state.paint(ui, &ui::Theme::default(), board, 1.5).unwrap();
+            assert!(PreviewKeys::same_surface(&prior, &next));
+            next.layout = OskInputLanguage::RuRu;
+            assert!(!PreviewKeys::same_surface(&prior, &next));
+            next.layout = prior.layout;
+            next.composition_revision = prior.composition_revision.wrapping_add(1);
+            assert!(!PreviewKeys::same_surface(&prior, &next));
+            let hit = prior.hits[0];
+            let mut keys = PreviewKeys::default();
+            assert!(keys.actual_touch(7, Some(hit), true, true, false).is_none());
+            keys.retire_hits();
+            assert!(keys.actual_touch(8, Some(hit), false, false, true).is_none());
+            assert!(keys.actual_touch(9, Some(hit), true, true, false).is_none());
+            assert_eq!(keys.actual_touch(10, Some(hit), false, false, true), Some(hit));
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

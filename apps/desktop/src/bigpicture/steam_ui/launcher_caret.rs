@@ -1,6 +1,24 @@
 // Shared pure scalar/cluster caret math for live OSK and both chrome paint roots.
 use egui::Pos2;
 
+/// Position only, tied to exact text; never carries preedit, review, input or send authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActivityCursor {
+    revision: egui::Id,
+    pub(crate) caret: usize,
+    pub(crate) anchor: Option<usize>,
+    pub(crate) all: bool,
+}
+
+impl ActivityCursor {
+    pub(crate) fn capture(text: &str, caret: usize, anchor: Option<usize>, all: bool) -> Self {
+        let caret = osk_snap_caret(text, caret);
+        let anchor = anchor.map(|i| osk_snap_caret(text, i)).filter(|&i| i != caret);
+        Self { revision: egui::Id::new(text), caret, anchor, all: all && !text.is_empty() }
+    }
+    pub(crate) fn current(self, text: &str) -> bool { self.revision == egui::Id::new(text) }
+}
+
 // Keep the public cursor in scalar coordinates (egui/owner contracts), but
 // treat common composed clusters as indivisible. Full UAX #29 needs a direct
 // Unicode segmentation dependency; this patch intentionally changes no manifest.

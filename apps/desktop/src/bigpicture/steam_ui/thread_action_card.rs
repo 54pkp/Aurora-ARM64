@@ -16,12 +16,14 @@ pub(in crate::bigpicture) struct Editor {
     input: Option<(u64, osk::OskInput)>,
     opened: u64,
     target: Id,
+    detail: bool,
 }
 
 #[derive(Default)]
 pub(in crate::bigpicture) struct Actions {
     pub(in crate::bigpicture) availability: (Option<bool>, Option<FriendThreadRating>),
     pub(in crate::bigpicture) draft: String,
+    pub(in crate::bigpicture) cursor: Option<osk::ActivityCursor>,
     pub(in crate::bigpicture) editor: Option<Editor>,
     pub(in crate::bigpicture) offer: Option<FriendThreadActionOffer>,
     pub(in crate::bigpicture) pending: Option<FriendThreadActionPending>,
@@ -48,6 +50,7 @@ impl Actions {
         self.offer = None;
         self.sending = false;
         self.draft.clear();
+        self.cursor = None;
         self.feedback = uncertain.then_some("Action unconfirmed. Reload before trying again.");
         if uncertain { self.availability=(None,None); }
         self.advance();
@@ -57,12 +60,18 @@ impl Actions {
         self.return_tag=Some(if matches!(choice,Choice::PrepareRating(_)) {"rating"} else {"reply"});
     }
     pub(in crate::bigpicture) fn open_editor(&mut self, ctx: &Context, scope: Id) {
+        self.begin_editor(ctx, scope, false);
+    }
+    pub(in crate::bigpicture) fn open_detail_editor(&mut self, ctx: &Context, scope: Id) {
+        self.begin_editor(ctx, scope, true);
+    }
+    fn begin_editor(&mut self, ctx: &Context, scope: Id, detail: bool) {
         self.advance();
         let mut keyboard = osk::OskState::local_draft();
         let target = scope.with(("thread-local-reply", self.revision));
-        keyboard.sync_target(target, &self.draft);
+        keyboard.bind_activity_cursor(target, &self.draft, if detail { self.cursor } else { None });
         keyboard.discard_presses();
-        self.editor = Some(Editor { keyboard, input: None, opened: ctx.cumulative_frame_nr(), target });
+        self.editor = Some(Editor { keyboard, input: None, opened: ctx.cumulative_frame_nr(), target, detail });
     }
     pub(in crate::bigpicture) fn route_editor(&mut self, ctx: &Context, presses: &mut Vec<(Press, bool)>) {
         let Some(editor) = self.editor.as_mut() else { return; };
@@ -85,8 +94,8 @@ impl Actions {
         let stable = ctx.current_pass_index() == 0 && !ctx.will_discard();
         if !bounds.is_finite() || !bounds.is_positive() || !f.s.is_finite() || f.s<=0.0 {
             ed.keyboard.discard_presses();
+            if !ed.detail { self.draft.clear(); }
             self.editor=None;
-            self.draft.clear();
             self.advance();
             bp.focus.take_press();
             return;
@@ -96,29 +105,50 @@ impl Actions {
         let input = input.unwrap_or_default();
         let cancel_edge=input.back || input.toggle;
         let before = self.draft.clone();
+        let before_edit = ed.keyboard.activity_cursor(ed.target,&self.draft);
         // This visit-local field does not issue a launcher clipboard request
         // or accept a delayed provider reply. Physical Text/IME uses the local
         // editor only. A Paste event has no current scoped provider proof here.
         ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut)));
         if owned && !input.back && !input.toggle {
+            if ed.detail { ed.keyboard.route_activity_ime(ctx,ed.target); }
             osk::edit_template_search_physical(&mut ed.keyboard, &mut self.draft, ctx,
                 i18n::language() == i18n::Lang::SimplifiedChinese);
         } else {
             ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_) | egui::Event::Ime(_))));
         }
         let field_w = bounds.width().min(900.0*f.s).max(1.0);
-        let field = Rect::from_min_size(pos2(bounds.center().x-field_w*0.5,bounds.top()+12.0*f.s),
-            vec2(field_w, (bounds.height()*0.24).min(108.0*f.s).max(1.0)));
+        let field = if ed.detail {
+            let top = osk::overlay_dock_at_top_for_ctx(ctx,bounds,f.s,&ed.keyboard);
+            let band = osk::activity_editor_band(bounds,osk::overlay_height_for_ctx(ctx,bounds,f.s,&ed.keyboard),top);
+            let margin = (12.0*f.s).min(band.height()*0.10);
+            let h = (bounds.height()*0.24).min(108.0*f.s).min(band.height()-2.0*margin);
+            let y = if top {band.bottom()-margin-h} else {band.top()+margin};
+            Rect::from_min_size(pos2(bounds.center().x-field_w*0.5,y),vec2(field_w,h))
+        } else {
+            Rect::from_min_size(pos2(bounds.center().x-field_w*0.5,bounds.top()+12.0*f.s),
+                vec2(field_w,(bounds.height()*0.24).min(108.0*f.s).max(1.0)))
+        };
         let p=ui.painter().with_clip_rect(bounds);
         p.rect_filled(bounds, 0.0, Color32::from_rgb(21,28,38));
         p.rect_filled(field, 4.0*f.s, Color32::from_rgb(43,53,67));
         // The existing local single-line editor scrolls horizontally to
         // its real scalar caret instead of clipping long replies at the end.
-        osk::paint_single_line_field(&p,field.shrink(8.0*f.s),&self.draft,t!("Reply"),
-            w::font(18.0*f.s),&f.t,f.now,true,ed.keyboard.caret,ed.keyboard.selected_all);
+        if ed.detail {
+            let inner = field.shrink(8.0*f.s);
+            if stable && inner.is_positive() && bounds.contains_rect(inner) {
+                ed.keyboard.observe_activity_selection(ctx,ed.target);
+            }
+            osk::paint_single_line_selection(&p,inner,&self.draft,t!("Reply"),w::font(18.0*f.s),&f.t,
+                f.now,true,ed.keyboard.caret,ed.keyboard.activity_selection_range(&self.draft));
+        } else {
+            osk::paint_single_line_field(&p,field.shrink(8.0*f.s),&self.draft,t!("Reply"),
+                w::font(18.0*f.s),&f.t,f.now,true,ed.keyboard.caret,ed.keyboard.selected_all);
+        }
         ed.keyboard.field_rect=Some(field);
         ed.keyboard.sync_target(ed.target,&self.draft);
         let composing=ed.keyboard.composing();
+        let before_overlay = ed.keyboard.activity_cursor(ed.target,&self.draft);
         let mut child=ui.new_child(egui::UiBuilder::new().id_salt(ed.target).max_rect(bounds));
         child.set_clip_rect(bounds);
         let ops=osk::draw_overlay(&mut ed.keyboard, &child, &f.t, f.s, bounds, f.now,
@@ -138,13 +168,19 @@ impl Actions {
         if self.draft.chars().count()>LIMIT || self.draft.len()>4000 {
             self.draft=before.clone();
             ed.keyboard.sync_target(ed.target,&self.draft);
+            if ed.detail && let Some(saved)=before_edit { ed.keyboard.restore_activity_cursor(&self.draft,saved); }
             ed.keyboard.discard_presses();
             self.feedback=Some("Reply is too long.");
         }
-        if owned && cancel_edge && !composing && !ed.keyboard.has_extended_popup() { close=true; }
+        // draw_overlay alone decides whether B dismisses a popup, candidate,
+        // emoji board or this OSK. An empty action list is not a second Back.
+        if !ed.detail && owned && cancel_edge && !composing && !ed.keyboard.has_extended_popup() { close=true; }
         if close || apply {
+            let detail = ed.detail;
+            if detail { self.cursor = before_overlay.filter(|c| c.current(&self.draft))
+                .or_else(|| ed.keyboard.activity_cursor(ed.target,&self.draft)); }
             self.editor=None;
-            if close && !apply { self.draft.clear(); }
+            if close && !apply && !detail { self.draft.clear(); }
             self.advance();
             bp.focus.current=Some(scope.with(("thread-action-card",if apply && valid_reply(&self.draft) {"prepare"} else {"reply"})));
             bp.focus.by_pointer=false;

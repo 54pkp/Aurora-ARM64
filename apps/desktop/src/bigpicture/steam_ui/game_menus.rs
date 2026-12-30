@@ -8458,10 +8458,24 @@ fn draw_properties_inner(
         bp.focus.set_first_page_entry(false);
         bp.manage.property_tab = GamePropertiesTab::General;
         bp.focus.current = Some(GamePropertiesTab::General.id());
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(scope) = &family_scope {
+            bp.set_family_copy_panel(ui.ctx(), &f.app.state, (scope.owner, id), true);
+        }
     }
     let scoped_family_panel_open = family_scope.as_ref().is_some_and(|scope| {
         ui.ctx().data(|d| d.get_temp::<FamilyPanelScope>(family_panel_key()).as_ref() == Some(scope))
     });
+    // A scoped visit alone cannot reopen the family controls after controller
+    // Back or an actor-side disconnect retired the active panel.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let scoped_family_panel_open = {
+        if !scoped_family_panel_open && bp.family_copy_panel_key().is_some() {
+            bp.manage.dismiss_family();
+        }
+        scoped_family_panel_open && family_scope.as_ref()
+            .is_some_and(|s| bp.family_copy_panel_key() == Some((s.owner, id)))
+    };
 
     // 3. Adjoining Properties panes with the pinned left rail.
     let orig_view = f.view;
@@ -10337,6 +10351,8 @@ fn draw_properties_inner(
                 };
                 if fam_act {
                     fam_open = !fam_open;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    bp.set_family_copy_panel(ui.ctx(), &f.app.state, fam_key, fam_open);
                     ui.ctx().data_mut(|d| {
                         if fam_open { d.insert_temp(family_panel_key(), scope.clone()); }
                         else { d.remove::<FamilyPanelScope>(family_panel_key()); }

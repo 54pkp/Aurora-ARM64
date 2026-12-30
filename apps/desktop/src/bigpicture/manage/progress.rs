@@ -379,6 +379,29 @@ fn observe_job_receipt(
     })
 }
 
+// A move is not a download job or an AppId meter. Keep the exact admitted
+// source/target/device ticket across reopening a Properties view. A new
+// ticket starts a new watermark even if its numerical job matches.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone)]
+struct MoveReceiptWatermark {
+    ticket: client::odin_storage::MoveTicket,
+    receipt: ReceiptWatermark,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn observe_move_receipt(ctx: &egui::Context, key: egui::Id,
+    ticket: &client::odin_storage::MoveTicket, sample: ReceiptSample) -> ReceiptReadout {
+    ctx.data_mut(|data| {
+        let mut entry = data.get_temp::<MoveReceiptWatermark>(key)
+            .filter(|old| old.ticket == *ticket)
+            .unwrap_or_else(|| MoveReceiptWatermark { ticket: ticket.clone(), receipt: ReceiptWatermark::default() });
+        let result = entry.receipt.observe(ticket.job(), Some(ticket.selection().destination()), sample);
+        data.insert_temp(key, entry);
+        result
+    })
+}
+
 // Only called with the already admitted NativeQueueFrame observation.
 // The underlying phase orders the job even when the readback shows a real
 // pause or offline overlay. Its byte meter never substitutes disk for wire.
@@ -498,11 +521,14 @@ impl Summary {
                 MoveReceiptStage::Terminal => {}
             }
         }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let use_legacy = true;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let use_legacy = scoped.is_none();
-        if let Some(p) = state.moving.get(&id).filter(|_| use_legacy) {
+        if scoped.is_none() && state.moving.contains_key(&id) {
+            // An AppId-only busy marker can prevent a second operation, but
+            // cannot identify the original owner/copy/volume or its bytes.
+            return Some(Self::MoveAwaitingStorage);
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        if let Some(p) = state.moving.get(&id) {
             return Some(Self::Moving((p.done_bytes, p.total_bytes)));
         }
         if let Some(p) = state.backing_up.get(&id) {
@@ -750,9 +776,22 @@ fn storage_row_from(
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn accepted_move(state: &client::State, id: model::AppId) -> Option<&client::odin_storage::MoveSnapshot> {
+    if state.phase != client::state::Phase::LoggedIn || state.account == "demo" { return None; }
     state.move_status(id).filter(|snapshot| {
         snapshot.ticket.app() == id && snapshot.ticket.matches_session(state.steam_id, state.launch_epoch)
     })
+}
+
+// A scoped move can still be an app-wide busy status on a different
+// Properties copy. Only the exact selected original, on its known unique
+// row and verified mounts, may own its numeric progress or Stop affordance.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn move_selected_source(ticket: &client::odin_storage::MoveTicket,
+    selected: Option<&model::InstalledGame>, installations: &[model::InstalledGame]) -> bool {
+    let mut at_source = installations.iter().filter(|game| game.install_dir.as_path() == ticket.source_path());
+    selected.is_some_and(|game| ticket.matches_source(game))
+        && at_source.next().is_some_and(|game| ticket.matches_source(game))
+        && at_source.next().is_none()
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -926,7 +965,7 @@ pub(super) fn show(
     let held = state.held.rows.iter().find(|row| row.request.app_id == id);
     let storage = Summary::storage(state, id);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let scoped_move = accepted_move(state, id);
+    let scoped_move = (!f.app.demo && !f.app.exiting).then(|| accepted_move(state, id)).flatten();
     let queue_index = state.download_queue.iter().position(|app| *app == id);
     let worker = crate::builtin::downloads::held_ui::worker_active(state, id);
     let download = current_download(state.downloads.get(&id), queue_index.is_some(), held.is_some(), worker);
@@ -957,8 +996,12 @@ pub(super) fn show(
     // its displayed bytes and Stop affordance; it is not a worker failure,
     // a cancelled move, or permission to offer a new install.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let summary = summary.with_move_storage(scoped_move.is_none_or(|snapshot|
-        snapshot.phase.is_terminal() || super::move_ui::move_mounts_observed(f, &snapshot.ticket)));
+    let move_mounts_verified = matches!(summary,
+        Summary::Moving(_) | Summary::MoveAwaitingStorage | Summary::MoveAwaitingReceipt)
+        && scoped_move.is_some_and(|snapshot|
+            super::move_ui::move_mounts_observed(f, &snapshot.ticket));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let summary = summary.with_move_storage(move_mounts_verified);
 
     let selected_copy = bp.installation(f.app, id);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -983,6 +1026,11 @@ pub(super) fn show(
         _ => ReceiptLocation::CurrentOrAppWide,
     };
     let same_copy = location == ReceiptLocation::CurrentOrAppWide;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let same_copy = same_copy && (!matches!(summary,
+        Summary::Moving(_) | Summary::MoveAwaitingStorage | Summary::MoveAwaitingReceipt)
+        || (move_mounts_verified && scoped_move.is_some_and(|snapshot|
+            move_selected_source(&snapshot.ticket, selected_copy, &f.app.local.installations))));
     let receipt = if matches!(summary, Summary::Transfer(..) | Summary::TransferReceived(..)) {
         state.held.worker().filter(|&(app, job)| app == id && job != 0).and_then(|(_, job)| {
             let Some(TransferPresentation::Observed(observed)) = transfer else { return None; };
@@ -994,12 +1042,15 @@ pub(super) fn show(
     } else {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            scoped_move.filter(|_| matches!(summary, Summary::Moving(_) | Summary::MoveAwaitingReceipt))
+            scoped_move.filter(|_| matches!(summary, Summary::Moving(_) | Summary::MoveAwaitingStorage | Summary::MoveAwaitingReceipt))
                 .and_then(|snapshot| {
                     let stage = move_receipt_stage(snapshot.phase, state.moving.contains_key(&id));
-                    let sample = move_sample(snapshot.phase, stage, (snapshot.done_bytes, snapshot.total_bytes))?;
+                    let mut sample = move_sample(snapshot.phase, stage, (snapshot.done_bytes, snapshot.total_bytes))?;
+                    // Remember the actual phase even while the source/mount
+                    // is temporarily unavailable; never admit its unseen bytes.
+                    if !move_mounts_verified { sample.meter = None; }
                     let key = egui::Id::unique(("bp-manage-move-receipt", state.steam_id, state.launch_epoch, id));
-                    Some(observe_job_receipt(ui.ctx(), key, snapshot.ticket.job(), None, sample))
+                    Some(observe_move_receipt(ui.ctx(), key, &snapshot.ticket, sample))
                 })
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -1121,6 +1172,7 @@ pub(super) fn show(
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if matches!(summary, Summary::Moving(_))
+        && same_copy
         && receipt.is_some_and(|r| !r.stale_stage)
         && let Some(snapshot) = super::move_ui::stoppable_move(bp, ui, f, id)
     {
@@ -1815,6 +1867,80 @@ mod w52_receipt_tests {
         let next = floor.observe(4, None, tick(Copying, (1, 100)));
         assert!(!next.stale_stage);
         assert_eq!(next.bytes, Some((1, 100)));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w52_move_reentry_requires_exact_copy_and_whole_ticket_not_app_or_job_alone() {
+        use client::odin_storage::{MoveTicket, MoveSnapshot, Selection};
+        use local::odin_storage::LibraryId;
+        use local::manage::MovePhase::*;
+        fn volume(root: &str, mount: u64) -> LibraryId {
+            serde_json::from_value(serde_json::json!({
+                "root":root, "canonical":root, "boot":"fixture-boot",
+                "mount":mount, "unique_mount":mount, "mount_point":"/fixture",
+                "device":mount, "root_inode":1, "apps_inode":2, "apps_device":mount
+            })).unwrap()
+        }
+        let source=model::InstalledGame {
+            app_id:42,name:"Fixture".into(),library:"/fixture/source".into(),
+            install_dir:"/fixture/source/steamapps/common/Title".into(),size_on_disk:32,last_updated:Some(1),
+            last_update_bytes:None,last_played:None,playtime_minutes:None,state:model::InstallState::Installed,
+        };
+        let other=model::InstalledGame {
+            library:"/fixture/other".into(), install_dir:"/fixture/other/steamapps/common/Title".into(), ..source.clone()
+        };
+        let changed=model::InstalledGame {last_updated:Some(2),..source.clone()};
+        let selection=Selection::selected(volume("/fixture/source",10),volume("/fixture/target",20)).unwrap();
+        let ticket=MoveTicket::new(10,3,42,9,selection,&source);
+        let same_path_new_device=Selection::selected(volume("/fixture/source",10),volume("/fixture/target",21)).unwrap();
+        let replaced=MoveTicket::new(10,3,42,9,same_path_new_device,&source);
+        let rows=[source.clone(),other.clone()];
+        assert!(move_selected_source(&ticket,Some(&source),&rows));
+        assert!(!move_selected_source(&ticket,Some(&other),&rows));
+        assert!(!move_selected_source(&ticket,None,&rows));
+        assert!(!move_selected_source(&ticket,Some(&changed),&rows));
+        assert!(!move_selected_source(&ticket,Some(&source),&[source.clone(),source.clone()]));
+        assert!(!move_selected_source(&ticket,Some(&source),&[changed]));
+        let mut state=client::State::default();
+        state.phase=client::state::Phase::LoggedIn;
+        state.account="fixture".into(); state.steam_id=10; state.launch_epoch=3;
+        state.moving.insert(42,client::state::TransferProgress {done_bytes:8,total_bytes:32});
+        assert_eq!(Summary::storage(&state,42),Some(Summary::MoveAwaitingStorage));
+        assert!(!Summary::storage(&state,42).unwrap().opens_downloads());
+        let mut accepted=MoveSnapshot::read(ticket.clone(),&local::manage::Progress::default());
+        accepted.phase=Copying; accepted.done_bytes=8; accepted.total_bytes=32;
+        state.move_snapshots.insert(42,accepted.clone());
+        assert_eq!(Summary::storage(&state,42),Some(Summary::Moving((8,32))));
+        state.launch_epoch=4;
+        assert!(accepted_move(&state,42).is_none());
+        assert_eq!(Summary::storage(&state,42),Some(Summary::MoveAwaitingStorage));
+        state.launch_epoch=3;
+        assert!(accepted_move(&state,42).is_some());
+        let ctx=egui::Context::default();
+        let key=egui::Id::new("synthetic-move-reentry");
+        let tick=|phase, bytes| move_sample(phase,MoveReceiptStage::Active,bytes).unwrap();
+        assert_eq!(observe_move_receipt(&ctx,key,&ticket,tick(Copying,(8,32))).bytes,Some((8,32)));
+        // Reopen same job: a lower/older phase never revives copying/Stop.
+        let mut pending=tick(StopRequested,(8,32));
+        pending.meter=None;
+        assert_eq!(observe_move_receipt(&ctx,key,&ticket,pending).bytes,None);
+        let stale=observe_move_receipt(&ctx,key,&ticket,tick(Copying,(9,32)));
+        assert!(stale.stale_stage);
+        assert_eq!(stale.label,move_phase_label(StopRequested));
+        assert_eq!(stale.bytes,None);
+        // Admitted, truly different physical target must reset its watermark
+        // even at the same pathname and numeric job in this synthetic case.
+        let successor=observe_move_receipt(&ctx,key,&replaced,tick(Copying,(1,32)));
+        assert!(!successor.stale_stage);
+        assert_eq!(successor.bytes,Some((1,32)));
+        accepted.phase=Failed;
+        state.move_snapshots.insert(42,accepted);
+        assert_eq!(Summary::storage(&state,42),Some(Summary::MoveAwaitingReceipt));
+        state.moving.remove(&42);
+        assert_eq!(Summary::storage(&state,42),None);
+        assert_eq!(accepted_move(&state,42).unwrap().phase,Failed);
+        assert!(move_sample(Failed,MoveReceiptStage::Terminal,(32,32)).is_none());
     }
 
     #[test]

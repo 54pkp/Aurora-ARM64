@@ -12,7 +12,9 @@ use client::download::held::{CancelTarget as Target, Queue as HeldQueue};
 use client::download::{TransferActivity, TransferPause, TransferReadback};
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-pub(crate) use super::download_rate::{observed_wire_rate, qualify_transfer_rates};
+pub(crate) use super::download_rate::qualify_transfer_rates;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+use super::download_rate::{observed_rate_label, observed_wire_rate};
 #[cfg(test)]
 use super::qualify_top_rates;
 
@@ -539,11 +541,11 @@ fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualSta
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn observed_review_rates(
-    sample: TransferReadback, show_bits: bool, regular: impl Fn(u64) -> String,
+    sample: TransferReadback, show_bits: bool,
 ) -> (Option<String>, Option<String>) {
     // The native summary's network, peak and disk all use the selected rate
     // unit. Keep the same unit in the review, but only for qualified values.
-    let label = |rate| (rate > 0).then(|| observed_wire_rate(rate, show_bits, &regular));
+    let label = |rate| (rate > 0).then(|| observed_rate_label(rate, show_bits));
     (label(sample.network_bps), label(sample.disk_bps))
 }
 
@@ -1281,7 +1283,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
                 .and_then(|throughput| throughput.rates);
             let sampled = sampled.map(|sample| qualify_transfer_rates(sample, fresh_rates));
             let rates = sampled.map(|sample| {
-                observed_review_rates(sample, dl.tv_settings().show_bits, |n| dl.tv_rate(n))
+                observed_review_rates(sample, dl.tv_settings().show_bits)
             }).unwrap_or_default();
             (sampled, rates)
         };
@@ -2079,9 +2081,7 @@ mod tests {
         };
         let show = |sample, rates, state, bits| {
             let (sample, drawn) = qualify_top_rates(sample, rates);
-            let (wire, disk) = observed_review_rates(sample, bits, |n| {
-                if bits { throttle_rate_text(n, true) } else { format!("{}/s", ui::bytes(n)) }
-            });
+            let (wire, disk) = observed_review_rates(sample, bits);
             let metrics = reviewed_transfer_metrics_with_units(
                 sample, state, wire.as_deref(), disk.as_deref(),
             );
@@ -2095,8 +2095,8 @@ mod tests {
         assert!(text.contains("8.2 Kbps") && text.contains("1.0 Mbps"));
         assert!(text.contains(&t!("{time} left", time = ui::playtime(17))));
         let (_, _, text) = show(active, fresh, QueueVisualState::Active, false);
-        assert!(text.contains(&format!("{}/s", ui::bytes(1_024))));
-        assert!(text.contains(&format!("{}/s", ui::bytes(125_000))));
+        assert!(text.contains("1.0 KB/s"));
+        assert!(text.contains("125.0 KB/s"));
 
         for _ in 0..2 {
             let held = read(&raw, true, Some(TransferPause::Storage));

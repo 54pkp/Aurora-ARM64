@@ -590,11 +590,10 @@ impl PcmSourceFence {
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
-    fn retire_observed_playback(&self, reason: &'static str) {
-        // Only a completed Pulse playback snapshot can reach here. Unlike
-        // receiver disappearance, mute/route/identity changes on the game
-        // playback are not caused by closing our private recording receiver.
-        // Let this evidence win over an ordinary stop racing its delivery.
+    fn retire_observed_source_loss(&self, reason: &'static str) {
+        // Only completed, affirmative source evidence can reach here.
+        // A canceled probe or disappearance of our private receiver on
+        // shutdown is not this evidence. A known break overrides Stop.
         if let Ok(mut state) = self.0.lock()
             && !matches!(state.state, PcmSourceState::Lost(Some(_)))
         {
@@ -1564,9 +1563,10 @@ mod graph {
                 verified[index] = serial(&props(link)["object.serial"]).unwrap_or(0);
                 all_active &= state == Some("active");
             }
-            if verified.into_iter().filter(|v| *v != 0).count() != required
-                || (required == 2 && verified[0] == verified[1])
-            {
+            if required == 2 && verified[0] != 0 && verified[0] == verified[1] {
+                return Err(denied("ambiguous private audio link generation"));
+            }
+            if verified.into_iter().filter(|v| *v != 0).count() != required {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     "private audio links incomplete",
@@ -1693,10 +1693,31 @@ fn observe_pulse_route(
     assess_pulse_route(streams, grant.key.app_id, grant.owner.pid, pinned).map_err(|fault| {
         let reason = fault.reason();
         if monitoring {
-            grant.source_fence.retire_observed_playback(reason);
+            grant.source_fence.retire_observed_source_loss(reason);
             grant.route_evidence.retire();
         }
         denied(reason)
+    })
+}
+
+// Call only after a complete graph snapshot, with no clock/consent/transport
+// operation inside check. A mismatched port, format, or link in that snapshot
+// is a source break even when Stop raced its delivery.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+fn verify_pinned_graph_observation<T>(
+    source: &PcmSourceFence,
+    monitoring: bool,
+    check: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    check().inspect_err(|error| {
+        if monitoring && error.kind() == io::ErrorKind::NotFound {
+            // The private links may already be disappearing on ordinary
+            // shutdown. Still fail closed while live; do not turn this
+            // absence alone into affirmative replacement evidence.
+            source.retire(true);
+        } else if monitoring {
+            source.retire_observed_source_loss("game audio route generation changed");
+        }
     })
 }
 
@@ -1941,27 +1962,32 @@ mod linux {
                 },
                 || {
                     let g = graph(grant, self.uid)?;
-                    let prove_same_route = || -> io::Result<()> {
-                        if g.playback(grant.owner.pid, self.uid, self.pulse.serial)? != self.source
-                            || g.receiver(self.pid, self.uid, &self.name)? != self.dest
-                        {
+                    verify_pinned_graph_observation(&grant.source_fence, monitoring, || {
+                        if g.playback(grant.owner.pid, self.uid, self.pulse.serial)? != self.source {
                             return Err(denied("game audio route generation changed"));
                         }
-                        active.set(g.check_pinned_format_state(self.source,self.dest,self.source_format.as_ref(),self.links)?);
-                        if monitoring&&!active.get() {
-                            // Close the delivery gate immediately at the
-                            // authenticated paused-link observation. Only the
-                            // completed fresh composite proof upgrades it.
-                            let now=current_mono_ns(grant)?;
-                            pause_episode(grant,now,false,None)?;
+                        Ok(())
+                    })?;
+                    // An expected private receiver teardown is not positive
+                    // evidence against the game route. Still reject this probe.
+                    let receiver = g.receiver(self.pid, self.uid, &self.name)?;
+                    verify_pinned_graph_observation(&grant.source_fence, monitoring, || {
+                        if receiver != self.dest {
+                            return Err(denied("isolated receiver identity changed"));
                         }
                         Ok(())
-                    };
-                    prove_same_route().inspect_err(|_| {
-                        // This is an observed contradiction in a complete
-                        // snapshot, not a probe cancelled by an ordinary Stop.
-                        if monitoring { grant.source_fence.retire(true); }
                     })?;
+                    active.set(verify_pinned_graph_observation(&grant.source_fence, monitoring, ||
+                        g.check_pinned_format_state(self.source, self.dest, self.source_format.as_ref(), self.links))?);
+                    if monitoring && !active.get() {
+                        // Fence a proved link pause before returning this
+                        // observation. If Stop won the race and the old
+                        // episode cannot be paused, it cannot drain either.
+                        let now = current_mono_ns(grant)?;
+                        pause_episode(grant, now, false, None).inspect_err(|_| {
+                            grant.source_fence.retire_observed_source_loss("isolated game audio links are paused");
+                        })?;
+                    }
                     authorized(grant)
                 },
             )?;
@@ -3372,6 +3398,49 @@ mod tests {
     }
 
     #[test]
+    fn w52_pinned_graph_loss_overrides_ordinary_stop_without_reopening_pcm() {
+        let mut entries = fixture();
+        let graph = graph_from(&entries);
+        let src = graph.playback(42, 1000, 110).unwrap();
+        let dest = graph.receiver(64, 1000, "isolated").unwrap();
+        let links = graph.check_links(src, dest, 2).unwrap().serials;
+        let format = graph.source_format(src).unwrap();
+
+        // A control with an unchanged graph may finish only an admitted
+        // packet on ordinary Stop. A new write is never admitted.
+        let ordinary = PcmSourceFence::default();
+        ordinary.retire(false);
+        assert!(verify_pinned_graph_observation(&ordinary, true, ||
+            graph.check_pinned_format_state(src, dest, format.as_ref(), links)).unwrap());
+        assert!(ordinary.submit_generation(0, true, || Ok(())).is_ok());
+        assert!(ordinary.submit_generation(0, false, || Ok(())).is_err());
+
+        // Teardown can remove a private link after Stop without a replacement.
+        let mut teardown = entries.clone();
+        teardown.remove(8);
+        assert!(verify_pinned_graph_observation(&ordinary, true, ||
+            graph_from(&teardown).check_pinned_format_state(src, dest, format.as_ref(), links)).is_err());
+        assert!(ordinary.submit_generation(0, true, || Ok(())).is_ok());
+
+        // Recycled link identity with the same ports and channel layout.
+        entries[8]["info"]["props"]["object.serial"] = json!(999);
+        let replacement = graph_from(&entries);
+        for stop_first in [true, false] {
+            let source = PcmSourceFence::default();
+            if stop_first { source.retire(false); }
+            assert!(verify_pinned_graph_observation(&source, true, ||
+                replacement.check_pinned_format_state(src, dest, format.as_ref(), links)).is_err());
+            if !stop_first { source.retire(false); }
+            assert_eq!(source.observed_reason(), Some("game audio route generation changed"));
+            assert!(source.lost());
+            assert!(source.submit_generation(0, true, || -> io::Result<()> {
+                panic!("a replaced graph must not drain any PCM")
+            }).is_err());
+            assert!(source.resume(1).is_err());
+        }
+    }
+
+    #[test]
     fn w52_recording_pause_expiry_revoke_and_unknown_route_never_rearm() {
         let at=7_000_000_000;
         let proof=|at|evidence::sample_route(||Ok(at),||Ok(()),||Ok(())).unwrap();
@@ -3380,7 +3449,7 @@ mod tests {
             let grant=&receipt.0;
             evidence::publish(grant,proof(at),||Ok(at)).unwrap();
             grant.source_fence.pause(at+1,true,Some(0),||grant.route_evidence.suspend(at+1)).unwrap();
-            if lose {grant.source_fence.retire_observed_playback("game playback changed audio output");}
+            if lose {grant.source_fence.retire_observed_source_loss("game playback changed audio output");}
             else {receipt.revoke();}
             assert!(grant.source_fence.lost());
             assert!(grant.source_fence.resume(at+2).is_err());

@@ -352,6 +352,51 @@ pub(super) fn paint_extended_card(
     }
 }
 
+/// Measured gyro choice: the text and caret never share ink. Reuse this
+/// geometry for both the page extent and actual painted/interactive row.
+pub(super) struct OverviewGyroLayout {
+    pub card: Rect,
+    pub label: Rect,
+    pub choice: Rect,
+    pub value: Rect,
+    pub caret: Rect,
+}
+
+pub(super) fn overview_gyro_layout(
+    p: &Painter, left: f32, y: f32, width: f32, s: f32,
+    card_h: f32, title: &str, mode: &str,
+) -> OverviewGyroLayout {
+    let inset = (12.0 * s).min(width * 0.10);
+    let inner = (width - 2.0 * inset).max(1.0);
+    let inline_w = (250.0 * s).min(width * 0.52);
+    let stacked = inline_w < paint::MIN_HIT_TARGET_PX
+        || inner - inline_w - inset < 64.0 * s;
+    let choice_w = if stacked { inner } else { inline_w };
+    let label_w = if stacked { inner } else { (inner - choice_w - inset).max(1.0) };
+    let pad = (16.0 * s).min(choice_w * 0.12);
+    let caret_w = (16.0 * s).min(choice_w * 0.24);
+    let value_w = (choice_w - 2.0 * pad - caret_w).max(1.0);
+    let measure = |text: &str, width: f32| {
+        controller_label_galley(p, text, w::font(16.0 * s), Color32::WHITE,
+            width, Align2::LEFT_CENTER).size().y
+    };
+    let label_h = measure(title, label_w) + 8.0 * s;
+    let choice_h = (40.0 * s).max(paint::MIN_HIT_TARGET_PX)
+        .max(measure(mode, value_w) + 8.0 * s);
+    let h = card_h.max(if stacked { label_h + choice_h + 2.0 * inset }
+        else { label_h.max(choice_h) + 2.0 * inset });
+    let card = Rect::from_min_size(pos2(left,y),vec2(width,h));
+    let label = Rect::from_min_size(pos2(left+inset,y+inset),
+        vec2(label_w,if stacked {label_h}else{h-2.0*inset}));
+    let choice = Rect::from_min_size(pos2(card.right()-inset-choice_w,
+        if stacked { label.bottom() } else {card.center().y-choice_h/2.0}),
+        vec2(choice_w,choice_h));
+    let value = Rect::from_min_size(pos2(choice.left()+pad,choice.top()),vec2(value_w,choice_h));
+    let caret = Rect::from_center_size(pos2(choice.right()-pad-caret_w/2.0,choice.center().y),
+        vec2(caret_w,(12.0*s).min(choice_h)));
+    OverviewGyroLayout { card, label, choice, value, caret }
+}
+
 pub(super) fn community_hint_rect(layout: &OverviewLayout, s: f32) -> Rect {
     Rect::from_min_size(
         pos2(layout.left, layout.current.bottom() + 2.0 * s),

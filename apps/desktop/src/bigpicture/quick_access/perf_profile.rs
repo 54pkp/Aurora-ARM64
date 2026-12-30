@@ -2430,9 +2430,10 @@ fn unread_steam_profile(rows: &mut DrawerRows<'_>, has_app: bool, basic: bool,
         qa_unread_perf_toggle(rows, qa_id("perf-profile-per-game"), icons::TAG, t!("Use per-game profile"), reason);
     }
     qa_steam_perf_preset(rows, Step { item: None, delta: 0 }, t!("Performance profile"), reason.label(), false);
-    let basic = basic ^ view_mode_button(rows, if basic { t!("Advanced View") } else { t!("Basic View") });
+    let next = basic ^ (view_mode_button(rows, if basic { t!("Advanced View") } else { t!("Basic View") })
+        && super::fence_qam_perf_boundary(rows, super::QamPerfBoundary::View { old_basic: basic }));
     if basic {
-        return basic;
+        return next;
     }
 
     performance_settings_title(rows);
@@ -2458,7 +2459,7 @@ fn unread_steam_profile(rows: &mut DrawerRows<'_>, has_app: bool, basic: bool,
     qa_disabled_perf_slider_with_reason(rows, t!("Sharpness"), &[], reason);
     qa_unread_perf_toggle(rows, qa_id("perf-launcher-hud"), icons::EYE, t!("Show Perf Overlay in Steam"), reason);
     qa_perf_reset(rows, false);
-    basic
+    next
 }
 
 fn disabled_native_toggle(rows: &mut DrawerRows<'_>, icon: &str, label: &str,
@@ -4817,7 +4818,7 @@ impl Panel {
 
     // Keep profile edits on the real store while leaving hardware I/O to the host.
     fn profile_header(
-        &mut self, rows: &mut DrawerRows<'_>, step: Step, active_app: Option<AppId>,
+        &mut self, rows: &mut DrawerRows<'_>, mut step: Step, active_app: Option<AppId>,
         state: &client::State, steam_skin: bool, demo: bool,
     ) -> ProfileHeaderEdit {
         let scope = self.store.active_scope(active_app);
@@ -4854,6 +4855,16 @@ impl Panel {
                 live_edit |= edited && state.playing == active_app;
                 if edited {
                     let after_scope = self.store.active_scope(Some(app_id));
+                    if steam_skin && before_scope != after_scope {
+                        // Rebind before the next row can observe or act on the
+                        // changed per-game store. The accepted scope edit alone
+                        // may still schedule its existing refresh reconciliation.
+                        super::qam_perf_edit_profile(rows.ui.ctx(), after_scope,
+                            self.steam_basic_view, self.diagnostics_open());
+                        let _ = super::fence_qam_perf_boundary(rows, super::QamPerfBoundary::Scope);
+                        self.preset_preview.dismiss();
+                        step = Step { item: None, delta: 0 };
+                    }
                     let after_refresh = self.store.active_profile(Some(app_id)).refresh_target;
                     let running_has_override =
                         running_game_has_refresh_override(&self.store, state.playing);
@@ -4954,9 +4965,21 @@ impl Panel {
 
     fn draw_view_mode_toggle(&mut self, rows: &mut DrawerRows<'_>) {
         if view_mode_button(rows, if self.steam_basic_view { t!("Advanced View") } else { t!("Basic View") }) {
-            self.steam_basic_view = !self.steam_basic_view;
-            rows.ui.ctx().request_repaint();
+            let _ = super::fence_qam_perf_boundary(rows, super::QamPerfBoundary::View {
+                old_basic: self.steam_basic_view,
+            });
         }
+    }
+
+    // Called only after the parent has painted the entire old mode and
+    // checked the retained frame's account, game, viewport and visit.
+    pub(super) fn commit_view_mode(&mut self, old_basic: bool) {
+        if self.steam_basic_view != old_basic { return; }
+        self.steam_basic_view = !old_basic;
+        self.gpu_target_picker.clear();
+        self.preset_preview.dismiss();
+        self.launch_help = PerfLaunchHelp::default();
+        self.panel_mode.begin_draw(None, Instant::now());
     }
 
     pub(super) fn show(
@@ -5030,13 +5053,9 @@ impl Panel {
                 super::PerfUnavailableReason::ProfileLoading
             };
             if steam_skin {
-                let basic = unread_steam_profile(
+                let _ = unread_steam_profile(
                     rows, active_app.is_some(), self.steam_basic_view, native_system_power, reason,
                 );
-                if basic != self.steam_basic_view {
-                    self.steam_basic_view = basic;
-                    rows.ui.ctx().request_repaint();
-                }
             }
             rows.note(reason.label());
             return;
@@ -5086,7 +5105,8 @@ impl Panel {
             refresh_sync,
             displayed_armada,
         } = self.profile_header(rows, step, active_app, &f.app.state, steam_skin, isolated);
-        if before_edit_scope != self.store.active_scope(active_app) {
+        let scope_transition = before_edit_scope != self.store.active_scope(active_app);
+        if scope_transition {
             // The scope toggle itself otherwise leaves the previous scope's
             // in-flight power reply current until the next draw.
             let view = armada_view.map(|mut view| {
@@ -5154,6 +5174,7 @@ impl Panel {
             super::qam_perf_edit_profile(rows.ui.ctx(), self.store.active_scope(active_app),
                 self.steam_basic_view, self.diagnostics_open());
         }
+        let step = if rows.active { step } else { Step { item: None, delta: 0 } };
         let show_advanced = !steam_skin || !self.steam_basic_view;
         if !steam_skin || !show_advanced {
             self.launch_help = PerfLaunchHelp::default();
@@ -6012,7 +6033,11 @@ impl Panel {
         let native_refresh_ui = steam_skin && native_system_power && !isolated;
         let refresh_key = self.current_refresh_retry_key(rows, f, native_refresh_ui, active_app);
         let retry_input = rows.active && rows.ui.is_enabled() && !rows.ui.ctx().will_discard();
-        if retry_input && refresh_key.is_some() {
+        // An accepted per-game switch may reconcile its own refresh plan
+        // after fencing the rest of the frame. It does not activate Retry.
+        let scope_sync_input = steam_skin && scope_transition && pending_refresh_sync.is_some()
+            && rows.ui.is_enabled() && !rows.ui.ctx().will_discard();
+        if (retry_input || scope_sync_input) && refresh_key.is_some() {
             let frame = rows.ui.ctx().cumulative_frame_nr();
             rows.ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(REFRESH_RETRY_FRAME), frame));
         }
@@ -6021,7 +6046,7 @@ impl Panel {
         }
         if let Some(plan) = pending_refresh_sync {
             self.apply_panel_refresh(plan, isolated, f, rows.ui.ctx().clone(),
-                refresh_key.filter(|_| retry_input), false);
+                refresh_key.filter(|_| retry_input || scope_sync_input), false);
         }
 
         #[cfg(target_os = "linux")]
@@ -9252,6 +9277,126 @@ fn w17_view_mode_real_focus_uses_face_and_consumes_one_activation() {
         assert!(frame(false, clip, click(visible, false)));
         assert!(!frame(false, clip, vec![]));
         assert!(!basic); // exactly one A + one visible click, no blank/clipped clicks
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_qam_view_boundary_paints_old_body_once_and_rejects_retired_owner() {
+    use super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+    for (width, scale) in [(660.0_f32, 1.0_f32), (855.0, 1.5)] {
+        for (old_basic, same_owner) in [(true, true), (false, true), (false, false)] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+            let screen = egui::Rect::from_min_size(pos2(0., 0.), vec2(1920., 1800.));
+            let theme = ui::Theme::daylight();
+            let mode_id = qa_id("perf-advanced-view");
+            let owner = egui::Id::new(("qam-boundary-game-visit", 1_u64));
+            let mut focus = Focus::default();
+            focus.current = Some(mode_id);
+            let mut panel = Panel { steam_basic_view: old_basic, ..Panel::default() };
+            let mut old_height = None;
+            for press in [false, true] {
+                let mut called = false;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    if called { return; }
+                    called = true;
+                    let prior = focus.current;
+                    focus.begin(ui, None, press);
+                    let input = super::PendingInput { press, ..Default::default() };
+                    super::begin_qam_perf_edits(ui.ctx(), owner, screen,
+                        super::QamPerfEditInput::from_pending(&input, true, prior, false));
+                    // Unready profile has no fabricated edit scope, but it
+                    // must retain the old mode through the entire paint.
+                    let mut rows = DrawerRows {
+                        ui, theme: &theme, focus: &mut focus, clip: screen,
+                        span: egui::Rangef::new(40.0, 40.0 + width), y: 20.0,
+                        s: scale, active: true, place: Place::Page, open_style: true,
+                    };
+                    let next = unread_steam_profile(&mut rows, true, panel.steam_basic_view(),
+                        false, super::PerfUnavailableReason::ProfileLoading);
+                    assert_eq!(panel.steam_basic_view(), old_basic);
+                    assert_eq!(next, old_basic ^ press);
+                    assert_eq!(rows.active, !press);
+                    if let Some(previous) = old_height {
+                        assert_eq!(rows.y, previous, "the entire switch frame retains the old mode body");
+                    } else { old_height = Some(rows.y); }
+                    if press {
+                        // Another old advanced row cannot consume a forged
+                        // step or focus press after the accepted mode button.
+                        let item = qa_id("perf-profile-fps-disabled");
+                        assert!(super::qa_toggle(&mut rows, Step { item: Some(item), delta: 1 },
+                            item, FPS_TOGGLE_ICON, "fixture", false).is_none());
+                    }
+                    assert!(super::end_qam_perf_edits(ui.ctx()).is_none());
+                    let final_owner = if same_owner { owner } else { owner.with(2_u64) };
+                    let commit = super::take_qam_perf_view_boundary(ui.ctx(), final_owner, screen, old_basic, true);
+                    assert_eq!(commit, press && same_owner);
+                    if commit { panel.commit_view_mode(old_basic); }
+                    assert!(!super::take_qam_perf_view_boundary(ui.ctx(), final_owner, screen, old_basic, true));
+                });
+                out.textures_delta.clear();
+                assert!(called);
+            }
+            assert_eq!(panel.steam_basic_view(), old_basic ^ same_owner);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_qam_per_game_boundary_rebinds_before_a_second_editor_can_act() {
+    use super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+    let screen = egui::Rect::from_min_size(pos2(0., 0.), vec2(660., 800.));
+    let theme = ui::Theme::daylight();
+    let owner = egui::Id::new("qam-per-game-boundary-fixture");
+    let item = qa_id("perf-profile-per-game");
+    let mut focus = Focus::default();
+    focus.current = Some(item);
+    for press in [false, true] {
+        let mut called = false;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), focused: true, ..Default::default()
+        }, |ui| {
+            if called { return; }
+            called = true;
+            let prior = focus.current;
+            focus.begin(ui, None, press);
+            let input = super::PendingInput { press, ..Default::default() };
+            super::begin_qam_perf_edits(ui.ctx(), owner, screen,
+                super::QamPerfEditInput::from_pending(&input, true, prior, false));
+            super::qam_perf_edit_profile(ui.ctx(), ProfileScope::Global, false, false);
+            let mut rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: screen,
+                span: egui::Rangef::new(40., 620.), y: 20., s: 1., active: true,
+                place: Place::Page, open_style: true,
+            };
+            let change = performance_scope_toggle(&mut rows, Step { item: None, delta: 0 },
+                item, icons::TAG, "fixture", false);
+            assert_eq!(change, press.then_some(true));
+            if change.is_some() {
+                super::qam_perf_edit_profile(ui.ctx(), ProfileScope::PerGame(42), false, false);
+                assert!(super::fence_qam_perf_boundary(&mut rows, super::QamPerfBoundary::Scope));
+                assert!(!rows.active);
+                assert!(!view_mode_button(&mut rows, t!("Basic View")));
+                let gate = ui.ctx().data(|d| d.get_temp::<super::QamPerfEditGate>(super::qam_perf_edit_key())).unwrap();
+                let current = gate.current.unwrap();
+                assert_eq!(current.profile, Some((Some(42), false, false)));
+                assert!(current.rows.is_empty());
+                assert!(current.fps_pad_scope.is_none());
+                assert!(!current.input.eligible);
+            }
+            assert!(super::end_qam_perf_edits(ui.ctx()).is_none());
+            assert!(!super::take_qam_perf_view_boundary(ui.ctx(), owner, screen, false, true));
+        });
+        out.textures_delta.clear();
+        assert!(called);
     }
 }
 

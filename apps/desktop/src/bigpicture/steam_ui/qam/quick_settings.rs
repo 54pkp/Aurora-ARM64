@@ -471,6 +471,9 @@ pub(crate) struct QuickSettingsAvailability {
     /// Readback from the same physical source as the displayed gain; not a write credential.
     pub microphone_muted: Option<bool>,
     pub night_mode_disabled: Option<&'static str>,
+    // Passive identity of the exact preference, output and time being shown.
+    // This is an input fence, never a hardware write grant.
+    pub night_interaction: Option<NightInteraction>,
     pub auto_scale_disabled: Option<&'static str>,
 }
 
@@ -846,11 +849,45 @@ fn observe_target<T: Copy + Send + Sync + 'static>(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NightInteraction {
+    pub revision: u64,
+    pub wake: u64,
+    pub output: (u64, u64),
+    pub configured: Option<bool>,
+    pub manual: bool,
+    // New activation's exact civil-morning deadline, not a per-second
+    // or per-minute timer lease. Existing manual Off needs no new expiry.
+    pub activation_expiry: Option<i64>,
+}
+
+impl NightInteraction {
+    pub(crate) fn observed(
+        cfg: super::super::super::system::display_ergonomics::NightModeConfig,
+        revision: u64, wake: u64, output: (u64,u64),
+        painted_time: Option<super::super::super::system::display_ergonomics::NightWallTime>,
+        activation: Option<(super::super::super::system::display_ergonomics::NightWallTime, i64)>,
+    ) -> Option<Self> {
+        if output.0 == 0 { return None; }
+        let manual = cfg.manual_active_at(painted_time)?;
+        let configured = cfg.configured_state_at(painted_time);
+        if cfg.requires_wall_clock() && configured.is_none() { return None; }
+        // The current activation read may cross a real schedule/expiry
+        // boundary after the painted clock sample. Deny that old frame.
+        let current_time = activation.map(|(time, _)| time).or(painted_time);
+        if cfg.manual_active_at(current_time) != Some(manual)
+            || cfg.configured_state_at(current_time) != configured { return None; }
+        let activation_expiry = if manual { None } else { Some(activation?.1) };
+        Some(Self { revision, wake, output, configured, manual, activation_expiry })
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct QuickToggleTarget {
     scope: Option<QuickSettingsDragScope>,
     face: Rect,
     readback: bool,
+    night: Option<NightInteraction>,
 }
 
 #[derive(Clone, Copy)]
@@ -858,6 +895,10 @@ struct QuickTogglePress {
     scope: Option<QuickSettingsDragScope>,
     rect: Rect,
     readback: bool,
+    night: Option<NightInteraction>,
+    // Focus as actually owned after the accepted Night contact. A later
+    // independent focus change cannot be stolen by the old up.
+    night_focus: Option<Id>,
     contact: QamContact,
     frame: u64,
 }
@@ -1637,7 +1678,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                 && (old.is_some() && !pointer_pressed || response.is_pointer_button_down_on())
             {
                 ui.ctx().data_mut(|data| data.insert_temp(nav_key.with("icon-press"), QuickTogglePress {
-                    scope: Some(target.scope), rect: icon_rect, readback: true, contact, frame,
+                    scope: Some(target.scope), rect: icon_rect, readback: true, night: None, night_focus: None, contact, frame,
                 }));
             }
             if stable_nav && !pointer_pressed && !pointer_down && released
@@ -1752,7 +1793,8 @@ pub(crate) fn draw_scoped_quick_settings_sections(
      -> Option<bool> {
         // Stable logical row/surface identity, independent of scroll Y and label.
         let motion_id = ui.id().with(row_id(QUICK_ROWS[index]));
-        type ToggleMotionOwner = (u64, Option<QuickSettingsDragScope>);
+        let night = (index == 6).then_some(availability.night_interaction).flatten();
+        type ToggleMotionOwner = (u64, Option<QuickSettingsDragScope>, Option<NightInteraction>);
         let motion_lease = motion_id.with("qam-toggle-observed-owner");
         let press_key = motion_id.with("qam-quick-toggle-press");
         let previous = take_quick_toggle_press(ui.ctx(), press_key);
@@ -1770,13 +1812,15 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             && visible.contains_rect(rect) && clip.contains_rect(rect);
         if interactive && landing == Some(id) { focus.redirect_direction(id); }
         let painted = on.filter(|_| interactive).map(|readback| QuickToggleTarget {
-            scope: drag_scope, face, readback,
+            scope: drag_scope, face, readback, night,
         });
         let prior_target = observe_target(ui.ctx(), motion_id.with("qam-quick-toggle-painted"), frame, painted);
         let pointer_live = drag_scope.is_some() && !manual_scroll && painted.is_some() && prior_target == Some(painted);
         let previous = previous.filter(|press| pointer_live
             && (press.frame == frame || press.frame.checked_add(1) == Some(frame))
-            && press.scope == drag_scope && press.rect == face && Some(press.readback) == on);
+            && press.scope == drag_scope && press.rect == face && Some(press.readback) == on
+            && press.night == night
+            && (index != 6 || press.night_focus == focus.current));
         let contains = |pos| face.contains(pos);
         let (contact, release_matches) = ui.input(|i| {
             let contact = if !pointer_live || i.events.iter().any(|event| match event {
@@ -1811,7 +1855,8 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                     .is_some_and(|response| response.is_pointer_button_down_on()))
         {
             ui.ctx().data_mut(|data| data.insert_temp(press_key, QuickTogglePress {
-                scope: drag_scope, rect: face, readback, contact, frame,
+                scope: drag_scope, rect: face, readback, night,
+                night_focus: (index == 6).then_some(focus.current).flatten(), contact, frame,
             }));
         }
         let focused = hit.as_ref().is_some_and(|h| h.focused);
@@ -1834,10 +1879,11 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             && super::super::super::handoff::focused(ui.ctx());
         let continuing = ui.ctx().data_mut(|data| {
             let last = data.get_temp::<ToggleMotionOwner>(motion_lease);
-            if motion_live { data.insert_temp(motion_lease, (frame, drag_scope)); }
+            if motion_live { data.insert_temp(motion_lease, (frame, drag_scope, night)); }
             else { data.remove::<ToggleMotionOwner>(motion_lease); }
-            last.is_some_and(|(last, owner)|
-                owner == drag_scope && frame >= last && frame.saturating_sub(last) <= 1)
+            last.is_some_and(|(last, owner, last_night)|
+                owner == drag_scope && last_night == night
+                    && frame >= last && frame.saturating_sub(last) <= 1)
         });
         if let Some(on) = on {
             let sample = primitives::toggle_motion_sample(ui.ctx(), motion_id, on, motion_live && continuing);
@@ -1851,7 +1897,13 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                 &painter, rect, span, icon, title, true, s,
             );
         }
-        on.filter(|_| active && !manual_scroll && prior_target.is_none_or(|previous| previous == painted)
+        let pointer_batch = pointer_pressed || pointer_down || pointer_released;
+        let night_input_live = index != 6 || (drag_scope.is_some()
+            && super::super::super::handoff::focused(ui.ctx())
+            && (!pointer_batch || (!pointer_down && pointer_released && release_matches))
+            && (night.is_none() || prior_target == Some(painted)));
+        on.filter(|_| active && !manual_scroll && night_input_live
+            && prior_target.is_none_or(|previous| previous == painted)
             && hit.is_some_and(|h| h.activated)).map(|on| !on)
     };
 
@@ -1867,7 +1919,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             && ui.opacity() >= 0.99 && visible.contains_rect(row.rect) && clip.contains_rect(row.rect)
             && drag_scope.is_some() && !manual_scroll
             && super::super::super::handoff::focused(ui.ctx()))
-            .map(|(row, _)| QuickToggleTarget { scope: drag_scope, face: row.rect, readback: true });
+            .map(|(row, _)| QuickToggleTarget { scope: drag_scope, face: row.rect, readback: true, night: None });
         let prior_target = observe_target(ui.ctx(), key.with("paint"), frame, target);
         let Some((QuickRow { id, rect, .. }, visible)) = row.zip(visible) else { return false; };
         let stable = target.is_some() && prior_target == Some(target);
@@ -1902,7 +1954,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                     .is_some_and(|r| r.is_pointer_button_down_on()))
         {
             ui.ctx().data_mut(|data| data.insert_temp(key.with("press"), QuickTogglePress {
-                scope: drag_scope, rect, readback: true, contact, frame,
+                scope: drag_scope, rect, readback: true, night: None, night_focus: None, contact, frame,
             }));
         }
         let focused = hit.as_ref().is_some_and(|h| h.focused);
@@ -2336,6 +2388,8 @@ mod tests {
             scope: None,
             rect,
             readback: true,
+            night: None,
+            night_focus: None,
             contact: QamContact::Mouse,
             frame: 7,
         };
@@ -2743,6 +2797,92 @@ mod tests {
                 assert_eq!(h.frame(0.0, None, true, false).2,
                     Some(QuickSettingsSectionIntent::ToggleNightMode));
             }
+        }
+    }
+
+    #[test]
+    fn w52_qam_night_identity_tracks_deadline_not_ordinary_seconds_and_retires_old_contact() {
+        use super::super::super::super::system::display_ergonomics::{NightModeConfig,NightModeSchedule,NightWallTime};
+        let cfg = NightModeConfig::default();
+        let at = |unix, minute| NightWallTime::from_parts(unix, minute).unwrap();
+        let witness = |unix, minute, expiry| {
+            let t=at(unix,minute);
+            NightInteraction::observed(cfg, 9, 2, (7,3), Some(t), Some((t,expiry))).unwrap()
+        };
+        let initial = witness(86_340, 1439, 108_000);
+        let next_second = witness(86_341, 1439, 108_000);
+        let midnight = witness(86_400, 0, 108_000);
+        assert_eq!(initial, next_second);
+        assert_eq!(initial, midnight, "same real morning, not an invented date boundary");
+        assert_eq!(midnight, witness(107_940, 359, 108_000));
+        let morning = witness(108_000, 360, 194_400);
+        assert_ne!(midnight, morning, "06:00 changes the actual next-morning intent");
+        let mut scheduled = cfg;
+        scheduled.enabled = true;
+        scheduled.use_schedule = true;
+        scheduled.schedule = NightModeSchedule::from_hm(22,0,6,0);
+        // Compare existing underlying schedule, not an invented physical
+        // tint. Its actual configured transition is distinct from manual.
+        let before = at(107_940, 359);
+        let after = at(108_000, 360);
+        let before_w = NightInteraction::observed(scheduled,9,2,(7,3),Some(before),Some((before,108_000))).unwrap();
+        let after_w = NightInteraction::observed(scheduled,9,2,(7,3),Some(after),Some((after,194_400))).unwrap();
+        assert!(!before_w.manual && !after_w.manual);
+        assert_eq!(before_w.configured, Some(true));
+        assert_eq!(after_w.configured, Some(false));
+        assert_ne!(before_w, after_w);
+        assert!(NightInteraction::observed(scheduled,9,2,(7,3),Some(before),Some((after,194_400))).is_none(),
+            "a schedule boundary between paint and action must retire the old observation");
+        assert!(NightInteraction::observed(cfg,9,2,(0,3),None,Some((before,108_000))).is_none());
+        assert!(NightInteraction::observed(cfg,9,2,(7,3),None,None).is_none());
+
+        let night = row_id("night-mode");
+        for scale in [1.42_f32,1.42*1.25,1.42*1.50] {
+            let mut h = RevealHarness::new(true,500.0,440.0);
+            h.scale=scale;
+            h.viewport.max.y=h.viewport.top()+500.0*scale;
+            h.availability.night_interaction=Some(initial);
+            h.focus.current=Some(night);
+            assert_eq!(h.frame(0.0,None,false,false).2,None);
+            let pos=h.focus.focused().unwrap().0.center();
+            let tap=|id,pressed| vec![
+                egui::Event::Touch{device_id:egui::TouchDeviceId(1),id:egui::TouchId(id),
+                    phase:if pressed{egui::TouchPhase::Start}else{egui::TouchPhase::End},pos,force:None},
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton{pos,pressed,button:egui::PointerButton::Primary,modifiers:egui::Modifiers::NONE},
+            ];
+            let changes=[
+                morning,
+                NightInteraction{revision:10,..initial},
+                NightInteraction{output:(8,3),..initial},
+                NightInteraction{output:(7,4),..initial},
+                NightInteraction{wake:3,..initial},
+                NightInteraction{configured:Some(true),..initial},
+            ];
+            for (i,changed) in changes.into_iter().enumerate() {
+                h.availability.night_interaction=Some(initial);
+                h.frame(0.0,None,false,false);
+                h.frame(0.0,None,false,false);
+                assert_eq!(h.frame_with_events(0.0,None,false,false,tap(i as u64+1,true)).2,None);
+                h.availability.night_interaction=Some(changed);
+                assert_eq!(h.frame_with_events(0.0,None,false,false,tap(i as u64+1,false)).2,None,
+                    "same Bool and rect must not lend old contact to a changed Night identity");
+                assert_eq!(h.frame(0.0,None,false,false).2,None);
+                assert_eq!(h.frame(0.0,None,true,false).2,Some(QuickSettingsSectionIntent::ToggleNightMode));
+                h.frame(0.0,None,false,false);
+            }
+            h.availability.night_interaction=Some(initial);
+            h.frame(0.0,None,false,false);
+            assert_eq!(h.frame_with_events(0.0,None,false,false,tap(98,true)).2,None);
+            h.focus.current=Some(row_id("volume"));
+            assert_eq!(h.frame_with_events(0.0,None,false,false,tap(98,false)).2,None);
+            assert_ne!(h.focus.current,Some(night), "old up does not steal an independent focus change");
+            h.focus.current=Some(night);
+            h.frame(0.0,None,false,false);
+            assert_eq!(h.frame_with_events(0.0,None,false,false,tap(99,true)).2,None);
+            h.availability.night_interaction=Some(midnight);
+            assert_eq!(h.frame_with_events(0.0,None,false,false,tap(99,false)).2,
+                Some(QuickSettingsSectionIntent::ToggleNightMode));
         }
     }
 

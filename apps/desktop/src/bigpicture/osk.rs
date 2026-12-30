@@ -11,6 +11,7 @@ use super::paint;
 use super::steam_skin::SpOskPalette;
 use super::steam_skin_osk::{self, OskSkinColors};
 use super::steam_ui::{glyphs::SteamGlyph, osk as steam_osk};
+pub(crate) use super::steam_ui::chrome::launcher_caret::ActivityCursor;
 use super::steam_ui::chrome::launcher_caret::{
     launcher_caret_from_paint, osk_cluster, osk_cluster_spans, osk_snap_caret,
 };
@@ -1107,6 +1108,7 @@ struct ChatSelection {
 
 #[derive(Clone, Copy)]
 struct ChatSelectionSurface {
+    activity: bool,
     target: Id,
     viewport: egui::ViewportId,
     frame: u64,
@@ -1223,6 +1225,9 @@ pub struct OskState {
     pub selected_all: bool,
     chat_selection: Option<ChatSelection>,
     chat_selection_surface: Option<ChatSelectionSurface>,
+    activity_ime_armed: bool,
+    activity_ime_composing: bool,
+    activity_ime_frame: Option<(egui::ViewportId,u64)>,
     active_target: Option<Id>,
     launcher_paste: Option<LauncherPaste>,
     retired_steam_layer: RetiredSteamLayer,
@@ -1341,6 +1346,7 @@ impl Default for OskState {
             selected_all: false,
             chat_selection: None,
             chat_selection_surface: None,
+            activity_ime_armed: false, activity_ime_composing: false, activity_ime_frame: None,
             active_target: None,
             launcher_paste: None,
             retired_steam_layer: RetiredSteamLayer::default(),
@@ -2358,6 +2364,9 @@ impl OskState {
     pub(super) fn clear_chat_selection_surface(&mut self) {
         self.chat_selection = None;
         self.chat_selection_surface = None;
+        self.activity_ime_armed=false;
+        self.activity_ime_composing=false;
+        self.activity_ime_frame=None;
     }
 
     // Called by the authenticated chat composer, never by a plain/secret
@@ -2365,17 +2374,106 @@ impl OskState {
     pub(super) fn observe_chat_selection_surface(
         &mut self, ctx: &egui::Context, target: super::ChatTarget,
     ) {
-        let target = Id::unique(("bp-osk-chat", target));
+        self.observe_selection_owner(ctx, Id::unique(("bp-osk-chat", target)), false);
+    }
+
+    pub(super) fn observe_activity_selection(&mut self, ctx: &egui::Context, target: Id) {
+        self.observe_selection_owner(ctx, target, true);
+    }
+
+    fn observe_selection_owner(&mut self, ctx: &egui::Context, target: Id, activity: bool) {
         if self.active_target == Some(target) {
             let v = ctx.viewport_id();
             let frame = ctx.cumulative_frame_nr();
-            if self.chat_selection_surface.is_none_or(|prior| {
-                prior.target != target || prior.viewport != v || frame.saturating_sub(prior.frame) > 1
+            if self.chat_selection_surface.map_or(!activity, |prior| {
+                prior.activity != activity || prior.target != target || prior.viewport != v || frame.saturating_sub(prior.frame) > 1
             }) {
                 self.chat_selection = None;
             }
-            self.chat_selection_surface = Some(ChatSelectionSurface { target, viewport: v, frame });
+            self.chat_selection_surface = Some(ChatSelectionSurface { activity, target, viewport: v, frame });
         }
+    }
+
+    /// Normalize the actual platform commit in event order, without saving
+    /// preedit characters. A late commit from the old target cannot insert.
+    #[allow(deprecated)] // Accept older backends’ Enabled/Disabled, too.
+    pub(super) fn route_activity_ime(&mut self, ctx: &egui::Context, target: Id) {
+        use egui::{Event, ImeEvent, Key};
+        let live = self.active_target == Some(target) && self.chat_selection_surface_current(ctx)
+            && self.chat_selection_surface.is_some_and(|s| s.activity) && super::handoff::focused(ctx);
+        if !live { self.activity_ime_armed=false; self.activity_ime_composing=false; }
+        let stamp=(ctx.viewport_id(),ctx.cumulative_frame_nr());
+        let replay=self.activity_ime_frame==Some(stamp) || ctx.current_pass_index()!=0 || ctx.will_discard();
+        let touched=ctx.input_mut(|i| {
+            if !self.activity_ime_composing && !i.events.iter().any(|e| matches!(e,Event::Ime(_))) {
+                return false;
+            }
+            let events=std::mem::take(&mut i.events);
+            let editing=self.activity_ime_composing || events.iter().any(|e| matches!(e,
+                Event::Ime(ImeEvent::Commit(_) | ImeEvent::Preedit {..} | ImeEvent::DeleteSurrounding {..})));
+            let cancel=editing && events.iter().any(draft_escape_edge);
+            // A surrounding-text replacement requires its own verified context.
+            // Don't apply just the insertion portion to this local selection.
+            let replacement=events.iter().any(|e| matches!(e,Event::Ime(ImeEvent::DeleteSurrounding {..})));
+            let echo: Vec<bool> = events.iter().enumerate().map(|(n,e)| {
+                let Event::Text(value)=e else {return false;};
+                [n.checked_sub(1),n.checked_add(1)].into_iter().flatten()
+                    .any(|k| matches!(events.get(k),Some(Event::Ime(ImeEvent::Commit(text))) if value==text))
+            }).collect();
+            for (n,event) in events.into_iter().enumerate() {
+                match event {
+                    Event::Ime(ImeEvent::Preedit {text,..}) if live && !replay && !cancel => {
+                        self.activity_ime_armed=true; self.activity_ime_composing=!text.is_empty();
+                    }
+                    Event::Ime(ImeEvent::Commit(text)) => {
+                        if live && !replay && !cancel && !replacement && self.activity_ime_armed && !text.is_empty() {
+                            i.events.push(Event::Text(text));
+                        }
+                        self.activity_ime_armed=false; self.activity_ime_composing=false;
+                    }
+                    Event::Ime(ImeEvent::Enabled) if live && !replay && !cancel => self.activity_ime_armed=true,
+                    Event::Ime(ImeEvent::Disabled | ImeEvent::DeleteSurrounding {..}) => {
+                        self.activity_ime_armed=false; self.activity_ime_composing=false;
+                    }
+                    Event::Ime(_) => {}
+                    Event::Text(_) if echo[n] || self.activity_ime_composing || cancel || replacement => {}
+                    Event::Key { key:Key::Enter|Key::Escape|Key::Space|Key::Backspace|Key::Delete|
+                        Key::ArrowLeft|Key::ArrowRight|Key::ArrowUp|Key::ArrowDown,.. } if editing => {}
+                    other => i.events.push(other),
+                }
+            }
+            if cancel { self.activity_ime_armed=false; self.activity_ime_composing=false; }
+            editing
+        });
+        if touched {
+            self.activity_ime_frame=Some(stamp);
+            self.reserve_physical_draft_frame(ctx);
+        }
+    }
+
+    pub(super) fn activity_cursor(&self, target: Id, text: &str) -> Option<ActivityCursor> {
+        if self.active_target != Some(target) { return None; }
+        let anchor = self.chat_selection_range(text).and_then(|_| self.chat_selection.map(|s| s.anchor));
+        Some(ActivityCursor::capture(text, self.caret, anchor, self.selected_all))
+    }
+
+    pub(super) fn restore_activity_cursor(&mut self, text: &str, saved: ActivityCursor) {
+        if !saved.current(text) { return; }
+        self.caret = saved.caret;
+        self.selected_all = saved.all;
+        self.chat_selection = saved.anchor.map(|anchor| ChatSelection {
+            anchor, active: self.caret, revision: Id::new(text),
+        });
+    }
+
+    pub(super) fn bind_activity_cursor(&mut self, target: Id, text: &str, saved: Option<ActivityCursor>) {
+        let changed = self.active_target != Some(target);
+        self.sync_target(target, text);
+        if changed && let Some(saved) = saved { self.restore_activity_cursor(text, saved); }
+    }
+
+    pub(super) fn activity_selection_range(&self, text: &str) -> Option<std::ops::Range<usize>> {
+        if self.selected_all { Some(0..text.chars().count()) } else { self.chat_selection_range(text) }
     }
 
     fn chat_selection_surface_current(&self, ctx: &egui::Context) -> bool {
@@ -2450,6 +2548,73 @@ impl OskState {
     }
 }
 
+
+#[cfg(test)]
+mod w52_activity_edit_restore_tests {
+    use super::*;
+
+    fn input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {focused:true,events,..Default::default()}
+    }
+    fn shift_right() -> egui::Event {
+        egui::Event::Key {key:egui::Key::ArrowRight,physical_key:None,pressed:true,
+            repeat:false,modifiers:egui::Modifiers::SHIFT}
+    }
+    #[test]
+    fn w52_activity_real_selection_reopens_reversed_uses_ime_once_and_rejects_late_commit() {
+        let ctx=egui::Context::default();
+        let a=Id::new("synthetic-status-A"); let b=Id::new("synthetic-status-B");
+        let prefix="中Ae\u{301}".repeat(60);
+        let pos=prefix.chars().count();
+        let mut text=format!("{prefix}👩‍🚀末");
+        let mut k=OskState::local_draft();
+        let mut other=String::from("B");
+        k.bind_activity_cursor(a,&text,None); k.caret=pos;
+        let _=ctx.run_ui(input(vec![]),|_| k.observe_activity_selection(&ctx,a));
+        let _=ctx.run_ui(input(vec![shift_right()]),|_| {
+            k.route_activity_ime(&ctx,a);
+            edit_template_search_physical(&mut k,&mut text,&ctx,false);
+            assert_eq!(k.chat_selection_range(&text),Some(pos..pos+3));
+            k.observe_activity_selection(&ctx,a);
+        });
+        let saved=k.activity_cursor(a,&text).unwrap();
+        k.bind_activity_cursor(b,&other,Some(saved));
+        assert_eq!(k.caret,1); assert!(k.chat_selection_range(&other).is_none());
+        let _=ctx.run_ui(input(vec![egui::Event::Ime(egui::ImeEvent::Commit("旧".into()))]),|_| {
+            k.route_activity_ime(&ctx,b); edit_template_search_physical(&mut k,&mut other,&ctx,false);
+            assert_eq!(other,"B");
+        });
+        k.bind_activity_cursor(a,&text,Some(saved));
+        assert_eq!(k.caret,pos+3);
+        let _=ctx.run_ui(input(vec![]),|_| k.observe_activity_selection(&ctx,a));
+        let _=ctx.run_ui(input(vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit{text:"han".into(),active_range_chars:None}),
+            egui::Event::Ime(egui::ImeEvent::Commit("汉".into())),egui::Event::Text("汉".into()),
+        ]),|_| {
+            k.route_activity_ime(&ctx,a);
+            edit_template_search_physical(&mut k,&mut text,&ctx,false);
+            assert_eq!(text,format!("{prefix}汉末")); assert_eq!(k.caret,pos+1);
+            assert!(k.chat_selection_range(&text).is_none()); assert!(k.physical_draft_frame(&ctx));
+        });
+        let reversed=ActivityCursor::capture(&text,pos,Some(pos+1),false);
+        k.bind_activity_cursor(b,&other,None);
+        k.bind_activity_cursor(a,&text,Some(reversed));
+        assert_eq!(k.caret,pos); assert_eq!(k.chat_selection_range(&text),Some(pos..pos+1));
+        assert!(delete_after_caret(&mut k,&mut text)); assert_eq!(text,format!("{prefix}末"));
+    }
+
+    #[test]
+    fn w52_activity_avoid_band_never_overlaps_either_dock() {
+        let screen=Rect::from_min_max(pos2(12.0,20.0),pos2(812.0,420.0));
+        for h in [0.0_f32,153.5,400.0,999.0] {
+            let h_clamped=h.min(400.0_f32);
+            let top=activity_editor_band(screen,h,true);
+            let bottom=activity_editor_band(screen,h,false);
+            assert_eq!((top.top(),top.bottom()),(20.0+h_clamped,420.0));
+            assert_eq!((bottom.top(),bottom.bottom()),(20.0,420.0-h_clamped));
+        }
+    }
+}
 
 #[cfg(test)]
 mod w35_owned_asset_tests {
@@ -2955,8 +3120,13 @@ fn edit_physical_with_managed_paste(
     let mut pairs = pairs.into_iter().peekable();
     let mut position = 0;
     let composing = state.composing();
-    let chat_selection_visible = chat_paste && state.chat_selection_surface_current(ctx);
-    let extend_selection = chat_selection_visible && !arrows_navigate && !composing;
+    // Only the painted Activity editor opts in. This does not grant chat's
+    // paste, multiline or clipboard permissions to a visit-local reply.
+    let activity_owner = state.chat_selection_surface.is_some_and(|s| s.activity);
+    let activity_visible = activity_owner && state.chat_selection_surface_current(ctx);
+    if activity_owner && !activity_visible { state.clear_chat_selection_surface(); }
+    let chat_selection_visible = (chat_paste || activity_visible) && state.chat_selection_surface_current(ctx);
+    let extend_selection = chat_selection_visible && (!arrows_navigate || activity_visible) && !composing;
     if chat_paste && (!chat_selection_visible || arrows_navigate) {
         state.clear_chat_selection_surface();
     }
@@ -4680,6 +4850,16 @@ pub(super) fn overlay_height_for_ctx(ctx: &egui::Context, screen: Rect, s: f32, 
     }
 }
 
+/// The destination field follows the same measured dock as the keyboard.
+pub(super) fn activity_editor_band(screen: Rect, keyboard_height: f32, dock_top: bool) -> Rect {
+    let h = keyboard_height.clamp(0.0, screen.height().max(0.0));
+    if dock_top {
+        Rect::from_min_max(pos2(screen.left(), screen.top()+h), screen.max)
+    } else {
+        Rect::from_min_max(screen.min, pos2(screen.right(), screen.bottom()-h))
+    }
+}
+
 /// Compatibility entry point for existing Big Picture frame callers.
 pub fn overlay_height(screen: Rect, s: f32, state: &OskState) -> f32 {
     if super::FRAME_STEAM_SKIN.with(std::cell::Cell::get) {
@@ -5042,6 +5222,13 @@ fn draw_overlay_pass(
         return Vec::new();
     }
     let physical_draft = state.physical_draft_frame(ui.ctx());
+    let activity_ime_frame = state.activity_ime_frame == Some((ui.ctx().viewport_id(),ui.ctx().cumulative_frame_nr()));
+    if (state.activity_ime_composing || activity_ime_frame) && (input.back || input.toggle) {
+        // Only the system composition layer closes on this physical edge.
+        state.activity_ime_armed=false; state.activity_ime_composing=false;
+        state.discard_presses(); state.cancel_confirm();
+        input=OskInput::default();
+    }
     // Save the original competing input batch before popup/trigger routing
     // consumes it. A native slide never shares an edit with A/RT/other keys.
     let native_extended_competing = input.confirm || input.dir.is_some() || input.lt || input.rt
@@ -5365,29 +5552,149 @@ fn paint_steam_launcher_osk_gutters(p: &Painter, screen: Rect, panel: Rect) {
     steam_osk::wash::paint_osk_wash(p, screen, panel, 1.0, false, |_, _, _, _| {});
 }
 
-/// Paint actual native caps with a fresh isolated state. No overlay host, target,
-/// input, global focus, shell reservation, assets, preference sync or writes.
-/// The unarmed renderer returns before any dispatch or retained input.
+/// One visit's isolated sample and input method. This state has no real
+/// edit target, clipboard/asset owner, preference writer or live input host.
+pub(super) struct ThemePreviewState {
+    state: OskState,
+    sample: String,
+}
+
+impl ThemePreviewState {
+    fn make(prefs: &OskPreferences, interactive: bool) -> Self {
+        let mut state = OskState::default();
+        state.preview_only = true;
+        state.nav_sounds = false;
+        state.instant_menus = true;
+        // Preview permits the configured Pinyin layout, not just layouts
+        // usable by a protected live input field.
+        state.chinese_layout = interactive;
+        let mut local = prefs.clone();
+        local.key_hover_haptics = false;
+        local.trigger_clicks = false;
+        state.apply_preferences(local);
+        Self { state, sample: String::new() }
+    }
+
+    pub(super) fn new(prefs: &OskPreferences) -> Self {
+        Self::make(prefs, true)
+    }
+
+    pub(super) fn sample(&self) -> &str { &self.sample }
+
+    fn append(&mut self, text: &str) {
+        let room = 32usize.saturating_sub(self.sample.chars().count());
+        self.sample.extend(text.chars().filter(|ch| !ch.is_control()).take(room));
+    }
+
+    fn choose(&mut self, index: usize) {
+        if let Some(word) = self.state.pinyin.commit(index) {
+            self.append(word);
+        } else if index == 0 && !self.state.pinyin.is_empty() {
+            let raw = self.state.pinyin.preedit().to_owned();
+            self.state.pinyin.clear();
+            self.append(&raw);
+        }
+    }
+
+    /// Intentionally does not dispatch KeyOp or return OverlayAction to a
+    /// caller. Only a closed list of paint-derived operations can reach here.
+    pub(super) fn activate(&mut self, hit: ThemePreviewHit) -> bool {
+        use ThemePreviewOp::*;
+        match hit.op {
+            Char(ch) if self.state.pinyin_enabled &&
+                (ch.is_ascii_alphabetic() || (ch == '\'' && !self.state.pinyin.is_empty())) => {
+                self.state.pinyin.push(ch.to_ascii_lowercase());
+            }
+            Char(' ') | Done if !self.state.pinyin.is_empty() => self.choose(0),
+            Char(ch) => {
+                let mut utf8 = [0; 4];
+                if !self.state.pinyin.is_empty() { self.choose(0); }
+                self.append(ch.encode_utf8(&mut utf8));
+            }
+            Text(text) => self.append(text),
+            Erase if !self.state.pinyin.is_empty() => { self.state.pinyin.backspace(); }
+            Erase => { self.sample.pop(); }
+            Pick(index) => self.choose(index),
+            Previous => { self.state.pinyin.prev_page(); }
+            Next => { self.state.pinyin.next_page(); }
+            Layout => self.state.switch_layout(),
+            Done => return true,
+        }
+        false
+    }
+
+    pub(super) fn paint(
+        &mut self, ui: &mut Ui, t: &Theme, screen: Rect, scale: f32,
+    ) -> Option<ThemePreviewPaint> {
+        paint_theme_preview_state(ui, t, screen, scale, &mut self.state, true)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemePreviewOp {
+    Char(char),
+    Text(&'static str),
+    Erase,
+    Pick(usize),
+    Previous,
+    Next,
+    Layout,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ThemePreviewHit {
+    pub(super) id: Id,
+    pub(super) rect: Rect,
+    op: ThemePreviewOp,
+}
+
+impl ThemePreviewHit {
+    fn from_cap(cap: &RenderedCap, rect: Rect) -> Option<Self> {
+        use OverlayAction as A;
+        use ThemePreviewOp as P;
+        let op = match cap.op {
+            KeyOp::Action(A::Char(ch)) => P::Char(ch),
+            KeyOp::InsertText(text) => P::Text(text),
+            KeyOp::Action(A::Backspace | A::ForwardDelete) => P::Erase,
+            KeyOp::Candidate(index) => P::Pick(index),
+            KeyOp::Action(A::PageUp) => P::Previous,
+            KeyOp::Action(A::PageDown) => P::Next,
+            KeyOp::ToggleLang => P::Layout,
+            KeyOp::Action(A::Submit | A::Hide) => P::Done,
+            // Clipboard, shortcuts, external links and non-editing caps
+            // cannot become interactions in the Settings preview.
+            _ => return None,
+        };
+        Some(Self { id: cap.id, rect, op })
+    }
+}
+
+pub(super) struct ThemePreviewPaint {
+    panel: Rect,
+    pub(super) layout: OskInputLanguage,
+    pub(super) composition_revision: u64,
+    pub(super) hits: Vec<ThemePreviewHit>,
+}
+
+/// Retain the paint-only API used by existing layout and frozen-theme tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn paint_theme_preview(
     ui: &mut Ui, t: &Theme, screen: Rect, scale: f32, prefs: &OskPreferences,
 ) -> Option<Rect> {
+    let mut preview = ThemePreviewState::make(prefs, false);
+    paint_theme_preview_state(ui, t, screen, scale, &mut preview.state, false)
+        .map(|paint| paint.panel)
+}
+
+fn paint_theme_preview_state(
+    ui: &mut Ui, t: &Theme, screen: Rect, scale: f32, state: &mut OskState, interactive: bool,
+) -> Option<ThemePreviewPaint> {
     if !screen.is_finite() || !screen.is_positive() || !is_steam_skin(ui.ctx()) { return None; }
-    let mut state = OskState::default();
-    state.preview_only = true;
-    state.nav_sounds = false;
-    state.instant_menus = true;
-    let mut local = prefs.clone();
-    local.key_hover_haptics = false;
-    local.trigger_clicks = false;
-    state.apply_preferences(local);
-    // Choose the real overlay scale against its viewport, not the smaller
-    // preview aperture; the native geometry applies the OSK preference once.
-    let overlay_s = effective_steam_osk_scale(ui.ctx(), ui.ctx().content_rect(), scale, &state);
-    let s = fit_steam_osk_height(screen, overlay_s, &state);
-    let g = SteamOskGeometry::measure(s, &state);
-    // Five interactive rows have a minimum height. When the full native grid
-    // cannot fit even at minimum scale, shrink its PAINT only, including Done.
-    // No live key geometry or hit target is changed or made interactive.
+    // Choose against the actual viewport; apply the OSK preference only once.
+    let overlay_s = effective_steam_osk_scale(ui.ctx(), ui.ctx().content_rect(), scale, state);
+    let s = fit_steam_osk_height(screen, overlay_s, state);
+    let g = SteamOskGeometry::measure(s, state);
     let factor = (screen.height() / g.total).min(1.0);
     if !factor.is_finite() || factor <= 0.0 { return None; }
     let (source, tr) = if factor < 1.0 {
@@ -5397,19 +5704,93 @@ pub(super) fn paint_theme_preview(
     if !source.is_finite() || !source.is_positive() { return None; }
     let panel = g.panel(source, false);
     let clip = tr.inverse().mul_rect(screen.intersect(ui.clip_rect())).intersect(source);
+    let mut scratch = OskPassScratch::default();
     let mut render = |ui: &mut Ui| {
         let mut picked = None;
-        let mut scratch = OskPassScratch::default();
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt("settings-keyboard-theme-preview").max_rect(source));
         child.set_clip_rect(clip);
-        let actions = draw_panel(&mut state, &mut child, t, s, source, panel, false,
+        let actions = draw_panel(state, &mut child, t, s, source, panel, false,
             g.key, g.utility, g.row_gap, g.top, Some(g), 0.0, t!("Done"),
             OskInput::default(), None, [false; 2], false, false, false, None, None,
             &mut picked, &mut scratch);
         debug_assert!(actions.is_empty() && picked.is_none());
     };
     if factor < 1.0 { ui.with_visual_transform(tr, render); } else { render(ui); }
-    Some(tr.mul_rect(panel).intersect(screen))
+    // The hit geometry travels through exactly the same transformation as
+    // the ink, and only completely painted, actionable caps are admitted.
+    let hits = if interactive {
+        let cap_clip = panel.intersect(clip);
+        let physical_clip = screen.intersect(ui.clip_rect());
+        scratch.caps.iter().filter(|cap| complete_cap(cap.rect, cap_clip))
+            .filter_map(|cap| {
+                let rect = tr.mul_rect(cap.rect);
+                physical_clip.contains_rect(rect).then_some(())?;
+                ThemePreviewHit::from_cap(cap, rect)
+            }).collect()
+    } else {
+        Vec::new()
+    };
+    Some(ThemePreviewPaint {
+        panel: tr.mul_rect(panel).intersect(screen),
+        layout: state.current_language(),
+        composition_revision: state.pinyin.revision(),
+        hits,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn w52_theme_preview_native_candidates_switch_and_clip_without_live_edit() {
+    let ctx = egui::Context::default();
+    crate::ui::install_fonts(&ctx);
+    let before = OskPreferences {
+        current_layout: Some(OskInputLanguage::ZhCnPinyin),
+        enabled_languages: vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty],
+        scale_pct: 125,
+        ..Default::default()
+    };
+    let underlying = OskPreferences { scale_pct: 75, ..Default::default() };
+    ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), underlying.clone()));
+    let mut local = ThemePreviewState::new(&before);
+    let viewport = Rect::from_min_size(pos2(10., 11.), vec2(800., 570.));
+    let board = Rect::from_min_size(pos2(35., 65.), vec2(540., 185.));
+    let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
+    let theme = Theme::default();
+    let mut frame = ctx.run_ui(raw.clone(), |ui| {
+        let caps = local.paint(ui, &theme, board, 1.5).expect("native mini-board");
+        assert_eq!(caps.layout, OskInputLanguage::ZhCnPinyin);
+        let key = |ch| *caps.hits.iter().find(|h| h.op == ThemePreviewOp::Char(ch)).unwrap();
+        assert!(!local.activate(key('n')));
+        assert!(!local.activate(key('i')));
+        assert!(local.sample().is_empty() && painted_keyboard_rect(ui.ctx()).is_none());
+    });
+    frame.textures_delta.clear();
+    let mut frame = ctx.run_ui(raw.clone(), |ui| {
+        let caps = local.paint(ui, &theme, board, 1.5).unwrap();
+        let words: Vec<_> = caps.hits.iter().filter(|h| matches!(h.op, ThemePreviewOp::Pick(_))).collect();
+        assert!(!words.is_empty() && words.iter().all(|h| h.rect.is_positive() && board.contains_rect(h.rect)));
+        assert!(words.windows(2).all(|w| w[0].rect.right() <= w[1].rect.left()));
+        let word = *words[0];
+        let lang = *caps.hits.iter().find(|h| h.op == ThemePreviewOp::Layout).unwrap();
+        assert!(!local.activate(word));
+        assert!(!local.sample().is_empty());
+        assert!(!local.activate(lang));
+        assert!(local.state.pinyin.is_empty());
+        assert_eq!(local.state.prefs.current_layout, before.current_layout);
+    });
+    frame.textures_delta.clear();
+    let mut frame = ctx.run_ui(raw, |ui| {
+        let clip = Rect::from_min_max(board.min, pos2(board.center().x, board.bottom()));
+        ui.set_clip_rect(clip);
+        let caps = local.paint(ui, &theme, board, 1.5).unwrap();
+        assert_eq!(caps.layout, OskInputLanguage::EnUsQwerty);
+        assert!(!caps.hits.is_empty());
+        assert!(caps.hits.iter().all(|h| clip.contains_rect(h.rect) && !matches!(h.op, ThemePreviewOp::Pick(_))));
+        assert!(painted_keyboard_rect(ui.ctx()).is_none());
+    });
+    frame.textures_delta.clear();
+    assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))), Some(underlying));
 }
 
 #[allow(clippy::too_many_arguments)]

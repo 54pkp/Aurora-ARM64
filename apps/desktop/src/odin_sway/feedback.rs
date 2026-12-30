@@ -948,6 +948,19 @@ impl FeedbackCache {
         Some(accepted)
     }
 
+    fn night_sdr_identity(&self, scope: &DisplayScope, now: std::time::Instant) -> Option<(u64,u64)> {
+        let accepted = self.current_receipt(scope, now)?;
+        if scope.connection.is_none() || accepted.observed_generation == 0
+            || self.context_revision == u64::MAX
+            || self.watch.as_ref().is_some_and(|watch| watch.connection != accepted.receipt.connection)
+            || self.mode_hint.as_ref().is_some_and(|hint| !hint.agrees(&accepted.receipt.observation))
+        { return None; }
+        let color = self.snapshot(scope, now).color_observation();
+        (color.managed && color.hdr == Some(false)
+            && color.mapping == crate::bigpicture::color_pass::OutputColorMapping::Legacy)
+            .then_some((accepted.observed_generation, self.context_revision))
+    }
+
     fn snapshot(&self, scope: &DisplayScope, now: std::time::Instant) -> LiveDisplayFeedback {
         let Some(accepted) = self.current_receipt(scope, now) else {
             return LiveDisplayFeedback { managed: true, ..Default::default() };
@@ -1063,6 +1076,15 @@ pub(crate) fn live_current_output_mode(wake: u64, after: std::time::Instant) -> 
     if scope.connection.is_none() { return NominalOutputReadback::NoManagedChannel; }
     let Ok(cache) = DISPLAY_FEEDBACK.try_lock() else { return NominalOutputReadback::Waiting; };
     cache.nominal_status(&scope, after, std::time::Instant::now())
+}
+
+/// Passive exact *observed* output/context revision for the native Night
+/// Mode input fence. Reuse the currently accepted authenticated color sample;
+/// old Sway need not provide optional DRM flip or DSI mapping fields.
+/// This is a readback identity, not an output write/physical tint receipt.
+pub(crate) fn live_night_sdr_identity(wake: u64) -> Option<(u64, u64)> {
+    let scope = display_scope(wake)?;
+    DISPLAY_FEEDBACK.try_lock().ok()?.night_sdr_identity(&scope, std::time::Instant::now())
 }
 
 /// Passive joint proof for automatic *internal* backlight only. Mode and
@@ -1661,6 +1683,40 @@ mod tests {
             "frames":[{"source_seq":seq,"commit_seq":u32::MAX-2,"present_ns":ns},
             {"source_seq":seq+1,"commit_seq":2,"present_ns":ns+8_000_000},
             {"source_seq":seq+2,"commit_seq":10,"present_ns":ns+32_000_000}]})
+    }
+
+    #[test]
+    fn w52_night_sdr_identity_uses_real_legacy_output_and_retires_context() {
+        let scope=fixture_scope(1,77);
+        let t=std::time::Instant::now();
+        let mut cache=FeedbackCache::default();
+        let accept=|cache:&mut FeedbackCache,now,connector,hdr| {
+            let ticket=cache.begin(&scope,now).unwrap();
+            cache.finish(&ticket,now,Some(fixture_receipt(&fixture_output(connector,hdr,1920,60000),22)));
+        };
+        accept(&mut cache,t,"DSI-1",Some(false));
+        let a=cache.night_sdr_identity(&scope,t).unwrap();
+        assert_ne!(a.0,0);
+        assert!(cache.night_sdr_identity(&fixture_scope(2,77),t).is_none());
+        assert!(cache.night_sdr_identity(&scope,t+DISPLAY_TTL).is_none());
+        // Even if same connector/Bool returns after a real context retirement,
+        // the previous contact must not survive. No optional DRM flip needed.
+        cache.retire_output(None,t);
+        assert!(cache.night_sdr_identity(&scope,t).is_none());
+        let t=t+DISPLAY_RETRY_MIN;
+        accept(&mut cache,t,"DSI-1",Some(false));
+        let b=cache.night_sdr_identity(&scope,t).unwrap();
+        assert_ne!(a,b);
+        let t=t+DISPLAY_TTL;
+        accept(&mut cache,t,"HDMI-A-1",Some(false));
+        let external=cache.night_sdr_identity(&scope,t).unwrap();
+        assert_ne!(b,external,"legitimate external SDR uses the same original gate");
+        let t=t+DISPLAY_TTL;
+        accept(&mut cache,t,"HDMI-A-1",Some(true));
+        assert!(cache.night_sdr_identity(&scope,t).is_none());
+        let t=t+DISPLAY_TTL;
+        accept(&mut cache,t,"HDMI-A-1",None);
+        assert!(cache.night_sdr_identity(&scope,t).is_none());
     }
 
     #[test]

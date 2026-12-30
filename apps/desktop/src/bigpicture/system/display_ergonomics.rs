@@ -565,6 +565,15 @@ impl NightWallTime {
         { None } // native color controls are Linux-only; no guessed UTC or midnight
     }
 
+    /// Read-only UI interaction witness: the same real local sample and
+    /// validated morning deadline that a new manual activation would use.
+    /// No preference change, and no invented day or guessed UTC offset.
+    pub(crate) fn interaction_morning() -> Option<(Self, i64)> {
+        let observed = Self::activation()?;
+        ManualNight::from_activation(Some(observed))?;
+        Some(observed)
+    }
+
     fn activation() -> Option<(Self, i64)> {
         #[cfg(target_os = "linux")]
         {

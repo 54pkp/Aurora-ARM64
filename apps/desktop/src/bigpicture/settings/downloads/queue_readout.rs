@@ -8,7 +8,7 @@ use model::{AppId, DownloadPhase as Phase, DownloadStatus};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-use super::download_rate::{observed_wire_rate, qualify_transfer_rates};
+use super::download_rate::{qualify_transfer_rates, observed_rate_label};
 
 /// Bounded presentation classification of the existing StorageError wire
 /// text. Nothing here grants review, retry, a live mount or a file operation.
@@ -93,7 +93,7 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
                     .and_then(|(_, error)| StorageIssue::from_receipt(&error.to_string()));
                 hint.with_issue(issue)
             },
-            |bytes| observed_wire_rate(bytes, show_bits, |n| downloads.tv_rate(n)),
+            |bytes| observed_rate_label(bytes, show_bits),
             |job| downloads.native_throughput(state, job).and_then(|view| view.rates),
             |app| downloads.native_queue_terminal_result(state, app),
         )
@@ -1337,13 +1337,14 @@ mod tests {
 
     #[test]
     fn w52_settings_positive_slow_wire_never_rounds_to_zero_mbps() {
-        let ordinary = |bps| format!("ordinary:{bps}");
-        for (bytes, bits) in [(1, "8 bps"), (124, "992 bps"), (125, "1.0 Kbps"), (6250, "50.0 Kbps")] {
-            assert_eq!(observed_wire_rate(bytes, true, ordinary), bits);
-            assert_eq!(observed_wire_rate(bytes, false, ordinary), ordinary(bytes));
+        for (bytes, bits, byte_rate) in [(1, "8 bps", "1 B/s"), (124, "992 bps", "124 B/s"),
+            (125, "1.0 Kbps", "125 B/s"), (6250, "50.0 Kbps", "6.3 KB/s"),
+            (6251, "0.1 Mbps", "6.3 KB/s"), (1_000_000, "8.0 Mbps", "1.0 MB/s")] {
+            assert_eq!(observed_rate_label(bytes, true), bits);
+            assert_eq!(observed_rate_label(bytes, false), byte_rate);
         }
-        assert_eq!(observed_wire_rate(6251, true, ordinary), ordinary(6251));
-        assert_eq!(observed_wire_rate(u64::MAX, true, ordinary), ordinary(u64::MAX));
+        assert!(observed_rate_label(u64::MAX, true).ends_with(" Mbps"));
+        assert_eq!(observed_rate_label(u64::MAX, false), "18446744.1 TB/s");
     }
 
     #[test]
