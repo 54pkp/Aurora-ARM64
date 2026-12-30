@@ -287,6 +287,21 @@ class Results(unittest.TestCase):
                 with self.subTest(suite=suite, name=name):
                     self.assertTrue(any(f in name for f in selectors[suite]))
 
+        # M18E selected 9908 passing ARM tests but omitted this Linux-capable
+        # shell toast group, including the Windows-discovered regression.
+        # Require the literal exact selectors on the checked aurora row;
+        # a broad selector or a similarly named test is not this coverage.
+        shell = (root / "apps/desktop/src/shell.rs").read_text(encoding="utf-8")
+        for name in (
+            "w52_global_toast_corner_uses_actual_header_first_row_switch_and_hud",
+            "w52_empty_toast_stack_skips_policy_lookup_until_feedback_exists",
+            "w52_notice_header_form_footprints_follow_current_viewport_pass",
+        ):
+            exact = f"shell::{name}"
+            with self.subTest(suite="aurora", name=exact):
+                self.assertEqual(selectors["aurora"].count(exact), 1)
+                self.assertRegex(shell, rf"#\[cfg\(test\)\]\s+#\[test\]\s+fn\s+{re.escape(name)}\s*\(")
+
     def test_w113_w114_named_qa_evidence_is_required_and_selected(self):
         # Include the verified base and integrated Wave 114 receipts. Keep
         # this independent of gate.REQUIRED: a deleted requirement must fail.
