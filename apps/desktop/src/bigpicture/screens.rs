@@ -150,6 +150,7 @@ pub fn with_store<R>(app: &mut SteamApp, actions: &mut Vec<Action>, f: impl FnOn
 pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
     super::steam_ui::detail::retire_family_availability_elsewhere(bp,ui,f);
     let page = bp.page();
+    retire_friend_category_return_elsewhere(bp, ui.ctx());
     store_shelf::retire_detail_return_elsewhere(bp, ui.ctx(), f.app.state.online());
     if bp.store_shelf_live.is_some() && !bp.stack.iter().any(|page|matches!(page,Page::StoreShelf(..))) {
         bp.store_shelf_live=None;
@@ -25949,6 +25950,75 @@ fn remembered_chats(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
     (y,false)
 }
 
+fn friend_category_return_key(bp: &BigPicture, ctx: &egui::Context) -> Id {
+    Id::unique(("bp-friend-category-return", bp.in_game(), ctx.viewport_id()))
+}
+
+fn retire_friend_category_return_elsewhere(bp: &BigPicture, ctx: &egui::Context) {
+    use friend_categories::return_focus::Origin;
+    let key = friend_category_return_key(bp, ctx);
+    if let Some(origin) = ctx.data(|d| d.get_temp::<Origin>(key)) {
+        // Keep the direct Friends child through its adjacent nested pages.
+        // A different root/tab/child is not that return path.
+        if bp.tab != Tab::Friends || !(bp.stack.is_empty()
+            || matches!(bp.stack.first(), Some(Page::Friend(id)) if *id == origin.member))
+        {
+            ctx.data_mut(|d| d.remove::<Origin>(key));
+        }
+    }
+}
+
+fn open_friend_category(bp: &mut BigPicture, ctx: &egui::Context, now: f64,
+    section: &FriendSectionOrder, sid: model::SteamId,
+) {
+    let origin = section.category.as_ref().zip(section.revision)
+        .filter(|_| bp.page() == Page::Tab(Tab::Friends) && bp.stack.is_empty())
+        .map(|((category,_), revision)| friend_categories::return_focus::Origin::new(revision,*category,sid));
+    if let Some(origin) = origin {
+        // Save the actual activated key in the existing parent memory.
+        bp.focus.current = Some(origin.opener());
+    }
+    bp.open(Page::Friend(sid), now);
+    if let Some(origin) = origin.filter(|_| bp.tab == Tab::Friends
+        && bp.stack.as_slice() == [Page::Friend(sid)]) {
+        let key = friend_category_return_key(bp, ctx);
+        ctx.data_mut(|d| d.insert_temp(key, origin));
+    }
+}
+
+fn restore_friend_category_return(
+    bp: &mut BigPicture, ui: &Ui, state: &client::State, roster: &FriendRoster,
+    custom: &friend_categories::Collapse, active_tab: usize,
+) -> bool {
+    use friend_categories::return_focus::Origin;
+    if !ui.is_enabled() || !super::handoff::focused(ui.ctx()) || ui.ctx().will_discard()
+        || ui.ctx().current_pass_index() != 0 || bp.page() != Page::Tab(Tab::Friends) {
+        return false;
+    }
+    let key = friend_category_return_key(bp, ui.ctx());
+    let Some(origin) = ui.data_mut(|d| {
+        let saved = d.get_temp::<Origin>(key);
+        d.remove::<Origin>(key);
+        saved
+    }) else { return false; };
+    if active_tab != 0 || bp.focus.current != Some(origin.opener()) { return false; }
+    let section = roster.sections.iter().find(|s|
+        s.partition() == friend_categories::Partition::Category(origin.category));
+    let header_live = section.is_some_and(|s| s.header_id().is_some());
+    let member_live = section.is_some_and(|s|
+        s.members.contains(&origin.member) && s.still_live(state, origin.member));
+    let collapsed = section.is_some_and(|s| s.collapsed(&bp.friends_collapsed, custom));
+    let neutral = Id::unique("bp-friends-tab-friends");
+    bp.focus.current = Some(origin.destination(roster.revision, header_live, member_live, collapsed, neutral));
+    bp.focus.by_pointer = false;
+    // Register the live destination, even outside the scroll window; the
+    // existing reveal consumes its new rectangle, never the opener's.
+    bp.focus.moved = true;
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    true
+}
+
 fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let s = f.s;
     let mut y = top + 16.0 * s;
@@ -25997,7 +26067,8 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
 
         let tab_key = Id::unique("bp-friends-steam-tab");
         let mut active_tab = ui.ctx().data(|d| d.get_temp::<usize>(tab_key)).unwrap_or(0).min(1);
-        if active {
+        let returned = restore_friend_category_return(bp, ui, &f.app.state, &roster, &custom, active_tab);
+        if active && !returned {
             if f.lb {
                 active_tab = if active_tab == 0 { 1 } else { 0 };
             } else if f.rb {
@@ -26117,10 +26188,23 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         // A changed revision/settings projection retires the original painted
         // action. Restore only the same live category/ordinary partition and
         // friend, never a different row at the old coordinate or ordinal.
-        let retired=active&&previous.as_ref().is_some_and(|old|
-            (old.revision!=roster.revision||old.category_prefs!=roster.category_prefs||old.owner_login!=roster.owner_login)
-            && (old.revision.is_some()||roster.revision.is_some()));
-        if retired {
+        let category_missing = previous.as_ref().is_some_and(|old| old.stamp != roster.stamp && old.sections.iter()
+            .filter(|sec| sec.category.is_some())
+            .any(|sec| bp.focus.current.is_some_and(|key| {
+                let member = sec.row_by_focus.get(&key).and_then(|&i| sec.members.get(i)).copied();
+                if member.is_none() && sec.header_id() != Some(key) { return false; }
+                !roster.sections.iter().any(|live| live.partition() == sec.partition()
+                    && match member {
+                        Some(sid) => live.members.contains(&sid) && live.still_live(&f.app.state,sid)
+                            && !live.collapsed(&bp.friends_collapsed,&custom),
+                        None => live.header_id().is_some(),
+                    })
+            })));
+        let projection_retired=active&&!returned&&previous.as_ref().is_some_and(|old|
+            ((old.revision!=roster.revision||old.category_prefs!=roster.category_prefs||old.owner_login!=roster.owner_login)
+            && (old.revision.is_some()||roster.revision.is_some())) || category_missing);
+        let retired = returned || projection_retired;
+        if projection_retired {
             let current=bp.focus.current;
             let original=previous.as_ref().and_then(|old|{
                 let same=old.owner_login==roster.owner_login&&old.revision.zip(roster.revision)
@@ -26136,14 +26220,17 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let belonged=previous.as_ref().is_some_and(|old|current.is_some_and(|key|old.sections.iter()
                 .any(|sec|sec.header_id()==Some(key)||sec.row_by_focus.contains_key(&key))));
             if belonged{
+                let old_category = previous.as_ref().is_some_and(|old| current.is_some_and(|key|
+                    old.sections.iter().any(|sec| sec.category.is_some() &&
+                        (sec.header_id()==Some(key)||sec.row_by_focus.contains_key(&key)))));
                 bp.focus.current=original.and_then(|(partition,sid)|roster.sections.iter()
                     .find(|sec|sec.partition()==partition).and_then(|sec|{
                         if let Some(sid)=sid.filter(|sid|sec.members.contains(sid)&&sec.still_live(&f.app.state,*sid)){
                             if !sec.collapsed(&bp.friends_collapsed,&custom){return Some(sec.row_id(sid));}
                         }
                         sec.header_id()
-                    }));
-                bp.focus.by_pointer=false;bp.focus.moved=false;
+                    })).or_else(|| old_category.then(|| Id::unique("bp-friends-tab-friends")));
+                bp.focus.by_pointer=false;bp.focus.moved=old_category;
             }
             bp.focus.take_press();bp.focus.suppress_drawer_pointer();
         }
@@ -26279,9 +26366,7 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                         let permitted=if let Some(gate)=gate.as_mut(){gate.allow(card_id,container,clip,&hit)}
                             else{hit.activated};
                         if permitted && !retired && on_screen && section.still_live(&f.app.state,sid) {
-                            // The existing parent Page::Friend return remembers
-                            // the exact typed focus key; no alternate contact.
-                            bp.open(Page::Friend(sid), f.now);
+                            open_friend_category(bp, ui.ctx(), f.now, section, sid);
                         }
                         if hit.focused {
                             bp.focus.hide_ring();
@@ -27082,6 +27167,64 @@ fn w52_friend_back_restores_the_exact_roster_row() {
     bp.back(0.3);
     assert_eq!(bp.page(), Page::Tab(Tab::Friends));
     assert_eq!(bp.focus.current, Some(source));
+}
+
+#[test]
+fn w52_friend_category_adjacent_b_returns_to_fresh_header_or_tab_and_current_geometry() {
+    use friend_categories::{Partition, return_focus::Origin};
+    let ctx = egui::Context::default();
+    let state = client::State::default(); // no live membership receipt
+    let mut bp = BigPicture::game_drawer();
+    bp.switch_tab(Tab::Friends, 0.1, true);
+    let revision = (1,2,3,10);
+    let newer = (1,2,3,11);
+    let category = |id, revision, members| {
+        let mut sec = FriendSectionOrder::from_members(None, members, Vec::new(), Vec::new());
+        sec.category = Some((id, "Same".to_owned()));
+        sec.bind_revision(revision);
+        sec
+    };
+    for (step, original_id, member, remaining) in [(0,258,17,true),(1,2,29,false)] {
+        let start = category(original_id, revision, vec![17,29]);
+        bp.focus.current = Some(start.row_id(member));
+        open_friend_category(&mut bp, &ctx, 1.0 + f64::from(step), &start, member);
+        assert_eq!(bp.page(), Page::Friend(member));
+        retire_friend_category_return_elsewhere(&bp, &ctx);
+        bp.back(1.5 + f64::from(step));
+        assert_eq!(bp.page(), Page::Tab(Tab::Friends));
+        assert_eq!(bp.focus.current, Some(start.row_id(member)));
+        let mut sections = vec![category(if original_id == 258 { 2 } else { 258 }, newer, vec![17,29])];
+        if remaining { sections.push(category(original_id, newer, vec![99])); }
+        let roster = FriendRoster { stamp: 2, owner_login: (1,2), revision: Some(newer),
+            category_prefs: Default::default(), sections, online: 2, total: 3, first: None };
+        let expected = if remaining { friend_categories::header_id(newer, original_id) }
+            else { Id::unique("bp-friends-tab-friends") };
+        let mut restored = false;
+        let _ = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            if ui.ctx().current_pass_index() != 0 { return; }
+            assert!(restore_friend_category_return(&mut bp, ui, &state, &roster, &Default::default(), 0));
+            assert_eq!(bp.focus.current, Some(expected));
+            assert!(bp.focus.moved);
+            assert!(!restore_friend_category_return(&mut bp, ui, &state, &roster, &Default::default(), 0));
+            restored = true;
+        });
+        assert!(restored);
+    }
+    // A current live member may have moved far from its old location. The
+    // virtualized window explicitly registers the current focused index even
+    // with the old scroll clip, at both ordinary and large-font row pitches.
+    let now = category(258, newer, (100..160).collect());
+    let origin = Origin::new(revision,258,151);
+    let exact = origin.destination(Some(newer),true,true,false,Id::NULL);
+    assert_eq!(exact, friend_categories::row_id(newer, Partition::Category(258),151));
+    let idx = now.row_by_focus[&exact];
+    for scale in [1.0, 1.5] {
+        let row_h = super::steam_skin_views::native_friend_row_height(scale, false);
+        let pitch = row_h + 2.0 * scale;
+        let clip = Rect::from_min_size(pos2(0.0,0.0), vec2(500.0,200.0));
+        assert!(now.window(0.0,row_h,pitch,30.0*scale,clip,true,Some(idx)).contains(&idx));
+        assert!(now.row_y(idx,0.0,pitch,30.0*scale) > clip.bottom());
+    }
 }
 
 fn friend_action_clip(ui: &Ui, f: &Frame) -> Rect {
