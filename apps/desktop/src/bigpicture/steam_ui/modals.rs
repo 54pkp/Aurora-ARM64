@@ -2078,23 +2078,23 @@ pub(crate) struct PinHostEntrance {
 }
 
 #[derive(Clone, Copy)]
-struct PinCardLayout {
-    card: Rect,
-    scale: f32,
-    inner_w: f32,
-    pad_y: f32,
-    title_h: f32,
-    prompt_h: f32,
-    dots_h: f32,
-    feedback_h: f32,
-    mode_h: f32,
-    switch_h: f32,
-    cell_h: f32,
-    gap: f32,
+pub(in crate::bigpicture) struct PinCardLayout {
+    pub(in crate::bigpicture) card: Rect,
+    pub(in crate::bigpicture) scale: f32,
+    pub(in crate::bigpicture) inner_w: f32,
+    pub(in crate::bigpicture) pad_y: f32,
+    pub(in crate::bigpicture) title_h: f32,
+    pub(in crate::bigpicture) prompt_h: f32,
+    pub(in crate::bigpicture) dots_h: f32,
+    pub(in crate::bigpicture) feedback_h: f32,
+    pub(in crate::bigpicture) mode_h: f32,
+    pub(in crate::bigpicture) switch_h: f32,
+    pub(in crate::bigpicture) cell_h: f32,
+    pub(in crate::bigpicture) gap: f32,
 }
 
 impl PinCardLayout {
-    fn confirm(self, card: Rect) -> Rect {
+    pub(in crate::bigpicture) fn confirm(self, card: Rect) -> Rect {
         Rect::from_min_size(
             pos2(card.center().x - self.inner_w * 0.5, card.bottom() - self.pad_y - self.cell_h),
             vec2(self.inner_w, self.cell_h),
@@ -2102,7 +2102,7 @@ impl PinCardLayout {
     }
 }
 
-fn pin_card_layout(bounds: Rect, requested: f32, mode: PinInputMode) -> Option<PinCardLayout> {
+pub(in crate::bigpicture) fn pin_card_layout(bounds: Rect, requested: f32, mode: PinInputMode) -> Option<PinCardLayout> {
     if !primitives::rect_is_finite(bounds) || !bounds.is_positive() {
         return None;
     }
@@ -2199,7 +2199,7 @@ pub(crate) fn paint_pin_label(p: &Painter, rect: Rect, text: &str, font: FontId,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_pin_feedback(ui: &Ui, p: &Painter, rect: Rect, identity: Id, text: &str, ink: Color32, s: f32, armed: bool, pad_scroll: f32) {
+pub(in crate::bigpicture) fn paint_pin_feedback(ui: &Ui, p: &Painter, rect: Rect, identity: Id, text: &str, ink: Color32, s: f32, armed: bool, pad_scroll: f32) {
     let clip = rect.intersect(p.clip_rect());
     if !clip.is_positive() {
         return;
@@ -2300,29 +2300,35 @@ fn pin_modal_prompt(
 /// gated on the opening-frame guard and per-control availability. Cooldown
 /// does not disable Cancel or erase. Hardware B handling stays in the host;
 /// Quick-PIN treats B as an input token, not a generic cancel.
+#[cfg(test)]
 pub(crate) fn draw_pin_modal(
-    ui: &Ui,
-    screen: Rect,
-    scale: f32,
-    armed: bool,
-    spec: &PinModalViewSpec<'_>,
-    host: PinHostEntrance,
+    ui: &Ui, screen: Rect, scale: f32, armed: bool, spec: &PinModalViewSpec<'_>, host: PinHostEntrance,
+) -> (PinModalDrawEvents, bool) {
+    draw_pin_modal_in(ui, screen, screen, scale, armed, spec, host)
+}
+
+// The full modal veil and keyboard-free input surface deliberately differ.
+pub(crate) fn draw_pin_modal_in(
+    ui: &Ui, cover: Rect, screen: Rect, scale: f32, armed: bool,
+    spec: &PinModalViewSpec<'_>, host: PinHostEntrance,
 ) -> (PinModalDrawEvents, bool) {
     let mut events = PinModalDrawEvents::default();
-    if !primitives::rect_is_finite(screen) {
-        return (events, false);
-    }
-    let bounds = screen.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
-    if !bounds.is_positive() {
+    let cover = cover.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+    if !primitives::rect_is_finite(cover) || !cover.is_positive() { return (events, false); }
+    let bounds = screen.intersect(cover);
+    if !primitives::rect_is_finite(bounds) || !bounds.is_positive() {
+        // Fully occluded: paint the same cover, with no card or dismiss strips.
+        let _ = zoo::paint_d01_entrance_in(ui, cover, Rect::ZERO, cover, 1.0, false,
+            Id::new(("pin-covered", host.opened_frame)), false, 1.0);
         return (events, false);
     }
     let Some(layout) = pin_card_layout(bounds, scale, spec.input_mode) else {
         // Keep the cover and negative input even when there is genuinely
         // not enough visible space for a usable keypad.
-        let card = centered_card(screen, confirm_card_width(screen, 1.0), 56.0, 1.0);
-        let cover = Id::new(("pin-small-cover", host.opened_frame, pin_geometry_key(bounds)));
-        let (_, chrome, _) = zoo::paint_d01_entrance_gated(
-            ui, screen, card, 1.0, host.active, cover, false, 1.0,
+        let card = centered_card(bounds, confirm_card_width(bounds, 1.0), 56.0, 1.0);
+        let id = Id::new(("pin-small-cover", host.opened_frame, pin_geometry_key(bounds)));
+        let (_, chrome, _) = zoo::paint_d01_entrance_in(
+            ui, cover, bounds, card, 1.0, host.active, id, false, 1.0,
         );
         paint_pin_label(&ui.painter().with_clip_rect(bounds), card, t!("Unavailable"),
             w::font(14.0), SpPalette::HIGH_EMPHASIS);
@@ -2337,8 +2343,8 @@ pub(crate) fn draw_pin_modal(
         spec.confirm_second_stage, std::mem::discriminant(&spec.input_mode),
         pin_geometry_key(bounds), pin_geometry_key(layout.card), s.to_bits(),
         ui.ctx().pixels_per_point().to_bits()));
-    let (card, chrome, entrance) = zoo::paint_d01_entrance_gated(
-        ui, screen, layout.card, s, host.active, identity, host.allow_motion, 1.0,
+    let (card, chrome, entrance) = zoo::paint_d01_entrance_in(
+        ui, cover, bounds, layout.card, s, host.active, identity, host.allow_motion, 1.0,
     );
     let confirm_rect = layout.confirm(card);
     let outside_armed = armed;
