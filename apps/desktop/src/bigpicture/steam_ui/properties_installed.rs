@@ -1709,8 +1709,14 @@
                 let cancel = action(ui, &mut bp.focus, &mut y, move_back, t!("Review move"),
                     t!("Cancel"), None) && fresh;
                 let target_live = f.app.local.libraries.contains(&report.target_library);
+                let confirm_id = move_id.with((
+                    "confirm",
+                    &report.target_library,
+                    report.game_bytes,
+                    report.available_bytes,
+                ));
                 let confirm = if cancel { false } else {
-                    action(ui, &mut bp.focus, &mut y, move_id.with("confirm"),
+                    action(ui, &mut bp.focus, &mut y, confirm_id,
                         t!("Confirm move"), t!("Move"),
                         (busy || !target_live || !copy_live).then(|| t!("Storage changed"))) && fresh
                 };
