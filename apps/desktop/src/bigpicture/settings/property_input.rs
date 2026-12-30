@@ -284,6 +284,22 @@ pub(in crate::bigpicture) enum PropertyCommit<E> {
     Unverified,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum PropertyApplyIssue {
+    Rejected,
+    ReadbackChanged,
+}
+
+impl<E> PropertyCommit<E> {
+    pub(in crate::bigpicture) fn apply_issue(&self) -> Option<PropertyApplyIssue> {
+        match self {
+            Self::Failed(_) => Some(PropertyApplyIssue::Rejected),
+            Self::Stale | Self::Unverified => Some(PropertyApplyIssue::ReadbackChanged),
+            Self::Unchanged | Self::Verified => None,
+        }
+    }
+}
+
 pub(in crate::bigpicture) fn commit_property_value<T: PartialEq, E>(
     displayed: &T,
     current: Option<T>,
@@ -334,6 +350,11 @@ fn w38_property_commit_refuses_stale_and_does_not_retry_or_claim_failed_write() 
     });
     assert_eq!(unverified, PropertyCommit::Unverified);
     assert_eq!(calls.get(), 3, "unknown outcome must not trigger an inverse write");
+    assert_eq!(failed.apply_issue(), Some(PropertyApplyIssue::Rejected));
+    assert_eq!(stale.apply_issue(), Some(PropertyApplyIssue::ReadbackChanged));
+    assert_eq!(unverified.apply_issue(), Some(PropertyApplyIssue::ReadbackChanged));
+    assert_eq!(saved.apply_issue(), None);
+    assert_eq!(PropertyCommit::<&str>::Unchanged.apply_issue(), None);
 }
 
 /// Called after the game/tab/owner scope has been validated. Both runtime
