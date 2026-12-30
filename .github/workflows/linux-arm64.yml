@@ -1238,6 +1238,128 @@ jobs:
           '@ | python -X utf8 -s -E -B -
           exit $LASTEXITCODE
 
+      - name: Prepare isolated FFmpeg for Windows replay
+        id: ffmpeg_prep
+        # Surface a setup failure in replay without skipping source, build, or independent checks.
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-Location -LiteralPath $env:RUNNER_TEMP
+          @'
+          import hashlib, io, json, os, shutil, subprocess, tempfile, time
+          from pathlib import Path
+          from urllib.request import urlopen
+          from zipfile import ZipFile
+
+          # x64 Windows wheel and digest from https://pypi.org/project/imageio-ffmpeg/0.8.2/#files
+          # The tag's tools/ffmpeg-sources.json also pins the bundled Gyan x64 executable.
+          wheel_url = ("https://files.pythonhosted.org/packages/d9/07/"
+                       "73b19acba7237928a8199c5526d9370b842bf51db457c4cbe835d7d2b9cd/"
+                       "imageio_ffmpeg-0.8.2-py3-none-win_amd64.whl")
+          wheel_sha = "c5d528e1daa9c17c71d7a600c31e1a0983ca739a20dd014159b2b7431b0b1ea7"
+          exe_sha = "3256173f3f8bffd7df12227c68adf68025edb1832273a9530688a7bb1ed8edec"
+
+          original_path = os.environ.get("PATH", "")
+          os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
+
+          def path_with(directory):
+              return os.pathsep.join(filter(None, (str(directory), original_path)))
+
+          def probe(binary):
+              # Resolve and launch by name with the same PATH entry that replay children will inherit.
+              os.environ["PATH"] = path_with(binary.parent)
+              try:
+                  found = shutil.which("ffmpeg.exe")
+                  if not found or Path(found).resolve(strict=True) != binary:
+                      raise ValueError("ffmpeg_path")
+                  def ffmpeg(*args, payload=None):
+                      return subprocess.run(
+                          ["ffmpeg.exe", *args], input=payload if payload is not None else b"",
+                          capture_output=True, check=True, timeout=15,
+                      ).stdout
+                  if not ffmpeg("-version").startswith(b"ffmpeg version "):
+                      raise ValueError("ffmpeg_version")
+                  for encoder, decoder in (("libvpx", "vp8"), ("libvpx-vp9", "vp9")):
+                      webm = ffmpeg(
+                          "-hide_banner", "-loglevel", "error",
+                          "-f", "lavfi", "-i", "color=black:s=16x16:r=1", "-frames:v", "1",
+                          "-c:v", encoder, "-threads", "1", "-f", "webm", "pipe:1",
+                      )
+                      frame = ffmpeg(
+                          "-hide_banner", "-loglevel", "error", "-c:v", decoder, "-i", "pipe:0",
+                          "-frames:v", "1", "-threads", "1", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1", payload=webm,
+                      )
+                      if len(frame) != 16 * 16 * 4 or frame[3::4] != b"\xff" * (16 * 16):
+                          raise ValueError("ffmpeg_webm_decode")
+              finally:
+                  os.environ["PATH"] = original_path
+
+          start = time.monotonic()
+          source = "none"
+          reason = "runner_check"
+          rc = 1
+          try:
+              if os.name != "nt" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+                  raise ValueError("FFmpeg bootstrap is for hosted Windows runners only")
+              temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+              workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+              if temp == workspace or workspace in temp.parents:
+                  raise ValueError("FFmpeg runner temp must be outside target workspace")
+
+              reason = "runner_ffmpeg_probe"
+              found = shutil.which("ffmpeg.exe", path=original_path)
+              binary = None
+              if found:
+                  try:
+                      candidate = Path(found).resolve(strict=True)
+                      if candidate != workspace and workspace not in candidate.parents:
+                          probe(candidate)
+                          binary = candidate
+                          source = "runner"
+                  except (OSError, ValueError, subprocess.SubprocessError):
+                      pass
+
+              if binary is None:
+                  source = "pinned_wheel"
+                  reason = "wheel_download"
+                  cap = 64 * 1024 * 1024
+                  with urlopen(wheel_url, timeout=30) as response:
+                      wheel = response.read(cap + 1)
+                  reason = "wheel_integrity"
+                  if len(wheel) > cap or hashlib.sha256(wheel).hexdigest() != wheel_sha:
+                      raise ValueError("Windows wheel SHA-256 mismatch")
+                  with ZipFile(io.BytesIO(wheel)) as archive:
+                      exe_bytes = archive.read("imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v9.0.2.exe")
+                  if hashlib.sha256(exe_bytes).hexdigest() != exe_sha:
+                      raise ValueError("Bundled FFmpeg SHA-256 mismatch")
+                  reason = "pinned_ffmpeg_probe"
+                  binary = Path(tempfile.mkdtemp(prefix="odin3-ffmpeg-", dir=temp)) / "ffmpeg.exe"
+                  binary.write_bytes(exe_bytes)
+                  probe(binary)
+
+              reason = "export_path"
+              directory = str(binary.parent)
+              if any(c in directory for c in "\r\n" + os.pathsep):
+                  raise ValueError("Invalid FFmpeg directory output")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write(f"bin_dir={directory}\n")
+              rc = 0
+              reason = ""
+          except Exception:
+              # Never dump package proxy, environment, or raw subprocess stderr into the logs.
+              print(f"::error::Windows replay FFmpeg setup failed ({reason})", flush=True)
+          finally:
+              rec = dict(phase="wait", group="ffmpeg_replay_prep", status="passed" if rc == 0 else "failed",
+                         source=source, reason=reason, rc=rc, seconds=round(time.monotonic() - start, 2))
+              with open(os.environ["M28LT_METRICS_FILE"], "a", encoding="utf-8") as mf:
+                  mf.write(json.dumps(rec) + "\n")
+              print("WAIT_METRIC " + json.dumps(rec), flush=True)
+          raise SystemExit(rc)
+          '@ | python -I -B -
+          exit $LASTEXITCODE
+
       - name: Checkout target source with full comparable history
         id: source_checkout
         uses: actions/checkout@v7
@@ -1786,6 +1908,8 @@ jobs:
         if: ${{ !cancelled() && steps.source_meta.outcome == 'success' && steps.toolchain.outcome == 'success' }}
         env:
           ARTIFACTS_READY: ${{ steps.build_check.outputs.artifacts_ready }}
+          FFMPEG_PREP_OUTCOME: ${{ steps.ffmpeg_prep.outcome }}
+          FFMPEG_BIN_DIR: ${{ steps.ffmpeg_prep.outputs.bin_dir }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -1819,6 +1943,14 @@ jobs:
               record(dict(phase="test", group="replay", status="blocked", reason="test_build_failed", rc=1, seconds=0.0, target=target))
               raise SystemExit(0)
 
+          ffmpeg_dir = os.environ.pop("FFMPEG_BIN_DIR", "")
+          ffmpeg_ready = os.environ.pop("FFMPEG_PREP_OUTCOME", "") == "success" and bool(ffmpeg_dir)
+          if ffmpeg_ready:
+              # Do not modify the job PATH: this reaches only the trusted replay and its children.
+              os.environ["PATH"] = os.pathsep.join(filter(None, (ffmpeg_dir, os.environ.get("PATH", ""))))
+              os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
+          else:
+              print("::error::FFmpeg preflight failed; running the attested replay without it", flush=True)
           env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
           script = Path(os.environ["CONTROL_TOOLS_DIR"]) / "odin3_replay.py"
           cmd = [
@@ -1853,9 +1985,11 @@ jobs:
                   show_log_tail(f"{kind} stderr", ev.get("stderr"))
               elif kind == "summary":
                   summary_event = ev
-          rc = proc.wait()
+          replay_rc = proc.wait()
+          rc = replay_rc or (0 if ffmpeg_ready else 1)
           elapsed = round(time.monotonic() - start, 2)
-          rec = dict(phase="test", group="replay", status="passed" if rc == 0 else "failed", rc=rc, seconds=elapsed, target=target)
+          rec = dict(phase="test", group="replay", status="passed" if rc == 0 else "failed", rc=rc,
+                     replay_rc=replay_rc, ffmpeg_ready=ffmpeg_ready, seconds=elapsed, target=target)
           if isinstance(summary_event, dict):
               for k in ("passed", "failed", "ignored", "not_run", "timeouts", "failed_groups", "groups"):
                   if k in summary_event:
@@ -1997,7 +2131,8 @@ jobs:
           job_start = os.environ.get("M28LT_JOB_START_EPOCH")
           total_s = round(max(0.0, time.time() - float(job_start)), 2) if job_start else round(wait_s + build_s + test_s, 2)
 
-          expected_groups = ["production_check", "tests_extra_check", "tests_build", "replay", "independent:headless"]
+          expected_groups = ["production_check", "tests_extra_check", "tests_build", "ffmpeg_replay_prep",
+                             "replay", "independent:headless"]
           by_group = {r["group"]: r for r in rows if "group" in r}
           md = [
               f"### Windows x64 Preview (`{os.environ.get('TARGET_TRIPLE', '')}`)",
@@ -2008,7 +2143,8 @@ jobs:
               "| --- | --- | --- | ---: | ---: |",
           ]
           for g in expected_groups:
-              default_phase = "build" if g in ("production_check", "tests_extra_check", "tests_build") else "test"
+              default_phase = ("wait" if g == "ffmpeg_replay_prep" else
+                               "build" if g in ("production_check", "tests_extra_check", "tests_build") else "test")
               r = by_group.get(g, dict(phase=default_phase, group=g, status="not_run", rc=-1, seconds=0.0))
               print("GROUP_REPORT " + json.dumps(r), flush=True)
               md.append(f"| `{g}` | `{r['phase']}` | `{r['status']}` | `{r['rc']}` | `{r['seconds']}` |")
