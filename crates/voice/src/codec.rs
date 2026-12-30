@@ -128,6 +128,18 @@ impl Decoder {
         }
         Ok(Self(st))
     }
+    /// Retire predictor history without allocating another decoder.
+    pub(crate) fn reset(&mut self) -> Result<(), String> {
+        // SAFETY: exclusively owned initialized decoder; this CTL takes
+        // no trailing argument and keeps the original sampling configuration.
+        let code = unsafe { sys::opus_decoder_ctl(self.0, sys::OPUS_RESET_STATE) };
+        if code == sys::OPUS_OK {
+            Ok(())
+        } else {
+            Err(describe(code))
+        }
+    }
+
     /// Opus packets can decode to up to 120 ms, split by mixer into 20 ms.
     pub fn decode(&mut self, p: &[u8], out: &mut [f32]) -> Result<usize, String> {
         if !valid_packet(p) || out.len() < FRAME {
