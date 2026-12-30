@@ -416,6 +416,11 @@ pub(super) fn settings_wide_slider_track(rect: Rect, kind: WideSliderKind, scale
         else { rect.left() + if show_icon { 32.0 * s } else { 0.0 } };
     let x1 = rect.right();
     let offset = if compact { 10.0 } else if kind == WideSliderKind::Brightness { 36.0 } else { 40.0 } * s;
+    // The accessibility card grows above the track. Paint, pointer and
+    // footer use this same shifted track rather than a second scale pass.
+    let offset = offset + if kind == WideSliderKind::AccessibilityViewScale {
+        (rect.height() - settings_wide_slider_row_height(kind, s, true)).max(0.0)
+    } else { 0.0 };
     // Short cards must not produce an inverted track below the row. Keep the
     // reference offsets untouched on normal cards and slide the track up only if needed.
     let h = (28.0 * s).min(rect.height().max(0.0));
@@ -622,6 +627,153 @@ pub(super) fn paint_settings_wide_slider(
     paint_settings_wide_slider_with_focus(p, rect, slider, Some(fraction), label, value, note, focused, scale, steam_launcher, None)
 }
 
+struct AccessibilityScaleFace {
+    label: std::sync::Arc<egui::Galley>,
+    value: std::sync::Arc<egui::Galley>,
+    note: Option<std::sync::Arc<egui::Galley>>,
+    recommended: std::sync::Arc<egui::Galley>,
+    limits: [std::sync::Arc<egui::Galley>; 2],
+    pad: f32,
+    header: f32,
+    recommendation_in_header: bool,
+    height: f32,
+}
+
+impl AccessibilityScaleFace {
+    fn measure(p: &Painter, width: f32, scale: f32, text: f32, enabled: bool,
+        label: &str, value: &str, note: &str) -> Self {
+        let s = primitives::sanitize_scale(scale);
+        let pad = steam_skin_settings::settings_field_inset(width, s);
+        let inner = (width - 2.0 * pad).max(1.0);
+        let primary = steam_skin_settings::COLOR_TEXT_PRIMARY;
+        let secondary = steam_skin_settings::COLOR_TEXT_SECONDARY;
+        let label_color = if enabled { steam_skin_settings::COLOR_SETTING_LABEL } else { secondary };
+        let wrap = |value: &str, font, color, width: f32| {
+            let mut job = egui::text::LayoutJob::simple(value.to_owned(), font, color, width.max(1.0));
+            job.wrap.break_anywhere = true;
+            p.layout_job(job)
+        };
+        let value = wrap(value, w::font(12.0 * s * text), primary, inner * 0.40);
+        let label = wrap(label, w::font(16.0 * s * text), label_color,
+            inner - value.size().x - 8.0 * s);
+        let header = label.size().y.max(value.size().y);
+        let note = (!note.is_empty()).then(|| wrap(note, w::font(12.0 * s * text), secondary, inner));
+        let caption_font = w::font_semibold(10.75 * s * text);
+        let limits = [SIZES[0], SIZES[SIZES.len() - 1]].map(|size| p.layout_no_wrap(
+            format!("{}%", (size * 100.0).round() as u32), caption_font.clone(), primary));
+        let caption = format!("{}: {}%", t!("Recommended"), (super::account::DEFAULT_BP_SCALE * 100.0).round() as u32);
+        let recommendation = p.layout_no_wrap(caption.clone(), caption_font.clone(), secondary);
+        let edge = limits[0].size().x.max(limits[1].size().x);
+        let recommendation_in_header = recommendation.size().x + 2.0 * (edge + 5.0 * s) > inner;
+        let recommended = if recommendation_in_header {
+            wrap(&caption, caption_font, secondary, inner)
+        } else { recommendation };
+        let upper = header + note.as_ref().map_or(0.0, |g| g.size().y + 4.0 * s)
+            + if recommendation_in_header { recommended.size().y + 4.0 * s } else { 0.0 };
+        // Extend only the header when measured text needs more room.
+        let extra = (upper - 20.0 * s).max(0.0);
+        let height = settings_wide_slider_row_height(WideSliderKind::AccessibilityViewScale, s, true) + extra;
+        Self { label, value, note, recommended, limits, pad, header, recommendation_in_header, height }
+    }
+
+    fn paint(self, p: &Painter, card: Rect, field: Rect, s: f32) {
+        let p = p.with_clip_rect(card.intersect(p.clip_rect()));
+        let left = card.left() + self.pad;
+        let right = card.right() - self.pad;
+        let top = card.top() + 12.0 * s;
+        p.galley(pos2(left, top), self.label, steam_skin_settings::COLOR_SETTING_LABEL);
+        p.galley(pos2(right - self.value.size().x, top), self.value, steam_skin_settings::COLOR_TEXT_PRIMARY);
+        let mut y = top + self.header;
+        if let Some(note) = self.note {
+            y += 4.0 * s;
+            let height = note.size().y;
+            p.galley(pos2(left, y), note, steam_skin_settings::COLOR_TEXT_SECONDARY);
+            y += height;
+        }
+        let bottom = card.bottom() - 5.0 * s;
+        if self.recommendation_in_header {
+            p.galley(pos2(left, y + 4.0 * s), self.recommended, steam_skin_settings::COLOR_TEXT_SECONDARY);
+        } else {
+            p.galley(pos2(card.center().x - self.recommended.size().x * 0.5,
+                bottom - self.recommended.size().y), self.recommended, steam_skin_settings::COLOR_TEXT_SECONDARY);
+        }
+        let [min, max] = self.limits;
+        p.galley(pos2(left, bottom - min.size().y), min, steam_skin_settings::COLOR_TEXT_PRIMARY);
+        p.galley(pos2(right - max.size().x, bottom - max.size().y), max, steam_skin_settings::COLOR_TEXT_PRIMARY);
+        if let Some(points) = accessibility_view_recommendation(card, field, s) {
+            p.add(egui::Shape::convex_polygon(points.into(), steam_skin_settings::COLOR_TEXT_SECONDARY, egui::Stroke::NONE));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_accessibility_scale_card_retains_numbers_and_track_at_measured_scales() {
+    let ctx = egui::Context::default();
+    for (view, text, shown) in [(1.0, 1.0, "100%"), (1.42, 1.0, "142%"),
+        (1.5, 1.0, "150%"), (1.42, 1.5, "142%"), (1.0, 1.42, "100%")]
+    {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 840.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            let shown_label = "Escalado de la interfaz con una etiqueta traducida muy larga";
+            let shown_note = "La escala de la interfaz cambia el diseño sin sustituir el tamaño del texto.";
+            let kind = WideSliderKind::AccessibilityViewScale;
+            let normal = AccessibilityScaleFace::measure(p, 1100.0, view, text, true, shown_label, shown, "");
+            assert_eq!(normal.label.rows.len(), 1);
+            let factor = AccessibilityScaleFace::measure(p, 1100.0, view, 1.0, true, shown_label, shown, "");
+            let base_font = factor.label.job.sections[0].format.font_id.size;
+            let painted_font = normal.label.job.sections[0].format.font_id.size;
+            assert!((base_font - 16.0 * view).abs() < 1e-4);
+            assert!((painted_font - base_font * text).abs() < 1e-4);
+            let face = AccessibilityScaleFace::measure(p, 168.0, view, text, true, shown_label, shown, shown_note);
+            assert!(face.label.rows.len() > 1 && face.note.as_ref().unwrap().rows.len() > 1);
+            assert!(face.height > normal.height);
+            assert_eq!(face.value.job.text, shown);
+            assert_eq!(face.limits[0].job.text, "85%");
+            assert_eq!(face.limits[1].job.text, "150%");
+            assert!(face.recommended.job.text.ends_with("100%"));
+            let card = Rect::from_min_size(pos2(80.0, 50.0), vec2(168.0, face.height));
+            let field = settings_wide_slider_track(card, kind, view).0;
+            assert!(card.contains_rect(field));
+            // Short-window follow and directed input use the same aperture:
+            // the tall card need not fit, but the actual track must.
+            let short = Rect::from_min_size(pos2(card.left(), card.top()),
+                vec2(card.width(), 36.0 * view));
+            assert_eq!(w21_body_target(card, Some(field), short), Some(field));
+            assert!(!w21_body_visible(card, Some(field), short));
+            let delta = vec2(0.0, short.center().y - field.center().y);
+            assert!(w21_body_visible(card.translate(delta), Some(field.translate(delta)), short));
+            let recommendation = accessibility_view_recommendation(card, field, view).unwrap();
+            let header_bottom = card.top() + 12.0 * view + face.header
+                + face.note.as_ref().map_or(0.0, |g| g.size().y + 4.0 * view)
+                + if face.recommendation_in_header { face.recommended.size().y + 4.0 * view } else { 0.0 };
+            assert!(header_bottom < recommendation[0].y);
+            assert!(field.bottom() <= card.bottom() - 5.0 * view
+                - face.limits[0].size().y.max(face.limits[1].size().y));
+            let selected = primitives::compute_sp_slider_geometry(
+                field, super::account::view_slider_fraction(view), view);
+            let persisted_default = primitives::compute_sp_slider_geometry(
+                field, super::account::view_slider_fraction(super::account::DEFAULT_BP_SCALE), view);
+            assert!((recommendation[2].x - persisted_default.handle_center.x).abs() < 1e-4);
+            assert_eq!(selected.handle_center.x == recommendation[2].x, view == 1.0);
+            let slider = WideSlider { kind, steps: SIZES.len(), enabled: true };
+            assert_eq!(settings_wide_slider_pick(slider, Some(0.5), field, view, field.left()), Some(0));
+            assert_eq!(settings_wide_slider_pick(slider, Some(0.5), field, view, field.right()), Some(SIZES.len() - 1));
+            assert!(settings_wide_slider_pick(slider, Some(1.0), field, view, field.right()).is_none());
+            face.paint(p, card, field, view);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().filter(|shape| matches!(shape.shape, egui::Shape::Text(_))).count() >= 6);
+    }
+}
+
+
+fn accessibility_scale_text(p: &Painter) -> f32 {
+    use crate::bigpicture::steam_ui::settings_paint;
+    settings_paint::text_scale_factor(settings_paint::settings_text_scale_pct(p.ctx()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_settings_wide_slider_with_focus(
     p: &Painter, rect: Rect, slider: WideSlider, fraction: Option<f32>,
@@ -636,7 +788,8 @@ fn paint_settings_wide_slider_with_focus(
         return paint_settings_inline_slider(p, rect, slider, fraction, label, value, focused, scale, steam_launcher, motion);
     }
     let s = primitives::sanitize_scale(scale);
-    let (track, show_icon) = settings_wide_slider_track(rect, slider.kind, s);
+    let geometry_kind = if accessibility_view { WideSliderKind::AccessibilityViewScale } else { slider.kind };
+    let (track, show_icon) = settings_wide_slider_track(rect, geometry_kind, s);
     let pad = steam_skin_settings::settings_field_inset(rect.width(), s);
     let left = rect.left() + pad;
     let right = rect.right() - pad;
@@ -665,16 +818,19 @@ fn paint_settings_wide_slider_with_focus(
     } else { 1.0 };
     let compact = matches!(slider.kind, WideSliderKind::ColorVibrance | WideSliderKind::ColorTemperature | WideSliderKind::NightWarmth);
     let status_width = if status.is_empty() || compact { 0.0 } else { inner * 0.40 };
-    paint::line(
-        &p, pos2(left, pos_y), Align2::LEFT_TOP, label, w::font(16.0 * s * text_factor),
-        label_color, if compact { (track.left() - left - 8.0*s).max(0.0) }
-            else { (inner - status_width - if status_width > 0.0 { 8.0 * s } else { 0.0 }).max(0.0) },
-    );
-    if status_width > 0.0 {
+    let measured_accessibility = steam_launcher && accessibility_view;
+    if !measured_accessibility {
         paint::line(
-            &p, pos2(right, pos_y), Align2::RIGHT_TOP, status, w::font(12.0 * s * text_factor),
-            steam_skin_settings::COLOR_TEXT_PRIMARY, status_width,
+            &p, pos2(left, pos_y), Align2::LEFT_TOP, label, w::font(16.0 * s * text_factor),
+            label_color, if compact { (track.left() - left - 8.0*s).max(0.0) }
+                else { (inner - status_width - if status_width > 0.0 { 8.0 * s } else { 0.0 }).max(0.0) },
         );
+        if status_width > 0.0 {
+            paint::line(
+                &p, pos2(right, pos_y), Align2::RIGHT_TOP, status, w::font(12.0 * s * text_factor),
+                steam_skin_settings::COLOR_TEXT_PRIMARY, status_width,
+            );
+        }
     }
     if show_icon {
         paint_settings_sun(&p, pos2(left + 9.5 * s, track.center().y), s, label_color);
@@ -715,21 +871,12 @@ fn paint_settings_wide_slider_with_focus(
             paint::line(&p, pos2(track.center().x, y), Align2::CENTER_BOTTOM, value, w::font(11.0*s), label_color, track.width());
         }
     }
-    if slider.kind == WideSliderKind::ViewScale {
+    if measured_accessibility {
+        AccessibilityScaleFace::measure(&p, rect.width(), s, accessibility_scale_text(&p),
+            slider.enabled, label, value, note).paint(&p, rect, track, s);
+    }
+    if slider.kind == WideSliderKind::ViewScale && !measured_accessibility {
         let y = rect.bottom() - 11.6 * s;
-        // 100% is the neutral input to Aurora's responsive layout, not a
-        // copied screenshot percentage, the restored size, or the text scale.
-        if steam_launcher && accessibility_view {
-            let baseline = super::account::DEFAULT_BP_SCALE;
-            if let Some(points) = accessibility_view_recommendation(rect, track, s) {
-                p.add(egui::Shape::convex_polygon(points.into(), steam_skin_settings::COLOR_TEXT_SECONDARY, egui::Stroke::NONE));
-                if inner >= 300.0 * s {
-                    let caption = format!("{}: {}%", t!("Recommended"), (baseline * 100.0).round() as u32);
-                    paint::line(&p, pos2(rect.center().x, y), Align2::CENTER_BOTTOM, &caption,
-                        w::font_semibold(10.75 * s), steam_skin_settings::COLOR_TEXT_SECONDARY, inner * 0.55);
-                }
-            }
-        }
         for (align, x, size) in [
             (Align2::LEFT_BOTTOM, left, SIZES[0]),
             (Align2::RIGHT_BOTTOM, right, SIZES[SIZES.len() - 1]),
@@ -5093,7 +5240,10 @@ pub(super) fn draw_choice(
         };
         let height = if keyboard.is_some() {
             keyboard_rails::height(q,width,control_scale,&label,&note,field_label_font,field_note_font)
-        }else{settings_wide_slider_row_height(slider.kind, control_scale, steam_launcher)};
+        } else if steam_launcher && slider.kind == WideSliderKind::AccessibilityViewScale {
+            AccessibilityScaleFace::measure(q, width, control_scale, accessibility_scale_text(q),
+                slider.enabled, &label, &value, &note).height
+        } else { settings_wide_slider_row_height(slider.kind, control_scale, steam_launcher) };
         let r = Rect::from_min_size(pos2(x, y), vec2(width, height));
         y += height + row_gap;
         let (id, hit, shown) = register_row(bp, &key, r);
