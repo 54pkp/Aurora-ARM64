@@ -3,6 +3,7 @@
 //! of unsent text. Never persist commands, confirmations, credentials or VDF.
 use super::{ChatTarget, SteamId};
 use super::osk_prefs::quick_chat::QuickSet;
+use super::osk::ActivityCursor;
 use client::chat_delivery::{Receipt, Status as SendStatus, Target as ReceiptTarget};
 
 const PARKED: usize = 16;
@@ -451,13 +452,20 @@ struct SanitizedCaret {
 
 // Kept only in the authenticated, visit-local editor; never persisted as a
 // preference, exposed via Debug, or used as a Send receipt.
+#[derive(Clone, Copy)]
+struct QuickEntryCursor {
+    reader: ReaderView,
+    viewport: egui::ViewportId,
+    frame: u64,
+    cursor: ActivityCursor,
+}
+
 struct QuickPicker {
     reader: ReaderView,
     viewport: egui::ViewportId,
     set: QuickSet,
     before: String,
-    caret: usize,
-    selected_all: bool,
+    cursor: ActivityCursor,
     seen: u64,
     armed_after: Option<u64>,
 }
@@ -467,27 +475,37 @@ struct QuickUndo {
     viewport: egui::ViewportId,
     before: String,
     after: String,
-    caret: usize,
-    selected_all: bool,
+    cursor: ActivityCursor,
 }
 
-fn quick_phrase_fits(text: &str, selected_all: bool, phrase: &str) -> bool {
+fn quick_cursor(text: &str, cursor: ActivityCursor) -> ActivityCursor {
+    ActivityCursor::capture(text, snap_draft_caret(text, cursor.caret),
+        cursor.anchor.map(|i| snap_draft_caret(text, i)), cursor.all)
+}
+
+fn quick_phrase_fits(text: &str, cursor: ActivityCursor, phrase: &str) -> bool {
+    if !cursor.current(text) { return false; }
+    let selected = if cursor.all { text.chars().count() }
+        else { cursor.anchor.map_or(0, |anchor| anchor.abs_diff(cursor.caret)) };
     has_visible_content(phrase) && phrase.chars().count() <= 256 && phrase.len() <= 1024
         && !phrase.chars().any(|ch| ch.is_control()
             || is_disallowed_control(ch) || matches!(ch, '\u{2028}' | '\u{2029}'))
-        && (if selected_all { 0 } else { text.chars().count() })
+        && text.chars().count().saturating_sub(selected)
             .saturating_add(phrase.chars().count()) <= MAX_DRAFT_CHARS
 }
 
 fn insert_quick_phrase(osk: &mut super::osk::OskState, text: &mut String,
-    caret: usize, selected_all: bool, phrase: &str) -> bool
+    cursor: ActivityCursor, phrase: &str) -> bool
 {
-    if !quick_phrase_fits(text, selected_all, phrase) { return false; }
-    let prior = (osk.caret, osk.selected_all);
-    osk.caret = snap_draft_caret(text, caret);
-    osk.selected_all = selected_all;
+    if !cursor.current(text) { return false; }
+    let cursor = quick_cursor(text, cursor);
+    if !quick_phrase_fits(text, cursor, phrase) { return false; }
+    let anchor = osk.chat_selection_range(text).map(|range|
+        if range.end == osk.caret { range.start } else { range.end });
+    let prior = ActivityCursor::capture(text, osk.caret, anchor, osk.selected_all);
+    osk.restore_activity_cursor(text, cursor);
     if !super::osk::insert_text_at_caret(osk, text, phrase, Some(MAX_DRAFT_CHARS), false) {
-        (osk.caret, osk.selected_all) = prior;
+        osk.restore_activity_cursor(text, prior);
         return false;
     }
     true
@@ -651,6 +669,8 @@ pub(super) struct Drafts {
     // Last visible picker pass; retain a one-frame tail to swallow the
     // release or IME batch when an overlay closes before it can repaint.
     emoticon_input: Option<(egui::Context, u64)>,
+    quick_entry_cursor: Option<QuickEntryCursor>,
+    quick_restore_cursor: Option<QuickEntryCursor>,
     quick_picker: Option<QuickPicker>,
     quick_undo: Option<QuickUndo>,
     owner: SteamId,
@@ -716,6 +736,8 @@ impl Drafts {
         self.overlay_opener = None;
         self.emoticon_search = Default::default();
         self.emoticon_variants = None;
+        self.quick_entry_cursor = None;
+        self.quick_restore_cursor = None;
         self.quick_picker = None;
         self.quick_undo = None;
         self.composer_input.retired_ime |= self.system_preedit;
@@ -835,6 +857,8 @@ impl Drafts {
                 self.overlay_opener = None;
                 self.emoticon_search = Default::default();
                 self.emoticon_variants = None;
+                self.quick_entry_cursor = None;
+                self.quick_restore_cursor = None;
                 self.quick_picker = None;
                 self.quick_undo = None;
                 self.sanitized_caret = None;
@@ -949,6 +973,8 @@ impl Drafts {
             }
             return false;
         }
+        self.quick_entry_cursor = None;
+        self.quick_restore_cursor = None;
         self.quick_picker = None;
         self.quick_undo = None;
         self.sanitized_caret = None;
@@ -1127,20 +1153,52 @@ impl Drafts {
             }
     }
 
+    /// Carry the last committed selection only along the adjacent field to
+    /// Quick Chat entry focus route. The physical editor deliberately clears
+    /// its selection surface when arrows become navigation instead of edits.
+    /// No gesture, draft text or send permission is cached here.
+    pub(super) fn observe_quick_entry_cursor(
+        &mut self, ctx: &egui::Context, state: &client::State, target: ChatTarget,
+        candidate: Option<ActivityCursor>, near: bool, entry_focused: bool,
+    ) -> Option<ActivityCursor> {
+        let previous = self.quick_entry_cursor.take();
+        if !near || !self.quick_chat_owner(state, target) || self.system_preedit
+            || self.quick_picker.is_some() || !super::handoff::focused(ctx)
+        {
+            return candidate.filter(|c| c.current(&self.text));
+        }
+        let reader = self.reader?;
+        let frame = ctx.cumulative_frame_nr();
+        let viewport = ctx.viewport_id();
+        let mut cursor = candidate.filter(|c| c.current(&self.text))?;
+        if entry_focused && !cursor.all && cursor.anchor.is_none()
+            && let Some(old) = previous
+            && old.reader == reader && old.viewport == viewport
+            && frame.checked_sub(old.frame).is_some_and(|age| age <= 1)
+            && old.cursor.current(&self.text) && old.cursor.caret == cursor.caret
+        {
+            cursor = old.cursor;
+        }
+        self.quick_entry_cursor = Some(QuickEntryCursor { reader, viewport, frame, cursor });
+        Some(cursor)
+    }
+
     pub(super) fn begin_quick_chat(
         &mut self, ctx: &egui::Context, state: &client::State, target: ChatTarget,
-        set: QuickSet, caret: usize, selected_all: bool,
+        set: QuickSet, cursor: ActivityCursor, composing: bool,
     ) -> bool {
         let frame = ctx.cumulative_frame_nr();
-        if self.quick_picker.is_some() || self.system_preedit
+        if self.quick_picker.is_some() || self.system_preedit || composing || !cursor.current(&self.text)
             || !self.quick_chat_owner(state, target) || !self.accepts_picker_edge(target, frame)
         {
             return false;
         }
         let Some(reader) = self.reader else { return false; };
+        self.quick_entry_cursor = None;
+        self.quick_restore_cursor = None;
         self.quick_picker = Some(QuickPicker {
             reader, viewport: ctx.viewport_id(), set, before: self.text.clone(),
-            caret: snap_draft_caret(&self.text, caret), selected_all,
+            cursor: quick_cursor(&self.text, cursor),
             seen: frame, armed_after: None,
         });
         self.observe_emoticon_input(ctx);
@@ -1180,7 +1238,7 @@ impl Drafts {
     pub(super) fn quick_chat_fits(&self, index: usize) -> bool {
         self.quick_picker.as_ref().is_some_and(|picker| picker.before == self.text
             && picker.set.slots.get(index).is_some_and(|phrase|
-                quick_phrase_fits(&self.text, picker.selected_all, phrase)))
+                quick_phrase_fits(&self.text, picker.cursor, phrase)))
     }
 
     pub(super) fn quick_chat_can_undo(&self, ctx: &egui::Context) -> bool {
@@ -1195,15 +1253,69 @@ impl Drafts {
         }
     }
 
+    /// Restore only this same reader's unchanged committed cursor when the
+    /// picker is dismissed. Never revive a cancelled owner or a live preedit.
+    pub(super) fn cancel_quick_chat(&mut self, ctx: &egui::Context, state: &client::State,
+        target: ChatTarget, osk: &mut super::osk::OskState)
+    {
+        if !self.system_preedit && !osk.composing() && self.quick_chat_owner(state, target)
+            && super::handoff::focused(ctx)
+            && let Some(picker) = self.quick_picker.as_ref()
+            && Some(picker.reader) == self.reader && picker.viewport == ctx.viewport_id()
+            && picker.before == self.text
+            && osk.activity_cursor(egui::Id::unique(("bp-osk-chat", target)), &self.text).is_some()
+        {
+            osk.observe_chat_selection_surface(ctx, target);
+            osk.restore_activity_cursor(&self.text, picker.cursor);
+            self.quick_restore_cursor = Some(QuickEntryCursor {
+                reader: picker.reader, viewport: picker.viewport, frame: ctx.cumulative_frame_nr(), cursor: picker.cursor,
+            });
+        }
+        self.close_quick_chat(ctx);
+    }
+
+    /// The neutral release fence lasts beyond the paint that closes the
+    /// tray. Carry the restored selection only over that fence, not over a
+    /// new editor input frame or a different reader/viewport.
+    pub(super) fn retain_quick_chat_cursor(&mut self, ctx: &egui::Context, state: &client::State,
+        target: ChatTarget, osk: &mut super::osk::OskState, composer_focused: bool) -> bool
+    {
+        let Some(mut saved) = self.quick_restore_cursor.take() else { return false; };
+        let frame = ctx.cumulative_frame_nr();
+        if !composer_focused || self.system_preedit || osk.composing()
+            || !super::handoff::focused(ctx) || !self.quick_chat_owner(state, target)
+            || Some(saved.reader) != self.reader || saved.viewport != ctx.viewport_id()
+            || !frame.checked_sub(saved.frame).is_some_and(|age| age <= 1)
+            || !saved.cursor.current(&self.text)
+            || osk.activity_cursor(egui::Id::unique(("bp-osk-chat", target)), &self.text).is_none()
+            || self.accepts_editor_input_for(state, target)
+        {
+            return false;
+        }
+        osk.observe_chat_selection_surface(ctx, target);
+        osk.restore_activity_cursor(&self.text, saved.cursor);
+        saved.frame = frame;
+        self.quick_restore_cursor = Some(saved);
+        true
+    }
+
     pub(super) fn apply_quick_chat(
         &mut self, ctx: &egui::Context, state: &client::State, target: ChatTarget,
         set: &QuickSet, index: usize, osk: &mut super::osk::OskState,
     ) -> bool {
+        // Re-obtain the account-local revision at the accepting edge.
+        if !self.quick_chat_owner(state, target) { return false; }
+        let current = super::osk_prefs::quick_chat::snapshot(state.steam_id);
+        self.apply_quick_chat_current(ctx, state, target, set, current.as_ref(), index, osk)
+    }
+
+    fn apply_quick_chat_current(
+        &mut self, ctx: &egui::Context, state: &client::State, target: ChatTarget,
+        set: &QuickSet, current: Option<&QuickSet>, index: usize, osk: &mut super::osk::OskState,
+    ) -> bool {
         let frame = ctx.cumulative_frame_nr();
-        // Re-obtain the account-local revision at the accepting edge. A
-        // concurrent options save must not retarget the displayed slot.
-        if !self.quick_chat_owner(state, target)
-            || super::osk_prefs::quick_chat::snapshot(state.steam_id).as_ref() != Some(set)
+        if !self.quick_chat_owner(state, target) || current != Some(set)
+            || osk.activity_cursor(egui::Id::unique(("bp-osk-chat", target)), &self.text).is_none()
             || !self.observe_quick_chat(ctx, state, target, set)
             || !self.quick_chat_armed(frame) || !self.accepts_picker_edge(target, frame)
             || osk.composing()
@@ -1215,19 +1327,22 @@ impl Drafts {
             if !self.quick_chat_can_undo(ctx) { return false; }
             let Some(undo) = self.quick_undo.take() else { return false; };
             self.text = undo.before;
-            osk.caret = undo.caret;
-            osk.selected_all = undo.selected_all;
+            osk.observe_chat_selection_surface(ctx, target);
+            osk.restore_activity_cursor(&self.text, undo.cursor);
+            self.quick_restore_cursor = Some(QuickEntryCursor {
+                reader: undo.reader, viewport: undo.viewport, frame, cursor: undo.cursor,
+            });
         } else {
             if !self.quick_chat_fits(index) { return false; }
             let Some(picker) = self.quick_picker.as_ref() else { return false; };
             let Some(phrase) = picker.set.slots.get(index) else { return false; };
-            if !insert_quick_phrase(osk, &mut self.text, picker.caret, picker.selected_all, phrase) {
+            if !insert_quick_phrase(osk, &mut self.text, picker.cursor, phrase) {
                 return false;
             }
             self.quick_undo = Some(QuickUndo {
                 reader: picker.reader, viewport: picker.viewport,
                 before: picker.before.clone(), after: self.text.clone(),
-                caret: picker.caret, selected_all: picker.selected_all,
+                cursor: picker.cursor,
             });
         }
         osk.cancel_confirm();
@@ -1351,6 +1466,8 @@ impl Drafts {
         self.overlay_opener = None;
         self.emoticon_search = Default::default();
         self.emoticon_variants = None;
+        self.quick_entry_cursor = None;
+        self.quick_restore_cursor = None;
         self.quick_picker = None;
         self.quick_undo = None;
         self.composer_input.retired_ime |= self.system_preedit;
@@ -1404,6 +1521,8 @@ impl Drafts {
         if self.owner == 0 {
             self.cancel_confirmation();
             self.target = None;
+            self.quick_entry_cursor = None;
+            self.quick_restore_cursor = None;
             self.quick_picker = None;
             self.quick_undo = None;
             self.text.clear();
@@ -1424,6 +1543,8 @@ impl Drafts {
         // Repeated render/select of the current target is not navigation.
         // Any actual transition (even a refused one) retires old confirmation.
         self.sanitized_caret = None;
+        self.quick_entry_cursor = None;
+        self.quick_restore_cursor = None;
         self.quick_picker = None;
         self.quick_undo = None;
         self.cancel_confirmation();
@@ -3442,34 +3563,183 @@ mod tests {
 mod quick_chat_regressions {
     use super::*;
 
+    fn fits(text: &str, all: bool, phrase: &str) -> bool {
+        quick_phrase_fits(text, ActivityCursor::capture(text, 0, None, all), phrase)
+    }
+
+    fn insert(osk: &mut super::super::osk::OskState, text: &mut String,
+        caret: usize, all: bool, phrase: &str) -> bool
+    {
+        let cursor = ActivityCursor::capture(text, caret, None, all);
+        insert_quick_phrase(osk, text, cursor, phrase)
+    }
+
     #[test]
     fn quick_phrase_preserves_unicode_and_rejects_partial_or_unsafe_insert() {
-        assert!(quick_phrase_fits("甲🙂乙", false, "e\u{301}"));
-        assert!(!quick_phrase_fits("draft", false, "x\u{202e}y"));
-        assert!(!quick_phrase_fits("draft", false, "x\ny"));
-        assert!(!quick_phrase_fits("draft", false, " \t "));
+        assert!(fits("甲🙂乙", false, "e\u{301}"));
+        assert!(!fits("draft", false, "x\u{202e}y"));
+        assert!(!fits("draft", false, "x\ny"));
+        assert!(!fits("draft", false, " \t "));
         let full = "甲".repeat(MAX_DRAFT_CHARS);
-        assert!(!quick_phrase_fits(&full, false, "🙂"));
-        assert!(quick_phrase_fits(&full, true, "🙂"));
-        assert!(!quick_phrase_fits("", true, &"x".repeat(257)));
-        assert!(quick_phrase_fits("", true, &"🙂".repeat(256)));
+        assert!(!fits(&full, false, "🙂"));
+        assert!(fits(&full, true, "🙂"));
+        assert!(!fits("", true, &"x".repeat(257)));
+        assert!(fits("", true, &"🙂".repeat(256)));
     }
 
     #[test]
     fn quick_phrase_edit_is_atomic_at_caret_selection_and_capacity() {
         let mut osk = super::super::osk::OskState::default();
         let mut text = "甲🙂乙".to_owned();
-        assert!(insert_quick_phrase(&mut osk, &mut text, 1, false, "e\u{301}"));
+        assert!(insert(&mut osk, &mut text, 1, false, "e\u{301}"));
         assert_eq!(text, "甲e\u{301}🙂乙");
         assert_eq!(osk.caret, 3);
         let mut full = "甲".repeat(MAX_DRAFT_CHARS);
         let before = full.clone();
-        assert!(!insert_quick_phrase(&mut osk, &mut full, 2, false, "🙂"));
+        assert!(!insert(&mut osk, &mut full, 2, false, "🙂"));
         assert_eq!(full, before);
-        assert!(insert_quick_phrase(&mut osk, &mut full, 2, true, "🙂"));
+        assert!(insert(&mut osk, &mut full, 2, true, "🙂"));
         assert_eq!(full, "🙂");
         assert!(!osk.selected_all);
         assert_eq!(osk.caret, 1);
+    }
+
+
+    #[test]
+    fn quick_chat_multiframe_selection_undo_back_and_target_fence() {
+        use super::super::{BigPicture, Page, screens};
+        use super::super::osk_prefs::quick_chat::synthetic_snapshot;
+        let friend = ChatTarget::Friend(2);
+        let channel = ChatTarget::Group(3, 4);
+        let mut state = client::State::default();
+        state.steam_id = 1;
+        state.launch_epoch = 7;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.friends.insert(2, model::Relationship::Friend);
+        state.chat_groups.insert(3, model::ChatGroup {
+            id: 3, rooms: vec![model::ChatRoomChannel { id: 4, ..Default::default() }],
+            ..Default::default()
+        });
+        let mut bp = BigPicture::default();
+        bp.stack.push(Page::Chat(friend));
+        bp.drafts.owner = 1;
+        bp.drafts.target = Some(friend);
+        let text = "甲🙂e\u{301}乙";
+        bp.drafts.text = text.into();
+        let editor = egui::Id::unique(("bp-osk-chat", friend));
+        bp.osk.sync_target(editor, text);
+        let cursor = ActivityCursor::capture(text, 1, Some(4), false);
+        bp.osk.restore_activity_cursor(text, cursor);
+        let set = synthetic_snapshot(1, 1, "好");
+        let stale = synthetic_snapshot(1, 2, "不同");
+        let ctx = egui::Context::default();
+        let visit = bp.page_focus_epoch;
+        let mut target = friend;
+        for step in 0..16 {
+            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                if step == 13 {
+                    // Simulate the changed authenticated reader and new field.
+                    bp.drafts.target = Some(channel);
+                    bp.drafts.text = "新频道".into();
+                    bp.osk.sync_target(egui::Id::unique(("bp-osk-chat", channel)), &bp.drafts.text);
+                    target = channel;
+                }
+                bp.drafts.observe_reader(ctx, &state, 10, visit + u64::from(step >= 13), target, true);
+                bp.drafts.render_connected(target, true);
+                match step {
+                    0 => {
+                        let live = bp.osk.activity_cursor(editor, text);
+                        assert_eq!(bp.drafts.observe_quick_entry_cursor(ctx, &state, target, live, true, false), Some(cursor));
+                    }
+                    1 => {
+                        bp.osk.clear_chat_selection_surface();
+                        let live = bp.osk.activity_cursor(editor, text);
+                        assert_eq!(live.unwrap().anchor, None);
+                        let cursor = bp.drafts.observe_quick_entry_cursor(ctx, &state, target, live, true, true).unwrap();
+                        assert_eq!(cursor.anchor, Some(4));
+                        // A Pinyin candidate or native preedit owns this opening edge.
+                        assert!(!bp.drafts.begin_quick_chat(ctx, &state, target, set.clone(), cursor, true));
+                        bp.drafts.system_preedit(true);
+                        assert!(!bp.drafts.begin_quick_chat(ctx, &state, target, set.clone(), cursor, false));
+                        bp.drafts.system_preedit(false);
+                        assert!(bp.drafts.begin_quick_chat(ctx, &state, target, set.clone(), cursor, false));
+                        bp.chat_emoticon_picker = true;
+                        bp.osk.clear_chat_selection_surface();
+                        assert!(!bp.drafts.apply_quick_chat_current(ctx, &state, target, &set, Some(&set), 0, &mut bp.osk));
+                    }
+                    2 | 6 | 12 => { assert!(bp.drafts.observe_quick_chat(ctx, &state, target, &set)); }
+                    3 => {
+                        assert!(!bp.drafts.apply_quick_chat_current(ctx, &state, target, &set, Some(&stale), 0, &mut bp.osk));
+                        assert!(bp.drafts.apply_quick_chat_current(ctx, &state, target, &set, Some(&set), 0, &mut bp.osk));
+                        assert_eq!(bp.drafts.text, "甲好乙");
+                        assert_eq!(bp.osk.caret, 2);
+                        assert!(bp.osk.chat_selection_range(&bp.drafts.text).is_none());
+                        bp.chat_emoticon_picker = false;
+                    }
+                    5 | 11 => {
+                        let saved = bp.osk.activity_cursor(editor, &bp.drafts.text).unwrap();
+                        assert!(bp.drafts.begin_quick_chat(ctx, &state, target, set.clone(), saved, false));
+                        bp.chat_emoticon_picker = true;
+                    }
+                    7 => {
+                        assert!(bp.drafts.apply_quick_chat_current(ctx, &state, target, &set, Some(&set), 8, &mut bp.osk));
+                        assert_eq!(bp.drafts.text, text);
+                        assert_eq!(bp.osk.caret, 1);
+                        assert_eq!(bp.osk.chat_selection_range(text), Some(1..4));
+                        bp.chat_emoticon_picker = false;
+                    }
+                    8 => {
+                        // The first restored paint is still fenced from physical edits.
+                        bp.osk.clear_chat_selection_surface();
+                        assert!(bp.drafts.retain_quick_chat_cursor(ctx, &state, target, &mut bp.osk, true));
+                        assert_eq!(bp.osk.chat_selection_range(text), Some(1..4));
+                    }
+                    9 => {
+                        let saved = bp.osk.activity_cursor(editor, text).unwrap();
+                        assert!(bp.drafts.begin_quick_chat(ctx, &state, target, set.clone(), saved, false));
+                        bp.chat_emoticon_picker = true;
+                        bp.osk.clear_chat_selection_surface();
+                        bp.back(10.0);
+                        assert_eq!(bp.page(), Page::Chat(friend));
+                        assert!(!bp.chat_emoticon_picker);
+                        bp.drafts.cancel_quick_chat(ctx, &state, target, &mut bp.osk);
+                        assert_eq!(bp.drafts.text, text);
+                        assert_eq!(bp.focus.current, Some(screens::chat_input_id()));
+                        assert_eq!(bp.osk.chat_selection_range(text), Some(1..4));
+                    }
+                    10 => {
+                        bp.osk.clear_chat_selection_surface();
+                        assert!(bp.drafts.retain_quick_chat_cursor(ctx, &state, target, &mut bp.osk, true));
+                        assert_eq!(bp.osk.chat_selection_range(text), Some(1..4));
+                    }
+                    13 | 14 => {
+                        assert!(!bp.drafts.apply_quick_chat_current(ctx, &state, target, &set, Some(&set), 0, &mut bp.osk));
+                        assert_eq!(bp.drafts.text, "新频道");
+                        assert!(!bp.drafts.quick_chat_open());
+                    }
+                    _ => {}
+                }
+                if matches!(step, 1 | 2 | 3 | 6 | 7 | 9 | 10 | 11 | 12 | 13) {
+                    bp.drafts.request(target);
+                    assert!(bp.drafts.take_send(1, target, true, false).is_none());
+                }
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn quick_chat_replaces_partial_selection_at_limit_without_truncation() {
+        let mut osk = super::super::osk::OskState::default();
+        let mut text = "甲".repeat(MAX_DRAFT_CHARS);
+        let partial = ActivityCursor::capture(&text, 2, Some(0), false);
+        assert!(quick_phrase_fits(&text, partial, "🙂🙂"));
+        assert!(!quick_phrase_fits(&text, partial, "🙂🙂🙂"));
+        assert!(insert_quick_phrase(&mut osk, &mut text, partial, "🙂🙂"));
+        assert!(text.starts_with("🙂🙂甲"));
+        assert_eq!(text.chars().count(), MAX_DRAFT_CHARS);
+        assert_eq!(osk.caret, 2);
     }
 
     #[test]

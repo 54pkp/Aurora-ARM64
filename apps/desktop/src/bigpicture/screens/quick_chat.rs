@@ -82,6 +82,32 @@ fn fit_slot_layout(bounds: Rect, requested: f32) -> Option<(SlotGeometry, f32)> 
     Some((layout, scale))
 }
 
+fn phrase_rect(slot: Rect, scale: f32) -> Rect {
+    Rect::from_min_max(
+        pos2(slot.left() + 38.0 * scale, slot.top() + 2.0 * scale),
+        pos2(slot.right() - 8.0 * scale, slot.bottom() - 2.0 * scale),
+    )
+}
+
+fn phrase_galley(p: &egui::Painter, rect: Rect, phrase: &str, font: egui::FontId,
+    color: egui::Color32) -> std::sync::Arc<egui::Galley>
+{
+    let mut job = egui::text::LayoutJob::simple(phrase.to_owned(), font.clone(), color, rect.width());
+    job.wrap.max_rows = if rect.height() >= 2.55 * font.size { 2 } else { 1 };
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    p.layout_job(job)
+}
+
+fn paint_phrase(p: &egui::Painter, rect: Rect, phrase: &str, font: egui::FontId, color: egui::Color32) {
+    if !rect.is_positive() { return; }
+    // Configured phrases are private text, even if they happen to equal a
+    // public control label accepted by the generic QA paint recorder.
+    let galley = phrase_galley(p, rect, phrase, font, color);
+    let origin = pos2(rect.left(), rect.center().y - galley.size().y * 0.5) - galley.rect.min.to_vec2();
+    p.with_clip_rect(rect).galley(origin, galley, color);
+}
+
 #[derive(Clone)]
 struct PaintedSlots {
     scope: Id,
@@ -170,7 +196,9 @@ pub(super) fn draw(
     p.rect_filled(Rect::from_min_max(header.min, pos2(bounds.right(), bounds.bottom())),
         egui::CornerRadius::ZERO, palette);
     let undo = bp.drafts.quick_chat_can_undo(&ctx);
-    let undo_width = if undo { (100.0 * s).min(header.width() * 0.4) } else { 0.0 };
+    let undo_width = if undo {
+        (100.0 * s).min(header.width() * 0.4).max(paint::MIN_HIT_TARGET_PX)
+    } else { 0.0 };
     paint::line(&p, pos2(header.left() + 12.0 * s, header.center().y), Align2::LEFT_CENTER,
         t!("Quick Chat"), w::font_bold(17.0 * s),
         super::super::steam_skin::SpPalette::HIGH_EMPHASIS,
@@ -244,16 +272,16 @@ pub(super) fn draw(
         };
         p.rect_filled(rect, paint::radius(2.0 * s), bg);
         let left = rect.left() + 10.0 * s;
-        let indent = if index < 8 {
-            // The slot ordinal is stable, while its phrase is private and
-            // painted only here (not a text-bearing widget/accessibility ID).
+        if index < 8 {
+            // The ordinal and the private phrase have disjoint paint bounds.
             paint::line(&p, pos2(left, rect.center().y), Align2::LEFT_CENTER,
                 &(index + 1).to_string(), w::font_bold(13.0 * s), fg, 24.0 * s);
-            28.0 * s
-        } else { 0.0 };
-        paint::line(&p, pos2(left + indent, rect.center().y), Align2::LEFT_CENTER,
-            label, w::font_semibold(15.0 * s), if enabled { fg } else { fg.gamma_multiply(0.48) },
-            (rect.right() - left - indent - 8.0 * s).max(1.0));
+            paint_phrase(&p, phrase_rect(rect, s), label, w::font_semibold(15.0 * s),
+                if enabled { fg } else { fg.gamma_multiply(0.48) });
+        } else {
+            paint::line(&p, rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(15.0 * s),
+                fg, (rect.width() - 16.0 * s).max(1.0));
+        }
         if picked_slot(current, id, enabled && (activated || native_target == Some(id)), stable) {
             selected = Some(index);
         }
@@ -344,6 +372,56 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         assert!(native_popup_release(Some(second), &[native_end, projected_end]).is_none());
+    }
+
+    #[test]
+    fn w52_quick_chat_target_switch_retires_touch_before_fresh_controller_or_tap() {
+        use egui::{Event, RawInput, TouchPhase};
+        let ctx = egui::Context::default();
+        let friend = ChatTarget::Friend(17);
+        let channel = ChatTarget::Group(18, 19);
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(430.0, 150.0));
+        let ((_, slots, cols), _) = fit_slot_layout(bounds, 1.5).unwrap();
+        let touch = |phase| Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(2),
+            phase, pos: slots[0].center(), force: None,
+        };
+        let mut previous: Option<PaintedSlots> = None;
+        let mut inserts = Vec::new();
+        for (target, events, controller) in [
+            (friend, vec![], false),
+            (friend, vec![touch(TouchPhase::Start)], false),
+            (channel, vec![touch(TouchPhase::End)], false),
+            (channel, vec![], true),
+            (channel, vec![touch(TouchPhase::Start)], false),
+            (channel, vec![touch(TouchPhase::End)], false),
+        ] {
+            let mut output = ctx.run_ui(RawInput {
+                screen_rect: Some(bounds), events, ..Default::default()
+            }, |ui| {
+                let scope = Id::unique(("synthetic-chat-visit", target));
+                let frame = ui.ctx().cumulative_frame_nr();
+                let painted: Vec<_> = slots.iter().enumerate()
+                    .map(|(i, rect)| (slot_id(target, i), *rect, true)).collect();
+                let targets: Vec<_> = painted.iter().map(|&(id, rect, _)| (id, rect)).collect();
+                let prior = previous.as_ref().filter(|p| p.continues(scope, frame, &painted));
+                let stable = prior.is_some();
+                let first = slot_id(target, 0);
+                let mut tap = prior.map_or_else(VisibleTap::default, |p| p.tap);
+                let released = if stable { tap.release(ui, &targets) } else { None };
+                let native = ui.input(|i| native_popup_release(released, &i.raw.events));
+                let focus = tray_slot_focus(target, &painted, Some(first), Some(first), None, cols, stable);
+                for &(id, _, _) in &painted {
+                    if picked_slot(focus, id, native == Some(id) || (controller && id == first), stable) {
+                        inserts.push((target, id));
+                    }
+                }
+                previous = Some(PaintedSlots { scope, frame, painted, focus, tap });
+            });
+            output.textures_delta.clear();
+        }
+        let id = slot_id(channel, 0);
+        assert_eq!(inserts, vec![(channel, id), (channel, id)]);
     }
 
     #[test]
@@ -503,6 +581,36 @@ mod tests {
             });
             output.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn w52_quick_chat_large_scale_keeps_eight_disjoint_phrase_and_touch_regions() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(430.0, 150.0));
+        assert!(slot_layout(screen, 1.5).is_none());
+        let ((header, slots, cols), scale) = fit_slot_layout(screen, 1.5).unwrap();
+        assert_eq!(cols, 4);
+        assert!(scale >= 1.0 && scale < 1.5);
+        assert_eq!(slots.len(), 8);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            for (i, slot) in slots.iter().copied().enumerate() {
+                assert_eq!(slot.intersect(screen), slot);
+                assert!(slot.width() >= 44.0 && slot.height() >= 44.0);
+                assert!(!slot.intersect(header).is_positive());
+                assert!(slots[..i].iter().all(|other| !slot.intersect(*other).is_positive()));
+                let text = phrase_rect(slot, scale);
+                assert_eq!(text.intersect(slot), text);
+                assert!(text.left() > slot.left() + 34.0 * scale);
+                let phrase = format!("{} — {}", i, "Längere übersetzte Chatnachricht ".repeat(4));
+                let galley = phrase_galley(ui.painter(), text, &phrase,
+                    egui::FontId::proportional(15.0 * scale), egui::Color32::WHITE);
+                assert!(galley.elided);
+                assert!((1..=2).contains(&galley.rows.len()));
+                assert!(galley.size().x <= text.width() + 1.0);
+                assert!(galley.size().y <= text.height());
+            }
+        });
+        output.textures_delta.clear();
     }
 
     #[test]
