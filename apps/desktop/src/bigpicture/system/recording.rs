@@ -916,10 +916,17 @@ impl VideoEncoder {
     }
 }
 
+const RECORDING_VOLUME_FULL: &str = "Recording destination volume is full";
+const RECORDING_FILESYSTEM_QUOTA: &str = "Recording destination filesystem quota exceeded";
+
+fn recording_volume_exhausted(reason: &str) -> bool {
+    matches!(reason, RECORDING_VOLUME_FULL | RECORDING_FILESYSTEM_QUOTA)
+}
+
 fn recording_volume_error(error: &io::Error) -> Option<&'static str> {
     match error.kind() {
-        io::ErrorKind::StorageFull => Some("Recording destination volume is full"),
-        io::ErrorKind::QuotaExceeded => Some("Recording destination filesystem quota exceeded"),
+        io::ErrorKind::StorageFull => Some(RECORDING_VOLUME_FULL),
+        io::ErrorKind::QuotaExceeded => Some(RECORDING_FILESYSTEM_QUOTA),
         _ => None,
     }
 }
@@ -1240,8 +1247,13 @@ impl PublicationPermit {
         self.4.as_ref().is_some_and(|job| job.phase() == SaveJobPhase::Cancelling)
     }
     fn preserve_manual_private_source(&self, reason: &str) -> bool {
+        // A no-clobber link may fail for lack of blocks/quota after the one-shot
+        // claim. Keep the original private source, not the uncreated target.
+        // This exception requires that very job's claim and no later revocation.
         self.valid() || (self.not_expired()
-            && (self.user_cancel_requested() || reason == "Recording storage limit reached"))
+            && (self.user_cancel_requested() || reason == "Recording storage limit reached"
+                || (recording_volume_exhausted(reason) && self.4.as_ref()
+                    .is_some_and(|job| job.phase() == SaveJobPhase::Publishing))))
     }
     fn try_cancel_save_job(&self) -> bool {
         // This is the existing short one-shot permit mutex, never a worker I/O lock.
@@ -1405,7 +1417,14 @@ impl ManualCaptureReceipt {
     }
 
     fn accepts_remux(self, (raw_ms, raw_count): (u64, u64), (ms, count): (u64, u64)) -> bool {
-        self.accepts_decode(raw_count) && count == raw_count && tail_output_duration_ok(ms, raw_ms)
+        // Stream copy cannot legitimately discard most of a short capture or
+        // multiply its length just because all frame records still exist.
+        // Keep the normal long-clip tolerance and 2 ms for rounded probes;
+        // a mismatching remux falls back to the independently verified MKV.
+        let shorter = ms.min(raw_ms);
+        raw_ms > 0 && self.accepts_decode(raw_count) && count == raw_count
+            && tail_output_duration_ok(ms, raw_ms)
+            && ms.abs_diff(raw_ms) <= (shorter / 2).max(2)
     }
 }
 
@@ -6163,9 +6182,8 @@ fn record_scoped_save_receipt(
     // normal failure, backend revoke or claimed save has its original receipt.
     let cancelled = guard.save_permits.get(&job_id).and_then(|permit| permit.4.as_ref())
         .filter(|control| control.finish()).cloned();
-    let already_diagnosed = result.as_ref().err().is_some_and(|reason| matches!(*reason,
-        "Recording destination volume is full" | "Recording destination filesystem quota exceeded"
-        | "Recording storage limit reached"));
+    let already_diagnosed = result.as_ref().err().is_some_and(|reason|
+        recording_volume_exhausted(reason) || *reason == "Recording storage limit reached");
     let (result, duration_ms) = if let Some(control) = cancelled.filter(|_| result.is_err() && !already_diagnosed) {
         guard.cancel_exits.insert(job_id, control);
         (Err(USER_CANCELLED), None)
@@ -6251,6 +6269,44 @@ fn w52_save_job_scope_and_original_worker_gate_cancel_terminal_fifo() {
         assert!(status.job_permit(&scope, 8).is_some());
     }
     done.send(()).unwrap();
+}
+
+#[test]
+fn m26a_manual_prelink_storage_failure_keeps_only_the_admitted_private_source() {
+    let scope = RecordingScope { account: 7, app_id: 9, session: 11, output: "synthetic".into() };
+    let source = PathBuf::from("synthetic-private-stage");
+    let target = PathBuf::from("synthetic-proposed-output");
+    for kind in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+        let p = PublicationPermit::new().for_managed_save();
+        let reason = recording_io_reason(kind.into(), "Could not publish clip without overwriting media");
+        let result: Result<(), _> = p.publish(|| Err(reason));
+        assert_eq!(result, Err(reason));
+        assert!(!p.valid());
+        assert!(!p.preserve_manual_private_source("Recording publication source or destination changed"));
+        let retained = p.preserve_manual_private_source(reason).then(|| source.clone());
+        let mut jobs = AsyncSaveStatus { in_flight: 1, ..Default::default() };
+        jobs.scoped_pending.insert(13, scope.clone());
+        jobs.save_permits.insert(13, p.clone());
+        let jobs = Mutex::new(jobs);
+        record_scoped_save_receipt(&jobs, 13, Some(9), Some(target.clone()), Some(scope.clone()),
+            Err(reason), None, retained);
+        let jobs = jobs.lock().unwrap();
+        let receipt = &jobs.completed[&13];
+        assert_eq!(receipt.result, Err(reason));
+        assert_eq!(receipt.recovery_path.as_ref(), Some(&source));
+        assert_eq!(receipt.expected_path.as_ref(), Some(&target));
+        assert_eq!(receipt.duration_ms, None);
+        assert!(jobs.last_completed_clip.is_none() && jobs.scoped_pending.is_empty());
+        assert_eq!(jobs.in_flight, 0);
+        assert!(p.publish(|| Ok(())).is_err()); // no retry right on the old job
+
+        let revoked = PublicationPermit::new().for_managed_save();
+        assert_eq!(revoked.publish(|| Err::<(), _>(reason)), Err(reason));
+        revoked.revoke();
+        assert!(!revoked.preserve_manual_private_source(reason));
+        let expired = PublicationPermit::through(Some(Instant::now())).for_managed_save();
+        assert!(!expired.preserve_manual_private_source(reason));
+    }
 }
 
 #[test]
@@ -10237,6 +10293,23 @@ mod ui_w09_k3_scope_tests{
         assert!(!legacy.accepts_decode(0));
         assert!(legacy.accepts_remux((33,1), (33,1)));
         assert!(!legacy.accepts_remux((66,2), (66,1)));
+    }
+
+    #[test]
+    fn m26a_short_manual_remux_cannot_collapse_or_stretch_its_tail() {
+        let receipt = ManualCaptureReceipt { audio: true, frames: Some(6) };
+        let frames = replay_terminal_decoded_frames("frame=3\nprogress=continue\nframe=6\nprogress=end\n").unwrap();
+        let source = (200, frames);
+        assert!(receipt.accepts_decode(frames)); // original still available as fallback
+        for duration in [1, 20, 400] {
+            assert!(!receipt.accepts_remux(source, (duration, frames)));
+        }
+        assert!(receipt.accepts_remux(source, (198, frames)));
+        assert!(!receipt.accepts_remux(source, (200, frames - 1)));
+        assert!(!receipt.accepts_remux((0, frames), (1, frames)));
+        assert!(!receipt.accepts_remux(source, (0, frames)));
+        assert!(receipt.accepts_remux((10_000, frames), (9_750, frames)));
+        assert!(!receipt.accepts_remux((10_000, frames), (9_749, frames)));
     }
 
     #[test]
