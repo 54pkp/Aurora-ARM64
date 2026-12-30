@@ -4813,7 +4813,9 @@ mod popup_policy_tests {
             show_toast: false, play_sound: true, show_in_game: true,
         });
         let kind = ToastKind::DirectChat(initial);
-        let policy = |rules, quiet| PopupPolicy::from_flags_and_rules(quiet, true, true, false, false, rules);
+        fn policy(rules: &NotificationPolicy, quiet: bool) -> PopupPolicy {
+            PopupPolicy::from_flags_and_rules(quiet, true, true, false, false, rules)
+        }
         assert_eq!(notification_effects(policy(&rules, false), kind, audible_notification()), [Sound]);
         rules.rules.get_mut(&ChatMessage).unwrap().show_toast = true;
         rules.rules.get_mut(&ChatMessage).unwrap().play_sound = false;
