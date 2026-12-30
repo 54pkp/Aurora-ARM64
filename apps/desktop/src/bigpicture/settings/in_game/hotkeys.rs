@@ -575,15 +575,33 @@ fn begin_row(key: &'static str, title: &str, visit: Option<Visit>, frame: u64,
     }))
 }
 
-pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, rows: &mut Vec<Row>) {
-    let visit = Visit::current(bp,f,ctx);
-    show_capture(bp,f,ctx,visit.map(edit_scope));
-    let shown = f.app.prefs.menu_chord_view(visit.map(|v|v.owner));
-    let frame = ctx.cumulative_frame_nr();
-    rows.push(Row::Info { label:t!("Hotkeys").into(),value:String::new() });
-    for (key, which) in [(GUIDE, Which::Guide), (QUICK, Which::Quick), (MANUAL, Which::Manual), (RECENT, Which::Recent)] {
-        rows.push(begin_row(key, &title(which), visit, frame, which, shown.clone()));
-    }
+pub(super) fn project_row_groups(
+    visit: Option<Visit>, frame: u64, shown: MenuChordView,
+) -> ([Row; 3], [Row; 3]) {
+    let button = |key, which| begin_row(key, &title(which), visit, frame, which, shown.clone());
+    (
+        [
+            Row::Info { label: t!("Hotkeys").into(), value: String::new() },
+            button(GUIDE, Which::Guide),
+            button(QUICK, Which::Quick),
+        ],
+        [
+            Row::Info { label: t!("Game Recording").into(), value: String::new() },
+            button(MANUAL, Which::Manual),
+            button(RECENT, Which::Recent),
+        ],
+    )
+}
+
+pub(super) fn row_groups(
+    bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
+) -> ([Row; 3], [Row; 3]) {
+    // Both groups share the same retained editor and committed readback.
+    // Pump the modal once, not once per group.
+    let visit = Visit::current(bp, f, ctx);
+    show_capture(bp, f, ctx, visit.map(edit_scope));
+    let shown = f.app.prefs.menu_chord_view(visit.map(|v| v.owner));
+    project_row_groups(visit, ctx.cumulative_frame_nr(), shown)
 }
 
 #[cfg(test)]
