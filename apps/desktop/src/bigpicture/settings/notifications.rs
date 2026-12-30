@@ -866,6 +866,87 @@ fn event_matrix_title(index: usize) -> &'static str {
     }
 }
 
+// Pick from the painter's ordered, enabled IDs rather than walking the static
+// provider catalogue. Catalogue coordinates identify a channel and category;
+// they are not display indices after a subsection is inserted or reordered.
+pub(super) fn four_column_neighbour<T: Copy + Eq>(
+    source: T, dir: Dir, rendered: &[T], address: impl Fn(T) -> Option<(usize, usize)>,
+) -> Option<T> {
+    let index = rendered.iter().position(|id| *id == source)?;
+    let (row, column) = address(source)?;
+    let next = |id: &T| address(*id).is_some_and(|(r, c)| match dir {
+        Dir::Left => r == row && c < column,
+        Dir::Right => r == row && c > column,
+        Dir::Up | Dir::Down => r != row && c == column,
+    });
+    match dir {
+        Dir::Left | Dir::Up => rendered[..index].iter().rev().copied().find(next),
+        Dir::Right | Dir::Down => rendered[index + 1..].iter().copied().find(next),
+    }
+}
+
+// Some rows have only Email (and others have no selectable Email). At an
+// exhausted vertical edge a geometric nearest neighbour can be diagonal.
+// Allow a normal exit to an ordinary control, but never substitute another
+// matrix column. Find the real following/preceding body control if present.
+pub(super) fn four_column_edge<T: Copy + Eq>(
+    source: T, dir: Dir, matrix: &[T], body: &[T], tentative: Option<T>,
+) -> Option<T> {
+    if !matrix.contains(&source) { return None; }
+    match dir {
+        Dir::Left => None, // intentional left-edge rail navigation
+        Dir::Right => Some(source),
+        Dir::Up | Dir::Down => {
+            if tentative.is_some_and(|id| !matrix.contains(&id)) { return None; }
+            let exit = if dir == Dir::Up {
+                matrix.first().and_then(|edge| body.iter().position(|id| id == edge))
+                    .and_then(|idx| body[..idx].last())
+            } else {
+                matrix.last().and_then(|edge| body.iter().position(|id| id == edge))
+                    .and_then(|idx| body.get(idx + 1))
+            };
+            Some(exit.copied().filter(|id| !matrix.contains(id)).unwrap_or(source))
+        }
+    }
+}
+
+#[cfg(test)]
+mod w52_email_nav_tests {
+    use super::{four_column_edge, four_column_neighbour, Dir};
+
+    #[test]
+    fn w52_notification_navigation_uses_painted_subsection_order_and_keeps_channel() {
+        // Rendered order intentionally differs from catalogue order; disabled
+        // cells and mail-only rows have no synthetic counterpart in other columns.
+        let cells = [(6,0), (6,1), (6,3), (9,0), (2,0), (2,2), (2,3), (5,2)];
+        let go = |from, dir| four_column_neighbour(from, dir, &cells, Some);
+        assert_eq!(go((6,0), Dir::Down), Some((9,0)));
+        assert_eq!(go((9,0), Dir::Down), Some((2,0)));
+        assert_eq!(go((2,0), Dir::Up), Some((9,0)));
+        assert_eq!(go((6,3), Dir::Down), Some((2,3)));
+        assert_eq!(go((2,2), Dir::Down), Some((5,2)));
+        assert_eq!(go((6,1), Dir::Right), Some((6,3)));
+        assert_eq!(go((2,2), Dir::Left), Some((2,0)));
+        assert_eq!(go((9,0), Dir::Right), None);
+        assert_eq!(go((6,2), Dir::Right), None); // not registered
+    }
+
+    #[test]
+    fn w52_notification_navigation_never_substitutes_a_diagonal_at_an_edge() {
+        // Last mobile control above sparse mail-only rows; pressing Down
+        // may exit the grid, never select a creator's email instead.
+        let grid = [11, 12, 20, 30];
+        let body = [8, 11, 12, 20, 30, 99];
+        assert_eq!(four_column_edge(12, Dir::Down, &grid, &body, Some(20)), Some(99));
+        assert_eq!(four_column_edge(11, Dir::Up, &grid, &body, Some(12)), Some(8));
+        assert_eq!(four_column_edge(12, Dir::Down, &grid, &grid, Some(20)), Some(12));
+        assert_eq!(four_column_edge(12, Dir::Down, &grid, &body, Some(99)), None);
+        assert_eq!(four_column_edge(30, Dir::Right, &grid, &body, None), Some(30));
+        assert_eq!(four_column_edge(20, Dir::Left, &grid, &body, Some(8)), None);
+        assert_eq!(four_column_edge(8, Dir::Down, &grid, &body, Some(11)), None);
+    }
+}
+
 pub(super) struct NotificationMatrixCell {
     pub(super) key: String,
     pub(super) label: String,

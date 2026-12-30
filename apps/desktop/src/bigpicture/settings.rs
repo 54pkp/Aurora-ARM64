@@ -1185,23 +1185,17 @@ fn account_matrix_cell(row:usize,col:usize)->Option<Id> {
 fn account_matrix_nav_cell(row:usize,col:usize)->Option<Id> {
     Some(Id::unique(("bp-set-row",NOTIFICATIONS,notification_provider::matrix_navigation_key(row,col)?.as_str())))
 }
-fn account_matrix_position(source:Id, rows:&[Id])->Option<(usize,usize)> {
-    if !rows.contains(&source){return None;}
-    for row in 0..notification_provider::matrix_navigation_len() {
-        for col in 0..4 {if account_matrix_nav_cell(row,col)==Some(source){return Some((row,col));}}
-    }
-    None
-}
-fn account_matrix_neighbour(source:Id, dir:Dir, rows:&[Id])->Option<Id> {
-    let (row,col)=account_matrix_position(source,rows)?;
-    let (dr,dc)=match dir{Dir::Up=>(-1,0),Dir::Down=>(1,0),Dir::Left=>(0,-1),Dir::Right=>(0,1)};
-    let (mut r,mut c)=(row as isize,col as isize);
-    loop {
-        r+=dr;c+=dc;
-        let (r,c)=(usize::try_from(r).ok()?,usize::try_from(c).ok()?);
-        if r>=notification_provider::matrix_navigation_len() || c>=4 {return None;}
-        if let Some(id)=account_matrix_nav_cell(r,c).filter(|id| rows.contains(id)){return Some(id);}
-    }
+fn account_matrix_neighbour(source: Id, dir: Dir, rows: &[Id]) -> Option<Id> {
+    // The key catalogue is static; enablement and ordering come exclusively
+    // from this visit's immediately preceding, real painter receipt.
+    static ADDRESSES: std::sync::OnceLock<std::collections::HashMap<Id, (usize, usize)>> =
+        std::sync::OnceLock::new();
+    let addresses = ADDRESSES.get_or_init(|| {
+        (0..notification_provider::matrix_navigation_len()).flat_map(|row| {
+            (0..4).filter_map(move |col| Some((account_matrix_nav_cell(row, col)?, (row, col))))
+        }).collect()
+    });
+    notifications::four_column_neighbour(source, dir, rows, |id| addresses.get(&id).copied())
 }
 
 #[test]
@@ -1313,8 +1307,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         && prior.precedes(scope,ui.ctx().cumulative_frame_nr())
         && let (Some((from,_)),Some(dir))=(bp.focus.direction_source(),bp.focus.last_dir)
         && let Some(target)=account_matrix_neighbour(from,dir,&prior.rows)
-            .or_else(||(dir==Dir::Right && account_matrix_position(from,&prior.rows)
-                .is_some()).then_some(from))
+            .or_else(||notifications::four_column_edge(from,dir,&prior.rows,
+                &bp.settings.root_row_ids,bp.focus.current))
     {
         bp.focus.take_press();
         bp.focus.redirect_direction(target);
