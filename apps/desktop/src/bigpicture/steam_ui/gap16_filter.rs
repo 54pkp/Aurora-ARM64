@@ -4094,6 +4094,183 @@ mod w40_library_filter_tests {
         assert_eq!(reset.gap16_facets.language, None);
         assert_eq!(matched(&reset), [1, 2, 3, 4, 5]);
     }
+
+    #[test]
+    fn m28u_compat_tiers_unknown_tab_switch_badges_and_zero_result_reset() {
+        use crate::bigpicture::screens::library_search::LibraryFacetEntry;
+        use client::collections::facets::{deck_rating, steamos_rating};
+
+        // 1. Verify all 3 SteamOS tiers + unknown/unrecognized ratings + Deck ratings.
+        let catalog = [
+            (1_u32, steamos_rating(2), deck_rating(3), &[2_u32][..], &["koreana"][..]),
+            (2, steamos_rating(0), deck_rating(2), &[2][..], &["korean"][..]),
+            (3, steamos_rating(255), deck_rating(0), &[2][..], &["ko"][..]),
+            (4, steamos_rating(1), deck_rating(1), &[2][..], &["koreana"][..]),
+            (5, None, deck_rating(255), &[29][..], &["english"][..]),
+        ];
+        let project = |draft: &FilterDraft, sort: LibrarySortMode| {
+            let filter = filter_for_draft(draft, sort);
+            catalog
+                .iter()
+                .filter_map(|&(id, steamos_compat, deck_compat, categories, langs)| {
+                    let languages: Vec<String> = langs.iter().map(|s| (*s).to_owned()).collect();
+                    (filter.extra.catalog_matches(categories, &languages)
+                        && filter.matches(&LibraryFacetEntry {
+                            deck_compat,
+                            steamos_compat,
+                            ..Default::default()
+                        }))
+                    .then_some(id)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut base_draft = FilterDraft::default();
+        assert_eq!(project(&base_draft, LibrarySortMode::Recent), [1, 2, 3, 4, 5]);
+        base_draft.steamos_filter = SteamOsFilter::Compatible;
+        assert_eq!(project(&base_draft, LibrarySortMode::Recent), [1]);
+        base_draft.steamos_filter = SteamOsFilter::CompatibleOrUntested;
+        assert_eq!(project(&base_draft, LibrarySortMode::Recent), [1, 2, 3, 5]);
+        base_draft.deck_filter = DeckFilter::PlayableOrVerified;
+        assert_eq!(project(&base_draft, LibrarySortMode::Recent), [1, 2]);
+        base_draft.deck_filter = DeckFilter::Verified;
+        assert_eq!(project(&base_draft, LibrarySortMode::Recent), [1]);
+
+        // 2. Simultaneous open filter drawer + tab switch discards draft with zero write,
+        //    and committed filter counts/badges remain consistent across tabs.
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut now = 1.0_f64;
+        for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+            let mut m = model(LibraryTab::AllGames, "");
+            m.sort_mode = LibrarySortMode::Recent;
+            m.gap16_languages = vec!["koreana".into(), "english".into()];
+            let mut drawer = LibraryFilterDrawerState::new(now);
+            drawer.bind_scope(m.filter_scope.unwrap());
+
+            let run_frame = |drawer: &mut LibraryFilterDrawerState, m: &LibraryModel, now: &mut f64| {
+                *now += 0.1;
+                let mut result = (None, false);
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(*now),
+                        focused: true,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        result = draw_centered_live(drawer, ui, screen, scale, m);
+                    },
+                );
+                out.textures_delta.clear();
+                result
+            };
+
+            assert_eq!(run_frame(&mut drawer, &m, &mut now), (None, false));
+            drawer.stage_filter(LibraryAction::SetSteamOsFilter(SteamOsFilter::Compatible));
+            drawer.stage_filter(LibraryAction::ToggleDeckFilter(DeckFilter::Verified));
+            drawer.stage_filter(LibraryAction::SetFacetLanguage(Some("koreana".into())));
+            drawer.stage_filter(LibraryAction::ToggleCategory(29));
+            let staged = drawer.draft_for_live(&m, None).unwrap();
+            assert_eq!(pending_facet_count(&staged, m.sort_mode), 4);
+            assert_eq!(m.active_filter_count, 0);
+            assert!(project(&staged, m.sort_mode).is_empty());
+
+            // Switching tab while drawer is open closes and discards without committing.
+            let mut switched = m.clone();
+            switched.active_tab = LibraryTab::Installed;
+            assert_eq!(run_frame(&mut drawer, &switched, &mut now), (None, true));
+            assert!(!drawer.draft_dirty());
+            assert_eq!(m.active_filter_count, 0);
+
+            // Commit the 4-facet zero-result filter and verify counts + badges across tabs.
+            let mut drawer = LibraryFilterDrawerState::new(now);
+            drawer.bind_scope(m.filter_scope.unwrap());
+            let _ = drawer.draft_for_live(&m, None).unwrap();
+            drawer.stage_filter(LibraryAction::SetSteamOsFilter(SteamOsFilter::Compatible));
+            drawer.stage_filter(LibraryAction::ToggleDeckFilter(DeckFilter::Verified));
+            drawer.stage_filter(LibraryAction::SetFacetLanguage(Some("koreana".into())));
+            drawer.stage_filter(LibraryAction::ToggleCategory(29));
+            let (Some(LibraryAction::ApplyFilters(applied)), true) = drawer.finish_filter(true)
+            else {
+                panic!("expected one exact ApplyFilters transaction");
+            };
+            m.steamos_filter = applied.steamos_filter;
+            m.deck_filter = applied.deck_filter;
+            m.gap16_facets = applied.gap16_facets.clone();
+            m.active_filter_count = pending_facet_count(&applied, m.sort_mode);
+            assert_eq!(m.active_filter_count, 4);
+
+            // Zero results + cleared catalog metadata: selected language stays removable
+            // and tab switching preserves exact active count & badge (implicit Installed never inflates).
+            m.games.clear();
+            m.gap16_languages.clear();
+            m.available_tags.clear();
+            for tab in [
+                LibraryTab::AllGames,
+                LibraryTab::Installed,
+                LibraryTab::GreatOnDeck,
+                LibraryTab::Favorites,
+            ] {
+                let mut tab_model = m.clone();
+                tab_model.active_tab = tab;
+                let draft = FilterDraft::from_model(&tab_model);
+                assert_eq!(pending_facet_count(&draft, tab_model.sort_mode), 4);
+                assert_eq!(
+                    applied_filter_label(&tab_model),
+                    Some(t!("Filters ({n})", n = 4).to_string())
+                );
+                assert!(matches!(
+                    EmptyClearSelection::from_model(&tab_model),
+                    Some(EmptyClearSelection::Steam(_))
+                ));
+                if tab == LibraryTab::Installed {
+                    assert_eq!(
+                        scope_hint_for(tab_model.active_tab, tab_model.install_scope),
+                        Some(InstallScope::InstalledLocal)
+                    );
+                }
+            }
+            let mut non_steam = m.clone();
+            non_steam.active_tab = LibraryTab::NonSteam;
+            non_steam.active_filter_count = 0;
+            assert_eq!(applied_filter_label(&non_steam), None);
+
+            // Selected language stays visible and checked on 0-result view.
+            let lang_rows = language_names::choices(
+                &m,
+                &FilterValues::from_model(&m, None),
+                i18n::Lang::SimplifiedChinese,
+            );
+            assert!(lang_rows.iter().any(|r| r.id == Id::unique(("gap16-language", "koreana"))
+                && r.checked
+                && r.action == Some(LibraryAction::SetFacetLanguage(None))));
+
+            // 3. Zero-result reset: Clear + Cancel preserves committed filters;
+            //    Clear + Apply resets to 0 and restores all games while preserving sort_mode.
+            let mut drawer = LibraryFilterDrawerState::new(now);
+            drawer.bind_scope(m.filter_scope.unwrap());
+            assert_eq!(run_frame(&mut drawer, &m, &mut now), (None, false));
+            drawer.stage_filter(LibraryAction::ClearFilters);
+            let cleared_draft = drawer.draft_for_live(&m, None).unwrap();
+            assert_eq!(pending_facet_count(&cleared_draft, m.sort_mode), 0);
+            assert!(drawer.handle_press(Press::B, now + 0.05));
+            assert!(!drawer.draft_dirty());
+            assert_eq!(m.active_filter_count, 4);
+
+            let mut drawer = LibraryFilterDrawerState::new(now);
+            drawer.bind_scope(m.filter_scope.unwrap());
+            let _ = drawer.draft_for_live(&m, None).unwrap();
+            drawer.stage_filter(LibraryAction::ClearFilters);
+            let (Some(LibraryAction::ApplyFilters(reset)), true) = drawer.finish_filter(true)
+            else {
+                panic!("expected one exact Clear+Apply transaction");
+            };
+            assert_eq!(pending_facet_count(&reset, m.sort_mode), 0);
+            assert_eq!(project(&reset, m.sort_mode), [1, 2, 3, 4, 5]);
+            assert_eq!(m.sort_mode, LibrarySortMode::Recent);
+        }
+    }
 }
 
 #[cfg(test)]
