@@ -32,6 +32,7 @@ pub(crate) fn admit<T>(
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn local_now() -> Option<LocalClockTime> {
+    refresh_local_rules();
     let local = local_parts(unix_now()?)?;
     if !(0..24).contains(&local.tm_hour) || !(0..60).contains(&local.tm_min) { return None; }
     Some(LocalClockTime { hour: local.tm_hour as u8, minute: local.tm_min as u8 })
@@ -40,6 +41,18 @@ pub(crate) fn local_now() -> Option<LocalClockTime> {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn unix_now() -> Option<i64> {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs().try_into().ok()
+}
+
+/// Refresh libc's process-local view before a schedule observation. The
+/// reentrant conversion alone may retain the timezone of this long-lived
+/// actor after the host replaces /etc/localtime. Do not set TZ or the clock.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn refresh_local_rules() {
+    unsafe extern "C" {
+        fn tzset();
+    }
+    // SAFETY: no arguments or caller-owned pointers; libc refreshes its rules.
+    unsafe { tzset() };
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -169,7 +182,14 @@ impl AutomaticUpdateBook {
         release: &Release, expected: super::ScheduleWindow, volume: &local::odin_storage::LibraryId) -> Option<String> {
         let (policy, rev) = super::automatic_plan_policy();
         if policy.allowed_window != Some(expected) { return None; }
-        let plan = self.booked(owner, epoch, app, library, release, (&policy, rev), unix_now()?, offset_at)?;
+        let now = unix_now()?;
+        // Do not refresh for an unrelated row with no live booking. A single
+        // reading also does not need to refresh for each offset comparison.
+        let refreshed = std::cell::OnceCell::new();
+        let plan = self.booked(owner, epoch, app, library, release, (&policy, rev), now, |at| {
+            refreshed.get_or_init(refresh_local_rules);
+            offset_at(at)
+        })?;
         if !plan.target.as_ref()?.matches_update_volume(volume) { return None; }
         let t = local_parts(plan.opening.unix)?;
         Some(format!("{:04}-{:02}-{:02} {:02}:{:02}", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min))
@@ -279,6 +299,9 @@ impl DeferredAutomatic {
     pub(crate) fn arm_current(&mut self) -> bool {
         let Some(now) = unix_now() else { self.unplan(); return false; };
         let (policy, rev) = super::automatic_plan_policy();
+        if plan_window(&policy).is_some() {
+            refresh_local_rules();
+        }
         self.arm((&policy, rev), now, offset_at)
     }
 
@@ -428,6 +451,63 @@ mod tests {
         assert!(commit(1, 0));
         assert!(!commit(1, 1));
         assert_eq!(writes.get(), 1);
+    }
+
+    #[test]
+    fn w52_m28o_sleep_through_rezoned_cutoff_rebooks_without_admitting() {
+        const HOUR: i64 = 3600;
+        let scope = sample_scope();
+        let release = release(77);
+        let policy = ThrottlePolicy {
+            allowed_window: Some(ScheduleWindow::from_hours(22, 6)),
+            ..Default::default()
+        };
+        let mut book = AutomaticUpdateBook::default();
+        let offer = book.publish(scope.owner, scope.login_epoch, 42, Some(release.clone())).unwrap();
+        let mut candidate = DeferredAutomatic::new(scope, offer.clone(), native_request(), release.clone());
+        let old_zone = |_| Some(0);
+        let east = |_| Some(7 * 3600);
+        let rule = (&policy, 1);
+        let library = Path::new("fixture-library");
+        let booked = |at, zone: fn(i64) -> Option<i32>| {
+            book.booked(scope.owner, scope.login_epoch, 42, library, &release, rule, at, zone)
+                .map(|p| p.opening.unix)
+        };
+
+        // The queued resident item is unrelated to this in-memory offer.
+        let queue = std::cell::RefCell::new(std::collections::VecDeque::from([7]));
+        let at_local = |at, zone: fn(i64) -> Option<i32>| {
+            let minute = (at + i64::from(zone(at)?)).rem_euclid(24 * HOUR) / 60;
+            clock((minute / 60) as u8, (minute % 60) as u8)
+        };
+        let spend = |at, zone| offer.admit(scope, 42, Some(&release), || {
+            admit(&policy, || at_local(at, zone), || queue.borrow_mut().push_back(42)).is_some()
+        });
+        let before_sleep = 22 * HOUR - 60;
+        assert!(candidate.arm(rule, before_sleep, old_zone));
+        assert_eq!(booked(before_sleep, old_zone), Some(22 * HOUR));
+        // Same UTC instant, new timezone: the old visible appointment is stale.
+        assert_eq!(booked(before_sleep, east), None);
+
+        // Wake at 23:00 UTC, already 06:00 the next civil day in the
+        // new zone. Reaching yesterday's timer is not permission to write.
+        let woke = 23 * HOUR;
+        assert!(allows(&policy, || at_local(woke, old_zone)));
+        assert!(!spend(woke, east));
+        assert_eq!(queue.borrow().len(), 1);
+        assert!(candidate.arm(rule, woke, east));
+        let next_open = 39 * HOUR;
+        assert_eq!(booked(woke, east), Some(next_open));
+        assert!(!spend(next_open - 60, east));
+
+        // A manual priority change is separate from an offer; neither
+        // scheduling nor rereading the timer has consumed its one admission.
+        queue.borrow_mut().push_front(19);
+        assert!(!candidate.arm(rule, next_open, east));
+        assert_eq!(booked(next_open, east), None);
+        assert!(spend(next_open, east));
+        assert!(!spend(next_open + 60, east));
+        assert_eq!(*queue.borrow(), std::collections::VecDeque::from([19, 7, 42]));
     }
 
     #[test]

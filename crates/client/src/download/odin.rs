@@ -131,18 +131,7 @@ impl Target {
 /// that closed after the reconnect event. The normal worker applies the live cap.
 pub(super) fn allows_network_recovery() -> bool {
     let policy = super::active_throttle_policy();
-    if !policy.auto_updates_enabled { return false; }
-    let Some(window) = policy.allowed_window else { return true; };
-    let Some(unix) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .ok().and_then(|dt| libc::time_t::try_from(dt.as_secs()).ok()) else { return false; };
-    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
-    // POSIX writes to our stack buffer and returns null on conversion failure.
-    let local = unsafe {
-        if libc::localtime_r(&unix, tm.as_mut_ptr()).is_null() { return false; }
-        tm.assume_init()
-    };
-    if !(0..24).contains(&local.tm_hour) || !(0..60).contains(&local.tm_min) { return false; }
-    window.start != window.end && window.contains(super::LocalClockTime::new(local.tm_hour as u8, local.tm_min as u8))
+    super::schedule::allows(&policy, super::schedule::local_now)
 }
 
 pub(super) struct Placement {
