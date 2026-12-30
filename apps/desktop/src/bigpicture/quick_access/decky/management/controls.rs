@@ -388,6 +388,7 @@ impl PluginSearch {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SearchTerms(Vec<String>);
 
 impl SearchTerms {
