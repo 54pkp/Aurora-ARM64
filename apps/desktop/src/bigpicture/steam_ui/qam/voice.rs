@@ -425,6 +425,13 @@ pub(super) fn paint(
     rows: &mut DrawerRows<'_>, gestures: &mut Gestures, owner: Id,
     view: &View, state: &State, mut live_room: impl FnMut(model::voice::VoiceSessionScope, u64, u64) -> bool, now: f64, presented: bool, can_act: bool, can_open_page: bool,
 ) -> Option<Action> {
+    // The drawer can retain a previously painted invitation while the actor
+    // publishes its replacement/call. Check the exact snapshot before drawing
+    // even a passive name or hint, not merely before dispatching its action.
+    if View::current(state).as_ref() != Some(view) {
+        gestures.retire();
+        return None;
+    }
     match view {
         View::Call(scope) => {
             let (current, current_scope) = call(state)?;
@@ -936,6 +943,44 @@ mod tests {
             steam_id: first, stream_revision: 999, ..Default::default()
         });
         assert_eq!(projected(&state, next), vec![expect[1].clone()], "ambiguous ID never chooses a stream");
+    }
+
+    #[test]
+    fn m27a_qam_paint_never_replays_an_incoming_hint_after_channel_or_call_switch() {
+        let (mut s, session) = session();
+        let peer = model::account_to_steam_id(2);
+        let ticket = VoiceInviteTicket { session, peer, voice_chat: 9, generation: 2 };
+        s.friends.insert(peer, Relationship::Friend);
+        s.voice.incoming_tickets.push(ticket);
+        let old = View::current(&s).unwrap();
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        let mut gestures = Gestures::default();
+        let theme = super::super::Theme::default();
+        let bounds = Rect::from_min_size(pos2(0., 0.), vec2(500., 720.));
+        let mut frame = |state: &State, expected: bool| {
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(bounds), focused: true,
+                ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let mut rows = DrawerRows { ui, focus: &mut focus, theme: &theme, clip: bounds,
+                    span: egui::Rangef::new(32., 344.), y: 20., s: 1.,
+                    active: true, place: crate::bigpicture::focus::Place::Page, open_style: true };
+                assert!(paint(&mut rows, &mut gestures, Id::new("m27a-voice"), &old, state,
+                    |_, _, _| false, 1., true, false, false).is_none());
+                assert_eq!(rows.y > 20., expected);
+                if !expected { assert!(gestures.shown.is_empty()); }
+            });
+            out.textures_delta.clear();
+        };
+        frame(&s, true);
+        s.voice.incoming_tickets[0] = VoiceInviteTicket { voice_chat: 10, generation: 3, ..ticket };
+        frame(&s, false);
+        let _ = with_call(&mut s, session, 4, CallPhase::Connecting);
+        frame(&s, false);
+        s.voice.call = None;
+        s.voice_call_scope = None;
+        frame(&s, false);
     }
 
     #[test]

@@ -71,13 +71,48 @@ pub fn visible_scope(state: &State, visit: u64, view: AccessView) -> Option<Scop
     let session = state.voice_session_scope.filter(|s| s.account == state.steam_id)?;
     let witness = witness(session, &state.voice_settings, state.voice_devices.as_ref()?)?;
     let registry = REGISTRY.lock().ok()?;
-    if registry.session != Some(session) || registry.admission == 0 { return None; }
+    if !registry.witness_current(&witness) { return None; }
     Some(Scope { witness, login: state.launch_epoch, visit, view, admission: registry.admission })
 }
 
 struct Active {
     scope: Scope,
     monitor: Monitor,
+    signal: SignalWindow,
+}
+
+// The backend ages the last real PCM measurement on its own two clocks.
+// A measured zero is silence, not loss. After a previously live source stops
+// providing timely frames, do not re-light or resume sidetone on that click.
+#[derive(Default)]
+struct SignalWindow {
+    sampled: bool,
+    interrupted: bool,
+}
+
+fn stopped(released: bool) -> Readback {
+    Readback { phase: Phase::Stopped, level: None, monitoring: false, released }
+}
+
+impl SignalWindow {
+    // The second result requests a one-way stop (never a device open).
+    fn project(&mut self, read: Readback) -> (Readback, bool) {
+        if self.interrupted { return (stopped(read.released), false); }
+        match read.phase {
+            Phase::Running if read.level.is_some() && !read.released => {
+                self.sampled = true;
+                (read, false)
+            }
+            Phase::Running if self.sampled && !read.released => {
+                self.interrupted = true;
+                (stopped(false), true)
+            }
+            Phase::Running if !read.released => (
+                Readback { phase: Phase::Starting, level: None, monitoring: false, ..read }, false),
+            Phase::Running | Phase::Starting if read.released => (stopped(true), false),
+            _ => (Readback { level: None, monitoring: false, ..read }, false),
+        }
+    }
 }
 
 struct Registry {
@@ -154,11 +189,14 @@ impl Registry {
         }
     }
 
+    fn witness_current(&self, witness: &Witness) -> bool {
+        self.admission != 0 && self.session == Some(witness.session)
+            && self.actor.as_ref() == Some(witness)
+    }
+
     fn allows(&self, scope: &Scope, playback: bool) -> bool {
-        self.admission != 0 && scope.admission == self.admission
-            && self.session == Some(scope.witness.session)
+        scope.admission == self.admission && self.witness_current(&scope.witness)
             && self.presented.as_ref() == Some(scope)
-            && self.actor.as_ref() == Some(&scope.witness)
             && (!playback || scope.has_output())
             && self.release_confirmed()
     }
@@ -176,6 +214,11 @@ impl Registry {
     fn claim(&mut self, scope: &Scope, gesture: u64, playback: bool) -> bool {
         if gesture == 0 || self.last_gesture.is_some_and(|old| gesture <= old)
             || !self.allows(scope, playback) { return false; }
+        // A successful claim proves that the old worker has fully released.
+        // Its terminal result must not mask failure of this new attempt on
+        // the same visit. Never drop a still-retiring worker/release fence.
+        self.active = None;
+        self.failed = None;
         self.last_gesture = Some(gesture);
         true
     }
@@ -238,7 +281,7 @@ pub fn start(scope: &Scope, gesture: u64, playback: bool) -> bool {
     match Monitor::start(input, output) {
         Ok(monitor) => {
             r.failed = None;
-            r.active = Some(Active { scope: scope.clone(), monitor });
+            r.active = Some(Active { scope: scope.clone(), monitor, signal: SignalWindow::default() });
             true
         }
         Err(()) => {
@@ -258,31 +301,36 @@ pub fn stop(scope: &Scope) {
 /// Called only from actual, uncovered voice-page rendering; the root's
 /// revoke-only hook handles other pages and no-draw boundaries separately.
 pub fn observe(scope: &Scope) -> Option<Readback> {
-    let r = REGISTRY.lock().ok()?;
-    if let Some(active) = r.active.as_ref().filter(|a| &a.scope == scope
+    let mut r = REGISTRY.lock().ok()?;
+    let read = read_locked(&mut r, scope);
+    if let Some(active) = r.active.as_ref().filter(|a| &a.scope == scope && !a.signal.interrupted
         && scope.admission == r.admission && r.presented.as_ref() == Some(scope)
         && r.actor.as_ref() == Some(&scope.witness)) {
-        active.monitor.keep_visible();
+        // keep_visible can itself discover an expired page lease. Do not
+        // return the just-retired measurement on this draw.
+        if !active.monitor.keep_visible() { return read_locked(&mut r, scope); }
     }
-    read_locked(&r, scope)
+    read
 }
 
 /// Readback alone never renews the narrow access lease.
 pub fn readback(scope: &Scope) -> Option<Readback> {
-    let r = REGISTRY.lock().ok()?;
-    read_locked(&r, scope)
+    let mut r = REGISTRY.lock().ok()?;
+    read_locked(&mut r, scope)
 }
 
-fn read_locked(r: &Registry, scope: &Scope) -> Option<Readback> {
-    if scope.admission != r.admission || r.session != Some(scope.witness.session)
+fn read_locked(r: &mut Registry, scope: &Scope) -> Option<Readback> {
+    if scope.admission != r.admission || !r.witness_current(&scope.witness)
         || r.presented.as_ref() != Some(scope) { return None; }
-    if let Some(active) = r.active.as_ref().filter(|a| &a.scope == scope) {
-        return Some(active.monitor.readback());
+    if let Some(active) = r.active.as_mut().filter(|a| &a.scope == scope) {
+        let (read, stop) = active.signal.project(active.monitor.readback());
+        if stop { active.monitor.stop(); }
+        return Some(read);
     }
     // Only the process-wide release fence can be shown from a retired test;
     // never its old level, source, playback flag or running status.
     if !r.release_confirmed() {
-        return Some(Readback { phase: Phase::Stopped, level: None, monitoring: false, released: false });
+        return Some(stopped(false));
     }
     r.failed.as_ref().filter(|failed| *failed == scope).map(|_| Readback {
         phase: Phase::Unavailable, level: None, monitoring: false, released: true,
@@ -295,6 +343,55 @@ mod tests {
     fn witness_fixture(session: VoiceSessionScope) -> Witness {
         Witness { session, inventory: 3, input: "synthetic-mic".into(), output: Some("synthetic-out".into()) }
     }
+    #[test]
+    fn m27a_local_monitor_readout_requires_fresh_samples_for_each_explicit_attempt() {
+        let running = |level, monitoring| Readback {
+            phase: Phase::Running, level, monitoring, released: false,
+        };
+        for playback in [false, true] {
+            let mut signal = SignalWindow::default();
+            let warming = signal.project(running(None, playback));
+            assert_eq!((warming.0.phase, warming.0.monitoring, warming.1), (Phase::Starting, false, false));
+            assert_eq!(signal.project(running(Some(93), playback)), (running(Some(93), playback), false));
+            assert_eq!(signal.project(running(Some(0), playback)), (running(Some(0), playback), false));
+            // The backend reports None when its last measured frame reaches
+            // its freshness deadline; a measured quiet frame above is not a gap.
+            assert_eq!(signal.project(running(None, playback)), (stopped(false), true));
+            assert_eq!(signal.project(running(Some(98), playback)), (stopped(false), false));
+            assert_eq!(signal.project(stopped(true)), (stopped(true), false));
+            // Only a newly allocated, explicitly claimed attempt has this state.
+            let mut next = SignalWindow::default();
+            assert_eq!(next.project(running(None, playback)).0.level, None);
+            assert_eq!(next.project(running(Some(7), playback)), (running(Some(7), playback), false));
+        }
+    }
+
+    #[test]
+    fn m27a_changed_actor_and_channel_cannot_observe_or_claim_an_old_test() {
+        let session = VoiceSessionScope { account: 7, epoch: 12 };
+        let mut r = Registry::new();
+        let w = witness_fixture(session);
+        r.bind(session);
+        assert!(!r.witness_current(&w));
+        r.publish(session, Some(w.clone()));
+        let first = Scope { witness: w.clone(), login: 3, visit: 1,
+            view: AccessView::Group(7), admission: r.admission };
+        r.retain(Some(&first));
+        assert!(r.claim(&first, 1, true));
+        let changed = Scope { view: AccessView::Group(8), ..first.clone() };
+        r.retain(Some(&changed));
+        assert!(read_locked(&mut r, &first).is_none());
+        assert!(!r.claim(&changed, 2, false));
+        r.publish(session, None); // actual call or endpoint removal
+        assert!(!r.witness_current(&w));
+        r.publish(session, Some(w));
+        let last = Scope { admission: r.admission, ..changed };
+        r.retain(Some(&last));
+        assert!(read_locked(&mut r, &last).is_none());
+        assert!(!r.claim(&first, 2, true));
+        assert!(r.claim(&last, 2, false));
+    }
+
     #[test]
     fn w52_local_mic_actor_claim_is_single_gesture_and_exact_inventory() {
         // Exercise actual registry admission without constructing a Monitor
@@ -359,7 +456,7 @@ mod tests {
         r.retain(Some(&scope)); // reordered stale UI observation cannot retire the new visit
         r.retain(Some(&returned));
         assert!(r.claim(&returned,12,false));
-        assert!(read_locked(&r,&scope).is_none());
+        assert!(read_locked(&mut r,&scope).is_none());
         let different=Scope {view:AccessView::Friends(Some(9)),..returned.clone()};
         r.retain(Some(&different)); // route retirement even with no worker to stop
         assert!(!r.claim(&returned,13,false));
