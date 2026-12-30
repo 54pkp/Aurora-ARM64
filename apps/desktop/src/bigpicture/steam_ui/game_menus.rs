@@ -12920,7 +12920,12 @@ mod tests {
             let general = GamePropertiesTab::General;
             let compat = GamePropertiesTab::Compatibility;
             bp.focus.current = Some(general.id());
-            let mut scene = PropertiesFrames { ctx: &ctx, textures: crate::test_textures::FrameTextures::default(), app: &mut app, bp, id, scroll: Scroller::default(), last_labels: Vec::new(), visible_labels: Vec::new() };
+            assert_eq!(
+                crate::test_textures::context_resident_image(&ctx, egui::TextureId::default()).is_some(),
+                !installed,
+                "font atlas must stay resident across reused-Context PropertiesFrames runs"
+            );
+            let mut scene = PropertiesFrames { ctx: &ctx, app: &mut app, bp, id, scroll: Scroller::default(), last_labels: Vec::new(), visible_labels: Vec::new() };
 
             if cloud_only && client::STANDALONE_ARM {
                 // Home's direct Properties entry is deliberately passive.
@@ -13103,6 +13108,11 @@ mod tests {
             scene.scroll = Scroller::default();
             scene.frame(None, false, 0);
             scene.at(betas, Place::Bar);
+            assert!(
+                crate::test_textures::context_resident_image(&ctx, egui::TextureId::default())
+                    .is_some_and(|img| img.size[0] > 0 && img.size[1] > 0),
+                "reused Context must retain the uploaded font atlas"
+            );
         }
         println!("{DONE}");
     }
@@ -13500,7 +13510,6 @@ mod tests {
 
     struct PropertiesFrames<'a> {
         ctx: &'a egui::Context,
-        textures: crate::test_textures::FrameTextures,
         app: &'a mut crate::app::SteamApp,
         bp: BigPicture,
         id: AppId,
@@ -13546,7 +13555,8 @@ mod tests {
                 self.scroll.pos = self.scroll.target;
                 assert!(actions.is_empty(), "navigation must not submit any action");
             });
-            self.textures.finish(&mut out);
+            crate::test_textures::finish_frame(self.ctx, &mut out);
+            assert!(out.textures_delta.is_empty());
             self.last_labels = collect_text_strings(&out.shapes);
             self.visible_labels.clear();
             fn visible(shape: &egui::Shape, clip: Rect, labels: &mut Vec<String>) {
