@@ -641,6 +641,45 @@ pub(super) mod tests {
         }
     }
 
+    fn painted_option_label_centers(
+        shapes: &[egui::epaint::ClippedShape],
+        option: OskPositionMode,
+    ) -> Vec<(Rect, Pos2)> {
+        fn visit(
+            shape: &egui::Shape,
+            option: OskPositionMode,
+            clip: Rect,
+            out: &mut Vec<(Rect, Pos2)>,
+        ) {
+            match shape {
+                egui::Shape::Text(text)
+                    if [
+                        i18n::Lang::English,
+                        i18n::Lang::Russian,
+                        i18n::Lang::French,
+                        i18n::Lang::Spanish,
+                        i18n::Lang::SimplifiedChinese,
+                    ]
+                    .into_iter()
+                    .any(|lang| text.galley.text() == option.display_name(lang)) =>
+                {
+                    out.push((clip, text.pos + text.galley.size() * 0.5));
+                }
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        visit(child, option, clip, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut centers = Vec::new();
+        for clipped in shapes {
+            visit(&clipped.shape, option, clipped.clip_rect, &mut centers);
+        }
+        centers
+    }
+
     #[test]
     fn w52_position_cjk_batch_retires_selection_without_losing_parent_at_narrow_scales() {
         use egui::ImeEvent;
@@ -666,12 +705,19 @@ pub(super) mod tests {
             let id = Id::unique(("sp-dropdown-opt", title(), index(target)));
             let mut writes = Vec::<OskPreferences>::new();
             let viewport = Rect::from_min_size(Pos2::ZERO, vec2(436.0, 320.0));
+            let (_, fitted_scale) = super::super::dropdowns::settings_compat_picker_surface(
+                viewport, viewport, scale,
+            ).expect("narrow position picker fits");
+            let expected_row = crate::bigpicture::paint::row_height(
+                crate::bigpicture::steam_skin::SpMetrics::FIELD_ROW_HEIGHT, fitted_scale,
+            );
             let drive = |bp: &mut BigPicture, writes: &mut Vec<OskPreferences>,
-                         opening, events, mut presses| {
+                         opening, events, mut presses| -> (Option<Rect>, Vec<(Rect, Pos2)>) {
                 let mut raw = egui::RawInput {
                     focused: true, screen_rect: Some(viewport), events, ..Default::default()
                 };
                 raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                let mut current_pass_hit = None;
                 let mut out = ctx.run_ui(raw, |ui| {
                     if opening {
                         assert!(try_open_osk_position_row(bp, &ctx, ROW_KEY, true, true));
@@ -682,33 +728,72 @@ pub(super) mod tests {
                     resolve_osk_position_dropdown(bp, ui, viewport, scale, &input, |prefs| {
                         writes.push(prefs.clone());
                     });
+                    // egui swaps this_pass and prev_pass at end_pass without clearing the
+                    // recycled map until the next begin_pass; an out-of-pass read_response
+                    // can therefore return the prior frame's clipped row at 1.42 and 1.5.
+                    current_pass_hit = ui
+                        .ctx()
+                        .viewport(|v| v.this_pass.widgets.get(id).map(|r| r.interact_rect));
                 });
                 out.textures_delta.clear();
+                (current_pass_hit, painted_option_label_centers(&out.shapes, target))
             };
             // Focus and reveal Dock Top through the same pad path as Settings.
             // At the narrow scales it starts clipped, so assigning its ID
             // directly would leave the next A responsible only for scrolling.
             let focus_dock_top = |bp: &mut BigPicture, writes: &mut Vec<OskPreferences>| {
+                let mut revealed = None;
+                let mut painted = Vec::new();
                 for _ in 0..2 {
-                    drive(bp, writes, false, vec![], vec![(Press::Move(Dir::Down), false)]);
+                    let (hit, labels) = drive(
+                        bp,
+                        writes,
+                        false,
+                        vec![],
+                        vec![(Press::Move(Dir::Down), false)],
+                    );
+                    revealed = hit;
+                    painted = labels;
                 }
                 assert_eq!(bp.settings.osk_position_dropdown.focus.current, Some(id));
-                let hit = ctx.read_response(id).expect("revealed narrow option");
-                assert!(hit.interact_rect.is_positive() && viewport.contains_rect(hit.interact_rect));
-                let (_, fitted_scale) = super::super::dropdowns::settings_compat_picker_surface(
-                    viewport, viewport, scale,
-                ).expect("narrow position picker fits");
-                let expected_row = crate::bigpicture::paint::row_height(
-                    crate::bigpicture::steam_skin::SpMetrics::FIELD_ROW_HEIGHT, fitted_scale,
+                let hit = revealed.expect("revealed narrow option");
+                assert!(hit.is_positive() && viewport.contains_rect(hit));
+                assert!(hit.height() + 0.5 >= expected_row, "Dock Top is fully visible at {scale}");
+                assert!(
+                    ctx.interactive_rects_last_pass().contains(&hit),
+                    "last-pass hit registry matches revealed Dock Top at {scale}"
                 );
-                assert!(hit.interact_rect.height() + 0.5 >= expected_row, "Dock Top is fully visible at {scale}");
-                hit.interact_rect.center()
+                let (focused_rect, _) = bp
+                    .settings
+                    .osk_position_dropdown
+                    .focus
+                    .focused()
+                    .expect("focused Dock Top row");
+                assert!(
+                    (focused_rect.min - hit.min).length() < 0.01
+                        && (focused_rect.max - hit.max).length() < 0.01,
+                    "focused Dock Top row matches unclipped hit at {scale}"
+                );
+                assert!(
+                    painted
+                        .iter()
+                        .any(|(clip, center)| clip.contains(*center) && hit.contains(*center)),
+                    "Dock Top label painted inside revealed hit at {scale}"
+                );
+                hit.center()
             };
             let preedit = || Event::Ime(ImeEvent::Preedit { text: "ni".into(), active_range_chars: None });
             let commit = || Event::Ime(ImeEvent::Commit("\u{4f60}".into()));
             let confirm = || vec![(Press::A, false)];
             drive(&mut bp, &mut writes, true, vec![], vec![]);
-            drive(&mut bp, &mut writes, false, vec![], vec![]);
+            let (initial_hit, _) = drive(&mut bp, &mut writes, false, vec![], vec![]);
+            if scale > 1.0 {
+                let clipped = initial_hit.expect("initially clipped Dock Top at narrow scale");
+                assert!(
+                    clipped.height() + 0.5 < expected_row,
+                    "Dock Top starts clipped before scrolling at {scale}"
+                );
+            }
             let pos = focus_dock_top(&mut bp, &mut writes);
             drive(&mut bp, &mut writes, false, vec![preedit()], confirm());
             drive(&mut bp, &mut writes, false, vec![], confirm());
@@ -754,6 +839,240 @@ pub(super) mod tests {
             assert_eq!(bp.scroller("rows").pos, 27.0);
             assert_eq!(bp.scroller("rows").target, 53.0);
         }
+    }
+
+    #[test]
+    fn w53_m28li_narrow_clipped_dock_top_retires_direct_confirm_and_tap_until_scrolled() {
+        use super::super::dropdowns::{
+            capture_settings_dropdown, resolve_osk_position_dropdown, try_open_osk_position_row,
+        };
+        use super::super::super::Press;
+
+        let target = OskPositionMode::DockTop;
+        let id = Id::unique(("sp-dropdown-opt", title(), index(target)));
+        let setup = |viewport: Rect, scale: f32| {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(KEYBOARD, 0.0);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+            super::super::super::paint::set_reduced_motion_ctx(&ctx, true);
+            bp.settings.osk_prefs_loaded = true;
+            let expected_row = super::super::dropdowns::settings_compat_picker_surface(
+                viewport, viewport, scale,
+            )
+            .map(|(_, fitted_scale)| {
+                crate::bigpicture::paint::row_height(
+                    crate::bigpicture::steam_skin::SpMetrics::FIELD_ROW_HEIGHT,
+                    fitted_scale,
+                )
+            });
+            (ctx, bp, expected_row)
+        };
+        let step = |ctx: &egui::Context,
+                    bp: &mut BigPicture,
+                    writes: &mut Vec<OskPreferences>,
+                    viewport: Rect,
+                    scale: f32,
+                    opening: bool,
+                    events: Vec<Event>,
+                    mut presses: Vec<(Press, bool)>|
+         -> (Option<Rect>, Vec<(Rect, Pos2)>) {
+            let mut raw = egui::RawInput {
+                focused: true,
+                screen_rect: Some(viewport),
+                events,
+                ..Default::default()
+            };
+            raw.viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut current_pass_hit = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                if opening {
+                    assert!(try_open_osk_position_row(bp, ctx, ROW_KEY, true, true));
+                }
+                let input = capture_settings_dropdown(bp, ctx, &mut presses, true, true);
+                assert!(input.blocks_background && presses.is_empty());
+                bp.focus.pause_frame();
+                resolve_osk_position_dropdown(bp, ui, viewport, scale, &input, |prefs| {
+                    writes.push(prefs.clone());
+                });
+                current_pass_hit = ui
+                    .ctx()
+                    .viewport(|v| v.this_pass.widgets.get(id).map(|r| r.interact_rect));
+            });
+            out.textures_delta.clear();
+            (current_pass_hit, painted_option_label_centers(&out.shapes, target))
+        };
+
+        for (viewport, scale, starts_offscreen) in [
+            (Rect::from_min_size(Pos2::ZERO, vec2(436.0, 320.0)), 1.42, false),
+            (Rect::from_min_size(Pos2::ZERO, vec2(436.0, 320.0)), 1.5, false),
+            (Rect::from_min_size(Pos2::ZERO, vec2(360.0, 178.0)), 1.42, true),
+            (Rect::from_min_size(Pos2::ZERO, vec2(360.0, 178.0)), 1.5, true),
+        ] {
+            // 1) A clipped sliver tap cannot select Dock Top, and direct A on a
+            // focused-but-unscrolled Dock Top only reveals it before a fresh A saves.
+            let (ctx, mut bp, expected_row) = setup(viewport, scale);
+            let expected_row = expected_row.expect("narrow viewport still fits one full row");
+            let mut writes = Vec::new();
+            step(&ctx, &mut bp, &mut writes, viewport, scale, true, vec![], vec![]);
+            let (initial_hit, _) =
+                step(&ctx, &mut bp, &mut writes, viewport, scale, false, vec![], vec![]);
+            if starts_offscreen {
+                assert!(
+                    initial_hit.is_none(),
+                    "Dock Top starts completely offscreen on {viewport:?} at {scale}"
+                );
+            } else {
+                let clipped = initial_hit.expect("clipped narrow Dock Top sliver");
+                assert!(clipped.is_positive() && viewport.contains_rect(clipped));
+                assert!(
+                    clipped.height() + 0.5 < expected_row,
+                    "Dock Top starts clipped on {viewport:?} at {scale}"
+                );
+                let sliver = clipped.center();
+                let pointer = |pressed| {
+                    vec![
+                        Event::PointerMoved(sliver),
+                        Event::PointerButton {
+                            pos: sliver,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]
+                };
+                step(&ctx, &mut bp, &mut writes, viewport, scale, false, pointer(true), vec![]);
+                step(&ctx, &mut bp, &mut writes, viewport, scale, false, pointer(false), vec![]);
+                assert!(
+                    writes.is_empty(),
+                    "tapping clipped Dock Top sliver must not save at {scale}"
+                );
+                assert!(bp.settings.osk_position_dropdown.is_open());
+                assert_eq!(bp.settings.osk_prefs.position, OskPositionMode::AutoAvoidFocus);
+            }
+
+            bp.settings.osk_position_dropdown.focus.redirect_direction(id);
+            let (revealed_hit, painted) = step(
+                &ctx,
+                &mut bp,
+                &mut writes,
+                viewport,
+                scale,
+                false,
+                vec![],
+                vec![(Press::A, false)],
+            );
+            assert!(
+                writes.is_empty(),
+                "first A on unscrolled Dock Top must only reveal at {scale}"
+            );
+            assert!(bp.settings.osk_position_dropdown.is_open());
+            assert_eq!(bp.settings.osk_position_dropdown.focus.current, Some(id));
+            let hit = revealed_hit.expect("A revealed Dock Top in this pass");
+            assert!(hit.is_positive() && viewport.contains_rect(hit));
+            assert!(
+                hit.height() + 0.5 >= expected_row,
+                "revealed Dock Top is full height at {scale}"
+            );
+            assert!(ctx.interactive_rects_last_pass().contains(&hit));
+            assert!(
+                painted
+                    .iter()
+                    .any(|(clip, center)| clip.contains(*center) && hit.contains(*center)),
+                "revealed Dock Top label is painted inside hit at {scale}"
+            );
+
+            step(
+                &ctx,
+                &mut bp,
+                &mut writes,
+                viewport,
+                scale,
+                false,
+                vec![],
+                vec![(Press::A, false)],
+            );
+            assert_eq!(writes.len(), 1, "fresh A after reveal saves once at {scale}");
+            assert_eq!(bp.settings.osk_prefs.position, target);
+            assert!(!bp.settings.osk_position_dropdown.is_open());
+            assert_eq!(bp.focus.current, Some(root_focus_id()));
+
+            // 2) Move(Down) + A in the same batch reveals Dock Top via pad scroll
+            // while retiring the ambiguous confirm until the next fresh A.
+            let (ctx, mut bp, expected_row) = setup(viewport, scale);
+            let expected_row = expected_row.expect("narrow viewport still fits one full row");
+            let mut writes = Vec::new();
+            step(&ctx, &mut bp, &mut writes, viewport, scale, true, vec![], vec![]);
+            step(&ctx, &mut bp, &mut writes, viewport, scale, false, vec![], vec![]);
+            step(
+                &ctx,
+                &mut bp,
+                &mut writes,
+                viewport,
+                scale,
+                false,
+                vec![],
+                vec![(Press::Move(Dir::Down), false)],
+            );
+            let (revealed_hit, painted) = step(
+                &ctx,
+                &mut bp,
+                &mut writes,
+                viewport,
+                scale,
+                false,
+                vec![],
+                vec![(Press::Move(Dir::Down), false), (Press::A, false)],
+            );
+            assert!(writes.is_empty(), "Move+A must not save on reveal frame at {scale}");
+            assert!(bp.settings.osk_position_dropdown.is_open());
+            assert_eq!(bp.settings.osk_position_dropdown.focus.current, Some(id));
+            let hit = revealed_hit.expect("Move(Down) revealed Dock Top in this pass");
+            assert!(hit.is_positive() && viewport.contains_rect(hit));
+            assert!(
+                hit.height() + 0.5 >= expected_row,
+                "pad-revealed Dock Top is full height at {scale}"
+            );
+            assert!(ctx.interactive_rects_last_pass().contains(&hit));
+            assert!(
+                painted
+                    .iter()
+                    .any(|(clip, center)| clip.contains(*center) && hit.contains(*center)),
+                "pad-revealed Dock Top label is painted inside hit at {scale}"
+            );
+
+            step(
+                &ctx,
+                &mut bp,
+                &mut writes,
+                viewport,
+                scale,
+                false,
+                vec![],
+                vec![(Press::A, false)],
+            );
+            assert_eq!(writes.len(), 1, "fresh A after Move+A retirement saves once at {scale}");
+            assert_eq!(bp.settings.osk_prefs.position, target);
+            assert!(!bp.settings.osk_position_dropdown.is_open());
+            assert_eq!(bp.focus.current, Some(root_focus_id()));
+        }
+
+        // 3) Impossible narrow height (< 0.5 adapted scale) fails closed without saving.
+        let tiny = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 72.0));
+        let (ctx, mut bp, expected_row) = setup(tiny, 1.42);
+        assert!(expected_row.is_none());
+        let mut writes = Vec::new();
+        step(&ctx, &mut bp, &mut writes, tiny, 1.42, true, vec![], vec![]);
+        assert!(!bp.settings.osk_position_dropdown.is_open());
+        assert!(writes.is_empty());
+        assert_eq!(bp.settings.osk_prefs.position, OskPositionMode::AutoAvoidFocus);
+        assert_eq!(bp.focus.current, Some(root_focus_id()));
+        assert_eq!(bp.page(), Page::Settings);
     }
 
     #[test]
