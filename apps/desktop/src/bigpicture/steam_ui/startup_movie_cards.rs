@@ -53,7 +53,9 @@ impl MovieCard {
             Self::Owned(_) => format!("{} · {}", i18n::steam_loc_or(
                 "#Settings_Customization_StartupVideo_Type_PointsShop", "From Points Shop"),
                 t!("Download status unknown")),
-            Self::Unavailable(_) => t!("Unavailable: no verified playable startup movie.").into(),
+            Self::Unavailable(_) => format!("{} · {}", i18n::steam_loc_or(
+                "#Settings_Customization_StartupVideo_Type_PointsShop", "From Points Shop"),
+                t!("Unavailable: no verified playable startup movie.")),
         }
     }
 }
@@ -68,6 +70,50 @@ fn row_suffix(key: &str) -> Option<&str> {
 pub(super) fn preview_key(key: &str) -> bool {
     row_suffix(key).and_then(|suffix| suffix.strip_prefix("preview-"))
         .is_some_and(|raw| raw.parse::<u64>().is_ok_and(|id| id != 0 && raw == id.to_string()))
+}
+
+pub(super) fn fixed_toggle_key(key: &str) -> bool {
+    matches!(row_suffix(key), Some("shuffle" | "resume"))
+}
+
+pub(super) fn intro_heading(label: &str) -> bool {
+    label == i18n::steam_loc_or("#Settings_Customization_StartupVideo", "Startup Movie")
+}
+
+// Use the same measured scroll body as the real cards. Title and permanent
+// help (plus any separate status line) never share a right-hand value lane.
+pub(super) struct IntroLayout {
+    title: std::sync::Arc<egui::Galley>,
+    help: std::sync::Arc<egui::Galley>,
+    inset: f32,
+    gap: f32,
+    pub(super) height: f32,
+}
+
+impl IntroLayout {
+    pub(super) fn new(p: &Painter, width: f32, u: f32, title: &str, help: &str,
+        title_font: FontId, help_font: FontId) -> Self {
+        let inset = (8.0 * u).min(width * 0.05);
+        let gap = 4.0 * u;
+        let room = (width - 2.0 * inset).max(1.0);
+        let layout = |text: &str, font: FontId| {
+            let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, Color32::PLACEHOLDER, room);
+            job.wrap.break_anywhere = true;
+            p.layout_job(job)
+        };
+        let title = layout(title, title_font);
+        let help = layout(help, help_font);
+        let height = 2.0 * inset + title.size().y + gap + help.size().y;
+        Self { title, help, inset, gap, height }
+    }
+
+    pub(super) fn paint(self, p: &Painter, row: Rect, title_ink: Color32, help_ink: Color32) {
+        let p = p.with_clip_rect(row.intersect(p.clip_rect()));
+        let at = row.min + vec2(self.inset, self.inset);
+        let help_at = at + vec2(0.0, self.title.size().y + self.gap);
+        p.galley(at, self.title, title_ink);
+        p.galley(help_at, self.help, help_ink);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -270,6 +316,36 @@ fn paint_fitted(p: &Painter, bounds: Rect, tex: Option<egui::load::SizedTexture>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_m27i_intro_paints_title_help_and_status_in_separate_measured_lanes() {
+        let ctx = egui::Context::default();
+        let title = "Startup Movie";
+        let help = "Choose a custom movie when Steam starts.\nLoading inventory…";
+        let output = ctx.run_ui(Default::default(), |ui| {
+            for (width, scale) in [(520.0, 1.0), (220.0, 1.5)] {
+                let layout = IntroLayout::new(ui.painter(), width, scale, title, help,
+                    FontId::proportional(18.0 * scale), FontId::proportional(14.0 * scale));
+                assert_eq!(layout.title.job.text, title);
+                assert_eq!(layout.help.job.text, help);
+                assert!(layout.height >= layout.title.size().y + layout.help.size().y + layout.gap);
+                assert!(layout.help.size().x <= width);
+                let r = Rect::from_min_size(ui.min_rect().min, vec2(width, layout.height));
+                layout.paint(ui.painter(), r, Color32::WHITE, Color32::GRAY);
+            }
+        });
+        let painted = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let titles = painted.iter().filter(|text| text.galley.job.text == title).collect::<Vec<_>>();
+        let notes = painted.iter().filter(|text| text.galley.job.text == help).collect::<Vec<_>>();
+        assert_eq!(titles.len(), 2);
+        assert_eq!(notes.len(), 2);
+        for (title, note) in titles.into_iter().zip(notes) {
+            assert!(title.pos.y + title.galley.size().y < note.pos.y);
+        }
+    }
 
     #[test]
     fn w52_startup_thumbnail_tracks_exact_local_art_and_stays_fixed_after_failure() {

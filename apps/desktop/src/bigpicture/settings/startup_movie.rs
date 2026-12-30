@@ -758,6 +758,35 @@ fn catalog_intro_value(available: bool, empty: bool, stamp: Id, gate: LoadGate, 
     }
 }
 
+fn movie_intro_copy(status: Option<&str>) -> String {
+    // A persistent description, independent of transient catalog status.
+    let help = loc("#Settings_Customization_StartupVideo_Desc",
+        "Choose a custom movie to play when Steam starts.");
+    match status {
+        Some(value) if !value.is_empty() => format!("{help}\n{value}"),
+        _ => help,
+    }
+}
+
+fn movie_toggle_note(shuffle: bool, unavailable: Option<&str>) -> String {
+    let help = if shuffle {
+        loc("#Settings_Customization_StartupVideo_Shuffle_Desc",
+            "Choose a random movie each time Steam starts")
+    } else {
+        loc("#Settings_Customization_StartupVideo_Resume_Desc",
+            "Play the selected movie when resuming from sleep")
+    };
+    match unavailable {
+        Some(reason) => format!("{help}\n{reason}"),
+        None => help,
+    }
+}
+
+fn fixed_movie_control_key(scope: Scope, control: &str) -> String {
+    // Refresh changes the action's exact stamp, not this focus identity.
+    scope.key(Id::new("startup-movie-fixed-control"), control)
+}
+
 pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) -> Vec<Row> {
     if bp.settings.steam_theme_nav.is_open() {
         return Vec::new();
@@ -765,11 +794,14 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
     let heading = loc("#Settings_Customization_StartupVideo", "Startup Movie");
     let Some(scope) = Scope::capture(bp, f) else {
         reset_load_if_logged_out(f);
-        let mut out = vec![info(heading, t!("Choose an owned startup movie for this device."))];
-        out.push(info(
-            t!("Default"),
-            t!("This page needs a connection to Steam."),
-        ));
+        let unavailable = t!("This page needs a connection to Steam.");
+        let mut out = vec![info(heading, movie_intro_copy(Some(unavailable)))];
+        // No owner receipt: keep help without inventing switch values or actions.
+        out.push(info(loc("#Settings_Customization_StartupVideo_Shuffle", "Shuffle Startup Movie"),
+            movie_toggle_note(true, Some(unavailable))));
+        out.push(info(loc("#Settings_Customization_StartupVideo_Resume", "Use as Wake Movie"),
+            movie_toggle_note(false, Some(unavailable))));
+        out.push(info(t!("Default"), unavailable));
         if bp.is_steam_skin() && !bp.in_game() {
             append_theme_points_rows(&mut out, ThemePointsKind::StartupMovie, bp, f, ctx);
         }
@@ -787,8 +819,11 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
         slot.set(gate);
         gate
     });
-    let mut out = vec![info(heading, catalog_intro_value(
+    let catalog_status = catalog_intro_value(
         catalog.available, catalog.rows.is_empty(), stamp, gate, f.now,
+    );
+    let mut out = vec![info(heading, movie_intro_copy(
+        (catalog_status != t!("Choose an owned startup movie for this device.")).then_some(catalog_status),
     ))];
     let observed = Selection::read(f);
     let current = observed.effective(scope.owner, &catalog);
@@ -808,25 +843,17 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
     // play it. A user can turn it off without waiting for the list to reload.
     let shuffle_on = observed.shuffle_preference(scope.owner);
     let can_toggle_shuffle = observed.can_set_shuffle(scope.owner, &catalog, !shuffle_on);
-    let shuffle_note = if ready {
-        loc(
-            "#Settings_Customization_StartupVideo_Shuffle_Desc",
-            "Choose a random movie each time Steam starts",
-        )
-    } else {
-        unavailable.to_string()
-    };
+    let blocked_reason = if catalog.available { unavailable } else { catalog_status };
+    let shuffle_note = movie_toggle_note(true, (!ready).then_some(blocked_reason));
     let can_resume = current.id != 0 || current.shuffle;
-    let resume_note = if can_resume {
-        loc(
-            "#Settings_Customization_StartupVideo_Resume_Desc",
-            "Play the selected movie when resuming from sleep",
-        )
+    let wake_blocked_reason = if ready {
+        t!("Choose an owned startup movie for this device.")
     } else {
-        unavailable.to_string()
+        blocked_reason
     };
+    let resume_note = movie_toggle_note(false, (!can_resume).then_some(wake_blocked_reason));
     out.push(toggle_enabled(
-        scope.key(stamp, "shuffle"),
+        fixed_movie_control_key(scope, "shuffle"),
         &shuffle_title,
         &shuffle_note,
         shuffle_on,
@@ -834,16 +861,16 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
         change_act(scope, stamp, observed, Change::Shuffle(!shuffle_on)),
     ));
     out.push(toggle_enabled(
-        scope.key(stamp, "resume"),
+        fixed_movie_control_key(scope, "resume"),
         &resume_title,
         &resume_note,
-        current.resume,
+        observed.owner == scope.owner && observed.resume,
         can_resume,
         change_act(scope, stamp, observed, Change::Resume(!current.resume)),
     ));
 
     out.push(row_button(
-        scope.key(stamp, "default"),
+        fixed_movie_control_key(scope, "default"),
         icons::PLAY,
         loc("#Settings_Customization_StartupVideo_Default", "Startup"),
         mode == LaunchMode::Default,
@@ -1426,6 +1453,36 @@ mod tests {
         gate.observe(Some((12, 2)));
         assert_eq!(catalog_intro_value(true, true, tag, gate, 16.2),
             t!("You don't own any yet. They're in the Points Shop."));
+    }
+
+    #[test]
+    fn w52_m27i_movie_help_survives_loading_failure_and_current_catalog() {
+        let help = movie_intro_copy(None);
+        assert!(!help.is_empty());
+        for status in [t!("Loading…"), t!("Startup movie list is unavailable."), t!("Checking…")] {
+            assert_eq!(movie_intro_copy(Some(status)), format!("{help}\n{status}"));
+        }
+        for shuffle in [false, true] {
+            let permanent = movie_toggle_note(shuffle, None);
+            let unavailable = t!("No verified playable startup movie.");
+            assert!(!permanent.is_empty());
+            assert_eq!(movie_toggle_note(shuffle, Some(unavailable)),
+                format!("{permanent}\n{unavailable}"));
+        }
+        let scope = Scope { owner: 11, epoch: 1, visit: 3, since: 0 };
+        let missing = Catalog::default();
+        let available = synthetic_catalog();
+        assert_ne!(missing.stamp(), available.stamp());
+        for control in ["shuffle", "resume", "default"] {
+            let key = fixed_movie_control_key(scope, control);
+            assert_ne!(key, fixed_movie_control_key(Scope { visit: 4, ..scope }, control));
+            assert_ne!(key, fixed_movie_control_key(Scope { epoch: 2, ..scope }, control));
+        }
+        let saved = Selection { owner: 11, id: 9, resume: true, shuffle: true };
+        assert!(saved.resume);
+        assert!(!saved.effective(11, &missing).resume);
+        assert!(saved.effective(11, &available).resume);
+        assert!(!saved.effective(12, &available).resume);
     }
 
     #[test]
