@@ -151,6 +151,8 @@ pub use session::notifications::NotificationPreferencesRequest;
 pub use session::notifications::{
     NotificationDelivery, NotificationPreference, NotificationPreferenceResult,
     NotificationPreferencesError, NotificationPreferencesSnapshot, NotificationPreferencesState,
+    ConfirmedEmailOptionChange, EmailOption, EmailOptionsAvailability, EmailOptionsError,
+    EmailOptionsResult, EmailOptionsSnapshot, EmailOptionsState, EmailOptionsWatch,
 };
 #[doc(hidden)]
 pub use session::private_apps::PrivateAppRequest;
@@ -4758,6 +4760,27 @@ impl Client {
         let ClientTx::Engine(tx,inbox)=&self.tx else{return None;};
         let (request,reply)=WishlistCategoryRequest::set(state,view,snapshot,edit)?;
         tx.send(session::Queued::new(Command::WishlistCategoryNotifications(request),inbox)).ok()?;
+        Some(reply)
+    }
+
+    /// Explicit current-account Settings visit. No default request or email delivery mask.
+    /// Drop on leaving/cover/account change and read only from the matching current State.
+    pub fn try_watch_account_email_options(&self, state: &State) -> Option<EmailOptionsWatch> {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None };
+        let (request, watch) = NotificationPreferencesRequest::email_watch(state)?;
+        tx.send(session::Queued::new(Command::NotificationPreferences(request), inbox)).ok()?;
+        Some(watch)
+    }
+
+    /// Explicitly confirmed desired option from the live self snapshot. Queue
+    /// admission is not success; the same request must return an actual readback.
+    /// Never automatically retry an uncertain write.
+    pub fn try_set_account_email_option_confirmed(&self, state: &State, confirmed: ConfirmedEmailOptionChange)
+        -> Option<tokio::sync::oneshot::Receiver<EmailOptionsResult>> {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None };
+        if !confirmed.is_current(state) { return None; }
+        let (request, reply) = NotificationPreferencesRequest::email_set(confirmed);
+        tx.send(session::Queued::new(Command::NotificationPreferences(request), inbox)).ok()?;
         Some(reply)
     }
 

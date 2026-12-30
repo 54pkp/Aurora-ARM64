@@ -1,5 +1,9 @@
 //! Account notification targets from the existing SteamNotification service.
 //! No local defaults, email flags, or guessed channel meanings are authoritative.
+//! The separate UserAccount email option actor shares only the existing queue/lifecycle.
+mod email;
+pub use email::{ConfirmedEmailOptionChange, EmailOption, EmailOptionsAvailability,
+    EmailOptionsError, EmailOptionsResult, EmailOptionsSnapshot, EmailOptionsState, EmailOptionsWatch};
 
 use model::SteamId;
 use net::{Connection, Packet, eresult};
@@ -130,6 +134,7 @@ impl Scope {
 }
 
 enum Intent {
+    Email(email::Intent),
     Watch {
         owner: SteamId,
         epoch: u64,
@@ -174,6 +179,16 @@ impl NotificationPreferencesRequest {
         Some((Self::new(Intent::Set { snapshot: snapshot.clone(), edit, reply }), rx))
     }
 
+    pub(crate) fn email_watch(state: &crate::State) -> Option<(Self, EmailOptionsWatch)> {
+        let (intent, view) = email::watch(state)?;
+        Some((Self::new(Intent::Email(intent)), view))
+    }
+
+    pub(crate) fn email_set(confirmed: ConfirmedEmailOptionChange) -> (Self, oneshot::Receiver<EmailOptionsResult>) {
+        let (intent, reply) = email::set(confirmed);
+        (Self::new(Intent::Email(intent)), reply)
+    }
+
     fn new(intent: Intent) -> Self {
         Self(Arc::new(Mutex::new(Some(intent))))
     }
@@ -191,6 +206,7 @@ impl NotificationPreferencesRequest {
 
 fn reject(intent: Intent, reason: NotificationPreferencesError) {
     match intent {
+        Intent::Email(intent) => email::reject(intent, EmailOptionsError::NotCurrent),
         Intent::Watch { view, .. } => {
             view.send_replace(NotificationPreferencesState::Unavailable(reason));
         }
@@ -283,6 +299,7 @@ async fn write(conn: Connection, scope: Scope, updated: Vec<NotificationPreferen
 }
 
 pub(super) enum JobResult {
+    Email(email::Next),
     Read(Result<Vec<NotificationPreference>, NotificationPreferencesError>),
     Preflight(Result<Vec<NotificationPreference>, NotificationPreferencesError>),
     Write(Result<(), NotificationPreferencesError>),
@@ -313,6 +330,7 @@ impl PendingWrite {
 
 #[derive(Default)]
 pub(super) struct Gate {
+    email: email::Gate,
     scope: Option<Scope>,
     view: Option<watch::Sender<NotificationPreferencesState>>,
     current: Option<(Arc<()>, NotificationPreferencesSnapshot)>,
@@ -329,6 +347,11 @@ pub(super) struct Gate {
 
 impl Gate {
     pub(super) fn retire(&mut self) {
+        self.email.retire();
+        self.retire_delivery();
+    }
+
+    fn retire_delivery(&mut self) {
         use NotificationPreferencesError::NotCurrent;
         self.scope = None;
         if let Some(send) = self.unsent_write.take() {
@@ -351,22 +374,27 @@ impl Gate {
     ) {
         use NotificationPreferencesError::{Busy, NotCurrent, StaleSnapshot};
         let Some(intent) = request.take() else { return };
+        let intent = match intent {
+            Intent::Email(intent) => { self.email.submit(intent, live, conn); return; }
+            delivery => delivery,
+        };
         let Some(scope) = live.filter(|scope| scope.uses(conn)) else {
             self.retire();
             reject(intent, NotCurrent);
             return;
         };
         if self.scope.is_some() && self.scope != Some(scope) {
-            self.retire();
+            self.retire_delivery();
         }
         match intent {
+            Intent::Email(_) => unreachable!("email submitted separately"),
             Intent::Watch { owner, epoch, view } => {
                 if !scope.belongs(owner, epoch) || view.is_closed() {
                     view.send_replace(NotificationPreferencesState::Unavailable(NotCurrent));
                 } else if self.write.is_some() {
                     view.send_replace(NotificationPreferencesState::Unavailable(Busy));
                 } else {
-                    self.retire();
+                    self.retire_delivery();
                     self.scope = Some(scope);
                     self.view = Some(view);
                     self.start_read(scope, conn, false);
@@ -408,20 +436,34 @@ impl Gate {
     }
 
     pub(super) async fn next(&mut self) -> JobResult {
-        match self.job.as_mut() {
-            Some(job) => job.await,
-            None => std::future::pending().await,
+        let job = &mut self.job;
+        let email = &mut self.email;
+        // Separate, nonblocking jobs; neither requires retiring the other's view.
+        tokio::select! {
+            result = async { match job.as_mut() {
+                Some(job) => job.await,
+                None => std::future::pending::<JobResult>().await,
+            }} => result,
+            result = email.next() => JobResult::Email(result),
         }
     }
 
     pub(super) fn complete(&mut self, done: JobResult, live: Option<Scope>, conn: &Connection) {
         use NotificationPreferencesError::{ReadbackMismatch, StaleSnapshot, WriteUnconfirmed};
+        let done = match done {
+            JobResult::Email(next) => {
+                self.email.complete(next, live.filter(|scope| scope.uses(conn)));
+                return;
+            }
+            delivery => delivery,
+        };
         self.job = None;
         let Some(scope) = live.filter(|scope| self.scope == Some(*scope) && scope.uses(conn)) else {
-            self.retire();
+            self.retire_delivery();
             return;
         };
         match done {
+            JobResult::Email(_) => unreachable!("email completed separately"),
             JobResult::Preflight(rows) => {
                 let changed = rows.as_ref().ok()
                     .filter(|_| self.observing() && !self.dirty)
@@ -605,6 +647,40 @@ impl Drop for Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_email_envelope_one_use_is_separate_from_delivery() {
+        let mut state=crate::State::default();
+        state.apply(&crate::Event::LoggedIn { steam_id:7,account:"fixture".into() });
+        state.apply(&crate::Event::LaunchEpoch { owner:7,epoch:9 });
+        state.apply(&crate::Event::Link(crate::Link::Online));
+        let (request, view)=NotificationPreferencesRequest::email_watch(&state).unwrap();
+        assert!(matches!(request.clone().take(),Some(Intent::Email(_))));
+        assert!(request.take().is_none());
+        drop(view);
+        let (request, _view)=NotificationPreferencesRequest::watch(7,9).unwrap();
+        assert!(matches!(request.take(),Some(Intent::Watch { .. })));
+        assert!(request.take().is_none());
+        let (_gate,watch,state,_scope)=email::tests::fixture();
+        let EmailOptionsState::Ready(snapshot)=watch.state(&state) else { panic!("current self readback") };
+        let confirmed=snapshot.confirm_change(&state,EmailOption::WishlistSales,true).unwrap();
+        let (request,_reply)=NotificationPreferencesRequest::email_set(confirmed);
+        assert!(matches!(request.clone().take(),Some(Intent::Email(_))));
+        assert!(request.take().is_none());
+    }
+
+    #[tokio::test]
+    async fn w52_email_slow_job_does_not_block_delivery_or_reverse() {
+        let mut gate=Gate::default();
+        gate.email=email::tests::pending_job(false);
+        gate.job=Some(Box::pin(async{JobResult::Read(Ok(vec![]))}));
+        assert!(matches!(tokio::time::timeout(std::time::Duration::from_secs(1),gate.next()).await,
+            Ok(JobResult::Read(Ok(rows))) if rows.is_empty()));
+        gate.email=email::tests::pending_job(true);
+        gate.job=Some(Box::pin(std::future::pending()));
+        assert!(matches!(tokio::time::timeout(std::time::Duration::from_secs(1),gate.next()).await,
+            Ok(JobResult::Email(_))));
+    }
 
     fn wire(kind: Option<i32>, targets: Option<u32>) -> SteamNotificationPreference {
         SteamNotificationPreference { notification_type: kind, notification_targets: targets }
