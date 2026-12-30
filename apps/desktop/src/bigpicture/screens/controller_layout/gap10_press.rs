@@ -75,11 +75,21 @@ impl Sheet {
         }
         let row = 91.0 * unit;
         let width = 532.0 * unit;
+        let total_w = 2.0 * width;
+        let total_h = 8.0 * row + 8.0 * unit;
+        let avail = screen.intersect(visible);
+        if !avail.is_finite()
+            || !avail.is_positive()
+            || avail.width() + 0.01 < total_w
+            || avail.height() + 0.01 < total_h
+        {
+            return None;
+        }
         let center = screen.center() + vec2(0.0, 6.0 * unit);
-        let parent = Rect::from_min_size(
-            pos2(center.x - width, center.y - (4.0 * row + 4.0 * unit)),
-            vec2(width, 8.0 * row + 8.0 * unit),
-        );
+        let left = (center.x - width).clamp(avail.left(), (avail.right() - total_w).max(avail.left()));
+        let top = (center.y - (4.0 * row + 4.0 * unit))
+            .clamp(avail.top(), (avail.bottom() - total_h).max(avail.top()));
+        let parent = Rect::from_min_size(pos2(left, top), vec2(width, total_h));
         let choices = Rect::from_min_size(
             pos2(parent.right(), parent.top() + 132.0 * unit),
             vec2(width, row * MODES.len() as f32),
@@ -282,13 +292,7 @@ pub(super) fn draw(
     // not fabricated Steam commands. Only Back and the six real modes are targets.
     let header = Rect::from_min_size(parent.min, vec2(parent.width(), row));
     canvas.rect_filled(header, 0, Color32::from_rgb(213, 218, 224));
-    text(
-        header,
-        header.center().y,
-        r5_press_label(p.press),
-        29.0,
-        dark,
-    );
+    choice_text(header, r5_press_label(p.press), 29.0, dark);
     canvas.text(
         pos2(header.right() - 28.0 * u, header.center().y),
         Align2::RIGHT_CENTER,
@@ -314,11 +318,14 @@ pub(super) fn draw(
     }
     let back = sheet.back();
     if failed {
-        text(
-            parent,
-            back.top() - 0.45 * row,
-            t!("Not saved; the binding is unchanged."),
-            24.0,
+        let notice = Rect::from_min_max(
+            pos2(parent.left() + 29.0 * u, (back.top() - 0.92 * row).max(header.bottom())),
+            pos2(parent.right() - 29.0 * u, (back.top() - 6.0 * u).max(header.bottom() + 1.0)),
+        );
+        let galley = choice_caption(&canvas, notice, t!("Not saved; the binding is unchanged."), 24.0 * u);
+        canvas.with_clip_rect(clip.intersect(notice)).galley(
+            pos2(notice.left(), notice.center().y - galley.size().y * 0.5),
+            galley,
             ink,
         );
     }
@@ -335,8 +342,12 @@ pub(super) fn draw(
     {
         focus.current = Some(key(selected));
     }
+    // Same-frame directional movement cannot also commit the newly focused mode.
+    let moved = focus.moved || focus.last_dir.is_some();
     let mut pick = FrameChoice::Empty;
-    let back_hit = focus.item(ui, back_id, back, clip, Place::Page);
+    // Register the adjacent parent Back row as a separate navigation zone so
+    // D-pad Left reaches Back from every press mode, not only the bottom row.
+    let back_hit = focus.item(ui, back_id, back, clip, Place::Bar);
     if back_hit.focused {
         focus.hide_ring();
         canvas.rect_filled(back, 0, Color32::WHITE);
@@ -365,7 +376,7 @@ pub(super) fn draw(
                 color,
             );
         }
-        if hit.activated {
+        if !moved && hit.activated {
             pick.offer(Intent::Pick(mode));
         }
     }
@@ -409,7 +420,7 @@ pub(super) fn draw(
     // pass nor a discarded frame can return Back or pick a mode.
     if !ready || !active || !first_pass || ui.ctx().will_discard() {
         None
-    } else if back_hit.activated || dismissed || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    } else if (!moved && back_hit.activated) || dismissed || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         Some(Intent::Back)
     } else {
         pick.unique()
@@ -732,5 +743,58 @@ mod tests {
             frame(false, true, None, true, Some(base.with("back"))).0,
             Some(Intent::Back)
         );
+    }
+
+    #[test]
+    fn m28j_gap10_asymmetric_fit_same_frame_dpad_confirm_and_long_header() {
+        // Asymmetric header/footer viewport where the sheet fits vertically if clamped.
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let visible = Rect::from_min_max(pos2(0.0, 100.0), pos2(1280.0, 680.0));
+        let sheet = Sheet::fit(screen, visible, 0.72).expect("asymmetric visible viewport fits");
+        assert!(visible.contains_rect(sheet.parent.union(sheet.choices)));
+        assert!(screen.contains_rect(sheet.parent.union(sheet.choices)));
+        assert_eq!(sheet.parent.right(), sheet.choices.left());
+        // Too-short visible viewport still declines cleanly.
+        assert!(Sheet::fit(screen, Rect::from_min_max(pos2(0.0, 120.0), pos2(1280.0, 600.0)), 0.72).is_none());
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let base = Id::unique("m28j-press-nav");
+        let mut focus = Focus::default();
+        let p = R5Program { press: R5Press::ChordLb, ..Default::default() };
+        let mut frame = |first, ready, nav, press| {
+            let mut out = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    focus.begin(ui, nav, press);
+                    out = draw(ui, &mut focus, sheet, visible, base, p, first, ready, true);
+                },
+            );
+            output.textures_delta.clear();
+            (out, focus.current)
+        };
+        assert_eq!(frame(true, false, None, false), (None, Some(base.with(5usize))));
+        // Same-frame D-pad Up + confirm moves focus to Release without committing it.
+        assert_eq!(
+            frame(false, true, Some(crate::bigpicture::focus::Dir::Up), true),
+            (None, Some(base.with(4usize)))
+        );
+        // Clean confirm on the next frame commits Release.
+        assert_eq!(frame(false, true, None, true).0, Some(Intent::Pick(R5Press::Release)));
+        // D-pad Left reaches Back from non-overlapping upper rows, and Right returns to choices.
+        assert_eq!(
+            frame(false, true, Some(crate::bigpicture::focus::Dir::Left), false),
+            (None, Some(base.with("back")))
+        );
+        assert_eq!(
+            frame(false, true, Some(crate::bigpicture::focus::Dir::Right), false),
+            (None, Some(base.with(5usize)))
+        );
+        assert_eq!(
+            frame(false, true, Some(crate::bigpicture::focus::Dir::Left), false),
+            (None, Some(base.with("back")))
+        );
+        assert_eq!(frame(false, true, None, true).0, Some(Intent::Back));
     }
 }
