@@ -4421,6 +4421,16 @@ mod tests {
         }
     }
 
+    // Geometry still includes the synthetic battery link; no battery reading is supplied.
+    const UNOBSERVED_STATUS_LINK_BATTERY: HeaderBatteryDisplay = HeaderBatteryDisplay {
+        kind: HeaderBatteryKind::Absent,
+        percent: None,
+        external: false,
+        critical: false,
+        charge_limit: None,
+        power_source: None,
+    };
+
     #[test]
     fn w07_home_status_pad_and_tap_open_the_exact_section_then_back_to_the_same_link() {
         use super::super::super::steam_skin_switch::ActiveSkin;
@@ -4455,7 +4465,7 @@ mod tests {
                                 i.pointer.interact_pos(),
                             ));
                             contacts.show(ui.ctx().cumulative_frame_nr(), (bp.page_focus_epoch, 0, 0), cells, pressed);
-                            draw_home_status_links(bp, ui, &contacts, clip, at, 1.0, HeaderWifi::Unknown, None);
+                            draw_home_status_links(bp, ui, &contacts, clip, at, 1.0, HeaderWifi::Unknown, UNOBSERVED_STATUS_LINK_BATTERY);
                         });
                         out.textures_delta.clear();
                     };
@@ -4517,7 +4527,7 @@ mod tests {
                         assert!(cells.iter().all(Option::is_none));
                         let mut contacts = HeaderStatusGate::default();
                         contacts.show(ui.ctx().cumulative_frame_nr(), (bp.page_focus_epoch, 0, 0), cells, Some(pos));
-                        assert!(draw_home_status_links(&mut bp, ui, &contacts, clip, Some(pos), 1.0, HeaderWifi::Unknown, None).is_none());
+                        assert!(draw_home_status_links(&mut bp, ui, &contacts, clip, Some(pos), 1.0, HeaderWifi::Unknown, UNOBSERVED_STATUS_LINK_BATTERY).is_none());
                     });
                     out.textures_delta.clear();
                 }
