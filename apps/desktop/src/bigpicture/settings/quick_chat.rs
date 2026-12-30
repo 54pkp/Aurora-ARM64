@@ -12,6 +12,7 @@ const KEYS: [&str; 8] = [
     "osk-quick-chat-1", "osk-quick-chat-2", "osk-quick-chat-3", "osk-quick-chat-4",
     "osk-quick-chat-5", "osk-quick-chat-6", "osk-quick-chat-7", "osk-quick-chat-8",
 ];
+const SWAP_KEY: &str = "osk-quick-chat-swap";
 const MAX_CHARS: usize = 256;
 const MAX_BYTES: usize = 1024;
 
@@ -58,12 +59,14 @@ fn draft_witness<T: Eq>(before: &T, observed: Option<&T>) -> DraftWitness {
 #[derive(Clone)]
 struct Draft {
     slot: usize,
+    return_scroll: (f32, f32),
     before: QuickSet,
     text: String,
     keyboard: Arc<Mutex<osk::OskState>>,
     opened_frame: u64,
     preedit_back_frame: Option<u64>,
     failed: bool,
+    swap: Option<SwapEdit>,
 }
 
 #[derive(Clone)]
@@ -174,7 +177,7 @@ pub(in crate::bigpicture) fn prepare_state(bp: &mut BigPicture, state: &client::
 fn refresh_visit(scope: Scope, pass: Pass, current: Option<QuickSet>, previous: Option<Visit>) -> Visit {
     let (draft, changed) = previous.filter(|v| v.scope == scope && pass.follows(v.pass))
         .map_or((None, false), |v| {
-            let changed = v.changed || v.draft.as_ref().is_some_and(|d|
+            let changed = v.draft.as_ref().is_some_and(|d| v.changed ||
                 draft_witness(&d.before, current.as_ref()) == DraftWitness::Superseded);
             // A failed explicit CAS can be followed by a successful read of a
             // different revision. Keep the user's local edit visible for this
@@ -196,6 +199,10 @@ fn field_id(slot: usize) -> Id {
     Id::unique(("bp-set-row", KEYBOARD, KEYS[slot]))
 }
 
+fn swap_id() -> Id {
+    Id::unique(("bp-set-row", KEYBOARD, SWAP_KEY))
+}
+
 fn option_label(slot: usize) -> String {
     t!("Option {n}", n = slot+1)
 }
@@ -205,23 +212,34 @@ fn option_label(slot: usize) -> String {
 pub(in crate::bigpicture) fn field_value(bp: &BigPicture, ctx: &egui::Context, key: &str) -> Option<String> {
     let slot = slot(key)?;
     let view = prepared(bp, ctx)?;
-    let current = view.current.as_ref()?;
-    Some(view.draft.filter(|d| d.slot == slot).map_or_else(|| current.slots[slot].clone(), |d| d.text))
+    if let Some(draft) = view.draft.filter(|d| d.swap.is_none() && d.slot == slot) {
+        // A transient unavailable readback cannot erase this exact local
+        // editor value. The disabled underlay still cannot open/save it.
+        return Some(draft.text);
+    }
+    Some(view.current.as_ref()?.slots[slot].clone())
 }
 
-fn open(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, slot: usize) {
+fn open(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, slot: usize, swapping: bool) {
     if slot >= KEYS.len() || ctx.will_discard() || ctx.current_pass_index() != 0 { return; }
     let Some(mut view) = prepared(bp, ctx) else { return; };
     if scope(bp, f, ctx) != Some(view.scope) || view.draft.is_some() { return; }
-    let Some(before) = view.current.clone() else { return; };
+    let Some(before) = view.current.clone() else {
+        f.actions.push(Action::Toast(t!("Quick chat options unavailable.").into()));
+        return;
+    };
+    let return_scroll = {
+        let rows = bp.scroller("rows");
+        (rows.pos, rows.target)
+    };
     view.draft = Some(Draft {
-        slot, text: before.slots[slot].clone(), before,
+        slot, return_scroll, text: before.slots[slot].clone(), before,
         keyboard: Arc::new(Mutex::new(osk::OskState::local_draft())),
-        opened_frame: view.pass.frame, preedit_back_frame: None, failed: false,
+        opened_frame: view.pass.frame, preedit_back_frame: None, failed: false, swap: swapping.then(SwapEdit::default),
     });
     view.changed = false;
     write(ctx, view);
-    bp.focus.current = Some(field_id(slot));
+    bp.focus.current = Some(if swapping { swap_id() } else { field_id(slot) });
     bp.focus.pause_frame();
     ctx.request_repaint();
 }
@@ -232,15 +250,21 @@ pub(super) fn append_rows(bp: &BigPicture, ctx: &egui::Context, rows: &mut Vec<R
     if !host_prepared(bp, ctx) { return; }
     rows.push(Row::Info { label: t!("Quick Chat Options").into(), value: String::new() });
     let view = prepared(bp, ctx);
+    for (i, key) in KEYS.into_iter().enumerate() {
+        // Actual text fields are registered/painted by the native host. The
+        // dispatch label is public only; disabled/unavailable fields cannot edit.
+        rows.push(action_row(key, "", &option_label(i), act(move |bp, f, ctx| open(bp, f, ctx, i, false))));
+    }
+    // The official inputs are fixed numbered slots. This local helper
+    // edits two of them atomically; it neither renumbers nor sends.
+    rows.push(action_row(SWAP_KEY, "", t!("Swap Quick Chat Options"),
+        act(|bp, f, ctx| open(bp, f, ctx, 0, true))));
+    // A transient read or a changed before-image must not move the actual
+    // numbered fields underneath the remembered origin/scroll position.
     if view.as_ref().is_none_or(|v| v.current.is_none()) {
         rows.push(Row::Info { label: t!("Quick chat options unavailable.").into(), value: String::new() });
     } else if view.as_ref().is_some_and(|v| v.changed) {
         rows.push(Row::Info { label: t!("Quick chat options changed. Reopen to edit.").into(), value: String::new() });
-    }
-    for (i, key) in KEYS.into_iter().enumerate() {
-        // Actual text fields are registered/painted by the native host. The
-        // dispatch label is public only; disabled/unavailable fields cannot edit.
-        rows.push(action_row(key, "", &option_label(i), act(move |bp, f, ctx| open(bp, f, ctx, i))));
     }
 }
 
@@ -248,10 +272,25 @@ pub(in crate::bigpicture) fn is_editing(bp: &BigPicture, ctx: &egui::Context) ->
     prepared(bp, ctx).is_some_and(|v| v.draft.is_some())
 }
 
-fn restore(bp: &mut BigPicture, ctx: &egui::Context, slot: usize) {
+fn restore_rows(scroll: &mut crate::bigpicture::focus::Scroller, origin: (f32, f32)) {
+    // The source is the actual same-visit settings scroller. The ordinary
+    // Settings body clamps and reveals it against current layout on return.
+    if origin.0.is_finite() && origin.1.is_finite() && origin.0 >= 0.0 && origin.1 >= 0.0 {
+        (scroll.pos, scroll.target) = origin;
+    }
+}
+
+fn restore(bp: &mut BigPicture, ctx: &egui::Context, draft: &Draft) {
+    restore_rows(bp.scroller("rows"), draft.return_scroll);
+    let id = if draft.swap.is_some() { swap_id() } else { field_id(draft.slot) };
     bp.focus.pause_frame();
-    bp.focus.current = Some(field_id(slot));
-    bp.preferred = Some(field_id(slot));
+    bp.focus.retire_drawer_pointer_for_repaint();
+    bp.focus.current = Some(id);
+    bp.preferred = Some(id);
+    bp.settings.last_focus = Some(id);
+    bp.settings.last_row_index = None;
+    bp.settings.rows_paused = None;
+    bp.settings.pending_step = None;
     ctx.request_repaint();
 }
 
@@ -312,8 +351,9 @@ fn consume_draft_back(bp: &mut BigPicture, ctx: &egui::Context, force: bool) -> 
         }
         BackDisposition::Close => {
             drop(state);
+            view.changed = false;
             write(ctx, view);
-            restore(bp, ctx, draft.slot);
+            restore(bp, ctx, &draft);
         }
     }
     true
@@ -350,20 +390,27 @@ fn apply_draft_actions(
     state: &mut osk::OskState, text: &mut String, ctx: &egui::Context,
     actions: Vec<osk::OverlayAction>,
 ) -> bool {
-    let mut edited = state.physical_draft_frame(ctx);
+    use osk::OverlayAction as A;
+    // Inspect the entire batch, not just the prefix before Submit. A clear,
+    // candidate insertion, caret movement, no-op Delete or forbidden
+    // clipboard action is an independent intent, never a Save receipt.
+    let mut competing = state.physical_draft_frame(ctx);
+    let mut submits = 0usize;
     for action in actions {
-        if matches!(action, osk::OverlayAction::Copy | osk::OverlayAction::Cut |
-            osk::OverlayAction::Paste | osk::OverlayAction::Tab |
-            osk::OverlayAction::BackTab | osk::OverlayAction::FunctionKey(_)) { continue; }
-        let outcome = osk::apply_overlay_action(state, text, action, None, false);
-        edited |= outcome.changed;
-        if outcome.submitted {
-            // The visible draft must get its own fresh Save. In particular
-            // a clear must not reset the slot using a competing old press.
-            return !edited;
+        match action {
+            A::Submit => { submits += 1; }
+            A::Hide | A::Escape => { return false; }
+            A::Copy | A::Cut | A::Paste | A::Tab | A::BackTab | A::FunctionKey(_) => {
+                competing = true;
+            }
+            _ => {
+                competing = true;
+                let _ = osk::apply_overlay_action(state, text, action, None, false);
+            }
         }
     }
-    false
+    submits == 1 && !competing && !state.composing()
+        && osk::apply_overlay_action(state, text, A::Submit, None, false).submitted
 }
 
 fn valid_phrase(text: &str) -> bool {
@@ -498,10 +545,242 @@ fn paint_draft_card(painter: &egui::Painter, theme: &Theme, now: f64, scale: f32
     Some(layout)
 }
 
+fn visible_save_request(submit: bool, preview: Option<DraftCardContent>) -> bool {
+    // A key can still be visible on an extremely compact candidate panel
+    // when its owner's draft isn't. Never commit an unseen edit.
+    submit && preview.is_some()
+}
+
+// Identity is the fixed slot ordinal, never its possibly duplicate, empty
+// or long Unicode text. Keep the original owner/version witness.
+#[derive(Clone, Default)]
+struct SwapEdit {
+    first: Option<usize>,
+    second: Option<usize>,
+    focus: usize,
+    painted: Option<(u64, [Rect; 10])>,
+    press: Option<usize>,
+}
+
+impl SwapEdit {
+    fn choose(&mut self, slot: usize) {
+        if slot >= KEYS.len() { return; }
+        if self.first == Some(slot) {
+            self.first = None;
+            self.second = None;
+        } else if self.first.is_none() {
+            self.first = Some(slot);
+        } else if self.second == Some(slot) {
+            self.second = None;
+        } else {
+            self.second = Some(slot);
+        }
+    }
+
+    fn pair(&self) -> Option<(usize, usize)> {
+        let (a,b) = (self.first?,self.second?);
+        (a < KEYS.len() && b < KEYS.len() && a != b).then_some((a,b))
+    }
+
+    fn desired(&self, before: &QuickSet) -> Option<QuickSet> {
+        let (a,b) = self.pair()?;
+        let mut after = before.clone();
+        after.slots.swap(a,b);
+        after.slots.iter().all(|text| valid_phrase(text)).then_some(after)
+    }
+
+    fn input(&mut self, frame: u64, cells: [Rect;10], admitted: bool, save_enabled: bool,
+        nav: osk::OskInput, pointer: (bool,bool,bool,Option<egui::Pos2>)) -> Option<usize> {
+        use crate::bigpicture::focus::Dir;
+        // A reflow, mixed touch/controller gesture or nonconsecutive
+        // paint must not activate a newly located field or Save.
+        let stable = self.painted.as_ref().is_some_and(|(old, rects)|
+            old.checked_add(1) == Some(frame) && *rects == cells);
+        self.painted = Some((frame,cells));
+        if !admitted || !stable {
+            self.press = None;
+            return None;
+        }
+        let (down,up,held,at) = pointer;
+        let hit = at.and_then(|pos| cells.iter().position(|rect| rect.contains(pos)))
+            .filter(|i| *i != 8 || save_enabled);
+        if nav.toggle || nav.x || nav.y || nav.lt || nav.rt || nav.lb || nav.rb || nav.l3 {
+            self.press=None;
+            return None;
+        }
+        if nav.dir.is_some() || nav.confirm {
+            let old_press = self.press.take().is_some();
+            if down || up || held || old_press { return None; }
+            if let Some(dir) = nav.dir {
+                let i = self.focus;
+                self.focus = match dir {
+                    Dir::Left if i%2==1 => i-1,
+                    Dir::Right if i%2==0 => i+1,
+                    Dir::Up if i>=2 => i-2,
+                    Dir::Down if i<8 => i+2,
+                    _ => i,
+                };
+                return None;
+            }
+            return (nav.confirm && (self.focus != 8 || save_enabled)).then_some(self.focus);
+        }
+        if down { self.press = hit; }
+        if held && self.press != hit { self.press = None; }
+        if up {
+            let active = self.press.take().filter(|i| Some(*i)==hit)?;
+            self.focus = active;
+            return Some(active);
+        }
+        if !held && !down { self.press = None; }
+        None
+    }
+}
+
+fn save_swap(view: &Visit,draft: &Draft,edit: &SwapEdit) -> std::io::Result<()> {
+    if view.changed || draft_witness(&draft.before,view.current.as_ref()) != DraftWitness::Current {
+        return Err(std::io::ErrorKind::WouldBlock.into());
+    }
+    let after=edit.desired(&draft.before).ok_or(std::io::ErrorKind::InvalidInput)?;
+    prefs::save(view.scope.owner,&draft.before,&after)
+}
+
+fn swap_rects(screen: Rect,s: f32) -> Option<(Rect,[Rect;10])> {
+    if !screen.is_finite() || !screen.is_positive() || !s.is_finite() || s<=0.0 {return None;}
+    let edge=(12.0*s).min(screen.height()*0.035);
+    let panel=screen.shrink2(vec2((screen.width()*0.09).min(64.0*s),edge));
+    let header=(32.0*s).min(panel.height()*0.12);
+    let gap=(6.0*s).min(panel.height()*0.018);
+    let h=(panel.height()-header-gap*6.0)/5.0;
+    let w=(panel.width()-gap)/2.0;
+    if h<paint::MIN_HIT_TARGET_PX || w<paint::MIN_HIT_TARGET_PX || !panel.is_positive() {return None;}
+    let cells=std::array::from_fn(|i|Rect::from_min_size(
+        pos2(panel.left()+(i%2) as f32*(w+gap),panel.top()+header+gap+(i/2) as f32*(h+gap)),vec2(w,h)));
+    cells.iter().all(|r|panel.contains_rect(*r)).then_some((panel,cells))
+}
+
+fn draw_swap_editor(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,mut view:Visit,
+    mut draft:Draft,nav:osk::OskInput,draining:bool) {
+    let ctx=ui.ctx();
+    let screen=ctx.content_rect();
+    let mut edit=draft.swap.take().expect("local swap selection");
+    let (mut submit,mut cancel)=(false,false);
+    if let Some((panel,cells))=swap_rects(screen,f.s) {
+        let surface=draft_surface(ui,screen);
+        let p=surface.painter();
+        p.rect_filled(screen,0.0,Color32::from_rgb(19,24,30));
+        let header=if view.changed {t!("Quick chat options changed. Reopen to edit.")}
+            else if view.current.is_none() {t!("Quick chat options unavailable.")}
+            else {t!("Swap Quick Chat Options")};
+        let font=egui::FontId::proportional(18.0*f.s);
+        let width=p.layout_no_wrap(header.to_owned(),font.clone(),f.t.text).size().x;
+        p.text(panel.left_top(),Align2::LEFT_TOP,header,
+            egui::FontId::proportional(font.size*(panel.width()/width.max(1.0)).min(1.0)),f.t.text);
+        if ctx.current_pass_index()==0 && !ctx.will_discard() {
+            let pointer=ctx.input(|i|(i.pointer.primary_pressed(),i.pointer.primary_released(),
+                i.pointer.primary_down(),i.pointer.interact_pos()));
+            let can_save=edit.pair().is_some()&&!view.changed&&view.current.is_some();
+            if let Some(target)=edit.input(view.pass.frame,cells,
+                !draining && view.pass.frame>draft.opened_frame,can_save,nav,pointer) {
+                match target {
+                    0..=7=>edit.choose(target),
+                    8 if edit.pair().is_some() && !view.changed && view.current.is_some()=>submit=true,
+                    9=>cancel=true,
+                    _=>{}
+                }
+            }
+        } else {edit.press=None;}
+        for (i,rect) in cells.into_iter().enumerate() {
+            let selected=i<KEYS.len()&&(edit.first==Some(i)||edit.second==Some(i));
+            let enabled=i!=8||(edit.pair().is_some()&&!view.changed&&view.current.is_some());
+            let color=if !enabled {Color32::from_rgb(40,43,48)}
+                else if selected {Color32::from_rgb(35,94,130)}
+                else if i==edit.focus {Color32::from_rgb(64,68,76)}
+                else {Color32::from_rgb(35,38,46)};
+            let p=p.with_clip_rect(rect);
+            p.rect_filled(rect,3.0,color);
+            if i==edit.focus {
+                p.rect_stroke(rect,3.0,egui::Stroke::new(2.0,Color32::WHITE),egui::StrokeKind::Inside);
+            }
+            let inner=rect.shrink2(vec2((8.0*f.s).min(rect.width()*0.05),3.0));
+            if i<KEYS.len() {
+                let label=if selected {format!("\u{2194} {}",option_label(i))} else {option_label(i)};
+                let font=egui::FontId::proportional((13.0*f.s).min(inner.height()*0.38));
+                p.with_clip_rect(Rect::from_min_max(inner.min,pos2(inner.right(),inner.center().y)))
+                    .text(inner.left_top(),Align2::LEFT_TOP,label,font.clone(),f.t.text_faint);
+                // Actual phrase stays in the private clipped painter, not
+                // input metadata, QA, accessibility labels or narration.
+                let source=match edit.pair(){Some((a,b)) if i==a=>b,Some((a,b)) if i==b=>a,_=>i};
+                let mut job=egui::text::LayoutJob::simple_singleline(draft.before.slots[source].clone(),font,f.t.text);
+                job.wrap.max_width=inner.width();
+                job.wrap.max_rows=1;
+                job.wrap.break_anywhere=true;
+                let g=p.layout_job(job);
+                p.with_clip_rect(Rect::from_min_max(pos2(inner.left(),inner.center().y),inner.max))
+                    .galley(pos2(inner.left(),inner.center().y),g,f.t.text);
+            } else {
+                let label=if i==8 {t!("Save")} else {t!("Cancel")};
+                let ink=if enabled {f.t.text} else {f.t.text_faint};
+                let font=egui::FontId::proportional((16.0*f.s).min(inner.height()*0.65));
+                let width=p.layout_no_wrap(label.to_owned(),font.clone(),ink).size().x;
+                p.text(inner.center(),Align2::CENTER_CENTER,label,
+                    egui::FontId::proportional(font.size*(inner.width()/width.max(1.0)).min(1.0)),ink);
+            }
+        }
+    } else if screen.is_finite() && screen.is_positive() {
+        // Too little room for eight complete targets: expose just Cancel,
+        // never an invisible Save or old layout's pointer release.
+        let surface=draft_surface(ui,screen);
+        let p=surface.painter();
+        p.rect_filled(screen,0.0,Color32::from_rgb(19,24,30));
+        let label=t!("Cancel");
+        let font=egui::FontId::proportional((16.0*f.s).min(screen.height()*0.65));
+        let width=p.layout_no_wrap(label.to_owned(),font.clone(),f.t.text).size().x;
+        p.text(screen.center(),Align2::CENTER_CENTER,label,
+            egui::FontId::proportional(font.size*(screen.width()/width.max(1.0)).min(1.0)),f.t.text);
+        let mut cells=[Rect::NOTHING;10];
+        cells[9]=screen;
+        edit.focus=9;
+        if ctx.current_pass_index()==0 && !ctx.will_discard() {
+            let pointer=ctx.input(|i|(i.pointer.primary_pressed(),i.pointer.primary_released(),
+                i.pointer.primary_down(),i.pointer.interact_pos()));
+            cancel=edit.input(view.pass.frame,cells,
+                !draining&&view.pass.frame>draft.opened_frame,false,osk::OskInput{dir:None,confirm:nav.confirm && nav.dir.is_none(),..nav},pointer)==Some(9);
+        } else {edit.press=None;}
+    } else {edit.press=None;edit.painted=None;}
+    if cancel {
+        draft.swap=Some(edit);
+        view.changed=false;
+        write(ctx,view);
+        restore(bp,ctx,&draft);
+        return;
+    }
+    if submit {
+        if scope(bp,f,ctx)!=Some(view.scope)||ctx.will_discard(){retire(ctx);return;}
+        match save_swap(&view,&draft,&edit) {
+            Ok(())=>{
+                draft.swap=Some(edit);
+                view.current=prefs::snapshot(view.scope.owner);
+                view.changed=false;
+                write(ctx,view);
+                restore(bp,ctx,&draft);
+                return;
+            }
+            Err(_)=>{
+                let message=if view.changed {t!("Quick chat options changed. Reopen to edit.")}
+                    else {t!("Quick chat option was not saved. Try again.")};
+                f.actions.push(Action::Toast(message.into()));
+            }
+        }
+    }
+    draft.swap=Some(edit);
+    view.draft=Some(draft);
+    write(ctx,view);
+    ctx.request_repaint();
+}
 /// Host calls with the exclusive OSK input, after row content paint and
 /// before dispatching any underlying row/rail/chrome input. Never send text.
 pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut Frame,
-    nav: osk::OskInput, preedit_back_draining: bool) {
+    nav: osk::OskInput, input_draining: bool, preedit_back_draining: bool) {
     let ctx = ui.ctx();
     let Some(mut view) = prepared(bp, ctx) else { return; };
     if !ui.is_enabled() || !ui.is_visible() || scope(bp, f, ctx) != Some(view.scope) {
@@ -510,11 +789,15 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     }
     // Cancel beats simultaneous confirmation, even before the OSK paints.
     // ROOT may already have consumed this exact preedit Back.
-    if !preedit_back_draining && (nav.back || ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
+    if !input_draining && !preedit_back_draining && (nav.back || ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
         consume_back(bp, ctx);
         return;
     }
     let Some(mut draft) = view.draft.take() else { return; };
+    if draft.swap.is_some() {
+        draw_swap_editor(bp, ui, f, view, draft, nav, input_draining || preedit_back_draining);
+        return;
+    }
 
     let keyboard = draft.keyboard.clone();
     let mut state = keyboard.lock().unwrap_or_else(|e| e.into_inner());
@@ -530,9 +813,15 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     state.configure_private_field_pinyin(true, i18n::language() == i18n::Lang::SimplifiedChinese);
     state.sync_target(field_id(draft.slot), &draft.text);
     let prior_cursor = (state.caret, state.selected_all);
-    let can_input = !preedit_back_draining && view.pass.frame > draft.opened_frame
+    let can_input = !input_draining && !preedit_back_draining && view.pass.frame > draft.opened_frame
         && draft.preedit_back_frame != Some(view.pass.frame)
         && !ctx.will_discard() && ctx.current_pass_index() == 0;
+    // The root neutral/drain receipt gates both physical text and raw OSK
+    // contacts. A default controller-nav struct alone is not this boundary.
+    if input_draining {
+        state.reserve_physical_draft_frame(ctx);
+        state.discard_presses();
+    }
     // Local composition without external clipboard or chat assets.
     if can_input {
         edit_physical_draft(&mut state, &mut draft.text, ctx,
@@ -553,8 +842,9 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     let keyboard = osk::painted_keyboard_rect(ctx).map_or(keyboard, |painted| keyboard.union(painted));
     if can_input && actions.iter().any(|a| matches!(a, osk::OverlayAction::Hide | osk::OverlayAction::Escape)) {
         drop(state);
+        view.changed = false;
         write(ctx, view);
-        restore(bp, ctx, draft.slot);
+        restore(bp, ctx, &draft);
         return;
     }
     let mut submit = false;
@@ -578,9 +868,18 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     }
     let (caret, selected_all) = (state.caret, state.selected_all);
     drop(state);
-    if let Some(card) = draft_card_rect(screen, keyboard, top, f.s) {
-        let _ = paint_draft_card(surface.painter(), &f.t, f.now, f.s, card,
-            &option_label(draft.slot), &draft.text, caret, selected_all);
+    let preview = draft_card_rect(screen, keyboard, top, f.s).and_then(|card|
+        paint_draft_card(surface.painter(), &f.t, f.now, f.s, card,
+            &option_label(draft.slot), &draft.text, caret, selected_all));
+    if submit && !visible_save_request(submit, preview) {
+        // A later resize may restore the preview, but not this old Save
+        // gesture. Keep the draft and require a newly armed physical edge.
+        let mut state = keyboard.lock().unwrap_or_else(|e| e.into_inner());
+        state.cancel_confirm();
+        state.discard_presses();
+        drop(state);
+        draft.failed = true;
+        submit = false;
     }
     if submit {
         // Recheck the actual live owner and pass after the local edit. The
@@ -593,8 +892,9 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
         match save_draft(&view, &draft) {
             Ok(()) => {
                 view.current = prefs::snapshot(view.scope.owner);
+                view.changed = false;
                 write(ctx, view);
-                restore(bp, ctx, draft.slot);
+                restore(bp, ctx, &draft);
                 return;
             }
             Err(_) => { draft.failed = true; }
@@ -769,6 +1069,94 @@ mod tests {
     }
 
     #[test]
+    fn w52_quick_chat_submit_before_delete_or_candidate_never_saves_old_draft() {
+        use osk::OverlayAction::{Char, ForwardDelete, SelectAll, Submit, CaretLeft, Paste};
+        let ctx = egui::Context::default();
+        for actions in [vec![Submit, SelectAll, ForwardDelete],
+            vec![SelectAll, Submit, ForwardDelete], vec![SelectAll, ForwardDelete, Submit]]
+        {
+            let mut state = osk::OskState::local_draft();
+            let mut text = "\u{5408}\u{6210}".to_owned();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                state.sync_target(field_id(7), &text);
+                assert!(!apply_draft_actions(&mut state, &mut text, ui.ctx(), actions.clone()));
+                assert!(text.is_empty(), "the actual last numbered slot is cleared locally");
+            });
+            out.textures_delta.clear();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(!apply_draft_actions(&mut state,&mut text,ui.ctx(),vec![Submit, Char('\u{5b57}')]));
+                assert_eq!(text, "\u{5b57}");
+                assert!(!apply_draft_actions(&mut state,&mut text,ui.ctx(),vec![Submit, CaretLeft]));
+                assert!(!apply_draft_actions(&mut state,&mut text,ui.ctx(),vec![Submit, Paste]));
+                assert!(!apply_draft_actions(&mut state,&mut text,ui.ctx(),vec![Submit, Submit]));
+            });
+            out.textures_delta.clear();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(apply_draft_actions(&mut state,&mut text,ui.ctx(),vec![Submit]));
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_quick_chat_cancel_restore_keeps_numbered_slot_and_original_rows_scroll() {
+        let scope=Scope { owner:7, epoch:3, visit:8, viewport:egui::ViewportId::ROOT };
+        let pass=|frame| Pass { frame, pass:frame };
+        let mut before=prefs::synthetic_snapshot(7,1,"synthetic");
+        before.slots[6]="synthetic seventh".into();
+        before.slots[7]="synthetic eighth".into();
+        let mut reordered=before.clone();
+        reordered.slots.swap(6,7);
+        let mut view=refresh_visit(scope,pass(1),Some(before.clone()),None);
+        view.draft=Some(Draft { slot:7,return_scroll:(321.0,328.0),before:before.clone(),
+            text:String::new(), keyboard:Arc::new(Mutex::new(osk::OskState::local_draft())),
+            opened_frame:1,preedit_back_frame:None,failed:false,swap:None });
+        let view=refresh_visit(scope,pass(2),Some(reordered.clone()),Some(view));
+        assert!(view.changed);
+        let mut view=refresh_visit(scope,pass(3),None,Some(view));
+        assert_eq!(view.draft.as_ref().unwrap().text,"");
+        assert!(save_draft(&view,view.draft.as_ref().unwrap()).is_err());
+        let cancelled=view.draft.take().unwrap();
+        let mut scroll=crate::bigpicture::focus::Scroller::default();
+        (scroll.pos,scroll.target)=(20.0,40.0);
+        restore_rows(&mut scroll,cancelled.return_scroll);
+        assert_eq!((scroll.pos,scroll.target),(321.0,328.0));
+        assert_eq!(field_id(cancelled.slot),field_id(7));
+        restore_rows(&mut scroll,(f32::NAN,0.0));
+        assert_eq!((scroll.pos,scroll.target),(321.0,328.0));
+        let next=refresh_visit(scope,pass(4),Some(reordered.clone()),Some(view));
+        assert!(!next.changed && next.draft.is_none());
+        assert_eq!(next.current.as_ref(),Some(&reordered));
+        assert_ne!(next.current.as_ref(),Some(&before));
+    }
+
+    #[test]
+    fn w52_quick_chat_compact_150_percent_requires_actual_visible_draft_before_save() {
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(760.0,480.0));
+        let scale=1.5*1.42;
+        for top in [true,false] {
+            let fully_occupied=screen;
+            assert!(draft_card_rect(screen,fully_occupied,top,scale).is_none());
+            assert!(!visible_save_request(true,None));
+            let panel=if top { Rect::from_min_max(screen.min,pos2(screen.right(),350.0)) }
+                else { Rect::from_min_max(pos2(screen.left(),130.0),screen.max) };
+            let card=draft_card_rect(screen,panel,top,scale).unwrap();
+            assert!(!card.intersect(panel).is_positive());
+            let ctx=egui::Context::default();
+            let mut out=ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() }, |ui| {
+                let synthetic="\u{5408}\u{6210}".repeat(120);
+                let content=paint_draft_card(ui.painter(),&Theme::default(),1.0,scale,card,
+                    "Option 8",&synthetic,synthetic.chars().count(),false);
+                assert!(visible_save_request(true,content));
+                assert!(!visible_save_request(false,content));
+                let layout=content.unwrap();
+                assert!(card.contains_rect(layout.field) && !layout.field.intersect(panel).is_positive());
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn w52_quick_chat_rejected_mixed_script_edit_keeps_caret_and_selection() {
         use osk::OverlayAction::{Char, Submit};
         let ctx = egui::Context::default();
@@ -906,6 +1294,8 @@ mod tests {
                     assert!(screen.contains_rect(card) && !card.intersect(occupied).is_positive());
                     let layout = paint_draft_card(surface.painter(), &theme, now, scale,
                         card, "Synthetic option 8", &value, state.caret, true).expect("both ink regions");
+                    assert!(visible_save_request(true,Some(layout)),
+                        "a real settled candidate/preview still allows a fresh explicit Save");
                     assert!(!layout.stacked);
                     if top {
                         assert!(!body.contains_rect(layout.field), "reproduces former body-clipped preview");
@@ -967,9 +1357,9 @@ mod tests {
         for edit in ["synthetic rename \u{5408}\u{5c3e}", ""] {
             let mut view = refresh_visit(scope, pass(1), Some(before.clone()), None);
             view.draft = Some(Draft {
-                slot: 7, before: before.clone(), text: edit.to_owned(),
+                slot: 7, return_scroll: (235.0, 241.0), before: before.clone(), text: edit.to_owned(),
                 keyboard: Arc::new(Mutex::new(osk::OskState::local_draft())), opened_frame: 0,
-                preedit_back_frame: None, failed: false,
+                preedit_back_frame: None, failed: false, swap: None,
             });
             assert_eq!(save_draft(&view, view.draft.as_ref().unwrap()).unwrap_err().kind(),
                 std::io::ErrorKind::PermissionDenied, "the test preference writer fails without disk I/O");
@@ -994,10 +1384,89 @@ mod tests {
             assert_eq!(view.draft.take().unwrap().text, edit);
             let view = refresh_visit(scope, pass(5), Some(next.clone()), Some(view));
             assert!(view.draft.is_none());
+            assert!(!view.changed, "a discarded before-image cannot leave an active conflict");
             assert_eq!(view.current.as_ref().unwrap().slots[7], "synthetic newer");
         }
     }
 
+    #[test]
+    fn w52_fixed_quick_chat_swap_preserves_numbered_identity_and_cancel() {
+        let mut before=prefs::synthetic_snapshot(7,1,"same");
+        before.slots[0]=String::new();
+        before.slots[7]="\u{5408}\u{5c3e}".repeat(128);
+        let mut edit=SwapEdit::default();
+        edit.choose(7);
+        assert!(edit.desired(&before).is_none());
+        edit.choose(0);
+        let changed=edit.desired(&before).unwrap();
+        assert_eq!(changed.slots[0],before.slots[7]);
+        assert_eq!(changed.slots[7],"");
+        assert_eq!(&changed.slots[1..7],&before.slots[1..7]);
+        assert_ne!(field_id(0),field_id(7));
+        edit.choose(0);
+        assert!(edit.desired(&before).is_none());
+        assert_eq!(before.slots[0],"");
+        edit.choose(7);
+        edit.choose(1);
+        edit.choose(2);
+        assert_eq!(edit.desired(&before).as_ref(),Some(&before));
+        edit.choose(1);
+        assert!(edit.desired(&before).is_none());
+    }
+
+    #[test]
+    fn w52_fixed_quick_chat_swap_touch_and_controller_require_fresh_visible_gesture() {
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(640.0,360.0));
+        let (_,cells)=swap_rects(screen,1.42*1.5).unwrap();
+        let mut edit=SwapEdit::default();
+        let nav=osk::OskInput{confirm:true,..Default::default()};
+        let none=(false,false,false,None);
+        assert_eq!(edit.input(1,cells,false,false,nav,none),None);
+        assert_eq!(edit.input(2,cells,true,true,nav,none),Some(0));
+        edit.choose(0);
+        let right=osk::OskInput{dir:Some(crate::bigpicture::focus::Dir::Right),confirm:true,..Default::default()};
+        assert_eq!(edit.input(3,cells,true,true,right,none),None);
+        assert_eq!(edit.input(4,cells,true,true,nav,none),Some(1));
+        edit.choose(1);
+        assert_eq!(edit.pair(),Some((0,1)));
+        let quiet=osk::OskInput::default();
+        let a=Some(cells[8].center());
+        assert_eq!(edit.input(5,cells,true,true,quiet,(true,false,true,a)),None);
+        let (_,moved)=swap_rects(screen.translate(vec2(8.0,0.0)),1.42*1.5).unwrap();
+        assert_eq!(edit.input(6,moved,true,true,quiet,(false,true,false,a)),None);
+        let b=Some(moved[9].center());
+        assert_eq!(edit.input(7,moved,true,true,quiet,(true,false,true,b)),None);
+        assert_eq!(edit.input(8,moved,true,true,quiet,(false,true,false,b)),Some(9));
+        assert_eq!(edit.input(8,moved,true,true,nav,none),None);
+        let disabled=Some(moved[8].center());
+        assert_eq!(edit.input(9,moved,true,false,quiet,(true,false,true,disabled)),None);
+        assert_eq!(edit.input(10,moved,true,true,quiet,(false,true,false,disabled)),None);
+        assert!(swap_rects(Rect::from_min_size(pos2(0.0,0.0),vec2(60.0,45.0)),2.0).is_none());
+    }
+
+    #[test]
+    fn w52_fixed_quick_chat_swap_same_snapshot_only() {
+        let scope=Scope{owner:7,epoch:3,visit:8,viewport:egui::ViewportId::ROOT};
+        let mut before=prefs::synthetic_snapshot(7,1,"original");
+        before.slots[7]="last".into();
+        let mut edit=SwapEdit::default();
+        edit.choose(0); edit.choose(7);
+        let draft=Draft{slot:0,return_scroll:(320.0,340.0),before:before.clone(),text:before.slots[0].clone(),
+            keyboard:Arc::new(Mutex::new(osk::OskState::local_draft())),opened_frame:0,
+            preedit_back_frame:None,failed:false,swap:Some(edit.clone())};
+        let mut visit=refresh_visit(scope,Pass{frame:1,pass:1},Some(before.clone()),None);
+        assert_eq!(save_swap(&visit,&draft,&edit).unwrap_err().kind(),std::io::ErrorKind::PermissionDenied);
+        visit.current=None;
+        assert_eq!(save_swap(&visit,&draft,&edit).unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+        visit.current=Some(prefs::synthetic_snapshot(7,2,"newer"));
+        assert_eq!(save_swap(&visit,&draft,&edit).unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+        visit.current=Some(before);
+        visit.changed=true;
+        assert_eq!(save_swap(&visit,&draft,&edit).unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+        let mut scroll=crate::bigpicture::focus::Scroller::default();
+        restore_rows(&mut scroll,draft.return_scroll);
+        assert_eq!((scroll.pos,scroll.target),(320.0,340.0));
+    }
     #[test]
     fn quick_chat_pass_continuity_does_not_revive_reopened_drafts() {
         let a = Pass { frame: 10, pass: 13 };
