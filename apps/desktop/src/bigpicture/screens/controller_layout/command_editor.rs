@@ -437,8 +437,28 @@ impl Draft {
 mod tests {
     use super::*;
     #[test]
+    fn m26h_set_preview_types_known_key_mouse_and_wheel_without_executing_opaque_commands() {
+        let raw = r#""controller_mappings" {
+            "group" { "id" "1" "inputs" { "button_a" { "activators" { "Full_Press" { "bindings" {
+                "binding" "key_press SPACE" "binding" "mouse_button RIGHT"
+                "binding" "mouse_button WHEEL_DOWN" "binding" "unknown_example OPAQUE"
+            } } } } } }
+            "preset" { "name" "Walk" "group_source_bindings" { "1" "button_diamond active" } }
+        }"#;
+        let (_, sets) = client::parse_vdf_summary(raw);
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].bindings.len(), 1);
+        let (source, input, labels) = &sets[0].bindings[0];
+        assert_eq!((source.as_str(), input.as_str()), ("button_diamond", "button_a"));
+        assert_eq!(labels, &[
+            client::Output::Key(0x20).display_label(), client::Output::MouseButton(2).display_label(),
+            client::Output::Wheel(-1).display_label(), "Unknown (unknown_example OPAQUE)".to_owned(),
+        ]);
+    }
+
+    #[test]
     fn m26h_memory_layout_keys_mouse_and_axis_follow_the_selected_set_and_explicit_clear() {
-        use super::super::super::Preview;
+        use super::super::Preview;
         use client::{Control, LayoutDocument, Output};
         let mut live = LayoutDocument::parse(r#""controller_mappings" {
             "actions" { "Walk" { "title" "Walking" } "Drive" { "title" "Driving" } }

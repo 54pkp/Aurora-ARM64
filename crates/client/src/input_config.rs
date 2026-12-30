@@ -1711,9 +1711,13 @@ fn game_actions_in(input: &vdf::Obj) -> Vec<String> {
                     action.to_owned()
                 },
                 Some("unassigned") if words.next().is_none() => "Unassigned".to_owned(),
-                // Keep a distinct opaque command in the projection; the raw
-                // document remains untouched, and this is not an executable.
-                Some(_) => format!("Unknown ({command})"),
+                // Ordinary bindings share the same typed labels as the legacy
+                // projection. Parsing a caption here never dispatches an input.
+                Some(_) => match Output::parse(command) {
+                    Some(output @ (Output::Key(_) | Output::MouseButton(_) | Output::Wheel(_)
+                        | Output::MouseMove | Output::Pad(_))) => output.display_label(),
+                    _ => format!("Unknown ({command})"),
+                },
                 None => continue,
             };
             if !out.contains(&name) { out.push(name); }
