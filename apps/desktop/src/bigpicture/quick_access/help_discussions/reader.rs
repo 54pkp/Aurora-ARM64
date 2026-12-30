@@ -1202,7 +1202,7 @@ mod tests {
                     end_y = rows.y;
                     focused = rows.focus.focused().map(|(rect, _)| rect);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 (result, end_y, focused)
             };
             let (first, extent, _) = frame(&mut view, 0.0, false, false, vec![]);

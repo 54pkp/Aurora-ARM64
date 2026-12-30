@@ -1296,7 +1296,7 @@ mod tests {
                 assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
                     if t.galley.text() == value.as_str() && slot.expand(0.5).contains_rect(t.visual_bounding_rect()))));
             }
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 
