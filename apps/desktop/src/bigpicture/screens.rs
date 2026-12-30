@@ -10215,6 +10215,18 @@ fn detail_exit_closing(state: &client::State, id: AppId) -> bool {
     state.game_exit_status(id) == client::GameExitStatus::Closing
 }
 
+// The detail overlay can outlive its playing instance for a frame. In
+// that state there is no current game menu; use the actual library action.
+fn detail_game_button(
+    in_game: bool, playing: Option<AppId>, id: AppId, action: MainAction,
+) -> GameButton {
+    game_button(in_game && playing.is_some(), playing, id, action)
+}
+
+fn detail_exit_has_problem(status: client::GameExitStatus) -> bool {
+    matches!(status, client::GameExitStatus::Failed | client::GameExitStatus::Rejected)
+}
+
 fn detail_running_face(
     current: Option<AppId>, id: AppId, target: GameButton, closing: Option<&str>,
 ) -> Option<super::steam_ui::detail::PrimaryCtaKind> {
@@ -10245,6 +10257,22 @@ fn w52_detail_only_the_closing_instance_retires_resume_and_stop() {
     assert_eq!(detail_running_face(None, app, GameButton::Normal, Some(closing)), None);
     assert_eq!(detail_running_face(Some(app), 43, GameButton::CurrentGameMenu, Some(closing)),
         Some(C::CurrentGameMenu));
+}
+
+#[test]
+fn w52_detail_live_instance_owns_overlay_destinations() {
+    use client::GameExitStatus::*;
+    let app = 42;
+    assert_eq!(detail_game_button(true, Some(app), app, MainAction::Play), GameButton::Resume);
+    assert_eq!(detail_game_button(true, Some(43), app, MainAction::Play), GameButton::CurrentGameMenu);
+    // Even if the UI overlay is still visible, a lost/ended instance
+    // cannot route the new Play or Verify face to a dead game's menu.
+    assert_eq!(detail_game_button(true, None, app, MainAction::Play), GameButton::Normal);
+    assert_eq!(detail_game_button(true, None, app, MainAction::IntegrityVerification), GameButton::Normal);
+    assert_eq!(detail_game_button(false, Some(app), app, MainAction::Play), GameButton::Normal);
+    for status in [Available, Unavailable, Closing, Rejected, Failed] {
+        assert_eq!(detail_exit_has_problem(status), matches!(status, Rejected | Failed));
+    }
 }
 
 pub(crate) fn build_game_detail_model(
@@ -10288,10 +10316,23 @@ pub(crate) fn build_game_detail_model(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut collections = collections;
 
+    let exit_status = f.app.state.game_exit_status(id);
+    let exit_problem = (!soundtrack && detail_exit_has_problem(exit_status)).then(|| {
+        crate::overlay::GameStopReview::status_text(&f.app.state, id, false).to_owned()
+    });
     let primary_cta = if soundtrack {
         PrimaryCtaKind::SoundtrackBrowse {
             downloaded: soundtrack_copy.is_some(),
         }
+    } else if let Some(face) = (exit_status == client::GameExitStatus::Closing).then(|| {
+        // This ongoing instance readback does not depend on the local copy
+        // remaining selected or mounted while the game is closing.
+        let label = crate::overlay::GameStopReview::status_text_in(
+            ui.ctx(), &f.app.state, id, None, f.app.qam_identity_epochs(), true,
+        );
+        detail_running_face(f.app.state.playing, id, GameButton::Normal, Some(label))
+    }).flatten() {
+        face
     } else if detail_copy_unavailable(bp, id, installed.as_ref()) {
         PrimaryCtaKind::Status { label: t!("Unavailable").into(), icon: icons::INFO }
     } else {
@@ -10300,7 +10341,7 @@ pub(crate) fn build_game_detail_model(
         })
         .unwrap_or(MainAction::StorePage);
         let action = reconcile_detail_download_action(action, &f.app.state, id, installed.as_ref());
-        let target = game_button(bp.in_game(), f.app.state.playing, id, action);
+        let target = detail_game_button(bp.in_game(), f.app.state.playing, id, action);
         let preparation = f.app.launch_progress.for_app(id);
         let preparing = client::STANDALONE_ARM
             && action == MainAction::Preparing
@@ -10316,12 +10357,7 @@ pub(crate) fn build_game_detail_model(
                 preparation == crate::launch_popup::Preparation::Steam,
             )
         };
-        let closing = detail_exit_closing(&f.app.state, id).then(|| {
-            crate::overlay::GameStopReview::status_text_in(
-                ui.ctx(), &f.app.state, id, None, f.app.qam_identity_epochs(), true,
-            )
-        });
-        if let Some(face) = detail_running_face(f.app.state.playing, id, target, closing) {
+        if let Some(face) = detail_running_face(f.app.state.playing, id, target, None) {
             face
         } else {
             match action {
@@ -10568,6 +10604,7 @@ pub(crate) fn build_game_detail_model(
         favorite,
         active_tab: bp.steam_detail_tab,
         primary_cta,
+        exit_problem,
         cloud_status,
         cloud_syncing,
         cloud_requires_attention,
@@ -10660,7 +10697,7 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let native_job: Option<()> = None;
     let state = &f.app.state;
-    let target = game_button(bp.in_game(), state.playing, id, action);
+    let target = detail_game_button(bp.in_game(), state.playing, id, action);
     let preparing = client::STANDALONE_ARM && action == MainAction::Preparing && target == GameButton::Normal;
     let cancel_scope = detail_cancel_scope(state, copy.as_ref(),
         preparing && f.app.launch_progress.for_app(id) == crate::launch_popup::Preparation::Local && !f.app.demo)
@@ -10677,7 +10714,8 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
     };
     let licensed = detail_catalog_license(state, id);
     let owner = super::identity::viewer(state);
-    let closing = !soundtrack && detail_exit_closing(state, id);
+    let exit_status = (!soundtrack).then(|| state.game_exit_status(id));
+    let closing = exit_status == Some(client::GameExitStatus::Closing);
     let allowed = !closing && !detail_copy_unavailable(bp, id, copy.as_ref())
         && (soundtrack || shared_job || cancel || target != GameButton::Normal
             || (!preparing && match action {
@@ -10708,7 +10746,8 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
         (copy.as_ref().map(|g| (&g.install_dir, &g.library, g.last_updated,
             std::mem::discriminant(&g.state))), client::family::state_fingerprint(state),
             licensed, soundtrack, std::mem::discriminant(&action), action_flags,
-            std::mem::discriminant(&target), cancel, shared_job, closing),
+            std::mem::discriminant(&target), cancel, shared_job,
+            exit_status.as_ref().map(std::mem::discriminant)),
         (download, worker, native_job, state.download_queue.contains(&id),
             cancel_scope.map(client::LaunchScope::turn_key),
             detail_operation_receipt(action,pending_worker,integrity)),
@@ -10962,7 +11001,7 @@ fn dispatch_game_detail_action(
             })
             .unwrap_or(MainAction::StorePage);
             let main_act = reconcile_detail_download_action(main_act, &f.app.state, id, installed.as_ref());
-            let target = game_button(bp.in_game(), f.app.state.playing, id, main_act);
+            let target = detail_game_button(bp.in_game(), f.app.state.playing, id, main_act);
             if target==GameButton::Normal && matches!(main_act,MainAction::Play|MainAction::Install|MainAction::Update)
                 && !detail_catalog_license(&f.app.state,id){
                 f.actions.push(Action::Toast(t!("License unavailable").into()));return;
@@ -10977,7 +11016,11 @@ fn dispatch_game_detail_action(
             let preparing = client::STANDALONE_ARM
                 && main_act == MainAction::Preparing
                 && target == GameButton::Normal;
-            if shared_job {
+            if target == GameButton::Resume {
+                bp.leave(ui.ctx());
+            } else if target == GameButton::CurrentGameMenu {
+                bp.open_menu(f.now);
+            } else if shared_job {
                 open_detail_downloads(bp, ui, f, id, installed.as_ref());
             } else if preparing {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -10987,10 +11030,6 @@ fn dispatch_game_detail_action(
                 {
                     crate::launch_popup::send_detail_cancel(f.app, original, f.now);
                 }
-            } else if target == GameButton::Resume {
-                bp.leave(ui.ctx());
-            } else if target == GameButton::CurrentGameMenu {
-                bp.open_menu(f.now);
             } else if main_act == MainAction::ViewPendingDownloads {
                 // This is the general Downloads destination, not a claim on
                 // any copy's hero row, pause, resume, cancel, or install.
