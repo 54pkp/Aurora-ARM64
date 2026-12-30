@@ -2,7 +2,10 @@
 //! reactions/mentions/invites, member sidebar, and group management dialogs.
 //! Reused across Community, the undocked Friends & Chat window, and the overlay.
 
-use super::chat_image_picker::{ImagePicker, PickerOutcome};
+use super::chat_image_picker::{
+    AttachmentSurface, ImagePicker, PickerOutcome, image_draft, observe_attachment_surface,
+    replace_image_draft,
+};
 use super::community::{AttachmentChoice, AttachmentReview, Sender, attachment_menu_choice, attachment_offline_reason, attachment_review, chat_message_continuation, chat_message_group, format_time, game_invite_card};
 use client::{ChatAttachment, ChatRecipient, Command, State};
 use egui::{Align, Align2, Color32, CornerRadius, Key, Layout, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -116,6 +119,7 @@ struct GroupAttachments {
     frame: Option<u64>,
     generation: u64,
     stage: Option<AttachmentStage>,
+    menu_frame: Option<u64>,
 }
 
 impl GroupAttachments {
@@ -123,6 +127,7 @@ impl GroupAttachments {
         let continuous = self.frame.is_some_and(|old| old == frame || old.checked_add(1) == Some(frame));
         if !continuous || self.visit.map(|visit| visit.scope) != scope || scope.is_none() {
             self.stage = None;
+            self.menu_frame = None;
             self.visit = None;
             if let Some(scope) = scope && let Some(generation) = self.generation.checked_add(1) {
                 self.generation = generation;
@@ -166,8 +171,8 @@ impl GroupAttachments {
         None
     }
 
-    /// Own the menu, picker and review within this group view. No global temp
-    /// attachment survives a target/visit change, and text drafts are separate.
+    /// Own the picker and confirmation within this visit; only a local image
+    /// path may survive separately, with no authority to send on return.
     fn show(&mut self, ui: &mut Ui, t: &Theme, scope: Option<AttachmentScope>, offline: Option<&'static str>, in_overlay: bool) -> Option<ChatAttachment> {
         let frame = ui.ctx().cumulative_frame_nr();
         let Some(visit) = self.visit.filter(|v| Some(v.scope) == scope && self.current(*v, frame)) else {
@@ -177,6 +182,8 @@ impl GroupAttachments {
             return None;
         };
         let id = ui.scope_id().with(("group-attachment", visit));
+        let recipient = ChatRecipient::Group { group_id: visit.scope.group, chat_id: visit.scope.room };
+        let (owner, login) = (visit.scope.owner, visit.scope.login);
         if self.opened() {
             ui.add_enabled_ui(false, |ui| w::icon_button(ui, t, icons::PAPERCLIP, t!("Attachments"), false, 0));
         }
@@ -185,7 +192,9 @@ impl GroupAttachments {
             match picker.draw(ui, t, id.with("picker")) {
                 PickerOutcome::Pending(picker) => self.stage = Some(AttachmentStage::Picker(picker)),
                 PickerOutcome::Picked(path) => {
-                    self.stage_preview(visit, frame, ChatAttachment::Image(path));
+                    if self.stage_preview(visit, frame, ChatAttachment::Image(path.clone())) {
+                        replace_image_draft(ui.ctx(), owner, login, recipient, Some(path));
+                    }
                     ui.ctx().request_repaint();
                 }
                 PickerOutcome::Canceled => {}
@@ -194,19 +203,30 @@ impl GroupAttachments {
         }
         if let Some(AttachmentStage::Preview { attachment, selected_frame }) = &self.stage {
             let enabled = offline.is_none() && frame > *selected_frame;
-            let review = attachment_review(ui, t, id.with("preview"), attachment, enabled, offline);
+            let review = attachment_review(ui, t, id.with(("preview", *selected_frame)), attachment, enabled, offline);
+            if review != AttachmentReview::Keep && matches!(attachment, ChatAttachment::Image(_)) {
+                replace_image_draft(ui.ctx(), owner, login, recipient, None);
+            }
             return self.confirm(visit, frame, enabled, review == AttachmentReview::Submit, review == AttachmentReview::Cancel);
         }
-        match attachment_menu_choice(ui, t, in_overlay) {
-            Some(AttachmentChoice::Picker) => {
-                self.stage = Some(AttachmentStage::Picker(ImagePicker::new()));
-                ui.ctx().request_repaint();
+        let pending_image = image_draft(ui.ctx(), owner, login, recipient);
+        if let Some(choice) = attachment_menu_choice(ui, t, in_overlay, pending_image) {
+            self.menu_frame = Some(frame);
+            match choice {
+                AttachmentChoice::Picker => self.stage = Some(AttachmentStage::Picker(ImagePicker::new())),
+                AttachmentChoice::Preview(attachment) => {
+                    let path = match &attachment {
+                        ChatAttachment::Image(path) => Some(path.clone()),
+                        _ => None,
+                    };
+                    if self.stage_preview(visit, frame, attachment) && let Some(path) = path {
+                        replace_image_draft(ui.ctx(), owner, login, recipient, Some(path));
+                    }
+                }
+                AttachmentChoice::RemoveDraft => replace_image_draft(ui.ctx(), owner, login, recipient, None),
+                AttachmentChoice::Canceled => {}
             }
-            Some(AttachmentChoice::Preview(attachment)) => {
-                self.stage_preview(visit, frame, attachment);
-                ui.ctx().request_repaint();
-            }
-            None => {}
+            ui.ctx().request_repaint();
         }
         None
     }
@@ -617,6 +637,9 @@ pub fn group_view(
     ui_state.bind_view(state);
     ui_state.retire_notice();
     let frame = ui.ctx().cumulative_frame_nr();
+    if !observe_attachment_surface(ui.ctx(), AttachmentSurface::Group) {
+        ui_state.attachments.observe(None, frame);
+    }
     let Some(g) = current_group(state, group_id).cloned() else {
         ui_state.observe_history_view(state, None, frame);
         ui_state.attachments.observe(None, frame);
@@ -971,7 +994,8 @@ fn message_feed(
                             recipient: ChatRecipient::Group { group_id: g.id, chat_id }, attachment,
                         });
                     }
-                    let text_enabled = !attachment_was_open && !attachments.opened();
+                    let text_enabled = !attachment_was_open && !attachments.opened()
+                        && attachments.menu_frame != Some(frame);
                     let clicked = ui.add_enabled_ui(text_enabled, |ui| {
                         w::icon_button(ui, t, icons::SEND, t!("Send"), false, 0).clicked()
                     }).inner;

@@ -1,11 +1,104 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use client::ChatRecipient;
 use egui::{Align, Id, Key, Layout, Ui, vec2};
 use i18n::t;
 use ui::{Theme, icons, widgets as w};
 
 pub(super) const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
+
+const MAX_IMAGE_DRAFTS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ImageDraftKey {
+    recipient: ChatRecipient,
+    viewport: egui::ViewportId,
+}
+
+/// UI-memory only. No old picker, proof, send edge, bytes or outgoing
+/// attachment survives here; a fresh confirmation must be staged on return.
+#[derive(Clone, Default)]
+pub(super) struct ImageDrafts {
+    account: (u64, u64),
+    entries: std::collections::VecDeque<(ImageDraftKey, PathBuf)>,
+}
+
+impl ImageDrafts {
+    fn access(&mut self, owner: u64, login: u64) -> bool {
+        if self.account != (owner, login) {
+            self.entries.clear();
+            self.account = (owner, login);
+        }
+        owner != 0 && login != 0
+    }
+
+    fn replace(&mut self, key: ImageDraftKey, path: Option<PathBuf>) {
+        self.entries.retain(|(entry, _)| *entry != key);
+        if let Some(path) = path {
+            if self.entries.len() >= MAX_IMAGE_DRAFTS {
+                self.entries.pop_front();
+            }
+            self.entries.push_back((key, path));
+        }
+    }
+
+    fn get(&self, key: ImageDraftKey) -> Option<PathBuf> {
+        self.entries.iter().find(|(entry, _)| *entry == key).map(|(_, path)| path.clone())
+    }
+}
+
+fn image_drafts_id() -> Id {
+    Id::unique("chat-local-image-drafts")
+}
+
+pub(super) fn image_draft(ctx: &egui::Context, owner: u64, login: u64, recipient: ChatRecipient) -> Option<PathBuf> {
+    let key = ImageDraftKey { recipient, viewport: ctx.viewport_id() };
+    ctx.data_mut(|data| {
+        let drafts = data.get_temp_mut_or_default::<ImageDrafts>(image_drafts_id());
+        if !drafts.access(owner, login) { return None; }
+        drafts.get(key)
+    })
+}
+
+pub(super) fn replace_image_draft(ctx: &egui::Context, owner: u64, login: u64,
+    recipient: ChatRecipient, path: Option<PathBuf>,
+) {
+    let key = ImageDraftKey { recipient, viewport: ctx.viewport_id() };
+    ctx.data_mut(|data| {
+        let drafts = data.get_temp_mut_or_default::<ImageDrafts>(image_drafts_id());
+        if drafts.access(owner, login) { drafts.replace(key, path); }
+    });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AttachmentSurface {
+    Direct(Id),
+    Group,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct AttachmentPaint(AttachmentSurface, u64);
+
+/// A direct composer may be replaced by a room (or another peer) without a
+/// frame number gap. Retire the old modal separately from its local draft.
+pub(super) fn observe_attachment_surface(ctx: &egui::Context, surface: AttachmentSurface) -> bool {
+    let key = Id::unique(("chat-attachment-surface", ctx.viewport_id()));
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|data| {
+        let previous = data.get_temp::<AttachmentPaint>(key);
+        let continuous = previous.is_some_and(|AttachmentPaint(old, seen)| {
+            old == surface && (seen == frame || seen.checked_add(1) == Some(frame))
+        });
+        if !continuous && let Some(AttachmentPaint(AttachmentSurface::Direct(id), _)) = previous {
+            data.remove::<ImagePicker>(id.with("image-picker"));
+            data.remove::<client::ChatAttachment>(id);
+            data.remove::<u64>(id.with("selected-frame"));
+        }
+        data.insert_temp(key, AttachmentPaint(surface, frame));
+        continuous
+    })
+}
 
 #[derive(Clone, Default)]
 pub(super) struct ImagePicker {
@@ -27,9 +120,17 @@ enum PickerTarget {
 }
 
 impl PickerIntent {
-    fn resolve(self, is_file: impl Fn(&Path) -> bool) -> PickerTarget {
+    fn resolve(self, is_file: impl Fn(&Path) -> bool, is_dir: impl Fn(&Path) -> bool) -> PickerTarget {
         match self {
-            Self::Address(path) if is_image(&path) && is_file(&path) => PickerTarget::Image(path),
+            Self::Address(path) if is_image(&path) => {
+                if is_file(&path) {
+                    PickerTarget::Image(path)
+                } else if is_dir(&path) {
+                    PickerTarget::Folder(path)
+                } else {
+                    PickerTarget::StaleFile
+                }
+            }
             Self::Row { is_file: true, path } if is_image(&path) && is_file(&path) => {
                 PickerTarget::Image(path)
             }
@@ -214,7 +315,7 @@ impl ImagePicker {
         let target = match picker_intent(cancel, dismissed, destination, row) {
             Err(()) => return PickerOutcome::Canceled,
             Ok(None) => return PickerOutcome::Pending(self),
-            Ok(Some(intent)) => intent.resolve(Path::is_file),
+            Ok(Some(intent)) => intent.resolve(Path::is_file, Path::is_dir),
         };
         match target {
             PickerTarget::Image(path) => PickerOutcome::Picked(path),
@@ -226,7 +327,9 @@ impl ImagePicker {
             PickerTarget::StaleFile => {
                 // The directory snapshot is not a current claim that a file
                 // still exists. Refresh the rows without staging an attachment.
+                let retry_address = self.address.clone();
                 self.open(self.directory.clone());
+                self.address = retry_address;
                 if self.error.is_none() {
                     self.error = Some(t!("Image is no longer available").to_string());
                 }
@@ -248,6 +351,60 @@ fn is_image(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_drafts_are_exact_bounded_and_clear_on_account_generation() {
+        let mut drafts = ImageDrafts::default();
+        let key = |recipient| ImageDraftKey { recipient, viewport: egui::ViewportId::ROOT };
+        let a = key(ChatRecipient::Friend(2));
+        let room = key(ChatRecipient::Group { group_id: 7, chat_id: 2 });
+        let other_view = ImageDraftKey { viewport: egui::ViewportId::from_hash_of("detached"), ..a };
+        let p = PathBuf::from("synthetic.png");
+
+        assert!(drafts.access(1, 4));
+        drafts.replace(a, Some(p.clone()));
+        assert_eq!(drafts.get(a), Some(p.clone()));
+        assert!(drafts.get(room).is_none());
+        assert!(drafts.get(other_view).is_none());
+        drafts.replace(room, Some(PathBuf::from("room.png")));
+        drafts.replace(room, None);
+        assert_eq!(drafts.get(a), Some(p.clone()));
+        assert!(drafts.get(room).is_none());
+        assert!(drafts.access(1, 5));
+        assert!(drafts.get(a).is_none());
+        assert!(drafts.access(1, 4));
+        assert!(drafts.get(a).is_none());
+        drafts.replace(a, Some(p.clone()));
+        for id in 10..10 + MAX_IMAGE_DRAFTS as u64 {
+            drafts.replace(key(ChatRecipient::Friend(id)), Some(p.clone()));
+        }
+        assert_eq!(drafts.entries.len(), MAX_IMAGE_DRAFTS);
+        assert!(drafts.get(a).is_none());
+        assert!(!drafts.access(0, 0));
+        assert!(drafts.entries.is_empty());
+    }
+
+    #[test]
+    fn same_pass_group_visit_retires_direct_review_but_keeps_local_draft() {
+        let ctx = egui::Context::default();
+        let id = Id::unique("synthetic-direct-attachment");
+        let recipient = ChatRecipient::Friend(2);
+        let p = PathBuf::from("synthetic.png");
+        assert!(!observe_attachment_surface(&ctx, AttachmentSurface::Direct(id)));
+        assert!(observe_attachment_surface(&ctx, AttachmentSurface::Direct(id)));
+        replace_image_draft(&ctx, 1, 4, recipient, Some(p.clone()));
+        ctx.data_mut(|data| {
+            data.insert_temp(id, client::ChatAttachment::Image(p.clone()));
+            data.insert_temp(id.with("image-picker"), ImagePicker::default());
+            data.insert_temp(id.with("selected-frame"), 0_u64);
+        });
+        assert!(!observe_attachment_surface(&ctx, AttachmentSurface::Group));
+        assert!(!observe_attachment_surface(&ctx, AttachmentSurface::Direct(id)));
+        assert!(ctx.data(|data| data.get_temp::<client::ChatAttachment>(id)).is_none());
+        assert!(ctx.data(|data| data.get_temp::<ImagePicker>(id.with("image-picker"))).is_none());
+        assert!(ctx.data(|data| data.get_temp::<u64>(id.with("selected-frame"))).is_none());
+        assert_eq!(image_draft(&ctx, 1, 4, recipient), Some(p));
+    }
 
     #[test]
     fn cancellation_beats_both_address_and_row_selection_without_filesystem_io() {
@@ -301,20 +458,21 @@ mod tests {
         let row = || PickerIntent::Row { is_file: true, path: path.clone() };
         let address = || PickerIntent::Address(path.clone());
 
-        assert!(matches!(row().resolve(|_| false), PickerTarget::StaleFile));
-        assert!(matches!(row().resolve(|candidate| candidate == path.as_path()),
+        assert!(matches!(row().resolve(|_| false, |_| false), PickerTarget::StaleFile));
+        assert!(matches!(row().resolve(|candidate| candidate == path.as_path(), |_| false),
             PickerTarget::Image(selected) if selected == path));
-        assert!(matches!(address().resolve(|_| true),
+        assert!(matches!(address().resolve(|_| true, |_| false),
             PickerTarget::Image(selected) if selected == path));
-        assert!(matches!(address().resolve(|_| false),
+        assert!(matches!(address().resolve(|_| false, |_| false), PickerTarget::StaleFile));
+        assert!(matches!(address().resolve(|_| false, |_| true),
             PickerTarget::Folder(selected) if selected == path));
         assert!(matches!(PickerIntent::Row {
             is_file: false, path: path.clone(),
-        }.resolve(|_| panic!("folder rows must not be promoted to images")),
+        }.resolve(|_| panic!("folder rows must not be promoted to images"), |_| false),
             PickerTarget::Folder(selected) if selected == path));
         assert!(matches!(PickerIntent::Row {
             is_file: true, path: PathBuf::from("synthetic.txt"),
-        }.resolve(|_| true), PickerTarget::StaleFile));
+        }.resolve(|_| true, |_| false), PickerTarget::StaleFile));
     }
 
     #[test]
