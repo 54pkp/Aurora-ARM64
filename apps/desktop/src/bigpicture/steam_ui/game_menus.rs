@@ -11712,7 +11712,6 @@ fn draw_properties_inner(
         }
         GamePropertiesTab::GameRecording => include!("properties_recording.rs"),
         GamePropertiesTab::Customization => {
-            use crate::builtin::library::{choose_custom_art, clear_custom_art, custom_art};
             let sort=properties_customization::draw(bp,ui,f,id,properties_owner,has_inline_confirm,
                 left,y,width,clip,s,hit_floor,card_sub_h,card_gap,odin_body,row_h,card_detail_h);
             y=sort.y;
@@ -11724,134 +11723,10 @@ fn draw_properties_inner(
                 y = hdr.bottom() + 4.0 * s;
             }
 
-            use crate::local_art::{ChangeError, ChangeFeedback, ChangeOperation, ChangeStatus};
-            let art_binding = properties_customization::binding(bp, properties_owner, f.app.state.launch_epoch)
-                .filter(|scope| scope.2 == id && bp.active && bp.is_steam_skin()
-                    && !bp.in_game() && !f.app.exiting && !f.app.demo);
-            let mut feedback = ChangeFeedback::begin(ui.ctx(), art_binding);
-            let art_available = art_binding.is_some() && !sort.blocks_art && !bp.pin_modal_open()
-                && !bp.is_lock_screen_active() && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
-                && !bp.is_surface_pin_restricted(super::super::system::family_pin::RestrictedSurface::Settings)
-                && !bp.launch_modal_owns_input() && ui.is_visible() && ui.opacity() >= 0.99 && !ui.ctx().will_discard()
-                && property_view_clear(bp, ui, id, has_inline_confirm);
-            let mut first = !sort.available && art_available;
-            for (kind, label) in [
-                ("capsule", t!("Custom cover")),
-                ("hero", t!("Custom background")),
-                ("logo", t!("Custom logo")),
-            ] {
-                // The worker publishes the verified source before setting the
-                // receipt. Read the receipt before selecting this frame's art.
-                let status = feedback.as_ref().and_then(|view| view.status(kind));
-                let pending = status.is_some_and(|(_, status)| status == ChangeStatus::Pending);
-                let custom = custom_art(id, kind);
-                let is_custom = custom.is_some();
-                let art = custom.unwrap_or_else(|| match kind {
-                    "capsule" => model::art::capsule(id),
-                    "hero" => model::art::hero(id),
-                    _ => model::art::logo(id),
-                });
-                let preview = Rect::from_min_size(pos2(left, y), vec2((width * 0.34).min(214.0 * s), 58.0 * s));
-                if preview.intersect(clip).is_positive() {
-                    let cr = if odin_body { primitives::corner_radius(2.0 * s) } else { CornerRadius::ZERO };
-                    let fill = if odin_body { SpPalette::GREYNEUTRAL_6 } else { SpPalette::GREYNEUTRAL_5 };
-                    ui.painter().with_clip_rect(clip).rect_filled(preview, cr, fill);
-                    w::paint_contain(ui, preview, &art, Align2::LEFT_CENTER);
-                }
-                y += if odin_body { 58.0 * s + card_gap } else { 62.0 * s };
-                let change_id = Id::unique(("bp-game-change-art", id, kind));
-                let reset_id = Id::unique(("bp-game-reset-art", id, kind));
-                let scope = art_binding.filter(|_| art_available && !pending)
-                    .map(|binding| Id::unique(("w52-properties-art-activation", binding, kind)));
-                let row_height = if odin_body { card_detail_h } else { row_h };
-                let row_step = row_height + if odin_body { card_gap } else { 0.0 };
-                let reason = if sort.blocks_art {
-                    None
-                } else {
-                    match status {
-                        Some((_, ChangeStatus::Pending)) => Some(t!("Saving…")),
-                        Some((ChangeOperation::Import, ChangeStatus::Applied)) => Some(t!("Artwork saved")),
-                        Some((ChangeOperation::Reset, ChangeStatus::Applied)) => Some(t!("Default artwork restored")),
-                        Some((_, ChangeStatus::Failed(error))) => Some(match error {
-                            ChangeError::InvalidImage => t!("Invalid or unsupported image"),
-                            ChangeError::Source => t!("Could not read the selected image"),
-                            ChangeError::Storage => t!("Could not save artwork changes"),
-                            ChangeError::Incomplete => t!("Artwork changed, but cleanup failed"),
-                            ChangeError::Readback => t!("Could not verify the artwork change"),
-                            ChangeError::Busy => t!("Busy, try again"),
-                            ChangeError::Unavailable => t!("Unavailable"),
-                            ChangeError::Superseded => t!("Replaced by a newer action"),
-                        }),
-                        None if !art_available => Some(t!("Unavailable")),
-                        None => None,
-                    }
-                };
-                let draw_row = |ui: &mut Ui, focus: &mut Focus, row_id: Id, r: Rect,
-                    title: &str, subtitle: Option<&str>, button: &str, classic_icon: &str, classic_value: &str| {
-                    guarded_complete_property_row(ui, focus, row_id, r, clip, scope, |ui, focus| {
-                        if scope.is_none() {
-                            // Preserve the focused row while this slot's own
-                            // action runs; never act on its input while busy.
-                            let focused = art_available && pending
-                                && focus.item(ui, row_id, r, clip, Place::Page).focused;
-                            if focused {
-                                focus.hide_ring();
-                            }
-                            record_qa_focus_label(row_id, r, clip, focused, title);
-                            paint_properties_action_face(
-                                ui, r, clip, title, subtitle, button, false, focused, false, odin_body, s,
-                            );
-                            false
-                        } else if odin_body {
-                            paint_properties_card_action(
-                                ui, focus, row_id, r, clip, title, subtitle, Some(button), false, s,
-                            )
-                        } else {
-                            let sub = if row_id == change_id { subtitle.or(Some(classic_icon)) } else { Some(classic_icon) };
-                            primitives::sp_row_action(
-                                ui, focus, row_id, r, clip, title, sub, Some(classic_value), false, s,
-                            ).activated
-                        }
-                    })
-                };
-                if first {
-                    bp.preferred = Some(change_id);
-                    first = false;
-                }
-                if art_available && !is_custom && status == Some((ChangeOperation::Reset, ChangeStatus::Applied))
-                    && feedback.as_mut().is_some_and(|view| view.take_applied_reset(kind))
-                    && bp.focus.current == Some(reset_id)
-                {
-                    bp.preferred = Some(change_id);
-                }
-                let r = Rect::from_min_size(pos2(left, y), vec2(width, row_height));
-                y += row_step;
-                if draw_row(ui, &mut bp.focus, change_id, r, label, reason,
-                    t!("Change"), icons::IMAGE, t!("Change"))
-                    && let Some(view) = feedback.as_mut()
-                {
-                    match choose_custom_art(ui.ctx(), id, kind) {
-                        Ok(None) => {} // A cancelled picker never queues a write.
-                        Ok(Some(receipt)) => view.record(kind, ChangeOperation::Import, Ok(receipt)),
-                        Err(error) => view.record(kind, ChangeOperation::Import, Err(error)),
-                    }
-                }
-                let reset_pending = status == Some((ChangeOperation::Reset, ChangeStatus::Pending));
-                if is_custom || reset_pending {
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, row_height));
-                    y += row_step;
-                    if draw_row(ui, &mut bp.focus, reset_id, r, t!("Reset to defaults"), Some(label),
-                        t!("Reset"), icons::RESTORE, label)
-                        && let Some(view) = feedback.as_mut()
-                        && !view.status(kind).is_some_and(|(_, state)| state == ChangeStatus::Pending)
-                    {
-                        view.record(kind, ChangeOperation::Reset, clear_custom_art(ui.ctx(), id, kind));
-                    }
-                }
-            }
-            if let Some(feedback) = feedback {
-                feedback.save(ui.ctx());
-            }
+            y = properties_customization::artwork::draw(
+                bp, ui, f, id, properties_owner, has_inline_confirm, left, y, width,
+                clip, s, odin_body, card_gap, row_h, card_detail_h, sort.available, sort.blocks_art,
+            );
         }
         GamePropertiesTab::Feedback => {
             let area = Rect::from_min_size(pos2(left, y), vec2(width, 1.0));
