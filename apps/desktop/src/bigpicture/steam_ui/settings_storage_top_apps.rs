@@ -163,6 +163,71 @@ pub(super) fn accounted_detail_games(
     Some(measured_detail_games(entry, distinct_observed_copies(&entry.cached_copies)))
 }
 
+/// Minimal read-only storage projection for strictly verified tools/runtimes
+/// belonging to THIS exact accounted root. Never enters `cached_copies`,
+/// `CopyProjection`, or `project()` (global top apps), and never grants
+/// Manage/Move/Uninstall permissions.
+pub(super) fn accounted_detail_runtimes(
+    entry: &StorageEntry,
+    complete: bool,
+    runtimes: &[local::StorageRuntimeEntry],
+) -> Option<(Vec<super::storage_details::GameLine>, usize)> {
+    if !complete
+        || entry.path.as_os_str().is_empty()
+        || entry.path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        || entry.breakdown.library != entry.path
+    {
+        return None;
+    }
+    if entry.breakdown.games_bytes == 0 {
+        return Some((Vec::new(), 0));
+    }
+    let matching: Vec<&local::StorageRuntimeEntry> = runtimes
+        .iter()
+        .filter(|rt| rt.library == entry.path)
+        .collect();
+    let mut by_app: BTreeMap<AppId, Option<&local::StorageRuntimeEntry>> = BTreeMap::new();
+    for rt in &matching {
+        if rt.app_id == 0 {
+            continue;
+        }
+        by_app
+            .entry(rt.app_id)
+            .and_modify(|observed| {
+                let Some(previous) = *observed else { return };
+                if rt.install_dir != previous.install_dir
+                    || rt.size_on_disk != previous.size_on_disk
+                    || rt.install_dir.as_os_str().is_empty()
+                {
+                    *observed = None;
+                } else if rt.name < previous.name {
+                    *observed = Some(*rt);
+                }
+            })
+            .or_insert_with(|| (!rt.install_dir.as_os_str().is_empty()).then_some(*rt));
+    }
+    let distinct: Vec<&local::StorageRuntimeEntry> = by_app.into_values().flatten().collect();
+    let omitted = matching.len().saturating_sub(distinct.len());
+    let lines = distinct
+        .into_iter()
+        .map(|rt| {
+            let aux = entry.per_game.get(&rt.app_id).filter(|value| value.app_id == rt.app_id);
+            let bytes = aux.map_or(u128::from(rt.size_on_disk), |a| {
+                u128::from(rt.size_on_disk)
+                    + u128::from(a.shader_cache_bytes)
+                    + u128::from(a.compatdata_bytes)
+                    + u128::from(a.workshop_bytes)
+            });
+            super::storage_details::GameLine {
+                app_id: rt.app_id,
+                name: rt.name.clone(),
+                bytes,
+            }
+        })
+        .collect();
+    Some((lines, omitted))
+}
+
 fn measured_detail_games(
     entry: &StorageEntry, copies: Vec<&CachedCopy>,
 ) -> (Vec<super::storage_details::GameLine>, usize) {

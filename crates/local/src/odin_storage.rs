@@ -13,24 +13,186 @@ mod linux;
 pub use linux::{CheckedLibrary, preview, recheck};
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-static LIBRARIES: std::sync::RwLock<Vec<(PathBuf, Result<LibraryId, StorageError>)>> = std::sync::RwLock::new(Vec::new());
+static SCAN_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+static LIBRARIES: std::sync::RwLock<(u64, Vec<(PathBuf, Result<LibraryId, StorageError>)>)> =
+    std::sync::RwLock::new((0, Vec::new()));
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn begin_scan_generation() -> u64 {
+    let next = SCAN_GENERATION
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        .wrapping_add(1);
+    if next == 0 {
+        SCAN_GENERATION
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1)
+    } else {
+        next
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn probe_libraries(roots: &[PathBuf]) -> Vec<(PathBuf, Result<LibraryId, StorageError>)> {
+    roots.iter().map(|root| (root.clone(), preview(root, None).map(|(id, _)| id))).collect()
+}
+
+/// Publish a batch scan's volume identities monotonically so a slower older
+/// scan can never overwrite a newer scan's cached volume identities.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn publish_libraries_for_generation(
+    generation: u64,
+    entries: &[(PathBuf, Result<LibraryId, StorageError>)],
+) -> u64 {
+    if let Ok(mut current) = LIBRARIES.write() {
+        if generation >= current.0 {
+            current.0 = generation;
+            current.1 = entries.to_vec();
+        }
+        current.0
+    } else {
+        0
+    }
+}
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn remember_libraries(roots: &[PathBuf]) {
-    let entries = roots.iter().map(|root| (root.clone(), preview(root, None).map(|(id, _)| id))).collect();
-    if let Ok(mut current) = LIBRARIES.write() {
-        *current = entries;
-    }
+    let generation = begin_scan_generation();
+    let entries = probe_libraries(roots);
+    let _ = publish_libraries_for_generation(generation, &entries);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn validate_scanned_entry(
+    root: &Path,
+    entry: Result<LibraryId, StorageError>,
+) -> Result<LibraryId, StorageError> {
+    let id = entry?;
+    id.check_requested_location(root)?;
+    Ok(id)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn scanned_library_with_generation(root: &Path) -> (Result<LibraryId, StorageError>, u64) {
+    let Ok(guard) = LIBRARIES.read() else {
+        return (Err(StorageError::IdentityUnknown), 0);
+    };
+    let generation = guard.0;
+    let entry = guard
+        .1
+        .iter()
+        .find(|(path, _)| path == root)
+        .map(|(_, id)| id.clone())
+        .unwrap_or(Err(StorageError::Unavailable));
+    (validate_scanned_entry(root, entry), generation)
 }
 
 /// Updates require the identity from local discovery. Never adopt whatever
 /// now happens to be mounted just because an old game row still exists.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub fn scanned_library(root: &Path) -> Result<LibraryId, StorageError> {
-    let id = LIBRARIES.read().map_err(|_| StorageError::IdentityUnknown)?
-        .iter().find(|(path, _)| path == root).map(|(_, id)| id.clone()).unwrap_or(Err(StorageError::Unavailable))?;
-    id.check_requested_location(root)?;
-    Ok(id)
+    scanned_library_with_generation(root).0
+}
+
+/// Confirm read-only that `path` (without following any symlinks along its
+/// path) belongs to the exact same live kernel mount as `expected`. Used by
+/// volume media accounting so files on another mount/remount never fold into
+/// this volume's ledger.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn path_matches_accounting_mount(
+    path: &Path,
+    expected_boot: &str,
+    expected_mount: u64,
+    expected_unique: Option<u64>,
+    expected_point: &Path,
+) -> bool {
+    use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+    use std::ffi::OsString;
+    use std::fs::{self, File};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::MetadataExt;
+
+    if expected_boot.is_empty() || expected_mount == 0 || !valid_root(path) {
+        return false;
+    }
+    let Ok(entry) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !entry.is_file() || crate::is_symlink_or_reparse(&entry) {
+        return false;
+    }
+    let Ok(owned) = openat2(
+        CWD,
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    ) else {
+        return false;
+    };
+    let file = File::from(owned);
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || (meta.dev(), meta.ino()) != (entry.dev(), entry.ino()) {
+        return false;
+    }
+    let Ok(fdinfo) = fs::read(format!("/proc/self/fdinfo/{}", file.as_raw_fd())) else {
+        return false;
+    };
+    let Ok(mnt_id) = mount::fd_mount_id(&fdinfo) else {
+        return false;
+    };
+    if mnt_id != expected_mount {
+        return false;
+    }
+    let Ok(table) = fs::read("/proc/self/mountinfo") else {
+        return false;
+    };
+    let Ok(mount_rec) = mount::mount_entry(&table, mnt_id, mount::Access::Launch) else {
+        return false;
+    };
+    let point = PathBuf::from(OsString::from_vec(mount_rec.point));
+    if point != expected_point {
+        return false;
+    }
+    let Ok(boot) = fs::read_to_string("/proc/sys/kernel/random/boot_id") else {
+        return false;
+    };
+    if boot.trim() != expected_boot {
+        return false;
+    }
+    #[cfg(target_env = "gnu")]
+    let live_unique = {
+        use std::ffi::{c_char, c_int};
+        #[repr(C, align(8))]
+        struct Statx {
+            mask: u32,
+            unused: [u8; 140],
+            mount_id: u64,
+            rest: [u8; 104],
+        }
+        unsafe extern "C" {
+            fn statx(fd: c_int, path: *const c_char, flags: c_int, mask: u32, buf: *mut Statx) -> c_int;
+        }
+        const AT_EMPTY_PATH: c_int = 0x1000;
+        const UNIQUE: u32 = 0x4000;
+        let mut buf = Statx { mask: 0, unused: [0; 140], mount_id: 0, rest: [0; 104] };
+        // SAFETY: live O_PATH descriptor, static empty C string, aligned statx buffer.
+        let rc = unsafe { statx(file.as_raw_fd(), c"".as_ptr(), AT_EMPTY_PATH, UNIQUE, &mut buf) };
+        (rc == 0 && buf.mask & UNIQUE != 0 && buf.mount_id != 0).then_some(buf.mount_id)
+    };
+    #[cfg(not(target_env = "gnu"))]
+    let live_unique: Option<u64> = None;
+    if live_unique != expected_unique {
+        return false;
+    }
+    let Ok(resolved) = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())) else {
+        return false;
+    };
+    resolved.starts_with(expected_point) && fs::canonicalize(path).ok().as_ref() == Some(&resolved)
 }
 
 #[cfg(any(target_os = "linux", test))]

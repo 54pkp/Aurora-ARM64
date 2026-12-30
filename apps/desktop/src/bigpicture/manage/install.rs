@@ -2674,7 +2674,7 @@ pub(in crate::bigpicture) fn properties_integrity_view(bp: &BigPicture, f: &mut 
     if !bp.installation(f.app, expected.app_id).is_some_and(|g| integrity_selected_copy_matches(g, expected)) {
         return None;
     }
-    let volume = local::odin_storage::scanned_library(&expected.library).ok()?;
+    let volume = f.app.local.scanned_library(&expected.library).ok()?;
     let (owner, epoch) = (f.app.state.steam_id, f.app.state.launch_epoch);
     let rows = with_properties_verify(f, |dl, cx| dl.integrity_views(cx, Some(expected.app_id)))?;
     let mut exact = rows.into_iter().filter(|row| integrity_copy_matches(&row.copy, expected, owner, epoch, &volume));
@@ -2861,7 +2861,7 @@ pub(super) fn repair_review(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,id:AppId,
     use local::manage::RepairFileState;
     let owner=f.app.state.steam_id;
     let game=bp.installation(f.app,id).cloned();
-    let volume=game.as_ref().and_then(|g|local::odin_storage::scanned_library(&g.library).ok());
+    let volume=game.as_ref().and_then(|g|f.app.local.scanned_library(&g.library).ok());
     let allowed=!busy && owner!=0 && !f.app.demo && !f.app.exiting
         && f.app.state.phase==client::state::Phase::LoggedIn && !f.app.state.download_held(id);
     if bp.manage.repair.as_ref().is_some_and(|p| !allowed || p.owner!=owner || !game.as_ref().is_some_and(|g|

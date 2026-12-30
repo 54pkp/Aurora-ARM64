@@ -378,6 +378,37 @@ fn storage_media_counts(readout:&StorageMediaReadout)->Vec<(StorageMediaKind,u64
     }).collect()
 }
 
+/// Authorized owner-scoped screenshots and recordings on this exact live volume
+/// for the same volume-accounting pass. Reuses `storage_media_read` with the
+/// existing owner/login/mount proof and decoders; never sums Background status
+/// or reserved recording space and never widens read permissions.
+pub(in crate::bigpicture) fn storage_media_accounting_files(
+    scope: &StorageMediaScope,
+) -> Option<Vec<local::storage_breakdown::AccountedMediaFile>> {
+    let cancel = AtomicBool::new(false);
+    let readout = storage_media_read(scope, &cancel)?;
+    let mut files = Vec::new();
+    for kind in [StorageMediaKind::Screenshots, StorageMediaKind::Recordings] {
+        match readout.get(kind)? {
+            StorageMediaRead::Ready(entries, _) => {
+                for entry in entries.iter() {
+                    files.push(local::storage_breakdown::AccountedMediaFile {
+                        path: entry.key.path.clone(),
+                        expected_bytes: entry.size,
+                    });
+                }
+            }
+            // Confirmed absence / off-volume directory for this indexed kind is
+            // a valid zero on this live volume, not a read error.
+            StorageMediaRead::NoAuthorizedContent => {}
+            // Any unreadable or failed kind keeps media reclassification
+            // unverified rather than substituting a partial sum or zero.
+            StorageMediaRead::Unavailable => return None,
+        }
+    }
+    Some(files)
+}
+
 pub(in crate::bigpicture) fn storage_media_state(ctx:&egui::Context,scope:&StorageMediaScope,kind:StorageMediaKind)->StorageMediaState {
     let (state,readout)=storage_media_readout(ctx,scope);
     if kind==StorageMediaKind::Background {

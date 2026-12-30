@@ -1146,19 +1146,24 @@ pub(super) enum VolumeSnapshot<'a> {
     Accounted {
         receipt: Instant, entries: &'a [StorageEntry], usage: VolumeStorageUsage,
         app_usage_complete: bool,
+        runtimes: &'a [local::StorageRuntimeEntry],
     },
 }
 
-use local::storage_breakdown::{VolumeCapacity, VolumeStorageUsage};
+use local::storage_breakdown::{VolumeCapacity, VolumeMediaState, VolumeStorageUsage};
 
 fn measured_volume_capacity(usage: VolumeStorageUsage) -> Option<VolumeCapacity> {
     let capacity = usage.capacity?;
     VolumeCapacity::measured(capacity.total, capacity.available)
 }
 
-impl VolumeSnapshot<'_> {
+impl<'a> VolumeSnapshot<'a> {
     fn volume_usage(self) -> Option<VolumeStorageUsage> {
         match self { Self::Accounted { usage, .. } => Some(usage), _ => None }
+    }
+
+    fn volume_runtimes(self) -> &'a [local::StorageRuntimeEntry] {
+        match self { Self::Accounted { runtimes, .. } => runtimes, _ => &[] }
     }
 
     fn copy_inventory(self) -> Option<bool> {
@@ -1249,6 +1254,7 @@ struct VolumeUsage {
     observed: [Option<u64>; 6],
     dlc: Option<u64>,
     music: u64,
+    media_state: VolumeMediaState,
     volume_sample: bool,
     omitted_copies: usize,
     inventory_unknown: bool,
@@ -1279,6 +1285,7 @@ impl VolumeUsage {
             observed: [Some(occupied[0]), Some(occupied[1]), Some(occupied[2]), Some(occupied[3]), other, free],
             dlc: b.dlc_bytes.filter(|&n| n <= b.games_bytes),
             music: b.soundtracks_bytes,
+            media_state: VolumeMediaState::MusicOnly,
             volume_sample: false,
             omitted_copies,
             inventory_unknown: false,
@@ -1303,6 +1310,7 @@ impl VolumeUsage {
             observed: [Some(c.games), Some(c.shaders), Some(c.compatdata), Some(c.workshop), residual, free],
             dlc: c.dlc.filter(|&n| n <= c.games),
             music: c.music,
+            media_state: c.media_state,
             volume_sample: true,
             omitted_copies,
             inventory_unknown: false,
@@ -1319,10 +1327,31 @@ impl VolumeUsage {
             if grouped {
                 games = games.and_then(|n| n.checked_add(compat?)?.checked_add(workshop?));
             }
-            // Only volume-sampled, deduplicated music enters this bar. Scoped
-            // screenshots and recordings are measured separately and shown in
-            // their own rows; folding them here could double-count or mix samples.
-            let amount = common.map(|_| self.music).filter(|&n| residual.is_none_or(|rest| n <= rest));
+            // Only same-pass, deduplicated volume-ledger media enters this bar
+            // (`self.music` already includes same-pass verified owner
+            // screenshots/recordings when `media_state == Verified`). Never sum
+            // independent media rows or Background state / reserved space here.
+            // If media verification failed/unverified, or live indexed media
+            // rows on this volume are scanning/unavailable/invalidated, keep
+            // Media and Non-Steam Unknown rather than mixing samples or zeroing.
+            let live_media_invalid = self.media_state == VolumeMediaState::Unverified
+                || (self.media_state == VolumeMediaState::Verified && !media.is_empty() && {
+                    [StorageMediaAction::Screenshots, StorageMediaAction::Recordings]
+                        .into_iter()
+                        .any(|kind| {
+                            let mut rows = media.iter().filter(|r| r.action == kind);
+                            match (rows.next(), rows.next()) {
+                                (Some(row), None) => row.measured.is_none(),
+                                (None, None) => false,
+                                _ => true,
+                            }
+                        })
+                });
+            let amount = if live_media_invalid {
+                None
+            } else {
+                common.map(|_| self.music).filter(|&n| residual.is_none_or(|rest| n <= rest))
+            };
             let other = residual.and_then(|n| n.checked_sub(amount?));
             return [games, self.dlc, shaders, amount, other, free];
         }
@@ -1383,6 +1412,7 @@ fn w52_full_volume_and_measured_zero_other_remain_known() {
         capacity: local::storage_breakdown::VolumeCapacity::measured(100, 0),
         categories: Some(local::storage_breakdown::VolumeCategoryTotals {
             games: 70, dlc: Some(10), music: 10, shaders: 5, compatdata: 8, workshop: 7,
+            ..Default::default()
         }),
     };
     let usage = VolumeUsage::from_accounting(sample, 0);
@@ -1404,6 +1434,7 @@ fn w52_details_do_not_double_count_dlc_or_independent_media_rows() {
         capacity: local::storage_breakdown::VolumeCapacity::measured(130, 20),
         categories: Some(local::storage_breakdown::VolumeCategoryTotals {
             games: 70, dlc: Some(10), music: 10, shaders: 5, compatdata: 8, workshop: 7,
+            ..Default::default()
         }),
     };
     let usage = VolumeUsage::from_accounting(sample, 0);
@@ -1459,7 +1490,21 @@ fn volume_detail(
     entry: &StorageEntry, snapshot: VolumeSnapshot<'_>, summarize: impl FnOnce(&StorageEntry) -> String,
 ) -> (DetailView, VolumeUsage) {
     let copies = match snapshot.copy_inventory() {
-        Some(complete) => storage_top_apps::accounted_detail_games(entry, complete),
+        Some(complete) => storage_top_apps::accounted_detail_games(entry, complete).map(|(mut games, mut omitted)| {
+            if let Some((runtimes, rt_omitted)) =
+                storage_top_apps::accounted_detail_runtimes(entry, complete, snapshot.volume_runtimes())
+            {
+                let game_ids: std::collections::HashSet<model::AppId> =
+                    games.iter().map(|g| g.app_id).collect();
+                for rt in runtimes {
+                    if !game_ids.contains(&rt.app_id) {
+                        games.push(rt);
+                    }
+                }
+                omitted = omitted.saturating_add(rt_omitted);
+            }
+            (games, omitted)
+        }),
         None if entry_is_observed(entry) => Some(storage_top_apps::detail_games(entry)),
         _ => None,
     };
@@ -1622,6 +1667,32 @@ pub(super) struct RootCapacity {
     pass: u64,
     values: [Option<u64>; 6],
     total: Option<u64>,
+}
+
+#[cfg(test)]
+impl RootCapacity {
+    pub(super) fn values(&self) -> [Option<u64>; 6] {
+        self.values
+    }
+
+    pub(super) fn total(&self) -> Option<u64> {
+        self.total
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_root_order_for_test(
+    ctx: &egui::Context,
+    key: &VolumeKey,
+    order: storage_top_apps::RootOrder,
+) {
+    let slot = sort_id(&key.root).with(("root-order", Some(&key.mount)));
+    ctx.data_mut(|d| d.insert_temp(slot, order));
+}
+
+#[cfg(test)]
+pub(super) fn media_and_other_colors() -> (egui::Color32, egui::Color32) {
+    (USAGE_COLORS[3], USAGE_COLORS[4])
 }
 
 fn root_capacity_id(ctx: &egui::Context) -> Id {
@@ -2419,6 +2490,7 @@ struct DetailVisitProjection {
     entry: usize,
     accounting: VolumeStorageUsage,
     complete: bool,
+    runtimes_key: Id,
     language: &'static str,
     content: Arc<(DetailView, VolumeUsage, Id)>,
 }
@@ -2465,7 +2537,7 @@ pub(super) fn draw_observed(
             Err(VolumeIssue::Unavailable)
         }
     });
-    if let (Ok(entry), Some(visit), None, VolumeSnapshot::Accounted { usage: accounting, app_usage_complete, .. })
+    if let (Ok(entry), Some(visit), None, VolumeSnapshot::Accounted { usage: accounting, app_usage_complete, runtimes, .. })
         = (observed, visit, copy, snapshot)
         && selected.volume().is_some() && active && ui.is_enabled()
     {
@@ -2476,6 +2548,7 @@ pub(super) fn draw_observed(
         let key = detail_projection_key(ctx);
         let frame = ctx.cumulative_frame_nr();
         let entry_address = std::ptr::from_ref(entry) as usize;
+        let runtimes_key = Id::new(runtimes);
         let language = i18n::language().code();
         let current = ctx.data(|data| data.get_temp::<DetailVisitProjection>(key));
         if let Some(cache) = current.as_ref().filter(|cache| cache.visit != visit) {
@@ -2487,6 +2560,7 @@ pub(super) fn draw_observed(
         let stored = current.filter(|cache| frame >= cache.frame && frame - cache.frame <= 1
             && cache.visit == visit && cache.selected == *selected && cache.entry == entry_address
             && cache.accounting == accounting && cache.complete == app_usage_complete
+            && cache.runtimes_key == runtimes_key
             && cache.language == language);
         let stored = if let Some(mut cache) = stored {
             cache.frame = frame;
@@ -2505,7 +2579,7 @@ pub(super) fn draw_observed(
             let contents = Id::unique((&view.library, &view.summary, &view.games));
             DetailVisitProjection {
                 selected: selected.clone(), visit, frame, entry: entry_address, accounting,
-                complete: app_usage_complete, language, content: Arc::new((view, usage, contents)),
+                complete: app_usage_complete, runtimes_key, language, content: Arc::new((view, usage, contents)),
             }
         };
         let content = Arc::clone(&stored.content);
@@ -4746,7 +4820,7 @@ mod tests {
             for complete in [true, false] {
                 let mut rows = Vec::new();
                 assert!(append_observed_rows(&mut rows, ctx, &selection,
-                    VolumeSnapshot::Accounted { receipt, entries: &entries, usage, app_usage_complete: complete },
+                    VolumeSnapshot::Accounted { receipt, entries: &entries, usage, app_usage_complete: complete, runtimes: &[] },
                     |_| panic!("secondary root never mints a copy action")));
                 assert_eq!(root_capacity(ctx, &key).unwrap().values[5], Some(40));
                 assert_eq!(rows.iter().any(|row| matches!(row, Row::Info { label, .. }
@@ -5363,10 +5437,10 @@ mod tests {
         };
         let source = VolumeSnapshot::Accounted {
             receipt: at, entries: std::slice::from_ref(&occupied),
-            usage: usage(0), app_usage_complete: true,
+            usage: usage(0), app_usage_complete: true, runtimes: &[],
         };
         let measure = |usage| VolumeSnapshot::Accounted {
-            receipt: next, entries: std::slice::from_ref(&empty), usage, app_usage_complete: true,
+            receipt: next, entries: std::slice::from_ref(&empty), usage, app_usage_complete: true, runtimes: &[],
         };
         let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
@@ -5933,6 +6007,7 @@ mod tests {
             capacity: VolumeCapacity::measured(1000, 500),
             categories: Some(VolumeCategoryTotals {
                 games: 100, dlc: Some(0), music: 0, shaders: 0, compatdata: 0, workshop: 0,
+                ..Default::default()
             }),
         };
 
@@ -5945,7 +6020,7 @@ mod tests {
                     let res = draw_observed_fixture(
                         ui, &mut focus, pane, pane.top(), 1.0, 1.0, true, selected,
                         VolumeSnapshot::Accounted {
-                            receipt, entries, usage, app_usage_complete: complete,
+                            receipt, entries, usage, app_usage_complete: complete, runtimes: &[],
                         },
                         None, false, &[], |_| "500 B free / 1000 B".into(),
                     );

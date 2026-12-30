@@ -2955,6 +2955,29 @@ impl Downloads {
             && capsule_worker(state).filter(|w| w.app == app).is_some_and(|w| self.capsule.ready(w))
     }
 
+    /// Shared coherent-volume reconciliation used by Integrity Verify views so
+    /// a newer global discovery cache ahead of inventory publication (or a
+    /// missing/stale paired proof) never binds an old copy to another volume.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn coherent_verify_volume<V: PartialEq, E: Copy>(
+        paired: Result<V, E>,
+        inventory_gen: u64,
+        live: Result<V, E>,
+        published_gen: u64,
+        changed: E,
+        unknown: E,
+    ) -> Option<V> {
+        local::reconcile_published_volume_with_generation(
+            paired,
+            inventory_gen,
+            live,
+            published_gen,
+            changed,
+            unknown,
+        )
+        .ok()
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn integrity_copy(ctx: &Ctx, game: &model::InstalledGame) -> Option<IntegrityCopy> {
         if ctx.state.steam_id == 0 || ctx.state.account == "demo"
@@ -2964,9 +2987,10 @@ impl Downloads {
         if !local::odin_verify::manual_targets(game.app_id, &ctx.local.installations)
             .any(|g| g.library == game.library && g.install_dir == game.install_dir
                 && g.last_updated == game.last_updated && g.state == game.state) { return None; }
-        // A visible scan identity is mandatory. Do not adopt a freshly mounted
-        // replacement just because it uses the same root path.
-        let volume = local::odin_storage::scanned_library(&game.library).ok()?;
+        // Require the exact volume proof paired with this published inventory
+        // batch (cross-checked against the latest discovery cache). Do not
+        // adopt a freshly mounted replacement just because it shares the path.
+        let volume = ctx.local.scanned_library(&game.library).ok()?;
         Some(IntegrityCopy { owner: ctx.state.steam_id, epoch: ctx.state.launch_epoch,
             app: game.app_id, library: game.library.clone(), install_dir: game.install_dir.clone(),
             updated: game.last_updated, state: game.state, volume })
