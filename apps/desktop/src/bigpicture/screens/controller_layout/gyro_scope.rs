@@ -45,8 +45,8 @@ fn inherited_mode(cfg:&GameControllerConfig, id:AppId, scope:&serde_json::Value)
 pub(super) fn saved_label(mode:GyroBehaviorMode,scope:&serde_json::Value,cfg:&GameControllerConfig,id:AppId)->String{
     if client::pads::gyro_source_review_pending(&cfg.native_axes,scope){return t!("Unavailable").into();}
     if !is_set(scope){return mode.label().into();}
-    let gate=NativeAxisGroup::desired(id,&cfg.native_axes,scope).map(|v|v.gyro_gate).unwrap_or(None);
-    format!("{} · {}: {}",mode.label(),t!("Activation"),activation_label(gate))
+    let Some(tuning)=NativeAxisGroup::desired(id,&cfg.native_axes,scope) else{return t!("Unavailable").into();};
+    format!("{} · {}: {}",mode.label(),t!("Activation"),activation_label(tuning.gyro_gate))
 }
 // The quick row shows the saved output mode, and only a valid activation
 // setting for the same active-capable mode. Off/Inherit cannot promise an
@@ -59,8 +59,10 @@ pub(super) fn overview_saved_label(mode: GyroBehaviorMode, scope: &serde_json::V
     if !is_set(scope) || matches!(mode, GyroBehaviorMode::Off | GyroBehaviorMode::Inherit) {
         return mode.label().to_owned();
     }
-    let gate = NativeAxisGroup::desired(id, &cfg.native_axes, scope)
-        .and_then(|tuning| tuning.gyro_gate).filter(|gate| gate.valid());
+    let Some(tuning) = NativeAxisGroup::desired(id, &cfg.native_axes, scope) else {
+        return t!("Unavailable").to_owned();
+    };
+    let gate = tuning.gyro_gate.filter(|gate| gate.valid());
     gate.map_or_else(|| mode.label().to_owned(), |gate|
         format!("{} \u{00b7} {} \u{00b7} {}: {}", mode.label(), t!("Saved"), t!("Activation"), activation_label(Some(gate))))
 }
@@ -422,5 +424,82 @@ mod tests {
             && t.gyro_gate==Some(ScopedGyroGate{activation:GyroActivation::ButtonHold,button_mask:0x0200}))));
         assert!(!choices.iter().any(|(_,next)|next.is_some_and(|t|t.gyro_gate.is_some_and(|g|g.activation==GyroActivation::StickTouch))));
         assert_eq!(choices_for(old,caps,false,GyroBehaviorMode::Off).len(),4);
+    }
+
+    #[test]
+    fn m27u_gyro_scope_handoff_covers_mouse_stick_cancel_and_replaced_source() {
+        let app = 77;
+        let base = serde_json::json!({
+            "scope_version": 2, "owner": 76561197960265735_u64, "account": 7,
+            "login_epoch": 3, "game": app, "choice": BindingChoice::Auto,
+            "layout_sha256": "a".repeat(64), "copy_sha256": "b".repeat(64),
+            "device": {"backend":"SDL3","id":"sdl-1-7","generation":7,"epoch":"fixture",
+                       "vendor":1,"product":2,"gyro_source":"imu-pad-a"},
+            "gyro_set_version": 1, "set": "Aim", "index": 0,
+        });
+        let mut drive = base.clone();
+        drive["set"] = "Drive".into();
+        drive["index"] = 1.into();
+
+        let inherit = ScopedAxisTuning::default();
+        let mouse_saved = ScopedAxisTuning {
+            gyro_mode: ScopedGyroMode::AsMouse,
+            gyro_gate: Some(ScopedGyroGate { activation: GyroActivation::ButtonHold, button_mask: 0x0200 }),
+            gyro_mouse_response: ScopedGyroResponse { sensitivity_pct: Some(165), deadzone_deg_s: Some(4) },
+            gyro_stick_response: ScopedGyroResponse { sensitivity_pct: Some(90), deadzone_deg_s: Some(8) },
+            ..inherit
+        };
+        let stick_saved = ScopedAxisTuning {
+            gyro_mode: ScopedGyroMode::AsRightStick,
+            gyro_gate: Some(ScopedGyroGate { activation: GyroActivation::LeftTriggerPull, button_mask: 0 }),
+            gyro_mouse_response: ScopedGyroResponse { sensitivity_pct: Some(165), deadzone_deg_s: Some(4) },
+            gyro_stick_response: ScopedGyroResponse { sensitivity_pct: Some(90), deadzone_deg_s: Some(8) },
+            ..inherit
+        };
+        let mut groups = Vec::new();
+        assert!(NativeAxisGroup::set(app, &mut groups, &base, inherit, mouse_saved));
+        assert!(NativeAxisGroup::set(app, &mut groups, &drive, inherit, stick_saved));
+        let cfg = GameControllerConfig { native_axes: groups, ..Default::default() };
+        let caps = GyroEditorCapabilities {
+            output: GyroOutputCapability::NativePad,
+            activation: GyroActivationCapabilities::default(),
+        };
+
+        // Both AsMouse and AsRightStick expose their own sensitivity/deadzone
+        // proposals while keeping the other mode dormant; discarding proposals
+        // (B cancel) leaves both saved records untouched.
+        let mouse_rows = choices_for(mouse_saved, caps, true, GyroBehaviorMode::Off);
+        let proposed_mouse = mouse_rows.iter()
+            .find(|(label, _)| label == &format!("{}: 166%", t!("Gyro sensitivity")))
+            .and_then(|(_, next)| *next).unwrap();
+        assert_eq!(proposed_mouse.gyro_mouse_response.sensitivity_pct, Some(166));
+        assert_eq!(proposed_mouse.gyro_stick_response, mouse_saved.gyro_stick_response);
+        let stick_rows = choices_for(stick_saved, caps, true, GyroBehaviorMode::Off);
+        let proposed_stick = stick_rows.iter()
+            .find(|(label, _)| label == &format!("{}: 12°/s", t!("Gyro deadzone")))
+            .and_then(|(_, next)| *next).unwrap();
+        assert_eq!(proposed_stick.gyro_stick_response.deadzone_deg_s, Some(12));
+        assert_eq!(proposed_stick.gyro_mouse_response, stick_saved.gyro_mouse_response);
+        assert_eq!(NativeAxisGroup::desired(app, &cfg.native_axes, &base), Some(mouse_saved));
+        assert_eq!(NativeAxisGroup::desired(app, &cfg.native_axes, &drive), Some(stick_saved));
+
+        // Replacing the controller IMU source marks review pending, hides old
+        // labels and response rows, and blocks writing previous responses/gates.
+        for old_scope in [&base, &drive] {
+            let mut replaced = old_scope.clone();
+            replaced["device"]["gyro_source"] = "imu-pad-b".into();
+            assert!(client::pads::gyro_source_review_pending(&cfg.native_axes, &replaced));
+            assert_eq!(saved_label(GyroBehaviorMode::AsMouse, &replaced, &cfg, app), t!("Unavailable"));
+            assert_eq!(overview_saved_label(GyroBehaviorMode::AsRightStick, &replaced, &cfg, app), t!("Unavailable"));
+            let pending_rows = choices_for_review(inherit, caps, true, GyroBehaviorMode::Off, true);
+            assert!(!pending_rows.iter().any(|(label, _)|
+                label.starts_with(t!("Gyro sensitivity")) || label.starts_with(t!("Gyro deadzone"))));
+            assert!(!can_write_choice(inherit, mouse_saved, caps, true, true));
+            assert!(!can_write_choice(inherit, stick_saved, caps, true, true));
+        }
+
+        // Mismatched/invalid game scope never fabricates an Inherit label.
+        assert_eq!(saved_label(GyroBehaviorMode::AsMouse, &base, &cfg, app + 1), t!("Unavailable"));
+        assert_eq!(overview_saved_label(GyroBehaviorMode::AsRightStick, &drive, &cfg, app + 1), t!("Unavailable"));
     }
 }
