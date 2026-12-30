@@ -2105,6 +2105,7 @@ impl BigPicture {
         self.pointer_hint = None;
         self.handoff_tap = None;
         self.osk.cancel_confirm();
+        self.osk.update_touchpads(Default::default(), false);
         self.pin_input_boundary = true;
     }
 
@@ -2144,6 +2145,8 @@ impl BigPicture {
         self.pointer_hint = None;
         self.handoff_tap = None;
         self.osk.cancel_confirm();
+        self.osk.update_touchpads(Default::default(), false);
+        observe_quick_chat_confirm_down(ctx, false);
         ctx.stop_dragging();
         ctx.request_repaint();
     }
@@ -2848,6 +2851,8 @@ impl BigPicture {
         self.pointer_hint = None;
         self.handoff_tap = None;
         self.osk.cancel_confirm();
+        self.osk.update_touchpads(Default::default(), false);
+        observe_quick_chat_confirm_down(ctx, false);
         self.wheel = 0.0;
         ctx.stop_dragging();
         // Discard the transition's own confirm/back/open edges, not text.
@@ -5423,27 +5428,12 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     let drawer_handoff = false;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if drawer_handoff || (focus_changed && !focused) {
-        bp.queued.clear();
-        bp.handoff_tap = None;
-        bp.osk.cancel_confirm();
-        bp.osk.update_touchpads(Default::default(), false);
         // A blur and regain may share one frame. Re-evaluate final focus
         // once even when the now-hidden reader has no fresh press to send.
         ctx.request_repaint();
     }
     if !focused || drawer_handoff {
-        bp.force_quit = None;
-        // A hidden launcher may not paint a frame during this focus change.
-        if let Some(menu) = &mut bp.menu {
-            if !menu.revoke_force_quit() { menu.blur(); }
-        }
-        // A footer click is deferred even on pages without a menu.
-        bp.modal_keys.clear();
-        bp.pointer_hint = None;
-        bp.queued.clear();
-        bp.support_pending = None;
-        bp.support_local_detail_back = None;
-        bp.store_handoff = None;
+        bp.clear_unfocused_root_input(ctx);
     }
     bp.chat_input_blocked = !focused;
     let target = Playback::resolve(app.state.playing, &shortcuts);
@@ -5631,7 +5621,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
             _ if show_window => continue,
             PadEvent::Touchpads(pads) => {
                 let open = if signed_in { bp.osk_open() } else { app.login.bp_osk_open };
-                bp.osk.update_touchpads(pads, focused && bp.active && open);
+                bp.osk.update_touchpads(if focused { pads } else { Default::default() }, focused && bp.active && open);
             }
             PadEvent::CancelTouchpads => bp.osk.update_touchpads(Default::default(), false),
             PadEvent::CancelOskXHold => bp.osk.set_launcher_osk_x_down(false),
@@ -5639,31 +5629,12 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 if focused && bp.active && signed_in && !app.exiting && !playing
                     && screen_saver::consume_pad_confirm_wake(ctx, down || tap.is_some())
                 {
-                    settings::quick_chat_host::observe_confirm_down(ctx, false);
+                    observe_quick_chat_confirm_down(ctx, false);
                     bp.handoff_tap = None;
                     bp.osk.cancel_confirm();
                     continue;
                 }
-                settings::quick_chat_host::observe_confirm_down(ctx,down);
-                if settings::quick_chat_host::fenced(ctx) && bp.active && !playing {
-                    bp.handoff_tap=None;
-                    bp.osk.cancel_confirm();
-                    continue;
-                }
-                if !down && let Some(menu) = &mut bp.menu
-                    && menu.release_pad(tap.map(|start| start.elapsed())) && focused && bp.active
-                {
-                    bp.queued.push(Press::A);
-                }
-                if !focused || (!down && tap.is_none()) {
-                    // A producer cancellation is not a short tap on the OSK.
-                    bp.queued.retain(|p| *p != Press::A);
-                    bp.handoff_tap = None;
-                    bp.osk.cancel_confirm();
-                } else {
-                    bp.handoff_tap = if down { None } else { tap };
-                    bp.osk.set_confirm_down(down);
-                }
+                bp.handle_confirm_down_event(ctx, focused, playing, down, tap);
             }
             PadEvent::Press(Press::Screenshot) if playing => {
                 // Preserve both source-edge and private-surface fences. On
@@ -5786,6 +5757,224 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DrawerPadRoute { Root, Press(Press), Edge(bool, Option<std::time::Instant>, std::time::Instant), Discard }
+
+pub(in crate::bigpicture) fn observe_quick_chat_confirm_down(ctx: &egui::Context, down: bool) {
+    settings::quick_chat_host::observe_confirm_down(ctx, down);
+    #[cfg(test)]
+    {
+        let key = Id::unique(("m29l-quick-chat-confirm-down", ctx.viewport_id()));
+        ctx.data_mut(|d| d.insert_temp(key, down));
+    }
+}
+
+#[cfg(test)]
+fn quick_chat_confirm_down_observed(ctx: &egui::Context) -> Option<bool> {
+    let key = Id::unique(("m29l-quick-chat-confirm-down", ctx.viewport_id()));
+    ctx.data(|d| d.get_temp::<bool>(key))
+}
+
+impl BigPicture {
+    /// Clear transient ROOT pad/OSK/quick-chat confirm and touch state when
+    /// focus leaves ROOT or hands off to a native drawer.
+    fn clear_unfocused_root_input(&mut self, ctx: &egui::Context) {
+        self.force_quit = None;
+        // A hidden launcher may not paint a frame during this focus change.
+        if let Some(menu) = &mut self.menu {
+            if !menu.revoke_force_quit() { menu.blur(); }
+        }
+        // A footer click is deferred even on pages without a menu.
+        self.modal_keys.clear();
+        self.pointer_hint = None;
+        self.queued.clear();
+        self.handoff_tap = None;
+        self.osk.cancel_confirm();
+        self.osk.update_touchpads(Default::default(), false);
+        observe_quick_chat_confirm_down(ctx, false);
+        self.support_pending = None;
+        self.support_local_detail_back = None;
+        self.store_handoff = None;
+    }
+
+    fn handle_confirm_down_event(
+        &mut self,
+        ctx: &egui::Context,
+        focused: bool,
+        playing: bool,
+        down: bool,
+        tap: Option<Instant>,
+    ) {
+        observe_quick_chat_confirm_down(ctx, focused && down);
+        if settings::quick_chat_host::fenced(ctx) && self.active && !playing {
+            self.handoff_tap = None;
+            self.osk.cancel_confirm();
+            return;
+        }
+        if !down && let Some(menu) = &mut self.menu
+            && menu.release_pad(tap.map(|start| start.elapsed())) && focused && self.active
+        {
+            self.queued.push(Press::A);
+        }
+        if !focused || (!down && tap.is_none()) {
+            // A producer cancellation is not a short tap on the OSK.
+            self.queued.retain(|p| *p != Press::A);
+            self.handoff_tap = None;
+            self.osk.cancel_confirm();
+        } else {
+            self.handoff_tap = if down { None } else { tap };
+            self.osk.set_confirm_down(down);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m29h_focus_loss_and_sleep_clear_quick_chat_confirm_fence() {
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    steam_skin_switch::publish_active_skin(&ctx, steam_skin_switch::ActiveSkin::SteamGameMode);
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+    let theme = Theme::default();
+    let finger = client::TouchpadFinger { down: true, click: true, x: 0.5, y: 0.5 };
+    let released_finger = client::TouchpadFinger { down: true, click: false, x: 0.5, y: 0.5 };
+    let letter_e = Id::unique(("bp-osk-k", 1usize, 3usize));
+    let mut bp = BigPicture { active: true, ..Default::default() };
+    bp.osk.apply_preferences(osk_prefs::OskPreferences {
+        enabled_languages: vec![osk_prefs::OskInputLanguage::EnUsQwerty],
+        ..Default::default()
+    });
+    bp.osk.allow_pinyin(false);
+    bp.osk.instant_menus = true;
+    bp.osk.nav_sounds = false;
+    bp.osk.sync_target(Id::unique("m29l-focus-cancel-osk-field"), "sample");
+
+    let draw_osk = |bp: &mut BigPicture, textures: &mut crate::test_textures::FrameTextures, now: f64, press: Option<Press>| {
+        let mut nav = osk::OskInput::default();
+        if let Some(p) = press { nav.handle_press(p, false); }
+        let mut pending = Some(nav);
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() },
+            |ui| {
+                if let Some(nav) = pending.take() {
+                    actions = osk::draw_overlay(&mut bp.osk, ui, &theme, 1.0, screen, now, "Done", nav);
+                }
+            },
+        );
+        textures.finish(&mut out);
+        actions
+    };
+
+    // Settle initial OSK layout and verify positive control: an uncancelled hold
+    // on 'e' opens its extended-character popup once past the hold threshold.
+    assert!(draw_osk(&mut bp, &mut textures, 1.0, None).is_empty());
+    bp.osk.focus.current = Some(letter_e);
+    bp.handle_confirm_down_event(&ctx, true, false, true, Some(Instant::now()));
+    assert!(draw_osk(&mut bp, &mut textures, 1.1, Some(Press::A)).is_empty());
+    assert!(draw_osk(&mut bp, &mut textures, 1.7, None).is_empty());
+    assert!(bp.osk.extended_popup().is_some(), "fixture must genuinely arm OSK confirm_hold");
+    assert!(bp.osk.extended_popup_cancel());
+    bp.osk.cancel_confirm();
+    assert!(draw_osk(&mut bp, &mut textures, 1.8, None).is_empty());
+
+    let arm = |bp: &mut BigPicture,
+               textures: &mut crate::test_textures::FrameTextures,
+               t: f64| {
+        let now = Instant::now();
+        bp.osk.focus.current = Some(letter_e);
+        bp.handle_confirm_down_event(&ctx, true, false, true, Some(now));
+        bp.handoff_tap = Some(now);
+        bp.queued.push(Press::A);
+        let actions = draw_osk(bp, textures, t, Some(Press::A));
+        assert!(actions.is_empty(), "held confirm arms confirm_hold rather than committing immediately");
+        bp.osk.update_touchpads([finger, Default::default()], true);
+        assert_eq!(quick_chat_confirm_down_observed(&ctx), Some(true));
+    };
+
+    let assert_cleared = |bp: &mut BigPicture,
+                          textures: &mut crate::test_textures::FrameTextures,
+                          t: f64| {
+        assert_eq!(quick_chat_confirm_down_observed(&ctx), Some(false));
+        assert!(bp.handoff_tap.is_none());
+        // Releasing touchpad contact and advancing past long-press threshold
+        // must produce zero actions and no extended popup.
+        bp.osk.update_touchpads([released_finger, Default::default()], true);
+        let actions = draw_osk(bp, textures, t, None);
+        assert!(actions.is_empty(), "cancelled confirm/touchpad must not fire on later frame: {actions:?}");
+        assert!(bp.osk.extended_popup().is_none(), "cancelled confirm hold must not open extended popup");
+        bp.osk.update_touchpads(Default::default(), false);
+    };
+
+    // 1. Focus loss / drawer handoff clears quick-chat confirm fence & OSK hold/touch.
+    arm(&mut bp, &mut textures, 2.0);
+    bp.clear_unfocused_root_input(&ctx);
+    assert!(bp.queued.is_empty());
+    assert_cleared(&mut bp, &mut textures, 3.2);
+
+    // Stale pre-blur ConfirmDown(true) drained while unfocused must not re-latch confirm_down.
+    bp.handle_confirm_down_event(&ctx, false, false, true, Some(Instant::now()));
+    assert_eq!(quick_chat_confirm_down_observed(&ctx), Some(false));
+    assert!(bp.handoff_tap.is_none());
+
+    // Producer cancellation ConfirmDown(false, None) + CancelTouchpads clears
+    // quick-chat confirm fence, queued A, and OSK hold/touchpad state.
+    arm(&mut bp, &mut textures, 4.0);
+    bp.handle_confirm_down_event(&ctx, true, false, false, None);
+    bp.osk.update_touchpads(Default::default(), false);
+    assert!(!bp.queued.contains(&Press::A));
+    assert_cleared(&mut bp, &mut textures, 5.2);
+
+    // 2. PIN input fence (retire_pin_input + apply_pin_input_boundary) drains stale pad
+    //    events and synchronously clears quick-chat confirm_down and OSK touch/confirm.
+    arm(&mut bp, &mut textures, 6.0);
+    let (tx, rx) = mpsc::channel();
+    tx.send(PadEvent::ConfirmDown(true, Some(Instant::now()), Instant::now())).unwrap();
+    tx.send(PadEvent::Connected(2)).unwrap();
+    bp.pad = Some(rx);
+    bp.retire_pin_input();
+    let mut pin_out = ctx.run_ui(
+        egui::RawInput { screen_rect: Some(screen), time: Some(6.1), ..Default::default() },
+        |ui| { bp.apply_pin_input_boundary(ui.ctx()); },
+    );
+    textures.finish(&mut pin_out);
+    assert_eq!(bp.pads, 2);
+    assert!(bp.queued.is_empty());
+    assert_cleared(&mut bp, &mut textures, 7.2);
+
+    // 3. Launch menu fence clears quick-chat confirm_down and OSK touch/confirm.
+    arm(&mut bp, &mut textures, 8.0);
+    let (tx, rx) = mpsc::channel();
+    tx.send(PadEvent::ConfirmDown(true, Some(Instant::now()), Instant::now())).unwrap();
+    tx.send(PadEvent::Connected(1)).unwrap();
+    bp.pad = Some(rx);
+    let mut fence_out = ctx.run_ui(
+        egui::RawInput { screen_rect: Some(screen), time: Some(8.1), ..Default::default() },
+        |ui| { bp.fence_launch_menu_input(ui.ctx()); },
+    );
+    textures.finish(&mut fence_out);
+    assert_eq!(bp.pads, 1);
+    assert!(bp.queued.is_empty());
+    assert_cleared(&mut bp, &mut textures, 9.3);
+
+    // 4. QuickTest consumer boundary clears quick-chat confirm_down and OSK touch/confirm.
+    arm(&mut bp, &mut textures, 10.0);
+    let mut qt_out = ctx.run_ui(
+        egui::RawInput { screen_rect: Some(screen), time: Some(10.1), ..Default::default() },
+        |ui| { input::clear_quicktest_frame_input(&mut bp, ui.ctx()); },
+    );
+    textures.finish(&mut qt_out);
+    assert!(bp.queued.is_empty());
+    assert_cleared(&mut bp, &mut textures, 11.3);
+
+    // 5. Sleep / resume invalidation (invalidate_input -> discard_root_input) clears
+    //    quick-chat confirm_down and OSK touch/confirm even when the channel rotates.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        arm(&mut bp, &mut textures, 12.0);
+        bp.invalidate_input(&ctx, true);
+        assert!(bp.queued.is_empty());
+        assert_cleared(&mut bp, &mut textures, 13.2);
+    }
+}
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn sync_drawer_pad_focus(previous: &mut Option<u64>, owner: Option<u64>, focused: bool,
@@ -7064,6 +7253,7 @@ fn hard_recording_boundary(owner: Option<u64>, launch: Option<RecordingIdentity>
 pub(crate) fn fence_recording_inactive(app: &mut SteamApp) {
     client::voice::local_monitor::revoke_all();
     retire_manual_transition_toast(app);
+    cancel_recording_terminal_verifications();
     app.replay_exit_notice = None;
     crate::overlay::revoke_pending_screenshot();
     publish_replay_queue_target(None);
@@ -7083,6 +7273,7 @@ pub(crate) fn revoke_recording_ui(app: &mut SteamApp) {
     client::voice::local_monitor::revoke_all();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     retire_manual_transition_toast(app);
+    cancel_recording_terminal_verifications();
     app.replay_exit_notice = None;
     crate::overlay::revoke_pending_screenshot();
     soundtrack::revoke();
@@ -7339,6 +7530,383 @@ fn reduce_recording_terminal<Asset>(
     }
 }
 
+const RECORDING_TERMINAL_VERIFY_WORKERS: usize = 2;
+const RECORDING_TERMINAL_VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct VerifiedTerminalReceipt<Asset> {
+    scope: RecordingScope,
+    job_id: u64,
+    epoch: u64,
+    generation: u64,
+    asset: Option<(u64, Asset)>,
+}
+
+struct TerminalVerifyTask<Asset> {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    output: std::sync::Arc<std::sync::Mutex<Option<VerifiedTerminalReceipt<Asset>>>>,
+}
+
+struct PendingTerminalVerify<Asset> {
+    owner: u64,
+    epoch: u64,
+    generation: u64,
+    scope: RecordingScope,
+    receipt: system::recording::RecordingSaveReceipt,
+    started: Instant,
+    task: TerminalVerifyTask<Asset>,
+}
+
+struct QueuedTerminalVerify {
+    owner: u64,
+    epoch: u64,
+    scope: RecordingScope,
+    receipt: system::recording::RecordingSaveReceipt,
+    enqueued_at: Instant,
+}
+
+/// Bounded nonblocking terminal publication verifier owned by ROOT poll.
+/// Disk/SHA-256 verification runs off the manager lock; ROOT consumes only
+/// small `(scope, job_id, epoch, generation)` receipts and revalidates current
+/// authorization and publication proof before emitting any notice.
+struct RecordingTerminalVerifier<Asset> {
+    next_generation: u64,
+    timeout: std::time::Duration,
+    workers: [Option<(
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )>; RECORDING_TERMINAL_VERIFY_WORKERS],
+    in_flight: Vec<PendingTerminalVerify<Asset>>,
+    queued: std::collections::VecDeque<QueuedTerminalVerify>,
+}
+
+impl<Asset> Default for RecordingTerminalVerifier<Asset> {
+    fn default() -> Self {
+        Self::new(RECORDING_TERMINAL_VERIFY_TIMEOUT)
+    }
+}
+
+impl<Asset> RecordingTerminalVerifier<Asset> {
+    fn new(timeout: std::time::Duration) -> Self {
+        Self {
+            next_generation: 0,
+            timeout,
+            workers: [None, None],
+            in_flight: Vec::new(),
+            queued: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.in_flight.is_empty() || !self.queued.is_empty()
+    }
+
+    fn cancel_all(&mut self) {
+        use std::sync::atomic::Ordering;
+        for pending in self.in_flight.drain(..) {
+            pending.task.cancelled.store(true, Ordering::Release);
+        }
+        for slot in &mut self.workers {
+            if let Some((cancelled, finished)) = slot.as_ref() {
+                cancelled.store(true, Ordering::Release);
+                if finished.load(Ordering::Acquire) {
+                    *slot = None;
+                }
+            }
+        }
+        self.queued.clear();
+    }
+
+    fn reap_workers(&mut self) {
+        use std::sync::atomic::Ordering;
+        for slot in &mut self.workers {
+            if slot.as_ref().is_some_and(|(_, finished)| finished.load(Ordering::Acquire)) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn free_worker_slot(&mut self) -> Option<usize> {
+        self.reap_workers();
+        self.workers.iter().position(Option::is_none)
+    }
+
+    fn can_enqueue_verify(
+        receipt: &system::recording::RecordingSaveReceipt,
+        current_owner: Option<u64>,
+        launch_epoch: u64,
+    ) -> Option<RecordingScope> {
+        if receipt.result.is_err() || !receipt.duration_ms.is_some_and(|ms| ms > 0) || launch_epoch == 0 {
+            return None;
+        }
+        let scope = receipt.scope.as_ref()?;
+        (Some(scope.account) == current_owner
+            && scope.valid()
+            && receipt.requested_app_id == Some(scope.app_id))
+            .then(|| scope.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn poll_and_deliver(
+        &mut self,
+        ui: &mut crate::app::client_lifecycle::RecordingUiLifecycle,
+        exit_slot: &mut Option<ReplayExitNotice>,
+        current_owner: Option<u64>,
+        launch: Option<RecordingIdentity>,
+        launch_epoch: u64,
+        private: bool,
+        now: Instant,
+        drained: Vec<system::recording::RecordingSaveReceipt>,
+        mut start_verify: impl FnMut(
+            u64,
+            u64,
+            &RecordingScope,
+            &system::recording::RecordingSaveReceipt,
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> Option<TerminalVerifyTask<Asset>>,
+        mut validate: impl FnMut(
+            &system::recording::RecordingSaveReceipt,
+            &RecordingScope,
+            (u64, Asset),
+        ) -> Option<(u64, Asset)>,
+        mut on_notice: impl FnMut(&system::recording::RecordingSaveReceipt, RecordingTerminalNotice<Asset>),
+    ) -> bool {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        self.reap_workers();
+
+        // 1. Retire any verification from a previous owner or login epoch.
+        let mut active = Vec::with_capacity(self.in_flight.len());
+        for pending in self.in_flight.drain(..) {
+            if launch_epoch != 0
+                && Some(pending.owner) == current_owner
+                && pending.epoch == launch_epoch
+            {
+                active.push(pending);
+            } else {
+                pending.task.cancelled.store(true, Ordering::Release);
+            }
+        }
+        self.queued.retain(|q| {
+            launch_epoch != 0 && Some(q.owner) == current_owner && q.epoch == launch_epoch
+        });
+
+        // 2. Collect settled (completed, failed, worker-exited, or timed-out) receipts.
+        let mut settled: Vec<(system::recording::RecordingSaveReceipt, Option<(u64, Asset)>)> = Vec::new();
+        for pending in active {
+            let timed_out = now.saturating_duration_since(pending.started) >= self.timeout;
+            let exited = pending.task.finished.load(Ordering::Acquire);
+            let output = pending
+                .task
+                .output
+                .try_lock()
+                .ok()
+                .and_then(|mut guard| guard.take())
+                .or_else(|| {
+                    if exited {
+                        pending.task.output.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    } else {
+                        None
+                    }
+                });
+            if timed_out {
+                pending.task.cancelled.store(true, Ordering::Release);
+                settled.push((pending.receipt, None));
+            } else if let Some(verified) = output {
+                let matched = (verified.generation == pending.generation
+                    && verified.epoch == launch_epoch
+                    && launch_epoch != 0
+                    && verified.scope == pending.scope
+                    && verified.job_id == pending.receipt.job_id)
+                    .then_some(verified.asset)
+                    .flatten();
+                settled.push((pending.receipt, matched));
+            } else if exited {
+                settled.push((pending.receipt, None));
+            } else {
+                self.in_flight.push(pending);
+            }
+        }
+        for (receipt, verified) in settled {
+            deliver_recording_terminal(
+                ui, exit_slot, current_owner, launch, launch_epoch, private, &receipt, now,
+                verified, &mut validate, &mut on_notice,
+            );
+        }
+
+        // 3. Process newly drained manager receipts: failures/non-verifiable items
+        // settle immediately in memory; verifiable successes enter the bounded queue.
+        for receipt in drained {
+            if let Some(scope) = Self::can_enqueue_verify(&receipt, current_owner, launch_epoch) {
+                let duplicate = self.in_flight.iter().any(|p| p.owner == scope.account && p.receipt.job_id == receipt.job_id)
+                    || self.queued.iter().any(|q| q.owner == scope.account && q.receipt.job_id == receipt.job_id);
+                if !duplicate {
+                    self.queued.push_back(QueuedTerminalVerify {
+                        owner: scope.account,
+                        epoch: launch_epoch,
+                        scope,
+                        receipt,
+                        enqueued_at: now,
+                    });
+                }
+            } else {
+                deliver_recording_terminal(
+                    ui, exit_slot, current_owner, launch, launch_epoch, private, &receipt, now,
+                    None, &mut validate, &mut on_notice,
+                );
+            }
+        }
+
+        // 4. Launch queued verifications into bounded worker slots (or time out if wedged).
+        while let Some(front) = self.queued.front() {
+            if now.saturating_duration_since(front.enqueued_at) >= self.timeout {
+                let expired = self.queued.pop_front().expect("checked front");
+                deliver_recording_terminal(
+                    ui, exit_slot, current_owner, launch, launch_epoch, private, &expired.receipt, now,
+                    None, &mut validate, &mut on_notice,
+                );
+                continue;
+            }
+            let Some(slot_idx) = self.free_worker_slot() else { break; };
+            let next = self.queued.pop_front().expect("checked front");
+            self.next_generation = self.next_generation.wrapping_add(1).max(1);
+            let generation = self.next_generation;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let finished = Arc::new(AtomicBool::new(false));
+            if let Some(task) = start_verify(
+                next.epoch,
+                generation,
+                &next.scope,
+                &next.receipt,
+                Arc::clone(&cancelled),
+                Arc::clone(&finished),
+            ) {
+                self.workers[slot_idx] = Some((Arc::clone(&task.cancelled), Arc::clone(&task.finished)));
+                self.in_flight.push(PendingTerminalVerify {
+                    owner: next.owner,
+                    epoch: next.epoch,
+                    generation,
+                    scope: next.scope,
+                    receipt: next.receipt,
+                    started: now,
+                    task,
+                });
+            } else {
+                deliver_recording_terminal(
+                    ui, exit_slot, current_owner, launch, launch_epoch, private, &next.receipt, now,
+                    None, &mut validate, &mut on_notice,
+                );
+            }
+        }
+
+        self.reap_workers();
+        self.has_pending()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_recording_terminal<Asset>(
+    ui: &mut crate::app::client_lifecycle::RecordingUiLifecycle,
+    exit_slot: &mut Option<ReplayExitNotice>,
+    current_owner: Option<u64>,
+    launch: Option<RecordingIdentity>,
+    launch_epoch: u64,
+    private: bool,
+    receipt: &system::recording::RecordingSaveReceipt,
+    now: Instant,
+    verified: Option<(u64, Asset)>,
+    validate: &mut impl FnMut(&system::recording::RecordingSaveReceipt, &RecordingScope, (u64, Asset)) -> Option<(u64, Asset)>,
+    on_notice: &mut impl FnMut(&system::recording::RecordingSaveReceipt, RecordingTerminalNotice<Asset>),
+) {
+    let mut verified = verified;
+    let notice = reduce_recording_terminal(
+        ui, exit_slot, current_owner, launch, launch_epoch, private, receipt, now,
+        |scope| verified.take().and_then(|item| validate(receipt, scope, item)),
+    );
+    if let Some(notice) = notice {
+        on_notice(receipt, notice);
+    }
+}
+
+fn recording_terminal_verifier()
+    -> &'static std::sync::Mutex<RecordingTerminalVerifier<system::recording::RecordingAssetReceipt>>
+{
+    static VERIFIER: std::sync::OnceLock<
+        std::sync::Mutex<RecordingTerminalVerifier<system::recording::RecordingAssetReceipt>>,
+    > = std::sync::OnceLock::new();
+    VERIFIER.get_or_init(Default::default)
+}
+
+fn cancel_recording_terminal_verifications() {
+    recording_terminal_verifier()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cancel_all();
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_recording_terminal_verify(
+    root: Option<&std::path::Path>,
+    epoch: u64,
+    generation: u64,
+    scope: &RecordingScope,
+    receipt: &system::recording::RecordingSaveReceipt,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Option<TerminalVerifyTask<system::recording::RecordingAssetReceipt>> {
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+
+    let root = root?.to_path_buf();
+    let expected_path = receipt.result.as_ref().ok()?.clone();
+    let expected_duration = receipt.duration_ms.filter(|&ms| ms > 0)?;
+    let job_id = receipt.job_id;
+    let worker_scope = scope.clone();
+    let output = Arc::new(Mutex::new(None));
+    let worker_output = Arc::clone(&output);
+    let worker_cancelled = Arc::clone(&cancelled);
+    let worker_finished = Arc::clone(&finished);
+    let started = Instant::now();
+    std::thread::Builder::new()
+        .name("aurora-rec-verify".into())
+        .spawn(move || {
+            struct FinishOnDrop(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for FinishOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _finish = FinishOnDrop(worker_finished);
+            let current = || {
+                !worker_cancelled.load(Ordering::Acquire)
+                    && started.elapsed() < RECORDING_TERMINAL_VERIFY_TIMEOUT
+            };
+            let asset = system::recording::verify_published_asset_in(
+                &root,
+                &worker_scope,
+                job_id,
+                &expected_path,
+                expected_duration,
+                &current,
+            );
+            if !worker_cancelled.load(Ordering::Acquire) {
+                *worker_output.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+                    VerifiedTerminalReceipt {
+                        scope: worker_scope,
+                        job_id,
+                        epoch,
+                        generation,
+                        asset: asset.map(|a| (a.duration_ms, a)),
+                    },
+                );
+            }
+        })
+        .ok()?;
+    Some(TerminalVerifyTask { cancelled, finished, output })
+}
+
 // Keep the new presentation separate from save results. The existing
 // explicit-operation feedback route owns the timeout, renderer and input
 // policy; this scope witness lets its owner retire only its own queued card.
@@ -7436,6 +8004,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
     if app.demo {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {retire_capture_failure_toast(app);publish_replay_queue_target(None);}
+        cancel_recording_terminal_verifications();
         app.recording_ui.retire_manual_key_cover();
         return false;
     }
@@ -7460,7 +8029,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
         || app.resume.as_ref().is_some_and(|monitor| monitor.has_pending());
     ReplayExitNotice::retire_if_blocked(&mut app.replay_exit_notice, &app.state, exit_blocked);
     let instant = Instant::now();
-    let (notices, mode, saving_before_drain) = {
+    let (mut notices, mode, saving_before_drain, drained, recordings_dir, capture_failure_notice) = {
         let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
         let mode = effective_recording_mode(launch, manager.config().mode);
         // Leaving the ordinary menu, expiry or a mode change burns only an
@@ -7657,44 +8226,17 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                 app.bigpicture.manual_transition_toast = Some(card);
             }
         }
+        let mut drained = Vec::new();
         let saving_before_drain = drain_recording_save_receipts(
             &mut *manager,
             RecordingManager::is_saving,
             RecordingManager::take_completed_save_receipt,
-            |manager, receipt| {
-                let notice = reduce_recording_terminal(
-                    &mut app.recording_ui, &mut app.replay_exit_notice,
-                    current_owner, launch, app.state.launch_epoch, private, &receipt, instant,
-                    |scope| {
-                        // Match against the indexed, verified *actual*
-                        // publication, not the provisional MP4 admission.
-                        manager.published_asset(scope.account, receipt.job_id).filter(|asset| {
-                            &asset.scope == scope && asset.job_id == receipt.job_id
-                                && publication_matches(&receipt.result, receipt.duration_ms, &asset.path,
-                                    asset.duration_ms, asset.container, &asset.sha256)
-                        }).map(|asset| (asset.duration_ms, asset))
-                    },
-                );
-                match notice {
-                    Some(RecordingTerminalNotice::Saved { epoch, duration_ms, asset }) => {
-                        // Only a verified publication can mint the success key.
-                        let Some(scope) = receipt.scope.as_ref() else { return };
-                        let key = crate::app::ReplayFeedbackKey::new(scope.account, scope.app_id,
-                            scope.session, epoch, receipt.job_id);
-                        notices.push((t!("Clip saved locally"), format!("{duration_ms} ms"),
-                            Some((key, asset))));
-                    }
-                    Some(RecordingTerminalNotice::Failed(reason)) => {
-                        // A privacy-safe category only: no path, success key,
-                        // Media navigation, or new save/retry authority.
-                        notices.push((t!("Recording"), reason.message().to_owned(), None));
-                    }
-                    None => {}
-                }
-            },
+            |_, receipt| drained.push(receipt),
         );
-        // No live worker and the FIFO is empty. Never retain an orphan.
-        if !saving_before_drain { app.replay_exit_notice = None; }
+        #[cfg(target_os = "linux")]
+        let recordings_dir = manager.recordings_dir_path();
+        #[cfg(not(target_os = "linux"))]
+        let recordings_dir: Option<std::path::PathBuf> = None;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if uncovered && !hard && mode == RecordingMode::Background && !saving_before_drain
             && launch.is_some_and(|(_, id, _)| recording_new_entry_allowed(
@@ -7712,12 +8254,95 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
             });
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            publish_manual_or_background_key(app,&manager,mode,uncovered&&!hard,instant);
-            if let Some(notice)=capture_failure_notice{notices.push(notice);}
-        }
-        (notices, mode, saving_before_drain)
+        publish_manual_or_background_key(app,&manager,mode,uncovered&&!hard,instant);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let capture_failure_notice: Option<(&'static str, String, Option<(crate::app::ReplayFeedbackKey, system::recording::RecordingAssetReceipt)>)> = None;
+        (notices, mode, saving_before_drain, drained, recordings_dir, capture_failure_notice)
     };
+    let verifier_pending = {
+        let mut verifier = recording_terminal_verifier()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        verifier.poll_and_deliver(
+            &mut app.recording_ui,
+            &mut app.replay_exit_notice,
+            current_owner,
+            launch,
+            app.state.launch_epoch,
+            private,
+            instant,
+            drained,
+            |epoch, generation, scope, receipt, cancelled, finished| {
+                #[cfg(target_os = "linux")]
+                {
+                    spawn_recording_terminal_verify(
+                        recordings_dir.as_deref(),
+                        epoch,
+                        generation,
+                        scope,
+                        receipt,
+                        cancelled,
+                        finished,
+                    )
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (&recordings_dir, epoch, generation, scope, receipt, cancelled, finished);
+                    None
+                }
+            },
+            |receipt, scope, (duration_ms, asset)| {
+                // Match against the indexed, verified *actual* publication,
+                // not the provisional MP4 admission.
+                (&asset.scope == scope
+                    && asset.job_id == receipt.job_id
+                    && duration_ms == asset.duration_ms
+                    && publication_matches(
+                        &receipt.result,
+                        receipt.duration_ms,
+                        &asset.path,
+                        asset.duration_ms,
+                        asset.container,
+                        &asset.sha256,
+                    ))
+                    .then_some((asset.duration_ms, asset))
+            },
+            |receipt, notice| match notice {
+                RecordingTerminalNotice::Saved { epoch, duration_ms, asset } => {
+                    // Only a verified publication can mint the success key.
+                    let Some(scope) = receipt.scope.as_ref() else { return };
+                    let key = crate::app::ReplayFeedbackKey::new(
+                        scope.account,
+                        scope.app_id,
+                        scope.session,
+                        epoch,
+                        receipt.job_id,
+                    );
+                    notices.push((
+                        t!("Clip saved locally"),
+                        format!("{duration_ms} ms"),
+                        Some((key, asset)),
+                    ));
+                }
+                RecordingTerminalNotice::Failed(reason) => {
+                    // A privacy-safe category only: no path, success key,
+                    // Media navigation, or new save/retry authority.
+                    notices.push((t!("Recording"), reason.message().to_owned(), None));
+                }
+            },
+        )
+    };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if verifier_pending {
+        app.bigpicture.save30_witness = None;
+    }
+    // No live worker, no bounded terminal verification in flight, and the FIFO is empty.
+    if !saving_before_drain && !verifier_pending {
+        app.replay_exit_notice = None;
+    }
+    if let Some(notice) = capture_failure_notice {
+        notices.push(notice);
+    }
     for (title, body, replay_key) in notices {
         if let Some((key, asset)) = replay_key {
             app.toast_verified_replay(now, key, asset, title, body);
@@ -7730,7 +8355,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
     recording_poll_needs_wake(
         mode,
         launch.is_some(),
-        saving_before_drain,
+        saving_before_drain || verifier_pending,
         app.recording_ui.has_review(),
         recording_trim_needs_wake(app),
     )
@@ -7995,6 +8620,425 @@ fn w52_replay_exit_failure_fifo_before_and_after_stop_is_one_generic_notice() {
         assert_eq!(display.len(), 1);
         assert!(fifo.is_empty());
         assert!(!ui.recent_busy(Some(original)));
+    }
+
+    // Nonblocking terminal verifier preserves the exact exit-handoff & in-game
+    // once-only semantics: failed receipts never invoke the background verifier,
+    // while verifiable Ok receipts keep exit_slot alive until verified once.
+    for exit_first in [false, true] {
+        let (mut ui, mut state, scope, mut receipt) = exit_terminal_fixture();
+        let original = recording_scope_identity(&scope);
+        receipt.result = Ok("verified.mkv".into());
+        receipt.duration_ms = Some(5300);
+        let mut slot = if exit_first {
+            exit_terminal_stop(&mut ui, &mut state, &scope)
+        } else { None };
+        let launch = if exit_first { None } else { Some(original) };
+        let mut verifier = RecordingTerminalVerifier::<&'static str>::new(std::time::Duration::from_secs(5));
+        let mut handle_output = None;
+        let mut handle_finished = None;
+        let mut display = Vec::new();
+        let sha = "a".repeat(64);
+        let pending = verifier.poll_and_deliver(
+            &mut ui, &mut slot, Some(11), launch, 44, false, now, vec![receipt.clone()],
+            |epoch, generation, req_scope, req_receipt, cancelled, finished| {
+                assert_eq!((epoch, req_scope, req_receipt.job_id), (44, &scope, 55));
+                let output = std::sync::Arc::new(std::sync::Mutex::new(None));
+                handle_output = Some((generation, std::sync::Arc::clone(&output)));
+                handle_finished = Some(std::sync::Arc::clone(&finished));
+                Some(TerminalVerifyTask { cancelled, finished, output })
+            },
+            |r, _, (ms, asset)| {
+                publication_matches(&r.result, r.duration_ms, std::path::Path::new("verified.mkv"),
+                    ms, RecordingAssetContainer::Matroska, &sha).then_some((ms, asset))
+            },
+            |_, notice| display.push(notice),
+        );
+        assert!(pending);
+        assert!(display.is_empty());
+        assert!(ui.recent_busy(Some(original)) || exit_first);
+        if exit_first { assert!(slot.is_some()); }
+        let (generation, out) = handle_output.take().unwrap();
+        *out.lock().unwrap() = Some(VerifiedTerminalReceipt {
+            scope: scope.clone(), job_id: 55, epoch: 44, generation,
+            asset: Some((5300, "verified-asset")),
+        });
+        handle_finished.take().unwrap().store(true, std::sync::atomic::Ordering::Release);
+        let still_pending = verifier.poll_and_deliver(
+            &mut ui, &mut slot, Some(11), launch, 44, false,
+            now + std::time::Duration::from_millis(50), Vec::new(),
+            |_, _, _, _, _, _| panic!("no duplicate verify spawn"),
+            |r, _, (ms, asset)| {
+                publication_matches(&r.result, r.duration_ms, std::path::Path::new("verified.mkv"),
+                    ms, RecordingAssetContainer::Matroska, &sha).then_some((ms, asset))
+            },
+            |_, notice| display.push(notice),
+        );
+        assert!(!still_pending);
+        assert!(slot.is_none());
+        assert_eq!(display.len(), 1);
+        assert!(matches!(display[0], RecordingTerminalNotice::Saved {
+            epoch: 44, duration_ms: 5300, asset: "verified-asset"
+        }));
+        assert_ne!(ui.media_revision(11, 7), 0);
+        assert!(!ui.recent_busy(Some(original)));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_terminal_verifier_handles_hang_failure_stale_epoch_and_two_job_queue() {
+    use crate::app::client_lifecycle::RecordingSaveFailure as Failure;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    let now = Instant::now();
+    let sha = "b".repeat(64);
+    let ok_receipt = |scope: &RecordingScope, job_id: u64, name: &str| {
+        system::recording::RecordingSaveReceipt {
+            job_id,
+            scope: Some(scope.clone()),
+            requested_app_id: Some(scope.app_id),
+            expected_path: Some(name.into()),
+            result: Ok(name.into()),
+            duration_ms: Some(5300),
+            recovery_path: None,
+        }
+    };
+
+    // 1. Fake verifier hangs past bounded timeout (in-game + post-exit):
+    // cancels worker, emits PublicationUnconfirmed in-game / None on exit,
+    // never bumps media_revision, and ignores any late output after timeout.
+    for exit_first in [false, true] {
+        let (mut ui, mut state, scope, _) = exit_terminal_fixture();
+        let original = recording_scope_identity(&scope);
+        let receipt = ok_receipt(&scope, 55, "hung.mkv");
+        let mut slot = if exit_first {
+            exit_terminal_stop(&mut ui, &mut state, &scope)
+        } else { None };
+        let launch = if exit_first { None } else { Some(original) };
+        let mut verifier = RecordingTerminalVerifier::<&'static str>::new(std::time::Duration::from_secs(5));
+        let mut captured: Option<(u64, Arc<AtomicBool>, Arc<AtomicBool>, Arc<Mutex<Option<VerifiedTerminalReceipt<&'static str>>>>)> = None;
+        let mut display = Vec::new();
+        assert!(verifier.poll_and_deliver(
+            &mut ui, &mut slot, Some(11), launch, 44, false, now, vec![receipt.clone()],
+            |_, generation, _, _, cancelled, finished| {
+                let output = Arc::new(Mutex::new(None));
+                captured = Some((generation, Arc::clone(&cancelled), Arc::clone(&finished), Arc::clone(&output)));
+                Some(TerminalVerifyTask { cancelled, finished, output })
+            },
+            |_, _, item| Some(item),
+            |_, notice| display.push(notice),
+        ));
+        let (generation, cancelled, finished, output) = captured.take().unwrap();
+        // Before deadline: still pending, not cancelled.
+        assert!(verifier.poll_and_deliver(
+            &mut ui, &mut slot, Some(11), launch, 44, false,
+            now + std::time::Duration::from_secs(4), Vec::new(),
+            |_, _, _, _, _, _| panic!("unexpected respawn"),
+            |_, _, item| Some(item),
+            |_, notice| display.push(notice),
+        ));
+        assert!(!cancelled.load(Ordering::Acquire) && display.is_empty());
+        // At deadline: cancelled and settled cleanly.
+        assert!(!verifier.poll_and_deliver(
+            &mut ui, &mut slot, Some(11), launch, 44, false,
+            now + std::time::Duration::from_secs(5), Vec::new(),
+            |_, _, _, _, _, _| panic!("unexpected respawn"),
+            |_, _, item| Some(item),
+            |_, notice| display.push(notice),
+        ));
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(slot.is_none());
+        assert_eq!(ui.media_revision(11, 7), 0);
+        if exit_first {
+            assert!(display.is_empty(), "timed-out exit verification must stay silent");
+        } else {
+            assert!(matches!(
+                display.as_slice(),
+                [RecordingTerminalNotice::Failed(Failure::PublicationUnconfirmed)]
+            ));
+        }
+        // Late response from the hung worker is ignored and frees its worker slot.
+        *output.lock().unwrap() = Some(VerifiedTerminalReceipt {
+            scope: scope.clone(), job_id: 55, epoch: 44, generation,
+            asset: Some((5300, "too-late")),
+        });
+        finished.store(true, Ordering::Release);
+        assert!(!verifier.poll_and_deliver(
+            &mut ui, &mut slot, Some(11), launch, 44, false,
+            now + std::time::Duration::from_secs(6), Vec::new(),
+            |_, _, _, _, _, _| panic!("no respawn on reap"),
+            |_, _, item| Some(item),
+            |_, notice| display.push(notice),
+        ));
+        assert!(verifier.workers.iter().all(Option::is_none));
+        // Adversarial duplicate receipt after timeout still cannot produce a Saved notice.
+        let before_dup = display.len();
+        assert!(verifier.poll_and_deliver(
+            &mut ui, &mut slot, Some(11), launch, 44, false,
+            now + std::time::Duration::from_secs(7), vec![receipt],
+            |_, dup_generation, _, _, dup_cancelled, dup_finished| {
+                dup_finished.store(true, Ordering::Release);
+                Some(TerminalVerifyTask {
+                    cancelled: dup_cancelled,
+                    finished: dup_finished,
+                    output: Arc::new(Mutex::new(Some(VerifiedTerminalReceipt {
+                        scope: scope.clone(), job_id: 55, epoch: 44, generation: dup_generation,
+                        asset: Some((5300, "dup-late")),
+                    }))),
+                })
+            },
+            |_, _, item| Some(item),
+            |_, notice| display.push(notice),
+        ));
+        assert!(!verifier.poll_and_deliver(
+            &mut ui, &mut slot, Some(11), launch, 44, false,
+            now + std::time::Duration::from_secs(7) + std::time::Duration::from_millis(10), Vec::new(),
+            |_, _, _, _, _, _| panic!("no respawn"),
+            |_, _, item| Some(item),
+            |_, notice| display.push(notice),
+        ));
+        assert_eq!(display.len(), before_dup);
+        assert_eq!(ui.media_revision(11, 7), 0);
+    }
+
+    // 2. Fake verifier failure (explicit None + worker exit without output + bad SHA):
+    for mode in 0..3 {
+        let (mut ui, _, scope, _) = exit_terminal_fixture();
+        let launch = Some(recording_scope_identity(&scope));
+        let receipt = ok_receipt(&scope, 55, "bad.mkv");
+        let mut slot = None;
+        let mut verifier = RecordingTerminalVerifier::<&'static str>::new(std::time::Duration::from_secs(5));
+        let mut display = Vec::new();
+        let mut task_handles = None;
+        assert!(verifier.poll_and_deliver(
+            &mut ui, &mut slot, Some(11), launch, 44, false, now, vec![receipt],
+            |_, generation, _, _, cancelled, finished| {
+                let output = Arc::new(Mutex::new(None));
+                task_handles = Some((generation, Arc::clone(&finished), Arc::clone(&output)));
+                Some(TerminalVerifyTask { cancelled, finished, output })
+            },
+            |r, _, (ms, asset)| {
+                let check_sha = if mode == 2 { "short" } else { sha.as_str() };
+                publication_matches(&r.result, r.duration_ms, std::path::Path::new("bad.mkv"),
+                    ms, RecordingAssetContainer::Matroska, check_sha).then_some((ms, asset))
+            },
+            |_, notice| display.push(notice),
+        ));
+        let (generation, finished, output) = task_handles.take().unwrap();
+        match mode {
+            0 => *output.lock().unwrap() = Some(VerifiedTerminalReceipt {
+                scope: scope.clone(), job_id: 55, epoch: 44, generation, asset: None,
+            }),
+            1 => {} // worker exits without writing output (panic/abort)
+            _ => *output.lock().unwrap() = Some(VerifiedTerminalReceipt {
+                scope: scope.clone(), job_id: 55, epoch: 44, generation,
+                asset: Some((5300, "bad-sha")),
+            }),
+        }
+        finished.store(true, Ordering::Release);
+        assert!(!verifier.poll_and_deliver(
+            &mut ui, &mut slot, Some(11), launch, 44, false,
+            now + std::time::Duration::from_millis(10), Vec::new(),
+            |_, _, _, _, _, _| panic!("no respawn"),
+            |r, _, (ms, asset)| {
+                let check_sha = if mode == 2 { "short" } else { sha.as_str() };
+                publication_matches(&r.result, r.duration_ms, std::path::Path::new("bad.mkv"),
+                    ms, RecordingAssetContainer::Matroska, check_sha).then_some((ms, asset))
+            },
+            |_, notice| display.push(notice),
+        ));
+        assert!(matches!(
+            display.as_slice(),
+            [RecordingTerminalNotice::Failed(Failure::PublicationUnconfirmed)]
+        ), "mode {mode}");
+        assert_eq!(ui.media_revision(11, 7), 0);
+    }
+
+    // 3. Stale-epoch / old-generation receipts (session epoch advanced OR mismatched
+    // epoch/generation/job/scope inside returned small receipt):
+    {
+        let (mut ui, _, scope, _) = exit_terminal_fixture();
+        let launch = Some(recording_scope_identity(&scope));
+        let receipt = ok_receipt(&scope, 55, "stale.mkv");
+        let mut slot = None;
+        let mut verifier = RecordingTerminalVerifier::<&'static str>::new(std::time::Duration::from_secs(5));
+        let mut display = Vec::new();
+        let mut captured = None;
+        assert!(verifier.poll_and_deliver(
+            &mut ui, &mut slot, Some(11), launch, 44, false, now, vec![receipt],
+            |_, generation, _, _, cancelled, finished| {
+                let output = Arc::new(Mutex::new(None));
+                captured = Some((generation, Arc::clone(&cancelled), Arc::clone(&finished), Arc::clone(&output)));
+                Some(TerminalVerifyTask { cancelled, finished, output })
+            },
+            |_, _, item| Some(item),
+            |_, notice| display.push(notice),
+        ));
+        let (generation, cancelled, finished, output) = captured.take().unwrap();
+        *output.lock().unwrap() = Some(VerifiedTerminalReceipt {
+            scope: scope.clone(), job_id: 55, epoch: 44, generation,
+            asset: Some((5300, "old-epoch-asset")),
+        });
+        finished.store(true, Ordering::Release);
+        ui.bind_session(Some(11), 45, launch);
+        assert!(!verifier.poll_and_deliver(
+            &mut ui, &mut slot, Some(11), launch, 45, false,
+            now + std::time::Duration::from_millis(20), Vec::new(),
+            |_, _, _, _, _, _| panic!("no respawn"),
+            |_, _, item| Some(item),
+            |_, notice| display.push(notice),
+        ));
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(display.is_empty());
+        assert_eq!(ui.media_revision(11, 7), 0);
+
+        // Adversarial small receipt with wrong epoch/generation/job/scope while
+        // the current slot is active: must be rejected (never Saved).
+        for mismatch in 0..4 {
+            let (mut ui, _, scope, _) = exit_terminal_fixture();
+            let launch = Some(recording_scope_identity(&scope));
+            let receipt = ok_receipt(&scope, 55, "mismatch.mkv");
+            let mut slot = None;
+            let mut verifier = RecordingTerminalVerifier::<&'static str>::new(std::time::Duration::from_secs(5));
+            let mut display = Vec::new();
+            let mut handles = None;
+            assert!(verifier.poll_and_deliver(
+                &mut ui, &mut slot, Some(11), launch, 44, false, now, vec![receipt],
+                |_, generation, _, _, cancelled, finished| {
+                    let output = Arc::new(Mutex::new(None));
+                    handles = Some((generation, Arc::clone(&finished), Arc::clone(&output)));
+                    Some(TerminalVerifyTask { cancelled, finished, output })
+                },
+                |_, _, item| Some(item),
+                |_, notice| display.push(notice),
+            ));
+            let (generation, finished, output) = handles.take().unwrap();
+            let bad = match mismatch {
+                0 => VerifiedTerminalReceipt { scope: scope.clone(), job_id: 55, epoch: 43, generation, asset: Some((5300, "wrong-epoch")) },
+                1 => VerifiedTerminalReceipt { scope: scope.clone(), job_id: 55, epoch: 44, generation: generation + 1, asset: Some((5300, "wrong-gen")) },
+                2 => VerifiedTerminalReceipt { scope: scope.clone(), job_id: 54, epoch: 44, generation, asset: Some((5300, "wrong-job")) },
+                _ => VerifiedTerminalReceipt { scope: RecordingScope { output: "other".into(), ..scope.clone() }, job_id: 55, epoch: 44, generation, asset: Some((5300, "wrong-scope")) },
+            };
+            *output.lock().unwrap() = Some(bad);
+            finished.store(true, Ordering::Release);
+            assert!(!verifier.poll_and_deliver(
+                &mut ui, &mut slot, Some(11), launch, 44, false,
+                now + std::time::Duration::from_millis(20), Vec::new(),
+                |_, _, _, _, _, _| panic!("no respawn"),
+                |_, _, item| Some(item),
+                |_, notice| display.push(notice),
+            ));
+            assert!(matches!(
+                display.as_slice(),
+                [RecordingTerminalNotice::Failed(Failure::PublicationUnconfirmed)]
+            ), "mismatch {mismatch}");
+            assert_eq!(ui.media_revision(11, 7), 0);
+        }
+    }
+
+    // 4. Two-job queue: job 55 is cancelled with worker still unexited at FIFO front;
+    // independent job 56 is already ready behind it -> job 56 drains, verifies, and
+    // projects Saved ONCE without waiting for job 55; job 55 only settles after exit.
+    {
+        let scope = RecordingScope { account: 11, app_id: 7, session: 13, output: "fixture-output".into() };
+        let launch = recording_scope_identity(&scope);
+        let mut ui = crate::app::client_lifecycle::RecordingUiLifecycle::default();
+        ui.bind_session(Some(11), 44, Some(launch));
+        ui.observe(&scope);
+        ui.record_recent_admission(scope.clone(), 56, false);
+
+        let mut cancel_exited = false;
+        let mut queue = std::collections::VecDeque::from([
+            system::recording::RecordingSaveReceipt {
+                job_id: 55,
+                scope: Some(scope.clone()),
+                requested_app_id: Some(7),
+                expected_path: None,
+                result: Err(system::recording::SAVE_JOB_CANCELLED),
+                duration_ms: None,
+                recovery_path: None,
+            },
+            ok_receipt(&scope, 56, "independent.mkv"),
+        ]);
+        let pop_ready = |q: &mut std::collections::VecDeque<system::recording::RecordingSaveReceipt>, exited: bool| {
+            let idx = q.iter().position(|r| r.job_id != 55 || exited)?;
+            q.remove(idx)
+        };
+        let mut drained = Vec::new();
+        let saving_before = drain_recording_save_receipts(
+            &mut queue,
+            |_| !cancel_exited,
+            |q| pop_ready(q, cancel_exited),
+            |_, r| drained.push(r),
+        );
+        assert!(saving_before);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].job_id, 56);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].job_id, 55);
+
+        let mut slot = None;
+        let mut verifier = RecordingTerminalVerifier::<&'static str>::new(std::time::Duration::from_secs(5));
+        let mut display = Vec::new();
+        let mut handles = None;
+        assert!(verifier.poll_and_deliver(
+            &mut ui, &mut slot, Some(11), Some(launch), 44, false, now, drained,
+            |_, generation, _, _, cancelled, finished| {
+                let output = Arc::new(Mutex::new(None));
+                handles = Some((generation, Arc::clone(&finished), Arc::clone(&output)));
+                Some(TerminalVerifyTask { cancelled, finished, output })
+            },
+            |r, _, (ms, asset)| {
+                publication_matches(&r.result, r.duration_ms, std::path::Path::new("independent.mkv"),
+                    ms, RecordingAssetContainer::Matroska, &sha).then_some((ms, asset))
+            },
+            |_, notice| display.push(notice),
+        ));
+        let (generation, finished, output) = handles.take().unwrap();
+        *output.lock().unwrap() = Some(VerifiedTerminalReceipt {
+            scope: scope.clone(), job_id: 56, epoch: 44, generation,
+            asset: Some((5300, "job-56-proof")),
+        });
+        finished.store(true, Ordering::Release);
+        assert!(!verifier.poll_and_deliver(
+            &mut ui, &mut slot, Some(11), Some(launch), 44, false,
+            now + std::time::Duration::from_millis(15), Vec::new(),
+            |_, _, _, _, _, _| panic!("no duplicate verify"),
+            |r, _, (ms, asset)| {
+                publication_matches(&r.result, r.duration_ms, std::path::Path::new("independent.mkv"),
+                    ms, RecordingAssetContainer::Matroska, &sha).then_some((ms, asset))
+            },
+            |_, notice| display.push(notice),
+        ));
+        // Job 56 projected exactly once while cancelled job 55 is still unexited.
+        assert_eq!(display.len(), 1);
+        assert!(matches!(display[0], RecordingTerminalNotice::Saved {
+            epoch: 44, duration_ms: 5300, asset: "job-56-proof"
+        }));
+        assert_ne!(ui.media_revision(11, 7), 0);
+        assert_eq!(queue.len(), 1);
+
+        // Once job 55's worker exits, it drains and settles cleanly without re-projecting 56.
+        cancel_exited = true;
+        let mut drained_cancel = Vec::new();
+        let _ = drain_recording_save_receipts(
+            &mut queue,
+            |_| false,
+            |q| pop_ready(q, cancel_exited),
+            |_, r| drained_cancel.push(r),
+        );
+        assert_eq!(drained_cancel.len(), 1);
+        assert_eq!(drained_cancel[0].job_id, 55);
+        assert!(!verifier.poll_and_deliver(
+            &mut ui, &mut slot, Some(11), Some(launch), 44, false,
+            now + std::time::Duration::from_millis(30), drained_cancel,
+            |_, _, _, _, _, _| panic!("cancelled job must not invoke success verifier"),
+            |_, _, item| Some(item),
+            |_, notice| display.push(notice),
+        ));
+        assert_eq!(display.len(), 1);
+        assert!(queue.is_empty());
     }
 }
 

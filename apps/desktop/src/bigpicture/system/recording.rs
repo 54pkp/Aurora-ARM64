@@ -695,6 +695,75 @@ const fn clamp_u16(val: u16, min: u16, max: u16) -> u16 {
     }
 }
 
+/// Result of updating the recording preference. Preference persistence and
+/// post-commit teardown of an active capture session are distinct phases:
+/// once the preference is durably saved and applied, teardown failure never
+/// rolls back the preference to recording, never auto-starts capture, and
+/// never claims an unfinished worker has already exited.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RecordingTeardownOutcome {
+    Clean,
+    Stopping {
+        #[allow(dead_code)]
+        scope: Option<RecordingScope>,
+        #[allow(dead_code)]
+        job_id: Option<u64>,
+    },
+    Failed {
+        #[allow(dead_code)]
+        scope: Option<RecordingScope>,
+        #[allow(dead_code)]
+        job_id: Option<u64>,
+        reason: &'static str,
+        #[allow(dead_code)]
+        recovery_path: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecordingConfigCommit {
+    pub mode: RecordingMode,
+    pub teardown: RecordingTeardownOutcome,
+}
+
+#[derive(Debug)]
+pub(crate) enum RecordingConfigUpdateError {
+    Preflight {
+        kind: io::ErrorKind,
+        reason: &'static str,
+    },
+    Persist(io::Error),
+}
+
+impl RecordingConfigUpdateError {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::Preflight { kind, reason } => io::Error::new(kind, i18n::tr(reason).to_string()),
+            Self::Persist(err) => err,
+        }
+    }
+}
+
+enum ManualStopOutcome {
+    Idle,
+    Launched {
+        job_id: u64,
+        scope: Option<RecordingScope>,
+        expected: Option<PathBuf>,
+    },
+    SpawnFailed {
+        job_id: u64,
+        scope: Option<RecordingScope>,
+        reason: &'static str,
+        recovery_path: Option<PathBuf>,
+    },
+}
+
+#[cfg(target_os = "linux")]
+const RING_START_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(target_os = "linux")]
+const RING_START_TIMEOUT_REASON: &str = "Replay start timed out";
+
 /// Live recording lifecycle state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RecordingState {
@@ -776,7 +845,9 @@ fn capture_reason_key(reason: &str, kind: CaptureStatusKind) -> &'static str {
         "Waiting for the approved game stream" => return "No first approved recording frame",
         "Recording requires the approved Sway game stream" => return "Approved game recording backend is unavailable",
         "Replay start cancelled" => return "Recording state changed",
+        "Replay start timed out" => return "Replay capture ended unsuccessfully",
         "Recording produced no video data" => return "Recording save not confirmed",
+        "Failed to spawn recording save worker" => return "Recording save not confirmed",
         _ => {}
     }
     // Some original state constructors already localized a fixed capability
@@ -806,6 +877,10 @@ fn capture_reason_for_language(reason: &str, kind: CaptureStatusKind, lang: i18n
 
 pub(crate) fn capture_unavailable_label(reason: &str) -> &'static str {
     capture_reason_for_language(reason, CaptureStatusKind::Unavailable, i18n::language())
+}
+
+pub(crate) fn capture_save_failure_label(reason: &str) -> &'static str {
+    capture_reason_for_language(reason, CaptureStatusKind::SaveFailure, i18n::language())
 }
 
 fn recording_state_label(state: &RecordingState, lang: i18n::Lang) -> &'static str {
@@ -3293,6 +3368,19 @@ impl TrimSourceStamp {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_metadata(meta: &fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+            return None;
+        }
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            unix: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
     fn same_file(self, other: Self) -> bool {
         #[cfg(unix)]
         { (self.unix.0, self.unix.1) == (other.unix.0, other.unix.1) }
@@ -3772,9 +3860,155 @@ struct CoveredRecordingScope {
 
 #[cfg(target_os = "linux")]
 struct PendingRing {
+    scope: RecordingScope,
+    deadline: Instant,
     cancelled: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
     result: Arc<Mutex<Option<Result<RingCapture, &'static str>>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl PendingRing {
+    fn worker_exited(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+            || self.worker.as_ref().is_some_and(std::thread::JoinHandle::is_finished)
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    fn take_result_nonblocking(&self) -> Option<Result<RingCapture, &'static str>> {
+        self.result.try_lock().ok().and_then(|mut guard| guard.take())
+    }
+
+    fn take_result_blocking(&self) -> Option<Result<RingCapture, &'static str>> {
+        self.result.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn join_if_exited(&mut self) {
+        if self.worker.as_ref().is_some_and(std::thread::JoinHandle::is_finished)
+            && let Some(handle) = self.worker.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Truthful retirement/quarantine state for a stopping ring or timed-out/cancelled
+/// start worker. Blocks subsequent starts until actual worker exit without
+/// spawning an unbounded waiter loop on `finished`.
+#[cfg(target_os = "linux")]
+struct RingStopping {
+    stop_done: Option<Arc<AtomicBool>>,
+    pending: Option<PendingRing>,
+}
+
+#[cfg(target_os = "linux")]
+impl RingStopping {
+    #[cfg(test)]
+    fn from_signal(done: Arc<AtomicBool>) -> Self {
+        Self { stop_done: Some(done), pending: None }
+    }
+
+    fn from_pending(pending: PendingRing) -> Self {
+        pending.cancel();
+        Self { stop_done: None, pending: Some(pending) }
+    }
+
+    fn cancel(&self) {
+        if let Some(pending) = &self.pending {
+            pending.cancel();
+        }
+    }
+
+    fn is_retired(&self) -> bool {
+        let stop_done = self.stop_done.as_ref().is_none_or(|d| d.load(Ordering::Acquire));
+        let pending_done = self.pending.as_ref().is_none_or(|p| {
+            p.worker_exited() && p.result.try_lock().is_ok_and(|g| g.is_none())
+        });
+        stop_done && pending_done
+    }
+
+    fn attach_ring_stop(&mut self, ring: RingCapture) -> Result<(), &'static str> {
+        ring.stop_flag.store(true, Ordering::Release);
+        let prev_done = self.stop_done.take();
+        let wait_prev = prev_done.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let signal = done.clone();
+        let spawn = std::thread::Builder::new().name("aurora-rec-ring-stop".into()).spawn(move || {
+            struct SignalOnDrop(Arc<AtomicBool>);
+            impl Drop for SignalOnDrop {
+                fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+            }
+            let _done = SignalOnDrop(signal);
+            drop(ring);
+            if let Some(prev) = wait_prev {
+                while !prev.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+        if spawn.is_err() {
+            self.stop_done = prev_done;
+            return Err("Unable to start replay stop worker");
+        }
+        self.stop_done = Some(done);
+        Ok(())
+    }
+
+    fn poll(&mut self) {
+        if self.stop_done.as_ref().is_some_and(|d| d.load(Ordering::Acquire)) {
+            self.stop_done = None;
+        }
+        let mut late_ring = None;
+        let mut retire_pending = false;
+        if let Some(pending) = self.pending.as_mut() {
+            pending.cancel();
+            if let Some(Ok(ring)) = pending.take_result_nonblocking() {
+                late_ring = Some(ring);
+            }
+            if pending.worker_exited() {
+                if late_ring.is_none()
+                    && let Some(Ok(ring)) = pending.take_result_blocking()
+                {
+                    late_ring = Some(ring);
+                }
+                pending.join_if_exited();
+                retire_pending = true;
+            }
+        }
+        if retire_pending {
+            self.pending = None;
+        }
+        if let Some(ring) = late_ring {
+            let _ = self.attach_ring_stop(ring);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn publish_pending_ring_result(
+    cancelled: &AtomicBool,
+    grant: &CaptureGrant,
+    deadline: Instant,
+    now: Instant,
+    result_slot: &Mutex<Option<Result<RingCapture, &'static str>>>,
+    build: Result<RingCapture, &'static str>,
+) -> bool {
+    if cancelled.load(Ordering::Acquire) || !grant.valid() || now >= deadline {
+        drop(build);
+        return false;
+    }
+    let mut guard = result_slot.lock().unwrap_or_else(|e| e.into_inner());
+    if cancelled.load(Ordering::Acquire) || !grant.valid() || now >= deadline {
+        drop(guard);
+        drop(build);
+        return false;
+    }
+    *guard = Some(build);
+    true
 }
 
 // The current source's first failure stays available to passive readback,
@@ -3841,7 +4075,7 @@ pub(crate) struct RecordingManager {
     #[cfg(target_os = "linux")]
     pending_ring: Option<PendingRing>,
     #[cfg(target_os = "linux")]
-    ring_stopping: Option<Arc<AtomicBool>>,
+    ring_stopping: Option<RingStopping>,
     async_save: Arc<Mutex<AsyncSaveStatus>>,
     #[cfg(target_os = "linux")]
     ring: Option<RingCapture>,
@@ -3853,6 +4087,8 @@ pub(crate) struct RecordingManager {
     covered:Option<CoveredRecordingScope>,
     #[cfg(target_os = "linux")]
     child: Mutex<Option<Capture>>,
+    #[cfg(test)]
+    fail_save_worker_spawn: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -3891,7 +4127,7 @@ impl RecordingManager {
         { return false; }
         #[cfg(target_os = "linux")]
         if self.pending_ring.is_some() || self.ring.is_some() || self.sealed_manual.is_some()
-            || self.ring_stopping.as_ref().is_some_and(|done| !done.load(Ordering::Acquire))
+            || self.ring_stopping.as_ref().is_some_and(|stopping| !stopping.is_retired())
             || !self.child.try_lock().is_ok_and(|c| c.is_none())
         { return false; }
         self.async_save.try_lock().is_ok_and(|save| save.in_flight == 0)
@@ -3911,7 +4147,7 @@ impl RecordingManager {
         #[cfg(target_os="linux")]
         if self.pending_ring.is_some() || self.ring.is_some() || self.sealed_manual.is_some()
             || self.cover_offer.is_some() || self.covered.is_some()
-            || self.ring_stopping.as_ref().is_some_and(|done|!done.load(Ordering::Acquire))
+            || self.ring_stopping.as_ref().is_some_and(|stopping|!stopping.is_retired())
             || !self.child.try_lock().is_ok_and(|child|child.is_none())
         { return false; }
         // As for the existing state readout, unmeasured/unavailable support
@@ -3937,7 +4173,7 @@ impl RecordingManager {
         }
         #[cfg(target_os="linux")]
         if self.pending_ring.is_some() || self.ring.is_some()
-            || self.ring_stopping.as_ref().is_some_and(|stop|!stop.load(Ordering::Acquire))
+            || self.ring_stopping.as_ref().is_some_and(|stop|!stop.is_retired())
         { return false; }
         if !self.async_save.try_lock().is_ok_and(|state| !state.has_active_save()) { return false; }
         // Passive review eligibility must only consume the cached result.
@@ -4006,6 +4242,8 @@ impl RecordingManager {
             covered:None,
             #[cfg(target_os = "linux")]
             child: Mutex::new(None),
+            #[cfg(test)]
+            fail_save_worker_spawn: false,
         }
     }
 
@@ -4067,6 +4305,7 @@ impl RecordingManager {
             covered:None,
             #[cfg(target_os = "linux")]
             child: Mutex::new(None),
+            fail_save_worker_spawn: false,
         }
     }
 
@@ -4198,7 +4437,7 @@ impl RecordingManager {
         } else {
             #[cfg(target_os="linux")]
             {
-                if initiated.is_some() && self.ring_stopping.as_ref().is_some_and(|done| !done.load(Ordering::Acquire)) {
+                if initiated.is_some() && self.ring_stopping.as_ref().is_some_and(|stopping| !stopping.is_retired()) {
                     RecordingReadbackPhase::Stopping
                 } else if covered && self.sealed_manual.as_ref().is_some_and(|s|
                     &s.scope == expected && Instant::now() < s.expires && !s.closed.is_finished()) {
@@ -4216,15 +4455,27 @@ impl RecordingManager {
                     if !covered && mode == RecordingMode::Background { sealed_replay_ms = Some(ms); }
                     phase
                 } else if let Some(pending) = &self.pending_ring {
-                    let result = pending.result.try_lock().ok()?;
-                    match result.as_ref() {
-                        Some(Ok(ring)) => {
-                            let (phase, ms) = ring.capture_readback(exited_reason)?;
-                            if !covered && mode == RecordingMode::Background { sealed_replay_ms = Some(ms); }
-                            phase
+                    if Instant::now() >= pending.deadline {
+                        RecordingReadbackPhase::Failed { reason: RING_START_TIMEOUT_REASON }
+                    } else {
+                        let result = pending.result.try_lock().ok()?;
+                        match result.as_ref() {
+                            Some(Ok(ring)) if !pending.cancelled.load(Ordering::Acquire) => {
+                                let (phase, ms) = ring.capture_readback(exited_reason)?;
+                                if !covered && mode == RecordingMode::Background { sealed_replay_ms = Some(ms); }
+                                phase
+                            }
+                            Some(Ok(_)) => RecordingReadbackPhase::Stopping,
+                            Some(Err(reason)) => RecordingReadbackPhase::Failed { reason: *reason },
+                            None if pending.worker_exited() => RecordingReadbackPhase::Failed {
+                                reason: if pending.cancelled.load(Ordering::Acquire) {
+                                    "Replay start cancelled"
+                                } else {
+                                    "Replay capture ended unsuccessfully"
+                                },
+                            },
+                            None => RecordingReadbackPhase::Starting,
                         }
-                        Some(Err(reason)) => RecordingReadbackPhase::Failed { reason: *reason },
-                        None => RecordingReadbackPhase::Starting,
                     }
                 } else if let RecordingState::Recording { started_unix_secs, .. } = self.state {
                     let mut child = self.child.try_lock().ok()?;
@@ -4374,6 +4625,10 @@ impl RecordingManager {
         status.completed.get(&job_id).filter(|r|r.scope.as_ref()==Some(scope)
             && status.delivery_ready(job_id)).cloned()
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn recordings_dir_path(&self) -> Option<PathBuf> {
+        self.recordings_dir.clone()
+    }
     /// Owner is the currently authenticated account, never the view's profile.
     pub(crate) fn published_asset(&self,owner:u64,job_id:u64)->Option<RecordingAssetReceipt>{
         #[cfg(target_os="linux")]
@@ -4460,10 +4715,38 @@ impl RecordingManager {
         #[cfg(target_os = "linux")]
         {
             if let Some(pending) = self.pending_ring.take() {
-                pending.cancelled.store(true, Ordering::Release);
+                pending.cancel();
+            }
+            if let Some(stopping) = &self.ring_stopping {
+                stopping.cancel();
             }
             if let Some(ring) = self.ring.take() { drop(ring); }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn quarantine_pending_ring(&mut self, pending: PendingRing) {
+        pending.cancel();
+        if let Some(stopping) = self.ring_stopping.as_mut() {
+            if let Some(old) = stopping.pending.replace(pending) {
+                old.cancel();
+            }
+        } else {
+            self.ring_stopping = Some(RingStopping::from_pending(pending));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn retire_ring_nonblocking(&mut self, ring: RingCapture) -> Result<(), &'static str> {
+        let stopping = self.ring_stopping.get_or_insert(RingStopping {
+            stop_done: None,
+            pending: None,
+        });
+        let res = stopping.attach_ring_stop(ring);
+        if stopping.is_retired() {
+            self.ring_stopping = None;
+        }
+        res
     }
 
     #[cfg(target_os = "linux")]
@@ -4478,56 +4761,110 @@ impl RecordingManager {
 
     #[cfg(target_os = "linux")]
     fn poll_ring_start(&mut self) {
-        let ready = self.pending_ring.as_ref().and_then(|p| {
-            let taken = p.result.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if taken.is_some() {
-                return taken;
-            }
-            if p.finished.load(Ordering::Acquire) {
-                // Re-check after observing finished in case the worker wrote
-                // its result just before setting finished; an unreported exit
-                // settles cleanly instead of wedging pending_ring forever.
-                let retry = p.result.lock().unwrap_or_else(|e| e.into_inner()).take();
-                return retry.or_else(|| Some(Err(if p.cancelled.load(Ordering::Acquire) {
-                    "Replay start cancelled"
-                } else {
-                    "Replay capture ended unsuccessfully"
-                })));
-            }
-            None
-        });
-        if let Some(result) = ready {
-            self.pending_ring = None;
-            match result {
-                Ok(ring) if self.background_armed && self.consent.as_ref().is_some_and(|g|
-                    g.valid() && g.budget()>0 && Arc::ptr_eq(&g.ring_limits,&ring.limits)
-                    && self.capture_scope.as_ref()==Some(&g.scope)) => {
-                    self.ring=Some(ring);
-                }
-                Ok(ring) => {
-                    // Budget exhaustion can race startup completion. Retain
-                    // a proven first fault only for the matching live grant.
-                    let issue = self.current_ring_issue_scope().filter(|_| self.consent.as_ref()
-                        .is_some_and(|grant| Arc::ptr_eq(&grant.ring_limits, &ring.limits) && grant.budget() == 0))
-                        .map(|scope| ScopedRingIssue { scope,
-                            reason: ring.ledger.failure_reason().unwrap_or("Recording storage limit reached"),
-                            announced: false });
-                    self.background_armed=false;self.revoke_capture();
-                    self.ring_issue = issue;
-                    drop(ring);
-                }
-                Err(reason) => {
-                    let scope = self.current_ring_issue_scope();
-                    self.background_armed = false;
-                    self.revoke_capture();
-                    if let Some(scope) = scope {
-                        self.ring_issue = Some(ScopedRingIssue { scope, reason, announced: false });
-                    }
-                }
+        self.poll_ring_start_at(Instant::now());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_ring_start_at(&mut self, now: Instant) {
+        if let Some(stopping) = self.ring_stopping.as_mut() {
+            stopping.poll();
+            if stopping.is_retired() {
+                self.ring_stopping = None;
             }
         }
-        if self.ring_stopping.as_ref().is_some_and(|r| r.load(Ordering::Acquire)) {
-            self.ring_stopping = None;
+        let Some(mut pending) = self.pending_ring.take() else { return; };
+        let timed_out = now >= pending.deadline;
+        let exited = pending.worker_exited();
+        let cancelled = pending.cancelled.load(Ordering::Acquire);
+        let live_match = self.background_armed
+            && self.capture_scope.as_ref() == Some(&pending.scope)
+            && self.consent.as_ref().is_some_and(|g| g.scope == pending.scope && g.valid());
+
+        if timed_out || cancelled || !live_match {
+            pending.cancel();
+            let late = if exited {
+                pending.take_result_blocking()
+            } else {
+                pending.take_result_nonblocking()
+            };
+            if let Some(Ok(ring)) = late {
+                let _ = self.retire_ring_nonblocking(ring);
+            }
+            let scope = self.current_ring_issue_scope().filter(|s| s == &pending.scope);
+            self.background_armed = false;
+            self.revoke_capture();
+            if !exited {
+                self.quarantine_pending_ring(pending);
+            } else {
+                pending.join_if_exited();
+            }
+            if timed_out && !cancelled
+                && let Some(scope) = scope
+            {
+                self.ring_issue = Some(ScopedRingIssue {
+                    scope,
+                    reason: RING_START_TIMEOUT_REASON,
+                    announced: false,
+                });
+            }
+            return;
+        }
+
+        let ready = pending.take_result_blocking().or_else(|| {
+            if pending.worker_exited() {
+                // Re-check after observing exit in case the worker wrote
+                // its result just before setting finished; an unreported exit
+                // settles cleanly instead of wedging pending_ring forever.
+                pending.take_result_blocking().or_else(|| {
+                    Some(Err(if pending.cancelled.load(Ordering::Acquire) {
+                        "Replay start cancelled"
+                    } else {
+                        "Replay capture ended unsuccessfully"
+                    }))
+                })
+            } else {
+                None
+            }
+        });
+        let Some(result) = ready else {
+            self.pending_ring = Some(pending);
+            return;
+        };
+        match result {
+            Ok(ring) if self.background_armed && self.consent.as_ref().is_some_and(|g|
+                g.valid() && g.budget() > 0 && Arc::ptr_eq(&g.ring_limits, &ring.limits)
+                && self.capture_scope.as_ref() == Some(&g.scope)) =>
+            {
+                if pending.worker_exited() { pending.join_if_exited(); }
+                self.ring = Some(ring);
+            }
+            Ok(ring) => {
+                // Budget exhaustion can race startup completion. Retain
+                // a proven first fault only for the matching live grant.
+                let issue = self.current_ring_issue_scope().filter(|_| self.consent.as_ref()
+                    .is_some_and(|grant| Arc::ptr_eq(&grant.ring_limits, &ring.limits) && grant.budget() == 0))
+                    .map(|scope| ScopedRingIssue {
+                        scope,
+                        reason: ring.ledger.failure_reason().unwrap_or("Recording storage limit reached"),
+                        announced: false,
+                    });
+                self.background_armed = false;
+                self.revoke_capture();
+                self.ring_issue = issue;
+                let _ = self.retire_ring_nonblocking(ring);
+                if pending.worker_exited() { pending.join_if_exited(); }
+                else { self.quarantine_pending_ring(pending); }
+            }
+            Err(reason) => {
+                let scope = self.current_ring_issue_scope();
+                self.background_armed = false;
+                self.revoke_capture();
+                if let Some(scope) = scope {
+                    self.ring_issue = Some(ScopedRingIssue { scope, reason, announced: false });
+                }
+                if pending.worker_exited() { pending.join_if_exited(); }
+                else { self.quarantine_pending_ring(pending); }
+            }
         }
     }
 
@@ -4602,31 +4939,55 @@ impl RecordingManager {
             let dir = self.recordings_dir.clone().ok_or("Local recording directory is unavailable")?;
             let cfg = self.config.clone();
             let report = self.async_save.clone();
+            let scope = grant.scope.clone();
+            let deadline = Instant::now() + RING_START_TIMEOUT;
             let cancelled = Arc::new(AtomicBool::new(false));
             let result = Arc::new(Mutex::new(None));
             let finished = Arc::new(AtomicBool::new(false));
             let worker_finished = finished.clone();
             let worker_cancel = cancelled.clone();
             let worker_result = result.clone();
-            std::thread::Builder::new().name("aurora-rec-ring-start".into()).spawn(move || {
+            let handle = std::thread::Builder::new().name("aurora-rec-ring-start".into()).spawn(move || {
                 struct FinishOnDrop(Arc<AtomicBool>);
                 impl Drop for FinishOnDrop {
                     fn drop(&mut self) { self.0.store(true, Ordering::Release); }
                 }
                 let _finish = FinishOnDrop(worker_finished);
                 let build = (|| {
-                    if worker_cancel.load(Ordering::Acquire) || !grant.valid() { return Err("Replay start cancelled"); }
-                    let used=recording_usage(&dir).map_err(|_| "Unable to read recording usage")?.saved_bytes;
+                    let check_live = || -> Result<(), &'static str> {
+                        if worker_cancel.load(Ordering::Acquire) || !grant.valid() {
+                            return Err("Replay start cancelled");
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(RING_START_TIMEOUT_REASON);
+                        }
+                        Ok(())
+                    };
+                    check_live()?;
+                    let used = recording_usage_with_check(&dir, || {
+                        if worker_cancel.load(Ordering::Acquire) || !grant.valid() {
+                            return Err(io::Error::from(io::ErrorKind::Interrupted));
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(io::Error::from(io::ErrorKind::TimedOut));
+                        }
+                        Ok(())
+                    }).map_err(|e| match e.kind() {
+                        io::ErrorKind::Interrupted => "Replay start cancelled",
+                        io::ErrorKind::TimedOut => RING_START_TIMEOUT_REASON,
+                        _ => "Unable to read recording usage",
+                    })?.saved_bytes;
                     let remaining=cfg.max_storage_bytes().saturating_sub(used);
                     if remaining==0 { return Err("Recording storage limit reached"); }
                     grant.set_budget(remaining);
                     if grant.budget()==0{return Err("Recording storage limit reached");}
+                    check_live()?;
                     let ring_dir = dir.join(RING_SUBDIR_NAME);
                     ensure_safe_directory(&dir).and_then(|_| ensure_safe_directory(&ring_dir))
                         .map_err(|e| recording_io_reason(e, "Unable to access the replay buffer directory"))?;
                     let directory = Arc::new(tempfile::Builder::new().prefix("session-").tempdir_in(&ring_dir)
                         .map_err(|e| recording_io_reason(e, "Unable to access the replay buffer directory"))?);
-                    if worker_cancel.load(Ordering::Acquire) { return Err("Replay start cancelled"); }
+                    check_live()?;
                     let recorder = caps.recorder.as_ref().ok_or(caps.unavailable_reason_text())?;
                     let max_segments = live_segment_limit(&cfg);
                     let prefix=format!("ring_{}_",now_unix_secs());
@@ -4642,15 +5003,29 @@ impl RecordingManager {
                     let mut ring = RingCapture { directory: directory.clone(), started_unix_secs: now_unix_secs(),
                         worker: None, stop_flag: stop_flag.clone(), video: cfg.video(), expected_audio,
                         limits: limits.clone(), children: children.clone(),ledger:ledger.clone() };
-                    if worker_cancel.load(Ordering::Acquire) || !grant.valid() { return Err("Replay start cancelled"); }
+                    check_live()?;
                     ring.worker = Some(spawn_ring_pruner(stop_flag,directory,limits,children,report,ledger)
                         .map_err(|_| "Unable to start replay buffer quota cleanup")?);
+                    check_live()?;
                     Ok(ring)
                 })();
-                if worker_cancel.load(Ordering::Acquire) { drop(build); }
-                else { *worker_result.lock().unwrap_or_else(|e| e.into_inner()) = Some(build); }
+                let _ = publish_pending_ring_result(
+                    &worker_cancel,
+                    &grant,
+                    deadline,
+                    Instant::now(),
+                    &worker_result,
+                    build,
+                );
             }).map_err(|_| "Unable to start replay capture worker")?;
-            self.pending_ring = Some(PendingRing { cancelled, finished, result });
+            self.pending_ring = Some(PendingRing {
+                scope,
+                deadline,
+                cancelled,
+                finished,
+                result,
+                worker: Some(handle),
+            });
             self.background_armed = true;
             Ok(())
         }
@@ -4693,34 +5068,34 @@ impl RecordingManager {
         {
             if self.ring.is_some() || self.pending_ring.is_some(){self.revoke_capture();}
             let pending = self.pending_ring.take();
-            if let Some(p) = &pending { p.cancelled.store(true, Ordering::Release); }
+            if let Some(p) = &pending { p.cancel(); }
             let ring = self.ring.take();
             if let Some(r) = &ring { r.stop_flag.store(true, Ordering::Release); }
-            if ring.is_some() || pending.is_some() {
-                let done = Arc::new(AtomicBool::new(false));
-                let fallback_done=pending.as_ref().map(|p|p.finished.clone());
-                let signal = done.clone();
-                let stopped = std::thread::Builder::new().name("aurora-rec-ring-stop".into()).spawn(move || {
-                    struct SignalOnDrop(Arc<AtomicBool>);
-                    impl Drop for SignalOnDrop {
-                        fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+            if let Some(mut pending) = pending {
+                if let Some(Ok(late_ring)) = pending.take_result_nonblocking() {
+                    let _ = self.retire_ring_nonblocking(late_ring);
+                }
+                if pending.worker_exited() {
+                    if let Some(Ok(late_ring)) = pending.take_result_blocking() {
+                        let _ = self.retire_ring_nonblocking(late_ring);
                     }
-                    let _done = SignalOnDrop(signal);
-                    drop(ring);
-                    if let Some(pending) = pending {
-                        while !pending.finished.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(20)); }
-                        drop(pending);
-                    }
-                });
-                if stopped.is_err() {
+                    pending.join_if_exited();
+                } else {
+                    self.quarantine_pending_ring(pending);
+                }
+            }
+            if let Some(ring) = ring {
+                if let Err(reason) = self.retire_ring_nonblocking(ring) {
                     if let Some(scope) = stopped_scope.filter(|scope| self.running_scope().as_ref() == Some(scope)) {
-                        self.ring_issue.get_or_insert(ScopedRingIssue { scope,
-                            reason: "Unable to start replay stop worker", announced: false });
+                        self.ring_issue.get_or_insert(ScopedRingIssue { scope, reason, announced: false });
                     }
-                    // Failed worker spawn drops its closure. A prior pending
-                    // startup still owns its finished flag, not an orphan latch.
-                    self.ring_stopping=fallback_done;
-                } else {self.ring_stopping=Some(done);}
+                }
+            }
+            if let Some(stopping) = self.ring_stopping.as_mut() {
+                stopping.poll();
+                if stopping.is_retired() {
+                    self.ring_stopping = None;
+                }
             }
         }
     }
@@ -4964,8 +5339,11 @@ impl RecordingManager {
     }
 
     /// Update and atomically persist the recording configuration (values clamped),
-    /// starting or stopping background segmented ring-buffer capture cleanly.
-    pub(crate) fn update_config(&mut self, cfg: RecordingConfig) -> io::Result<()> {
+    /// keeping confirmed preference commit distinct from scoped teardown outcome.
+    pub(crate) fn update_config_detailed(
+        &mut self,
+        cfg: RecordingConfig,
+    ) -> Result<RecordingConfigCommit, RecordingConfigUpdateError> {
         let clamped = cfg.clamped();
         let old_mode = self.config.mode;
         // A non-Off mode switch is not cancellation of an already admitted
@@ -4981,12 +5359,14 @@ impl RecordingManager {
                     let kind = if reason == "Recording save status unavailable" {
                         io::ErrorKind::Other
                     } else { io::ErrorKind::WouldBlock };
-                    io::Error::new(kind, i18n::tr(reason).to_string())
+                    RecordingConfigUpdateError::Preflight { kind, reason }
                 })?;
         }
         // Persistence failure must not change preference or capture lifecycle.
-        let path = self.config_path.as_ref().ok_or_else(|| io::Error::other("Recording configuration path unavailable"))?;
-        save_config_to(path, &clamped)?;
+        let path = self.config_path.as_ref().ok_or_else(|| {
+            RecordingConfigUpdateError::Persist(io::Error::other("Recording configuration path unavailable"))
+        })?;
+        save_config_to(path, &clamped).map_err(RecordingConfigUpdateError::Persist)?;
         // The worker checks this shared current preference immediately before
         // the one-shot publication. The UI never takes a root publication lock.
         self.quota_limit.store(clamped.max_storage_bytes(),Ordering::Release);
@@ -5027,10 +5407,56 @@ impl RecordingManager {
             if let Some(g)=&self.consent{g.limit_segments(live_segment_limit(&clamped));}
         }
         self.config = clamped;
+        let mut teardown = RecordingTeardownOutcome::Clean;
         if self.config.mode == RecordingMode::Off {
+            let active_scope = self.capture_scope.clone();
             self.clear_sealed_replay();
+            #[cfg(not(target_os="linux"))]
+            self.revoke_save_permits();
             self.stop_background_capture();
-            if matches!(self.state,RecordingState::Recording{..}) { self.stop_and_save_with_permission(false).map_err(io::Error::other)?; }
+            #[cfg(target_os = "linux")]
+            if let Some(issue) = self.ring_issue.as_ref()
+                && issue.reason == "Unable to start replay stop worker"
+            {
+                teardown = RecordingTeardownOutcome::Failed {
+                    scope: Some(issue.scope.clone()),
+                    job_id: None,
+                    reason: issue.reason,
+                    recovery_path: None,
+                };
+            } else if self.ring_stopping.as_ref().is_some_and(|s| !s.is_retired()) {
+                teardown = RecordingTeardownOutcome::Stopping {
+                    scope: active_scope.clone(),
+                    job_id: None,
+                };
+            }
+            if matches!(self.state, RecordingState::Recording { .. }) {
+                match self.stop_and_save_detailed(false, None) {
+                    ManualStopOutcome::Idle => {}
+                    ManualStopOutcome::Launched { job_id, scope, .. } => {
+                        teardown = RecordingTeardownOutcome::Stopping {
+                            scope,
+                            job_id: Some(job_id),
+                        };
+                    }
+                    ManualStopOutcome::SpawnFailed { job_id, scope, reason, recovery_path } => {
+                        teardown = RecordingTeardownOutcome::Failed {
+                            scope,
+                            job_id: Some(job_id),
+                            reason,
+                            recovery_path,
+                        };
+                    }
+                }
+            } else if matches!(teardown, RecordingTeardownOutcome::Clean) && self.is_saving() {
+                self.sync_async_state();
+                if self.is_saving() {
+                    teardown = RecordingTeardownOutcome::Stopping {
+                        scope: active_scope,
+                        job_id: None,
+                    };
+                }
+            }
         } else {
             self.sync_async_state();
         }
@@ -5049,7 +5475,31 @@ impl RecordingManager {
             if self.background_armed { self.stop_background_capture(); }
             else { self.stop_background_capture_source(); }
         }
-        Ok(())
+        Ok(RecordingConfigCommit {
+            mode: self.config.mode,
+            teardown,
+        })
+    }
+
+    /// Update and atomically persist the recording configuration (values clamped),
+    /// starting or stopping background segmented ring-buffer capture cleanly.
+    pub(crate) fn update_config(&mut self, cfg: RecordingConfig) -> io::Result<()> {
+        match self.update_config_detailed(cfg) {
+            Ok(RecordingConfigCommit {
+                mode: RecordingMode::Off,
+                teardown: RecordingTeardownOutcome::Failed { reason, .. },
+            }) => Err(io::Error::other(format!(
+                "{} · {}",
+                i18n::t!("Recording off"),
+                capture_save_failure_label(reason),
+            ))),
+            Ok(RecordingConfigCommit {
+                teardown: RecordingTeardownOutcome::Failed { reason, .. },
+                ..
+            }) => Err(io::Error::other(capture_save_failure_label(reason))),
+            Ok(_) => Ok(()),
+            Err(err) => Err(err.into_io()),
+        }
     }
 
     /// Return the current recording lifecycle state (reflecting completed
@@ -5059,7 +5509,9 @@ impl RecordingManager {
         if self.capture_scope.is_some() && !self.consent.as_ref().is_some_and(CaptureGrant::valid){return RecordingState::Unavailable{reason:"Recording authorization expired"};}
         #[cfg(target_os = "linux")]
         if let Some(pending) = &self.pending_ring {
-            if let Ok(guard) = pending.result.try_lock()
+            if Instant::now() < pending.deadline
+                && !pending.cancelled.load(Ordering::Acquire)
+                && let Ok(guard) = pending.result.try_lock()
                 && let Some(Ok(ring)) = guard.as_ref() && ring.healthy() {
                 return RecordingState::Recording { started_unix_secs: ring.started_unix_secs, app_id: self.capture_scope.as_ref().map(|s|s.app_id) };
             }
@@ -5195,10 +5647,11 @@ impl RecordingManager {
         self.sync_async_state();
         let (receipt, retired_cancel) = {
             let mut status = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
-            let job = status.pending_delivery.front()?.job_id;
-            if !status.delivery_ready(job) { return None; }
-            let retired = status.cancel_exits.remove(&job).is_some();
-            (status.pending_delivery.pop_front(), retired)
+            let idx = status.pending_delivery.iter()
+                .position(|receipt| status.delivery_ready(receipt.job_id))?;
+            let receipt = status.pending_delivery.remove(idx)?;
+            let retired = status.cancel_exits.remove(&receipt.job_id).is_some();
+            (Some(receipt), retired)
         };
         if retired_cancel {
             self.sync_async_state();
@@ -5424,7 +5877,7 @@ impl RecordingManager {
         // is contended. Unknown async-save/child results are not Busy grants.
         if !self.manual_key_no_pending() || !matches!(self.state,RecordingState::Recording{..})
             || self.ring.is_some() || self.pending_ring.is_some() || self.covered.is_some()
-            || self.ring_stopping.as_ref().is_some_and(|done|!done.load(Ordering::Acquire))
+            || self.ring_stopping.as_ref().is_some_and(|stopping|!stopping.is_retired())
             || self.start_failure.as_ref().is_some_and(|(s,_)|s==scope)
             || self.ring_issue.as_ref().is_some_and(|issue|&issue.scope==scope) {
             return ManualKeyReadiness::Invalid;
@@ -5553,6 +6006,18 @@ impl RecordingManager {
     fn stop_and_save_with_close_observer(
         &mut self, allow_publish: bool, close_observer: Option<std::sync::mpsc::SyncSender<u64>>,
     ) -> Result<Option<(u64, PathBuf)>, &'static str> {
+        match self.stop_and_save_detailed(allow_publish, close_observer) {
+            ManualStopOutcome::Idle => Ok(None),
+            ManualStopOutcome::Launched { job_id, expected, .. } => {
+                Ok(expected.map(|p| (job_id, p)))
+            }
+            ManualStopOutcome::SpawnFailed { reason, .. } => Err(reason),
+        }
+    }
+
+    fn stop_and_save_detailed(
+        &mut self, allow_publish: bool, close_observer: Option<std::sync::mpsc::SyncSender<u64>>,
+    ) -> ManualStopOutcome {
         self.clear_manual_transition_notices();
         #[cfg(not(target_os = "linux"))]
         let _ = close_observer;
@@ -5560,9 +6025,11 @@ impl RecordingManager {
         #[cfg(target_os = "linux")]
         if self.ring.is_some() || self.pending_ring.is_some() {
             self.stop_background_capture();
-            return Ok(None);
+            return ManualStopOutcome::Idle;
         }
-        if !matches!(self.state, RecordingState::Recording { .. }) { return Ok(None); }
+        if !matches!(self.state, RecordingState::Recording { .. }) {
+            return ManualStopOutcome::Idle;
+        }
         let requested_app_id = match self.state { RecordingState::Recording { app_id, .. } => app_id, _ => None };
         let receipt_scope=self.capture_scope.take();
         #[cfg(target_os="linux")]
@@ -5615,44 +6082,57 @@ impl RecordingManager {
             s.scoped_pending.insert(job_id,scope);s.save_permits.insert(job_id,permit.clone());
         }
         let worker_scope=receipt_scope.clone();
-        let spawn = std::thread::Builder::new()
-            .name("aurora-rec-save".into())
-            .spawn(move || {
-                let staging_lease=worker_dir.lock().unwrap_or_else(|e|e.into_inner()).take();
-                #[cfg(target_os = "linux")]
-                let result = finalize_manual_recording_with_permit(
-                    worker_child.lock().unwrap_or_else(|e| e.into_inner()).take(),
-                    staging,
-                    output,
-                    recordings_dir,
-                    ffmpeg,
-                    &permit,worker_scope.as_ref(),job_id,quota,close_observer,
-                );
-                #[cfg(not(target_os = "linux"))]
-                let result = {
-                    let _ = (staging, recordings_dir, ffmpeg);
-                    let _=output;
-                    Err("Recording encoder unavailable on this device")
-                };
-                let (result,ms,recovery)=match result{
-                    #[cfg(target_os="linux")]
-                    Ok(clip)=>{
-                        // A successfully linked MP4 or fallback MKV remains a
-                        // real budget entry even if indexing/cleanup failed.
-                        drop(staging_lease);
-                        checked_saved_result(clip,worker_scope.as_ref(),job_id)
-                    }
-                    #[cfg(not(target_os="linux"))]
-                    Ok((path,ms))=>(Ok(Some(path)),Some(ms),None),
-                    Err(e)=>(Err(e),None,if allow_publish && permit.preserve_manual_private_source(e) {
-                        preserve_capture_dir(staging_lease)
-                    }else{None}),
-                };
-                record_scoped_save_receipt(&async_save,job_id,requested_app_id,receipt_path,worker_scope,result,ms,recovery);
-            });
+        #[cfg(test)]
+        let forced_spawn_fail = std::mem::take(&mut self.fail_save_worker_spawn);
+        #[cfg(not(test))]
+        let forced_spawn_fail = false;
+        let spawn = if forced_spawn_fail {
+            Err(io::Error::other("injected save worker spawn failure"))
+        } else {
+            std::thread::Builder::new()
+                .name("aurora-rec-save".into())
+                .spawn(move || {
+                    let staging_lease=worker_dir.lock().unwrap_or_else(|e|e.into_inner()).take();
+                    #[cfg(target_os = "linux")]
+                    let result = finalize_manual_recording_with_permit(
+                        worker_child.lock().unwrap_or_else(|e| e.into_inner()).take(),
+                        staging,
+                        output,
+                        recordings_dir,
+                        ffmpeg,
+                        &permit,worker_scope.as_ref(),job_id,quota,close_observer,
+                    );
+                    #[cfg(not(target_os = "linux"))]
+                    let result = {
+                        let _ = (staging, recordings_dir, ffmpeg);
+                        let _=output;
+                        Err("Recording encoder unavailable on this device")
+                    };
+                    let (result,ms,recovery)=match result{
+                        #[cfg(target_os="linux")]
+                        Ok(clip)=>{
+                            // A successfully linked MP4 or fallback MKV remains a
+                            // real budget entry even if indexing/cleanup failed.
+                            drop(staging_lease);
+                            checked_saved_result(clip,worker_scope.as_ref(),job_id)
+                        }
+                        #[cfg(not(target_os="linux"))]
+                        Ok((path,ms))=>(Ok(Some(path)),Some(ms),None),
+                        Err(e)=>(Err(e),None,if allow_publish && permit.preserve_manual_private_source(e) {
+                            preserve_capture_dir(staging_lease)
+                        }else{None}),
+                    };
+                    record_scoped_save_receipt(&async_save,job_id,requested_app_id,receipt_path,worker_scope,result,ms,recovery);
+                })
+        };
 
         if let Ok(thread) = spawn {
             if let Some(control) = job_control { control.attach_worker(thread); }
+            ManualStopOutcome::Launched {
+                job_id,
+                scope: receipt_scope,
+                expected,
+            }
         } else {
             rollback_permit.revoke();
             #[cfg(target_os = "linux")]
@@ -5661,12 +6141,15 @@ impl RecordingManager {
             }
             let staging=capture_dir.lock().unwrap_or_else(|e|e.into_inner()).take();
             let recovery=if allow_publish{preserve_capture_dir(staging)}else{None};
-            record_scoped_save_receipt(&self.async_save,job_id,requested_app_id,expected.clone(),receipt_scope,Err("Failed to spawn recording save worker"),None,recovery);
+            record_scoped_save_receipt(&self.async_save,job_id,requested_app_id,expected,receipt_scope.clone(),Err("Failed to spawn recording save worker"),None,recovery.clone());
             self.sync_async_state();
-            return Err("Failed to spawn recording save worker");
+            ManualStopOutcome::SpawnFailed {
+                job_id,
+                scope: receipt_scope,
+                reason: "Failed to spawn recording save worker",
+                recovery_path: recovery,
+            }
         }
-
-        Ok(expected.map(|p|(job_id,p)))
     }
 
     /// Save the most recent `duration_secs` from the authorized rolling ring
@@ -6573,22 +7056,65 @@ fn actual_container(path:&Path)->Option<RecordingAssetContainer>{
 }
 #[cfg(target_os="linux")]
 fn verified_asset_digest(path:&Path,stamp:TrimSourceStamp)->io::Result<String>{
+    verified_asset_digest_while(path, stamp, &|| true)
+}
+
+#[cfg(target_os="linux")]
+fn verified_asset_digest_while(path:&Path,stamp:TrimSourceStamp,current:&impl Fn()->bool)->io::Result<String>{
     use sha2::{Digest,Sha256};
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt,OpenOptionsExt};
+    if !current() { return Err(io::ErrorKind::Interrupted.into()); }
     let mut file=fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(path)?;
     let m=file.metadata()?;
-    if !m.is_file()||(m.dev(),m.ino(),m.ctime(),m.ctime_nsec())!=stamp.unix{return Err(io::ErrorKind::InvalidData.into());}
+    // SAFETY: geteuid takes no arguments.
+    if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||(m.dev(),m.ino(),m.ctime(),m.ctime_nsec())!=stamp.unix{
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let mut bytes=[0u8;32*1024]; let mut length=0u64; let mut digest=Sha256::new();
     loop {
+        if !current() { return Err(io::ErrorKind::Interrupted.into()); }
         let n=file.read(&mut bytes)?;
         if n==0{break;}
         length=length.saturating_add(n as u64);
         if length>stamp.len{return Err(io::ErrorKind::InvalidData.into());}
         digest.update(&bytes[..n]);
     }
+    if !current() { return Err(io::ErrorKind::Interrupted.into()); }
     if length!=stamp.len||TrimSourceStamp::read(path).ok()!=Some(stamp){return Err(io::ErrorKind::InvalidData.into());}
     Ok(format!("{:x}",digest.finalize()))
+}
+
+/// Off-thread strict publication re-verification checking path, owner,
+/// manifest permissions, file stamp, length, and chunked SHA-256 while
+/// cooperating with `current()` so stale or timed-out checks abort promptly.
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_published_asset_in(
+    root: &Path,
+    scope: &RecordingScope,
+    job_id: u64,
+    expected_path: &Path,
+    expected_duration_ms: u64,
+    current: &impl Fn() -> bool,
+) -> Option<RecordingAssetReceipt> {
+    if !current() || !scope.valid() || job_id == 0 || expected_duration_ms == 0 {
+        return None;
+    }
+    let receipt = read_published_asset(root, scope.account, job_id)?;
+    if &receipt.scope != scope
+        || receipt.job_id != job_id
+        || receipt.path != expected_path
+        || receipt.duration_ms != expected_duration_ms
+    {
+        return None;
+    }
+    if verified_asset_digest_while(&receipt.path, receipt.stamp, current).ok().as_deref()
+        != Some(receipt.sha256.as_str())
+    {
+        return None;
+    }
+    (current() && read_published_asset(root, scope.account, job_id).as_ref() == Some(&receipt))
+        .then_some(receipt)
 }
 #[cfg(target_os="linux")]
 fn trim_asset_metadata_matches(file:&fs::File, stamp:TrimSourceStamp)->bool {
@@ -6753,7 +7279,7 @@ pub(crate) fn storage_background_review_state(owner:u64)->StorageBackgroundRevie
         && (manager.background_armed || manager.ring.is_some() || manager.pending_ring.is_some()) {
         return StorageBackgroundReviewState::Busy;
     }
-    if manager.ring_stopping.as_ref().is_some_and(|done|!done.load(Ordering::Acquire)) {
+    if manager.ring_stopping.as_ref().is_some_and(|stopping|!stopping.is_retired()) {
         return StorageBackgroundReviewState::Busy;
     }
     let pending=manager.async_save.try_lock().ok().map(|status|
@@ -6794,6 +7320,195 @@ pub(crate) fn storage_owned_recording_assets(
     if !current() || !allowed(&dir){return Err(());}
     for path in ambiguous{assets.remove(&path);}
     Ok(assets)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_published_asset_manifest(
+    file: fs::File,
+    root: &Path,
+    owner: u64,
+    job_id: u64,
+) -> Option<(RecordingAssetReceipt, (u64, u64, u64, i64, i64))> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let m = file.metadata().ok()?;
+    // SAFETY: geteuid takes no arguments and returns only the current process UID.
+    if !m.is_file()
+        || m.uid() != unsafe { libc::geteuid() }
+        || m.mode() & 0o077 != 0
+        || m.len() > 16 * 1024
+    {
+        return None;
+    }
+    let witness = (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec());
+    let mut bytes = Vec::new();
+    file.take(16 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 16 * 1024 {
+        return None;
+    }
+    let r: RecordingAssetReceipt = serde_json::from_slice(&bytes).ok()?;
+    (r.scope.account == owner
+        && r.scope.valid()
+        && r.job_id == job_id
+        && r.path.parent() == Some(root)
+        && actual_container(&r.path) == Some(r.container)
+        && r.duration_ms > 0
+        && r.sha256.len() == 64
+        && r.sha256.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some((r, witness))
+}
+
+/// Retire matching `{owner}-{job}.json` receipts after the exact recording file
+/// has been removed. Never creates `.assets-v1`, never opens another owner's
+/// receipt, and never removes a receipt whose target file is still live with
+/// `deleted_stamp`.
+#[cfg(target_os = "linux")]
+pub(crate) fn retire_published_asset(
+    root: &Path,
+    owner: u64,
+    path: &Path,
+    deleted_stamp: TrimSourceStamp,
+) -> io::Result<usize> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    if owner == 0 {
+        return Ok(0);
+    }
+    if !root.is_absolute()
+        || root
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    if path.parent() != Some(root)
+        || path.file_name().is_none()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        || actual_container(path).is_none()
+    {
+        return Ok(0);
+    }
+    // Never retire while the exact recording file is still live on disk.
+    if TrimSourceStamp::read(path).ok() == Some(deleted_stamp) {
+        return Ok(0);
+    }
+    let dir = match published_asset_dir(root, false) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let named_dir = fs::symlink_metadata(&dir)?;
+    let dir_fd = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&dir)?;
+    let opened_dir = dir_fd.metadata()?;
+    // SAFETY: geteuid takes no arguments and returns only the current process UID.
+    let euid = unsafe { libc::geteuid() };
+    if !opened_dir.is_dir()
+        || opened_dir.uid() != euid
+        || opened_dir.mode() & 0o077 != 0
+        || (opened_dir.dev(), opened_dir.ino()) != (named_dir.dev(), named_dir.ino())
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+
+    let dir_still_bound = || {
+        published_asset_dir(root, false).ok().is_some_and(|cur| {
+            cur == dir
+                && fs::symlink_metadata(&cur).ok().is_some_and(|m| {
+                    m.is_dir()
+                        && !m.file_type().is_symlink()
+                        && m.uid() == euid
+                        && m.mode() & 0o077 == 0
+                        && (m.dev(), m.ino()) == (opened_dir.dev(), opened_dir.ino())
+                })
+        })
+    };
+
+    let prefix = format!("{owner}-");
+    let proc_dir = PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_raw_fd()));
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(&proc_dir)? {
+        if !dir_still_bound() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let Ok(entry) = entry else { continue; };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue; };
+        let Some(job) = name
+            .strip_prefix(&prefix)
+            .and_then(|n| n.strip_suffix(".json"))
+            .and_then(|n| n.parse::<u64>().ok())
+            .filter(|&job| job > 0)
+        else {
+            continue;
+        };
+        if name != format!("{owner}-{job}.json") {
+            continue;
+        }
+        candidates.push((name.to_owned(), job));
+    }
+
+    let mut retired = 0usize;
+    for (name, job) in candidates {
+        if !dir_still_bound() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let Ok(c_name) = CString::new(name.as_str()) else { continue; };
+        // SAFETY: `dir_fd` is our validated `.assets-v1` directory fd and `c_name`
+        // is a single NUL-terminated ASCII filename component.
+        let fd_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd_raw < 0 {
+            continue;
+        }
+        // SAFETY: `openat` returned a newly opened unique file descriptor.
+        let file = unsafe { fs::File::from_raw_fd(fd_raw) };
+        let Some((receipt, witness)) = parse_published_asset_manifest(file, root, owner, job) else {
+            continue;
+        };
+        if receipt.path != path || receipt.stamp != deleted_stamp {
+            continue;
+        }
+        if TrimSourceStamp::read(path).ok() == Some(deleted_stamp) || !dir_still_bound() {
+            continue;
+        }
+        let anchored = proc_dir.join(&name);
+        let Ok(now_meta) = fs::symlink_metadata(&anchored) else { continue; };
+        if now_meta.file_type().is_symlink()
+            || !now_meta.is_file()
+            || now_meta.uid() != euid
+            || now_meta.mode() & 0o077 != 0
+            || (
+                now_meta.dev(),
+                now_meta.ino(),
+                now_meta.len(),
+                now_meta.ctime(),
+                now_meta.ctime_nsec(),
+            ) != witness
+        {
+            continue;
+        }
+        // SAFETY: `dir_fd` is our validated `.assets-v1` directory fd and `c_name`
+        // is a single regular-file component just verified to match `witness`.
+        if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) } == 0 {
+            retired += 1;
+        }
+    }
+    if retired > 0 {
+        let _ = dir_fd.sync_all();
+    }
+    Ok(retired)
 }
 
 #[cfg(target_os="linux")]
@@ -9105,10 +9820,158 @@ mod tests {
         fs::write(&blocker,b"unchanged").unwrap();
         mgr.config_path=Some(blocker.join("cfg.json"));
         let mut next=prefs.clone();next.mode=RecordingMode::Off;
-        assert!(mgr.update_config(next).is_err());
+        assert!(mgr.update_config(next.clone()).is_err());
         assert_eq!(mgr.config(),&prefs);
         assert_eq!(load_config_from(&path),prefs);
         assert!(!dir.path().join("recordings").exists());
+
+        // Injected write failure while an active manual session is running:
+        // must report Persist error and preserve both preference and live grant.
+        let scope = RecordingScope { account: 7, app_id: 42, session: 9, output: "synthetic".into() };
+        let manual_prefs = RecordingConfig { mode: RecordingMode::Manual, ..prefs.clone() };
+        save_config_to(&path, &manual_prefs).unwrap();
+        mgr.config = manual_prefs.clone();
+        let now = Instant::now();
+        let live_grant = CaptureGrant::new(scope.clone(), now);
+        mgr.observed = Some((scope.clone(), now));
+        mgr.capture_scope = Some(scope.clone());
+        mgr.consent = Some(live_grant.clone());
+        mgr.state = RecordingState::Recording { started_unix_secs: 100, app_id: Some(scope.app_id) };
+        mgr.active_output = Some(dir.path().join("recordings").join("synthetic_clip.mp4"));
+        assert!(matches!(
+            mgr.update_config_detailed(next.clone()),
+            Err(RecordingConfigUpdateError::Persist(_))
+        ));
+        assert_eq!(mgr.config(), &manual_prefs);
+        assert_eq!(load_config_from(&path), manual_prefs);
+        assert!(live_grant.valid());
+        assert_eq!(mgr.capture_scope.as_ref(), Some(&scope));
+        assert!(matches!(mgr.state, RecordingState::Recording { .. }));
+
+        // Committed Off + injected close-worker spawn failure:
+        // preference MUST stay Off (disk + memory), live grant MUST be revoked,
+        // capture MUST NOT roll back or auto-start, and the known receipt stays intact.
+        mgr.config_path = Some(path.clone());
+        mgr.fail_save_worker_spawn = true;
+        let commit = mgr.update_config_detailed(next.clone()).unwrap();
+        assert_eq!(commit.mode, RecordingMode::Off);
+        let failed_job = match commit.teardown {
+            RecordingTeardownOutcome::Failed {
+                scope: teardown_scope,
+                job_id: Some(job_id),
+                reason,
+                recovery_path,
+            } => {
+                assert_eq!(teardown_scope.as_ref(), Some(&scope));
+                assert_eq!(reason, "Failed to spawn recording save worker");
+                assert!(recovery_path.is_none());
+                job_id
+            }
+            other => panic!("expected committed Off with Failed teardown, got {other:?}"),
+        };
+        assert_eq!(mgr.config().mode, RecordingMode::Off);
+        assert_eq!(load_config_from(&path).mode, RecordingMode::Off);
+        assert!(!live_grant.valid());
+        assert!(mgr.capture_scope.is_none() && mgr.consent.is_none());
+        assert!(!mgr.background_capture_requested() && !mgr.is_recording());
+        let known = mgr.save_receipt(&scope, failed_job).expect("known teardown receipt");
+        assert_eq!(known.job_id, failed_job);
+        assert_eq!(known.scope.as_ref(), Some(&scope));
+        assert_eq!(known.result, Err("Failed to spawn recording save worker"));
+        assert_eq!(known.duration_ms, None);
+        let drained = mgr.take_completed_save_receipt().expect("queued teardown receipt");
+        assert_eq!(drained, known);
+
+        // Committed Off + active close worker launched:
+        // reports truthful Stopping without claiming early worker exit or rolling back.
+        save_config_to(&path, &manual_prefs).unwrap();
+        mgr.config = manual_prefs;
+        let second_grant = CaptureGrant::new(scope.clone(), Instant::now());
+        mgr.observed = Some((scope.clone(), Instant::now()));
+        mgr.capture_scope = Some(scope.clone());
+        mgr.consent = Some(second_grant.clone());
+        mgr.state = RecordingState::Recording { started_unix_secs: 200, app_id: Some(scope.app_id) };
+        mgr.active_output = Some(dir.path().join("recordings").join("synthetic_clip_2.mp4"));
+        let stopping = mgr.update_config_detailed(next).unwrap();
+        assert_eq!(stopping.mode, RecordingMode::Off);
+        let stopping_job = match stopping.teardown {
+            RecordingTeardownOutcome::Stopping { scope: teardown_scope, job_id: Some(job_id) } => {
+                assert_eq!(teardown_scope.as_ref(), Some(&scope));
+                job_id
+            }
+            other => panic!("expected committed Off with Stopping teardown, got {other:?}"),
+        };
+        assert_eq!(mgr.config().mode, RecordingMode::Off);
+        assert_eq!(load_config_from(&path).mode, RecordingMode::Off);
+        assert!(!second_grant.valid());
+        assert!(mgr.capture_scope.is_none() && mgr.consent.is_none());
+        assert!(!mgr.background_capture_requested());
+        mgr.wait_for_save_for_test(Duration::from_secs(5));
+        let settled = mgr.take_completed_save_receipt().expect("launched close receipt");
+        assert_eq!(settled.job_id, stopping_job);
+        assert!(settled.result.is_err());
+    }
+
+    #[test]
+    fn w53_cancelled_unexited_job_does_not_block_independent_ready_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = RecordingManager::new_for_test(
+            dir.path().join("cfg.json"),
+            dir.path().join("recordings"),
+            BackendCaps::default(),
+        );
+        let owner = RecordingScope { account: 7, app_id: 42, session: 9, output: "synthetic".into() };
+        let other = RecordingScope { session: 10, ..owner.clone() };
+        mgr.observe_running_scope(Some(owner.clone()));
+
+        let cancelled_permit = PublicationPermit::new().for_managed_save();
+        let ready_permit = PublicationPermit::new().for_managed_save();
+        let (release, wait) = std::sync::mpsc::channel();
+        let cancelled_worker = Arc::clone(cancelled_permit.4.as_ref().unwrap());
+        cancelled_worker.attach_worker(std::thread::spawn(move || { let _ = wait.recv(); }));
+        cancelled_worker.advances_to(SaveJobPhase::WritingClip);
+        {
+            let mut status = mgr.async_save.lock().unwrap();
+            status.in_flight = 2;
+            status.scoped_pending.insert(501, owner.clone());
+            status.save_permits.insert(501, cancelled_permit.clone());
+            status.scoped_pending.insert(502, other.clone());
+            status.save_permits.insert(502, ready_permit.clone());
+        }
+
+        assert!(mgr.try_cancel_qam_save_job(&owner, 501));
+        record_scoped_save_receipt(
+            &mgr.async_save, 501, Some(owner.app_id), None, Some(owner.clone()),
+            Err("Recording publication authorization revoked"), None, None,
+        );
+        assert!(ready_permit.publish(|| Ok(())).is_ok());
+        let expected_ready = dir.path().join("recordings").join("ready_502.mp4");
+        record_scoped_save_receipt(
+            &mgr.async_save, 502, Some(other.app_id), Some(expected_ready.clone()), Some(other.clone()),
+            Ok(Some(expected_ready.clone())), Some(5300), None,
+        );
+
+        // Job 501 is at pending_delivery.front() and still gated on its unexited worker,
+        // but independent job 502 must be delivered immediately and once.
+        let delivered = mgr.take_completed_save_receipt().expect("ready job must not be blocked");
+        assert_eq!(delivered.job_id, 502);
+        assert_eq!(delivered.result, Ok(expected_ready));
+        assert_eq!(delivered.duration_ms, Some(5300));
+        assert!(mgr.take_completed_save_receipt().is_none());
+        assert!(mgr.save_receipt(&owner, 501).is_none());
+        assert!(mgr.is_saving());
+
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cancelled_worker.worker_exited() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let cancelled = mgr.take_completed_save_receipt().expect("cancelled job ready after exit");
+        assert_eq!(cancelled.job_id, 501);
+        assert_eq!(cancelled.result, Err(SAVE_JOB_CANCELLED));
+        assert!(mgr.take_completed_save_receipt().is_none());
+        assert!(!mgr.is_saving());
     }
 
     #[test]
@@ -12612,6 +13475,138 @@ mod ui_w12_publication_tests{
         fs::write(&actual,b"different synthetic bytes").unwrap();
         assert!(read_published_asset(dir.path(),7,job).is_none());
     }
+
+    #[test]
+    fn m29s_retire_published_asset_removes_only_deleted_owner_stamp_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let scope_7 = RecordingScope { account: 7, app_id: 42, session: 3, output: "DSI-1".to_owned() };
+        let scope_8 = RecordingScope { account: 8, app_id: 42, session: 4, output: "DSI-1".to_owned() };
+
+        let clip_deleted = root.join("aurora_clip_42_100.mp4");
+        let clip_active = root.join("aurora_clip_42_200.mp4");
+        let clip_other = root.join("aurora_clip_42_300.mkv");
+        fs::write(&clip_deleted, b"synthetic deleted clip bytes").unwrap();
+        fs::write(&clip_active, b"synthetic active clip bytes!").unwrap();
+        fs::write(&clip_other, b"synthetic other owner clip").unwrap();
+
+        let job_deleted = next_recording_save_job();
+        let job_active = next_recording_save_job();
+        let job_other = next_recording_save_job();
+
+        let receipt_deleted = persist_published_asset(&root, &scope_7, job_deleted, &clip_deleted, 2000).unwrap();
+        let receipt_active = persist_published_asset(&root, &scope_7, job_active, &clip_active, 3000).unwrap();
+        let receipt_other = persist_published_asset(&root, &scope_8, job_other, &clip_other, 4000).unwrap();
+
+        let deleted_stamp = TrimSourceStamp::read(&clip_deleted).unwrap();
+        let active_stamp = TrimSourceStamp::read(&clip_active).unwrap();
+        assert_eq!(
+            TrimSourceStamp::from_metadata(&fs::symlink_metadata(&clip_deleted).unwrap()),
+            Some(deleted_stamp)
+        );
+        assert_eq!(receipt_deleted.publication_stamp(), deleted_stamp);
+
+        let index_dir = root.join(".assets-v1");
+        let json_deleted = index_dir.join(format!("7-{job_deleted}.json"));
+        let json_active = index_dir.join(format!("7-{job_active}.json"));
+        let json_other = index_dir.join(format!("8-{job_other}.json"));
+        assert!(json_deleted.exists() && json_active.exists() && json_other.exists());
+
+        // Active recording on disk must never have its receipt retired.
+        assert_eq!(retire_published_asset(&root, 7, &clip_deleted, deleted_stamp).unwrap(), 0);
+        assert!(json_deleted.exists());
+        assert_eq!(read_published_asset(&root, 7, job_deleted), Some(receipt_deleted));
+
+        // Remove the deleted clip file, then verify wrong owners and mismatched stamps fail closed.
+        fs::remove_file(&clip_deleted).unwrap();
+        assert_eq!(retire_published_asset(&root, 0, &clip_deleted, deleted_stamp).unwrap(), 0);
+        assert_eq!(retire_published_asset(&root, 8, &clip_deleted, deleted_stamp).unwrap(), 0);
+        assert_eq!(retire_published_asset(&root, 7, &clip_deleted, active_stamp).unwrap(), 0);
+        assert!(json_deleted.exists());
+
+        // Exact owner/path/stamp retires only the deleted clip's receipt.
+        assert_eq!(retire_published_asset(&root, 7, &clip_deleted, deleted_stamp).unwrap(), 1);
+        assert!(!json_deleted.exists());
+        assert!(json_active.exists());
+        assert!(json_other.exists());
+
+        let owned_7 = owned_recording_assets(&root, 7);
+        assert_eq!(owned_7.len(), 1);
+        assert_eq!(owned_7.get(&clip_active), Some(&receipt_active));
+        let storage_7 = storage_owned_recording_assets(&root, 7, || true, |_| true).unwrap();
+        assert_eq!(storage_7.len(), 1);
+        assert_eq!(storage_7.get(&clip_active), Some(&receipt_active));
+        let owned_8 = owned_recording_assets(&root, 8);
+        assert_eq!(owned_8.len(), 1);
+        assert_eq!(owned_8.get(&clip_other), Some(&receipt_other));
+
+        // Repeat retirement is an idempotent no-op.
+        assert_eq!(retire_published_asset(&root, 7, &clip_deleted, deleted_stamp).unwrap(), 0);
+        assert!(json_active.exists() && json_other.exists());
+    }
+
+    #[test]
+    fn m29s_retire_published_asset_handles_replaced_path_missing_index_and_symlinks() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let scope = RecordingScope { account: 7, app_id: 42, session: 5, output: "DSI-1".to_owned() };
+
+        // Same path replaced by a newer recording: retire only the old stamp's receipt.
+        let clip = root.join("aurora_clip_42_500.mp4");
+        fs::write(&clip, b"old recording bytes").unwrap();
+        let job_old = next_recording_save_job();
+        let _old_receipt = persist_published_asset(&root, &scope, job_old, &clip, 1500).unwrap();
+        let old_stamp = TrimSourceStamp::read(&clip).unwrap();
+
+        let index_dir = root.join(".assets-v1");
+        let recovery_note = index_dir.join(format!("recovery-7-{job_old}.json"));
+        fs::write(&recovery_note, b"{}").unwrap();
+        fs::set_permissions(&recovery_note, fs::Permissions::from_mode(0o600)).unwrap();
+
+        fs::remove_file(&clip).unwrap();
+        fs::write(&clip, b"brand new replacement recording bytes").unwrap();
+        let job_new = next_recording_save_job();
+        let new_receipt = persist_published_asset(&root, &scope, job_new, &clip, 2500).unwrap();
+
+        assert_eq!(retire_published_asset(&root, 7, &clip, old_stamp).unwrap(), 1);
+        assert!(!index_dir.join(format!("7-{job_old}.json")).exists());
+        assert!(index_dir.join(format!("7-{job_new}.json")).exists());
+        assert!(recovery_note.exists());
+        assert_eq!(read_published_asset(&root, 7, job_new), Some(new_receipt));
+
+        // Missing `.assets-v1` directory is never created.
+        let empty_root = root.join("empty-root");
+        fs::create_dir(&empty_root).unwrap();
+        assert_eq!(
+            retire_published_asset(&empty_root, 7, &empty_root.join("aurora_clip_42_1.mp4"), old_stamp)
+                .unwrap(),
+            0
+        );
+        assert!(!empty_root.join(".assets-v1").exists());
+
+        // Symlinked `.assets-v1` directory is rejected without touching its target.
+        let sym_root = root.join("sym-root");
+        let outside = root.join("outside-assets");
+        fs::create_dir(&sym_root).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&outside).unwrap();
+        let outside_file = outside.join("7-99.json");
+        fs::write(&outside_file, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&outside, sym_root.join(".assets-v1")).unwrap();
+        assert!(
+            retire_published_asset(&sym_root, 7, &sym_root.join("aurora_clip_42_1.mp4"), old_stamp)
+                .is_err()
+        );
+        assert!(outside_file.exists());
+
+        // Symlinked receipt entry inside a real `.assets-v1` is never followed or unlinked.
+        let link_receipt = index_dir.join("7-888888.json");
+        std::os::unix::fs::symlink(&outside_file, &link_receipt).unwrap();
+        assert_eq!(retire_published_asset(&root, 7, &clip, old_stamp).unwrap(), 0);
+        assert!(fs::symlink_metadata(&link_receipt).is_ok());
+        assert!(outside_file.exists());
+    }
 }
 
 
@@ -12954,7 +13949,7 @@ mod w33_qam_readback_tests {
         #[cfg(target_os="linux")]
         {
             let retired=Arc::new(AtomicBool::new(false));
-            manager.ring_stopping=Some(retired.clone());
+            manager.ring_stopping=Some(RingStopping::from_signal(retired.clone()));
             assert!(!manager.confirmed_off_quiet());
             retired.store(true,Ordering::Release);
             assert!(manager.confirmed_off_quiet());
@@ -12980,10 +13975,30 @@ mod w33_qam_readback_tests {
             manager.background_armed = true;
             manager.ring_issue = None;
             manager.pending_ring = Some(PendingRing {
+                scope: scope.clone(),
+                deadline: now + RING_START_TIMEOUT,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 finished: Arc::new(AtomicBool::new(true)),
                 result: Arc::new(Mutex::new(Some(Err(reason)))),
+                worker: None,
             });
+        };
+        let make_synthetic_ring = |manager: &RecordingManager, grant: &CaptureGrant| {
+            let ring_dir = Arc::new(tempfile::tempdir().unwrap());
+            let ledger = Arc::new(ReplayLedger::new(ring_dir.path().to_owned(), "ring_synth_".into()));
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let ring = RingCapture {
+                limits: Arc::clone(&grant.ring_limits),
+                stop_flag: Arc::clone(&stop_flag),
+                video: manager.config.video(),
+                expected_audio: false,
+                started_unix_secs: 1,
+                worker: None,
+                directory: ring_dir,
+                children: Arc::new(Mutex::new(vec![Capture::FrozenFixture])),
+                ledger,
+            };
+            (ring, stop_flag)
         };
         arm(&mut manager, &scope, "No first approved recording frame");
         assert_eq!(manager.reconcile_current_capture_exit(Some(&scope)), Some("No first approved recording frame"));
@@ -13016,6 +14031,233 @@ mod w33_qam_readback_tests {
         assert!(manager.pending_ring.is_none() && manager.consent.is_none());
         assert_eq!(manager.reconcile_current_capture_exit(Some(&next)), None);
         assert!(manager.ring_issue.is_none());
+
+        // 1. Synthetic held result: ordinary scope renewal keeps the live grant
+        // valid, but does NOT extend the absolute start deadline; expiry revokes
+        // authority, announces once, and quarantines until actual worker exit.
+        let base = Instant::now();
+        let (release_held, wait_held) = std::sync::mpsc::channel();
+        let held_finished = Arc::new(AtomicBool::new(false));
+        let held_cancelled = Arc::new(AtomicBool::new(false));
+        let held_result = Arc::new(Mutex::new(None));
+        let held_worker_finished = Arc::clone(&held_finished);
+        let held_worker = std::thread::spawn(move || {
+            let _ = wait_held.recv();
+            held_worker_finished.store(true, Ordering::Release);
+        });
+        let held_grant = CaptureGrant::new(scope.clone(), base);
+        manager.observed = Some((scope.clone(), base));
+        manager.capture_scope = Some(scope.clone());
+        manager.consent = Some(held_grant.clone());
+        manager.readback_scope = Some((scope.clone(), RecordingMode::Background));
+        manager.background_armed = true;
+        manager.ring_issue = None;
+        manager.pending_ring = Some(PendingRing {
+            scope: scope.clone(),
+            deadline: base + RING_START_TIMEOUT,
+            cancelled: Arc::clone(&held_cancelled),
+            finished: Arc::clone(&held_finished),
+            result: Arc::clone(&held_result),
+            worker: Some(held_worker),
+        });
+        manager.observe_running_scope(Some(scope.clone()));
+        manager.poll_ring_start_at(base + Duration::from_secs(3));
+        assert!(manager.pending_ring.is_some());
+        assert!(!held_cancelled.load(Ordering::Acquire));
+        assert_eq!(manager.scope_capability_readback(&scope).unwrap().phase, RecordingReadbackPhase::Starting);
+        manager.poll_ring_start_at(base + RING_START_TIMEOUT);
+        assert!(held_cancelled.load(Ordering::Acquire));
+        assert!(manager.pending_ring.is_none() && !manager.background_armed && manager.consent.is_none());
+        assert!(!held_grant.valid());
+        assert!(manager.ring_stopping.is_some());
+        assert_eq!(manager.reconcile_current_capture_exit(Some(&scope)), Some(RING_START_TIMEOUT_REASON));
+        assert_eq!(manager.reconcile_current_capture_exit(Some(&scope)), None);
+        manager.observed = Some((scope.clone(), Instant::now()));
+        assert_eq!(manager.start_background_capture_scoped(&scope).err(), Some("Recording is busy"));
+        release_held.send(()).unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while manager.ring_stopping.as_ref().is_some_and(|s| !s.is_retired()) {
+            assert!(Instant::now() < wait_deadline);
+            std::thread::yield_now();
+        }
+        manager.sync_async_state();
+        assert!(manager.ring_stopping.is_none());
+        manager.stop_background_capture();
+
+        // 2. Worker exits without storing result or setting finished (e.g. abrupt
+        // panic): JoinHandle::is_finished observes actual retirement and settles cleanly.
+        let now = Instant::now();
+        let silent_worker = std::thread::spawn(|| {});
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !silent_worker.is_finished() {
+            assert!(Instant::now() < wait_deadline);
+            std::thread::yield_now();
+        }
+        let silent_grant = CaptureGrant::new(scope.clone(), now);
+        manager.observed = Some((scope.clone(), now));
+        manager.capture_scope = Some(scope.clone());
+        manager.consent = Some(silent_grant.clone());
+        manager.readback_scope = Some((scope.clone(), RecordingMode::Background));
+        manager.background_armed = true;
+        manager.ring_issue = None;
+        manager.pending_ring = Some(PendingRing {
+            scope: scope.clone(),
+            deadline: now + RING_START_TIMEOUT,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            finished: Arc::new(AtomicBool::new(false)),
+            result: Arc::new(Mutex::new(None)),
+            worker: Some(silent_worker),
+        });
+        assert_eq!(
+            manager.reconcile_current_capture_exit(Some(&scope)),
+            Some("Replay capture ended unsuccessfully")
+        );
+        assert!(manager.pending_ring.is_none() && manager.ring_stopping.is_none());
+        assert!(!manager.background_armed && manager.consent.is_none() && !silent_grant.valid());
+        assert_eq!(manager.reconcile_current_capture_exit(Some(&scope)), None);
+        manager.stop_background_capture();
+
+        // 3. Timeout then Stop: Stop clears the fault notice but keeps truthful
+        // Stopping/quarantine until actual worker retirement, denying new starts
+        // and never auto-rearming once the worker exits.
+        let (release_stop, wait_stop) = std::sync::mpsc::channel();
+        let stop_cancelled = Arc::new(AtomicBool::new(false));
+        let stop_finished = Arc::new(AtomicBool::new(false));
+        let stop_result = Arc::new(Mutex::new(None));
+        let stop_worker_finished = Arc::clone(&stop_finished);
+        let stop_worker = std::thread::spawn(move || {
+            let _ = wait_stop.recv();
+            stop_worker_finished.store(true, Ordering::Release);
+        });
+        let now = Instant::now();
+        manager.observed = Some((scope.clone(), now));
+        manager.capture_scope = Some(scope.clone());
+        manager.consent = Some(CaptureGrant::new(scope.clone(), now));
+        manager.readback_scope = Some((scope.clone(), RecordingMode::Background));
+        manager.background_armed = true;
+        manager.ring_issue = None;
+        manager.pending_ring = Some(PendingRing {
+            scope: scope.clone(),
+            deadline: now - Duration::from_millis(1),
+            cancelled: Arc::clone(&stop_cancelled),
+            finished: Arc::clone(&stop_finished),
+            result: Arc::clone(&stop_result),
+            worker: Some(stop_worker),
+        });
+        assert_eq!(manager.reconcile_current_capture_exit(Some(&scope)), Some(RING_START_TIMEOUT_REASON));
+        assert!(stop_cancelled.load(Ordering::Acquire));
+        manager.stop_background_capture();
+        assert!(manager.ring_issue.is_none());
+        assert_eq!(manager.reconcile_current_capture_exit(Some(&scope)), None);
+        assert_eq!(manager.scope_capability_readback(&scope).unwrap().phase, RecordingReadbackPhase::Stopping);
+        assert!(!manager.recording_review_ready());
+        manager.observed = Some((scope.clone(), Instant::now()));
+        assert_eq!(manager.start_background_capture_scoped(&scope).err(), Some("Recording is busy"));
+
+        // Inject a late synthetic Ok(ring) into the quarantined pending slot before
+        // the worker exits: poll must stop/drop it, never install or rearm.
+        let late_quarantine_grant = CaptureGrant::new(scope.clone(), Instant::now());
+        let (late_q_ring, late_q_stop) = make_synthetic_ring(&manager, &late_quarantine_grant);
+        *stop_result.lock().unwrap() = Some(Ok(late_q_ring));
+        manager.sync_async_state();
+        assert!(manager.ring.is_none() && !manager.background_armed);
+        release_stop.send(()).unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while manager.ring_stopping.as_ref().is_some_and(|s| !s.is_retired()) {
+            assert!(Instant::now() < wait_deadline);
+            std::thread::yield_now();
+        }
+        manager.sync_async_state();
+        assert!(late_q_stop.load(Ordering::Acquire));
+        assert!(manager.ring_stopping.is_none() && manager.ring.is_none() && !manager.background_armed);
+        assert_eq!(manager.scope_capability_readback(&scope).unwrap().phase, RecordingReadbackPhase::Idle);
+
+        // 4. Late success after deadline and after focus loss: both worker-side
+        // publish_pending_ring_result and poll-side verdict reject and drop the build.
+        let now = Instant::now();
+        let dl_grant = CaptureGrant::new(scope.clone(), now);
+        let (late_ring_a, late_stop_a) = make_synthetic_ring(&manager, &dl_grant);
+        let slot_a = Mutex::new(None);
+        assert!(!publish_pending_ring_result(
+            &AtomicBool::new(false),
+            &dl_grant,
+            now,
+            now,
+            &slot_a,
+            Ok(late_ring_a),
+        ));
+        assert!(late_stop_a.load(Ordering::Acquire) && slot_a.lock().unwrap().is_none());
+
+        let (late_ring_b, late_stop_b) = make_synthetic_ring(&manager, &dl_grant);
+        dl_grant.revoke();
+        let slot_b = Mutex::new(None);
+        assert!(!publish_pending_ring_result(
+            &AtomicBool::new(false),
+            &dl_grant,
+            now + RING_START_TIMEOUT,
+            now,
+            &slot_b,
+            Ok(late_ring_b),
+        ));
+        assert!(late_stop_b.load(Ordering::Acquire) && slot_b.lock().unwrap().is_none());
+
+        let poll_grant = CaptureGrant::new(scope.clone(), now);
+        let (late_ring_c, late_stop_c) = make_synthetic_ring(&manager, &poll_grant);
+        manager.observed = Some((scope.clone(), now));
+        manager.capture_scope = Some(scope.clone());
+        manager.consent = Some(poll_grant.clone());
+        manager.readback_scope = Some((scope.clone(), RecordingMode::Background));
+        manager.background_armed = true;
+        manager.ring_issue = None;
+        manager.pending_ring = Some(PendingRing {
+            scope: scope.clone(),
+            deadline: now - Duration::from_millis(1),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            finished: Arc::new(AtomicBool::new(true)),
+            result: Arc::new(Mutex::new(Some(Ok(late_ring_c)))),
+            worker: None,
+        });
+        assert_eq!(manager.reconcile_current_capture_exit(Some(&scope)), Some(RING_START_TIMEOUT_REASON));
+        assert!(manager.ring.is_none() && !manager.background_armed && !poll_grant.valid());
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while manager.ring_stopping.as_ref().is_some_and(|s| !s.is_retired()) {
+            assert!(Instant::now() < wait_deadline);
+            std::thread::yield_now();
+        }
+        manager.sync_async_state();
+        assert!(late_stop_c.load(Ordering::Acquire));
+
+        // Focus loss while pending followed by return never auto-rearms.
+        let focus_grant = CaptureGrant::new(scope.clone(), Instant::now());
+        let (late_ring_d, late_stop_d) = make_synthetic_ring(&manager, &focus_grant);
+        let focus_result = Arc::new(Mutex::new(None));
+        manager.observed = Some((scope.clone(), Instant::now()));
+        manager.capture_scope = Some(scope.clone());
+        manager.consent = Some(focus_grant.clone());
+        manager.readback_scope = Some((scope.clone(), RecordingMode::Background));
+        manager.background_armed = true;
+        manager.pending_ring = Some(PendingRing {
+            scope: scope.clone(),
+            deadline: Instant::now() + RING_START_TIMEOUT,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            finished: Arc::new(AtomicBool::new(true)),
+            result: Arc::clone(&focus_result),
+            worker: None,
+        });
+        manager.observe_running_scope(None);
+        assert!(!focus_grant.valid() && !manager.background_armed && manager.pending_ring.is_none());
+        assert!(!publish_pending_ring_result(
+            &AtomicBool::new(false),
+            &focus_grant,
+            Instant::now() + RING_START_TIMEOUT,
+            Instant::now(),
+            &focus_result,
+            Ok(late_ring_d),
+        ));
+        assert!(late_stop_d.load(Ordering::Acquire));
+        manager.observe_running_scope(Some(scope.clone()));
+        manager.sync_async_state();
+        assert!(manager.ring.is_none() && !manager.background_armed && manager.capture_scope.is_none());
     }
 
     #[test]
@@ -13903,9 +15145,12 @@ mod m28o_replay_stop_disk_tests {
         mgr.readback_scope = Some((owner.clone(), RecordingMode::Background));
         mgr.background_armed = true;
         mgr.pending_ring = Some(PendingRing {
+            scope: owner.clone(),
+            deadline: Instant::now() + RING_START_TIMEOUT,
             cancelled: Arc::new(AtomicBool::new(false)),
             finished: Arc::new(AtomicBool::new(true)),
             result: Arc::new(Mutex::new(None)),
+            worker: None,
         });
         assert_eq!(
             mgr.reconcile_current_capture_exit(Some(&owner)),
@@ -13971,7 +15216,7 @@ mod m28o_replay_stop_disk_tests {
         assert!(!mgr.background_armed);
         assert!(!live_grant.valid());
         let deadline = Instant::now() + Duration::from_secs(5);
-        while mgr.ring_stopping.as_ref().is_some_and(|done| !done.load(Ordering::Acquire)) {
+        while mgr.ring_stopping.as_ref().is_some_and(|stopping| !stopping.is_retired()) {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }

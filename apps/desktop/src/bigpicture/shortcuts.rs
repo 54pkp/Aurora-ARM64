@@ -4931,8 +4931,9 @@ fn disambiguate_and_filter_rows_with_names(
         }
         offset += group.len();
     }
+    // Match only against the real shortcut title, never the display-only "#1 · " ordinal.
     let order = super::search_rank::ranked_shortcut_indices(raw,
-        rows.iter().enumerate().map(|(i, row)| (i, row.name.as_str(), labels[i].as_str())));
+        rows.iter().enumerate().map(|(i, row)| (i, row.name.as_str(), "")));
     let mut by_index: Vec<_> = rows.into_iter().map(Some).collect();
     order.into_iter().map(|i| {
         let mut row = by_index[i].take().expect("rank returns unique row indices");
@@ -6197,6 +6198,97 @@ fn paint_shortcut_property_preview(
     p.with_clip_rect(inner.intersect(p.clip_rect())).galley(origin, galley, color);
 }
 
+/// Label for the Compatibility row: uses the active catalog title when found,
+/// otherwise retains and labels an existing unavailable stored pin without
+/// selecting another runtime.
+fn shortcut_runtime_pin_label(
+    compatible: &[(Option<String>, String)],
+    pin: &Option<String>,
+) -> String {
+    if let Some((_, title)) = compatible.iter().find(|(candidate, _)| candidate == pin) {
+        return title.clone();
+    }
+    match pin.as_deref().map(str::trim).filter(|raw| {
+        !raw.is_empty() && raw.len() <= 256
+            && !raw.chars().any(|c| c.is_control() || matches!(c, '/' | '\\'))
+    }) {
+        Some(raw) => format!("{raw} ({})", t!("Unavailable")),
+        None => t!("Unavailable").to_owned(),
+    }
+}
+
+/// Refresh an open editor's runtime catalog when discovery changes.
+/// Returns `true` iff the active catalog changed.
+/// - An unchanged stored pin (even unavailable) is retained untouched.
+/// - A changed draft pin that still exists in the refreshed catalog survives
+///   reorders by identity.
+/// - A changed draft pin that disappeared from discovery is retired back to the
+///   stored pin without selecting another runtime.
+fn refresh_shortcut_runtime_catalog(
+    editor: &mut ShortcutPropertiesEditor,
+    live_catalog: Vec<(Option<String>, String)>,
+) -> bool {
+    if editor.compatible == live_catalog {
+        return false;
+    }
+    editor.compatible = live_catalog;
+    if editor.values.pin != editor.expected.values.pin
+        && !editor.compatible.iter().any(|(candidate, _)| candidate == &editor.values.pin)
+    {
+        editor.values.pin = editor.expected.values.pin.clone();
+    }
+    true
+}
+
+fn shortcut_runtime_can_cycle(
+    compatible: &[(Option<String>, String)],
+    pin: &Option<String>,
+) -> bool {
+    compatible.len() > 1
+        || (!compatible.is_empty() && !compatible.iter().any(|(candidate, _)| candidate == pin))
+}
+
+fn next_shortcut_runtime_pin(
+    compatible: &[(Option<String>, String)],
+    current: &Option<String>,
+) -> Option<Option<String>> {
+    if !shortcut_runtime_can_cycle(compatible, current) {
+        return None;
+    }
+    let index = compatible.iter().position(|(candidate, _)| candidate == current)
+        .map_or(0, |i| (i + 1) % compatible.len());
+    Some(compatible[index].0.clone())
+}
+
+fn shortcut_runtime_pin_allowed(
+    expected: &ShortcutPropertyValues,
+    values: &ShortcutPropertyValues,
+    compatible: &[(Option<String>, String)],
+) -> bool {
+    values.pin == expected.pin
+        || compatible.iter().any(|(candidate, _)| candidate == &values.pin)
+}
+
+type ShortcutCompatStampTarget = (
+    std::sync::Arc<ShortcutPropertyDraft>,
+    Option<String>,
+    Vec<(Option<String>, String)>,
+);
+type ShortcutSaveStampTarget = (
+    std::sync::Arc<ShortcutPropertyDraft>,
+    ShortcutPropertyValues,
+    Vec<(Option<String>, String)>,
+);
+
+fn retire_shortcut_runtime_inputs(ui: &Ui) {
+    let compat = shortcut_action_cache(ui, "property-compat");
+    let save = shortcut_action_cache(ui, "save");
+    ui.ctx().data_mut(|d| {
+        d.remove::<ShortcutActionHistory<ShortcutCompatStampTarget>>(compat);
+        d.remove::<ShortcutActionHistory<ShortcutSaveStampTarget>>(save);
+    });
+}
+
 fn shortcut_properties_page(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, mut y: f32,
     visit: ShortcutVisit, row: &crate::builtin::library::ShortcutRow,
@@ -6220,24 +6312,20 @@ fn shortcut_properties_page(
         retire_shortcut_properties_to_back(bp, ui, back_id);
     }
     let expected = expected.filter(|_| !draft_conflicts);
+    let live_catalog = crate::builtin::library::active_non_steam_runtime_catalog();
     let mut editor = match (old, expected) {
-        (Some(editor), Some(_)) => Some(editor),
-        (None, Some(expected)) => {
-            let mut compatible = vec![(None, t!("Default").to_owned())];
-            #[cfg(not(windows))]
-            {
-                compatible.push((Some(client::NATIVE.to_owned()), t!("Native").to_owned()));
-                compatible.push((Some(client::DEFAULT_PROTON.to_owned()), "Proton (Default)".to_owned()));
-                for (key, title) in client::proton_builds() {
-                    if !compatible.iter().any(|(pin, _)| pin.as_deref() == Some(key.as_str())) {
-                        compatible.push((Some(key), title));
-                    }
-                }
+        (Some(mut editor), Some(_)) => {
+            if refresh_shortcut_runtime_catalog(&mut editor, live_catalog) {
+                retire_shortcut_runtime_inputs(ui);
+                ui.ctx().request_repaint();
             }
-            Some(ShortcutPropertiesEditor { visit: visit.clone(), page_epoch: bp.page_focus_epoch,
-                values: expected.values.clone(), expected, keyboard: None,
-                keyboard_started: 0, limit_rejected: false, compatible })
+            Some(editor)
         }
+        (None, Some(expected)) => Some(ShortcutPropertiesEditor {
+            visit: visit.clone(), page_epoch: bp.page_focus_epoch,
+            values: expected.values.clone(), expected, keyboard: None,
+            keyboard_started: 0, limit_rejected: false, compatible: live_catalog,
+        }),
         _ => None,
     };
     let keyboard_open = editor.as_ref().is_some_and(|editor| editor.keyboard.is_some());
@@ -6351,25 +6439,27 @@ fn shortcut_properties_page(
             y += 72.0 * s;
         }
     }
-    let pin = editor.compatible.iter().position(|(pin, _)| pin == &editor.values.pin);
-    let pin_label = pin.map(|index| editor.compatible[index].1.as_str()).unwrap_or("Unavailable");
+    let pin_label = shortcut_runtime_pin_label(&editor.compatible, &editor.values.pin);
     let label = format!("{}: {}", t!("Compatibility"), pin_label);
     let pin_id = editor_id(4);
     let pin_at = pos2(left, y);
     let pin_width = paint::pill_width(ui, true, &label, s);
     let controller_before = bp.focus.controller_press_on(pin_id);
+    let can_cycle_pin = shortcut_runtime_can_cycle(&editor.compatible, &editor.values.pin);
     let (_, pick) = button(bp, ui, f, pin_id, pin_at, 0.0, Some(icons::GEAR), &label,
-        if editor.compatible.len() > 1 { Kind::Secondary } else { Kind::Muted }, None);
+        if can_cycle_pin { Kind::Secondary } else { Kind::Muted }, None);
     let stamp = ShortcutActionStamp {
         visit: visit.clone(), page_epoch: editor.page_epoch, stage: "properties", action: "property-compat",
-        control: pin_id, online: f.app.state.online(), target: (editor.expected.clone(), editor.values.pin.clone()),
+        control: pin_id, online: f.app.state.online(),
+        target: (editor.expected.clone(), editor.values.pin.clone(), editor.compatible.clone()),
         name: String::new(), cover: None,
         rect: shortcut_button_hit_rect(pin_at, pin_width, s, paint::is_steam_skin_ctx(ui.ctx())), clip,
     };
     if visible_shortcut_action(bp, ui, stamp, &pick, controller_before, settled,
-        live && requested.is_none() && editor.compatible.len() > 1) {
-        let index = pin.map_or(0, |i| (i + 1) % editor.compatible.len());
-        editor.values.pin = editor.compatible[index].0.clone();
+        live && requested.is_none() && can_cycle_pin)
+        && let Some(next_pin) = next_shortcut_runtime_pin(&editor.compatible, &editor.values.pin)
+    {
+        editor.values.pin = next_pin;
     }
     y += 76.0 * s;
     let id = editor_id(5);
@@ -6381,58 +6471,77 @@ fn shortcut_properties_page(
         .into_iter().zip([&editor.expected.values.name, &editor.expected.values.exe,
             &editor.expected.values.start_dir, &editor.expected.values.args])
         .any(|(value, old)| value != old && value.chars().count() > PROPERTY_TEXT_LIMIT);
+    let pin_allowed = shortcut_runtime_pin_allowed(&editor.expected.values, &editor.values, &editor.compatible);
     let (_, save) = button(bp, ui, f, id, at, 0.0, Some(icons::CHECK), t!("Save"),
-        if dirty && !too_long { Kind::Primary } else { Kind::Muted }, None);
-    // The previous frame must have painted this exact complete draft. Input-only
-    // changes never commit on the same frame or via the OSK confirm key.
+        if dirty && !too_long && pin_allowed { Kind::Primary } else { Kind::Muted }, None);
+    // The previous frame must have painted this exact complete draft and active
+    // runtime catalog. Input-only changes never commit on the same frame or via
+    // the OSK confirm key.
     let stamp = ShortcutActionStamp {
         visit: visit.clone(), page_epoch: editor.page_epoch, stage: "properties", action: "save",
-        control: id, online: f.app.state.online(), target: (editor.expected.clone(), editor.values.clone()),
+        control: id, online: f.app.state.online(),
+        target: (editor.expected.clone(), editor.values.clone(), editor.compatible.clone()),
         name: row.name.clone(), cover: row.custom_cover.clone(),
         rect: shortcut_button_hit_rect(at, wanted, s, paint::is_steam_skin_ctx(ui.ctx())), clip,
     };
     let apply = visible_shortcut_action(bp, ui, stamp, &save, controller_before, settled,
-        live && dirty && !too_long && requested.is_none());
+        live && dirty && !too_long && pin_allowed && requested.is_none());
     if apply {
-        let result = with_library(f.app, f.actions, |lib, ctx| {
-            active_shortcut_count(lib, ctx.state, visit.owner)?;
-            let fresh = lib.shortcut_property_draft(visit.owner, visit.key);
-            if !origin.as_ref()?.accepts(&visit, editor.page_epoch, fresh.as_ref()) { return None; }
-            let saved = lib.commit_shortcut_properties(editor.expected.as_ref(), editor.values.clone());
-            Some(saved.map(|key| {
-                let readback = lib.shortcut_property_draft(visit.owner, key)
-                    .filter(|draft| editor.expected.same_instance(draft) && draft.values == editor.values);
-                (key, lib.resolve_shortcut_launch_by_key(key), readback)
-            }))
-        }).flatten();
-        match result {
-            Some(Ok((key, target, readback))) => {
-                let mut next = visit.clone();
-                next.key = key;
-                reanchor_edited_shortcut(bp, &visit, &next);
-                let properties_scroll = *bp.scroller("page");
-                let can_rearm = target.is_some() && readback.is_some();
-                ui.ctx().data_mut(|d| d.insert_temp(shortcut_visit_id(),
-                    BoundShortcutVisit { visit: next.clone(), target }));
-                let route = next.route("properties");
-                bp.replace_top(route.clone(), f.now);
-                if bp.page() == route && can_rearm {
-                    arm_shortcut_properties(bp, ui.ctx(), next.clone(), readback);
-                    *bp.scroller("page") = properties_scroll;
-                    bp.focus.current = Some(next.property_control(5));
-                    bp.focus.by_pointer = false;
-                    bp.focus.pause_frame();
-                } else {
-                    discard_shortcut_properties(bp, ui.ctx());
+        let pin_changed = editor.values.pin != editor.expected.values.pin;
+        let commit_catalog = pin_changed.then(crate::builtin::library::active_non_steam_runtime_catalog);
+        if let Some(live_catalog) = commit_catalog.as_ref()
+            && *live_catalog != editor.compatible
+        {
+            // Discovery changed between the painted catalog and Save: retire
+            // stale options/inputs without committing or switching a stored pin.
+            refresh_shortcut_runtime_catalog(&mut editor, live_catalog.clone());
+            retire_shortcut_runtime_inputs(ui);
+            ui.ctx().request_repaint();
+        } else {
+            let result = with_library(f.app, f.actions, |lib, ctx| {
+                active_shortcut_count(lib, ctx.state, visit.owner)?;
+                let fresh = lib.shortcut_property_draft(visit.owner, visit.key);
+                if !origin.as_ref()?.accepts(&visit, editor.page_epoch, fresh.as_ref()) { return None; }
+                let saved = lib.commit_shortcut_properties_in_catalog(
+                    editor.expected.as_ref(),
+                    editor.values.clone(),
+                    commit_catalog.as_deref(),
+                );
+                Some(saved.map(|key| {
+                    let readback = lib.shortcut_property_draft(visit.owner, key)
+                        .filter(|draft| editor.expected.same_instance(draft) && draft.values == editor.values);
+                    (key, lib.resolve_shortcut_launch_by_key(key), readback)
+                }))
+            }).flatten();
+            match result {
+                Some(Ok((key, target, readback))) => {
+                    let mut next = visit.clone();
+                    next.key = key;
+                    reanchor_edited_shortcut(bp, &visit, &next);
+                    let properties_scroll = *bp.scroller("page");
+                    let can_rearm = target.is_some() && readback.is_some();
+                    ui.ctx().data_mut(|d| d.insert_temp(shortcut_visit_id(),
+                        BoundShortcutVisit { visit: next.clone(), target }));
+                    let route = next.route("properties");
+                    bp.replace_top(route.clone(), f.now);
+                    if bp.page() == route && can_rearm {
+                        arm_shortcut_properties(bp, ui.ctx(), next.clone(), readback);
+                        *bp.scroller("page") = properties_scroll;
+                        bp.focus.current = Some(next.property_control(5));
+                        bp.focus.by_pointer = false;
+                        bp.focus.pause_frame();
+                    } else {
+                        discard_shortcut_properties(bp, ui.ctx());
+                    }
+                    f.actions.push(Action::Toast(t!("Saved").into()));
+                    ui.ctx().request_repaint();
+                    return y - top + 76.0 * s;
                 }
-                f.actions.push(Action::Toast(t!("Saved").into()));
-                ui.ctx().request_repaint();
-                return y - top + 76.0 * s;
-            }
-            Some(Err(error)) => f.actions.push(Action::Toast(crate::builtin::library::format_generic_io_error(error))),
-            None => {
-                retire_shortcut_properties_to_back(bp, ui, back_id);
-                return y - top + 76.0 * s;
+                Some(Err(error)) => f.actions.push(Action::Toast(crate::builtin::library::format_generic_io_error(error))),
+                None => {
+                    retire_shortcut_properties_to_back(bp, ui, back_id);
+                    return y - top + 76.0 * s;
+                }
             }
         }
     }
@@ -8196,5 +8305,306 @@ mod tests {
         assert_eq!(count_ring_shapes(true, true), 0);
         assert!(count_ring_shapes(false, true) > 0);
         assert!(count_ring_shapes(true, false) > 0);
+    }
+}
+
+#[cfg(test)]
+mod m29l_library_facets_tests {
+    use super::*;
+
+    #[test]
+    fn m29l_nonsteam_disambiguate_matches_real_title_not_duplicate_ordinal() {
+        let a = Id::unique(("m29l-dup-hades", 1_u32));
+        let b = Id::unique(("m29l-dup-hades", 2_u32));
+        let c = Id::unique("m29l-racer");
+        let d = Id::unique("m29l-celeste");
+        let make = || {
+            vec![
+                crate::builtin::library::ShortcutRow { key: a, name: "Hades".into(), running: false, custom_cover: None },
+                crate::builtin::library::ShortcutRow { key: b, name: "Hades".into(), running: false, custom_cover: None },
+                crate::builtin::library::ShortcutRow { key: c, name: "#1 Racer".into(), running: false, custom_cover: None },
+                crate::builtin::library::ShortcutRow { key: d, name: "Celeste".into(), running: false, custom_cover: None },
+            ]
+        };
+
+        // Empty query keeps disambiguated labels while preserving real sort names.
+        let all = disambiguate_and_filter_rows_with_names(make(), "");
+        assert_eq!(all.len(), 4);
+        let hades_rows: Vec<_> = all.iter().filter(|(_, real)| real == "Hades").collect();
+        assert_eq!(hades_rows.len(), 2);
+        assert!(hades_rows.iter().any(|(row, _)| row.name == "#1 · Hades"));
+        assert!(hades_rows.iter().any(|(row, _)| row.name == "#2 · Hades"));
+
+        // Synthetic duplicate ordinals ("#1", "#2", "1", "2", "·") must NEVER match "Hades".
+        for q in ["#1", "1"] {
+            let hits = disambiguate_and_filter_rows_with_names(make(), q);
+            assert_eq!(hits.len(), 1, "query {q:?} must match only real '#1 Racer'");
+            assert_eq!(hits[0].0.key, c);
+            assert_eq!(hits[0].1, "#1 Racer");
+        }
+        for q in ["#2", "2", "·"] {
+            assert!(
+                disambiguate_and_filter_rows_with_names(make(), q).is_empty(),
+                "query {q:?} must not match synthetic duplicate labels"
+            );
+        }
+
+        // Real title query matches both Hades copies and keeps disambiguated display + real sort_name.
+        let hits = disambiguate_and_filter_rows_with_names(make(), "  HADES  ");
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|(_, real)| real == "Hades"));
+        assert!(hits.iter().any(|(row, _)| row.name == "#1 · Hades"));
+        assert!(hits.iter().any(|(row, _)| row.name == "#2 · Hades"));
+    }
+
+    #[test]
+    fn m29l_shortcut_runtime_catalog_refresh_removal_reorder_broken_pin_and_decky() {
+        use crate::builtin::library::{non_steam_runtime_catalog_from, Library};
+
+        let owner = model::account_to_steam_id(92_000_088);
+        let mut lib = Library::default();
+        let mut state = client::State::default();
+        let local = local::LocalState::default();
+        let theme = ui::Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let login = client::Event::LoggedIn { steam_id: owner, account: "m29l_sc".into() };
+        state.apply(&login);
+        state.apply(&client::Event::LaunchEpoch { owner, epoch: 6 });
+        {
+            use extensions::Extension;
+            let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            lib.on_event(&login, &mut ctx);
+        }
+
+        let catalog_initial = non_steam_runtime_catalog_from(
+            true,
+            [
+                ("Proton-Old-7.0".to_owned(), "Proton Old 7.0".to_owned()),
+                ("GE-Proton9-1".to_owned(), "GE-Proton 9-1".to_owned()),
+                ("GE-Proton9-2".to_owned(), "GE-Proton 9-2".to_owned()),
+            ],
+        );
+        // Seed a real custom shortcut whose stored pin later disappears from discovery.
+        assert_eq!(
+            lib.import_shortcuts(vec![local::shortcuts::Shortcut {
+                app_id: 0x9000_0088,
+                name: "Local Game".into(),
+                exe: "/synthetic/local-game".into(),
+                start_dir: "/synthetic".into(),
+                launch_options: "--safe".into(),
+                ..Default::default()
+            }]),
+            1
+        );
+        let custom_key = {
+            let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            lib.shortcut_rows(&mut ctx)[0].key
+        };
+        let d0 = lib.shortcut_property_draft(owner, custom_key).unwrap();
+        let mut seeded = d0.values.clone();
+        seeded.pin = Some("Proton-Old-7.0".into());
+        let custom_key = lib.commit_shortcut_properties_in_catalog(&d0, seeded, Some(&catalog_initial)).unwrap();
+        let stored_broken = std::sync::Arc::new(lib.shortcut_property_draft(owner, custom_key).unwrap());
+        assert_eq!(stored_broken.values.pin.as_deref(), Some("Proton-Old-7.0"));
+
+        // Active catalog on editor open no longer contains Proton-Old-7.0.
+        let catalog_a = non_steam_runtime_catalog_from(
+            true,
+            [
+                ("GE-Proton9-1".to_owned(), "GE-Proton 9-1".to_owned()),
+                ("GE-Proton9-2".to_owned(), "GE-Proton 9-2".to_owned()),
+            ],
+        );
+        let visit = ShortcutVisit { owner, key: custom_key, nonce: 11, login: 5, launch_epoch: 6 };
+        let mut editor = ShortcutPropertiesEditor {
+            visit: visit.clone(),
+            page_epoch: 2,
+            values: stored_broken.values.clone(),
+            expected: stored_broken.clone(),
+            keyboard: None,
+            keyboard_started: 0,
+            limit_rejected: false,
+            compatible: catalog_a.clone(),
+        };
+
+        // 1. Existing unavailable stored pin is retained and labeled without selecting another runtime.
+        assert_eq!(
+            shortcut_runtime_pin_label(&editor.compatible, &editor.values.pin),
+            format!("Proton-Old-7.0 ({})", t!("Unavailable"))
+        );
+        assert_eq!(
+            shortcut_runtime_pin_label(&editor.compatible, &Some("../secret/path".into())),
+            t!("Unavailable")
+        );
+        // Even on a single-entry [Default] catalog (e.g. Windows), cycling can reset an unavailable pin to Default.
+        let default_only = non_steam_runtime_catalog_from(false, std::iter::empty());
+        assert!(shortcut_runtime_can_cycle(&default_only, &editor.values.pin));
+        assert_eq!(next_shortcut_runtime_pin(&default_only, &editor.values.pin), Some(None));
+        assert!(!shortcut_runtime_can_cycle(&default_only, &None));
+
+        // Unrelated text edit with unchanged broken pin is allowed to Save.
+        editor.values.name = "Local Game Edited".into();
+        assert!(shortcut_runtime_pin_allowed(&editor.expected.values, &editor.values, &editor.compatible));
+
+        // 2. Reorder discovery while editor stays open: drafted live pin survives by identity,
+        //    next cycle follows the new order, and previously settled action inputs are retired.
+        editor.values.pin = Some("GE-Proton9-2".into());
+        assert!(shortcut_runtime_pin_allowed(&editor.expected.values, &editor.values, &editor.compatible));
+        let catalog_reordered = non_steam_runtime_catalog_from(
+            true,
+            [
+                ("GE-Proton9-2".to_owned(), "GE-Proton 9-2".to_owned()),
+                ("GE-Proton9-1".to_owned(), "GE-Proton 9-1".to_owned()),
+            ],
+        );
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(640.0, 480.0));
+        let compat_rect = shortcut_button_hit_rect(pos2(24.0, 120.0), 220.0, 1.0, true);
+        let save_rect = shortcut_button_hit_rect(pos2(24.0, 210.0), 140.0, 1.0, true);
+        let compat_id = visit.property_control(4);
+        let save_id = visit.property_control(5);
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(compat_id);
+        let stamp_compat = |ed: &ShortcutPropertiesEditor| ShortcutActionStamp {
+            visit: visit.clone(),
+            page_epoch: ed.page_epoch,
+            stage: "properties",
+            action: "property-compat",
+            control: compat_id,
+            online: true,
+            target: (ed.expected.clone(), ed.values.pin.clone(), ed.compatible.clone()),
+            name: String::new(),
+            cover: None,
+            rect: compat_rect,
+            clip: screen,
+        };
+        let stamp_save = |ed: &ShortcutPropertiesEditor| ShortcutActionStamp {
+            visit: visit.clone(),
+            page_epoch: ed.page_epoch,
+            stage: "properties",
+            action: "save",
+            control: save_id,
+            online: true,
+            target: (ed.expected.clone(), ed.values.clone(), ed.compatible.clone()),
+            name: "Local Game".into(),
+            cover: None,
+            rect: save_rect,
+            clip: screen,
+        };
+
+        // Frame 1: settle both controls against catalog_a.
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            let hit_c = bp.focus.item(ui, compat_id, compat_rect, screen, crate::bigpicture::focus::Place::Page);
+            let hit_s = bp.focus.item(ui, save_id, save_rect, screen, crate::bigpicture::focus::Place::Page);
+            assert!(!visible_shortcut_action(&mut bp, ui, stamp_compat(&editor), &hit_c, false, true, true));
+            assert!(!visible_shortcut_action(&mut bp, ui, stamp_save(&editor), &hit_s, false, true, true));
+        });
+        textures.finish(&mut out);
+
+        // Discovery reorders before Frame 2: refresh keeps GE-Proton9-2, updates cycle order,
+        // and retires old settled inputs so A on Frame 2 cannot act on stale options.
+        assert!(refresh_shortcut_runtime_catalog(&mut editor, catalog_reordered.clone()));
+        assert_eq!(editor.values.pin.as_deref(), Some("GE-Proton9-2"));
+        assert_eq!(
+            next_shortcut_runtime_pin(&editor.compatible, &editor.values.pin),
+            Some(Some("GE-Proton9-1".to_owned()))
+        );
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            retire_shortcut_runtime_inputs(ui);
+            bp.recording_fresh_a = true;
+            bp.focus.begin(ui, None, true);
+            let before = bp.focus.controller_press_on(compat_id);
+            let hit_c = bp.focus.item(ui, compat_id, compat_rect, screen, crate::bigpicture::focus::Place::Page);
+            assert!(
+                !visible_shortcut_action(&mut bp, ui, stamp_compat(&editor), &hit_c, before, true, true),
+                "reordered catalog must retire stale compatibility input"
+            );
+        });
+        textures.finish(&mut out);
+
+        // Once the refreshed catalog settles on Frame 2, a fresh A on Frame 3 is accepted.
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            bp.recording_fresh_a = true;
+            bp.focus.begin(ui, None, true);
+            let before = bp.focus.controller_press_on(compat_id);
+            let hit_c = bp.focus.item(ui, compat_id, compat_rect, screen, crate::bigpicture::focus::Place::Page);
+            assert!(
+                visible_shortcut_action(&mut bp, ui, stamp_compat(&editor), &hit_c, before, true, true),
+                "fresh A after refreshed catalog settles must be accepted"
+            );
+        });
+        textures.finish(&mut out);
+
+        // 3. Removal of drafted pin while editor stays open retires draft back to stored broken pin
+        //    without auto-selecting another runtime.
+        let catalog_removed = non_steam_runtime_catalog_from(
+            true,
+            [("GE-Proton9-1".to_owned(), "GE-Proton 9-1".to_owned())],
+        );
+        assert!(refresh_shortcut_runtime_catalog(&mut editor, catalog_removed.clone()));
+        assert_eq!(editor.values.pin.as_deref(), Some("Proton-Old-7.0"));
+        assert!(!refresh_shortcut_runtime_catalog(&mut editor, catalog_removed.clone()));
+
+        // 4. Active Decky-managed (plugin: true) shortcut preserves read-only fields across refreshes.
+        lib.apply_plugin_shortcuts_snapshot(
+            owner,
+            vec![(
+                local::shortcuts::Shortcut {
+                    app_id: 0x8200_0088,
+                    name: "Decky Game".into(),
+                    exe: "/synthetic/decky-bin".into(),
+                    start_dir: "/synthetic/decky".into(),
+                    launch_options: "--decky-flag".into(),
+                    ..Default::default()
+                },
+                local::shortcuts::ShortcutOrigin::Plugin {
+                    source_plugin: "synthetic-decky".into(),
+                    desktop_entry: String::new(),
+                },
+            )],
+        );
+        let plugin_key = {
+            let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            lib.shortcut_rows(&mut ctx)
+                .into_iter()
+                .find(|row| row.name == "Decky Game")
+                .unwrap()
+                .key
+        };
+        let pd0 = lib.shortcut_property_draft(owner, plugin_key).unwrap();
+        assert!(pd0.plugin);
+        let mut seed_decky = pd0.values.clone();
+        seed_decky.pin = Some("Proton-Old-7.0".into());
+        assert_eq!(
+            lib.commit_shortcut_properties_in_catalog(&pd0, seed_decky, Some(&catalog_initial)).unwrap(),
+            plugin_key
+        );
+        let decky_draft = std::sync::Arc::new(lib.shortcut_property_draft(owner, plugin_key).unwrap());
+        let mut decky_editor = ShortcutPropertiesEditor {
+            visit: ShortcutVisit { owner, key: plugin_key, nonce: 12, login: 5, launch_epoch: 6 },
+            page_epoch: 3,
+            values: decky_draft.values.clone(),
+            expected: decky_draft.clone(),
+            keyboard: None,
+            keyboard_started: 0,
+            limit_rejected: false,
+            compatible: catalog_a,
+        };
+        decky_editor.values.pin = Some("GE-Proton9-2".into());
+        assert!(refresh_shortcut_runtime_catalog(&mut decky_editor, catalog_removed));
+        assert_eq!(decky_editor.values.pin.as_deref(), Some("Proton-Old-7.0"));
+        assert_eq!(decky_editor.values.name, decky_editor.expected.values.name);
+        assert_eq!(decky_editor.values.exe, decky_editor.expected.values.exe);
+        assert_eq!(decky_editor.values.start_dir, decky_editor.expected.values.start_dir);
+        assert_eq!(decky_editor.values.args, decky_editor.expected.values.args);
+        assert!(shortcut_runtime_pin_allowed(&decky_editor.expected.values, &decky_editor.values, &decky_editor.compatible));
+        decky_editor.values.pin = Some("GE-Proton9-2".into());
+        assert!(!shortcut_runtime_pin_allowed(&decky_editor.expected.values, &decky_editor.values, &decky_editor.compatible));
     }
 }

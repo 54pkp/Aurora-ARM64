@@ -399,7 +399,7 @@ const NATIVE_RATE_FRESHNESS: std::time::Duration = std::time::Duration::from_sec
 
 fn formatted_network_rate(bytes_per_sec: u64, show_bits: bool) -> String {
     if show_bits {
-        format!("{:.1} Mbps", bytes_per_sec as f64 * 8.0 / 1_000_000.0)
+        format!("{} Mbps", ui::decimal_one(bytes_per_sec as f64 * 8.0 / 1_000_000.0))
     } else {
         format!("{}/s", ui::bytes(bytes_per_sec))
     }
@@ -433,7 +433,7 @@ impl CapsuleTransfer {
         // positive wire measurement rounded to 0.0 Mbps as a zero rate.
         let text = if rate.show_bits && rate.bytes_per_sec <= 6_250 {
             let bits = rate.bytes_per_sec * 8;
-            if bits >= 1000 { format!("{:.1} Kbps", bits as f64 / 1000.0) }
+            if bits >= 1000 { format!("{} Kbps", ui::decimal_one(bits as f64 / 1000.0)) }
             else { format!("{bits} bps") }
         } else {
             formatted_network_rate(rate.bytes_per_sec, rate.show_bits)
@@ -4075,7 +4075,7 @@ impl Downloads {
                 }
                 let ping_text = match (speed, ping) {
                     (Some(0), _) => t!("didn't download").to_string(),
-                    (Some(kb), _) => format!("{:.1} MB/s", kb as f32 / 1024.0),
+                    (Some(kb), _) => format!("{} MB/s", ui::decimal_one(f64::from(kb as f32 / 1024.0))),
                     (None, Some(ms)) => format!("{ms} ms"),
                     (None, None) if tier.is_some() => t!("unreachable").to_string(),
                     (None, None) => String::new(),

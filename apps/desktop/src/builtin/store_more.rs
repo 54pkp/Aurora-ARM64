@@ -2421,6 +2421,10 @@ pub(super) fn discount_ends_text(ends: u64) -> Option<String> {
 }
 
 fn discount_ends_at(ends: u64, now: u64) -> Option<String> {
+    discount_ends_at_with_clock(ends, now, crate::bigpicture::BigPicture::launcher_clock_uses_24h())
+}
+
+fn discount_ends_at_with_clock(ends: u64, now: u64, use_24h: bool) -> Option<String> {
     if ends <= now {
         return None;
     }
@@ -2429,7 +2433,7 @@ fn discount_ends_at(ends: u64, now: u64) -> Option<String> {
         let hours = left.div_ceil(3600).max(1);
         Some(t!("Ends in {n} hours", n = hours))
     } else {
-        Some(t!("Offer ends {date}", date = ui::date_time(ends)))
+        Some(t!("Offer ends {date}", date = ui::date_time_with_clock(ends, use_24h)))
     }
 }
 
@@ -2439,6 +2443,24 @@ mod tests {
         QueryItem, WishSort, WishView, browse_filter_count, cart_price, discount_ends_at,
         result_row_price, wishlist_filter_count, wishlist_platform_label,
     };
+
+    #[test]
+    fn m29l_sale_end_uses_launcher_hour_cycle_only_for_absolute_end_dates() {
+        use super::discount_ends_at_with_clock;
+
+        let ends = 1_791_400_643;
+        let far = ends - 49 * 3600;
+        let near = ends - 47 * 3600;
+        let h12 = discount_ends_at_with_clock(ends, far, false).unwrap();
+        let h24 = discount_ends_at_with_clock(ends, far, true).unwrap();
+        assert!(h12.contains("7:17") && !h12.contains("19:17"));
+        assert!(h24.contains("19:17"));
+        assert_eq!(
+            discount_ends_at_with_clock(ends, near, false),
+            discount_ends_at_with_clock(ends, near, true),
+        );
+        assert_eq!(discount_ends_at_with_clock(ends, ends, true), None);
+    }
 
     fn sample_query_item() -> QueryItem {
         QueryItem {

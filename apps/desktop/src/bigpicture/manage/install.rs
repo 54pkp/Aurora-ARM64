@@ -199,21 +199,25 @@ fn install_location_readout_with(
     readout
 }
 
-fn library_storage_breakdown(
+fn library_storage_counts(
     state: &client::State,
     installations: &[model::InstalledGame],
     path: &Path,
-    canonical: Option<&Path>,
-) -> Option<String> {
-    let summary = local::summarize_installed_with(
+    canonical: &Path,
+) -> local::ContentSummary {
+    local::summarize_installed_with(
         installations
             .iter()
-            .filter(|g| g.library == path || canonical.is_some_and(|root| g.library == root)),
+            .filter(|g| g.library == path || g.library == canonical),
         |g| {
             let owned = state.apps.as_ref().and_then(|apps| apps.get(&g.app_id));
             is_soundtrack_entry(owned, Some(g))
         },
-    );
+    )
+}
+
+// Only counts and sizes are cached. The current language formats every label.
+fn library_storage_breakdown(summary: local::ContentSummary) -> Option<String> {
     if summary.soundtracks == 0 {
         return None;
     }
@@ -1109,12 +1113,50 @@ fn install_recheck_button_width(p: &egui::Painter, label: &str, width: f32, pad_
         .min((width - 2.0 * pad_x).max(1.0))
 }
 
-fn storage_media_has_scan_identity(
+fn install_media_volume<'a>(
+    path: &Path,
+    main: &Path,
     incomplete: bool,
-    probe: &Probe,
+    probe: &'a Probe,
     scanned: Option<&local::odin_storage::LibraryId>,
-) -> bool {
-    !incomplete && probe.as_ref().is_ok_and(|(volume, _)| Some(volume) == scanned)
+) -> Option<&'a local::odin_storage::LibraryId> {
+    // An installed row has no atomic removable-volume stamp. A match between
+    // the picker probe and the inventory's scan identity is needed every time.
+    let (volume, space) = probe.as_ref().ok()?;
+    (!incomplete && path == main && volume.root() == path
+        && volume.mount_point() == Path::new("/") && space.allocation_unit != 0
+        && Some(volume) == scanned).then_some(volume)
+}
+
+#[derive(Clone, Default)]
+struct InstallMediaCache {
+    entry: Option<(InstallVisit, local::odin_storage::LibraryId, u64, u64, local::ContentSummary)>,
+}
+
+impl InstallMediaCache {
+    fn summary(
+        &mut self,
+        visit: InstallVisit,
+        volume: Option<&local::odin_storage::LibraryId>,
+        inventory_rev: u64,
+        apps_rev: u64,
+        build: impl FnOnce(&local::odin_storage::LibraryId) -> local::ContentSummary,
+    ) -> Option<local::ContentSummary> {
+        let Some(volume) = volume else {
+            self.entry = None;
+            return None;
+        };
+        if let Some((old_visit, old_volume, old_inventory, old_apps, summary)) = &self.entry
+            && (*old_visit, old_volume, *old_inventory, *old_apps)
+                == (visit, volume, inventory_rev, apps_rev)
+        {
+            return Some(*summary);
+        }
+        let summary = build(volume);
+        // A known empty/no-soundtrack summary is an equally useful cache hit.
+        self.entry = Some((visit, volume.clone(), inventory_rev, apps_rev, summary));
+        Some(summary)
+    }
 }
 
 pub(crate) fn locations(
@@ -1256,6 +1298,22 @@ pub(crate) fn locations(
     let review = (f.app.state.launch_epoch, bp.page_focus_epoch, platform, estimated_bytes);
     let rows = picker.rows.clone();
     let ready = rows.get();
+    let main_root = f.app.local.steam_root.as_path();
+    let media_volume = ready.and_then(|entries| unique_install_root(entries, main_root))
+        .and_then(|(path, probe)| {
+            let incomplete = f.app.local.incomplete_scans.contains(path);
+            let scanned = local::odin_storage::scanned_library(path).ok();
+            install_media_volume(path, main_root, incomplete, probe, scanned.as_ref())
+        });
+    let media_key = Id::unique(("bp-install-media", ui.ctx().viewport_id()));
+    let main_media = ui.ctx().data_mut(|data| {
+        data.get_temp_mut_or_default::<InstallMediaCache>(media_key).summary(
+            visit, media_volume, f.app.local_rev, f.app.apps_rev,
+            |volume| library_storage_counts(
+                &f.app.state, &f.app.local.installations, main_root, volume.canonical_root(),
+            ),
+        )
+    });
     let frame = ui.ctx().cumulative_frame_nr();
     let seen_key = Id::unique(("bp-install-shown", ui.ctx().viewport_id()));
     let recheck_allowed = probe_age.can_recheck(&rows);
@@ -1507,16 +1565,8 @@ pub(crate) fn locations(
                 if !missing { targets.add(key, usable, is_chosen); }
                 let selected = usable && matches;
                 let title = install_target_title(path, &f.app.local.steam_root, probe, number);
-                let canonical = probe.as_ref().ok().map(|(lib_id, _)| lib_id.canonical_root());
-                // The installed rows are cached, not measured by the current probe.
-                // A removable/secondary library snapshot has no atomic mount stamp,
-                // so only show the existing installed-media summary for the fixed
-                // main root on its verified root filesystem, not a reinserted drive.
-                let media = if !missing && path == f.app.local.steam_root.as_path()
-                    && probe.as_ref().is_ok_and(|(volume, _)| volume.mount_point() == Path::new("/"))
-                    && storage_media_has_scan_identity(incomplete, probe, local::odin_storage::scanned_library(path).ok().as_ref())
-                {
-                    library_storage_breakdown(&f.app.state, &f.app.local.installations, path, canonical)
+                let media = if !missing && path == f.app.local.steam_root.as_path() {
+                    main_media.and_then(library_storage_breakdown)
                 } else {
                     None
                 };
@@ -3939,12 +3989,16 @@ mod tests {
             playtime_minutes: None,
             state: model::InstallState::Installed,
         };
-        assert!(library_storage_breakdown(&state, &[game.clone()], sd, None).is_none());
-        assert!(library_storage_breakdown(&state, &[game.clone(), ost.clone()], internal, None).is_none());
-        let both = library_storage_breakdown(&state, &[game, ost.clone()], sd, None).expect("mixed breakdown");
-        assert!(both.contains("1"));
-        let only_ost = library_storage_breakdown(&state, &[ost], Path::new("/card"), Some(sd)).expect("canonical match");
-        assert!(only_ost.contains("1"));
+        assert!(library_storage_breakdown(library_storage_counts(&state, &[game.clone()], sd, sd)).is_none());
+        let unrelated = library_storage_counts(&state, &[game.clone(), ost.clone()], internal, internal);
+        assert_eq!(unrelated, local::ContentSummary::default());
+        assert!(library_storage_breakdown(unrelated).is_none());
+        let both = library_storage_counts(&state, &[game, ost.clone()], sd, sd);
+        assert_eq!((both.games, both.soundtracks, both.game_bytes, both.soundtrack_bytes), (1, 1, 4096, 2048));
+        assert!(library_storage_breakdown(both).is_some());
+        let only_ost = library_storage_counts(&state, &[ost], Path::new("/card"), sd);
+        assert_eq!((only_ost.games, only_ost.soundtracks, only_ost.soundtrack_bytes), (0, 1, 2048));
+        assert!(library_storage_breakdown(only_ost).is_some());
     }
 
     #[test]
@@ -3987,23 +4041,110 @@ mod tests {
         out.textures_delta.clear();
     }
 
+    fn install_media_fixture(root: &str, mount_point: &str, mount: u64) -> local::odin_storage::LibraryId {
+        serde_json::from_value(serde_json::json!({
+            "root": root, "canonical": root, "mount_point": mount_point, "boot": "fixture",
+            "mount": mount, "unique_mount": mount, "device": 1, "root_inode": 2,
+            "apps_inode": 3, "apps_device": 1
+        })).unwrap()
+    }
+
     #[test]
     fn w39_install_cached_media_rejects_same_path_new_mount_and_unknown_probe() {
-        let path = "/media/fixture/same-label";
-        let make = |mount: u64| -> local::odin_storage::LibraryId {
-            serde_json::from_value(serde_json::json!({
-                "root": path, "canonical": path, "mount_point":path, "boot":"fixture",
-                "mount":mount, "unique_mount":mount, "device":1, "root_inode":2,
-                "apps_inode":3, "apps_device":1
-            })).unwrap()
-        };
-        let old = make(3);
+        let main = Path::new("/fixture/main");
+        let old = install_media_fixture("/fixture/main", "/", 3);
+        let replacement = install_media_fixture("/fixture/main", "/", 4);
+        let sd = install_media_fixture("/media/fixture/same-label", "/media/fixture/same-label", 5);
         let space = Space { available: 1 << 30, allocation_unit: 4096 };
-        assert!(storage_media_has_scan_identity(false, &Ok((make(3), space)), Some(&old)));
-        assert!(!storage_media_has_scan_identity(false, &Ok((make(4), space)), Some(&old)));
-        assert!(!storage_media_has_scan_identity(false, &Err(StorageError::SpaceUnknown), Some(&old)));
-        assert!(!storage_media_has_scan_identity(true, &Ok((make(3), space)), Some(&old)));
-        assert!(!storage_media_has_scan_identity(false, &Ok((make(3), space)), None));
+        let original_probe = Ok((old.clone(), space));
+        let replacement_probe = Ok((replacement.clone(), space));
+        let sd_probe = Ok((sd.clone(), space));
+        let no_unit = Ok((old.clone(), Space { allocation_unit: 0, ..space }));
+        let mut cache = InstallMediaCache::default();
+        let visit = (1, 2, 3, 4);
+        let current = install_media_volume(main, main, false, &original_probe, Some(&old));
+        assert_eq!(current, Some(&old));
+        assert!(cache.summary(visit, current, 1, 1, |_| local::ContentSummary::default()).is_some());
+
+        // Identical revisions do not let a same-path replacement borrow a summary.
+        let matched_replacement = install_media_volume(main, main, false, &replacement_probe, Some(&replacement));
+        let rebuilt = cache.summary(visit, matched_replacement, 1, 1, |id| {
+            assert_eq!(id, &replacement);
+            local::ContentSummary { soundtracks: 1, soundtrack_bytes: 17, ..Default::default() }
+        }).unwrap();
+        assert_eq!((rebuilt.soundtracks, rebuilt.soundtrack_bytes), (1, 17));
+
+        for rejected in [
+            install_media_volume(main, main, false, &replacement_probe, Some(&old)),
+            install_media_volume(main, main, false, &Err(StorageError::SpaceUnknown), Some(&old)),
+            install_media_volume(main, main, true, &original_probe, Some(&old)),
+            install_media_volume(main, main, false, &original_probe, None),
+            install_media_volume(main, main, false, &no_unit, Some(&old)),
+            install_media_volume(sd.root(), main, false, &sd_probe, Some(&sd)),
+            install_media_volume(sd.root(), sd.root(), false, &sd_probe, Some(&sd)),
+        ] {
+            assert!(cache.summary(visit, rejected, 1, 1, |_| panic!("unexpected inventory walk")).is_none());
+        }
+
+        assert!(cache.summary(visit, matched_replacement, 1, 1, |id| {
+            assert_eq!(id, &replacement);
+            local::ContentSummary::default()
+        }).is_some());
+    }
+
+    #[test]
+    fn w53_install_main_media_sixty_frames_walk_each_revision_once() {
+        let main = Path::new("/fixture/main");
+        let volume = install_media_fixture("/fixture/main", "/", 3);
+        let probe = Ok((volume.clone(), Space { available: 1 << 30, allocation_unit: 4096 }));
+        let visit = (1, 2, 3, 4);
+        let mut cache = InstallMediaCache::default();
+        let mut state = client::State::default();
+        let mut installed: Vec<_> = (1..=10_000).map(|app_id| model::InstalledGame {
+            app_id,
+            name: "fixture".into(),
+            library: main.into(),
+            install_dir: main.join("steamapps/common/fixture"),
+            size_on_disk: 8,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        }).collect();
+        let walks = std::cell::Cell::new(0);
+        let mut observe = |state: &client::State, installed: &[model::InstalledGame], local_rev, apps_rev| {
+            let eligible = install_media_volume(main, main, false, &probe, Some(&volume));
+            cache.summary(visit, eligible, local_rev, apps_rev, |id| {
+                walks.set(walks.get() + 1);
+                library_storage_counts(state, installed, main, id.canonical_root())
+            }).unwrap()
+        };
+
+        for _ in 0..60 {
+            let summary = observe(&state, &installed, 11, 20);
+            assert_eq!((summary.games, summary.game_bytes), (10_000, 80_000));
+            assert!(library_storage_breakdown(summary).is_none());
+        }
+        assert_eq!(walks.get(), 1);
+
+        installed[0].size_on_disk = 17;
+        for _ in 0..3 {
+            assert_eq!(observe(&state, &installed, 12, 20).game_bytes, 80_009);
+        }
+        assert_eq!(walks.get(), 2);
+
+        state.apps = Some([(1, model::OwnedApp {
+            app_id: 1,
+            kind: "music".into(),
+            ..Default::default()
+        })].into_iter().collect());
+        for _ in 0..3 {
+            let summary = observe(&state, &installed, 12, 21);
+            assert_eq!((summary.games, summary.soundtracks, summary.soundtrack_bytes), (9999, 1, 17));
+            assert!(library_storage_breakdown(summary).is_some());
+        }
+        assert_eq!(walks.get(), 3);
     }
 
     #[test]

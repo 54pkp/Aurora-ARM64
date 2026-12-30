@@ -2036,9 +2036,14 @@ impl Album {
     }
 
     // Delete only a verified regular file anchored to this account's open album
-    // (or Aurora's local recordings directory), along with its companion thumbnail.
+    // (or Aurora's local recordings directory), along with its companion thumbnail
+    // and, for owned recordings, its matching published asset receipt.
     fn delete_verified(
-        &self, expected_name: &std::ffi::OsStr, expected_id: FileIdentity, expected_stamp: Option<FileStamp>,
+        &self,
+        expected_name: &std::ffi::OsStr,
+        expected_id: FileIdentity,
+        expected_stamp: Option<FileStamp>,
+        owner: u64,
     ) -> bool {
         use std::os::unix::fs::MetadataExt;
         let Some((dir_fd, dir_path)) = self.entry_dir(self.at) else {
@@ -2060,26 +2065,51 @@ impl Album {
             &[dir_path.to_path_buf()], &target,
         ) else { return false; };
         let clip = is_clip_file(Path::new(expected_name));
+        let is_recording = self.sources.get(self.at) == Some(&EntrySource::Recordings);
         let reviewed = self.review_stamp();
         let proof = if clip { expected_stamp } else { expected_stamp.or(reviewed) };
         if !same_reviewed_media_stamp(proof, reviewed) {
             return false;
         }
         let anchored = fd(dir_fd).join(expected_name);
-        let check = |path: &Path| std::fs::symlink_metadata(path).ok().is_some_and(|meta|
-            identity(&meta) == Some(expected_id)
-                && same_reviewed_media_stamp(proof, entry_stamp(expected_name, &meta)));
-        if !check(&validated) || !check(&anchored) {
+        let check = |path: &Path| std::fs::symlink_metadata(path).ok().filter(|meta|
+            identity(meta) == Some(expected_id)
+                && same_reviewed_media_stamp(proof, entry_stamp(expected_name, meta)));
+        let (Some(_), Some(anchored_meta)) = (check(&validated), check(&anchored)) else {
             return false;
-        }
-        if std::fs::remove_file(anchored).is_ok() {
-            if !clip { let _ = remove_thumbnail_in(dir_path, expected_name); }
-            if clip
-                && let Some(st) = proof
-                && let Some(cache_dir) = default_clip_thumb_cache_dir()
-                && let Some(thumb) = clip_thumbnail_cache_path(&cache_dir, st)
+        };
+        let owned_recording_stamp = if is_recording {
+            if !clip || owner == 0 {
+                return false;
+            }
+            let Some(stamp) = recording::TrimSourceStamp::from_metadata(&anchored_meta) else {
+                return false;
+            };
+            let Some(asset) = recording::owned_recording_assets(dir_path, owner).remove(&target) else {
+                return false;
+            };
+            if asset.scope.account != owner
+                || asset.path != target
+                || asset.publication_stamp() != stamp
+                || !recording::owned_recording_stamp_current(&asset)
             {
-                let _ = std::fs::remove_file(thumb);
+                return false;
+            }
+            if check(&validated).is_none() || check(&anchored).is_none() {
+                return false;
+            }
+            Some(stamp)
+        } else {
+            None
+        };
+        if std::fs::remove_file(anchored).is_ok() {
+            if !clip {
+                let _ = remove_thumbnail_in(dir_path, expected_name);
+            } else if let Some(st) = proof {
+                let _ = remove_clip_thumbnail_in(dir_fd, dir_path, st);
+                if let Some(stamp) = owned_recording_stamp {
+                    let _ = recording::retire_published_asset(dir_path, owner, &target, stamp);
+                }
             }
             true
         } else {
@@ -2300,6 +2330,74 @@ fn remove_thumbnail_in(album_dir: &Path, name: &std::ffi::OsStr) -> bool {
         return false;
     }
     std::fs::remove_file(&thumb).is_ok()
+}
+
+/// Remove `<album_dir>/.thumbnails/<key>` for a clip only when `<album_dir>`
+/// and its `.thumbnails` directory already exist as real, non-symlink
+/// directories anchored to `dir_fd`, without ever creating missing directories.
+fn remove_clip_thumbnail_in(dir_fd: &File, album_dir: &Path, stamp: FileStamp) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if !album_dir.is_absolute()
+        || album_dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return false;
+    }
+    for ancestor in album_dir.ancestors() {
+        let Ok(meta) = std::fs::symlink_metadata(ancestor) else {
+            return false;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return false;
+        }
+    }
+    let Ok(opened_album) = dir_fd.metadata() else {
+        return false;
+    };
+    let Ok(named_album) = std::fs::symlink_metadata(album_dir) else {
+        return false;
+    };
+    if !named_album.is_dir()
+        || named_album.file_type().is_symlink()
+        || (named_album.dev(), named_album.ino()) != (opened_album.dev(), opened_album.ino())
+    {
+        return false;
+    }
+    let thumbs_dir = album_dir.join(".thumbnails");
+    let Ok(thumbs_named) = std::fs::symlink_metadata(&thumbs_dir) else {
+        return false;
+    };
+    if thumbs_named.file_type().is_symlink() || !thumbs_named.is_dir() {
+        return false;
+    }
+    let Ok(thumbs_fd) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(fd(dir_fd).join(".thumbnails"))
+    else {
+        return false;
+    };
+    let Ok(thumbs_opened) = thumbs_fd.metadata() else {
+        return false;
+    };
+    if !thumbs_opened.is_dir()
+        || (thumbs_opened.dev(), thumbs_opened.ino()) != (thumbs_named.dev(), thumbs_named.ino())
+    {
+        return false;
+    }
+    let key = clip_thumbnail_cache_key(stamp);
+    if key.is_empty() || key.contains('/') || key == "." || key == ".." {
+        return false;
+    }
+    let anchored = fd(&thumbs_fd).join(&key);
+    let Ok(file_meta) = std::fs::symlink_metadata(&anchored) else {
+        return false;
+    };
+    if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+        return false;
+    }
+    std::fs::remove_file(&anchored).is_ok()
 }
 
 /// Sanitize a local path for on-screen display without altering path separators.
@@ -8461,7 +8559,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                         let deleted = !bp.media.shared
                             && target_id.is_some_and(|fid| {
                                 bp.media.album.as_ref().is_some_and(|a|
-                                    a.delete_verified(target_name, fid, confirm.stamp))
+                                    a.delete_verified(target_name, fid, confirm.stamp, owner))
                             });
                         bp.media.confirm = None;
                         bp.media.refresh = true;
@@ -15055,7 +15153,7 @@ mod tests {
         let fid = identity(&meta).unwrap();
         album.selected_id = Some(fid);
 
-        assert!(album.delete_verified(std::ffi::OsStr::new("test_shot.png"), fid, None));
+        assert!(album.delete_verified(std::ffi::OsStr::new("test_shot.png"), fid, None, 42));
         assert!(!png_path.exists());
         assert!(!thumb_path.exists());
         let _ = std::fs::remove_dir_all(&root);
@@ -18652,5 +18750,172 @@ mod tests {
                 assert!(shot_texts.iter().any(|(p, t)| t == "Screenshots" && layout.right_card.contains(*p)));
             }
         });
+    }
+
+    #[test]
+    fn m29s_delete_verified_removes_clip_sibling_thumb_and_owner_receipt_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let steam = root.join("steam");
+        let rec = root.join("custom-recordings");
+        std::fs::create_dir_all(&rec).unwrap();
+
+        let clip_del = rec.join("aurora_clip_42_100.mp4");
+        let clip_active = rec.join("aurora_clip_42_200.mp4");
+        let clip_other = rec.join("aurora_clip_42_300.mp4");
+        std::fs::write(&clip_del, synthetic_movie(2)).unwrap();
+        std::fs::write(&clip_active, synthetic_movie(3)).unwrap();
+        std::fs::write(&clip_other, synthetic_movie(4)).unwrap();
+
+        let scope_7 = recording::RecordingScope { account: 7, app_id: 42, session: 3, output: "fixture".into() };
+        let scope_8 = recording::RecordingScope { account: 8, app_id: 42, session: 4, output: "fixture".into() };
+        recording::persist_fixture_recording_asset(&rec, &scope_7, 101, &clip_del, 2000).unwrap();
+        recording::persist_fixture_recording_asset(&rec, &scope_7, 102, &clip_active, 3000).unwrap();
+        recording::persist_fixture_recording_asset(&rec, &scope_8, 103, &clip_other, 4000).unwrap();
+
+        let del_meta = std::fs::symlink_metadata(&clip_del).unwrap();
+        let del_fid = identity(&del_meta).unwrap();
+        let del_stamp = entry_stamp(clip_del.file_name().unwrap(), &del_meta).unwrap();
+        let active_meta = std::fs::symlink_metadata(&clip_active).unwrap();
+        let active_stamp = entry_stamp(clip_active.file_name().unwrap(), &active_meta).unwrap();
+
+        let thumbs_dir = rec.join(".thumbnails");
+        std::fs::create_dir_all(&thumbs_dir).unwrap();
+        let thumb_del = thumbs_dir.join(clip_thumbnail_cache_key(del_stamp));
+        let thumb_active = thumbs_dir.join(clip_thumbnail_cache_key(active_stamp));
+        std::fs::write(&thumb_del, b"synthetic-deleted-thumb").unwrap();
+        std::fs::write(&thumb_active, b"synthetic-active-thumb").unwrap();
+
+        let assets = recording::owned_recording_assets(&rec, 7);
+        let mut album = scan_filtered_impl(
+            &steam, 7, 42, false, SortOrder::Name, MediaTab::Clips, Some(&rec), Some(&assets),
+        )
+        .unwrap()
+        .unwrap();
+        let del_at = album
+            .names
+            .iter()
+            .position(|n| n.as_os_str() == std::ffi::OsStr::new("aurora_clip_42_100.mp4"))
+            .unwrap();
+        album.at = del_at;
+        album.inspected = Some(del_stamp);
+        album.selected_id = Some(del_fid);
+
+        let receipt_del = rec.join(".assets-v1").join("7-101.json");
+        let receipt_active = rec.join(".assets-v1").join("7-102.json");
+        let receipt_other = rec.join(".assets-v1").join("8-103.json");
+
+        // Wrong owner or zero owner cannot delete or retire owner 7's clip.
+        assert!(!album.delete_verified(std::ffi::OsStr::new("aurora_clip_42_100.mp4"), del_fid, Some(del_stamp), 8));
+        assert!(!album.delete_verified(std::ffi::OsStr::new("aurora_clip_42_100.mp4"), del_fid, Some(del_stamp), 0));
+        assert!(clip_del.exists() && thumb_del.exists() && receipt_del.exists());
+
+        // Authorized owner deletes clip, its sibling .thumbnails entry, and its receipt only.
+        assert!(album.delete_verified(std::ffi::OsStr::new("aurora_clip_42_100.mp4"), del_fid, Some(del_stamp), 7));
+        assert!(!clip_del.exists());
+        assert!(!thumb_del.exists());
+        assert!(!receipt_del.exists());
+
+        // Active recording for owner 7 and recording for owner 8 remain untouched.
+        assert!(clip_active.exists() && thumb_active.exists() && receipt_active.exists());
+        assert!(clip_other.exists() && receipt_other.exists());
+        let after_7 = recording::owned_recording_assets(&rec, 7);
+        assert_eq!(after_7.len(), 1);
+        assert!(after_7.contains_key(&clip_active));
+        let after_8 = recording::owned_recording_assets(&rec, 8);
+        assert_eq!(after_8.len(), 1);
+        assert!(after_8.contains_key(&clip_other));
+
+        // Repeat delete attempt returns false and leaves active items untouched.
+        assert!(!album.delete_verified(std::ffi::OsStr::new("aurora_clip_42_100.mp4"), del_fid, Some(del_stamp), 7));
+        assert!(clip_active.exists() && thumb_active.exists() && receipt_active.exists());
+        assert!(clip_other.exists() && receipt_other.exists());
+    }
+
+    #[test]
+    fn m29s_delete_verified_never_creates_missing_thumbnails_dir_and_blocks_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let steam = root.join("steam");
+        let scope = recording::RecordingScope { account: 7, app_id: 42, session: 5, output: "fixture".into() };
+
+        // Case 1: absent `.thumbnails` directory must not be created on delete.
+        let rec_no_thumb = root.join("no-thumb-recordings");
+        std::fs::create_dir_all(&rec_no_thumb).unwrap();
+        let clip1 = rec_no_thumb.join("aurora_clip_42_400.mp4");
+        std::fs::write(&clip1, synthetic_movie(2)).unwrap();
+        recording::persist_fixture_recording_asset(&rec_no_thumb, &scope, 201, &clip1, 2000).unwrap();
+        let meta1 = std::fs::symlink_metadata(&clip1).unwrap();
+        let fid1 = identity(&meta1).unwrap();
+        let stamp1 = entry_stamp(clip1.file_name().unwrap(), &meta1).unwrap();
+        let assets1 = recording::owned_recording_assets(&rec_no_thumb, 7);
+        let mut album1 = scan_filtered_impl(
+            &steam, 7, 42, false, SortOrder::Name, MediaTab::Clips, Some(&rec_no_thumb), Some(&assets1),
+        )
+        .unwrap()
+        .unwrap();
+        album1.inspected = Some(stamp1);
+        album1.selected_id = Some(fid1);
+
+        assert!(album1.delete_verified(std::ffi::OsStr::new("aurora_clip_42_400.mp4"), fid1, Some(stamp1), 7));
+        assert!(!clip1.exists());
+        assert!(!rec_no_thumb.join(".thumbnails").exists());
+        assert!(!rec_no_thumb.join(".assets-v1").join("7-201.json").exists());
+
+        // Case 2: symlinked `.thumbnails` dir must never be followed to remove outside files.
+        let rec_sym_dir = root.join("sym-dir-recordings");
+        let outside_dir = root.join("outside-thumbs");
+        std::fs::create_dir_all(&rec_sym_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let clip2 = rec_sym_dir.join("aurora_clip_42_500.mp4");
+        std::fs::write(&clip2, synthetic_movie(2)).unwrap();
+        recording::persist_fixture_recording_asset(&rec_sym_dir, &scope, 202, &clip2, 2000).unwrap();
+        let meta2 = std::fs::symlink_metadata(&clip2).unwrap();
+        let fid2 = identity(&meta2).unwrap();
+        let stamp2 = entry_stamp(clip2.file_name().unwrap(), &meta2).unwrap();
+        let outside_thumb = outside_dir.join(clip_thumbnail_cache_key(stamp2));
+        std::fs::write(&outside_thumb, b"must-not-delete").unwrap();
+        std::os::unix::fs::symlink(&outside_dir, rec_sym_dir.join(".thumbnails")).unwrap();
+        let assets2 = recording::owned_recording_assets(&rec_sym_dir, 7);
+        let mut album2 = scan_filtered_impl(
+            &steam, 7, 42, false, SortOrder::Name, MediaTab::Clips, Some(&rec_sym_dir), Some(&assets2),
+        )
+        .unwrap()
+        .unwrap();
+        album2.inspected = Some(stamp2);
+        album2.selected_id = Some(fid2);
+
+        assert!(album2.delete_verified(std::ffi::OsStr::new("aurora_clip_42_500.mp4"), fid2, Some(stamp2), 7));
+        assert!(!clip2.exists());
+        assert!(!rec_sym_dir.join(".assets-v1").join("7-202.json").exists());
+        assert!(outside_thumb.exists());
+
+        // Case 3: symlinked thumbnail entry inside real `.thumbnails` must never be followed or unlinked.
+        let rec_sym_file = root.join("sym-file-recordings");
+        std::fs::create_dir_all(rec_sym_file.join(".thumbnails")).unwrap();
+        let clip3 = rec_sym_file.join("aurora_clip_42_600.mp4");
+        std::fs::write(&clip3, synthetic_movie(2)).unwrap();
+        recording::persist_fixture_recording_asset(&rec_sym_file, &scope, 203, &clip3, 2000).unwrap();
+        let meta3 = std::fs::symlink_metadata(&clip3).unwrap();
+        let fid3 = identity(&meta3).unwrap();
+        let stamp3 = entry_stamp(clip3.file_name().unwrap(), &meta3).unwrap();
+        let outside_target = root.join("outside-target.jpg");
+        std::fs::write(&outside_target, b"must-not-delete-target").unwrap();
+        let sym_entry = rec_sym_file.join(".thumbnails").join(clip_thumbnail_cache_key(stamp3));
+        std::os::unix::fs::symlink(&outside_target, &sym_entry).unwrap();
+        let assets3 = recording::owned_recording_assets(&rec_sym_file, 7);
+        let mut album3 = scan_filtered_impl(
+            &steam, 7, 42, false, SortOrder::Name, MediaTab::Clips, Some(&rec_sym_file), Some(&assets3),
+        )
+        .unwrap()
+        .unwrap();
+        album3.inspected = Some(stamp3);
+        album3.selected_id = Some(fid3);
+
+        assert!(album3.delete_verified(std::ffi::OsStr::new("aurora_clip_42_600.mp4"), fid3, Some(stamp3), 7));
+        assert!(!clip3.exists());
+        assert!(!rec_sym_file.join(".assets-v1").join("7-203.json").exists());
+        assert!(std::fs::symlink_metadata(&sym_entry).is_ok());
+        assert!(outside_target.exists());
     }
 }

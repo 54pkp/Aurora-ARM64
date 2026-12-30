@@ -36,6 +36,16 @@ pub enum CancelTarget {
 pub const PAUSED_FAILURE_SUMMARY: &str =
     "Download paused after an error. Resume or review in Downloads.";
 
+/// Typed cause recorded when a manually paused download fails.
+/// Legacy persisted rows without an explicit type decode as `Unknown` so
+/// arbitrary error text is never treated as proof of a local storage fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PausedFailureCause {
+    Storage,
+    Transfer,
+    Unknown,
+}
+
 #[derive(Clone, Debug)]
 pub enum Reason {
     Saved,
@@ -60,22 +70,6 @@ impl Reason {
             _ => None,
         }
     }
-
-    fn manual_review_blocked(&mut self, error: Option<StorageError>) {
-        // These are two separate facts: the user paused, and a later attempt
-        // to review that same destination was blocked. A failed check is not
-        // consent to resume and must not make the row look unpaused.
-        match error {
-            Some(error) if matches!(self, Self::Paused | Self::PausedFailure(_)) => {
-                *self = Self::PausedFailure(Some(error.to_string()));
-            }
-            Some(error) => *self = Self::Storage(error.to_string()),
-            // Unready catalog/queue is not fresh disk evidence. Keep the last
-            // known disk problem and any manual pause, rather than replacing it.
-            None if matches!(self, Self::Paused | Self::PausedFailure(_) | Self::Storage(_)) => {}
-            None => *self = Self::NotReady,
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +90,8 @@ pub struct Row {
     prompt: u64,
     // Distinct from the human review ticket. Never persist a process ticket.
     network_ticket: Option<NetworkTicket>,
+    // Typed cause for Reason::PausedFailure; legacy rows without one stay Unknown.
+    paused_failure_cause: Option<PausedFailureCause>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -137,6 +133,40 @@ impl Row {
 
     pub fn step(&self, visit: u64) -> &Step {
         if self.prompt == visit { &self.step } else { &Step::Idle }
+    }
+
+    pub fn paused_failure_cause(&self) -> Option<PausedFailureCause> {
+        match &self.reason {
+            Reason::PausedFailure(_) => self.paused_failure_cause.or(Some(PausedFailureCause::Unknown)),
+            _ => None,
+        }
+    }
+
+    pub fn is_storage_paused_failure(&self) -> bool {
+        matches!(self.paused_failure_cause(), Some(PausedFailureCause::Storage))
+    }
+
+    fn manual_review_blocked(&mut self, error: Option<StorageError>) {
+        // These are two separate facts: the user paused, and a later attempt
+        // to review that same destination was blocked. A failed check is not
+        // consent to resume and must not make the row look unpaused.
+        match error {
+            Some(error) if matches!(self.reason, Reason::Paused | Reason::PausedFailure(_)) => {
+                self.reason = Reason::PausedFailure(Some(error.to_string()));
+                self.paused_failure_cause = Some(PausedFailureCause::Storage);
+            }
+            Some(error) => {
+                self.reason = Reason::Storage(error.to_string());
+                self.paused_failure_cause = None;
+            }
+            // Unready catalog/queue is not fresh disk evidence. Keep the last
+            // known disk problem and any manual pause, rather than replacing it.
+            None if matches!(self.reason, Reason::Paused | Reason::PausedFailure(_) | Reason::Storage(_)) => {}
+            None => {
+                self.reason = Reason::NotReady;
+                self.paused_failure_cause = None;
+            }
+        }
     }
 }
 
@@ -212,6 +242,27 @@ impl Skipped {
 
 fn frozen(req: &InstallRequest) -> Option<&Release> {
     req.target.as_ref()?.release.as_ref().filter(|r| r.valid_for(&req.branch))
+}
+
+fn decode_paused_failure(item: &Value) -> (Reason, Option<PausedFailureCause>) {
+    // Legacy snapshots wrote both disk and network reasons into `pause_storage`
+    // or `pause_error` without a type tag. Without an explicit `pause_cause`,
+    // decode as `Unknown` so UI only offers Downloads review.
+    let cause = match item.get("pause_cause").and_then(Value::as_str) {
+        Some("storage") => PausedFailureCause::Storage,
+        Some("transfer") => PausedFailureCause::Transfer,
+        _ => PausedFailureCause::Unknown,
+    };
+    let detail = if cause == PausedFailureCause::Storage {
+        item.get("pause_storage")
+            .or_else(|| item.get("pause_error"))
+    } else {
+        item.get("pause_error")
+            .or_else(|| item.get("pause_storage"))
+    }
+    .and_then(Value::as_str)
+    .map(str::to_owned);
+    (Reason::PausedFailure(detail), Some(cause))
 }
 
 // Only distinct, explicit user cancellations consume slots. Neither
@@ -469,6 +520,7 @@ impl Queue {
         if self.allowed(req, now.as_ref(), false, self.catalog_ready) { return true; }
         let row = &mut self.rows[index];
         row.reason = Reason::ReleaseChanged;
+        row.paused_failure_cause = None;
         row.network_ticket = None;
         row.step = Step::Idle;
         row.ticket = ticket();
@@ -576,10 +628,18 @@ impl Queue {
             if paused {
                 if failure.preserves_verified_files() {
                     // Report this attempt's actual cause before an older storage warning.
-                    let detail = storage.map(|e| e.to_string())
-                        .or_else(|| failure.is_resumable_hold().then(|| failure.message.clone()))
-                        .or_else(|| previous.map(|e| e.to_string()));
-                    self.hold(req.clone(), Reason::PausedFailure(detail));
+                    let (detail, cause) = if let Some(err) = storage {
+                        (Some(err.to_string()), PausedFailureCause::Storage)
+                    } else if failure.is_storage() {
+                        (Some(failure.message.clone()), PausedFailureCause::Storage)
+                    } else if failure.is_resumable_hold() {
+                        (Some(failure.message.clone()), PausedFailureCause::Transfer)
+                    } else if let Some(err) = previous {
+                        (Some(err.to_string()), PausedFailureCause::Storage)
+                    } else {
+                        (None, PausedFailureCause::Unknown)
+                    };
+                    self.hold_with_cause(req.clone(), Reason::PausedFailure(detail), Some(cause));
                 }
             } else if failure.is_storage() {
                 self.hold(req.clone(), Reason::Storage(storage.map_or_else(|| failure.message.clone(), |e| e.to_string())));
@@ -805,11 +865,37 @@ impl Queue {
         }
     }
 
-    pub(crate) fn hold(&mut self, mut request: InstallRequest, reason: Reason) -> u64 {
+    pub(crate) fn hold(&mut self, request: InstallRequest, reason: Reason) -> u64 {
+        let cause = matches!(reason, Reason::PausedFailure(_)).then_some(PausedFailureCause::Unknown);
+        self.hold_with_cause(request, reason, cause)
+    }
+
+    fn hold_with_cause(
+        &mut self,
+        mut request: InstallRequest,
+        reason: Reason,
+        paused_failure_cause: Option<PausedFailureCause>,
+    ) -> u64 {
         if let Some(t) = request.target.as_mut() { t.retry = None; }
-        let reason = if request.target.is_none() { Reason::Legacy } else { reason };
+        let (reason, paused_failure_cause) = if request.target.is_none() {
+            (Reason::Legacy, None)
+        } else {
+            let cause = matches!(reason, Reason::PausedFailure(_))
+                .then_some(paused_failure_cause.unwrap_or(PausedFailureCause::Unknown));
+            (reason, cause)
+        };
         let row_id = ticket();
-        self.rows.push(Row { request, reason, step: Step::Idle, row_id, ticket: row_id, commit_failed: false, prompt: 0, network_ticket: None });
+        self.rows.push(Row {
+            request,
+            reason,
+            step: Step::Idle,
+            row_id,
+            ticket: row_id,
+            commit_failed: false,
+            prompt: 0,
+            network_ticket: None,
+            paused_failure_cause,
+        });
         self.prune_reconnect();
         row_id
     }
@@ -853,39 +939,35 @@ impl Queue {
                 state.unknown.push(item);
                 continue;
             };
-            let reason = match item.get("held") {
+            let (reason, paused_cause) = match item.get("held") {
                 None if item.get("paused_failure").and_then(Value::as_bool) == Some(true) => {
-                    Reason::PausedFailure(
-                        item.get("pause_storage")
-                            .or_else(|| item.get("pause_error"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                    )
+                    decode_paused_failure(&item)
                 }
-                None if item.get("paused").and_then(Value::as_bool) == Some(true) => Reason::Paused,
-                None if req.target.as_ref().is_some_and(Target::restorable) => Reason::Saved,
-                None => Reason::Storage(StorageError::ConfirmationRequired.to_string()),
-                Some(value) if value == "paused_failed" => Reason::PausedFailure(
-                    item.get("pause_storage")
-                        .or_else(|| item.get("pause_error"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
+                None if item.get("paused").and_then(Value::as_bool) == Some(true) => (Reason::Paused, None),
+                None if req.target.as_ref().is_some_and(Target::restorable) => (Reason::Saved, None),
+                None => (Reason::Storage(StorageError::ConfirmationRequired.to_string()), None),
+                Some(value) if value == "paused_failed" => decode_paused_failure(&item),
+                Some(value) if value == "paused" => (Reason::Paused, None),
+                Some(value) if value == "transfer" => (
+                    Reason::Transfer(
+                        item.get("transfer_error")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                    ),
+                    None,
                 ),
-                Some(value) if value == "paused" => Reason::Paused,
-                Some(value) if value == "transfer" => Reason::Transfer(
-                    item.get("transfer_error")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
+                Some(value) if value == "version" => (Reason::ReleaseChanged, None),
+                Some(value) if value == "waiting" => (Reason::NotReady, None),
+                Some(value) => (
+                    Reason::Storage(value.as_str().map(str::to_owned)
+                        .unwrap_or_else(|| StorageError::ConfirmationRequired.to_string())),
+                    None,
                 ),
-                Some(value) if value == "version" => Reason::ReleaseChanged,
-                Some(value) if value == "waiting" => Reason::NotReady,
-                Some(value) => Reason::Storage(value.as_str().map(str::to_owned)
-                    .unwrap_or_else(|| StorageError::ConfirmationRequired.to_string())),
             };
             let resumable_network = matches!(&reason, Reason::Transfer(_))
                 && item.get("retry_on_reconnect").and_then(Value::as_bool) == Some(true);
-            state.hold(req, reason);
+            state.hold_with_cause(req, reason, paused_cause);
             if resumable_network {
                 state.rows.last_mut()?.network_ticket = Some(NetworkTicket { key: ticket(), source_job: None });
             }
@@ -920,7 +1002,21 @@ impl Queue {
                 Reason::Saved if matches!(row.step, Step::Idle) => {}
                 Reason::PausedFailure(detail) => {
                     item["held"] = "paused_failed".into();
-                    if let Some(error) = detail { item["pause_storage"] = error.clone().into(); }
+                    let cause = row.paused_failure_cause().unwrap_or(PausedFailureCause::Unknown);
+                    match cause {
+                        PausedFailureCause::Storage => {
+                            item["pause_cause"] = "storage".into();
+                            if let Some(error) = detail { item["pause_storage"] = error.clone().into(); }
+                        }
+                        PausedFailureCause::Transfer => {
+                            item["pause_cause"] = "transfer".into();
+                            if let Some(error) = detail { item["pause_error"] = error.clone().into(); }
+                        }
+                        PausedFailureCause::Unknown => {
+                            item["pause_cause"] = "unknown".into();
+                            if let Some(error) = detail { item["pause_error"] = error.clone().into(); }
+                        }
+                    }
                 }
                 Reason::Paused => item["held"] = "paused".into(),
                 Reason::Transfer(reason) => {
@@ -1038,6 +1134,7 @@ impl Queue {
             if let Err(reason) = Target::check_reconnect(req) {
                 let row = &mut self.rows[i];
                 row.reason = Reason::Storage(reason.to_string());
+                row.paused_failure_cause = None;
                 row.network_ticket = None;
                 row.ticket = ticket();
             } else {
@@ -1067,19 +1164,19 @@ impl Queue {
             }
             (Action::Review, Step::Idle) if row.request.target.is_some() => {
                 if !ready {
-                    row.reason.manual_review_blocked(None);
+                    row.manual_review_blocked(None);
                 } else {
                     match review(&row.request) {
                         Ok(candidate) => row.step = Step::Review(candidate),
-                        Err(e) => row.reason.manual_review_blocked(Some(e)),
+                        Err(e) => row.manual_review_blocked(Some(e)),
                     }
                 }
             }
             (Action::Confirm, Step::Review(candidate)) => {
                 if !ready || queue.iter().any(|q| q.app_id == id) {
-                    row.reason.manual_review_blocked(None);
+                    row.manual_review_blocked(None);
                 } else if let Err(e) = check(candidate, id) {
-                    row.reason.manual_review_blocked(Some(e));
+                    row.manual_review_blocked(Some(e));
                 } else {
                     row.request.target = Some(candidate.clone());
                     let confirmed = self.rows.remove(index);
@@ -1131,6 +1228,29 @@ mod tests {
 
     fn live() -> Queue {
         Queue { catalog_ready: true, ..Queue::default() }
+    }
+
+    #[test]
+    fn m29w_pause_cause_round_trip_keeps_class_but_retires_old_row_tickets() {
+        let mut q = live();
+        let unknown = q.hold(request("public"), Reason::PausedFailure(None));
+        let mut disk_req = request("public");
+        disk_req.app_id = 18;
+        let storage = q.hold_with_cause(
+            disk_req, Reason::PausedFailure(Some("synthetic".into())), Some(PausedFailureCause::Storage),
+        );
+        assert_ne!(unknown, storage);
+        let expected = [(17, unknown, PausedFailureCause::Unknown), (18, storage, PausedFailureCause::Storage)];
+        let restored = Queue::decode(&q.encode(None, false, &VecDeque::new()).unwrap()).unwrap();
+        for (app, old, cause) in expected {
+            let original = q.rows.iter().find(|row| row.request.app_id == app).unwrap();
+            assert_eq!((original.row_id, original.ticket, original.paused_failure_cause()), (old, old, Some(cause)));
+            let new = restored.rows.iter().find(|row| row.request.app_id == app).unwrap();
+            assert_eq!(new.paused_failure_cause(), Some(cause));
+            assert!(new.row_id != unknown && new.row_id != storage);
+            assert_eq!(new.ticket, new.row_id);
+            assert!(new.reconnect_ticket().is_none());
+        }
     }
 
     #[test]
@@ -1744,6 +1864,7 @@ mod tests {
             |_, _| panic!("review cannot confirm"),
         )));
         assert_eq!(q.rows[0].reason.paused_failure_detail(), Some(StorageError::Unavailable.to_string().as_str()));
+        assert!(q.rows[0].is_storage_paused_failure());
         assert_eq!(q.rows[0].row_id, row_id);
         assert_eq!(q.rows[1].ticket, sibling_ticket);
         assert!(matches!(q.rows[1].reason, Reason::Paused));
@@ -1782,6 +1903,7 @@ mod tests {
         restored.restore(&mut pending, |_| true);
         assert!(pending.is_empty());
         assert_eq!(restored.rows[0].reason.paused_failure_detail(), Some(StorageError::Full.to_string().as_str()));
+        assert!(restored.rows[0].is_storage_paused_failure());
         assert_eq!(restored.rows[0].request.target.as_ref(), Some(original));
         assert_eq!(restored.rows[1].request.library, std::path::Path::new("/other-volume"));
     }
@@ -1806,6 +1928,7 @@ mod tests {
             )));
             if paused {
                 assert_eq!(q.rows[0].reason.paused_failure_detail(), Some(StorageError::Unavailable.to_string().as_str()));
+        assert!(q.rows[0].is_storage_paused_failure());
             } else {
                 assert!(matches!(&q.rows[0].reason, Reason::Storage(text) if text == &StorageError::Unavailable.to_string()));
             }
@@ -1816,20 +1939,128 @@ mod tests {
 
     #[test]
     fn w3_paused_retry_keeps_latest_network_reason_across_restart() {
+        let game = app("public", 13);
+
+        // 1. Network reset after manual pause (even with an older storage pause warning)
+        //    keeps the latest network detail as typed Transfer, never Storage, and never auto-resumes.
         let mut q = live();
         let mut req = request("public");
-        let game = app("public", 13);
         q.pin(&mut req, Some(&game));
         assert!(q.dispatch(&mut req, &game));
         q.manual_control(17, true);
         q.paused = Some((17, StorageError::Full));
         let cause = super::super::Failure::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
         q.complete(17, Some(&req), Err(&cause));
+        let encoded_net: Vec<Value> =
+            serde_json::from_slice(&q.encode(None, false, &VecDeque::new()).unwrap()).unwrap();
+        assert_eq!(encoded_net[0].get("pause_cause").and_then(Value::as_str), Some("transfer"));
+        assert_eq!(encoded_net[0].get("pause_error").and_then(Value::as_str), Some(cause.message.as_str()));
+        assert!(encoded_net[0].get("pause_storage").is_none());
         let mut restored = restart(&q, &VecDeque::new());
         let mut queue = VecDeque::new();
         restored.restore(&mut queue, |_| true);
         assert!(queue.is_empty());
         assert_eq!(restored.rows[0].reason.paused_failure_detail(), Some(cause.message.as_str()));
+        assert_eq!(restored.rows[0].paused_failure_cause(), Some(PausedFailureCause::Transfer));
+        assert!(!restored.rows[0].is_storage_paused_failure());
+        assert!(restored.rows[0].reconnect_ticket().is_none());
+
+        // 2. Proxy HTTP 407 while manually paused also stays typed Transfer without auto-resume.
+        let mut q407 = live();
+        let mut req407 = request("public");
+        q407.pin(&mut req407, Some(&game));
+        assert!(q407.dispatch(&mut req407, &game));
+        q407.manual_control(17, true);
+        q407.paused = Some((17, StorageError::Full));
+        let proxy_407 = super::super::Failure {
+            message: super::super::failure::PROXY_AUTH_NOTICE.into(),
+            kind: super::super::failure::FailureKind::ProxyAuth,
+            storage: None,
+        };
+        q407.complete(17, Some(&req407), Err(&proxy_407));
+        let mut restored407 = restart(&q407, &VecDeque::new());
+        restored407.restore(&mut queue, |_| true);
+        assert!(queue.is_empty());
+        assert_eq!(
+            restored407.rows[0].reason.paused_failure_detail(),
+            Some(super::super::failure::PROXY_AUTH_NOTICE)
+        );
+        assert_eq!(restored407.rows[0].paused_failure_cause(), Some(PausedFailureCause::Transfer));
+        assert!(!restored407.rows[0].is_storage_paused_failure());
+        assert!(restored407.rows[0].reconnect_ticket().is_none());
+
+        // 3. Real full-disk failure while manually paused stays typed Storage across restart.
+        let mut q_full = live();
+        let mut req_full = request("public");
+        q_full.pin(&mut req_full, Some(&game));
+        assert!(q_full.dispatch(&mut req_full, &game));
+        q_full.manual_control(17, true);
+        let full = super::super::Failure::from(StorageError::Full);
+        q_full.complete(17, Some(&req_full), Err(&full));
+        let encoded_full: Vec<Value> =
+            serde_json::from_slice(&q_full.encode(None, false, &VecDeque::new()).unwrap()).unwrap();
+        assert_eq!(encoded_full[0].get("pause_cause").and_then(Value::as_str), Some("storage"));
+        assert_eq!(
+            encoded_full[0].get("pause_storage").and_then(Value::as_str),
+            Some(StorageError::Full.to_string().as_str())
+        );
+        assert!(encoded_full[0].get("pause_error").is_none());
+        let mut restored_full = restart(&q_full, &VecDeque::new());
+        restored_full.restore(&mut queue, |_| true);
+        assert!(queue.is_empty());
+        assert_eq!(
+            restored_full.rows[0].reason.paused_failure_detail(),
+            Some(StorageError::Full.to_string().as_str())
+        );
+        assert_eq!(restored_full.rows[0].paused_failure_cause(), Some(PausedFailureCause::Storage));
+        assert!(restored_full.rows[0].is_storage_paused_failure());
+        assert!(restored_full.rows[0].reconnect_ticket().is_none());
+
+        // 4. Unknown non-storage failure while manually paused stays Unknown and never auto-resumes.
+        let mut q_unknown = live();
+        let mut req_unknown = request("public");
+        q_unknown.pin(&mut req_unknown, Some(&game));
+        assert!(q_unknown.dispatch(&mut req_unknown, &game));
+        q_unknown.manual_control(17, true);
+        let opaque = super::super::Failure::from("opaque error");
+        q_unknown.complete(17, Some(&req_unknown), Err(&opaque));
+        let mut restored_unknown = restart(&q_unknown, &VecDeque::new());
+        restored_unknown.restore(&mut queue, |_| true);
+        assert!(queue.is_empty());
+        assert_eq!(restored_unknown.rows[0].reason.paused_failure_detail(), None);
+        assert_eq!(restored_unknown.rows[0].paused_failure_cause(), Some(PausedFailureCause::Unknown));
+        assert!(!restored_unknown.rows[0].is_storage_paused_failure());
+        assert!(restored_unknown.rows[0].reconnect_ticket().is_none());
+
+        // 5. Legacy / unclear snapshots without a known `pause_cause` decode as Unknown,
+        //    so UI only routes to Downloads and never guesses a storage problem.
+        let full_text = StorageError::Full.to_string();
+        for (extra_key, extra_val, legacy_held, legacy_cause) in [
+            ("pause_storage", "connection reset by peer", Some("paused_failed"), None),
+            ("pause_storage", full_text.as_str(), Some("paused_failed"), None),
+            ("pause_error", full_text.as_str(), None, None),
+            ("pause_storage", full_text.as_str(), Some("paused_failed"), Some("future_kind")),
+        ] {
+            let mut item = serde_json::to_value(request("public")).unwrap();
+            if let Some(held_tag) = legacy_held {
+                item["held"] = held_tag.into();
+            } else {
+                item["paused_failure"] = true.into();
+            }
+            if let Some(cause_tag) = legacy_cause {
+                item["pause_cause"] = cause_tag.into();
+            }
+            item[extra_key] = extra_val.into();
+            let mut legacy = Queue::load(Ok(serde_json::to_vec(&vec![item]).unwrap()));
+            legacy.catalog_ready = true;
+            legacy.restore(&mut queue, |_| true);
+            assert!(queue.is_empty());
+            assert!(legacy.rows[0].reason.is_paused_failure());
+            assert_eq!(legacy.rows[0].reason.paused_failure_detail(), Some(extra_val));
+            assert_eq!(legacy.rows[0].paused_failure_cause(), Some(PausedFailureCause::Unknown));
+            assert!(!legacy.rows[0].is_storage_paused_failure());
+            assert!(legacy.rows[0].reconnect_ticket().is_none());
+        }
     }
 
     #[test]
