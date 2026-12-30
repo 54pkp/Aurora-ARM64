@@ -539,6 +539,7 @@ struct History {
     requested: Option<Instant>,
     initial: Option<Cursor>,
     older: Option<(Cursor, Instant)>,
+    handled_direct_failure: Option<u64>,
     prepend: Option<PrependPosition>,
     reading: Option<ReadingPosition>,
     interrupted_reading: bool,
@@ -889,6 +890,13 @@ impl History {
     }
 }
 
+fn older_request(state: &client::State,target: super::ChatTarget,before:Cursor)->Option<client::Command> {
+    match target {
+        super::ChatTarget::Friend(friend) => state.older_friend_history(friend,before),
+        super::ChatTarget::Group(group_id,chat_id) => Some(client::Command::LoadGroupHistory {group_id,chat_id,before:Some(before)}),
+    }
+}
+
 fn request(target: super::ChatTarget) -> client::Command {
     match target {
         super::ChatTarget::Friend(friend) => client::Command::LoadHistory { friend },
@@ -910,7 +918,7 @@ fn visit_scope(bp: &super::BigPicture, f: &super::Frame, target: super::ChatTarg
 // projection, before any scrolling. Verify the entire row count and actual
 // time/direction correspondence; never zip a shorter or stale layout.
 fn laid_reader_rows(
-    bp: &super::BigPicture, state: &client::State, target: super::ChatTarget,
+    bp: &super::BigPicture, state: &client::State, target: super::ChatTarget, numbered:bool,
 ) -> Option<Vec<AnchorRow>> {
     let layout = bp.chat_layout_cache.as_ref().filter(|layout| layout.target == target)?;
     let mut laid = layout.laid.iter();
@@ -928,10 +936,21 @@ fn laid_reader_rows(
             }
             laid.next().is_none().then_some(rows)
         }
-        super::ChatTarget::Friend(peer) => laid_friend_reader_rows(
-            state.steam_id, peer, state.chats.get(&peer)?,
-            laid.map(|(top, size, mine, _, time)| (*top, size.y, *mine, *time)),
-        ),
+        super::ChatTarget::Friend(peer) => {
+            let mut rows=laid_friend_reader_rows(state.steam_id,peer,state.chats.get(&peer)?,
+                laid.map(|(top,size,mine,_,time)|(*top,size.y,*mine,*time)))?;
+            if numbered && let Some(ordinals)=state.friend_history_anchor_ordinals(peer) {
+                if rows.len()!=ordinals.len() {return None}
+                for (row,ordinal) in rows.iter_mut().zip(ordinals) {
+                    if let Some(ord)=ordinal {
+                        // Zero stays the unnumbered/legacy namespace. Never
+                        // let overflow alias a local row or persisted bookmark.
+                        row.key=row.key.and_then(|((time,_),from)|Some(((time,ord.checked_add(1)?),from)));
+                    }
+                }
+            }
+            Some(rows)
+        }
     }
 }
 
@@ -1000,7 +1019,8 @@ pub(super) fn restore_prepend(
     if let Some(bookmark) = bookmark {
         if !visible { return None; }
         let clip = transcript_clip(ui, area)?;
-        let rows = laid_reader_rows(bp, &f.app.state, target)?;
+        let numbered=bookmark.anchors.iter().flatten().any(|a| (a.row.0).1 != 0);
+        let rows = laid_reader_rows(bp, &f.app.state, target, numbered)?;
         // Older data may arrive later. Never turn an unresolved short
         // transcript into an automatic tail-read, or guess another row.
         let offset = relocated_scroll(rows.into_iter(), bookmark.anchors, clip)?;
@@ -1021,7 +1041,7 @@ pub(super) fn restore_prepend(
     })?;
     if prepend.is_none() && reading.is_none() { return None; }
     let clip = transcript_clip(ui, area)?;
-    let rows = laid_reader_rows(bp, &f.app.state, target);
+    let rows = laid_reader_rows(bp, &f.app.state, target, true);
     if let Some(anchors) = prepend
         && let Some(offset) = rows.as_deref()
             .and_then(|rows| relocated_scroll(rows.iter().copied(), anchors, clip))
@@ -1077,7 +1097,8 @@ pub(super) fn record_prepend(
     // painted. The header runs before this pass, and a covered/short viewport
     // can skip the transcript entirely. Only an actual adjacent head paint
     // is allowed to expose Older, including a first page that fits entirely.
-    if matches!(target, super::ChatTarget::Group(..)) {
+    if matches!(target, super::ChatTarget::Group(..))
+        || matches!(target,super::ChatTarget::Friend(peer) if f.app.state.friend_history_page(peer).0.is_some()) {
         let at_head = visible && ui.is_enabled() && !bp.chat_keys && !bp.chat_emoticon_picker
             && bp.chat_edges.0 && pos.is_finite() && pos.abs() <= 0.5
             && clip.is_some_and(|(top, _)| top <= 0.5);
@@ -1092,7 +1113,7 @@ pub(super) fn record_prepend(
         [None; 4]
     } else {
         clip.and_then(|clip|
-            Some(visible_anchors(laid_reader_rows(bp, &f.app.state, target)?.into_iter(), pos, clip)))
+            Some(visible_anchors(laid_reader_rows(bp, &f.app.state, target, true)?.into_iter(), pos, clip)))
             .unwrap_or_default()
     };
     let frame = ctx.cumulative_frame_nr();
@@ -1394,8 +1415,13 @@ pub(super) fn header(
     let draft_problem = bp.drafts.draft_problem(target);
     let send_guard = evaluate_send_guard(online, &bp.drafts.text);
     preserve_blocked_composer(bp, target, send_guard);
+    let mut direct_failure = None;
     let (cached, cursor, more) = match target {
-        ChatTarget::Friend(id) => (state.chats.contains_key(&id), None, false),
+        ChatTarget::Friend(id) => {
+            let (cursor,more,failed)=state.friend_history_page(id);
+            direct_failure=failed;
+            (state.chats.contains_key(&id),cursor,more)
+        }
         ChatTarget::Group(group, room) => {
             let messages = state.group_messages.get(&(group, room));
             let channel = state.chat_groups.get(&group).and_then(|g| g.channel(room));
@@ -1445,6 +1471,15 @@ pub(super) fn header(
         } else { history.bookmark_read_hold = false; }
     }
     let mut step = history.step(now, fresh_view, online, false);
+    // An explicit failed read can be retried immediately. No automatic
+    // request, resending, focus change, or acknowledgement of unread rows.
+    if !fresh_view && online && direct_failure.is_some() && direct_failure!=history.handled_direct_failure {
+        history.handled_direct_failure=direct_failure;
+        history.older=None;
+        history.prepend=None;
+        history.requested=now.checked_sub(RETRY_AFTER);
+        step=Step::Ready;
+    }
     let rejected = bp.drafts.not_sent(target);
     let pending = history.older;
     let earlier = history.earlier(now, &step, cursor, more);
@@ -1566,7 +1601,8 @@ pub(super) fn header(
                 continue;
             }
             let id = if older {
-                Id::unique(("bp-chat-older", scope, bp.page_focus_epoch, cursor))
+                let ticket=match target { ChatTarget::Friend(peer)=>f.app.state.friend_history_revision(peer), _=>None };
+                Id::unique(("bp-chat-older", scope, bp.page_focus_epoch, cursor, ticket))
             } else {
                 Id::unique(("bp-chat-refresh", scope, bp.page_focus_epoch, cached, rejected))
             };
@@ -1613,9 +1649,15 @@ pub(super) fn header(
                 && bp.chat_visible(target, ui.ctx()) && super::super::handoff::focused(ui.ctx())
             {
                 if older {
-                    if let (ChatTarget::Group(group_id, chat_id), Earlier::Available(before)) = (target, earlier) {
+                    if let Earlier::Available(before) = earlier
+                        && let Some(command)=older_request(&f.app.state,target,before)
+                    {
                         history.begin_prepend(before, now);
-                        f.app.client.send(client::Command::LoadGroupHistory { group_id, chat_id, before: Some(before) });
+                        if matches!(target,ChatTarget::Friend(_)) {
+                            bp.chat_follow=false;
+                            history.bookmark_read_hold=true;
+                        }
+                        f.app.client.send(command);
                     }
                 } else {
                     step = history.step(now, false, online, true);
@@ -2447,6 +2489,20 @@ mod tests {
         assert!(history.older.is_none());
         assert_eq!(history.earlier(now, &Step::Ready, Some((20, 4)), false), Earlier::Hidden);
         assert!(!hold_prepend_head(false, true, true, history.older, Some((20, 4))));
+    }
+
+    #[test]
+    fn m27b_dm_older_needs_a_server_ticket_and_an_actual_head_paint() {
+        use super::super::ChatTarget;
+        let s=client::State::default();
+        assert!(older_request(&s,ChatTarget::Friend(7),(20,4)).is_none());
+        assert!(matches!(older_request(&s,ChatTarget::Group(3,4),(20,4)),
+            Some(client::Command::LoadGroupHistory {group_id:3,chat_id:4,before:Some((20,4))})));
+        let mut h=History::default();
+        assert!(!h.head_painted(1));
+        h.record_head(1,true);
+        assert!(h.head_painted(2));
+        assert!(!h.head_painted(3));
     }
 
     #[test]

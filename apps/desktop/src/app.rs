@@ -751,7 +751,8 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
         | Event::ConnectionErrorScoped { .. } | Event::ConnectingScoped { .. }
         | Event::LoggedOut { .. } | Event::LoginFailed(_) | Event::LoginCancelled | Event::Error(_)
         | Event::GuardRequired { .. } | Event::GuardCodeRejected(_) | Event::QrChallenge { .. }
-        | Event::Typing { .. } | Event::Message(_) | Event::History { .. } => C::Interactive,
+        | Event::Typing { .. } | Event::Message(_) | Event::History { .. }
+        | Event::DirectHistoryStarted(_) | Event::DirectHistoryPage { .. } => C::Interactive,
         _ => C::Other,
     })
 }

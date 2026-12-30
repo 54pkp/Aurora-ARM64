@@ -76,6 +76,7 @@ mod input_config;
 pub mod account;
 pub mod family;
 pub mod chat_delivery;
+pub mod friend_history_cursor;
 pub mod chat_policy;
 pub mod chat_groups;
 mod friend_groups;
@@ -1430,6 +1431,8 @@ pub enum Command {
     Typing { to: SteamId },
     /// Fetch recent chat history with a friend.
     LoadHistory { friend: SteamId },
+    /// Read the previous DM page, only with the original actor-issued frontier.
+    ReadOlderDirectHistory(friend_history_cursor::Frontier),
     /// Load all group chats you belong to.
     LoadChatGroups,
     /// Mark a group chat as active in this session and fetch its full state (channels, members, roles).
@@ -2030,6 +2033,7 @@ impl std::fmt::Debug for Command {
             Command::QueryServerDetails { addr } => f.debug_struct("QueryServerDetails").field("addr", addr).finish(),
             Command::LoadRecentPlayers => f.write_str("LoadRecentPlayers"),
             Command::Typing { to } => f.debug_struct("Typing").field("to", to).finish(),
+            Command::ReadOlderDirectHistory(_) => f.write_str("ReadOlderDirectHistory"),
             Command::LoadHistory { friend } => f.debug_struct("LoadHistory").field("friend", friend).finish(),
             Command::LoadChatGroups => f.write_str("LoadChatGroups"),
             Command::OpenChatGroup { group_id } => f.debug_struct("OpenChatGroup").field("group_id", group_id).finish(),
@@ -2874,6 +2878,8 @@ pub enum Event {
     Message(ChatMessage),
     Typing { from: SteamId },
     History { friend: SteamId, messages: Vec<ChatMessage> },
+    DirectHistoryStarted(friend_history_cursor::Read),
+    DirectHistoryPage { read: friend_history_cursor::Read, rows: Option<Vec<((u32, u32), ChatMessage)>>, more: bool },
     ChatGroups(Vec<ChatGroup>),
     ChatGroupUpdated(ChatGroup),
     GroupHeaderUpdated(ChatGroup),

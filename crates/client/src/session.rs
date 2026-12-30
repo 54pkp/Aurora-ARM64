@@ -3206,6 +3206,35 @@ fn social_transport(link: Link, me: SteamId, connection_owner: SteamId, authenti
     link == Link::Online && authenticated && me != 0 && me == connection_owner
 }
 
+// time_last/ordinal_last are the upper cut, not the lower start time.
+// Allow one overlapping row without starving a full page at the same second.
+fn direct_history_request(owner: u64, friend: u64, before: Option<(u32,u32)>) -> CFriendMessagesGetRecentMessagesRequest {
+    CFriendMessagesGetRecentMessagesRequest {
+        steamid1: Some(owner), steamid2: Some(friend), count: Some(if before.is_some() {51} else {50}),
+        most_recent_conversation: Some(false), bbcode_format: Some(true),
+        time_last: before.map(|k| k.0), ordinal_last: before.map(|k| k.1), ..Default::default()
+    }
+}
+
+fn direct_history_rows(owner:u64, friend:u64, before:Option<(u32,u32)>,
+    reply: CFriendMessagesGetRecentMessagesResponse,
+) -> Option<Vec<((u32,u32), model::ChatMessage)>> {
+    let base = owner & 0xFFFF_FFFF_0000_0000;
+    let mut rows = std::collections::BTreeMap::new();
+    for m in reply.messages {
+        let from = base | u64::from(m.accountid?);
+        let key = (m.timestamp?, m.ordinal()); // protobuf default zero is a valid first ordinal
+        if key.0 == 0 || (from != owner && from != friend) || before.is_some_and(|b| key>b) {return None}
+        if before == Some(key) {continue} // inclusive servers repeat the boundary
+        let parsed = model::chat::parse_message(m.message());
+        let msg = model::ChatMessage {friend,from,time:u64::from(key.0),text:parsed.text,
+            invite:parsed.invite,group_invite:parsed.group_invite,media:parsed.media};
+        if let Some(old) = rows.insert((key,from),msg.clone())
+            && !crate::state::same_direct_payload(&old,&msg) {return None}
+    }
+    Some(rows.into_iter().map(|((key,_),msg)| (key,msg)).collect())
+}
+
 fn social_recipient(recipient: crate::ChatRecipient, relationship: Option<Relationship>) -> bool {
     match recipient {
         crate::ChatRecipient::Friend(to) =>
@@ -3248,7 +3277,7 @@ impl Queued {
             transaction_review: None,
             social_order: crate::chat_delivery::stamp(&command),
             community_order: (community_target(&command).is_some()
-                || matches!(&command, Command::OpenChatGroup { .. } | Command::LoadHistory { .. })).then(community_order),
+                || matches!(&command, Command::OpenChatGroup { .. } | Command::LoadHistory { .. } | Command::ReadOlderDirectHistory(_))).then(community_order),
             voice_leave: None,
             voice_join: None,
             voice_order: matches!(&command, Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..)
@@ -10208,6 +10237,8 @@ async fn online(
     let (cloud_tx, mut cloud_rx) = mpsc::unbounded_channel();
     let (region_probe_tx, mut region_probe_rx) = mpsc::unbounded_channel::<crate::RegionProbeReceipt>();
     let mut region_probes = RegionProbeGate::default();
+    let mut direct_reader = crate::friend_history_cursor::Window::default();
+    let (direct_page_tx, mut direct_page_rx) = mpsc::channel::<(crate::friend_history_cursor::Read, Option<Vec<((u32,u32), model::ChatMessage)>>, bool)>(8);
     let (player_games_tx, mut player_games_rx) = mpsc::channel::<PlayerGamesReceipt>(16);
     let (quota_tx, mut quota_rx) = mpsc::unbounded_channel::<(
         crate::cloud::PropertiesQuotaTicket, cloud_policy::Permit, crate::cloud::PropertiesQuotaOutcome
@@ -10994,6 +11025,7 @@ async fn online(
         let mut voice_join = None;
         // drop_connection / reconnected retire these sinks. Late HTTP or chat
         // replies cannot repopulate the next transport's private caches.
+        if direct_reader.identity().is_some_and(|(owner,epoch,friend)| owner!=st.me || epoch!=st.launch_epoch || !st.may_page_friend(friend)) { direct_reader=Default::default(); }
         let transport_events = st.profile_events.chat.clone();
         let chat_sink = &transport_events;
         let mut cloud_review = None;
@@ -11057,6 +11089,14 @@ async fn online(
                 {
                     let scope = st.properties_quota_scope(&ticket);
                     sink(properties_quota_readout_event(ticket, result, scope, &st.auto_cloud, &permit));
+                }
+            }
+            Some((read, rows, more)) = direct_page_rx.recv() => {
+                if read.owner == st.me && read.epoch == st.launch_epoch && st.may_page_friend(read.friend) {
+                    let oldest = rows.as_ref().and_then(|page| page.first().map(|(k,_)| *k));
+                    if let Some(ok) = direct_reader.finish(read,oldest,more,rows.is_some()) {
+                        chat_sink(Event::DirectHistoryPage {read,rows:if ok {rows} else {None},more});
+                    }
                 }
             }
             Some(receipt) = player_games_rx.recv() => {
@@ -12454,10 +12494,12 @@ async fn online(
                 Some(Command::SendChatAttachment { recipient, attachment }) => st.send_chat_attachment(recipient, attachment, chat_sink),
                 Some(Command::LoadChatGroups) => crate::chat_groups::load_my_groups(st.conn.clone(), st.me, st.active_groups.clone(), chat_sink.clone()),
                 Some(Command::OpenChatGroup { group_id }) => {
+                    if community_stamp.is_some_and(|order| order>community_floor) { direct_reader=Default::default(); }
                     if let Some(order) = community_stamp { st.active_groups.history_left(Some(group_id), order); }
                     crate::chat_groups::load_group_state(st.conn.clone(), st.me, group_id, st.active_groups.clone(), chat_sink.clone());
                 }
                 Some(Command::LoadGroupHistory { group_id, chat_id, before }) => {
+                    if community_stamp.is_some_and(|order| order>community_floor) { direct_reader=Default::default(); }
                     if let Some(order) = community_stamp
                         && current_community_request(order, community_floor, st.live_social(),
                             Some(CommunityTarget::Room(group_id, chat_id)))
@@ -12553,8 +12595,30 @@ async fn online(
                     }
                 }
                 Some(Command::LoadHistory { friend }) => {
-                    if let Some(order) = community_stamp { st.active_groups.history_left(None, order); }
-                    st.load_history(friend, chat_sink);
+                    if let Some(order) = community_stamp {
+                        st.active_groups.history_left(None, order);
+                        if order <= community_floor {continue}
+                        if st.may_page_friend(friend) {
+                            if let Some(read) = direct_reader.recent(st.me,st.launch_epoch,friend,order) {
+                                chat_sink(Event::DirectHistoryStarted(read));
+                                st.load_direct_history_page(read, direct_page_tx.clone());
+                            }
+                        } else {
+                            direct_reader = Default::default();
+                            // Preserve legacy recent display without granting a paging capability.
+                            if friend != 0 && st.may_deliver(crate::ChatRecipient::Friend(friend)) {st.load_history(friend, chat_sink);}
+                        }
+                    }
+                }
+                Some(Command::ReadOlderDirectHistory(frontier)) => {
+                    if let Some(order) = community_stamp && order > community_floor
+                        && direct_reader.identity().is_some_and(|(owner,epoch,peer)|
+                            owner==st.me && epoch==st.launch_epoch && st.may_page_friend(peer))
+                        && let Some(read) = direct_reader.older(frontier,order)
+                    {
+                        chat_sink(Event::DirectHistoryStarted(read));
+                        st.load_direct_history_page(read,direct_page_tx.clone());
+                    }
                 }
                 Some(Command::LoadProfile { steam_id }) => st.load_profile(steam_id, chat_sink),
                 Some(Command::DecideFriendRequest(action)) => {
@@ -17500,6 +17564,36 @@ impl Online {
         });
     }
 
+    // Historical reads are strictly read-only: the authenticated current CM and
+    // its actual friend roster, not the displayed cache or a read receipt.
+    fn may_page_friend(&self, friend: SteamId) -> bool {
+        self.live_social() && self.account != "demo" && self.launch_epoch != 0
+            && self.voice.friends_ready && friend != 0 && friend != self.me
+            && self.friends.get(&friend) == Some(&Relationship::Friend)
+    }
+
+    fn load_direct_history_page(&self, read: crate::friend_history_cursor::Read,
+        replies: mpsc::Sender<(crate::friend_history_cursor::Read, Option<Vec<((u32,u32), model::ChatMessage)>>, bool)>,
+    ) {
+        let conn = self.conn.clone();
+        tokio::spawn(async move {
+            if !conn.is_logged_on() || conn.is_closed() || conn.steam_id() != read.owner {
+                let _ = replies.send((read, None, false)).await;
+                return;
+            }
+            let request = direct_history_request(read.owner, read.friend, read.before);
+            let reply = conn.call::<_,CFriendMessagesGetRecentMessagesResponse>("FriendMessages.GetRecentMessages#1", &request).await;
+            let (rows, more) = match reply {
+                Ok(r) => {
+                    let more = r.more_available();
+                    (direct_history_rows(read.owner, read.friend, read.before, r), more)
+                }
+                Err(_) => (None, false),
+            };
+            let _ = replies.send((read, rows, more)).await;
+        });
+    }
+
     fn load_history(&self, friend: SteamId, sink: &Sink) {
         let (conn, sink, me) = (self.conn.clone(), sink.clone(), self.me);
         tokio::spawn(async move {
@@ -21102,5 +21196,31 @@ mod w15_frozen_dlc_admission_tests {
         actor.report(false,&sink); actor.report(true,&sink);
         assert!(matches!(rx.try_recv(),Ok(Event::DlcPlanReceipt{owner:7,login_epoch:9,app_id:42,ticket:10,accepted:false})));
         assert!(rx.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod m27b_direct_wire_tests {
+    use super::*;
+    #[test]
+    fn actual_wire_keeps_zero_ordinal_and_rejects_foreign_or_forward_rows() {
+        let me=0x0110_0001_0000_000bu64; let peer=me+1;
+        let req=direct_history_request(me,peer,Some((30,0)));
+        assert_eq!((req.steamid1,req.steamid2,req.count,req.time_last,req.ordinal_last),(Some(me),Some(peer),Some(51),Some(30),Some(0)));
+        assert!(req.rtime32_start_time.is_none() && req.start_ordinal.is_none());
+        let recent=direct_history_request(me,peer,None);
+        assert_eq!((recent.time_last,recent.ordinal_last,recent.count),(None,None,Some(50)));
+        let response=|items:&[(u32,u32,u32,&str)]| {
+            let mut r=CFriendMessagesGetRecentMessagesResponse::default();
+            for &(t,o,who,text) in items {
+                r.messages.push(Default::default());
+                let m=r.messages.last_mut().unwrap();m.timestamp=Some(t);m.ordinal=Some(o);m.accountid=Some(who);m.message=Some(text.into());
+            }r
+        };
+        let page=direct_history_rows(me,peer,Some((30,2)),response(&[(30,2,12,"overlap"),(30,1,12,"same"),(30,0,12,"same"),(30,0,12,"same")])).unwrap();
+        assert_eq!(page.iter().map(|(k,_)|*k).collect::<Vec<_>>(),[(30,0),(30,1)]);
+        assert!(direct_history_rows(me,peer,Some((30,2)),response(&[(30,3,12,"forward")])).is_none());
+        assert!(direct_history_rows(me,peer,None,response(&[(12,0,13,"foreign")])).is_none());
+        assert!(direct_history_rows(me,peer,None,response(&[(12,0,12,"other"),(12,0,12,"conflict")])).is_none());
     }
 }

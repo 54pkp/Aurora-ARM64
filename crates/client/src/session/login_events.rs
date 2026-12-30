@@ -316,6 +316,7 @@ fn account_event(event: &Event) -> bool {
             | Message(_)
             | Typing { .. }
             | History { .. }
+            | DirectHistoryStarted(_) | DirectHistoryPage { .. }
             | ChatAttachmentFailed(_)
             | ChatTextUnconfirmed
             | ChatGroups(_)
