@@ -81,6 +81,27 @@ mod tests {
         assert!(Opening::next(9 * H, win, |_| None).is_none());
     }
     #[test]
+    fn monday_window_can_reopen_on_fold_without_reusing_sundays_booking() {
+        const MON: i64 = 4 * 24 * H; // 1970-01-05 UTC
+        let win = (75, 120);
+        let transition = MON + 90 * 60;
+        // Fall from Monday 02:30 to 01:30. Observe the boundary between
+        // the first half-open occurrence and the reopened part of the window.
+        let fold = |unix| Some(if unix < transition { 3600 } else { 0 });
+        let sunday = Opening::next(MON - 2 * H, win, fold).unwrap();
+        assert_eq!(sunday.unix, MON + 15 * 60);
+        let now = MON + H; // first local 02:00, exactly closed
+        assert!(!sunday.current(now, win, fold));
+        let repeated = Opening::next(now, win, fold).unwrap();
+        assert_eq!(repeated.unix, transition);
+        assert!(repeated.current(transition - 1, win, fold));
+        assert!(!repeated.current(transition, win, fold));
+        assert!(Opening::next(transition, win, fold).is_none());
+        let tuesday = Opening::next(MON + 2 * H, win, fold).unwrap();
+        assert_eq!(tuesday.unix, MON + 24 * H + 75 * 60);
+    }
+
+    #[test]
     fn spring_gap_and_repeated_hour_are_actual_utc_instants() {
         let spring = |u| Some(if u < 2 * H { 0 } else { 3600 });
         assert_eq!(Opening::next(H, (120, 240), spring).unwrap().unix, 2 * H);

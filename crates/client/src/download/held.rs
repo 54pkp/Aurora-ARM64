@@ -1979,6 +1979,60 @@ mod tests {
     }
 
     #[test]
+    fn m26o_user_pause_owns_the_worker_and_persisted_hold_through_reconnect_and_game_exit() {
+        let net = super::super::Failure::from(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        ));
+        for pause_before_loss in [true, false] {
+            for recover_before_terminal in [true, false] {
+                let mut q = live();
+                let mut other = request("public");
+                other.app_id = 42;
+                let mut other_app = app("public", 78);
+                other_app.app_id = 42;
+                assert!(q.dispatch(&mut other, &other_app));
+                q.complete(42, Some(&other), Err(&net));
+                let sibling = q.rows[0].reconnect_ticket().unwrap();
+
+                let mut req = request("public");
+                assert!(q.dispatch(&mut req, &app("public", 77)));
+                let (id, job) = q.worker().unwrap();
+                assert!(q.game_pause(job, 99, true, false));
+                assert!(q.paused_for_game(id));
+                if pause_before_loss { q.manual_control(id, true); }
+                q.disconnected(true);
+                if !pause_before_loss { q.manual_control(id, true); }
+                if recover_before_terminal { q.recovered(); }
+                assert!(!q.game_pause(job, 100, true, true));
+                assert!(!q.game_pause(job, 99, false, true));
+                assert!(!q.game_pause(job, 100, false, true));
+                assert!(q.manually_paused(id));
+                assert_eq!(q.worker(), Some((id, job)));
+
+                q.complete(id, Some(&req), Err(&net));
+                if !recover_before_terminal { q.recovered(); }
+                let generation = q.reconnect_generation().unwrap();
+                assert!(q.admits_reconnect(generation, sibling));
+                let paused = q.rows.iter().find(|row| row.request.app_id == id).unwrap();
+                assert!(paused.reason.is_paused_failure());
+                assert!(paused.reconnect_ticket().is_none());
+                assert!(q.skip_auto(id, frozen(&req)));
+
+                let mut queue = VecDeque::new();
+                let mut restored = restart(&q, &queue);
+                restored.disconnected(true);
+                restored.recovered();
+                restored.restore(&mut queue, |_| true);
+                assert!(queue.is_empty());
+                assert!(restored.skip_auto(id, frozen(&req)));
+                let paused = restored.rows.iter().find(|row| row.request.app_id == id).unwrap();
+                assert!(paused.reason.is_paused_failure());
+                assert!(paused.reconnect_ticket().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn w52_ambiguous_sibling_retires_old_batch_key_without_losing_other_apps_or_branches() {
         let mut q = live();
         let net = super::super::Failure::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
