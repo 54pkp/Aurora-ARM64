@@ -3325,14 +3325,22 @@ impl Toast {
 
     #[cfg(test)]
     fn refresh_visible(queue: &mut Vec<Self>, policy: PopupPolicy, newly_private: bool, screenshots_allowed: bool) {
-        Self::refresh_visible_with(queue, |_| policy, newly_private, screenshots_allowed);
+        Self::refresh_visible_with(queue, &client::State::default(), |_| policy, newly_private, screenshots_allowed);
     }
 
     fn refresh_visible_with(
-        queue: &mut Vec<Self>, policy_for: impl Fn(ToastKind) -> PopupPolicy,
+        queue: &mut Vec<Self>, state: &client::State, policy_for: impl Fn(ToastKind) -> PopupPolicy,
         newly_private: bool, screenshots_allowed: bool,
     ) {
         queue.retain_mut(|toast| {
+            // Retire, rather than hide, the exact ID confirmed by the current raw
+            // inbox snapshot. A pending action or a missing/ambiguous row isn't read.
+            if let ToastKind::Steam(_, id) = toast.kind
+                && id != 0
+                && state.notification_read_status(Some(id)) == client::NotificationReadStatus::Read
+            {
+                return false;
+            }
             let policy = policy_for(toast.kind);
             if toast.is_screenshot() {
                 if !screenshots_allowed { return false; }
@@ -4737,7 +4745,7 @@ mod popup_policy_tests {
 
         let toast = |kind| Toast { replay_output: None, account_popup: None, kind, title: String::new(), body: String::new(), until: 5.0 };
         let mut shown = vec![toast(replay), toast(capture), toast(ToastKind::Screenshot { saved: true })];
-        Toast::refresh_visible_with(&mut shown, |kind| {
+        Toast::refresh_visible_with(&mut shown, &client::State::default(), |kind| {
             account(7)(kind).map(|key| make_policy(Some(key))).unwrap_or(global)
         }, false, true);
         assert_eq!(shown.len(), 1);
@@ -5136,6 +5144,124 @@ mod popup_policy_tests {
             .map(|n| n.id)
             .collect();
         assert_eq!(picked, [8]);
+    }
+
+    #[test]
+    fn w53_steam_popup_retires_only_on_exact_current_readback() {
+        use crate::bigpicture::steam_skin_overlay::{SteamToastKind, SteamToastSpec, paint_steam_toast};
+        use client::{Command, Link, NotificationReadStatus as Read};
+        use std::sync::Arc;
+
+        let allowed = PopupPolicy::new(false, true, true);
+        let quiet = PopupPolicy::new(true, true, true);
+        for (scale, name, award) in [
+            (1.0, "\u{597d}\u{53cb}\u{9080}\u{8bf7}", "\u{672c}\u{5730}\u{6210}\u{5c31}"),
+            (1.5, "Invitation d'ami", "Succ\u{e8}s local"),
+        ] {
+            let mut state = client::State::default();
+            state.apply(&Event::Link(Link::Online));
+            state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+            state.apply(&Event::LaunchEpoch { owner: 7, epoch: 3 });
+            state.playing = Some(900);
+            let lease = Arc::new(());
+            let snapshot = |state: &mut client::State, owner, login_epoch, refresh, rows: &[(u64, bool)]| {
+                state.apply(&Event::NotificationSnapshot {
+                    owner, login_epoch, refresh, ticket: Arc::downgrade(&lease),
+                    data: model::Notifications {
+                        unread: rows.iter().filter(|&&(_, read)| !read).count() as u32,
+                        items: rows.iter().map(|&(id, read)| model::Notification {
+                            id, read, kind: 5, ..Default::default()
+                        }).collect(),
+                        ..Default::default()
+                    },
+                });
+            };
+            snapshot(&mut state, 7, 3, 1, &[(41, false), (42, false)]);
+            let mut queue: Vec<_> = [(0, 0.75), (41, 1.0), (42, 1.25)].into_iter().map(|(id, now)| {
+                Toast::preview(ToastKind::Steam(5, id), now, false,
+                    || (name.into(), format!("Fixture {id}")))
+            }).collect();
+
+            // The renderer consumes the real queue after its production
+            // visibility/retention pass; local achievements use a separate painter.
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            let mut fonts = egui::FontDefinitions::default();
+            let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+            for family in ["semibold", "bold"] {
+                fonts.families.insert(egui::FontFamily::Name(family.into()), fallback.clone());
+            }
+            ctx.set_fonts(fonts);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut now = 2.0;
+            let mut frame = |state: &client::State, queue: &mut Vec<Toast>, policy: PopupPolicy| {
+                Toast::refresh_visible_with(queue, state, |_| policy, false, true);
+                let visible: Vec<_> = crate::shell::select_visible_toasts(queue, now, 4, true)
+                    .into_iter().map(|toast| {
+                        let ToastKind::Steam(_, id) = toast.kind else { panic!("unexpected toast") };
+                        (id, toast.until)
+                    }).collect();
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default()
+                }, |ui| {
+                    crate::shell::render_controller_view_toasts_for_test(queue, ui.ctx(), scale, true, now);
+                    if policy.achievements {
+                        assert!(paint_steam_toast(ui.painter(), screen, &SteamToastSpec {
+                            kind: SteamToastKind::AchievementUnlock {
+                                title: award.into(), description: String::new(), rare_percent: 50.0,
+                            },
+                            elapsed_ms: 1000, duration_ms: 4000, hide_preview: false,
+                        }).is_some(), "independent achievement still paints");
+                    }
+                });
+                textures.finish(&mut out);
+                now += 0.02;
+                visible
+            };
+            let all = [(42, 6.25), (41, 6.0), (0, 5.75)];
+            assert_eq!(frame(&state, &mut queue, allowed), all);
+            assert!(state.notification_read(Some(99)).is_none());
+            assert_eq!(frame(&state, &mut queue, allowed), all);
+
+            let Some(Command::MarkNotificationsRead { read, .. }) = state.notification_read(Some(41))
+                else { panic!("loaded 41 should allow the existing route") };
+            // Accepted routing is not itself a write receipt or readback.
+            assert_eq!(frame(&state, &mut queue, allowed), all);
+            state.apply(&Event::NotificationReadPending(read.clone()));
+            assert_eq!(state.notification_read_status(Some(41)), Read::Pending);
+            assert_eq!(frame(&state, &mut queue, allowed), all);
+            state.apply(&Event::NotificationReadReceipt { request: read, confirmed: false });
+            assert_eq!(state.notification_read_status(Some(41)), Read::Failed);
+            assert_eq!(frame(&state, &mut queue, allowed), all);
+
+            for (owner, epoch, refresh) in [(8, 3, 6), (7, 2, 6), (7, 3, 1)] {
+                snapshot(&mut state, owner, epoch, refresh, &[(41, true), (42, false)]);
+                assert_eq!(frame(&state, &mut queue, allowed), all);
+            }
+            snapshot(&mut state, 7, 3, 2, &[(42, false)]);
+            assert_eq!(state.notification_read_status(Some(41)), Read::Unknown);
+            assert_eq!(frame(&state, &mut queue, allowed), all);
+            snapshot(&mut state, 7, 3, 3, &[(41, true), (41, true), (42, false), (0, true)]);
+            assert_eq!(state.notification_read_status(Some(41)), Read::Unknown);
+            assert_eq!(frame(&state, &mut queue, allowed), all);
+
+            snapshot(&mut state, 7, 3, 4, &[(41, true), (42, false), (0, true)]);
+            assert_eq!(state.notification_read_status(Some(41)), Read::Read);
+            assert_eq!(state.notification_read_status(Some(42)), Read::Unread);
+            assert_eq!(state.notifications.as_ref().unwrap().unread, 1);
+            let retained = [(42, 6.25), (0, 5.75)];
+            assert_eq!(frame(&state, &mut queue, allowed), retained);
+
+            let duplicate_offer = [model::Notification { kind: 5, id: 41, ..Default::default() }];
+            assert_eq!(super::unseen_notification_previews(&duplicate_offer, &state, allowed, &queue, 2.4).count(), 0);
+            snapshot(&mut state, 7, 3, 5, &[(42, false)]);
+            assert_eq!(frame(&state, &mut queue, allowed), retained, "loss of proof cannot bring back a retired card");
+            assert!(frame(&state, &mut queue, quiet).is_empty());
+            assert!(frame(&state, &mut queue, allowed).is_empty(), "DND off cannot re-arm the queue");
+            assert_eq!(state.playing, Some(900));
+            assert_eq!(state.notifications.as_ref().unwrap().unread, 1);
+        }
     }
 
     #[test]
@@ -7700,7 +7826,7 @@ impl SteamApp {
         let newly_private = policy.hide_chat_previews && !self.prefs.hide_chat_previews;
         self.prefs.hide_chat_previews = policy.hide_chat_previews;
         let screenshots_allowed = self.screenshot_feedback_allowed();
-        Toast::refresh_visible_with(&mut self.toasts, |kind| {
+        Toast::refresh_visible_with(&mut self.toasts, state, |kind| {
             notification_toast_app(kind).and_then(event_policy).unwrap_or(policy)
         }, newly_private, screenshots_allowed);
         self.overlay.set_achievement_quiet(!policy.achievements);
