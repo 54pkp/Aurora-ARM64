@@ -90,11 +90,16 @@ impl SaveJobControl {
         self.replace_open_phase(SaveJobPhase::Publishing)
     }
 
-    /// Seal against any later request. This records a terminal outcome, not
-    /// proof of worker exit. The original JoinHandle gates delivery separately.
+    /// Seal against any later request and return the phase that was active
+    /// before finishing. This records a terminal outcome, not proof of worker
+    /// exit. The original JoinHandle gates delivery separately.
+    pub(super) fn finish_phase(&self) -> SaveJobPhase {
+        SaveJobPhase::decode(self.state.swap(SaveJobPhase::Finished as u8, Ordering::AcqRel))
+    }
+
+    #[cfg(test)]
     pub(super) fn finish(&self) -> bool {
-        self.state.swap(SaveJobPhase::Finished as u8, Ordering::AcqRel)
-            == SaveJobPhase::Cancelling as u8
+        self.finish_phase() == SaveJobPhase::Cancelling
     }
 }
 
@@ -155,5 +160,39 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(job.worker_exited());
+    }
+
+    #[test]
+    fn m28o_finish_phase_distinguishes_cancel_publish_and_unclaimed_open_phases() {
+        for phase in [
+            SaveJobPhase::Queued,
+            SaveJobPhase::ClosingSource,
+            SaveJobPhase::PreparingSource,
+            SaveJobPhase::WritingClip,
+            SaveJobPhase::VerifyingClip,
+            SaveJobPhase::WaitingToPublish,
+        ] {
+            let open = SaveJobControl::new();
+            open.advances_to(phase);
+            assert_eq!(open.finish_phase(), phase);
+            assert_eq!(open.phase(), SaveJobPhase::Finished);
+            assert_eq!(open.finish_phase(), SaveJobPhase::Finished);
+            assert!(!open.request_cancel());
+            assert!(!open.claim_publication());
+        }
+
+        let cancelled = SaveJobControl::new();
+        cancelled.advances_to(SaveJobPhase::WritingClip);
+        assert!(cancelled.request_cancel());
+        assert_eq!(cancelled.finish_phase(), SaveJobPhase::Cancelling);
+        assert_eq!(cancelled.finish_phase(), SaveJobPhase::Finished);
+        assert!(!cancelled.claim_publication());
+
+        let published = SaveJobControl::new();
+        published.advances_to(SaveJobPhase::WaitingToPublish);
+        assert!(published.claim_publication());
+        assert_eq!(published.finish_phase(), SaveJobPhase::Publishing);
+        assert_eq!(published.finish_phase(), SaveJobPhase::Finished);
+        assert!(!published.request_cancel());
     }
 }
