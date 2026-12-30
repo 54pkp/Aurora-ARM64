@@ -804,6 +804,23 @@ fn detail_visible_activity(
         }).take(20)
 }
 
+/// Map only the already-attested current CM playing projection. A cached
+/// FriendsGameplay history / in_game row never grants live presence.
+fn re5_live_friend_rows<'a>(friends: impl IntoIterator<Item = &'a model::Persona>)
+    -> (Vec<DetailFriendPlaying>, std::collections::HashSet<SteamId>) {
+    let mut seen = std::collections::HashSet::new();
+    let rows = friends.into_iter().filter_map(|p| {
+        if p.steam_id == 0 || !seen.insert(p.steam_id) { return None; }
+        let mut row = DetailFriendPlaying::from_cached(p);
+        row.name = p.nickname.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or(&p.name).to_owned();
+        // Raw display metadata may be an unrelated partial persona response.
+        // The caller's current authenticated Steam AppID witness owns this bit.
+        row.in_game_now = true;
+        Some(row)
+    }).collect();
+    (rows, seen)
+}
+
 fn re5_social(state: &client::State, app_id: AppId) -> Re5Social {
     use model::detail_social::FriendGameplay;
     let mut result = Re5Social::default();
@@ -820,11 +837,11 @@ fn re5_social(state: &client::State, app_id: AppId) -> Re5Social {
         let name=p.nickname.as_deref().filter(|n|!n.trim().is_empty()).unwrap_or(&p.name).to_owned();
         Some(Re5Friend{steam_id:row.steam_id,name,avatar:DetailFriendPlaying::from_cached(p).avatar,recent_minutes:u64::from(row.minutes_played)})
     };
+    let (in_game, mut seen) = re5_live_friend_rows(state.friends_playing(app_id));
+    result.in_game = in_game;
     if let Some(Some(Ok(groups)))=state.friends_gameplay.get(&app_id){
-        let mut seen=std::collections::HashSet::new();
-        for row in &groups.in_game {if let Some(p)=friend_row(row).filter(|_|seen.insert(row.steam_id)) {
-            result.in_game.push(DetailFriendPlaying{name:p.name,in_game_now:true,avatar:p.avatar});
-        }}
+        // Gameplay readback still supplies historical rows/wishlist and its
+        // own read/retry state. Its old "in_game" list is not a live witness.
         for row in &groups.played_recently {if let Some(p)=friend_row(row).filter(|_|seen.insert(row.steam_id)){result.recent.push(p);}}
         for row in &groups.played_ever {if let Some(p)=friend_row(row).filter(|_|seen.insert(row.steam_id)){result.previous.push(p);}}
         let mut wishlist=std::collections::HashSet::new();
@@ -7341,13 +7358,37 @@ mod tests {
             n(98,app_id,AppUserNewsKind::PostedAnnouncement), // not friend or viewer
         ])));
         let result=re5_social(&state,app_id);
-        assert_eq!(result.in_game.len(),1);assert_eq!(result.recent.len(),2);assert_eq!(result.recent[0].recent_minutes,18);
+        // This fixture has raw cached friends and an API in_game row, but no
+        // authenticated current CM playing receipt. Do not present that row live.
+        assert!(result.in_game.is_empty());
+        // Its separate recent history is real and remains visible, deduplicated
+        // from the previous group, ordered by real minutes as before.
+        assert_eq!(result.recent.len(),3);
+        assert_eq!(result.recent[0].recent_minutes,20);
+        assert_eq!(result.recent[1].recent_minutes,18);
         assert_eq!(result.previous[0].name,"Friend 3");assert_eq!(result.wishlist[0].name,"Friend 7");
         assert_eq!(result.activity.len(),1);assert!(result.activity[0].item.title.contains("Friend 4"));
         state.account="demo".into();let unavailable=re5_social(&state,app_id);
         assert!(unavailable.in_game.is_empty() && unavailable.recent.is_empty() && unavailable.previous.is_empty() && unavailable.wishlist.is_empty() && unavailable.activity.is_empty());
     }
 
+
+    #[test]
+    fn w52_re5_live_friends_projection_keeps_attested_playing_and_dedups_only_peer() {
+        // Positive row mapping for the State::friends_playing output.
+        // The client regression exercises the actual scoped State receipt.
+        let first = model::Persona { steam_id: 5, name: "Same name".into(),
+            nickname: Some("Alias".into()), ..Default::default() };
+        let second = model::Persona { steam_id: 6, name: "Alias".into(), ..Default::default() };
+        let (rows, seen) = re5_live_friend_rows([&first, &first, &second]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(seen, std::collections::HashSet::from([5,6]));
+        assert_eq!(rows[0].name, "Alias");
+        assert_eq!(rows[1].name, "Alias");
+        assert!(rows.iter().all(|row| row.in_game_now));
+        let (empty, seen) = re5_live_friend_rows(std::iter::empty());
+        assert!(empty.is_empty() && seen.is_empty());
+    }
 
     #[test]
     fn w26_activity_targets_keep_actor_and_event_when_same_names_reorder() {
