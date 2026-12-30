@@ -2307,7 +2307,7 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     if steam_skin && !bp.in_game() {
         let (pref, available) = steam_clock_for_settings();
         return steam_system_controls(pref, available && !f.app.demo,
-            bp.settings.hw_probe.as_ref().map(|(_, h)| h), update_channels::rows(ctx));
+            bp.settings.hw_probe.as_ref().map(|(_, h)| h), update_channels::rows(ctx, bp.page_focus_epoch));
     }
     poll_clock_diag(bp, f, ctx);
 
