@@ -2847,6 +2847,36 @@ mod w41_nm_readback_tests {
     use super::*;
 
     #[test]
+    fn w52_m27e_same_name_access_point_change_breaks_the_route_bracket() {
+        let online = WifiRouteWitness {
+            ap: Some("/org/freedesktop/NetworkManager/AccessPoint/15".into()),
+            ip4: Some("/org/freedesktop/NetworkManager/IP4Config/21".into()),
+            ip6: Some("/org/freedesktop/NetworkManager/IP6Config/31".into()),
+            default4: true,
+            default6: true,
+            connectivity: [Some(4), Some(4)],
+        };
+        let offline = WifiRouteWitness { ap: None, ..online.clone() };
+        let replacement = WifiRouteWitness {
+            ap: Some("/org/freedesktop/NetworkManager/AccessPoint/16".into()),
+            ..online.clone()
+        };
+        let ipv4 = WifiConnectionDetail { ip4_address: "198.51.100.10/24".into(), ..Default::default() };
+        let ipv6 = WifiIpv6Readback::default();
+        for closing in [&offline, &replacement] {
+            assert!(!online.same_routes(closing));
+            assert_eq!(online.stable_reachability(closing, &ipv4, &ipv6), WifiReachability::Unknown);
+        }
+        assert!(!offline.same_routes(&replacement));
+        assert!(replacement.same_routes(&replacement));
+        assert_eq!(replacement.stable_reachability(&replacement, &ipv4, &ipv6), WifiReachability::Full);
+        let group = replacement.finish(ipv4, ipv6, HttpProxyState::Unknown,
+            Some(WifiBroadcast { ssid: "Same fixture SSID".into(), signal: Some(26) }));
+        assert_eq!(group.ap.unwrap().ssid, "Same fixture SSID");
+        assert_eq!(group.network.detail.ip4_address, "198.51.100.10/24");
+    }
+
+    #[test]
     fn broadcast_and_object_properties_fail_closed_without_substitution() {
         let ap = decode_wifi_broadcast("ay 4 32 195 169 32", Some("y 75")).unwrap();
         assert_eq!(ap.ssid.as_bytes(), &[32, 195, 169, 32]);

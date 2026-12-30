@@ -9168,6 +9168,7 @@ fn picture_scale(screen: Rect, ppp: f32, zoom: f32, ppi: Option<f32>, user: f32,
 }
 
 // A value from the actual launcher layout, not a second read of live settings.
+#[derive(Clone, Copy)]
 struct RootViewScalePaint {
     committed: Option<system::display_ergonomics::ViewScalePreference>,
     picture: f32,
@@ -10351,6 +10352,15 @@ impl BigPicture {
         }
     }
 
+    /// Refresh the painted page scale after input navigation and snapshot the
+    /// pre-draw text scale before body controls can commit a new preference.
+    fn finalize_root_view_scale_paint(&mut self, paint: &mut RootViewScalePaint) -> (f32, u8) {
+        let page = self.launcher_page_scale(paint.picture);
+        paint.page = page;
+        let text_pct = self.settings.ensure_accessibility_loaded().ui_text_scale_pct;
+        (page, text_pct)
+    }
+
     // Diagnostic eligibility snapshot at a real launcher drawing callsite.
     // Mirrors the unified `SteamHeaderGroup` chrome gate and the material admission
     // gate without claiming either painter/GL callback actually submitted.
@@ -11397,7 +11407,7 @@ impl BigPicture {
         let t = steam_skin_switch::resolved_frame_theme(&app.prefs.theme, self.skin.active_skin());
         let screen = ui.max_rect();
         let ppi = self.system.display_ppi();
-        let root_view_scale = self.root_view_scale_paint(
+        let mut root_view_scale = self.root_view_scale_paint(
             screen, ctx.pixels_per_point(), layout_zoom(&ctx), ppi, app.prefs.bigpicture_scale,
         );
         let picture_scale = root_view_scale.picture;
@@ -12907,7 +12917,7 @@ impl BigPicture {
 
         if restoring_controller_parent { self.focus.suppress_drawer_pointer(); }
         // Input can navigate to a different page before this frame is painted.
-        let s = self.launcher_page_scale(picture_scale);
+        let (s, painted_text_pct) = self.finalize_root_view_scale_paint(&mut root_view_scale);
         // ---- draw ----
         let steam_skin = self.is_steam_skin();
         let (chrome_mode, chrome_text_factor) = if steam_skin && !self.in_game() {
@@ -14056,8 +14066,7 @@ impl BigPicture {
         if qa_state::ui_enabled(&ctx) && !ctx.will_discard() {
             // A successful save may already have replaced the cache and queued
             // a repaint. This pass still used the geometry captured above.
-            let text = self.settings.ensure_accessibility_loaded().ui_text_scale_pct;
-            qa_state::record_root_render_readback(&ctx, text, root_view_scale);
+            qa_state::record_root_render_readback(&ctx, painted_text_pct, root_view_scale);
         }
 
         if !self.in_game() {
@@ -20501,6 +20510,118 @@ mod qa_state {
         let fallback = bp.root_view_scale_paint(screen, 1.4, 1.0, None, 1.25);
         assert!(fallback.picture > 0.0); // keep the legacy layout fallback, not a claimed mode
         assert!(root_render_readback_sample(root, 100, fallback, None).is_none());
+    }
+
+    #[test]
+    fn w52_m27e_root_scale_readback_distinguishes_content_and_css_reference_across_nav_and_ppp() {
+        use super::steam_skin_switch::ActiveSkin;
+        use super::steam_ui::{chrome, settings_paint};
+        use super::system::{accessibility::AccessibilityConfig, display_ergonomics::ViewScalePreference as V};
+
+        let root = egui::ViewportId::ROOT;
+        let ppi = Some(367.0_f32);
+        let cfg = |view, text_pct| AccessibilityConfig {
+            ui_view_scale: Some(view),
+            ui_text_scale_pct: text_pct,
+            ..Default::default()
+        };
+
+        for (ppp, zoom) in [(1.0_f32, 1.0_f32), (1.25, 1.0), (1.42, 1.0), (2.0, 1.0), (1.25, 1.25)] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0 / ppp, 1080.0 / ppp));
+            let ctx = egui::Context::default();
+            let mut bp = super::BigPicture { deck_preview: true, ..Default::default() };
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+
+            // 1. Auto preserves the two distinct coordinate systems:
+            //    1.38 content/DPI picture scale vs 1.42x SteamOS CSS DPR reference.
+            for restore in [0.85_f32, 1.0, 1.15, 1.25, 1.5] {
+                let auto = V::Auto { restore };
+                bp.stack = vec![super::Page::Tab(super::Tab::Home)];
+                bp.settings.publish_view_scale_config(cfg(auto, 100));
+                let mut paint = bp.root_view_scale_paint(screen, ppp, zoom, ppi, auto.effective_multiplier());
+                assert!((paint.picture * ppp - 1.38).abs() < 1e-4);
+                assert!((paint.page * ppp - 1.15).abs() < 1e-4);
+
+                // Same-frame navigation Home -> Settings updates painted page scale
+                // and snapshots pre-draw text scale before a mid-frame Settings save.
+                bp.stack = vec![super::Page::Settings];
+                let (s, painted_text_pct) = bp.finalize_root_view_scale_paint(&mut paint);
+                assert_eq!(s, paint.page);
+                assert_eq!(painted_text_pct, 100);
+                assert!((paint.page * ppp - 1.38).abs() < 1e-4);
+
+                let view = egui::Rect::from_min_max(
+                    egui::pos2(0.0, 56.8 / ppp),
+                    egui::pos2(screen.right(), screen.bottom() - 58.93 / ppp),
+                );
+                let shell = settings_paint::launcher_shell_metrics(screen, view, s, ppp, 1.0, 1.06)
+                    .expect("calibrated 1080p Auto settings shell");
+                let css_physical = (shell.page_scale * 1.06) * ppp;
+                assert!((shell.rail_scale * ppp - 1.42).abs() < 1e-3);
+                assert!((css_physical - 1.42).abs() < 1e-3);
+
+                let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                raw.viewports.get_mut(&root).unwrap().native_pixels_per_point = Some(ppp);
+                ctx.run_ui(raw, |ui| {
+                    chrome::publish_root_launcher_geometry_with_text(
+                        ui.ctx(), screen, paint.committed, paint.picture, 1.0,
+                    );
+                    let root_chrome = chrome::root_launcher_geometry_scale(ui.ctx()).unwrap();
+                    assert!((root_chrome * ppp - 1.42).abs() < 1e-4);
+                }).textures_delta.clear();
+
+                // A mid-frame Settings text save must not skew this pass's readback.
+                bp.settings.publish_view_scale_config(cfg(auto, 130));
+                let sample = root_render_readback_sample(
+                    root, painted_text_pct, paint, Some((100, shell.page_scale, css_physical, false)),
+                ).unwrap();
+                assert!(sample.view_auto);
+                assert_eq!(sample.view_manual_restore, restore);
+                assert_eq!(sample.text_scale_pct, 100);
+                assert!((sample.actual_picture_scale * ppp - 1.38).abs() < 1e-4);
+                assert!((sample.actual_page_scale * ppp - 1.38).abs() < 1e-4);
+                assert!((sample.physical_page_scale - 1.38).abs() < 1e-4);
+                assert!((sample.settings_physical_page_scale.unwrap() - 1.42).abs() < 1e-3);
+
+                // Reverse same-frame navigation Settings -> Home updates paint.page back to 1.15/ppp.
+                bp.stack = vec![super::Page::Tab(super::Tab::Home)];
+                let (home_s, _) = bp.finalize_root_view_scale_paint(&mut paint);
+                assert_eq!(home_s, paint.page);
+                let home_sample = root_render_readback_sample(root, painted_text_pct, paint, None).unwrap();
+                assert!((home_sample.actual_picture_scale * ppp - 1.38).abs() < 1e-4);
+                assert!((home_sample.actual_page_scale * ppp - 1.15).abs() < 1e-4);
+                assert!((home_sample.physical_page_scale - 1.15).abs() < 1e-4);
+
+                // 2. Turning Auto off restores the exact manual multiplier with zero double-scaling.
+                let manual = auto.request_auto(false).expect("restore manual");
+                assert_eq!(manual, V::Manual(restore));
+                bp.stack = vec![super::Page::Settings];
+                bp.settings.publish_view_scale_config(cfg(manual, 100));
+                let mut manual_paint = bp.root_view_scale_paint(screen, ppp, zoom, ppi, manual.effective_multiplier());
+                let (ms, mtext) = bp.finalize_root_view_scale_paint(&mut manual_paint);
+                assert_eq!(ms, manual_paint.page);
+                assert_eq!(mtext, 100);
+                let expected_phys = 1.38 * restore;
+                assert!((manual_paint.picture * ppp - expected_phys).abs() < 1e-4);
+                let m_sample = root_render_readback_sample(root, mtext, manual_paint, None).unwrap();
+                assert!(!m_sample.view_auto);
+                assert_eq!(m_sample.view_manual_restore, restore);
+                assert!((m_sample.physical_page_scale - expected_phys).abs() < 1e-4);
+
+                let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                raw.viewports.get_mut(&root).unwrap().native_pixels_per_point = Some(ppp);
+                ctx.run_ui(raw, |ui| {
+                    chrome::publish_root_launcher_geometry_with_text(
+                        ui.ctx(), screen, manual_paint.committed, manual_paint.picture, 1.0,
+                    );
+                    let root_chrome = chrome::root_launcher_geometry_scale(ui.ctx()).unwrap();
+                    assert!((root_chrome * ppp - expected_phys).abs() < 1e-4);
+                }).textures_delta.clear();
+
+                // 3. Re-enabling Auto preserves the remembered manual restore value.
+                assert_eq!(manual.request_auto(true), Some(auto));
+            }
+        }
     }
 
     #[test]
