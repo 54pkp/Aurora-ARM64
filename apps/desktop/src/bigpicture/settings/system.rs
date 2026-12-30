@@ -6472,7 +6472,10 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
         let unsettled = hide_host || bp.sys_status.wifi_snapshot_unsettled();
         let link = if hide_host { default_network_details::Wifi::Unknown }
             else { bp.sys_status.visible_wifi_link() };
-        let (projection, readback) = scoped_default_network(link, unsettled, ctrl.scoped_wifi_readback());
+        let (mut projection, readback) = scoped_default_network(link, unsettled, ctrl.scoped_wifi_readback());
+        if !hide_host {
+            projection.settle_default_interfaces(ctrl.default_route_interfaces());
+        }
         let reachability = projection.reachability;
         if steam_launcher {
             use crate::bigpicture::system::{RadioError, RadioState};
@@ -10413,11 +10416,54 @@ pub(super) fn close_network_details(bp: &mut BigPicture) -> bool {
 
 pub(super) fn apply_network_transition_focus(bp: &mut BigPicture) {
     if let Some((row, index)) = bp.settings.network_transition_focus.take() {
-        bp.focus.current = Some(row);
-        bp.focus.by_pointer = false;
+        if row == network_details::entry_id() {
+            // A root receipt can rewrap while its details child is open.
+            // Restore the saved scroll pose first, then let the root's actual
+            // newly measured row reveal itself instead of pausing at old pixels.
+            // The edge that closed the child cannot reopen it.
+            bp.focus.take_press();
+            bp.focus.redirect_direction(row);
+            bp.settings.rows_paused = None;
+        } else {
+            bp.focus.current = Some(row);
+            bp.focus.by_pointer = false;
+        }
         bp.settings.last_focus = Some(row);
         bp.settings.last_row_index = index;
     }
+}
+
+#[test]
+fn w52_m24c_network_return_reveals_reflowed_root_entry_without_reopening() {
+    let mut bp = BigPicture::default();
+    let entry = network_details::entry_id();
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 640.0));
+    bp.settings.network_transition_focus = Some((entry, Some(0)));
+    bp.settings.rows_paused = Some(entry);
+    bp.scroller("rows").pos = 31.0;
+    bp.scroller("rows").target = 48.0;
+    bp.focus.current = Some(network_details::back_id());
+    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        bp.focus.begin(ui, None, true);
+        apply_network_transition_focus(&mut bp);
+        assert_eq!(bp.focus.current, Some(entry));
+        assert!(bp.focus.moved);
+        assert!(!bp.focus.controller_press_on(entry));
+        assert_eq!(bp.settings.last_row_index, Some(0));
+        assert_eq!(bp.scroller("rows").pos, 31.0);
+        assert_eq!(bp.scroller("rows").target, 48.0);
+        // A large wrapped entry from the next layout must be followed,
+        // without altering the old pose until the actual row is measured.
+        let (top, bottom) = SettingsPageLayout::follow_row(
+            &mut bp.settings.rows_paused, Some((entry, 280.0, 388.0)), false, false,
+        ).expect("return must not pause the now-reflowed entry");
+        let scroll = bp.scroller("rows");
+        scroll.reveal(top, bottom, 180.0, 16.0 * 1.5);
+        scroll.clamp(520.0, 180.0);
+        assert!(scroll.target <= top && scroll.target + 180.0 >= bottom);
+    });
+    output.textures_delta.clear();
 }
 
 pub(super) fn bluetooth_overview_scope(bp: &BigPicture) -> bool {

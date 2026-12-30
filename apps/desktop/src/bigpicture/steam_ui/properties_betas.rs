@@ -462,6 +462,14 @@
         clip:Rect,
     }
 
+    // A changed subscription/build/manifest retires input authority, not a
+    // still-selectable row's navigation identity. Keep reflow tracking scoped
+    // to the same account, login, page visit and app; the per-row widget ID
+    // already carries the branch name. No gesture uses this placement key.
+    fn beta_branch_placement_scope(visit: BetaChoiceVisit, app: AppId, eligible: Option<Id>) -> Option<Id> {
+        eligible.map(|_| Id::new(("beta-branch-placement", visit, app)))
+    }
+
     fn beta_placement_changed(old:BetaRowPlacement,next:BetaRowPlacement)->bool {
         if old.scope!=next.scope||old.frame.checked_add(1)!=Some(next.frame){return false;}
         let moved=|a:Rect,b:Rect| (a.min-b.min).length()>0.25||(a.max-b.max).length()>0.25;
@@ -753,6 +761,48 @@
         painter.layout_job(job)
     }
 
+    // Public rows may omit a retired/locked branch, or show a newer
+    // catalog build under the same name. Report only an already proven
+    // local copy's build; never reveal a filtered branch name or substitute
+    // the catalog build for the installed one.
+    fn beta_missing_readbacks(
+        rows: &[&model::Branch], installed: Option<(&str, u64)>, saved: Option<&str>,
+    ) -> (Option<u64>, bool) {
+        let build = installed.filter(|(name, build)| *build != 0
+            && !rows.iter().any(|row| row.name == *name && row.build_id == *build))
+            .map(|(_, build)| build);
+        let lost_choice = saved.is_some_and(|name| !name.is_empty()
+            && !rows.iter().any(|row| row.name == name));
+        (build, lost_choice)
+    }
+
+    // Empty and missing-readback rows have no action or focus identity.
+    // Measure both strings and advance the very same cursor as real rows.
+    fn beta_readonly_details(
+        p: &egui::Painter, at: Pos2, width: f32, unit: f32, minimum: f32,
+        title: &str, value: &str,
+    ) -> Rect {
+        let pad = (12.0 * unit).min(width * 0.10);
+        let text_width = width - 2.0 * pad;
+        let title_ink = SpPalette::FIELD_LABEL;
+        let value_ink = SpPalette::HIGH_EMPHASIS;
+        let title = beta_wrapped_text(p, title, w::font(SpTypography::FIELD_DESC * unit),
+            title_ink, text_width);
+        let value = beta_wrapped_text(p, value, w::font_semibold(SpTypography::ACTIVITY_META * unit),
+            value_ink, text_width);
+        let gap = 4.0 * unit;
+        let ink_h = title.size().y + value.size().y + gap;
+        let row = Rect::from_min_size(at, vec2(width, minimum.max(ink_h + 12.0 * unit)));
+        p.rect_filled(row, primitives::corner_radius(2.0 * unit), SpPalette::GREYNEUTRAL_6);
+        let p = p.with_clip_rect(row);
+        let x = row.left() + pad;
+        let y = row.center().y - ink_h * 0.5;
+        let value_y = y + title.size().y + gap;
+        p.galley(pos2(x, y), title, title_ink);
+        p.galley(pos2(x, value_y), value, value_ink);
+        row
+    }
+
     struct BetaActionLayout {
         rect: Rect,
         caption: Arc<egui::Galley>,
@@ -1007,6 +1057,135 @@
             *slot = None;
         }
     }
+    #[cfg(test)]
+    fn w52_beta_manual_scale_missing_readbacks() {
+        let mut catalog: Vec<_> = (0..72).map(|n| model::Branch {
+            name: format!("synthetic-long-public-version-{n}"),
+            description: "Synthetic update description. ".repeat(4),
+            build_id: n + 100,
+            ..Default::default()
+        }).collect();
+        catalog.push(model::Branch { name: "synthetic-protected".into(), password: true,
+            build_id: 999, ..Default::default() });
+        let public = beta_table_rows(&catalog, "synthetic-protected", "retired", true);
+        assert_eq!(public.len(), 72);
+        assert!(!public.iter().any(|b|b.password));
+        let first = public[0];
+        assert_eq!(beta_missing_readbacks(&public, Some((&first.name, first.build_id)), None),
+            (None, false));
+        assert_eq!(beta_missing_readbacks(&public, Some((&first.name, 7)), Some(&first.name)),
+            (Some(7), false));
+        assert_eq!(beta_missing_readbacks(&public, Some(("synthetic-protected", 9)), Some("retired")),
+            (Some(9), true));
+        assert_eq!(beta_missing_readbacks(&[], None, None), (None, false));
+        assert_eq!(beta_missing_readbacks(&[], Some(("unknown", 0)), Some("")),
+            (None, false));
+
+        for scale in [1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let bounds = Rect::from_min_size(Pos2::ZERO, vec2(180.0, 500.0));
+            let heading = "Current installed game version with a very long local-language caption";
+            let state = "Unavailable"; // no substitute branch in an empty list
+            let mut row = Rect::NOTHING;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |u| {
+                row = beta_readonly_details(u.painter(), pos2(4.0, 8.0), 160.0,
+                    scale, 44.0, heading, state);
+            });
+            out.textures_delta.clear();
+            let ink: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if [heading, state].contains(&t.galley.job.text.as_str()) => {
+                    assert!(!t.galley.elided);
+                    assert!(row.expand(1.0).contains_rect(t.visual_bounding_rect()));
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            }).collect();
+            assert_eq!(ink.len(), 2);
+            assert!(ink[0].bottom() < ink[1].top(), "separate measured status lines");
+        }
+    }
+
+    #[cfg(test)]
+    fn w52_beta_manual_scale_footer_reflow() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 240.0));
+        let old = Rect::from_min_size(pos2(50.0, 155.0), vec2(168.0, 48.0));
+        let new = Rect::from_min_size(pos2(50.0, 203.0), vec2(168.0, 72.0));
+        let ctx = egui::Context::default();
+        let id = Id::new("w52-beta-scale-switch");
+        let proof = Id::new("w52-beta-scale-install-proof");
+        let mut focus = Focus::default();
+        for (rect, press, must_reveal) in [(old, false, false), (new, true, true)] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |u| {
+                focus.begin(u, None, press);
+                focus.current = Some(id);
+                focus.by_pointer = false;
+                beta_reveal_changed_placement(u, &mut focus, id, rect, screen,
+                    Some(proof), 900.0, false, true);
+                assert_eq!(focus.moved, must_reveal);
+                if must_reveal {
+                    assert!(!focus.controller_press_on(id), "old confirm can only reveal");
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[cfg(test)]
+    fn w52_m24c_beta_current_subscription_reflow_keeps_same_branch_visible() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 700.0));
+        let clip = Rect::from_min_size(pos2(20.0, 10.0), vec2(220.0, 180.0));
+        let visit = (Some(7), 3, (11, 19));
+        let id = Id::new(("bp-manage-beta", 10_u32, "synthetic-same-branch"));
+        let mut catalog = model::OwnedApp {
+            app_id: 10,
+            branches: vec![model::Branch {
+                name: "synthetic-same-branch".into(), build_id: 101, ..Default::default()
+            }],
+            depots: vec![model::DepotInfo {
+                id: 11, manifests: vec![("public".into(), 3, 45),
+                    ("synthetic-same-branch".into(), 31, 45)], ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let actor = Id::new("m24c synthetic current subscription");
+        let first_signature = public_beta_pick_signature(&catalog, 10, "synthetic-same-branch", actor, "public").unwrap();
+        catalog.branches[0].build_id = 102;
+        catalog.branches[0].description = "Synthetic release notes changed".into();
+        let next_signature = public_beta_pick_signature(&catalog, 10, "synthetic-same-branch", actor, "synthetic-same-branch").unwrap();
+        let first = beta_branch_placement_scope(visit, 10, Some(first_signature));
+        let next = beta_branch_placement_scope(visit, 10, Some(next_signature));
+        assert_ne!(first_signature, next_signature);
+        catalog.depots[0].manifests[1].1 = 0;
+        assert!(public_beta_pick_signature(&catalog, 10, "synthetic-same-branch", actor, "public").is_none());
+        assert_eq!(first, next);
+        assert_ne!(next, beta_branch_placement_scope((Some(8), 3, (11, 19)), 10, Some(next_signature)));
+        assert_ne!(next, beta_branch_placement_scope((Some(7), 4, (11, 19)), 10, Some(next_signature)));
+        assert_eq!(beta_branch_placement_scope(visit, 10, None), None);
+        let mut focus = Focus::default();
+        focus.current = Some(id);
+        for (scope, description, press, reflow) in [
+            (first, "Known".to_owned(), false, false),
+            (next, "Long asynchronous synthetic subscription readback ".repeat(12), true, true),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, press);
+                let prior = beta_readonly_details(ui.painter(), clip.min, clip.width(), 1.5,
+                    48.0, "Synthetic installed version", &description);
+                let target = Rect::from_min_size(pos2(clip.left(), prior.bottom()), vec2(clip.width(), 48.0));
+                assert_eq!(complete_row_clip(target, clip), !reflow);
+                beta_reveal_changed_placement(ui, &mut focus, id, target, clip, scope,
+                    0.0, false, true);
+                assert_eq!(focus.current, Some(id));
+                assert_eq!(focus.moved, reflow);
+                if reflow { assert!(!focus.controller_press_on(id)); }
+            });
+            out.textures_delta.clear();
+        }
+    }
+
     // This source is an included block expression. Test builds exercise the
     // same transaction once when a fixture draws Betas. Only synthetic receipts.
     #[cfg(test)]
@@ -1121,6 +1300,9 @@
                     assert!(rect.expand(0.5).contains_rect(ink));
                 }
             }
+            w52_beta_manual_scale_missing_readbacks();
+            w52_beta_manual_scale_footer_reflow();
+            w52_m24c_beta_current_subscription_reflow_keeps_same_branch_visible();
             let mut depot = model::DepotInfo {
                 manifests: vec![("public".to_owned(), 10, 0), ("branch".to_owned(), 0, 20)],
                 ..Default::default()
@@ -1759,22 +1941,18 @@
         let default_known=chosen=="public" && (installed.is_some() && installed_branch=="public"
             && bp.manage.installed_build.0!=0 || owned.as_ref().is_some_and(|o|public_beta_manifest(o,id,"public").is_ok()));
         let empty_caption=if default_known {t!("None (default version)")}else{t!("Unavailable")};
-        if odin_body {
-            paint_properties_card_info(
-                ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
-                clip, t!("Versions & betas"), empty_caption, s,
-            );
-            y += card_single_h + card_gap;
-        } else {
-            primitives::sp_row_info(
-                ui.painter(), Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                t!("Versions & betas"), empty_caption, s,
-            );
-            y += row_h;
-        }
+        let painter = ui.painter().with_clip_rect(clip);
+        let empty = beta_readonly_details(&painter, pos2(left, y), width, s,
+            if odin_body { card_single_h } else { row_h }, t!("Versions & betas"), empty_caption);
+        y = empty.bottom() + card_gap;
     } else if let Some(fields) = wide_fields {
         y = beta_version_header(ui, clip, left, width, fields);
     }
+    let (scroll_pos, scrolling) = {
+        let sc = bp.scroller("page");
+        (sc.pos, sc.pos != sc.target || f.stick_scroll != 0.0
+            || ui.input(|i| i.smooth_scroll_delta != Vec2::ZERO))
+    };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut picked = false;
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -1857,13 +2035,9 @@
         };
         let permit=signature.filter(|_|enabled&&!no_reuse&&!picked&&ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard())
             .zip(branch_view).map(|(sig,view)|sig.with(view));
-        let (scroll_pos,scrolling)={
-            let sc=bp.scroller("page");
-            (sc.pos,sc.pos!=sc.target||f.stick_scroll!=0.0
-                ||ui.input(|i|i.smooth_scroll_delta!=Vec2::ZERO))
-        };
         beta_reveal_changed_placement(ui,&mut bp.focus,branch_id,target,clip,
-            signature.filter(|_|enabled),scroll_pos,scrolling,permit.is_some());
+            beta_branch_placement_scope(note_scope, id, signature.filter(|_| enabled)),
+            scroll_pos,scrolling,permit.is_some());
         beta_reveal_clipped_press(ui,&mut bp.focus,branch_id,target,clip,permit.is_some());
         let activated=beta_guarded_public_row(ui,&mut bp.focus,branch_id,target,clip,permit,draw);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -1907,6 +2081,24 @@
         y = paint::wrapped(&ui.painter().with_clip_rect(clip), pos2(left, y),
             reason, w::font(14.0 * s), SpPalette::FIELD_LABEL,
             width, usize::MAX).bottom() + 8.0 * s;
+    }
+
+    let (unrepresented_build, unrepresented_choice) = beta_missing_readbacks(&public_branches,
+        proven_installed.map(|name| (name, bp.manage.installed_build.0)), saved_choice);
+    if unrepresented_build.is_some() || unrepresented_choice {
+        let painter = ui.painter().with_clip_rect(clip);
+        for (label, value) in [
+            (beta_status_label(BetaVersionStatus::CurrentInstalled),
+                unrepresented_build.map(|build| format!("#{build}"))),
+            (t!("Selected game version"),
+                unrepresented_choice.then(|| t!("Unavailable").to_owned())),
+        ] {
+            if let Some(value) = value {
+                let row = beta_readonly_details(&painter, pos2(left, y + 6.0 * s),
+                    width, s, hit_floor, label, &value);
+                y = row.bottom() + 6.0 * s;
+            }
+        }
     }
 
     let action_label = t!("Switch now");
@@ -1956,6 +2148,11 @@
                 bp.focus.take_press();
                 bp.focus.redirect_direction(target);
             }
+            let review_scope = Some(scope.with(receipt.opened_frame));
+            beta_reveal_changed_placement(ui, &mut bp.focus, cancel_id, cancel_rect, clip,
+                review_scope, scroll_pos, scrolling, fresh);
+            beta_reveal_changed_placement(ui, &mut bp.focus, confirm_id, confirm_rect, clip,
+                review_scope, scroll_pos, scrolling, fresh && !picked);
             beta_reveal_clipped_press(ui,&mut bp.focus,cancel_id,cancel_rect,clip,fresh);
             beta_reveal_clipped_press(ui,&mut bp.focus,confirm_id,confirm_rect,clip,fresh && !picked);
             let cancel = beta_guarded_public_row(ui, &mut bp.focus, cancel_id, cancel_rect, clip,
@@ -2028,6 +2225,8 @@
                 beta_restore_focus(&mut pending_focus, switch, &mut bp.preferred, &mut bp.focus);
                 let can_open = !no_reuse && !picked && public_switch_allowed
                     && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+                beta_reveal_changed_placement(ui, &mut bp.focus, switch, rect, clip,
+                    Some(*scope), scroll_pos, scrolling, can_open);
                 beta_reveal_clipped_press(ui,&mut bp.focus,switch,rect,clip,can_open);
                 let activated = beta_guarded_public_row(
                     ui, &mut bp.focus, switch, rect, clip, can_open.then_some(*scope),
