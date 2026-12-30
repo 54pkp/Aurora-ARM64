@@ -878,33 +878,30 @@ pub(super) fn network_state_snapshot(link: &client::Link) -> Value {
 pub(super) fn downloads_snapshot(state: &client::State) -> (Value, bool) {
     let mut items = Vec::with_capacity(state.downloads.len());
     let mut seen = BTreeSet::new();
+    let mut push_item = |id: AppId, dl: &model::DownloadStatus| {
+        if id == 0 || dl.app_id != id || !seen.insert(id) {
+            return;
+        }
+        let active = !dl.paused
+            && dl.error.is_none()
+            && !matches!(dl.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed);
+        items.push(json!({
+            "appid": dl.app_id,
+            "remote_client_id": dl.app_id,
+            "downloaded": dl.downloaded,
+            "total": dl.download_total,
+            "speed": dl.speed,
+            "paused": dl.paused,
+            "active": active,
+        }));
+    };
     for &id in &state.download_queue {
-        if let Some(dl) = state.downloads.get(&id)
-            && seen.insert(id)
-        {
-            items.push(json!({
-                "appid": dl.app_id,
-                "remote_client_id": dl.app_id,
-                "downloaded": dl.downloaded,
-                "total": dl.download_total,
-                "speed": dl.speed,
-                "paused": dl.paused,
-                "active": !dl.paused && dl.error.is_none(),
-            }));
+        if let Some(dl) = state.downloads.get(&id) {
+            push_item(id, dl);
         }
     }
     for (&id, dl) in &state.downloads {
-        if seen.insert(id) {
-            items.push(json!({
-                "appid": dl.app_id,
-                "remote_client_id": dl.app_id,
-                "downloaded": dl.downloaded,
-                "total": dl.download_total,
-                "speed": dl.speed,
-                "paused": dl.paused,
-                "active": !dl.paused && dl.error.is_none(),
-            }));
-        }
+        push_item(id, dl);
     }
     let paused = !items.is_empty() && items.iter().all(|row| row["paused"].as_bool() == Some(true));
     (Value::Array(items), paused)
@@ -2983,6 +2980,60 @@ mod tests {
         assert_eq!(diff.get("batteryState"), Some(&json!({"bHasBattery": true, "percent": 79})));
         assert_eq!(diff.get("appLifetime"), Some(&json!({"unAppID": 70300, "bRunning": true})));
         assert!(!diff.contains_key("plugins"));
+        assert!(telemetry_diff(&next, &next).is_none());
+    }
+
+    #[test]
+    fn m28w_downloads_snapshot_marks_done_failed_and_error_inactive_and_diffs_status() {
+        let mk = |app_id: AppId, phase: model::DownloadPhase, paused: bool, error: Option<&str>| {
+            model::DownloadStatus {
+                app_id,
+                phase,
+                downloaded: 256,
+                download_total: 1024,
+                disk_done: 256,
+                disk_total: 1024,
+                speed: 64,
+                paused,
+                error: error.map(str::to_owned),
+                reused: 0,
+                notes: Vec::new(),
+                install_dir: None,
+                disk_speed: 0,
+            }
+        };
+
+        let mut state = client::State::default();
+        state.download_queue = vec![100, 101, 102, 103, 0, 104];
+        state.downloads.insert(100, mk(100, model::DownloadPhase::Downloading, false, None));
+        state.downloads.insert(101, mk(101, model::DownloadPhase::Failed, false, None));
+        state.downloads.insert(102, mk(102, model::DownloadPhase::Downloading, false, Some("io_error")));
+        state.downloads.insert(103, mk(103, model::DownloadPhase::Done, false, None));
+        // Zero and mismatched app_id rows must be skipped.
+        state.downloads.insert(0, mk(0, model::DownloadPhase::Downloading, false, None));
+        state.downloads.insert(104, mk(999, model::DownloadPhase::Downloading, false, None));
+
+        let (dls, paused) = downloads_snapshot(&state);
+        assert!(!paused);
+        let arr = dls.as_array().unwrap();
+        assert_eq!(arr.len(), 4);
+        assert_eq!(arr[0]["appid"], 100);
+        assert_eq!(arr[0]["active"], true);
+        assert_eq!(arr[1]["appid"], 101);
+        assert_eq!(arr[1]["active"], false);
+        assert_eq!(arr[2]["appid"], 102);
+        assert_eq!(arr[2]["active"], false);
+        assert_eq!(arr[3]["appid"], 103);
+        assert_eq!(arr[3]["active"], false);
+
+        // Transitioning the active download to Failed emits a telemetry diff.
+        let prev = json!({"downloads": dls, "downloadsPaused": paused});
+        state.downloads.get_mut(&100).unwrap().phase = model::DownloadPhase::Failed;
+        let (dls_after, paused_after) = downloads_snapshot(&state);
+        assert_eq!(dls_after[0]["active"], false);
+        let next = json!({"downloads": dls_after, "downloadsPaused": paused_after});
+        let diff = telemetry_diff(&prev, &next).expect("status transition must emit diff");
+        assert_eq!(diff["downloads"][0]["active"], false);
         assert!(telemetry_diff(&next, &next).is_none());
     }
 

@@ -233,7 +233,8 @@ pub(super) mod presentation {
             // across DOM boundaries on the right/bottom half of the texture.
             let axis = |p: f32, min: f32, max: f32, size: u32| {
                 let n = (f64::from(p) - f64::from(min)) * f64::from(size);
-                (n / (f64::from(max) - f64::from(min))) as i32
+                ((n / (f64::from(max) - f64::from(min))) as i32)
+                    .clamp(0, size.saturating_sub(1) as i32)
             };
             Some([
                 axis(pos.x, self.rect.left(), self.rect.right(), self.size[0]),
@@ -1713,5 +1714,117 @@ IFS= read -r line < "$dir/block"
         assert_eq!(upd["data"]["lockScreenActive"], true);
         assert!(upd["data"]["themeCss"].as_str().unwrap().contains("--gpColor-Blue"));
         assert!(codec::line(&upd).is_ok());
+    }
+
+    #[test]
+    fn m28w_status_overlay_and_scroll_shift_preserve_hit_bounds_across_scales() {
+        use presentation::{DrawerEdges, TextureHitMap, fit_in_drawer};
+
+        let surface = [400usize, 600usize];
+        let size = [400u32, 600u32];
+        for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+            let full = egui::Rect::from_min_size(
+                egui::pos2(48.0 * scale, 48.0 * scale),
+                egui::vec2(300.0 * scale, 634.5 * scale),
+            );
+            let rect = fit_in_drawer(full, full.top(), surface, scale, DrawerEdges::Flush);
+            let base = TextureHitMap::new(rect, full, size).expect("visible flush viewport");
+
+            // Sub-ULP right/bottom edge stays strictly within [0, width) x [0, height).
+            let edge = egui::pos2(
+                f32::from_bits(rect.right().to_bits() - 1),
+                f32::from_bits(rect.bottom().to_bits() - 1),
+            );
+            assert_eq!(base.page_pixel(edge), Some([399, 599]), "scale={scale}");
+
+            // Docking a status banner at the bottom excludes only the banner
+            // without shifting or rescaling points above it.
+            let upper = egui::pos2(rect.center().x, rect.top() + rect.height() * 0.25);
+            let lower = egui::pos2(rect.center().x, rect.bottom() - 10.0 * scale);
+            let expected_upper = base.page_pixel(upper).expect("upper point inside viewport");
+            let banner = egui::Rect::from_min_max(
+                egui::pos2(rect.left(), rect.bottom() - 36.0 * scale),
+                rect.max,
+            );
+            let covered = base.excluding(Some(banner));
+            assert_eq!(covered.page_pixel(upper), Some(expected_upper), "scale={scale}");
+            assert_eq!(covered.page_pixel(lower), None, "banner must block touch at scale={scale}");
+
+            // Clearing the status banner restores the exact bottom hit target.
+            let restored = base.excluding(None);
+            assert!(restored.page_pixel(lower).is_some(), "scale={scale}");
+
+            // In FocusInset mode, a status notice pushing start_y downward
+            // moves the viewport so the previous top point is no longer inside.
+            let before = fit_in_drawer(full, full.top() + 20.0 * scale, surface, scale, DrawerEdges::FocusInset);
+            let shifted = fit_in_drawer(full, full.top() + 80.0 * scale, surface, scale, DrawerEdges::FocusInset);
+            assert!(shifted.top() > before.top(), "scale={scale}");
+            let before_hit = TextureHitMap::new(before, full, size).unwrap();
+            let shifted_hit = TextureHitMap::new(shifted, full, size).unwrap();
+            let old_top_tap = egui::pos2(before.center().x, before.top() + 4.0);
+            assert!(before_hit.page_pixel(old_top_tap).is_some(), "scale={scale}");
+            assert!(shifted_hit.page_pixel(old_top_tap).is_none(), "scale={scale}");
+        }
+    }
+
+    #[test]
+    fn m28w_scroll_viewport_restores_and_clamps_across_status_resizes() {
+        use presentation::ScrollViewport;
+
+        for scale in [1.0_f32, 1.42, 1.5] {
+            let mut scroll = ScrollViewport::new(500.0, 1400.0, scale);
+            scroll.scroll_by(420.0);
+            for _ in 0..120 {
+                if !scroll.step(1.0 / 60.0) {
+                    break;
+                }
+            }
+            assert!((scroll.offset() - 420.0).abs() < 0.5, "scale={scale}");
+
+            // Status refresh shrinks list height: offset and target clamp cleanly.
+            scroll.set_bounds(500.0, 680.0);
+            assert_eq!(scroll.max_offset(), 180.0);
+            assert!(scroll.offset() <= 180.0);
+            assert!(scroll.target() <= 180.0);
+
+            // List grows back and focusing a lower card scrolls it into view cleanly.
+            scroll.set_bounds(500.0, 1400.0);
+            scroll.ensure_visible(820.0, 880.0);
+            for _ in 0..120 {
+                if !scroll.step(1.0 / 60.0) {
+                    break;
+                }
+            }
+            assert_eq!(scroll.offset(), scroll.target());
+            assert!(scroll.offset() > 300.0 && scroll.offset() <= scroll.max_offset());
+        }
+    }
+
+    #[test]
+    fn m28w_non_retryable_error_surface_omits_retry_pill() {
+        use presentation::{RenderPhase, ViewPresentation};
+
+        let pill = egui::Color32::from_rgb(56, 70, 96);
+        let mut view = ViewPresentation::new();
+
+        view.on_error(Error::Cancelled);
+        assert_eq!(view.phase(), RenderPhase::Failed { error: Error::Cancelled, retryable: false });
+        let cancelled_img = view.fallback_image(SIZE).expect("non-retryable error renders fallback");
+        assert!(
+            !cancelled_img.pixels.contains(&pill),
+            "non-retryable error must not paint a retry pill button"
+        );
+
+        view.on_error(Error::Timeout);
+        assert_eq!(view.phase(), RenderPhase::Failed { error: Error::Timeout, retryable: true });
+        let retryable_img = view.fallback_image(SIZE).expect("retryable error renders fallback");
+        assert!(
+            retryable_img.pixels.contains(&pill),
+            "retryable error should paint retry affordance"
+        );
+
+        view.on_frame();
+        assert_eq!(view.phase(), RenderPhase::Ready);
+        assert!(view.fallback_image(SIZE).is_none());
     }
 }
