@@ -63,7 +63,7 @@ pub(crate) struct Browser {
     pub selection: Option<Selection>,
     selection_origin: Option<(egui::Id, egui::Id, u64)>,
     return_focus: Option<(egui::Id, egui::Id, u64)>,
-    visible_row: Option<ListedFile>,
+    visible_row: Option<RefreshAnchor>,
     refresh_view: Option<RefreshView>,
     restore_scroll: Option<RefreshScroll>,
     reviewed_row: Option<ListedFile>,
@@ -104,10 +104,35 @@ impl ListedFile {
     }
 }
 
+/// Scroll anchor only. It matches a unique original raw key across a paired
+/// refresh without carrying metadata approval, focus, or command authority.
+#[derive(Clone, PartialEq, Eq)]
+struct RefreshAnchor {
+    raw: String,
+}
+
+impl RefreshAnchor {
+    fn from_file(file: &model::CloudFile) -> Option<Self> {
+        (!file.raw.is_empty()).then(|| Self { raw: file.raw.clone() })
+    }
+
+    fn unique_index(&self, report: &model::CloudReport) -> Option<usize> {
+        if self.raw.is_empty() {
+            return None;
+        }
+        let mut matches = report.files.iter().enumerate()
+            .filter_map(|(idx, file)| (file.raw == self.raw).then_some(idx));
+        let idx = matches.next()?;
+        matches.next().is_none().then_some(idx)
+    }
+}
+
 /// Navigation only. It cannot carry a selection, focus or command across turns.
 struct RefreshView {
+    owner: u64,
+    epoch: u64,
     after_turn: u64,
-    anchor: Option<ListedFile>,
+    anchor: Option<RefreshAnchor>,
     reviewed: Option<ListedFile>,
 }
 
@@ -316,19 +341,25 @@ impl Browser {
 
     pub(super) fn remember_visible_row(&mut self, file: &model::CloudFile) {
         if self.open && self.focused && self.list_identity().is_some()
-            && !self.visible_row.as_ref().is_some_and(|row| row.matches(file))
+            && !file.raw.is_empty()
+            && !self.visible_row.as_ref().is_some_and(|anchor| anchor.raw == file.raw)
         {
-            self.visible_row = Some(ListedFile::from_file(file));
+            self.visible_row = RefreshAnchor::from_file(file);
         }
     }
 
     pub(super) fn refresh(&mut self, now: Instant) {
         let restore = self.focused && self.open && (self.list_identity().is_some() || self.submitted);
-        let view = restore.then(|| RefreshView {
-            after_turn: self.last_turn,
-            anchor: self.visible_row.take(),
-            reviewed: self.reviewed_row.take(),
-        });
+        let view = restore
+            .then(|| Some((self.scope.as_ref()?.0, self.bound_epoch?)))
+            .flatten()
+            .map(|(owner, epoch)| RefreshView {
+                owner,
+                epoch,
+                after_turn: self.last_turn,
+                anchor: self.visible_row.take(),
+                reviewed: self.reviewed_row.take(),
+            });
         self.request(now);
         self.refresh_view = view;
     }
@@ -422,10 +453,14 @@ impl Browser {
         if matches!(self.phase,Phase::Listed(_)) {
             if stamp.issue.is_none() {
                 self.listed_stamp=Some(stamp);
-                if let Some(view) = self.refresh_view.take().filter(|view| stamp.turn > view.after_turn) {
+                if let Some(view) = self.refresh_view.take().filter(|view| {
+                    stamp.owner == view.owner
+                        && stamp.epoch == view.epoch
+                        && stamp.turn > view.after_turn
+                }) {
                     self.open = true;
                     let row = view.reviewed.as_ref().and_then(|row| row.exact_index(report))
-                        .or_else(|| view.anchor.as_ref().and_then(|row| row.exact_index(report)));
+                        .or_else(|| view.anchor.as_ref().and_then(|anchor| anchor.unique_index(report)));
                     self.restore_scroll = Some(row.map_or(RefreshScroll::Start, RefreshScroll::ReportRow));
                     self.readback = view.reviewed.map(|row| {
                         let result = Readback::from_report(&row, report);
@@ -1097,6 +1132,135 @@ mod tests {
         b.finish_with_stamp(stamp(1, 4, true), &report);
         assert_eq!(b.take_refresh_scroll(), Some(RefreshScroll::Start));
         assert!(b.selection.is_none() && b.confirm(&report, 5).is_none());
+    }
+
+    #[test]
+    fn w53_cloud_refresh_keeps_same_key_after_metadata_change() {
+        use client::{Event, Link, State, state::Phase as SessionPhase};
+        let mut state = State::default();
+        state.phase = SessionPhase::LoggedIn;
+        state.link = Link::Online;
+        state.steam_id = 1;
+        state.account = "fixture".into();
+        state.launch_epoch = 2;
+        let now = Instant::now();
+        let dir = Path::new("/synthetic");
+        let mut browser = Browser::default();
+        let mut report = sample();
+        report.files = (0..600).map(|i| model::CloudFile {
+            raw: format!("prefix//存档/{i}/save.dat"),
+            name: format!("prefix/存档/{i}/save.dat"),
+            size: 100 + i,
+            time: 1000 + i,
+            size_reported: true,
+        }).collect();
+        report.cloud_files = report.files.len() as _;
+
+        browser.bind_current(&state, 10, dir, 1, true);
+        browser.request(now);
+        state.apply(&Event::CloudSyncing { app_id: 10 });
+        browser.started_scoped(&state, 10, now);
+        state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        browser.finished_scoped(&state, &report);
+        assert!(browser.listed_current(&state, &report));
+        browser.set_open(true);
+        browser.remember_visible_row(&report.files[427]);
+        let old_scope = browser.list_identity().unwrap();
+        let old_row_id = file_row_id(old_scope, &report.files[427]);
+        let origin_btn = old_row_id.with("delete");
+        assert!(browser.choose(&report, Selection {
+            names: vec![report.files[427].raw.clone()],
+            label: report.files[427].name.clone(),
+            frame: 1,
+        }, origin_btn));
+        browser.cancel_selection(1);
+
+        // Refresh after another device modifies size/time and reorders the long list.
+        browser.refresh(now);
+        assert!(!browser.open && browser.selection.is_none() && browser.take_refresh_scroll().is_none());
+        state.apply(&Event::CloudSyncing { app_id: 10 });
+        browser.started_scoped(&state, 10, now);
+        report.files[427].size += 512;
+        report.files[427].time += 3600;
+        report.files.rotate_left(300);
+        report.finished += 1;
+        state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        browser.finished_scoped(&state, &report);
+        browser.bind_current(&state, 10, dir, 2, true);
+        assert!(browser.open && browser.listed_current(&state, &report));
+        let new_scope = browser.list_identity().unwrap();
+        assert_ne!(new_scope, old_scope);
+        assert_ne!(file_row_id(new_scope, &report.files[127]), old_row_id);
+        assert_eq!(browser.take_refresh_scroll(), Some(RefreshScroll::ReportRow(127)));
+        assert_eq!(browser.take_refresh_scroll(), None);
+        assert!(!browser.take_return_focus(origin_btn, 2));
+        assert!(browser.selection.is_none() && !browser.submitted && browser.readback().is_none());
+        assert!(browser.confirm(&report, 3).is_none());
+
+        // Same display name on a different raw key must not hijack the anchor.
+        browser.remember_visible_row(&report.files[127]);
+        browser.refresh(now);
+        state.apply(&Event::CloudSyncing { app_id: 10 });
+        browser.started_scoped(&state, 10, now);
+        report.files[127].raw = report.files[127].name.clone();
+        report.finished += 1;
+        state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        browser.finished_scoped(&state, &report);
+        browser.bind_current(&state, 10, dir, 3, true);
+        assert!(browser.open && browser.listed_current(&state, &report));
+        assert_eq!(browser.take_refresh_scroll(), Some(RefreshScroll::Start));
+        assert_eq!(browser.take_refresh_scroll(), None);
+
+        // Duplicate or empty raw keys are rejected by the anchor helper.
+        let mut dup_report = sample();
+        dup_report.files[1].raw = dup_report.files[0].raw.clone();
+        assert!(RefreshAnchor::from_file(&dup_report.files[0]).unwrap().unique_index(&dup_report).is_none());
+        assert!(RefreshAnchor::from_file(&model::CloudFile::default()).is_none());
+
+        // Readback still requires exact old metadata, while the navigation anchor
+        // falls back to the unique matching raw row after metadata changes.
+        let reviewed_raw = report.files[0].raw.clone();
+        let reviewed_name = report.files[0].name.clone();
+        browser.remember_visible_row(&report.files[10]);
+        assert!(browser.choose(&report, Selection {
+            names: vec![reviewed_raw],
+            label: reviewed_name.clone(),
+            frame: 3,
+        }, egui::Id::new("reviewed-delete")));
+        browser.bind_current(&state, 10, dir, 4, true);
+        assert!(browser.confirm(&report, 4).is_some());
+        browser.refresh(now);
+        state.apply(&Event::CloudSyncing { app_id: 10 });
+        browser.started_scoped(&state, 10, now);
+        report.files[0].time += 99;
+        report.files[10].size += 77;
+        report.files.swap(0, 10);
+        report.finished += 1;
+        state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        browser.finished_scoped(&state, &report);
+        browser.bind_current(&state, 10, dir, 5, true);
+        assert!(browser.open && browser.listed_current(&state, &report));
+        assert_eq!(browser.readback(), Some((reviewed_name.as_str(), Readback::Unverified)));
+        assert_eq!(browser.take_refresh_scroll(), Some(RefreshScroll::ReportRow(0)));
+        assert!(browser.selection.is_none() && !browser.submitted);
+        assert!(browser.confirm(&report, 6).is_none());
+
+        // Late old-account/epoch receipts and cross-account or copy switches drop the anchor.
+        browser.remember_visible_row(&report.files[0]);
+        browser.refresh(now);
+        let stale_turn = state.cloud_readout_stamp(10).unwrap().turn + 1;
+        let mut wrong_owner = stamp(2, stale_turn, false);
+        wrong_owner.owner = 99;
+        browser.start_with_stamp(wrong_owner, now);
+        browser.finish_with_stamp(client::state::CloudReadoutStamp { finished: true, ..wrong_owner }, &report);
+        assert!(!browser.open && browser.take_refresh_scroll().is_none());
+        let old_account_stamp = stamp(2, stale_turn, true);
+        state.steam_id = 2;
+        state.launch_epoch = 3;
+        browser.bind_current(&state, 10, dir, 6, true);
+        browser.finish_with_stamp(old_account_stamp, &report);
+        assert!(!browser.open && browser.take_refresh_scroll().is_none());
+        assert!(!browser.listed_current(&state, &report));
     }
 
     #[test]
