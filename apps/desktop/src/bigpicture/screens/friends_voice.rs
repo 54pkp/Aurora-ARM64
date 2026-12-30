@@ -730,7 +730,7 @@ impl MicrophoneReadiness {
     }
 }
 
-fn call_device_change_pending(state: &State, scope: VoiceCallScope, input: bool) -> bool {
+pub(super) fn call_device_change_pending(state: &State, scope: VoiceCallScope, input: bool) -> bool {
     let readback = &state.voice_settings.readback;
     readback.session == Some(scope.session)
         && readback.device(input).pending.as_ref().is_some_and(|(ticket, _)| {
@@ -2869,7 +2869,7 @@ fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut P
 // exact call proof is missing, cleared or belongs to the previous room.
 // The verified route is actor-owned, not dependent on opening the device
 // picker or on the availability of an inventory row.
-fn activity_route_current(state: &State, scope: VoiceCallScope, input: bool) -> bool {
+pub(super) fn activity_route_current(state: &State, scope: VoiceCallScope, input: bool) -> bool {
     let settings = &state.voice_settings;
     let readback = &settings.readback;
     if call_scope(state) != Some(scope) || readback.session != Some(scope.session) {
@@ -2897,7 +2897,7 @@ pub(super) enum CallPlaybackReadout {
 }
 
 impl CallPlaybackReadout {
-    fn label(self) -> String {
+    pub(super) fn label(self) -> String {
         match self {
             Self::Off => t!("Sound off").into(),
             Self::ZeroGain => format!("{}: 0%", t!("Voice volume")),
@@ -3019,6 +3019,20 @@ fn voice_reader_label(state: &State, view: View, expected: VoiceCallScope,
     Some(result)
 }
 
+// One unambiguous local participant and an actor-verified capture route. A VU
+// sample, an open room or a recovered output is not microphone permission.
+pub(super) fn self_speaking(state: &State, scope: VoiceCallScope, call: &Call) -> bool {
+    let mut me = call.people.iter().filter(|p| p.steam_id == scope.session.account);
+    call.phase == CallPhase::InCall && call_scope(state) == Some(scope) && !call.muted
+        && me.next().is_some_and(|p| p.talking) && me.next().is_none()
+        && speaking_input(state, scope, call)
+}
+
+fn speaking_input(state: &State, scope: VoiceCallScope, call: &Call) -> bool {
+    call.mic_problem.is_none() && audible_gain(state.voice_settings.input_volume)
+        && activity_route_current(state, scope, true)
+}
+
 fn participant_label(state: &State, scope: VoiceCallScope, call: &Call,
     person: &model::voice::Participant) -> &'static str {
     if call.phase != CallPhase::InCall || call_scope(state) != Some(scope) {
@@ -3030,8 +3044,7 @@ fn participant_label(state: &State, scope: VoiceCallScope, call: &Call,
     if if own { call.muted } else { person.muted } { t!("Muted") }
     else if !own && person.no_mic { t!("Microphone unavailable") }
     else if person.talking
-        && if own { call.mic_problem.is_none() && audible_gain(state.voice_settings.input_volume)
-            && activity_route_current(state, scope, true) }
+        && if own { speaking_input(state, scope, call) }
         else { person.stream_revision != 0 && !call.deaf && call.speaker_problem.is_none()
             && !state.voice_settings.muted_for_me(person.steam_id)
             && audible_gain(state.voice_settings.output_volume)
