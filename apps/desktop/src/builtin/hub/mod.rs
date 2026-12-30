@@ -537,6 +537,14 @@ impl<'a> Io<'a> {
         (ui.clip_rect().contains_rect(response.rect) && !response.dragged()).then_some(picked)
     }
 
+    /// Passive text stop. The native host registers focus/scroll geometry;
+    /// no ReaderHit is retained, no ReaderChoice or command is offered.
+    fn reader_text_stop(&mut self, ui:&Ui, response:&egui::Response) {
+        if self.native() && !response.sense.senses_click(){
+            let _=self.hit(ui,response);
+        }
+    }
+
     fn activate(&mut self, ui: &Ui, response: egui::Response) -> bool {
         self.reader_hit = self.hit(ui, &response);
         self.reader_hit.is_some()
@@ -1041,15 +1049,34 @@ impl HubView {
         }
     }
 
-    fn reader_scroll_area(&mut self, ui: &Ui, view: &View, visit: Option<ReaderVisit>) -> egui::ScrollArea {
-        let salt = if let Some(selected) = &self.native_media {
+    fn reader_scroll_salt(&self, view:&View,native:bool)->String {
+        if let Some(selected) = &self.native_media {
             format!("hub-media-detail-{view:?}-{}-{:?}", selected.entry.id, selected.entry.kind)
+        } else if let Some(key)=forum::page_key(view) {
+            format!("hub-scroll-{view:?}-{}",self.pages.get(&key).copied().unwrap_or(1))
+        } else if native && let View::Guides(app)|View::Hub{app,tab:HubTab::Guides}=view {
+            let fallback=ListState::default();
+            let list=self.lists.get(&(*app,HubTab::Guides)).unwrap_or(&fallback);
+            // Hash the already-committed list choice in the local UI ID only.
+            // Never use a draft or label; no private text in the salt.
+            let identity=egui::Id::new((list.page,list.sort,list.days,&list.submitted,&list.tags,list.my_language));
+            format!("hub-scroll-{view:?}-{identity:?}")
+        } else if native && let View::Hub{app,tab:HubTab::All}=view {
+            format!("hub-scroll-{view:?}-{}-{}",self.media_page_number(*app,FileKind::Screenshots),
+                self.media_page_number(*app,FileKind::Art))
         } else {
-            match forum::page_key(view) {
-                Some(key) => format!("hub-scroll-{view:?}-{}", self.pages.get(&key).copied().unwrap_or(1)),
-                None => format!("hub-scroll-{view:?}"),
-            }
-        };
+            format!("hub-scroll-{view:?}")
+        }
+    }
+
+    /// Same body identity as the actual inner ScrollArea. No requests,
+    /// account data, or inferred topic from the display title.
+    pub(crate) fn reader_body_identity(&self)->Option<egui::Id>{
+        self.current().map(|view|egui::Id::new(self.reader_scroll_salt(view,true)))
+    }
+
+    fn reader_scroll_area(&mut self, ui: &Ui, view: &View, visit: Option<ReaderVisit>) -> egui::ScrollArea {
+        let salt=self.reader_scroll_salt(view,visit.is_some());
         if self.native_media.is_none()
             && ui.is_visible() && !ui.ctx().will_discard()
             && let (Some(visit), View::Item(id), Some(entry)) = (visit, view, self.native_guide.as_ref())
@@ -1488,6 +1515,38 @@ fn file_query(app: AppId, kind: FileKind, l: &ListState, per_page: u32, page: u3
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w52_hub_body_scope_tracks_exact_topic_page_not_title() {
+        let mut hub=HubView::default();
+        let one=View::Thread("https://steamcommunity.com/app/42/discussions/0/10/".into());
+        let two=View::Thread("https://steamcommunity.com/app/42/discussions/0/20/".into());
+        hub.open(one.clone(),true);
+        let first=hub.reader_body_identity().unwrap();
+        assert_eq!(first,egui::Id::new(hub.reader_scroll_salt(&one,true)));
+        hub.pages.insert(forum::page_key(&one).unwrap(),2);
+        let next=hub.reader_body_identity().unwrap();
+        assert_ne!(first,next);
+        hub.open(two.clone(),false);
+        assert_ne!(hub.reader_body_identity(),Some(first));
+        assert_ne!(hub.reader_body_identity(),Some(next));
+        hub.stack.pop();
+        assert_eq!(hub.current(),Some(&one));
+        assert_eq!(hub.reader_body_identity(),Some(next));
+        let guide=View::Guides(42);
+        hub.open(guide.clone(),true);
+        let default=hub.reader_body_identity();
+        hub.lists.entry((42,HubTab::Guides)).or_default();
+        assert_eq!(hub.reader_body_identity(),default);
+        hub.lists.get_mut(&(42,HubTab::Guides)).unwrap().page=2;
+        assert_ne!(hub.reader_body_identity(),default);
+        assert_eq!(hub.reader_scroll_salt(&guide,false),"hub-scroll-Guides(42)");
+        let all=View::Hub{app:42,tab:HubTab::All};
+        hub.open(all.clone(),true);
+        let before=hub.reader_body_identity();
+        hub.media_pages.insert((42,FileKind::Screenshots),2);
+        assert_ne!(hub.reader_body_identity(),before);
+    }
+
     #[test]
     fn w52_native_direct_retry_requires_witnessed_pointer_or_confirm() {
         use super::*;

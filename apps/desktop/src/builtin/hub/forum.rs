@@ -88,7 +88,12 @@ pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: 
             return;
         }
         Some(Ok(ReaderPage::Topics(p))) => p,
-        Some(Ok(_)) => return,
+        Some(Ok(_)) => {
+            if reader_error(io,ui,t,"This discussion isn't available.") {
+                hv.reader_page(io,app,target,true);
+            }
+            return;
+        },
     };
     let side = if io.overlay { 220.0 } else { 280.0 };
     columns(
@@ -141,6 +146,27 @@ pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: 
                 for f in &data.forums {
                     let target = subforum_target(forum, f);
                     let current = target.is_none();
+                    if io.native() {
+                    ui.push_id(("subforum-path",app,&f.path),|ui|{
+                        let width=ui.available_width();
+                        let label_width=(width-70.0).max(1.0);
+                        let name=ui.painter().layout(f.name.clone(),w::font_medium(13.0),
+                            if current {t.accent}else{t.text},label_width);
+                        let height=(name.size().y+10.0).max(30.0);
+                        let (r,resp)=ui.allocate_exact_size(vec2(width,height),Sense::click());
+                        if current||resp.hovered(){
+                            ui.painter().rect_filled(r,t.corner_small(),if current{t.accent.gamma_multiply(0.16)}else{t.surface_hover});
+                        }
+                        let label_rect=egui::Rect::from_min_size(egui::pos2(r.left()+8.0,r.top()),vec2(label_width,r.height()));
+                        ui.painter().with_clip_rect(label_rect).galley(
+                            egui::pos2(label_rect.left(),r.center().y-name.size().y/2.0),name,t.text);
+                        ui.painter().text(egui::pos2(r.right()-8.0,r.center().y),Align2::RIGHT_CENTER,
+                            super::files::group(f.threads),w::font(12.0),t.text_faint);
+                        if let Some(path)=target && io.activate(ui,resp.on_hover_cursor(egui::CursorIcon::PointingHand)){
+                            io.go(View::Forum{app,forum:path.to_owned()});
+                        }
+                    });
+                    }else{
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
                     if current || resp.hovered() {
                         ui.painter().rect_filled(r, t.corner_small(), if current { t.accent.gamma_multiply(0.16) } else { t.surface_hover });
@@ -150,6 +176,7 @@ pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: 
                     ui.painter().text(egui::pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, super::files::group(f.threads), w::font(12.0), t.text_faint);
                     if let Some(path) = target && io.activate(ui, resp.on_hover_cursor(egui::CursorIcon::PointingHand)) {
                         io.go(View::Forum { app, forum: path.to_owned() });
+                    }
                     }
                 }
             });
@@ -275,7 +302,12 @@ pub(super) fn thread(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, url:
             return;
         }
         Some(Ok(ReaderPage::Thread(t))) => t,
-        Some(Ok(_)) => return,
+        Some(Ok(_)) => {
+            if reader_error(io,ui,t,"This discussion isn't available.") {
+                hv.reader_page(io,app,target,true);
+            }
+            return;
+        },
     };
     ui.horizontal(|ui| {
         if data.locked {
@@ -313,6 +345,9 @@ pub(super) fn thread(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, url:
     });
     ui.add_space(6.0);
     let first = u64::from(page - 1) * u64::from(data.page_size.max(1));
+    if data.posts.is_empty() && data.total>0 && page<=pages {
+        ui.label(w::text(i18n::tr_dyn("No comments are visible on this page."),13.0,t.text_dim));
+    }
     for (i, p) in data.posts.iter().enumerate() {
         post(hv, ui, t, io, p, Some(first + i as u64 + 1), false);
         ui.add_space(8.0);
@@ -343,6 +378,22 @@ fn pager_compact(io: &mut Io, ui: &mut Ui, t: &Theme, page: u32, pages: u32) -> 
     to
 }
 
+/// Partition the real body into viewport-sized reading destinations. A
+/// passive stop can be clipped; the host scrolls it into view without A.
+fn reading_segments(rect:egui::Rect,viewport:f32)->impl Iterator<Item=egui::Rect>{
+    let valid=rect.is_finite()&&rect.is_positive()&&viewport.is_finite()&&viewport>0.0;
+    let step=if valid{(viewport*0.45).max(24.0).min(viewport)}else{1.0};
+    let mut y=rect.top();
+    std::iter::from_fn(move||{
+        if !valid||y>=rect.bottom(){return None;}
+        let bottom=(y+step).min(rect.bottom());
+        if bottom<=y{return None;}
+        let segment=egui::Rect::from_min_max(egui::pos2(rect.left(),y),egui::pos2(rect.right(),bottom));
+        y=bottom;
+        Some(segment)
+    })
+}
+
 /// One post: author, time, number and the text.
 fn post(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, p: &hub::Post, number: Option<u64>, op: bool) {
     let fill = if op { t.surface } else { t.surface.gamma_multiply(0.6) };
@@ -367,7 +418,18 @@ fn post(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, p: &hub::Post, nu
         });
         ui.add_space(6.0);
         let doc = super::reader_doc(io, &p.html);
-        if let Some(click) = rich::show(ui, t, &doc, 14.0) {
+        if io.native() {
+            let painted=ui.scope(|ui|rich::show(ui,t,&doc,14.0));
+            // Native links remain inert as before. Only actual measured text
+            // layout supplies a passive reading stop, never a fake action.
+            let rect=painted.response.rect;
+            let viewport=ui.clip_rect().height();
+            let scope=ui.make_persistent_id(("forum-reply-read",p.id,number,op));
+            for (part,segment) in reading_segments(rect,viewport).enumerate(){
+                let response=ui.interact(segment,scope.with(part),Sense::hover());
+                io.reader_text_stop(ui,&response);
+            }
+        }else if let Some(click) = rich::show(ui, t, &doc, 14.0) {
             hv.follow(io, click);
         }
     });
@@ -378,6 +440,19 @@ mod tests {
     use super::*;
 
     const TOPIC: &str = "https://steamcommunity.com/app/42/discussions/0/123/";
+
+    #[test]
+    fn w52_native_discussion_long_reply_read_stops_cover_actual_body_without_action() {
+        for (height,viewport) in [(2000.0,710.0),(990.0,330.0),(50.0,180.0)]{
+            let rect=egui::Rect::from_min_size(egui::pos2(30.0,45.0),vec2(280.0,height));
+            let stops=reading_segments(rect,viewport).collect::<Vec<_>>();
+            assert_eq!(stops.first().unwrap().top(),rect.top());
+            assert_eq!(stops.last().unwrap().bottom(),rect.bottom());
+            assert!(stops.iter().all(|r|rect.contains_rect(*r)&&r.height()<=viewport));
+            assert!(stops.windows(2).all(|r|r[0].bottom()==r[1].top()));
+        }
+        assert_eq!(reading_segments(egui::Rect::NOTHING,300.0).count(),0);
+    }
 
     #[test]
     fn escaped_chinese_thread_breadcrumb_preserves_label_and_parent_route() {

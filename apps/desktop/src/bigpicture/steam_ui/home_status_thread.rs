@@ -68,8 +68,32 @@ pub(in crate::bigpicture) fn draw_scoped(
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::bigpicture) fn draw_scoped_with_prefix(
-    bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, scope: Id, revision: u64,
+    bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, scope: Id, revision: u64,
     stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool,
+    prefix: impl FnOnce(&mut BigPicture, &Ui, &Frame, f32, f32, f32, Rect) -> f32,
+    activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
+) -> (f32, Option<Action>) {
+    draw_with_prefix(bp,ui,f,top,scope,revision,stage,rows,has_next,active,false,prefix,activate)
+}
+
+/// Stable *focus* only for Home's exact thread visit. Action admission
+/// continues to be witnessed independently against revision and geometry.
+pub(in crate::bigpicture) fn home_history_anchor(scope:Id)->Id {scope.with("home-reader-history-anchor")}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::bigpicture) fn draw_home_scoped_with_prefix(
+    bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, scope: Id, revision: u64,
+    stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool,
+    prefix: impl FnOnce(&mut BigPicture, &Ui, &Frame, f32, f32, f32, Rect) -> f32,
+    activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
+) -> (f32, Option<Action>) {
+    draw_with_prefix(bp,ui,f,top,scope,revision,stage,rows,has_next,active,true,prefix,activate)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_with_prefix(
+    bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, scope: Id, revision: u64,
+    stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool, home_anchor:bool,
     prefix: impl FnOnce(&mut BigPicture, &Ui, &Frame, f32, f32, f32, Rect) -> f32,
     mut activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
 ) -> (f32, Option<Action>) {
@@ -105,14 +129,26 @@ pub(in crate::bigpicture) fn draw_scoped_with_prefix(
         p.hline(left..=left + width, y, egui::Stroke::new(1.0, Color32::from_white_alpha(36)));
         y += 14.0 * s;
     }
-    if let Some(notice) = stage.notice() {
-        y = paint::wrapped(&p, pos2(left, y), &notice, w::font(20.0 * s), f.t.text_dim,
-            width, usize::MAX).bottom() + 10.0 * s;
-    }
     let control = if stage.retryable() { Some((Action::Retry, t!("Retry").into())) }
         else if has_next && matches!(stage, Stage::Ready | Stage::Filtered) {
             Some((Action::Older, i18n::tr_dyn("Load older comments")))
         } else { None };
+    if let Some(notice) = stage.notice() {
+        let notice_rect=paint::wrapped(&p,pos2(left,y),&notice,w::font(20.0*s),f.t.text_dim,
+            width,usize::MAX);
+        y=notice_rect.bottom()+10.0*s;
+        if home_anchor && control.is_none() && notice_rect.is_positive() {
+            // Keep the actual pending/terminal notice as a passive focus
+            // destination where the prior Load Older/Retry control lived.
+            // It has no click/confirm path; retire its old gesture witness.
+            let id=home_history_anchor(scope);
+            let rect=Rect::from_min_max(notice_rect.min,pos2(left+width,notice_rect.bottom()));
+            if bp.focus.current==Some(id){bp.focus.take_press();}
+            let hit=bp.focus.item(ui,id,rect,Rect::NOTHING,Place::Page);
+            if hit.focused {bp.focus.hide_ring();}
+            let _=activate(bp,ui,id,rect,bounds,&hit,false,false);
+        }
+    }
     let mut output = None;
     if let Some((action, label)) = control {
         let mut job = egui::text::LayoutJob::simple(label, w::font(19.0 * s), Color32::WHITE,
@@ -121,7 +157,8 @@ pub(in crate::bigpicture) fn draw_scoped_with_prefix(
         let galley = p.layout_job(job);
         let height = (48.0 * s).max(galley.size().y + 16.0 * s);
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, height));
-        let id = scope.with(("thread-button", stage as u8, revision));
+        let id = if home_anchor {home_history_anchor(scope)}
+            else{scope.with(("thread-button", stage as u8, revision))};
         let controller = bp.recording_fresh_a && bp.focus.controller_press_on(id)
             && bp.focus.last_dir.is_none() && !bp.focus.moved;
         let hit = bp.focus.item(ui, id, rect, if active { bounds } else { Rect::NOTHING }, Place::Page);
