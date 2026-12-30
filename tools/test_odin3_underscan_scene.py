@@ -1,8 +1,9 @@
 """Offline exact patch-order and geometry contract for experimental underscan.
 
 No compositor, device, compiler, network, or temporary extraction is needed.
-The Fraction geometry oracle is independent of C execution: actual wlroots
-build/presentation and compositor input/receipt integration remain separate.
+The Fraction geometry oracle is independent of C execution. The explicit
+manual CI path also links the real private wlroots library for a pure native
+helper test; actual presentation and input/receipt integration remain separate.
 """
 import hashlib
 import math
@@ -29,7 +30,7 @@ def require(test, reason):
 
 
 def require_underscan_workflow_isolated(workflow):
-    """Admission is now an explicit compile-only dispatch, never the normal lane."""
+    """Admission is explicit manual dispatch only, never the normal lane."""
     trigger = (
         "  workflow_dispatch:\n"
         "    inputs:\n"
@@ -75,6 +76,47 @@ def require_underscan_workflow_isolated(workflow):
                 "experimental validation must remain dispatch-only: " + text)
     require("exit 0" in finish.group(1) and "INPUT_NOT_INTEGRATED" in finish.group(1),
             "no experimental Sway install/packaging or claim of integrated input")
+    native = finish.group(1)
+    # The compile/link and actual execution belong to the same manual-only
+    # private build, after its scanner/Meson proof and before experimental exit.
+    # Bind pipefail to this primary build; the independent ordinary
+    # variant also enables pipefail but cannot prove this pipeline's exit.
+    primary = workflow[:finish.end()]
+    require("          set -euo pipefail\n" in primary[:wlr.start()] and
+            not re.search(r"(?m)^\s*set\s+\+(?:e|o\s+pipefail)(?:\s|$)", primary),
+            "native test pipeline must propagate an actual failing executable")
+    native_steps = (
+        'test "$(pkg-config --variable=prefix wlroots-0.20)" = "$prefix"',
+        'test "$(pkg-config --variable=libdir wlroots-0.20)" = "$prefix/lib64"',
+        'native_test="$PWD/test-underscan-native"',
+        'cc -std=gnu11 -Wall -Wextra -Werror -O2 -fno-fast-math -Wl,-z,now',
+        '$(pkg-config --cflags wlroots-0.20 wayland-server) tools/test-odin3-underscan.c',
+        '-o "$native_test" "$prefix/lib64/libwlroots-0.20.so" -lm',
+        'test -x "$native_test"',
+        'readelf -h "$native_test" | grep -E',
+        "readelf -d \"$native_test\" | grep -F 'Shared library: [libwlroots-0.20.so]'",
+        'readelf --dyn-syms --wide "$native_test" > underscan-native-symbols.log',
+        'for symbol in wlr_scene_underscan_validate wlr_scene_underscan_forward wlr_scene_underscan_inverse wlr_box_transform wlr_fbox_transform wlr_output_transform_invert; do',
+        'grep -E " UND[[:space:]]+${symbol}(@[^[:space:]]+)?([[:space:]]+[(][0-9]+[)])?[[:space:]]*$" underscan-native-symbols.log',
+        'LD_LIBRARY_PATH="$prefix/lib64" ldd "$native_test" > underscan-native-dependencies.log',
+        'grep -F "libwlroots-0.20.so => $prefix/lib64/libwlroots-0.20.so " underscan-native-dependencies.log',
+        "if grep 'not found' underscan-native-dependencies.log; then exit 1; fi",
+        'sha256sum tools/test-odin3-underscan.c "$native_test" "$prefix/lib64/libwlroots-0.20.so"',
+        'LD_LIBRARY_PATH="$prefix/lib64" "$native_test" | tee underscan-native-result.log',
+        "grep -Ex '^UNDERSCAN_NATIVE_C_PASS checks=[1-9][0-9]*$' underscan-native-result.log",
+        'compositor/device runtime NOT_RUN',
+    )
+    # The prefix check already exists before Sway on the ordinary path.
+    # All the new native-only tokens (other than this reused prefix check)
+    # must stay inside the final experimental guard.
+    for i, text in enumerate(native_steps):
+        require(native.count(text) == 1 and (i == 0 or text not in outside),
+                "native test must be explicit private compile/run/link proof: " + text)
+    require([native.index(text) for text in native_steps] ==
+            sorted(native.index(text) for text in native_steps),
+            "private compile/load/actual runtime evidence order")
+    require(native.index(native_steps[-1]) < native.index("exit 0"),
+            "native test must finish before experimental exit")
     upload = "      - uses: actions/upload-artifact@v7\n"
     require(workflow.count(upload) == 2 and workflow.count(upload + "        if: " + skip + "\n") == 2,
             "all artifact uploads must explicitly exclude the experiment")
@@ -279,11 +321,43 @@ class UnderscanPatchTests(unittest.TestCase):
              "      - uses: actions/upload-artifact@v7\n        # if:"),
             ("            exit 0\n          fi\n          meson install -C sway-build",
              "          fi\n          meson install -C sway-build"),
+            ('LD_LIBRARY_PATH="$prefix/lib64" "$native_test" | tee underscan-native-result.log',
+             'echo "UNDERSCAN_NATIVE_C_PASS checks=1" | tee underscan-native-result.log'),
+            ('-o "$native_test" "$prefix/lib64/libwlroots-0.20.so" -lm',
+             '-o "$native_test" -lwlroots-0.20 -lm'),
+            ('grep -F "libwlroots-0.20.so => $prefix/lib64/libwlroots-0.20.so " underscan-native-dependencies.log',
+             'true # unchecked private native dependency'),
+            ("          set -euo pipefail\n", "          set -eu\n"),
+            ('grep -E " UND[[:space:]]+${symbol}(@[^[:space:]]+)?([[:space:]]+[(][0-9]+[)])?[[:space:]]*$" underscan-native-symbols.log',
+             'grep -F "$symbol" underscan-native-symbols.log'),
         ):
             mutated=workflow.replace(old,new,1)
             self.assertNotEqual(mutated,workflow)
-            with self.assertRaises(ValueError):
+            with self.subTest(mutation=old),self.assertRaises(ValueError):
                 require_underscan_workflow_isolated(mutated)
+        # A valid native invocation copied outside the guard is still a failure.
+        escaped = workflow + '\n          LD_LIBRARY_PATH="$prefix/lib64" "$native_test" | tee underscan-native-result.log\n'
+        with self.assertRaises(ValueError):
+            require_underscan_workflow_isolated(escaped)
+
+    def test_native_c_uses_exported_helper_symbols_and_no_compositor(self):
+        c = (ROOT / "tools/test-odin3-underscan.c").read_text(encoding="utf-8")
+        self.assertIn("#include <wlr/types/wlr_scene.h>", c)
+        for symbol in ("wlr_scene_underscan_validate", "wlr_scene_underscan_forward",
+                       "wlr_scene_underscan_inverse", "wlr_box_transform",
+                       "wlr_fbox_transform", "wlr_output_transform_invert"):
+            self.assertRegex(c, r"\b" + symbol + r"\s*\(")
+            self.assertNotRegex(c, r"(?m)^\s*(?:static\s+)?(?:inline\s+)?(?:bool|void)\s+" + symbol + r"\s*\(")
+            self.assertNotRegex(c, r"(?m)^\s*#\s*define\s+" + symbol + r"\b")
+        for probe in ("nextafter", "NAN", "INFINITY", "INT_MAX / 4",
+                      "WL_OUTPUT_TRANSFORM_90", "WL_OUTPUT_TRANSFORM_180",
+                      "WL_OUTPUT_TRANSFORM_270", "scale_and_rotation",
+                      "invalid_inputs", "expect_rejected", "roundtrip_and_edges"):
+            self.assertIn(probe, c)
+        self.assertIn('printf("UNDERSCAN_NATIVE_C_PASS checks=%u\\n", checks)', c)
+        for forbidden in ("wl_display_create", "wlr_backend_autocreate", "wlr_output_commit_state",
+                          "wlr_scene_create", "wlr_seat_create"):
+            self.assertNotIn(forbidden, c)
 
     def test_wrong_order_and_wrong_context_rejected(self):
         for bad in (("underscan","rotation","game-capture"),
