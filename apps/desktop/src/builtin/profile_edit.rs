@@ -54,6 +54,7 @@ pub(super) struct EditState {
     /// Waiting for a fresh `ProfileEdit` after saving so stale state isn't re-cloned.
     reloading: bool,
     batch: SaveBatch,
+    general: GeneralFlight,
     privacy: PrivacyFlight,
     /// Location lists asked for.
     asked_locations: std::collections::HashSet<(Option<String>, Option<String>)>,
@@ -306,6 +307,163 @@ pub(crate) struct SaveBatch {
     failed: bool,
 }
 
+use client::profile_edit::{GeneralOutcome, GeneralTicket, GeneralValues};
+
+#[derive(Default)]
+pub(crate) struct GeneralFlight {
+    pending: Option<GeneralPending>,
+    lease: Option<Lease>,
+    // A completed read can arrive before this editor opens its draft.
+    seed: Option<(GeneralTicket, GeneralValues)>,
+}
+
+struct GeneralPending {
+    write: GeneralTicket,
+    snapshot: GeneralValues,
+    acknowledged: Option<bool>,
+    read: Option<GeneralTicket>,
+    disconnected: bool,
+}
+
+fn general_ticket(scope: (model::SteamId, u64)) -> Option<GeneralTicket> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let serial = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
+    Some(GeneralTicket { owner: scope.0, epoch: scope.1, serial })
+}
+
+fn same_scope(ticket: GeneralTicket, scope: Option<(model::SteamId, u64)>) -> bool {
+    scope == Some((ticket.owner, ticket.epoch)) && ticket.serial != 0
+}
+
+impl GeneralFlight {
+    pub(crate) fn active(&self) -> bool { self.pending.is_some() }
+
+    pub(crate) fn admitted_base(state: &client::State, base: Option<&ProfileEdit>) -> bool {
+        state.account == "demo" || (state.phase == client::state::Phase::LoggedIn
+            && base.is_some_and(|e| profile_edit_matches_scope(e,privacy_scope(state))))
+    }
+
+    pub(crate) fn shared_busy(state: &client::State) -> bool {
+        state.profile_write.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn begin(&mut self, state: &client::State, draft: &ProfileEdit) -> Option<Command> {
+        if self.active() || draft.persona_name.trim().is_empty() { return None; }
+        let write = general_ticket(privacy_scope(state)?)?;
+        self.lease = Some(Lease::acquire(state)?);
+        let snapshot = GeneralValues::read(draft);
+        self.pending = Some(GeneralPending { write, snapshot: snapshot.clone(), acknowledged: None, read: None, disconnected: false });
+        Some(Command::SaveGeneralProfile { ticket: write, values: snapshot })
+    }
+
+    pub(crate) fn bind(&mut self, scope: Option<(model::SteamId, u64)>) {
+        if self.seed.as_ref().is_some_and(|(ticket,_)| !same_scope(*ticket,scope)) { self.seed = None; }
+        let Some(p) = self.pending.as_mut() else { return; };
+        let Some(scope) = scope else {
+            p.disconnected = true; p.read = None; return;
+        };
+        if scope.0 != p.write.owner { *self = Self::default(); return; }
+        if !same_scope(p.write, Some(scope)) || p.disconnected {
+            if self.lease.is_none() { *self = Self::default(); return; }
+            // Only a fresh GET on the replacement transport is possible.
+            // Keep this draft but never call it an ACK of the old write.
+            let Some(anchor) = general_ticket(scope) else { return; };
+            p.write = anchor; p.read = None; p.disconnected = false;
+            p.acknowledged = Some(false);
+        }
+    }
+
+    pub(crate) fn retry_label(&self) -> &'static str {
+        if self.pending.as_ref().is_some_and(|p|p.acknowledged == Some(true)) { t!("Couldn't load your profile settings") }
+        else { t!("Could not confirm the write. Check the saved value before trying again.") }
+    }
+
+    pub(crate) fn retryable(&self, scope: Option<(model::SteamId, u64)>) -> bool {
+        self.lease.is_some() && self.pending.as_ref().is_some_and(|p| !p.disconnected &&
+            same_scope(p.write, scope) && p.acknowledged.is_some() && p.read.is_none())
+    }
+
+    pub(crate) fn read(&mut self, scope: Option<(model::SteamId, u64)>) -> Option<Command> {
+        if !self.retryable(scope) { return None; }
+        let attempt = general_ticket(scope?)?;
+        let p = self.pending.as_mut()?;
+        p.read = Some(attempt);
+        Some(Command::ReadGeneralProfile { write: p.write, attempt })
+    }
+
+    // The other editor listens to the same receipt but does not send a read,
+    // acquire a lease, or mark its independent local edits as submitted.
+    pub(crate) fn saved(&mut self, ticket: GeneralTicket, values: &GeneralValues, outcome: &GeneralOutcome,
+        scope: Option<(model::SteamId, u64)>, send: impl FnOnce(Command)) -> Option<&'static str> {
+        if !same_scope(ticket, scope) { return None; }
+        let owner = self.lease.is_some();
+        if owner && !self.pending.as_ref().is_some_and(|p| p.write == ticket && p.snapshot == *values
+            && !p.disconnected && p.acknowledged.is_none()) { return None; }
+        if matches!(outcome, GeneralOutcome::Rejected(_)) {
+            if owner { *self = Self::default(); return Some("Steam rejected these changes."); }
+            return None;
+        }
+        let ack = matches!(outcome, GeneralOutcome::Accepted);
+        if !owner {
+            self.pending = Some(GeneralPending { write: ticket, snapshot: values.clone(), acknowledged: Some(ack), read: None, disconnected: false });
+            return None;
+        }
+        self.pending.as_mut()?.acknowledged = Some(ack);
+        if let Some(cmd) = self.read(scope) { send(cmd); }
+        Some(if ack { "Changes submitted. Checking the saved profile." }
+            else { "Could not confirm the write. Check the saved value before trying again." })
+    }
+
+    pub(crate) fn finish(&mut self, write: GeneralTicket, attempt: GeneralTicket, result: &Result<GeneralValues,String>,
+        scope: Option<(model::SteamId, u64)>, base: &mut Option<ProfileEdit>, draft: &mut Option<ProfileEdit>) -> Option<&'static str> {
+        let owner = self.lease.is_some();
+        let p = self.pending.as_mut()?;
+        if !same_scope(write, scope) || !same_scope(attempt, scope) || write == attempt || p.write != write
+            || p.disconnected || p.acknowledged.is_none() || (owner && p.read != Some(attempt)) { return None; }
+        let Ok(fresh) = result else {
+            p.read = None;
+            return owner.then_some("Could not read back the saved profile. Retry only refreshes the profile.");
+        };
+        let ack = p.acknowledged == Some(true);
+        if let (Some(b), Some(d)) = (base.as_mut(), draft.as_mut()) {
+            let old = GeneralValues::read(b);
+            let mut local = GeneralValues::read(d);
+            macro_rules! merge { ($field:ident) => {
+                if (ack && local.$field == p.snapshot.$field) || ((!owner || !ack) && local.$field == old.$field) {
+                    local.$field.clone_from(&fresh.$field);
+                }
+            }; }
+            merge!(name); merge!(real); merge!(url); merge!(summary); merge!(hide); merge!(location);
+            local.apply(d);
+            fresh.apply(b);
+        }
+        *self = Self::default();
+        if draft.is_none() { self.seed = Some((write, fresh.clone())); }
+        owner.then_some(if ack { "Profile changes verified." } else { "Profile refreshed. Review your changes before saving." })
+    }
+
+    pub(crate) fn seed(&mut self, scope: Option<(model::SteamId,u64)>, base: &mut Option<ProfileEdit>, draft: &mut Option<ProfileEdit>, cached: &ProfileEdit) {
+        refresh_draft(base,draft,cached);
+        if let Some((ticket, fresh)) = self.seed.take() && same_scope(ticket, scope) {
+            if let Some(b) = base { fresh.apply(b); }
+            if let Some(d) = draft { fresh.apply(d); }
+        }
+    }
+
+    // Generic fetches, including an already queued initial read, cannot
+    // alter the comparison boundary or satisfy this post-write read.
+    pub(crate) fn refresh(&self, base: &mut Option<ProfileEdit>, draft: &mut Option<ProfileEdit>, fresh: &ProfileEdit) {
+        let before = self.active().then(|| base.as_ref().zip(draft.as_ref())
+            .map(|(b,d)| (GeneralValues::read(b), GeneralValues::read(d)))).flatten();
+        refresh_draft(base, draft, fresh);
+        if let Some((b,d)) = before {
+            if let Some(dest) = base { b.apply(dest); }
+            if let Some(dest) = draft { d.apply(dest); }
+        }
+    }
+}
+
 pub(crate) struct Lease(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl Lease {
@@ -505,7 +663,7 @@ impl Profile {
         }
         if self.edit.draft.is_none() && !self.edit.reloading {
             if let Some(Ok(e)) = &ctx.state.profile_edit {
-                refresh_draft(&mut self.edit.base, &mut self.edit.draft, e);
+                self.edit.general.seed(privacy_scope(ctx.state), &mut self.edit.base, &mut self.edit.draft, e);
                 // The cache can seed ordinary profile fields but cannot unlock
                 // the editor or populate privacy across editor sessions.
                 if let Some(d) = &mut self.edit.draft { d.privacy = ProfilePrivacy::default(); }
@@ -622,7 +780,14 @@ impl Profile {
     }
 
     fn edit_general(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        let saving = self.edit.saving();
+        let scope = privacy_scope(ctx.state);
+        self.edit.general.bind(scope);
+        let saving = self.edit.saving() || self.edit.general.active() || GeneralFlight::shared_busy(ctx.state);
+        if self.edit.general.retryable(scope) {
+            ui.label(w::text(self.edit.general.retry_label(), 13.0, t.text_dim));
+            if w::button(ui, t, Some(icons::REFRESH), t!("Retry"), w::Kind::Secondary, w::Size::Md).clicked()
+                && let Some(read) = self.edit.general.read(scope) { ctx.send(read); }
+        }
         let Some(d) = self.edit.draft.as_mut() else { return };
         section_title(ui, t, t!("About"), t!("Set your profile name and details. Providing additional information like your real name can help friends find you on the Steam Community."));
         let field = |ui: &mut Ui, label: &str, note: &str, value: &mut String, hint: &str| {
@@ -714,13 +879,18 @@ impl Profile {
             (&orig.persona_name, &orig.real_name, &orig.custom_url, &orig.country, &orig.state, &orig.city, &orig.summary, orig.hide_awards)
                 != (&d.persona_name, &d.real_name, &d.custom_url, &d.country, &d.state, &d.city, &d.summary, d.hide_awards)
         });
-        let (save, cancel) = save_bar(ui, t, changed, saving, !d.persona_name.trim().is_empty());
+        let valid = !d.persona_name.trim().is_empty() && GeneralFlight::admitted_base(ctx.state, orig.as_ref());
+        let (save, cancel) = save_bar(ui, t, changed, saving, valid);
         if cancel {
             if let Some(base) = orig { cancel_general(d, &base); }
             self.edit_epoch = self.edit_epoch.wrapping_add(1);
         } else if save {
-            let cmd = Command::SaveProfileInfo(Box::new(d.clone()));
-            self.send_saves(ctx, vec![cmd], vec![]);
+            if ctx.state.account == "demo" {
+                let cmd = Command::SaveProfileInfo(Box::new(d.clone()));
+                self.send_saves(ctx, vec![cmd], vec![]);
+            } else if let Some(cmd) = self.edit.general.begin(ctx.state, d) {
+                ctx.send(cmd);
+            }
         }
     }
 
@@ -1150,6 +1320,7 @@ impl Profile {
     }
 
     fn bind_privacy(&mut self, ctx: &mut Ctx) {
+        self.edit.general.bind(privacy_scope(ctx.state));
         let pending = self.edit.privacy.write_pending();
         if self.edit.privacy.bind(privacy_scope(ctx.state)) {
             self.edit.asked = false;
@@ -1183,6 +1354,27 @@ impl Profile {
                 ctx.toast(t!("Could not confirm the write. Check the saved value before trying again."));
             }
         }
+        let scope = privacy_scope(ctx.state);
+        match event {
+            client::Event::GeneralProfileSaved { ticket, values, outcome } => {
+                if let Some(message) = self.edit.general.saved(*ticket, values, outcome, scope, |c| ctx.send(c)) {
+                    ctx.toast(i18n::tr(message));
+                }
+                return;
+            }
+            client::Event::GeneralProfileRead { write, attempt, result } => {
+                if let Some(message) = self.edit.general.finish(*write, *attempt, result, scope,
+                    &mut self.edit.base, &mut self.edit.draft) {
+                    ctx.toast(i18n::tr(message));
+                    if result.is_ok() {
+                        ctx.send(Command::LoadProfile { steam_id: write.owner });
+                        self.requested.remove(&write.owner);
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
         if let client::Event::ProfileEdit(res) = event {
             if self.edit.asked && self.edit.privacy.accepts_profile_edit(res) {
                 self.edit.reloading = false;
@@ -1190,7 +1382,7 @@ impl Profile {
                 let saving = matches!(self.edit.privacy.phase, PrivacyPhase::Saving(..));
                 let observed = res.as_ref().ok().and_then(|edit| observed_privacy(edit, self.edit.privacy.scope));
                 if let Ok(e) = res {
-                    refresh_draft(&mut self.edit.base, &mut self.edit.draft, e);
+                    self.edit.general.refresh(&mut self.edit.base, &mut self.edit.draft, e);
                     if saving || observed.is_none() {
                         let privacy = previous.unwrap_or_default();
                         if let Some(d) = &mut self.edit.draft { d.privacy = privacy; }
@@ -1667,6 +1859,151 @@ fn swatch(ui: &mut Ui, t: &Theme, name: &str, s: SteamTheme, on: bool, width: f3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn general_fixture() -> (client::State, ProfileEdit) {
+        let mut state=client::State::default();
+        for ev in [client::Event::LoggedIn{steam_id:17, account:"fixture".into()},
+            client::Event::LaunchEpoch{owner:17,epoch:4},client::Event::Link(client::Link::Online)] { state.apply(&ev); }
+        (state, ProfileEdit { persona_name:"Original".into(), summary:"unchanged".into(), ..Default::default() })
+    }
+
+    #[test]
+    fn profile_general_ack_read_failure_retry_never_reposts() {
+        let (state,old)=general_fixture();
+        let scope=privacy_scope(&state);
+        let mut writer=GeneralFlight::default();
+        let mut other=GeneralFlight::default();
+        let mut draft=Some(ProfileEdit{ persona_name:"  Example  ".into(), ..old.clone() }); let mut base=Some(old.clone());
+        let mut commands=Vec::new();
+        commands.push(writer.begin(&state,draft.as_ref().unwrap()).unwrap());
+        let Command::SaveGeneralProfile{ticket,values}= &commands[0] else {panic!("wrong first command")};
+        let (ticket,values)=(*ticket,values.clone());
+        assert!(other.begin(&state,&old).is_none());
+        assert!(writer.saved(ticket,&values,&GeneralOutcome::Accepted,scope,|c|commands.push(c)).is_some());
+        other.saved(ticket,&values,&GeneralOutcome::Accepted,scope,|_|panic!("follower must not read"));
+        let Command::ReadGeneralProfile{attempt,..}=commands[1] else {panic!("missing read")};
+        writer.refresh(&mut base,&mut draft,&old);
+        assert!(writer.active() && GeneralFlight::shared_busy(&state));
+        let err=Err("fixture read failed".to_owned());
+        assert!(writer.finish(ticket,attempt,&err,scope,&mut base,&mut draft).is_some());
+        assert!(writer.retryable(scope) && !other.retryable(scope));
+        assert!(writer.begin(&state,draft.as_ref().unwrap()).is_none());
+        commands.push(writer.read(scope).unwrap());
+        let Command::ReadGeneralProfile{attempt:retry,..}=commands[2] else {panic!("Retry must be read only")};
+        assert_ne!(attempt,retry); assert!(writer.read(scope).is_none());
+        let mut fresh=values.clone(); fresh.name="Example".into();
+        assert!(writer.finish(ticket,attempt,&Ok(fresh.clone()),scope,&mut base,&mut draft).is_none());
+        assert!(writer.active());
+        assert!(writer.finish(ticket,retry,&Ok(fresh),scope,&mut base,&mut draft).is_some());
+        assert!(!writer.active() && !GeneralFlight::shared_busy(&state));
+        assert_eq!(base,draft);
+        assert_eq!(commands.iter().filter(|c| matches!(c,Command::SaveGeneralProfile{..})).count(),1);
+        assert_eq!(commands.iter().filter(|c| matches!(c,Command::ReadGeneralProfile{..})).count(),2);
+    }
+
+    #[test]
+    fn profile_general_normalized_readback_keeps_only_new_delta() {
+        let (state,old)=general_fixture(); let scope=privacy_scope(&state);
+        let mut w=GeneralFlight::default(); let mut follower=GeneralFlight::default();
+        let mut base=Some(old.clone()); let mut follower_base=base.clone();
+        let submitted=ProfileEdit{persona_name:"  New  ".into(),summary:"submitted".into(),..old.clone()};
+        let Command::SaveGeneralProfile{ticket,values}=w.begin(&state,&submitted).unwrap() else {unreachable!()};
+        let mut cmd=None; w.saved(ticket,&values,&GeneralOutcome::Accepted,scope,|c|cmd=Some(c));
+        follower.saved(ticket,&values,&GeneralOutcome::Accepted,scope,|_|panic!());
+        let Command::ReadGeneralProfile{attempt,..}=cmd.unwrap() else {unreachable!()};
+        let mut cur=Some(ProfileEdit{summary:old.summary.clone(),theme:"independent theme".into(),..submitted});
+        let mut separate=Some(ProfileEdit{summary:"other editor draft".into(),theme:"other theme".into(),..old});
+        let mut fresh=values.clone();fresh.name="New".into();fresh.summary="canonical".into();
+        w.finish(ticket,attempt,&Ok(fresh.clone()),scope,&mut base,&mut cur);
+        follower.finish(ticket,attempt,&Ok(fresh),scope,&mut follower_base,&mut separate);
+        let d=cur.as_mut().unwrap();
+        assert_eq!((&*d.persona_name,&*d.summary,&*d.theme),("New","unchanged","independent theme"));
+        let other=separate.unwrap();
+        assert_eq!((&*other.persona_name,&*other.summary,&*other.theme),("New","other editor draft","other theme"));
+        cancel_general(d,base.as_ref().unwrap());
+        assert_eq!((&*d.summary,&*d.theme),("canonical","independent theme"));
+    }
+
+    #[test]
+    fn profile_general_rejected_vs_unknown_and_stale_epoch() {
+        let (mut state,old)=general_fixture();let mut w=GeneralFlight::default();
+        let scope=privacy_scope(&state);
+        let Command::SaveGeneralProfile{ticket,values}=w.begin(&state,&old).unwrap() else {unreachable!()};
+        w.saved(ticket,&values,&GeneralOutcome::Rejected("fixture denial".into()),scope,|_|panic!("no read or repeat on explicit rejection"));
+        assert!(!w.active());
+        let Command::SaveGeneralProfile{ticket,values}=w.begin(&state,&old).unwrap() else {unreachable!()};
+        let mut read=None;
+        assert!(w.saved(ticket,&values,&GeneralOutcome::Unconfirmed,scope,|cmd| read=Some(cmd)).unwrap().contains("Could not confirm"));
+        let Command::ReadGeneralProfile{attempt,..}=read.unwrap() else {unreachable!()};
+        w.bind(None);
+        state.apply(&client::Event::LaunchEpoch{owner:17,epoch:5});
+        let replacement=privacy_scope(&state); w.bind(replacement);
+        let mut base=Some(old.clone());let mut draft=Some(old);
+        assert!(w.finish(ticket,attempt,&Ok(values.clone()),replacement,&mut base,&mut draft).is_none());
+        assert!(w.saved(ticket,&values,&GeneralOutcome::Accepted,replacement,|_|panic!("stale ACK")).is_none());
+        assert!(w.retryable(replacement));
+        assert!(matches!(w.read(replacement),Some(Command::ReadGeneralProfile{attempt,..}) if attempt.epoch==5));
+    }
+
+    #[test]
+    fn profile_general_desktop_retry_button_only_reads_actual_frames() {
+        // Locale is process-global. Isolate this real translated UI replay.
+        const CHILD:&str="AURORA_M30U_DESKTOP_GENERAL_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let test=std::thread::current();let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact",test.name().unwrap(),"--nocapture"]).env(CHILD,"1").output().unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("M30U-general-buttons"),"{output:?}");
+            return;
+        }
+        i18n::set_language(i18n::Lang::SimplifiedChinese);
+        for scale in [1.0,1.5] {
+            let (state,mut old)=general_fixture();
+            old.startup_movies_owner=17;old.startup_movies_epoch=4;
+            let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel();
+            let client=client::Client::from_sender(tx);
+            let theme=Theme::default();let local=local::LocalState::default();let mut registry=extensions::Registry::default();
+            let mut actions=Vec::new();let mut cx=Ctx::new(&state,&local,&theme,scale,&client,&mut registry,&mut actions);
+            let mut profile=Profile::default();
+            profile.edit.privacy.bind(privacy_scope(&state));profile.edit.asked=true;
+            profile.edit.base=Some(old.clone());profile.edit.draft=Some(ProfileEdit{persona_name:" Edited ".into(),..old});
+            let ctx=egui::Context::default();ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let mut now=1.0;
+            let mut render=|p:&mut Profile,c:&mut Ctx,events:Vec<egui::Event>|{
+                now+=0.12;
+                let mut input=egui::RawInput{focused:true,screen_rect:Some(Rect::from_min_size(pos2(0.,0.),vec2(1250.,1650.))),time:Some(now),events,..Default::default()};
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(scale);
+                let mut out=ctx.run_ui(input,|ui|p.edit_general(ui,&theme,c));
+                textures.with_frame(&mut out,|_,out|out.shapes.iter().filter_map(|s|match &s.shape{
+                    egui::Shape::Text(t)=>Some((t.galley.job.text.clone(),t.pos+t.galley.rect.center().to_vec2())), _=>None
+                }).collect::<Vec<_>>())
+            };
+            // w::button paints an icon and its label as one text job.
+            let locate=|labels:&[(String,egui::Pos2)],label:&str|labels.iter()
+                .find(|(s,_)|s==label || s.rsplit_once("  ").is_some_and(|(_,l)|l==label)).map(|(_,p)|*p);
+            let click=|pos,down|vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:down,modifiers:egui::Modifiers::NONE}];
+            render(&mut profile,&mut cx,vec![]);
+            let labels=render(&mut profile,&mut cx,vec![]);
+            let save=locate(&labels,t!("Save")).expect("visible Save");
+            render(&mut profile,&mut cx,click(save,true));render(&mut profile,&mut cx,click(save,false));
+            let mut capture=||{let mut v=Vec::new();while let Ok(c)=rx.try_recv(){v.push(c)}v};
+            let mut sent=capture();
+            let i=sent.iter().position(|c|matches!(c,Command::SaveGeneralProfile{..})).expect("button posts");
+            let Command::SaveGeneralProfile{ticket,values}=sent.remove(i) else{unreachable!()};
+            assert!(!sent.iter().any(|c|matches!(c,Command::SaveProfileInfo(..)|Command::SaveGeneralProfile{..})));
+            profile.edit_event(&client::Event::GeneralProfileSaved{ticket,values:values.clone(),outcome:GeneralOutcome::Accepted},&mut cx);
+            let sent=capture();assert_eq!(sent.len(),1);
+            let Command::ReadGeneralProfile{attempt,..}=sent[0] else{panic!()};
+            profile.edit_event(&client::Event::GeneralProfileRead{write:ticket,attempt,result:Err("fixture offline".into())},&mut cx);
+            let labels=render(&mut profile,&mut cx,vec![]);
+            assert!(locate(&labels,t!("Save")).is_none());
+            let retry=locate(&labels,t!("Retry")).expect("read-only retry beside existing draft");
+            render(&mut profile,&mut cx,click(retry,true));render(&mut profile,&mut cx,click(retry,false));
+            let sent=capture();assert!(matches!(&sent[..],[Command::ReadGeneralProfile{write,..}] if *write==ticket));
+            assert_eq!(profile.edit.draft.as_ref().unwrap().persona_name," Edited ");
+        }
+        println!("M30U-general-buttons");
+    }
 
     #[test]
     fn cancel_only_restores_general_and_refresh_keeps_other_drafts() {

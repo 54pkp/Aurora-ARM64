@@ -1527,6 +1527,8 @@ pub enum Command {
     /// Read the current actor's startup-movie ownership over CM alone.
     LoadStartupMovies { language: String },
     SaveProfileInfo(Box<model::ProfileEdit>),
+    SaveGeneralProfile { ticket: profile_edit::GeneralTicket, values: profile_edit::GeneralValues },
+    ReadGeneralProfile { write: profile_edit::GeneralTicket, attempt: profile_edit::GeneralTicket },
     SaveProfilePrivacy(model::ProfilePrivacy),
     /// Upload a picture file as your avatar.
     UploadAvatar { path: std::path::PathBuf },
@@ -2122,6 +2124,8 @@ impl std::fmt::Debug for Command {
             Command::SellItem { .. } => f.write_str("SellItem([REDACTED])"),
             Command::LoadMyListings => f.write_str("LoadMyListings"),
             Command::LoadMarketHistory => f.write_str("LoadMarketHistory"),
+            Command::SaveGeneralProfile { ticket, .. } => f.debug_tuple("SaveGeneralProfile").field(ticket).finish(),
+            Command::ReadGeneralProfile { write, attempt } => f.debug_tuple("ReadGeneralProfile").field(write).field(attempt).finish(),
             Command::LoadProfileEdit { language } => f.debug_struct("LoadProfileEdit").field("language", language).finish(),
             Command::LoadStartupMovies { language } => f.debug_struct("LoadStartupMovies").field("language", language).finish(),
             Command::SaveProfileInfo(_) => f.write_str("SaveProfileInfo"),
@@ -3003,6 +3007,8 @@ pub enum Event {
     MyListings(Result<model::MyListings, String>),
     MarketHistory(Result<model::MarketHistory, String>),
     ProfileEdit(Result<model::ProfileEdit, String>),
+    GeneralProfileSaved { ticket: profile_edit::GeneralTicket, values: profile_edit::GeneralValues, outcome: profile_edit::GeneralOutcome },
+    GeneralProfileRead { write: profile_edit::GeneralTicket, attempt: profile_edit::GeneralTicket, result: Result<profile_edit::GeneralValues, String> },
     StartupMoviesStarted { ticket: model::StartupMovieTicket },
     StartupMoviesFinished {
         ticket: model::StartupMovieTicket,

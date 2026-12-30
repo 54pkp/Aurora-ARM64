@@ -1695,6 +1695,9 @@ impl State {
             Event::Locations { country, state, result: Ok(l) } => {
                 self.locations.insert((country.clone(), state.clone()), l.clone());
             }
+            // Both editors consume these correlated receipts. A General-only
+            // read must not replace the shared ownership/privacy projection.
+            Event::GeneralProfileSaved { .. } | Event::GeneralProfileRead { .. } => {}
             Event::Locations { .. } | Event::ProfileSaved { .. } => {}
             Event::Comments { steam_id, result } => {
                 self.comments.insert(*steam_id, result.clone());

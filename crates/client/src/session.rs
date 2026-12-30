@@ -13204,6 +13204,40 @@ async fn online(
                         sink(Event::ProfileEdit(r));
                     })
                 }
+                Some(Command::SaveGeneralProfile { ticket, values }) => {
+                    let conn = st.conn.clone();
+                    let owner = st.me;
+                    if st.link != Link::Online || owner == 0 || ticket.owner != owner
+                        || ticket.epoch == 0 || ticket.epoch != st.launch_epoch || ticket.serial == 0
+                        || st.account == "demo" || !conn.is_logged_on() || conn.steam_id() != owner { continue; }
+                    st.with_web(&st.profile_events.events, move |web, sink| async move {
+                        let outcome = match web {
+                            Ok(w) if w.me == owner && conn.is_logged_on() && conn.steam_id() == owner =>
+                                crate::profile_edit::save_general(&w, &values).await,
+                            _ => crate::profile_edit::GeneralOutcome::Unconfirmed,
+                        };
+                        sink(Event::GeneralProfileSaved { ticket, values, outcome });
+                    });
+                }
+                Some(Command::ReadGeneralProfile { write, attempt }) => {
+                    let conn = st.conn.clone();
+                    let owner = st.me;
+                    if st.link != Link::Online || owner == 0 || write.owner != owner || attempt.owner != owner
+                        || attempt.epoch == 0 || attempt.epoch != st.launch_epoch || write.epoch != attempt.epoch
+                        || write.serial == 0 || attempt.serial == 0 || write.serial == attempt.serial
+                        || st.account == "demo" || !conn.is_logged_on() || conn.steam_id() != owner { continue; }
+                    // Revoke any earlier general-purpose read before this read
+                    // starts, but don't let a later editor open cancel its result.
+                    st.profile_read = None;
+                    st.with_web(&st.profile_events.events, move |web, sink| async move {
+                        let result = match web {
+                            Ok(w) if w.me == owner && conn.is_logged_on() && conn.steam_id() == owner =>
+                                crate::profile_edit::read_general(&w).await,
+                            _ => Err("Profile details unavailable".into()),
+                        };
+                        sink(Event::GeneralProfileRead { write, attempt, result });
+                    });
+                }
                 Some(Command::SaveProfileInfo(e)) => st.with_web(&st.profile_events.events, move |web, sink| async move {
                     let result = match web {
                         Ok(w) => crate::profile_edit::save_info(&w, &e).await,

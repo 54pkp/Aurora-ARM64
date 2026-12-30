@@ -366,11 +366,28 @@ pub async fn delete_comment(web: &Web, steam_id: SteamId, comment_id: u64) -> Re
 /// Level, XP and badges from the profile's badges page.
 pub async fn badges(web: Option<&Web>, steam_id: SteamId) -> Result<model::Badges, String> {
     target(steam_id)?;
-    let body = CommunityRead::Badges.active(web, steam_id).send().await.map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
+    let response = CommunityRead::Badges.active(web, steam_id).send().await.map_err(badge_transport)?;
+    let status = response.status();
+    if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+        return Err("Badge service temporarily unavailable".into());
+    }
+    if !status.is_success() { return Err("Badge service denied access".into()); }
+    checked_badges(&response.text().await.map_err(badge_transport)?)
+}
+
+fn badge_transport(error: reqwest::Error) -> String {
+    if error.is_timeout() || error.is_connect() { "Badge service temporarily unavailable".into() }
+    else { "Badge service unavailable".into() }
+}
+
+fn checked_badges(body: &str) -> Result<model::Badges, String> {
     if !body.contains("badge_row") && body.contains("profile_private_info") {
         return Err("private".into());
     }
-    Ok(parse_badges(&body))
+    // Preserve a real zero. An HTTP-success login/error page is not level zero.
+    between(body, "friendPlayerLevelNum\">", "<").and_then(|level| level.trim().parse::<u32>().ok())
+        .ok_or("Badge level unavailable")?;
+    Ok(parse_badges(body))
 }
 
 fn clean(s: &str) -> String {
