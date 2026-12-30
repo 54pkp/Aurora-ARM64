@@ -26,12 +26,28 @@ impl PlaybackClock {
     }
 }
 
+/// Only a submitted cover may open this attempt's audio output. Keep the
+/// historical receipt separate from whether the current paint was visible.
+#[derive(Default)]
+struct CoverOutput { ever_painted: bool }
+impl CoverOutput {
+    fn submit(&mut self, painted: bool, system_muted: bool, set_muted: impl FnOnce(bool)) {
+        self.ever_painted |= painted;
+        set_muted(system_muted || !painted);
+    }
+}
+
+fn startup_options() -> video::Options {
+    // The decoder and its independent audio worker can run immediately.
+    video::Options { autoplay: true, muted: true, looping: false, ..Default::default() }
+}
+
 pub(super) enum Progress {Waiting,Playing,Ended,Failed}
 pub(super) struct Movie {
     probe:Option<Receiver<bool>>,
     player:Option<video::Player>,
     // A decoder texture alone is not proof that this cover displayed anything.
-    presented: bool,
+    output: CoverOutput,
     clock:PlaybackClock,
 }
 
@@ -55,7 +71,7 @@ pub(super) fn source(url:&str)->Option<video::Source> {
 impl Movie {
     #[cfg(test)]
     pub(super) fn synthetic(presented: bool) -> Self {
-        let mut movie = Self { probe: None, player: None, presented: false, clock: PlaybackClock::default() };
+        let mut movie = Self { probe: None, player: None, output: CoverOutput::default(), clock: PlaybackClock::default() };
         if presented {
             movie.record_painted_frame(Instant::now());
         }
@@ -70,21 +86,28 @@ impl Movie {
                 repaint.request_repaint_of(egui::ViewportId::ROOT);
             });
         });
-        Self {probe:Some(rx),player:None,presented:false,clock:PlaybackClock::default()}
+        Self {probe:Some(rx),player:None,output:CoverOutput::default(),clock:PlaybackClock::default()}
     }
 
-    pub(super) fn record_painted_frame(&mut self, now: Instant) {
-        self.presented = true;
-        self.clock.last.get_or_insert((now, -1.0));
-    }
+    #[cfg(test)]
+    fn record_painted_frame(&mut self, now: Instant) { self.finish_paint(true, true, now); }
 
-    pub(super) fn has_presented_frame(&self) -> bool { self.presented }
+    pub(super) fn has_presented_frame(&self) -> bool { self.output.ever_painted }
 
     pub(super) fn stall_remaining(&self, now: Instant) -> Option<Duration> {
         self.clock.remaining(now)
     }
 
-    pub(super) fn advance(&mut self,rt:&Handle,ctx:&Context,url:&str,muted:bool)->Progress {
+    /// Audio follows the live cover paint, not the worker's first decoded frame.
+    /// A retained texture from a previous paint is not an audible presentation.
+    pub(super) fn finish_paint(&mut self, painted: bool, muted: bool, now: Instant) {
+        if painted { self.clock.last.get_or_insert((now, -1.0)); }
+        self.output.submit(painted, muted, |mute| {
+            if let Some(player) = self.player.as_mut() { player.set_muted(mute); }
+        });
+    }
+
+    pub(super) fn advance(&mut self,rt:&Handle,ctx:&Context,url:&str)->Progress {
         if self.player.is_none() {
             let Some(rx)=&self.probe else {return Progress::Failed;};
             match rx.try_recv() {
@@ -92,14 +115,13 @@ impl Movie {
                     self.probe=None;
                     let Some(source)=source(url) else {return Progress::Failed;};
                     self.player=Some(video::Player::new(rt,ctx,source,
-                        video::Options {autoplay:true,muted,looping:false,..Default::default()}));
+                        startup_options()));
                 }
                 Ok(false)|Err(TryRecvError::Disconnected)=>return Progress::Failed,
                 Err(TryRecvError::Empty)=>return Progress::Waiting,
             }
         }
         let p=self.player.as_mut().unwrap();
-        p.set_muted(muted);
         p.poll(ctx);
         let status = p.status();
         let decoded = p.texture().is_some();
@@ -108,13 +130,13 @@ impl Movie {
     }
 
     fn sample(&mut self, status: video::Status, decoded: bool, position: Option<f64>, now: Instant) -> Progress {
-        let stalled = self.presented && self.clock.stalled(now, position);
+        let stalled = self.output.ever_painted && self.clock.stalled(now, position);
         match status {
             video::Status::Failed => Progress::Failed,
             // poll can mint its first texture and report EOF in the same poll.
             // The caller returns before drawing that texture, so recover as
             // an unseen movie rather than counting it as played.
-            video::Status::Ended if self.presented => Progress::Ended,
+            video::Status::Ended if self.output.ever_painted => Progress::Ended,
             video::Status::Ended => Progress::Failed,
             _ if stalled => Progress::Failed,
             video::Status::Playing if decoded => Progress::Playing,
@@ -203,6 +225,31 @@ impl Cover {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w52_movie_resume_audio_follows_current_cover_and_not_retained_pixels() {
+        let options = startup_options();
+        assert!(options.autoplay && options.muted && !options.looping);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+        let mut output = CoverOutput::default();
+        let mut mutes = vec![];
+        let ctx = Context::default();
+        let tex = |width| Some((egui::TextureId::User(17), egui::vec2(width, 240.)));
+        for (image, system_muted, ever) in [
+            (None, false, false), (tex(0.), false, false), (tex(320.), false, true),
+            (tex(320.), true, true), (None, false, true),
+        ] {
+            let mut last_mute = None;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let painted = Cover::layout(ui, screen, 1.).unwrap().paint(1., image);
+                output.submit(painted, system_muted, |mute| last_mute = Some(mute));
+                assert_eq!(output.ever_painted, ever);
+            }).textures_delta.clear();
+            mutes.push(last_mute.expect("cover submitted"));
+        }
+        assert_eq!(mutes, [true, true, false, true, true]);
+        assert!(!CoverOutput::default().ever_painted); // the replacement starts cold
+    }
+
     #[test]
     fn w52_probe_completion_only_wakes_a_live_attempt() {
         let wakes = std::cell::Cell::new(0);

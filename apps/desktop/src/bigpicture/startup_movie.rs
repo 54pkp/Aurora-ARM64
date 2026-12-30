@@ -181,6 +181,13 @@ impl Attempt {
             } else { true }
     }
 
+    fn retain_input_only(&mut self) {
+        self.player = None; // signals the old decoder and its audio worker to stop
+        self.preview = None;
+        self.selected = None;
+        self.retiring = true;
+    }
+
     fn remaining(&self, elapsed: Duration) -> Duration {
         let limit = if self.player.as_ref().is_some_and(playback::Movie::has_presented_frame) {
             PLAY_LIMIT
@@ -259,15 +266,8 @@ impl Runtime {
     pub(super) fn prepare(&mut self,app:&SteamApp,ctx:&Context,safe:bool,preview_visit:Option<u64>)->bool {
         let scope=Scope::live(app);
         if ctx.current_pass_index()!=0 || ctx.will_discard() {
-            let current=safe && self.active.as_ref().is_some_and(|a|{
-                let owned=|choice:&Choice|app.state.owned_startup_movies()
-                    .is_some_and(|items|choice_still_owned(items,choice));
-                scope.is_some_and(|s|a.current(s,Prefs::from_app(app),preview_visit))
-                    && a.preview.as_ref().is_none_or(|preview|owned(&preview.choice))
-                    && a.selected.as_ref().is_none_or(owned)
-            });
-            if !current && self.active.is_some(){self.retire(ctx);}
-            return current;
+            return self.prepare_replay(ctx, scope.filter(|_| safe), Prefs::from_app(app), preview_visit,
+                |choice| app.state.owned_startup_movies().is_some_and(|items| choice_still_owned(items, choice)));
         }
         let launch=self.gate.consume_launch(app.state.phase==client::state::Phase::LoggedIn);
         let last=self.gate.last_safe;
@@ -312,6 +312,29 @@ impl Runtime {
         true
     }
 
+    fn prepare_replay(&mut self, ctx: &Context, safe_scope: Option<Scope>, prefs: Prefs,
+        visit: Option<u64>, owned: impl Fn(&Choice) -> bool) -> bool {
+        let Some(a) = self.active.as_mut() else { return false; };
+        if safe_scope != Some(a.scope) {
+            // A lock screen, hidden surface or a different login always wins.
+            self.retire(ctx);
+            return false;
+        }
+        if a.retiring { return true; }
+        if !a.current(a.scope, prefs, visit)
+            || a.preview.as_ref().is_some_and(|preview| !owned(&preview.choice))
+            || a.selected.as_ref().is_some_and(|choice| !owned(choice))
+        {
+            // Do not replay revoked pixels/audio or hand the movie's same raw
+            // input to a settings card. Keep only the shield until the next
+            // input-owning ROOT pass drains the skip/confirm exactly once.
+            a.retain_input_only();
+            self.suppress_legacy = true;
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        true
+    }
+
     fn owns_existing_frame(&mut self, scope: Scope, prefs: Prefs, visit: Option<u64>) -> bool {
         let Some(attempt) = self.active.as_mut() else {
             return false;
@@ -320,7 +343,7 @@ impl Runtime {
             // A still-safe ROOT surface must take the normal movie-completion
             // path so queued pad/key presses and the pointer edge are retired.
             // Do not start a replacement or poll the retired decoder.
-            attempt.retiring = true;
+            attempt.retain_input_only();
             self.suppress_legacy = true;
         }
         true
@@ -402,18 +425,17 @@ impl Runtime {
         if let Some(choice)=a.selected.as_ref() {
             if !items.is_some_and(|items|choice_still_owned(items,choice)){return self.finish(true);}
             let player=a.player.as_mut().expect("selected movie has its decoder attempt");
-            match player.advance(app._rt.handle(),&ctx,&choice.url,muted) {
+            match player.advance(app._rt.handle(),&ctx,&choice.url) {
                 playback::Progress::Failed=>return self.finish(true),
                 playback::Progress::Ended=>return self.finish(false),
                 _=>{}
             }
         }
         let now = Instant::now();
-        if let Some(cover) = cover
-            && cover.paint(scale, a.player.as_ref().and_then(playback::Movie::texture))
-            && let Some(player) = a.player.as_mut()
-        {
-            player.record_painted_frame(now);
+        let painted = cover.is_some_and(|cover|
+            cover.paint(scale, a.player.as_ref().and_then(playback::Movie::texture)));
+        if let Some(player) = a.player.as_mut() {
+            player.finish_paint(painted, muted, now);
         }
         // A retained frame is not liveness. If the player stops requesting
         // paint (e.g. paused), wake once at the earlier watchdog deadline.
@@ -603,6 +625,39 @@ mod tests {
 
         assert!(!route_cover_presses(&[(Press::VolumeStep(1), false)], |press| routed.push(press)));
         assert_eq!(routed.last(), Some(&Press::VolumeStep(1)));
+    }
+
+    #[test]
+    fn w52_movie_resume_revoked_replay_keeps_only_input_until_next_live_frame() {
+        let ctx = Context::default();
+        let at = Instant::now();
+        let mut rt = synthetic_launch(at, true);
+        let a = rt.active.as_mut().unwrap();
+        let (scope, prefs) = (a.scope, a.prefs);
+        let choice = Choice { id: 9, app_id: 10, url: "synthetic".into() };
+        a.cause = Cause::Preview(choice.id);
+        a.selected = Some(choice.clone());
+        a.preview = Some(Preview { scope, visit: 4, choice, prefs, frame: 1 });
+
+        assert!(rt.prepare_replay(&ctx, Some(scope), prefs, Some(4), |_| true));
+        assert!(rt.active.as_ref().unwrap().player.is_some());
+        // Same-ID replacement/revocation on the repeat pass: invalidate
+        // the old picture + sound immediately, but don't expose the card to A.
+        assert!(rt.prepare_replay(&ctx, Some(scope), prefs, Some(4), |_| false));
+        let shield = rt.active.as_ref().unwrap();
+        assert!(shield.retiring && shield.player.is_none() && shield.selected.is_none() && shield.preview.is_none());
+        assert!(rt.prepare_replay(&ctx, Some(scope), prefs, Some(5), |_| panic!("no second probe")));
+        assert!(rt.owns_existing_frame(scope, prefs, Some(5)));
+        let skip = route_cover_presses(&[(Press::A, true), (Press::B, true)], |_| panic!("not volume"));
+        assert_eq!(rt.finish_if_due(skip, at), Some(FrameResult::Completed));
+        assert_eq!(rt.finish_if_due(false, at), None);
+        assert!(!rt.owns_existing_frame(scope, prefs, Some(5)));
+
+        for next in [None, Some(Scope { epoch: scope.epoch + 1, ..scope })] {
+            let mut rt = synthetic_launch(at, true);
+            assert!(!rt.prepare_replay(&ctx, next, prefs, None, |_| true));
+            assert!(rt.active.is_none()); // never cover a PIN or a different login
+        }
     }
 
     #[test]
