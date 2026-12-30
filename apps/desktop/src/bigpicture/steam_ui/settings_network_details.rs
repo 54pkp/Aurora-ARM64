@@ -171,12 +171,15 @@ fn readout(key: &'static str, label: impl Into<Cow<'static, str>>, value: Option
     }
 }
 
+fn valid_interface(device: Option<&str>) -> Option<&str> {
+    device.filter(|name| super::super::system::net_diag::is_valid_net_device(name))
+}
+
 fn default_route_readouts(interfaces: [Option<&str>; 2]) -> [Readout; 2] {
     let label = t!("Default route");
     // Global defaults are independent observations; show only well-formed
     // interface names and never promote an interface into Wi-Fi reachability.
-    let interfaces = interfaces.map(|name| name.filter(|name|
-        super::super::system::net_diag::is_valid_net_device(name)));
+    let interfaces = interfaces.map(valid_interface);
     [
         readout("default-iface4", route_label(label, "IPv4"), interfaces[0]),
         readout("default-iface6", route_label(label, "IPv6"), interfaces[1]),
@@ -489,6 +492,41 @@ fn ethernet_readouts(sample: &EthernetReadback) -> Vec<Readout> {
         ]);
     }
     rows
+}
+
+/// The lease owner comes only from the current link receipt. Independent
+/// kernel defaults can contradict a cached NM default gateway for the same
+/// family, but must never assign ownership to an address, DNS or link rate.
+fn settle_readout_gateway(
+    readout: &mut Readout,
+    owner: Option<&str>,
+    defaults: [Option<&str>; 2],
+) {
+    let family = match readout.key {
+        "gw" | "wired-gw4" => 0,
+        "gw6" | "wired-gw6" => 1,
+        _ => return,
+    };
+    if super::super::system::net_diag::default_route_conflicts(owner, defaults[family]) {
+        readout.value = t!("Unknown").to_owned();
+    }
+}
+
+fn link_readout_owner<'a>(
+    key: &str, wifi: Option<&'a str>, wired: Option<&'a str>,
+) -> Option<&'a str> {
+    valid_interface(match key {
+        "ipv4" | "gw" | "ipv6" | "gw6" | "dns" | "wifi-rate" => wifi,
+        "wired-ipv4" | "wired-gw4" | "wired-ipv6" | "wired-gw6" | "wired-dns" | "wired-rate" => wired,
+        _ => None,
+    })
+}
+
+fn visual_readout_label<'a>(readout: &'a Readout, owner: Option<&str>) -> Cow<'a, str> {
+    match owner {
+        Some(device) => Cow::Owned(format!("{} ({device})", readout.label)),
+        None => Cow::Borrowed(readout.label.as_ref()),
+    }
 }
 
 /// The same unelided galleys determine the focused row, scroll extent and
@@ -851,14 +889,22 @@ pub(super) fn draw_with_default_route_interfaces(
     let mut focused_readout = None;
     let [status, ssid, ipv4, gateway, dns, clock] = project_with_family(snapshot, ipv6.and_then(|sample| sample.device), ipv6);
     let extended = ipv6.map(|sample| project_ipv6(snapshot, sample));
-    for readout in [status, ssid, ipv4, gateway].into_iter()
+    let wifi_owner = current_routes(snapshot).and(ipv6).and_then(|sample| sample.device);
+    let wired_owner = ethernet.filter(|sample| ethernet_has_link(sample.status))
+        .and_then(|sample| sample.routes.as_ref()?.device.as_deref());
+    let defaults = default_interfaces.unwrap_or_default();
+    for mut readout in [status, ssid, ipv4, gateway].into_iter()
         .chain(extended.into_iter().flatten())
         .chain([dns, wifi_rate_readout(snapshot, wifi_rate_kbps, wifi_directional_rates)])
         .chain(ethernet.into_iter().flat_map(ethernet_readouts))
         .chain(default_interfaces.into_iter().flat_map(default_route_readouts))
         .chain([clock])
     {
-        let layout = ReadoutLayout::new(&p, span, s, readout.label.as_ref(), &readout.value);
+        let owner = link_readout_owner(readout.key, wifi_owner, wired_owner);
+        settle_readout_gateway(&mut readout, owner, defaults);
+        // Keep the private interface name out of the Reader label.
+        let visible_label = visual_readout_label(&readout, owner);
+        let layout = ReadoutLayout::new(&p, span, s, visible_label.as_ref(), &readout.value);
         let min_h = if matches!(readout.key, "dns" | "clock" | "wired-dns") { 76.0 } else { 60.0 };
         let rect = row(y, layout.row_height(min_h, s));
         y = rect.bottom();
@@ -1548,6 +1594,91 @@ mod tests {
         assert_route(&ethernet_readouts(&wired)[3], "wired-ipv6", &wire_label, t!("Unknown"));
     }
 
+    #[test]
+    fn w52_dualstack_default_handoff_paints_only_same_interface_gateways() {
+        use crate::bigpicture::system::net_diag::EthernetRoutes;
+        let wifi_dns = vec!["2001:db8:ffff:abcf:1234:5678:9abc:def0".to_owned()];
+        let mut wifi = fixture(&wifi_dns);
+        let wifi_device = "wlan-fixture123";
+        let wireless = CachedIpv6 {
+            device: Some(wifi_device),
+            address: Some(("2001:db8:ffff:abcd:1234:5678:1234:5678".parse().unwrap(), 64)),
+            gateway: Some("fe80::2".parse().unwrap()),
+        };
+        let mut wired = EthernetReadback {
+            status: EthernetStatus::Connected,
+            routes: Some(EthernetRoutes {
+                device: Some("eth-fixture".into()),
+                ipv4: "198.51.100.2/24".into(),
+                gateway4: "198.51.100.1".into(),
+                ipv6: Some(("2001:db8:1::2".parse().unwrap(), 64)),
+                gateway6: Some("fe80::1".parse().unwrap()),
+                dns: vec!["198.51.100.53".into()],
+                ..Default::default()
+            }),
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 2800.0));
+        let pane = Rect::from_min_size(pos2(200.0, 0.0), vec2(320.0, 2800.0));
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        settings_paint::publish_native_text_scale(&ctx, 150);
+        let mut focus = Focus::default();
+
+        // No invented Internet result when only signal plus the physical link
+        // has proof. Start with separate v4/v6 defaults on wired and Wi-Fi.
+        let status = format!("{} · ExampleWiFi (74%) · {} · {}: {}",
+            t!("Connected"), t!("Wi-Fi"), t!("Internet"), t!("Unknown"));
+        wifi.status_label = Some(&status);
+        let mut frame = |wifi: &CachedNetwork<'_>, wired: &EthernetReadback, defaults,
+                         key, expected: &str, owner: Option<&str>| {
+            let id = info_id(key);
+            focus.current = Some(id);
+            let mut bounds = Rect::NOTHING;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let result = draw_with_default_route_interfaces(
+                    ui, &mut focus, pane, pane.x_range(), pane.top(), 1.5, true, Place::Page,
+                    wifi, Some(wireless), Some(wired), None, None, Some(defaults),
+                );
+                assert_eq!(result.action, None);
+                assert_eq!(focus.current, Some(id));
+                bounds = focus.focused().expect("actual focused readout").0;
+            });
+            output.textures_delta.clear();
+            let shape = output.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(text) if text.galley.job.text == expected
+                    && bounds.contains(text.pos) => Some(text),
+                _ => None,
+            }).expect("value painted on its own scoped row");
+            assert!(!shape.galley.elided);
+            assert!(bounds.expand(0.5).contains_rect(shape.galley.rect.translate(shape.pos.to_vec2())));
+            if let Some(owner) = owner {
+                assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(text)
+                    if bounds.contains(text.pos) && text.galley.job.text.ends_with(&format!("({owner})")))));
+            }
+        };
+        let split = [Some("eth-fixture"), Some(wifi_device)];
+        let vpn = [Some("vpn-fixture"), Some(wifi_device)];
+        let moved = [Some(wifi_device), Some("vpn-fixture")];
+        frame(&wifi, &wired, split, "wired-gw4", "198.51.100.1", Some("eth-fixture"));
+        frame(&wifi, &wired, split, "gw", t!("Unknown"), Some(wifi_device));
+        frame(&wifi, &wired, split, "wired-gw6", t!("Unknown"), Some("eth-fixture"));
+        frame(&wifi, &wired, split, "gw6", "fe80::2%wlan-fixture123", Some(wifi_device));
+        frame(&wifi, &wired, vpn, "wired-gw4", t!("Unknown"), Some("eth-fixture"));
+        frame(&wifi, &wired, vpn, "wired-dns", "198.51.100.53", Some("eth-fixture"));
+        frame(&wifi, &wired, vpn, "status", &status, None);
+        frame(&wifi, &wired, vpn, "default-iface4", "vpn-fixture", None);
+        frame(&wifi, &wired, moved, "gw", "192.0.2.1", Some(wifi_device));
+        frame(&wifi, &wired, moved, "gw6", t!("Unknown"), Some(wifi_device));
+        frame(&wifi, &wired, moved, "dns", &wifi_dns[0], Some(wifi_device));
+
+        wired.status = EthernetStatus::Disconnected;
+        frame(&wifi, &wired, moved, "wired-status", t!("Disconnected"), None);
+        wifi.address_receipt_current = false;
+        frame(&wifi, &wired, moved, "gw", t!("Unknown"), None);
+        frame(&wifi, &wired, moved, "dns", t!("Unknown"), None);
+    }
+
     fn fixture(dns: &[String]) -> CachedNetwork<'_> {
         CachedNetwork {
             link: Link::Connected,
@@ -1883,7 +2014,8 @@ mod tests {
             address: Some(("2001:db8:ffff:abcf:1234:5678:9abc:def0".parse().unwrap(), 128)),
             gateway: None,
         };
-        check_long_cached_readout(info_id("ipv6"), &route_label(t!("Wi-Fi"), "IPv6"), value, 2, |ui, focus, pane, span, origin, s| {
+        let label = format!("{} (wlan-fixture)", route_label(t!("Wi-Fi"), "IPv6"));
+        check_long_cached_readout(info_id("ipv6"), &label, value, 2, |ui, focus, pane, span, origin, s| {
             let body = draw_with_ipv6(ui, focus, pane, span, origin, s, true, Place::Page, &input, Some(ip), None, None);
             assert_eq!(body.action, None);
             body.next_y
@@ -1898,7 +2030,8 @@ mod tests {
         let value = format!("{}%{device}, {}", dns[0], dns[1]);
         let input = fixture(&dns);
         let ip = CachedIpv6 { address: None, gateway: None, device: Some(device) };
-        check_long_cached_readout(info_id("dns"), &route_label(t!("Wi-Fi"), "DNS"), &value, 3,
+        let label = format!("{} ({device})", route_label(t!("Wi-Fi"), "DNS"));
+        check_long_cached_readout(info_id("dns"), &label, &value, 3,
             |ui, focus, pane, span, origin, s| {
                 let body = draw_with_ipv6(ui, focus, pane, span, origin, s, true, Place::Page, &input, Some(ip), None, None);
                 assert_eq!(body.action, None);

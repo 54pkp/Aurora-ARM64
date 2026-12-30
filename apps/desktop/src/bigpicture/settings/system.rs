@@ -6420,7 +6420,10 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
         let unsettled = hide_host || bp.sys_status.wifi_snapshot_unsettled();
         let link = if hide_host { default_network_details::Wifi::Unknown }
             else { bp.sys_status.visible_wifi_link() };
-        let (projection, readback) = scoped_default_network(link, unsettled, ctrl.scoped_wifi_readback());
+        let (mut projection, readback) = scoped_default_network(link, unsettled, ctrl.scoped_wifi_readback());
+        if !hide_host {
+            projection.settle_default_interfaces(ctrl.default_route_interfaces());
+        }
         let reachability = projection.reachability;
         if steam_launcher {
             use crate::bigpicture::system::{RadioError, RadioState};
