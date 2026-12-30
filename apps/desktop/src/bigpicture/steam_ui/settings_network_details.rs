@@ -204,19 +204,27 @@ fn route_readout(
     readout(key, route_label(interface, label), value)
 }
 
+fn valid_broadcast_ssid(value: &str) -> bool {
+    // Preserve exact broadcast bytes; do not trim a valid space-bearing SSID.
+    !value.trim().is_empty() && value.len() <= 32 && !value.chars().any(char::is_control)
+}
+
 fn scoped_ssid<'a>(input: &CachedNetwork<'a>) -> Option<&'a str> {
+    // A connected observation alone is not proof of this name. Retire the
+    // SSID row along with routes, signal and rate when the group is retired.
+    current_routes(input)?;
     input.observed_ssid
-        .filter(|_| input.link == Link::Connected && !input.cache_unsettled)
-        // Preserve exact broadcast bytes; do not trim a valid space-bearing SSID.
-        .filter(|value| !value.trim().is_empty() && value.len()<=32 && !value.chars().any(char::is_control))
 }
 
 fn current_routes<'a, 'b>(input: &'a CachedNetwork<'b>) -> Option<&'a CachedAddresses<'b>> {
-    let ssid = scoped_ssid(input);
-    let anonymous = input.observed_ssid.is_none() && input.cache_active_ssid.is_none();
+    let paired = match (input.observed_ssid, input.cache_active_ssid) {
+        (None, None) => true, // A separately witnessed anonymous group.
+        (Some(observed), Some(cached)) => observed == cached && valid_broadcast_ssid(observed),
+        _ => false,
+    };
     input.addresses.as_ref().filter(|_| {
         input.link == Link::Connected && !input.cache_unsettled && input.address_receipt_current
-            && (anonymous || (ssid.is_some() && ssid == input.cache_active_ssid))
+            && paired
     })
 }
 
@@ -728,6 +736,7 @@ struct ReadoutGeometry {
     height: f32,
     view: egui::Vec2,
     reached: bool,
+    visible: bool,
 }
 
 fn reached_row(rect: Rect, clip: Rect) -> bool {
@@ -737,11 +746,11 @@ fn reached_row(rect: Rect, clip: Rect) -> bool {
 }
 
 impl ReadoutGeometry {
-    fn needs_reveal(self, current: Self) -> bool {
+    fn needs_reveal(self, current: Self, recover_lost_partial: bool) -> bool {
         current.frame.checked_sub(self.frame) == Some(1)
             && self.id == current.id
-            && self.reached
-            && !current.reached
+            && ((self.reached && !current.reached)
+                || (recover_lost_partial && self.visible && !current.visible))
             && ((self.content_top - current.content_top).abs() > 0.5
                 || (self.height - current.height).abs() > 0.5
                 || (self.view - current.view).length_sq() > 0.25)
@@ -759,6 +768,18 @@ pub(super) fn reveal_reflow(
     origin: f32,
     focused_readout: Option<(Id, Rect)>,
 ) {
+    reveal_reflow_inner(ui, focus, page, clip, origin, focused_readout, false);
+}
+
+fn reveal_reflow_inner(
+    ui: &Ui,
+    focus: &mut Focus,
+    page: Id,
+    clip: Rect,
+    origin: f32,
+    focused_readout: Option<(Id, Rect)>,
+    recover_lost_partial: bool,
+) {
     let ctx = ui.ctx();
     let key = page.with((ctx.viewport_id(), "cached-readout-geometry"));
     let current = focused_readout.filter(|(id, _)| focus.current == Some(*id))
@@ -769,6 +790,7 @@ pub(super) fn reveal_reflow(
             height: rect.height(),
             view: clip.size(),
             reached: reached_row(rect, clip),
+            visible: rect.intersect(clip).is_positive(),
         });
     let previous = ctx.data_mut(|data| {
         let previous = data.get_temp::<ReadoutGeometry>(key);
@@ -781,7 +803,7 @@ pub(super) fn reveal_reflow(
     });
     let manual = ui.rect_contains_pointer(clip) && ui.input(|i| i.smooth_scroll_delta.y != 0.0);
     if !focus.by_pointer && !manual
-        && previous.zip(current).is_some_and(|(old, new)| old.needs_reveal(new))
+        && previous.zip(current).is_some_and(|(old, new)| old.needs_reveal(new, recover_lost_partial))
     {
         focus.moved = true;
     }
@@ -990,7 +1012,9 @@ pub(super) fn draw_with_default_route_interfaces(
     // A covered copy has no active focus, but it must not erase the
     // owner's geometry observation for the next active frame.
     if active {
-        reveal_reflow(ui, focus, back_id(), clip, start_y, focused_readout);
+        // An asynchronously changing lease can move a partly visible wrapped
+        // route completely out of view. Keep the same read-only row reachable.
+        reveal_reflow_inner(ui, focus, back_id(), clip, start_y, focused_readout, true);
     }
     BodyResult { next_y: y, action, readout_scroll }
 }
@@ -1365,6 +1389,60 @@ mod tests {
             assert_eq!(retired_route_focus(Some(info_id(key)), true, Some(&wired), false), Some(info_id("status")));
             assert_eq!(retired_route_focus(Some(info_id(key)), true, Some(&wired), true), None);
         }
+    }
+
+    #[test]
+    fn w52_m27e_detail_retires_entire_previous_group_across_same_name_reconnect() {
+        let old_dns = vec!["192.0.2.53".to_owned(), "fe80::53".to_owned()];
+        let new_dns = vec!["2001:db8:ffff:aaaa:bbbb:cccc:dddd:53".to_owned(), "fe80::54".to_owned()];
+        let old = CachedIpv6 {
+            device: Some("wlan-old"),
+            address: Some(("2001:db8::8".parse().unwrap(), 64)),
+            gateway: Some("fe80::1".parse().unwrap()),
+        };
+        let new = CachedIpv6 {
+            device: Some("wlan-new"),
+            address: Some(("2001:db8:abcd:ffff:eeee:dddd:cccc:10".parse().unwrap(), 64)),
+            gateway: Some("fe80::2".parse().unwrap()),
+        };
+        let status = |signal, reach: &str| format!("{} · ExampleWiFi ({signal}%) · {} · {}: {reach}",
+            t!("Connected"), t!("Wi-Fi"), t!("Internet"));
+        let old_status = status(74, t!("No Internet access"));
+        let new_status = status(26, t!("Connected"));
+        let unknown = t!("Unknown");
+        let mut wifi = fixture(&old_dns);
+        wifi.status_label = Some(&old_status);
+        assert_eq!(project_with_family(&wifi, old.device, Some(old))[0].value, old_status);
+        assert_eq!(wifi_rate_readout(&wifi, Some(80_000), None).value, "80 Mbit/s");
+
+        // The observed SSID can repeat. It cannot bring back the old failure,
+        // signal, IP, gateway, resolver or speed with a retired lease.
+        for link in [Link::Disconnected, Link::Connected, Link::Unknown] {
+            wifi.link = link;
+            wifi.address_receipt_current = false;
+            let [shown, ssid, ip, gw, dns, _] = project_with_family(&wifi, old.device, Some(old));
+            assert!(!shown.value.contains("ExampleWiFi") && !shown.value.contains("74%"));
+            assert!(!shown.value.contains(t!("No Internet access")));
+            assert!([ssid, ip, gw, dns].iter().all(|row| row.value == unknown));
+            assert!(project_ipv6(&wifi, old).iter().all(|row| row.value == unknown));
+            assert_eq!(wifi_rate_readout(&wifi, Some(80_000), None).value, unknown);
+        }
+
+        wifi.link = Link::Connected;
+        wifi.address_receipt_current = true;
+        wifi.cache_active_ssid = Some("Mismatched fixture");
+        assert_eq!(project(&wifi)[1].value, unknown);
+        wifi.cache_active_ssid = wifi.observed_ssid;
+        wifi.status_label = Some(&new_status);
+        wifi.addresses = Some(CachedAddresses { ipv4: "198.51.100.10/24", gateway: "198.51.100.1", dns: &new_dns });
+        let [shown, ssid, ip, gw, dns, _] = project_with_family(&wifi, new.device, Some(new));
+        assert_eq!(shown.value, new_status);
+        assert_eq!(ssid.value, "ExampleWiFi");
+        assert_eq!(ip.value, "198.51.100.10/24");
+        assert_eq!(gw.value, "198.51.100.1");
+        assert_eq!(dns.value, "2001:db8:ffff:aaaa:bbbb:cccc:dddd:53, fe80::54%wlan-new");
+        assert_eq!(project_ipv6(&wifi, new)[1].value, "fe80::2%wlan-new");
+        assert_eq!(wifi_rate_readout(&wifi, Some(120_000), None).value, "120 Mbit/s");
     }
 
     #[test]
@@ -1906,6 +1984,20 @@ mod tests {
             &new_wifi, new_v6, &new_wire, new_defaults);
         assert!(reached_row(revealed, pane));
         assert!(!moved_again, "ordinary settled scroll does not re-arm the reveal");
+
+        // A user can already be partway through a long readout. Position a
+        // sliver of the selected row on the edge the lease reflow will cross.
+        // This is still the same read-only focus ID, not a Back activation.
+        let shift = changed.top() - settled.top();
+        assert!(shift.abs() > 2.0);
+        let sliver_top = if shift > 0.0 { pane.bottom() - 1.0 }
+            else { pane.top() - settled.height() + 1.0 };
+        let partial_origin = origin + sliver_top - settled.top();
+        let (partial, _, _) = frame(pane, partial_origin, &old_wifi, old_v6, &old_wire, old_defaults);
+        assert!(partial.intersect(pane).is_positive() && !reached_row(partial, pane));
+        let (out, _, moved) = frame(pane, partial_origin, &new_wifi, new_v6, &new_wire, new_defaults);
+        assert!(!out.intersect(pane).is_positive());
+        assert!(moved, "losing the last visible portion on reflow must reveal the same row");
     }
 
     #[test]
@@ -1913,14 +2005,23 @@ mod tests {
         let row = info_id("clock");
         let clip = Rect::from_min_max(pos2(240.0, 80.0), pos2(500.0, 220.0));
         let old = ReadoutGeometry {
-            id: row, frame: 17, content_top: 400.0, height: 90.0, view: clip.size(), reached: true,
+            id: row, frame: 17, content_top: 400.0, height: 90.0, view: clip.size(), reached: true, visible: true,
         };
         let unchanged = ReadoutGeometry { frame: 18, reached: false, ..old };
-        assert!(!old.needs_reveal(unchanged), "ordinary scrolling is not reflow");
-        assert!(old.needs_reveal(ReadoutGeometry { content_top: 490.0, ..unchanged }));
-        assert!(!old.needs_reveal(ReadoutGeometry { id: info_id("dns"), content_top: 490.0, ..unchanged }));
-        assert!(!old.needs_reveal(ReadoutGeometry { frame: 20, content_top: 490.0, ..unchanged }));
-        assert!(!old.needs_reveal(ReadoutGeometry { reached: true, content_top: 401.0, ..unchanged }));
+        assert!(!old.needs_reveal(unchanged, false), "ordinary scrolling is not reflow");
+        assert!(old.needs_reveal(ReadoutGeometry { content_top: 490.0, ..unchanged }, false));
+        assert!(!old.needs_reveal(ReadoutGeometry { id: info_id("dns"), content_top: 490.0, ..unchanged }, false));
+        assert!(!old.needs_reveal(ReadoutGeometry { frame: 20, content_top: 490.0, ..unchanged }, false));
+        assert!(!old.needs_reveal(ReadoutGeometry { reached: true, content_top: 401.0, ..unchanged }, false));
+        let off_after_reflow = ReadoutGeometry {
+            visible: false, content_top: 490.0, ..unchanged
+        };
+        let partly_visible = ReadoutGeometry { reached: false, ..old };
+        assert!(partly_visible.needs_reveal(off_after_reflow, true));
+        assert!(!partly_visible.needs_reveal(off_after_reflow, false));
+        assert!(!partly_visible.needs_reveal(ReadoutGeometry { visible: true, ..off_after_reflow }, true));
+        assert!(!partly_visible.needs_reveal(ReadoutGeometry { content_top: 400.0, ..off_after_reflow }, true));
+        assert!(!(ReadoutGeometry { visible: false, ..partly_visible }).needs_reveal(off_after_reflow, true));
         assert!(reached_row(Rect::from_min_max(pos2(240.0, 85.0), pos2(500.0, 180.0)), clip));
         assert!(!reached_row(Rect::from_min_max(pos2(240.0, 138.0), pos2(500.0, 230.0)), clip));
         assert!(reached_row(Rect::from_min_max(pos2(240.0, 75.0), pos2(500.0, 335.0)), clip));
