@@ -10280,13 +10280,14 @@ mod tests {
         for (w, h, scale) in [(1920., 1080., 1.8), (700., 480., 1.5)] {
             for sort in [true, false] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let full = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
                 let drawer = Rect::from_min_max(full.min, pos2(w, h - chrome::footer_height(full, scale)));
                 let body = Rect::from_min_max(pos2(0., chrome::header_height(drawer, scale)), drawer.max);
                 let model = sample_model(LibraryTab::AllGames);
                 let mut state = if sort { LibraryFilterDrawerState::sort_menu(0.) }
                     else { LibraryFilterDrawerState::new(0.) };
-                let (_, close, shapes) = w07_sort_frame(&ctx, &mut state, full, scale, &model, vec![]);
+                let (_, close, shapes) = w07_sort_frame(&ctx, &mut textures, &mut state, full, scale, &model, vec![]);
                 assert!(!close);
                 // Real entry point, no Glow context: no invented callback. Only
                 // the body rect is shaded, never the header or the footer.
@@ -10811,16 +10812,16 @@ mod tests {
     }
 
     fn multirow_frame(
-        ctx: &egui::Context, bp: &mut BigPicture, screen: Rect, view: Rect,
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures, bp: &mut BigPicture, screen: Rect, view: Rect,
         model: &LibraryModel, activate: bool,
     ) -> (f32, f32, Option<LibraryAction>) {
-        let (pos, height, action, _) = multirow_frame_with_scroll(ctx, bp, screen, view, model, activate, 0.0, None);
+        let (pos, height, action, _) = multirow_frame_with_scroll(ctx, textures, bp, screen, view, model, activate, 0.0, None);
         (pos, height, action)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn multirow_frame_with_scroll(
-        ctx: &egui::Context, bp: &mut BigPicture, screen: Rect, view: Rect,
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures, bp: &mut BigPicture, screen: Rect, view: Rect,
         model: &LibraryModel, activate: bool, stick: f32, inject_wheel: Option<f32>,
     ) -> (f32, f32, Option<LibraryAction>, f32) {
         let theme = Theme::default();
@@ -10862,7 +10863,7 @@ mod tests {
             bp.focus.end(&first, LibraryTab::AllGames.id());
             result = (saved, height, action, wheel);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         result
     }
 
@@ -10871,6 +10872,7 @@ mod tests {
         for size in [vec2(1280.0, 720.0), vec2(1920.0, 1080.0)] {
             for count in [999, 1000, 1001] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
                 let screen = Rect::from_min_size(Pos2::ZERO, size);
                 let view = screen.shrink2(vec2(0.0, 40.0));
@@ -10884,23 +10886,23 @@ mod tests {
                 let selected = &model.games[0];
                 let mut bp = BigPicture::default();
                 bp.focus.current = Some(selected.focus_id);
-                multirow_frame(&ctx, &mut bp, screen, view, &model, false);
-                multirow_frame_with_scroll(&ctx, &mut bp, screen, view, &model, false, stride * 1000.0, None);
+                multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
+                multirow_frame_with_scroll(&ctx, &mut textures, &mut bp, screen, view, &model, false, stride * 1000.0, None);
                 let bottom = bp.scroller("page").target;
                 bp.scroller("page").pos = bottom; // wheel/stick has stopped at the final row
-                let (_, _, idle) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+                let (_, _, idle) = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
                 assert!(idle.is_none());
                 assert!(!bp.focus.focused().unwrap().0.intersect(view).is_positive());
                 assert_eq!(bp.scroller("page").target, bottom, "manual scrolling must not fight focus");
-                let (_, _, first) = multirow_frame(&ctx, &mut bp, screen, view, &model, true);
+                let (_, _, first) = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, true);
                 assert!(first.is_none(), "do not open the virtual-only selected card");
                 assert_eq!(bp.focus.current, Some(selected.focus_id));
                 let restored = bp.scroller("page").target;
                 assert!(restored < bottom);
                 bp.scroller("page").pos = restored;
-                assert!(multirow_frame(&ctx, &mut bp, screen, view, &model, false).2.is_none());
+                assert!(multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false).2.is_none());
                 assert!(bp.focus.focused().unwrap().0.intersect(view).is_positive());
-                assert_eq!(multirow_frame(&ctx, &mut bp, screen, view, &model, true).2,
+                assert_eq!(multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, true).2,
                     Some(LibraryAction::OpenGame(selected.app_id)));
             }
         }
@@ -10913,17 +10915,18 @@ mod tests {
         let (model, cols, stride) = multirow_fixture(view);
         for touch in [false, true] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
             let mut bp = BigPicture::default();
             let old = &model.games[0];
             bp.focus.current = Some(old.focus_id);
-            multirow_frame(&ctx, &mut bp, screen, view, &model, false);
-            multirow_frame_with_scroll(&ctx, &mut bp, screen, view, &model, false, stride * 100.0, None);
+            multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
+            multirow_frame_with_scroll(&ctx, &mut textures, &mut bp, screen, view, &model, false, stride * 100.0, None);
             let bottom = bp.scroller("page").target;
             bp.scroller("page").pos = bottom;
-            multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+            multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
             assert!(!bp.focus.focused().unwrap().0.intersect(view).is_positive());
-            let frame = |bp: &mut BigPicture, now, dir, press, events| {
+            let mut frame = |bp: &mut BigPicture, now, dir, press, events| {
                 let mut action = None;
                 let theme = Theme::default();
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() }, |ui| {
@@ -10935,7 +10938,7 @@ mod tests {
                     input.now = now;
                     action = draw_inner(bp, &mut child, input, &model).1;
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 action
             };
             if touch {
@@ -10965,6 +10968,7 @@ mod tests {
     fn steam_library_multirow_settled_return_starts_at_saved_offset_and_app_focus() {
         use super::super::super::{Page, Tab};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
         let (model, cols, stride) = multirow_fixture(view);
@@ -10982,17 +10986,17 @@ mod tests {
             sc.pos = offset;
             sc.target = offset;
         }
-        let (before_pos, _, _) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        let (before_pos, _, _) = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
         let before_rect = bp.focus.focused().unwrap().0;
         assert!(before_rect.intersect(view).is_positive());
-        let (_, _, action) = multirow_frame(&ctx, &mut bp, screen, view, &model, true);
+        let (_, _, action) = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, true);
         assert!(matches!(action, Some(LibraryAction::OpenGame(id)) if id == picked.app_id));
         // This is the live OpenGame dispatch's page transition.
         bp.open(Page::Game(picked.app_id), 2.0);
         assert_eq!(bp.page(), Page::Game(picked.app_id));
         bp.back(3.0);
         assert_eq!(bp.page(), Page::Tab(Tab::Library));
-        let (first_return_pos, _, _) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        let (first_return_pos, _, _) = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
         assert_eq!(first_return_pos, before_pos);
         assert_eq!(bp.focus.current, Some(picked.focus_id));
         assert_eq!(bp.focus.focused().unwrap().0, before_rect);
@@ -11002,6 +11006,7 @@ mod tests {
     fn steam_library_multirow_confirm_during_page_jump_cannot_open_and_fresh_a_can() {
         use super::super::super::{Page, Tab};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
         let (model, cols, stride) = multirow_fixture(view);
@@ -11013,10 +11018,10 @@ mod tests {
         bp.focus.current = Some(picked.focus_id);
         bp.scroller("page").pos = offset;
         bp.scroller("page").target = offset;
-        multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
         let theme = Theme::default();
-        let mut page_target = None;
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut jumps = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
             child.set_clip_rect(view);
             bp.focus.begin(&child, None, true);
@@ -11025,25 +11030,31 @@ mod tests {
             input.rt = true;
             let ids: Vec<_> = model.games.iter().map(|game| game.focus_id).collect();
             let jump = trigger_page_target(&bp, &input, false, cols, stride, &ids,
-                |id| ids.iter().position(|&known| known == id)).unwrap();
-            assert_ne!(jump, picked.focus_id);
+                |id| ids.iter().position(|&known| known == id));
             let (_, action) = draw_inner(&mut bp, &mut child, input, &model);
-            assert_eq!(action, None, "RT navigation cannot open either row");
-            assert_eq!(bp.focus.current, Some(jump));
-            page_target = Some(jump);
+            jumps.push((jump, action, bp.focus.current));
         });
+        textures.finish(&mut out);
+        let mut page_target = None;
+        for (jump, action, focus) in jumps {
+            let jump = jump.unwrap();
+            assert_ne!(jump, picked.focus_id);
+            assert_eq!(action, None, "RT navigation cannot open either row");
+            assert_eq!(focus, Some(jump));
+            page_target = Some(jump);
+        }
         let page_target = page_target.unwrap();
         let app = model.games.iter().find(|game| game.focus_id == page_target).unwrap().app_id;
-        assert!(multirow_frame(&ctx, &mut bp, screen, view, &model, true).2.is_none());
+        assert!(multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, true).2.is_none());
         let target = bp.scroller("page").target;
         bp.scroller("page").pos = target;
-        assert!(multirow_frame(&ctx, &mut bp, screen, view, &model, false).2.is_none());
-        let (_, _, action) = multirow_frame(&ctx, &mut bp, screen, view, &model, true);
+        assert!(multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false).2.is_none());
+        let (_, _, action) = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, true);
         assert_eq!(action, Some(LibraryAction::OpenGame(app)));
         bp.open(Page::Game(app), 2.0);
         bp.back(3.0);
         assert_eq!(bp.page(), Page::Tab(Tab::Library));
-        let (returned, _, _) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        let (returned, _, _) = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
         assert_eq!(returned, target);
         assert_eq!(bp.focus.current, Some(page_target));
     }
@@ -11256,6 +11267,7 @@ mod tests {
     #[test]
     fn wave21_favorite_removed_during_reorder_preserves_neighbor_without_replaying_a() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
         let (mut model, cols, _) = multirow_fixture(view);
@@ -11270,10 +11282,10 @@ mod tests {
         bp.tab = super::super::super::Tab::Library;
         bp.stack.clear();
         bp.focus.current = Some(selected);
-        multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
         model.games.remove(index);
         model.games.reverse();
-        let (_, _, action) = multirow_frame(&ctx, &mut bp, screen, view, &model, true);
+        let (_, _, action) = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, true);
         assert!(action.is_none());
         assert_eq!(bp.focus.current, Some(neighbor));
         assert!(bp.focus.exists(neighbor));
@@ -11283,6 +11295,7 @@ mod tests {
     fn steam_library_multirow_empty_filter_drops_old_card_after_scroll_clamps() {
         use super::super::super::Tab;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
         let (mut model, cols, stride) = multirow_fixture(view);
@@ -11298,11 +11311,11 @@ mod tests {
             sc.pos = stride * 6.0;
             sc.target = sc.pos;
         }
-        let (_, _, action) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        let (_, _, action) = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
         assert!(action.is_none());
         assert_eq!(bp.scroller("page").pos, 0.0);
         assert!(!bp.focus.exists(old));
-        let (after, _, action) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        let (after, _, action) = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
         assert_eq!(after, 0.0);
         assert!(action.is_none());
         assert_ne!(bp.focus.current, Some(old));
@@ -11313,6 +11326,7 @@ mod tests {
     fn steam_library_multirow_filter_never_leaves_retained_app_active_while_hidden() {
         use super::super::super::Tab;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, false);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
@@ -11332,7 +11346,7 @@ mod tests {
             sc.pos = stride * 6.0 + 18.0;
             sc.target = sc.pos;
         }
-        let _ = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        let _ = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
         assert!(bp.focus.focused().unwrap().0.intersect(view).is_positive());
 
         // A real facet result can keep the same AppId while removing all of
@@ -11340,24 +11354,24 @@ mod tests {
         model.games.drain(..old_index);
         model.active_filter_count = 1;
         assert_eq!(model.games[0].focus_id, retained_id);
-        let (_, _, stale_activation) = multirow_frame(&ctx, &mut bp, screen, view, &model, true);
+        let (_, _, stale_activation) = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, true);
         assert!(!matches!(stale_activation, Some(LibraryAction::OpenGame(_))),
             "first update must not replay A on the hidden game");
         // Run the real Scroller until it settles without replaying the A
         // captured by the structural update. Only a new A may activate.
         let mut settled = false;
         for _ in 0..90 {
-            let (_, _, idle_action) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+            let (_, _, idle_action) = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
             assert!(idle_action.is_none());
             let sc = bp.scroller("page");
             if (sc.target - sc.pos).abs() < 0.01 { settled = true; break; }
         }
         assert!(settled, "the retained card must not wait forever for a repaint");
-        let (stable_offset, _, _) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        let (stable_offset, _, _) = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
         assert_eq!(bp.focus.current, Some(retained_id));
         assert!(bp.focus.focused().unwrap().0.intersect(view).is_positive(),
             "retained game must scroll into view, offset={stable_offset}");
-        let (_, _, visible_activation) = multirow_frame(&ctx, &mut bp, screen, view, &model, true);
+        let (_, _, visible_activation) = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, true);
         assert!(matches!(visible_activation, Some(LibraryAction::OpenGame(id)) if id == retained_app));
 
         // Intentionally scroll away from the selected item in the unchanged
@@ -11368,7 +11382,7 @@ mod tests {
             sc.pos = manual_offset;
             sc.target = manual_offset;
         }
-        let _ = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        let _ = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
         assert_eq!(bp.focus.current, Some(retained_id));
         assert!(!bp.focus.focused().unwrap().0.intersect(view).is_positive());
         assert!((bp.scroller("page").target - manual_offset).abs() < 0.01);
@@ -11378,6 +11392,7 @@ mod tests {
     fn steam_library_multirow_filter_yields_to_real_wheel_and_right_stick_then_recovers() {
         use super::super::super::Tab;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
         let (mut model, cols, stride) = multirow_fixture(view);
@@ -11395,7 +11410,7 @@ mod tests {
             sc.pos = stride * 6.0 + 18.0;
             sc.target = sc.pos;
         }
-        let _ = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        let _ = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
         assert!(bp.focus.focused().unwrap().0.intersect(view).is_positive());
         model.games.drain(..old_index);
         model.active_filter_count = 1;
@@ -11404,7 +11419,7 @@ mod tests {
         // An A from that same frame must not open the invisible old target.
         let prior = bp.scroller("page").target;
         let (_, height, old_a, wheel) = multirow_frame_with_scroll(
-            &ctx, &mut bp, screen, view, &model, true, 0.0, Some(110.0),
+            &ctx, &mut textures, &mut bp, screen, view, &model, true, 0.0, Some(110.0),
         );
         assert!(wheel > 0.0, "fixture must exercise the visible view's real wheel path");
         assert!(old_a.is_none(), "hidden game cannot consume the input as OpenGame");
@@ -11417,7 +11432,7 @@ mod tests {
         for _ in 0..2 {
             let prior = bp.scroller("page").target;
             let (_, _, blocked, wheel) = multirow_frame_with_scroll(
-                &ctx, &mut bp, screen, view, &model, true, -30.0, None,
+                &ctx, &mut textures, &mut bp, screen, view, &model, true, -30.0, None,
             );
             assert!(blocked.is_none());
             assert!((bp.scroller("page").target - (prior - wheel - 30.0).clamp(0.0, max_scroll)).abs() < 0.01);
@@ -11427,7 +11442,7 @@ mod tests {
         // Once manual input drains, the pending structural recovery can run.
         let mut visible = false;
         for _ in 0..120 {
-            let (_, _, idle_action) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+            let (_, _, idle_action) = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
             assert!(idle_action.is_none());
             if bp.focus.focused().is_some_and(|(r, _)| r.intersect(view).is_positive()) {
                 visible = true;
@@ -13755,6 +13770,7 @@ mod tests {
         for skin in ActiveSkin::ALL {
             for (w, h, zoom) in [(1280.0, 720.0, 1.0), (1280.0, 720.0, 1.5), (1640.0, 900.0, 1.25)] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
                 let mut bp = BigPicture::default();
                 bp.skin.set_skin(skin);
@@ -13765,7 +13781,7 @@ mod tests {
                 let opened = bp.consume_library_sort_open(&page, &[(Press::Y, false)], 1.0);
                 assert_eq!(opened, skin.is_steam_game_mode());
                 if let Some(state) = bp.library_filter_drawer.as_mut() {
-                    let (action, close, _) = w07_sort_frame(&ctx, state, screen, zoom, &model, vec![]);
+                    let (action, close, _) = w07_sort_frame(&ctx, &mut textures, state, screen, zoom, &model, vec![]);
                     assert_eq!((action, close), (None, false));
                     assert_eq!(state.focus.current, Some(sort_menu_id(model.sort_mode)));
                     assert!(state.handle_press(Press::B, 2.0));
@@ -13826,14 +13842,15 @@ mod tests {
     type SortFrame = (Option<LibraryAction>, bool, Vec<Shape>);
 
     fn w07_sort_frame(
-        ctx: &egui::Context, state: &mut LibraryFilterDrawerState, screen: Rect,
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures, state: &mut LibraryFilterDrawerState, screen: Rect,
         scale: f32, model: &LibraryModel, events: Vec<egui::Event>,
     ) -> SortFrame {
-        sort_frame_observe(ctx, state, screen, scale, model, events, |_, _| {})
+        sort_frame_observe(ctx, textures, state, screen, scale, model, events, |_, _| {})
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sort_frame_observe(
-        ctx: &egui::Context, state: &mut LibraryFilterDrawerState, screen: Rect,
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures, state: &mut LibraryFilterDrawerState, screen: Rect,
         scale: f32, model: &LibraryModel, events: Vec<egui::Event>,
         mut observe: impl FnMut(&Ui, &LibraryFilterDrawerState),
     ) -> SortFrame {
@@ -13846,7 +13863,7 @@ mod tests {
             result = draw_library_overlay(state, ui, drawer_screen, scale, now, model, false);
             observe(ui, state);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let action=result.0.map(|action|match action{
             LibraryAction::ScopedFilter{scope,collection,change}=>{assert_eq!(Some(scope),model.filter_scope);assert_eq!(collection.as_ref(),model.drilled_collection.as_ref().map(|(key,_)|key));*change}
             _=>panic!("unscoped overlay action"),
@@ -13857,21 +13874,22 @@ mod tests {
     #[test]
     fn w108_library_context_without_card_offers_real_library_actions() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let model = sample_model(LibraryTab::AllGames);
         let mut menu = LibraryFilterDrawerState::options_menu(1.0);
         assert!(menu.cancels(Press::Start) && menu.cancels(Press::B));
         assert!(!menu.handle_press(Press::A, 1.0));
-        let (action, close, _) = w07_sort_frame(&ctx, &mut menu, screen, 1.0, &model, vec![]);
+        let (action, close, _) = w07_sort_frame(&ctx, &mut textures, &mut menu, screen, 1.0, &model, vec![]);
         assert_eq!((action, close), (None, false), "no activation on the opening frame");
         assert!(!menu.handle_press(Press::Move(Dir::Right), 1.1));
         assert!(!menu.handle_press(Press::A, 1.1));
-        let (action, close, _) = w07_sort_frame(&ctx, &mut menu, screen, 1.0, &model, vec![]);
+        let (action, close, _) = w07_sort_frame(&ctx, &mut textures, &mut menu, screen, 1.0, &model, vec![]);
         assert_eq!((action, close), (None, false), "ignored horizontal edge cannot unmask paired A");
         assert_eq!(menu.focus.current, Some(Id::unique("bp-steam-library-options").with(0usize)));
         assert!(!menu.handle_press(Press::A, 1.2));
-        let (action, close, _) = w07_sort_frame(&ctx, &mut menu, screen, 1.0, &model, vec![]);
+        let (action, close, _) = w07_sort_frame(&ctx, &mut textures, &mut menu, screen, 1.0, &model, vec![]);
         assert_eq!((action, close), (Some(LibraryAction::OpenSearch), true));
     }
 
@@ -15284,10 +15302,11 @@ mod tests {
     #[test]
     fn w10_library_sort_picker_matches_skin_and_exposes_only_four_interactions() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let model = sample_model(LibraryTab::AllGames);
         let mut state = LibraryFilterDrawerState::sort_menu(0.0);
-        let (act, close, shapes) = sort_frame_observe(&ctx, &mut state, screen, 1.8, &model, vec![], |ui, state| {
+        let (act, close, shapes) = sort_frame_observe(&ctx, &mut textures, &mut state, screen, 1.8, &model, vec![], |ui, state| {
             let title = sort_menu_id(LibrarySortMode::Title);
             let hit = ui.ctx().read_response(title).expect("real focused row").interact_rect;
             assert!((hit.left() - 762.0).abs() < 2.0 && (hit.width() - 397.6).abs() < 2.0);
@@ -15319,10 +15338,11 @@ mod tests {
         let entries = SORT_MENU_ENTRIES.map(SortMenuEntry::label);
         for high_contrast in [false, true] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast));
             let mut state = LibraryFilterDrawerState::sort_menu(0.0);
             let (action, close, shapes) = sort_frame_observe(
-                &ctx, &mut state, screen, s, &model, vec![], |ui, state| {
+                &ctx, &mut textures, &mut state, screen, s, &model, vec![], |ui, state| {
                     let targets = SORT_MENU_ENTRIES.into_iter().filter(|entry| state.focus.exists(entry.id())).count();
                     assert_eq!(targets, 10);
                     for entry in SORT_MENU_ENTRIES {
@@ -15357,11 +15377,12 @@ mod tests {
     #[test]
     fn w07_sort_draws_six_options_moves_focus_without_mutation_and_confirms() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let mut model = sample_model(LibraryTab::AllGames);
         model.sort_mode = LibrarySortMode::Recent;
         let mut state = LibraryFilterDrawerState::sort_menu(0.0);
-        let (action, close, shapes) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
+        let (action, close, shapes) = w07_sort_frame(&ctx, &mut textures, &mut state, screen, 1.0, &model, vec![]);
         assert_eq!((action, close), (None, false));
         let labels: Vec<_> = shapes.iter().filter_map(|shape| match shape {
             Shape::Text(text) => Some(text.galley.text()),
@@ -15378,12 +15399,12 @@ mod tests {
         // Even with confirm present, movement alone must not silently commit a new sort.
         assert!(!state.handle_press(Press::Move(Dir::Down), 0.1));
         assert!(!state.handle_press(Press::A, 0.1));
-        let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
+        let (action, close, _) = w07_sort_frame(&ctx, &mut textures, &mut state, screen, 1.0, &model, vec![]);
         assert_eq!((action, close), (None, false));
         assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::ReleaseDate)));
         assert_eq!(model.sort_mode, LibrarySortMode::Recent);
         assert!(!state.handle_press(Press::A, 0.2));
-        let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
+        let (action, close, _) = w07_sort_frame(&ctx, &mut textures, &mut state, screen, 1.0, &model, vec![]);
         assert_eq!((action, close), (Some(LibraryAction::SetSort(LibrarySortMode::ReleaseDate)), true));
 
         let mut compact = LibraryFilterDrawerState::sort_menu(0.0);
@@ -15393,7 +15414,7 @@ mod tests {
         // Keep the large -> small transition. At end_pass egui swaps its widget
         // maps; a post-frame read_response may describe the old 1280x720 layout.
         let mut geometry = None;
-        let (action, close, _) = sort_frame_observe(&ctx, &mut compact, small, 1.3, &model, vec![], |ui, state| {
+        let (action, close, _) = sort_frame_observe(&ctx, &mut textures, &mut compact, small, 1.3, &model, vec![], |ui, state| {
             let full = state.focus.focused().expect("current frame focus registration").0;
             let hit = ui.ctx().read_response(selected).expect("current compact hit area").interact_rect;
             geometry = Some((full, hit));
@@ -15406,7 +15427,7 @@ mod tests {
         // The whole row, not a barely visible sliver, must have scrolled into view.
         assert!(hit.expand(0.5).contains_rect(full), "full row {full:?} vs compact hit area {hit:?}");
         assert!(!compact.handle_press(Press::A, 0.3));
-        let (action, close, _) = w07_sort_frame(&ctx, &mut compact, small, 1.3, &model, vec![]);
+        let (action, close, _) = w07_sort_frame(&ctx, &mut textures, &mut compact, small, 1.3, &model, vec![]);
         assert_eq!((action, close), (Some(LibraryAction::SetSort(LibrarySortMode::Size)), true));
     }
 
@@ -15415,14 +15436,15 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1600.0));
         for entry in SORT_MENU_ENTRIES {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut model = sample_model(LibraryTab::AllGames);
             let mode = entry.selectable().expect("typed sort key");
             model.sort_mode = mode;
             let mut state = LibraryFilterDrawerState::sort_menu(0.0);
-            let (action, closed, _) = w07_sort_frame(&ctx,&mut state,screen,1.0,&model,vec![]);
+            let (action, closed, _) = w07_sort_frame(&ctx, &mut textures,&mut state,screen,1.0,&model,vec![]);
             assert_eq!((action, closed, state.focus.current),(None,false,Some(entry.id())));
             assert!(!state.handle_press(Press::A,0.2));
-            let (action,closed,_) = w07_sort_frame(&ctx,&mut state,screen,1.0,&model,vec![]);
+            let (action,closed,_) = w07_sort_frame(&ctx, &mut textures,&mut state,screen,1.0,&model,vec![]);
             assert_eq!((action,closed),(Some(LibraryAction::SetSort(mode)),true));
         }
     }
@@ -15430,11 +15452,12 @@ mod tests {
     #[test]
     fn w34_sort_one_visible_pixel_and_wheel_confirm_only_reveal_then_fresh_select() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
         let model = sample_model(LibraryTab::AllGames);
         let mut state = LibraryFilterDrawerState::sort_menu(0.0);
         let scale = 1.3;
-        assert_eq!((w07_sort_frame(&ctx, &mut state, screen, scale, &model, vec![]).0), None);
+        assert_eq!((w07_sort_frame(&ctx, &mut textures, &mut state, screen, scale, &model, vec![]).0), None);
         let clip = state.sort_choice_painted.as_ref().expect("settled opening paint").scope.clip;
         let id = sort_menu_id(LibrarySortMode::Size);
         state.focus.current = Some(id);
@@ -15444,7 +15467,7 @@ mod tests {
         state.scroll.pos = offset;
         state.scroll.target = offset;
         state.handle_press(Press::A, 0.1);
-        let (action, close, _) = sort_frame_observe(&ctx, &mut state, screen, scale, &model, vec![], |ui, state| {
+        let (action, close, _) = sort_frame_observe(&ctx, &mut textures, &mut state, screen, scale, &model, vec![], |ui, state| {
             let full = state.focus.focused().expect("still focused row").0;
             let hit = ui.ctx().read_response(id).expect("visible sliver").interact_rect;
             assert!(!clip.contains_rect(full));
@@ -15454,7 +15477,7 @@ mod tests {
         assert!(state.scroll.target > offset);
         for _ in 0..3 {
             state.scroll.pos = state.scroll.target;
-            let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, scale, &model, vec![]);
+            let (action, close, _) = w07_sort_frame(&ctx, &mut textures, &mut state, screen, scale, &model, vec![]);
             assert_eq!((action, close), (None, false), "reveal never queues an A");
         }
         let settled_pos = state.scroll.pos;
@@ -15466,11 +15489,11 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         state.handle_press(Press::A, 0.2);
-        let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, scale, &model,
+        let (action, close, _) = w07_sort_frame(&ctx, &mut textures, &mut state, screen, scale, &model,
             vec![egui::Event::PointerMoved(target), wheel]);
         assert_eq!((action, close), (None, false), "wheel+A cannot write");
         state.handle_press(Press::A, 0.3);
-        let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, scale, &model, vec![]);
+        let (action, close, _) = w07_sort_frame(&ctx, &mut textures, &mut state, screen, scale, &model, vec![]);
         assert_eq!((action, close), (None, false), "unsettled/freshly moved paint cannot write");
         // Restore the known revealed scroll coordinate in the isolated
         // fixture while real wheel smoothing drains; only a genuinely stable
@@ -15478,7 +15501,7 @@ mod tests {
         for _ in 0..64 {
             state.scroll.pos = settled_pos;
             state.scroll.target = settled_pos;
-            let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, scale, &model, vec![]);
+            let (action, close, _) = w07_sort_frame(&ctx, &mut textures, &mut state, screen, scale, &model, vec![]);
             assert_eq!((action, close), (None, false));
             if state.sort_choice_painted.as_ref().is_some_and(|paint| paint.rows.iter().any(|row| row.entry.id() == id)) {
                 break;
@@ -15487,10 +15510,10 @@ mod tests {
         assert_eq!(state.focus.current, Some(id));
         assert!(state.sort_choice_painted.as_ref().unwrap().rows.iter().any(|row| row.entry.id() == id));
         state.handle_press(Press::A, 0.4);
-        let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, scale, &model, vec![]);
+        let (action, close, _) = w07_sort_frame(&ctx, &mut textures, &mut state, screen, scale, &model, vec![]);
         assert_eq!((action, close), (Some(LibraryAction::SetSort(LibrarySortMode::Size)), true));
         state.handle_press(Press::A, 0.5);
-        let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, scale, &model, vec![]);
+        let (action, close, _) = w07_sort_frame(&ctx, &mut textures, &mut state, screen, scale, &model, vec![]);
         assert_eq!((action, close), (None, true), "the terminal picker cannot write again");
         assert_eq!(model.sort_mode, LibrarySortMode::Title);
     }
@@ -15566,31 +15589,33 @@ mod tests {
     fn w12_sort_explicit_cancel_at_100_125_150_percent(){
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.,1080.));
         for scale in [1.,1.25,1.5]{
-            let ctx=egui::Context::default();let model=sample_model(LibraryTab::AllGames);
+            let ctx=egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let model=sample_model(LibraryTab::AllGames);
             let mut state=LibraryFilterDrawerState::sort_menu(0.);
-            let (action,close,_)=w07_sort_frame(&ctx,&mut state,screen,scale,&model,vec![]);
+            let (action,close,_)=w07_sort_frame(&ctx, &mut textures,&mut state,screen,scale,&model,vec![]);
             assert_eq!((action,close),(None,false));
             let id=w08_sort_cancel_id();
             assert!(state.focus.exists(id));
             state.focus.current=Some(SORT_MENU_ENTRIES.last().unwrap().id());
             assert!(!state.handle_press(Press::Move(Dir::Down),0.1));
             assert!(!state.handle_press(Press::A,0.1));
-            let (action,close,_)=w07_sort_frame(&ctx,&mut state,screen,scale,&model,vec![]);
+            let (action,close,_)=w07_sort_frame(&ctx, &mut textures,&mut state,screen,scale,&model,vec![]);
             assert_eq!((action,close),(None,false),"direction and A only reveal Cancel");
             assert_eq!(state.focus.current,Some(id));
             if state.scroll.pos != state.scroll.target {
                 assert!(!state.handle_press(Press::A,0.2));
-                let (action,close,_)=w07_sort_frame(&ctx,&mut state,screen,scale,&model,vec![]);
+                let (action,close,_)=w07_sort_frame(&ctx, &mut textures,&mut state,screen,scale,&model,vec![]);
                 assert_eq!((action,close),(None,false),"unsettled A cannot cancel");
             }
             state.scroll.pos=state.scroll.target;
-            let (action,close,_)=sort_frame_observe(&ctx,&mut state,screen,scale,&model,vec![],|ui,state|{
+            let (action,close,_)=sort_frame_observe(&ctx, &mut textures,&mut state,screen,scale,&model,vec![],|ui,state|{
                 let (row,clip)=state.sort_cancel_painted.expect("fully painted Cancel");
                 assert!(clip.contains_rect(row));
                 assert!(ui.ctx().read_response(id).is_some_and(|r|r.interact_rect.is_positive()));
             });
             assert_eq!((action,close),(None,false),"no queued activation");
-            let (action,close,_)=w07_sort_frame(&ctx,&mut state,screen,scale,&model,vec![]);
+            let (action,close,_)=w07_sort_frame(&ctx, &mut textures,&mut state,screen,scale,&model,vec![]);
             assert_eq!((action,close),(None,false));
             assert!(ctx.read_response(id).is_some_and(|r|r.interact_rect.is_positive()));
             // Independently exercise direct focus and A before a settled paint.
@@ -15599,30 +15624,31 @@ mod tests {
             // the real short viewport for the independent offscreen branch.
             let direct_screen=Rect::from_min_size(Pos2::ZERO,vec2(640.,360.));
             let direct_ctx=egui::Context::default();
+            let mut direct_textures = crate::test_textures::FrameTextures::default();
             let mut direct=LibraryFilterDrawerState::sort_menu(0.);
-            let (action,close,_)=w07_sort_frame(&direct_ctx,&mut direct,direct_screen,scale,&model,vec![]);
+            let (action,close,_)=w07_sort_frame(&direct_ctx, &mut direct_textures,&mut direct,direct_screen,scale,&model,vec![]);
             assert_eq!((action,close),(None,false));
             assert!(direct.sort_cancel_painted.is_none());
             direct.focus.current=Some(id);
             assert!(!direct.handle_press(Press::A,0.2));
-            let (action,close,_)=w07_sort_frame(&direct_ctx,&mut direct,direct_screen,scale,&model,vec![]);
+            let (action,close,_)=w07_sort_frame(&direct_ctx, &mut direct_textures,&mut direct,direct_screen,scale,&model,vec![]);
             assert_eq!((action,close),(None,false));
             direct.scroll.pos=direct.scroll.target;
-            let (action,close,_)=sort_frame_observe(&direct_ctx,&mut direct,direct_screen,scale,&model,vec![],|ui,state|{
+            let (action,close,_)=sort_frame_observe(&direct_ctx, &mut direct_textures,&mut direct,direct_screen,scale,&model,vec![],|ui,state|{
                 let (row,clip)=state.sort_cancel_painted.expect("fully painted direct Cancel");
                 assert!(clip.contains_rect(row));
                 assert!(ui.ctx().read_response(id).is_some_and(|r|r.interact_rect.is_positive()));
             });
             assert_eq!((action,close),(None,false));
-            let (action,close,_)=w07_sort_frame(&direct_ctx,&mut direct,direct_screen,scale,&model,vec![]);
+            let (action,close,_)=w07_sort_frame(&direct_ctx, &mut direct_textures,&mut direct,direct_screen,scale,&model,vec![]);
             assert_eq!((action,close),(None,false));
             assert!(direct_ctx.read_response(id).is_some_and(|r|r.interact_rect.is_positive()));
             assert!(!direct.handle_press(Press::A,0.3));
-            let (action,close,_)=w07_sort_frame(&direct_ctx,&mut direct,direct_screen,scale,&model,vec![]);
+            let (action,close,_)=w07_sort_frame(&direct_ctx, &mut direct_textures,&mut direct,direct_screen,scale,&model,vec![]);
             assert_eq!((action,close),(None,true));
             assert_eq!(model.sort_mode,LibrarySortMode::Title);
             assert!(!state.handle_press(Press::A,0.3));
-            let (action,close,_)=w07_sort_frame(&ctx,&mut state,screen,scale,&model,vec![]);
+            let (action,close,_)=w07_sort_frame(&ctx, &mut textures,&mut state,screen,scale,&model,vec![]);
             assert_eq!((action,close),(None,true));
             assert_eq!(model.sort_mode,LibrarySortMode::Title);
         }
@@ -15631,14 +15657,15 @@ mod tests {
     #[test]
     fn w177_sort_navigation_preserves_review_on_cancel() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1600.0));
         let mut model = sample_model(LibraryTab::AllGames);
         model.sort_mode = LibrarySortMode::ReviewScore;
         let mut state = LibraryFilterDrawerState::sort_menu(0.0);
-        let _ = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
+        let _ = w07_sort_frame(&ctx, &mut textures, &mut state, screen, 1.0, &model, vec![]);
         assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::ReviewScore)));
         assert!(!state.handle_press(Press::Move(Dir::Up), 0.1));
-        let _ = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
+        let _ = w07_sort_frame(&ctx, &mut textures, &mut state, screen, 1.0, &model, vec![]);
         assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::Metacritic)));
         assert!(state.handle_press(Press::B, 0.2));
         assert_eq!(model.sort_mode, LibrarySortMode::ReviewScore);
@@ -15647,29 +15674,30 @@ mod tests {
     #[test]
     fn w07_sort_pointer_selects_only_on_release_and_scrim_cancels() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let model = sample_model(LibraryTab::AllGames);
         let mut state = LibraryFilterDrawerState::sort_menu(0.0);
         let btn = |pos, pressed| egui::Event::PointerButton {
             pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
         };
-        let _ = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![]);
+        let _ = w07_sort_frame(&ctx, &mut textures, &mut state, screen, 1.0, &model, vec![]);
         let id = sort_menu_id(LibrarySortMode::Size);
         let row = ctx.read_response(id).expect("real sort choice").rect.center();
         for events in [vec![egui::Event::PointerMoved(row)], vec![btn(row, true)]] {
-            let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, events);
+            let (action, close, _) = w07_sort_frame(&ctx, &mut textures, &mut state, screen, 1.0, &model, events);
             assert_eq!((action, close), (None, false));
         }
-        let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![btn(row, false)]);
+        let (action, close, _) = w07_sort_frame(&ctx, &mut textures, &mut state, screen, 1.0, &model, vec![btn(row, false)]);
         assert_eq!((action, close), (Some(LibraryAction::SetSort(LibrarySortMode::Size)), true));
 
         let mut state = LibraryFilterDrawerState::sort_menu(0.0);
         let scrim = pos2(50.0, 110.0);
         for events in [vec![egui::Event::PointerMoved(scrim)], vec![btn(scrim, true)]] {
-            let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, events);
+            let (action, close, _) = w07_sort_frame(&ctx, &mut textures, &mut state, screen, 1.0, &model, events);
             assert_eq!((action, close), (None, false));
         }
-        let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![btn(scrim, false)]);
+        let (action, close, _) = w07_sort_frame(&ctx, &mut textures, &mut state, screen, 1.0, &model, vec![btn(scrim, false)]);
         assert_eq!((action, close), (None, true));
         assert_eq!(model.sort_mode, LibrarySortMode::Title);
     }
@@ -15960,12 +15988,13 @@ mod tests {
     #[test]
     fn w17_sort_cancel_direction_and_a_only_reveal_then_require_a_new_a() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 300.0));
         let scale = 1.5;
         let model = sample_model(LibraryTab::AllGames);
         let mut state = LibraryFilterDrawerState::sort_menu(0.0);
-        let frame = |state: &mut LibraryFilterDrawerState| {
-            let (action, close, _) = w07_sort_frame(&ctx, state, screen, scale, &model, vec![]);
+        let mut frame = |state: &mut LibraryFilterDrawerState| {
+            let (action, close, _) = w07_sort_frame(&ctx, &mut textures, state, screen, scale, &model, vec![]);
             (action, close)
         };
         assert_eq!(frame(&mut state), (None, false));
@@ -15990,6 +16019,7 @@ mod tests {
         use super::super::super::{Page, Tab, steam_skin_switch::ActiveSkin};
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
         let (mut model, cols, stride) = multirow_fixture(view);
@@ -16007,18 +16037,18 @@ mod tests {
         let offset = stride * 6.0 + 18.0;
         bp.scroller("page").pos = offset;
         bp.scroller("page").target = offset;
-        let _ = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        let _ = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
         let original_rect = bp.focus.focused().unwrap().0;
         let source = Page::Tab(Tab::Library);
         let opening = [(Press::A, false), (Press::Y, false)];
         assert!(bp.consume_library_sort_open(&source, &opening, 1.0));
         bp.focus.pause_frame();
         let state = bp.library_filter_drawer.as_mut().unwrap();
-        let (action, close, _) = w07_sort_frame(&ctx, state, screen, 1.0, &model, vec![]);
+        let (action, close, _) = w07_sort_frame(&ctx, &mut textures, state, screen, 1.0, &model, vec![]);
         assert_eq!((action, close), (None, false), "opening A must not confirm");
         assert!(state.handle_press(Press::B, 2.0));
         bp.close_library_filter_drawer();
-        let (returned, _, action) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        let (returned, _, action) = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
         assert_eq!(returned, offset);
         assert!(action.is_none());
         assert_eq!(bp.focus.current, Some(id));
@@ -16027,15 +16057,15 @@ mod tests {
         assert!(bp.consume_library_sort_open(&source, &[(Press::Y, false)], 3.0));
         bp.focus.pause_frame();
         let state = bp.library_filter_drawer.as_mut().unwrap();
-        let _ = w07_sort_frame(&ctx, state, screen, 1.0, &model, vec![]);
+        let _ = w07_sort_frame(&ctx, &mut textures, state, screen, 1.0, &model, vec![]);
         // Title -> friends -> achievements -> playtime -> Recent.
         for now in [3.04, 3.08, 3.12, 3.16] {
             assert!(!state.handle_press(Press::Move(Dir::Down), now));
-            let (action, close, _) = w07_sort_frame(&ctx, state, screen, 1.0, &model, vec![]);
+            let (action, close, _) = w07_sort_frame(&ctx, &mut textures, state, screen, 1.0, &model, vec![]);
             assert_eq!((action, close), (None, false));
         }
         assert!(!state.handle_press(Press::A, 3.2));
-        let (action, close, _) = w07_sort_frame(&ctx, state, screen, 1.0, &model, vec![]);
+        let (action, close, _) = w07_sort_frame(&ctx, &mut textures, state, screen, 1.0, &model, vec![]);
         assert!(close);
         let Some(LibraryAction::SetSort(LibrarySortMode::Recent)) = action else { panic!("explicit SetSort expected") };
         bp.close_library_filter_drawer();
@@ -16044,10 +16074,10 @@ mod tests {
         model.sort_mode = LibrarySortMode::Recent;
         model.games.rotate_left(i);
         assert_eq!(model.games[0].app_id, app_id);
-        let (_, _, blocked) = multirow_frame(&ctx, &mut bp, screen, view, &model, true);
+        let (_, _, blocked) = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, true);
         assert!(blocked.is_none(), "never open a hidden/virtual card during reposition");
         for _ in 0..90 {
-            let _ = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+            let _ = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
             let at_rest = {
                 let sc = bp.scroller("page");
                 (sc.pos - sc.target).abs() < 0.01
@@ -16056,10 +16086,10 @@ mod tests {
                 break;
             }
         }
-        let _ = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
+        let _ = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, false);
         assert_eq!(bp.focus.current, Some(id));
         assert!(bp.focus.focused().is_some_and(|(rect, _)| rect.intersect(view).is_positive()));
-        let (_, _, confirm) = multirow_frame(&ctx, &mut bp, screen, view, &model, true);
+        let (_, _, confirm) = multirow_frame(&ctx, &mut textures, &mut bp, screen, view, &model, true);
         assert_eq!(confirm, Some(LibraryAction::OpenGame(app_id)));
     }
 
@@ -17023,13 +17053,14 @@ mod tests {
     #[test]
     fn w12_filter_scope_change_closes_before_any_activation(){
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.,720.));
         let mut model=sample_model(LibraryTab::AllGames);
         let mut drawer=LibraryFilterDrawerState::new(0.);
         drawer.bind_scope(model.filter_scope.unwrap());
         drawer.press=true;
         model.filter_scope=Some(FilterScope{owner:8,visit:1,epoch:1});
-        let (action,closed,_)=w07_sort_frame(&ctx,&mut drawer,screen,1.,&model,vec![]);
+        let (action,closed,_)=w07_sort_frame(&ctx, &mut textures,&mut drawer,screen,1.,&model,vec![]);
         assert_eq!((action,closed),(None,true));
     }
 
@@ -17509,27 +17540,6 @@ fn w52_library_custom_cover_resize_replace_neighbor_and_reset_keep_exact_pixels(
             _ => false,
         }
     }
-    // Model the renderer boundary, not just an opaque user texture ID. Consume
-    // each ordered upload before checking the painted shape; retire frees after.
-    fn upload(delta: &mut egui::TexturesDelta, resident: &mut std::collections::HashMap<egui::TextureId, Arc<egui::ColorImage>>) {
-        for (id, patches) in std::mem::take(&mut delta.set) {
-            for patch in patches {
-                let egui::ImageData::Color(pixels) = patch.image;
-                if let Some([x, y]) = patch.pos {
-                    let image = Arc::make_mut(resident.get_mut(&id).expect("patch without upload"));
-                    let [w, h] = pixels.size;
-                    assert!(x + w <= image.width() && y + h <= image.height());
-                    let stride = image.width();
-                    for row in 0..h {
-                        let dst = (y + row) * stride + x;
-                        image.pixels[dst..dst + w].copy_from_slice(&pixels.pixels[row * w..(row + 1) * w]);
-                    }
-                } else {
-                    resident.insert(id, pixels);
-                }
-            }
-        }
-    }
     let ctx = egui::Context::default();
     let sources = [30, 90, 150].map(|seed| egui::ColorImage::new([280, 420],
         (0..280 * 420).map(|i| Color32::from_rgb(seed, (i % 280) as u8, (i / 280) as u8)).collect()));
@@ -17537,7 +17547,7 @@ fn w52_library_custom_cover_resize_replace_neighbor_and_reset_keep_exact_pixels(
         [STOCK, OLD, NEW][i], sources[i].clone(), egui::TextureOptions::NEAREST));
     let ids = handles.each_ref().map(|handle| handle.id());
     let loader = Arc::new(Loader(AtomicU8::new(0), ids));
-    let mut resident = std::collections::HashMap::new();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ctx.add_texture_loader(loader.clone());
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 900.0));
     let upstream = Id::new("same checked Steam root");
@@ -17564,24 +17574,25 @@ fn w52_library_custom_cover_resize_replace_neighbor_and_reset_keep_exact_pixels(
                 }, &hit, SpCapsuleStyle::default(), 1.0, 0.0,
                 primitives::CapsuleArtTreatment::Standard, |_, _| {});
         });
-        upload(&mut out.textures_delta, &mut resident);
-        let frees = std::mem::take(&mut out.textures_delta.free);
-        for (i, id) in ids.iter().copied().enumerate() {
-            let painted = out.shapes.iter().any(|layer| records(&layer.shape, id));
-            assert_eq!(painted, expected == Some(101 + i), "stage={stage}, app={app}, texture={id:?}");
-            if painted {
-                let seen = resident.get(&id).expect("painted a nonresident cover");
-                assert_eq!(seen.size, sources[i].size);
-                assert!(seen.pixels == sources[i].pixels, "cover content changed at stage={stage}, app={app}");
+        textures.with_frame(&mut out, |frame, output| {
+            for (i, id) in ids.iter().copied().enumerate() {
+                let painted = output.shapes.iter().any(|layer| records(&layer.shape, id));
+                assert_eq!(painted, expected == Some(101 + i), "stage={stage}, app={app}, texture={id:?}");
+                if painted {
+                    let seen = frame.image(id).expect("painted a nonresident cover");
+                    assert_eq!(seen.size, sources[i].size);
+                    assert!(seen.pixels == sources[i].pixels, "cover content changed at stage={stage}, app={app}");
+                }
             }
-        }
-        for id in frees { resident.remove(&id); }
+        });
     }
     drop(handles);
     let mut retired = ctx.run_ui(Default::default(), |_| {});
-    upload(&mut retired.textures_delta, &mut resident);
-    for id in std::mem::take(&mut retired.textures_delta.free) { resident.remove(&id); }
-    assert!(ids.iter().all(|id| !resident.contains_key(id)), "retired covers must leave the renderer");
+    textures.finish(&mut retired);
+    let mut after_retirement = ctx.run_ui(Default::default(), |_| {});
+    textures.with_frame(&mut after_retirement, |frame, _| {
+        assert!(ids.iter().all(|id| frame.image(*id).is_none()), "retired covers must leave the renderer");
+    });
 }
 
 #[cfg(test)]
