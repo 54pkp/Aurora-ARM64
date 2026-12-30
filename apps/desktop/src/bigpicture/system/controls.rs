@@ -20,6 +20,35 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, atomic::{AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 
+/// Per-family evidence from the existing passive route observation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum DefaultRoute<T> {
+    #[default]
+    Unknown,
+    VerifiedAbsent,
+    Present(T),
+}
+
+impl<T> DefaultRoute<T> {
+    fn interface(&self) -> Option<&T> {
+        if let Self::Present(value) = self { Some(value) } else { None }
+    }
+
+    fn map<U>(self, f: impl FnOnce(T) -> U) -> DefaultRoute<U> {
+        match self {
+            Self::Unknown => DefaultRoute::Unknown,
+            Self::VerifiedAbsent => DefaultRoute::VerifiedAbsent,
+            Self::Present(value) => DefaultRoute::Present(f(value)),
+        }
+    }
+}
+
+impl<T> From<Option<T>> for DefaultRoute<T> {
+    fn from(value: Option<T>) -> Self {
+        value.map_or(Self::Unknown, Self::Present)
+    }
+}
+
 // The Odin repaint policy needs a borrowed route, not an allocated page copy.
 impl super::super::BigPicture {
     pub(crate) fn passive_client_route(&self) -> bool {
@@ -51,6 +80,7 @@ const RADIO_FRESH_WINDOW: Duration = Duration::from_secs(4);
 static NEXT_QAM_RADIO_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_WIFI_JOIN_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_WIFI_DISCONNECT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_WIFI_DETAILS_ASSOCIATION: AtomicU64 = AtomicU64::new(1);
 const WIFI_JOIN_RESULT_VALID: Duration = Duration::from_secs(25);
 const NETWORK_OBSERVATION_VALID: Duration = Duration::from_secs(15);
 const WIFI_LINK_VALID: Duration = Duration::from_secs(4);
@@ -900,7 +930,8 @@ pub struct Controls {
     pub(crate) wifi_network_details: Option<WifiNetworkDetails>,
     scoped_wifi_readback: Option<ScopedWifiReadback>,
     ethernet_readback: Option<EthernetReadback>,
-    default_route_interfaces: [Option<String>; 2],
+    default_route_interfaces: [DefaultRoute<String>; 2],
+    connected_details_association: Option<(String, u64)>,
     /// Aggregate picker/serialization interlock, including discovery scans.
     pub wifi_busy: bool,
     /// A queued or active association/profile mutation, not discovery/readback.
@@ -1226,13 +1257,32 @@ impl Controls {
     /// Independent, display-only IPv4 / IPv6 default-route observations.
     /// These interface names never grant an action or select a speed sample.
     pub(crate) fn default_route_interfaces(&self) -> [Option<&str>; 2] {
-        self.default_route_interfaces.each_ref().map(Option::as_deref)
+        self.default_route_interfaces.each_ref().map(|route| route.interface().map(String::as_str))
+    }
+
+    /// Only the details leaf distinguishes proved absence from missing evidence.
+    /// The Internet root's existing interface-only projection remains unchanged.
+    pub(crate) fn default_route_details(&self) -> [(Option<&str>, bool); 2] {
+        self.default_route_interfaces.each_ref().map(|route| (
+            route.interface().map(String::as_str), matches!(route, DefaultRoute::VerifiedAbsent),
+        ))
     }
 
     /// This is distinct from the legacy AP picker/detail cache. A current
     /// connected receipt and non-busy controls are required for publication.
     pub(crate) fn wifi_network_details(&self) -> Option<&WifiNetworkDetails> {
         self.wifi_network_details.as_ref()
+    }
+
+    /// Opaque read-only evidence for this exact AP, never a disconnect ticket.
+    pub(crate) fn connected_details_association(&self, bssid: &str) -> Option<u64> {
+        if self.unavailable || self.pending_radio || self.wifi_busy || self.wifi_read_pending()
+            || !self.wifi_scan_device_ready
+        {
+            return None;
+        }
+        self.connected_details_association.as_ref().filter(|(peer, _)| peer.eq_ignore_ascii_case(bssid))
+            .map(|(_, epoch)| *epoch)
     }
 
     /// AP, address families and proxy are one fresh publication, not joined by SSID.
@@ -1396,6 +1446,7 @@ mod w52_net_join_owner_tests {
                 activation_path: "/fixture/activation/3".into(),
             },
             ap: "/fixture/ap/1".into(),
+            read_only_peer: None,
         };
         let sample = |generation| NetworkObservation { generation, at: now };
         s.update_wifi_disconnect_lease(Some((target.clone(), sample(1))), now);
@@ -1555,12 +1606,22 @@ pub(crate) struct WifiDisconnectTarget {
     owner: String,
     link: super::net_diag::WifiLinkIdentity,
     ap: String,
+    // Exact AP address from the existing owner-bound station observation.
+    // Not needed by, and does not participate in, a write capability.
+    read_only_peer: Option<String>,
+}
+
+impl WifiDisconnectTarget {
+    fn same_write_target(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.link == other.link && self.ap == other.ap
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct WifiDisconnectLease {
     target: WifiDisconnectTarget,
     id: u64,
+    details_epoch: Option<u64>,
     observed: NetworkObservation,
 }
 
@@ -1856,8 +1917,8 @@ trait Backend {
     fn ethernet_readback(&mut self) -> Option<EthernetReadback> {
         None
     }
-    fn default_route_interfaces(&mut self) -> [Option<String>; 2] {
-        [None, None]
+    fn default_route_interfaces(&mut self) -> [DefaultRoute<String>; 2] {
+        Default::default()
     }
     fn wifi_snapshot_with_details(&mut self) -> (
         WifiSnapshot, Option<(ScopedWifiReadback, Instant)>, Option<WifiDisconnectTarget>,
@@ -1908,7 +1969,7 @@ struct Report {
     wifi_disconnect_target: Option<(WifiDisconnectTarget, NetworkObservation)>,
     // Capture attempt also retires stale evidence on provider failure.
     ethernet_readback: Option<(Option<EthernetReadback>, NetworkObservation)>,
-    default_route_interfaces: Option<([Option<String>; 2], NetworkObservation)>,
+    default_route_interfaces: Option<([DefaultRoute<String>; 2], NetworkObservation)>,
     ambient: Option<(u64, Instant, Result<ambient_light::Sample, AmbientIssue>)>,
     adaptive_panel: Option<adaptive::Panel>,
     // Worker completion of an attempted Wi-Fi read; scheduling throttle,
@@ -3032,7 +3093,7 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
         backend.begin(deadline);
         let result = backend.default_route_interfaces();
         if running() {
-            let result = if Instant::now() < deadline { result } else { [None, None] };
+            let result = if Instant::now() < deadline { result } else { Default::default() };
             report.default_route_interfaces = Some((result, NetworkObservation {
                 generation: job.network_generation, at,
             }));
@@ -3933,14 +3994,19 @@ impl State {
             .filter(|(target, _)| self.report.wifi.as_ref().and_then(|scan| scan.detail.as_ref())
                 .is_some_and(|detail| detail.device == target.link.device))
             .map(|(target, observed)| {
-                let id = prior.as_ref().filter(|old|
-                    old.fresh(now) && old.target == target && observed.supersedes(old.observed))
-                    .map_or_else(|| NEXT_WIFI_DISCONNECT_ID.fetch_add(1, Ordering::Relaxed), |old| old.id);
-                WifiDisconnectLease { target, id, observed }
+                let same = prior.as_ref().filter(|old| old.fresh(now)
+                    && old.target.same_write_target(&target) && observed.supersedes(old.observed));
+                let id = same.map_or_else(|| NEXT_WIFI_DISCONNECT_ID.fetch_add(1, Ordering::Relaxed), |old| old.id);
+                let details_epoch = target.read_only_peer.as_ref().map(|peer| {
+                    same.filter(|old| old.target.read_only_peer.as_ref() == Some(peer))
+                        .and_then(|old| old.details_epoch)
+                        .unwrap_or_else(|| NEXT_WIFI_DETAILS_ASSOCIATION.fetch_add(1, Ordering::Relaxed))
+                });
+                WifiDisconnectLease { target, id, details_epoch, observed }
             }).filter(|lease| lease.fresh(now));
     }
 
-    fn current_wifi_disconnect(&self, now: Instant) -> Option<&WifiDisconnectLease> {
+    fn current_wifi_association(&self, now: Instant) -> Option<&WifiDisconnectLease> {
         if self.unavailable || self.shutdown || !self.current()
             || self.active.wifi.is_some() || self.queued.wifi.is_some()
             || self.active.radio.is_some() || self.queued.radio.is_some()
@@ -3949,12 +4015,33 @@ impl State {
         }
         let (health, radios) = self.network_readback(now);
         if health.wifi != Wifi::Connected || radios.wifi != RadioState::On
-            || radios.airplane_mode == RadioState::On || radios.ssh_active
+            || radios.airplane_mode == RadioState::On
         {
             return None;
         }
         self.wifi_disconnect_lease.as_ref().filter(|lease| lease.fresh(now)
             && self.wifi_cutover.is_none_or(|edge| lease.observed.follows(edge)))
+    }
+
+    fn current_wifi_disconnect(&self, now: Instant) -> Option<&WifiDisconnectLease> {
+        self.current_wifi_association(now).filter(|_| !self.network_readback(now).1.ssh_active)
+    }
+
+    fn connected_details_association(&self, now: Instant) -> Option<(String, u64)> {
+        let lease = self.current_wifi_association(now)?;
+        if self.network_details_wake_floor.is_some_and(|floor| !lease.observed.new_detail_after(floor)) {
+            return None;
+        }
+        let scan = self.report.wifi.as_ref()?;
+        let peer = lease.target.read_only_peer.as_deref()?;
+        let device = scan.scan_device.as_ref()?;
+        if device.name != lease.target.link.device || device.object != lease.target.link.device_path
+            || !scan.exact_ap(peer).is_some_and(|row| row.in_use)
+            || scan.networks.iter().filter(|row| row.in_use).count() != 1
+        {
+            return None;
+        }
+        Some((peer.to_owned(), lease.details_epoch?))
     }
 
     fn admit_wifi_disconnect(&mut self, seen: u64, now: Instant) -> bool {
@@ -5161,6 +5248,7 @@ impl State {
         }
         state.wifi_receipt_epoch = self.wifi_receipt_epoch;
         state.wifi_disconnect_ticket = self.current_wifi_disconnect(now).map(|lease| lease.id);
+        state.connected_details_association = self.connected_details_association(now);
         state.pending_mixer = self.mixer_busy();
         state.qam_mic_read_pending = !state.unavailable
             && (self.queued.read_mixer || self.active.read_mixer || self.active_fast.read_mixer);
@@ -6761,7 +6849,7 @@ impl SystemMonitor {
         s.wifi_observation = Some(stamp);
         s.report.wifi_route_details = readback.map(|group| (group, stamp));
         s.network_details_at = Some(at);
-        s.report.default_route_interfaces = defaults.map(|interfaces| (interfaces, stamp));
+        s.report.default_route_interfaces = defaults.map(|interfaces| (interfaces.map(DefaultRoute::from), stamp));
     }
 
     #[cfg(test)]
@@ -6800,13 +6888,56 @@ impl SystemMonitor {
         let report = Report {
             network_generation: job.network_generation,
             default_route_interfaces: read_default.then(|| (
-                interfaces,
+                interfaces.map(DefaultRoute::from),
                 NetworkObservation { generation: job.network_generation, at },
             )),
             ..Report::default()
         };
         s.complete_slow(report, audio_gen, light_gen);
         (read_default, read_wifi)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_offline_connected_card(
+        &self, scan: Vec<WifiNetwork>, peer: Option<&str>, activation: u64,
+    ) -> SystemStatus {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let at = Instant::now();
+        let generation = state.network_generation.wrapping_add(1);
+        state.network_generation = generation;
+        let stamp = NetworkObservation { generation, at };
+        state.refresh.last = Some(at);
+        state.report.health.wifi = Wifi::Connected;
+        state.wifi_observation = Some(stamp);
+        state.radio_observation = Some(stamp);
+        // Read-only Details must coexist with a protected SSH session; the
+        // original destructive disconnect admission must still be absent.
+        state.report.radios = Some(Radios { wifi: RadioState::On, ssh_active: true, ..Radios::default() });
+        let link = super::net_diag::WifiLinkIdentity {
+            device: "wlan-fixture".into(), device_path: "/org/freedesktop/NetworkManager/Devices/4".into(),
+            activation_path: format!("/org/freedesktop/NetworkManager/ActiveConnection/{activation}"),
+        };
+        let scan_device = WifiScanDevice { name: link.device.clone(), object: link.device_path.clone() };
+        let snapshot = WifiSnapshot { networks: scan, scan_device: Some(scan_device),
+            detail: Some(WifiConnectionDetail { device: link.device.clone(), ..Default::default() }),
+            ..Default::default() };
+        let report = Report { wifi: Some(snapshot), network_generation: generation,
+            wifi_disconnect_target: Some((WifiDisconnectTarget { owner: ":1.22".into(), link,
+                ap: format!("/org/freedesktop/NetworkManager/AccessPoint/{activation}"),
+                read_only_peer: peer.map(str::to_owned) }, stamp)), ..Report::default() };
+        let job = Job { read_wifi: true, network_generation: generation, ..Job::default() };
+        state.complete_job(job, report, None);
+        state.cached_at(Instant::now())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn execute_offline_default_fixture(&self, case: u8, generation: u64) {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let job = Job {
+            read_default_interfaces: true, network_generation: generation, ..Job::default()
+        };
+        let report = host::w52_cold_route_tests::m29yr_execute_default_fixture(&job, case);
+        state.complete_job(job, report, None);
     }
 
     #[cfg(test)]
@@ -6836,7 +6967,7 @@ impl SystemMonitor {
         };
         let report = Report {
             network_generation: generation,
-            default_route_interfaces: Some((interfaces, NetworkObservation { generation, at })),
+            default_route_interfaces: Some((interfaces.map(DefaultRoute::from), NetworkObservation { generation, at })),
             ..Report::default()
         };
         s.complete_job(job, report, None);
@@ -9379,7 +9510,7 @@ mod w41_scoped_wifi_publication_tests {
                         gateway:Some("fe80::1".parse().unwrap())},
                     link_rate_kbps:Some(1000),reachability:WifiReachability::Portal,
                 },stamp)),
-                default_route_interfaces:Some(([Some("vpn-fixture".into()),Some("wlan-fixture".into())],stamp)),
+                default_route_interfaces:Some(([DefaultRoute::Present("vpn-fixture".into()),DefaultRoute::Present("wlan-fixture".into())],stamp)),
                 ethernet_readback:Some((Some(EthernetReadback {
                     status:super::super::net_diag::EthernetStatus::Connected,routes:None,
                 }),stamp)),
@@ -9493,7 +9624,7 @@ fn w52_default_route_publication_retires_failed_read_pre_cutover_and_expired_rec
     let report = |generation, at, dev: Option<&str>| Report {
         network_generation: generation,
         default_route_interfaces: Some((
-            [dev.map(str::to_owned), None], NetworkObservation { generation, at },
+            [DefaultRoute::from(dev.map(str::to_owned)), DefaultRoute::Unknown], NetworkObservation { generation, at },
         )),
         ..Report::default()
     };

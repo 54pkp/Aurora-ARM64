@@ -1,5 +1,5 @@
 use super::{
-    Audio, Backend, Backlight, Light, MixerSnapshot, Output, RadioRequest, RadioState, Radios,
+    Audio, Backend, Backlight, DefaultRoute, Light, MixerSnapshot, Output, RadioRequest, RadioState, Radios,
     RadioError, Target, WifiAp, WifiDisconnectTarget, WifiScanDevice, WifiSnapshot, selectable_bssid,
 };
 use super::super::audio_mixer::{
@@ -257,12 +257,17 @@ fn builtin_route_table(value: &serde_json::Value, name: &str, id: u64) -> bool {
 /// Only the ordinary local -> main -> default routing policy is representable
 /// as a single system-default interface per IP family. A VPN/policy rule with
 /// selectors is not equivalent to a selected Internet settings row.
+#[cfg(test)]
 fn simple_default_policy(raw: &str, ipv6: bool) -> bool {
+    default_policy_shape(raw, ipv6).is_some()
+}
+
+fn default_policy_shape(raw: &str, ipv6: bool) -> Option<usize> {
     use serde_json::Value;
-    let Ok(rules) = serde_json::from_str::<Vec<Value>>(raw) else { return false };
+    let rules = serde_json::from_str::<Vec<Value>>(raw).ok()?;
     let ordinary = [(0, "local", 255), (32766, "main", 254), (32767, "default", 253)];
     // Linux normally omits the empty 'default' rule in the IPv6 family.
-    (rules.len() == 3 || (ipv6 && rules.len() == 2))
+    ((rules.len() == 3 || (ipv6 && rules.len() == 2))
         && rules.iter().zip(ordinary).all(|(rule, (priority, name, table))| {
             rule.as_object().is_some_and(|fields| fields.keys().all(|key| matches!(
                 key.as_str(), "priority" | "src" | "dst" | "table" | "protocol"
@@ -272,15 +277,32 @@ fn simple_default_policy(raw: &str, ipv6: bool) -> bool {
                 && rule.get("dst").is_none_or(|dst| dst.as_str() == Some("all"))
                 && rule.get("protocol").is_none_or(|p| p.as_str() == Some("kernel"))
                 && builtin_route_table(&rule["table"], name, table)
-        })
+        })).then_some(rules.len())
 }
 
+#[cfg(test)]
 fn kernel_default_route(raw: &str, ipv6: bool) -> Option<KernelDefaultRoute> {
+    match kernel_default_observation(raw, ipv6) {
+        DefaultRoute::Present(route) => Some(route),
+        _ => None,
+    }
+}
+
+fn kernel_default_observation(raw: &str, ipv6: bool) -> DefaultRoute<KernelDefaultRoute> {
+    let Ok(routes) = serde_json::from_str::<Vec<serde_json::Value>>(raw) else {
+        return DefaultRoute::Unknown;
+    };
+    // Only a literal empty route inventory can prove absence. Nonempty but
+    // unsupported, ambiguous, or unselected routes are not evidence of absence.
+    if routes.is_empty() { DefaultRoute::VerifiedAbsent }
+    else { select_kernel_default(&routes, ipv6).into() }
+}
+
+fn select_kernel_default(routes: &[serde_json::Value], ipv6: bool) -> Option<KernelDefaultRoute> {
     use serde_json::Value;
-    let routes = serde_json::from_str::<Vec<Value>>(raw).ok()?;
     let mut best = None::<(u32, &Value, &str)>;
     let mut tied = false;
-    for route in &routes {
+    for route in routes {
         let fields = route.as_object()?;
         let table = route.get("table");
         // A fallback/local default would require modelling another table;
@@ -2066,22 +2088,23 @@ impl<E: Executor> Host<E> {
             .or_else(|| self.exec.command("/usr/bin/ip", args))
     }
 
-    fn read_kernel_default(&mut self, ipv6: bool, closing: bool) -> Option<KernelDefaultRoute> {
+    fn read_kernel_default(&mut self, ipv6: bool, closing: bool)
+        -> (DefaultRoute<KernelDefaultRoute>, Option<usize>)
+    {
         let family = if ipv6 { "-6" } else { "-4" };
         let prefix = if ipv6 { "::/0" } else { "0.0.0.0/0" };
         let rule = ["-j", family, "rule", "show"];
         let route = ["-j", family, "route", "show", "table", "all", "exact", prefix];
         if closing {
-            let raw = self.ip_route_observation(&route)?;
-            let policy = self.ip_route_observation(&rule)?;
-            return simple_default_policy(&policy, ipv6)
-                .then(|| kernel_default_route(&raw, ipv6)).flatten();
+            let Some(raw) = self.ip_route_observation(&route) else { return Default::default() };
+            let policy = self.ip_route_observation(&rule).as_deref().and_then(|raw| default_policy_shape(raw, ipv6));
+            return (policy.map_or(DefaultRoute::Unknown, |_| kernel_default_observation(&raw, ipv6)), policy);
         }
-        let policy = self.ip_route_observation(&rule)?;
-        if !simple_default_policy(&policy, ipv6) {
-            return None;
-        }
-        kernel_default_route(&self.ip_route_observation(&route)?, ipv6)
+        let policy = self.ip_route_observation(&rule).as_deref().and_then(|raw| default_policy_shape(raw, ipv6));
+        if policy.is_none() { return Default::default(); }
+        let observed = self.ip_route_observation(&route).map_or(DefaultRoute::Unknown,
+            |raw| kernel_default_observation(&raw, ipv6));
+        (observed, policy)
     }
 
     fn kernel_link_observation(&mut self, device: &str) -> Option<String> {
@@ -2098,14 +2121,19 @@ impl<E: Executor> Host<E> {
     }
 
     fn read_default_port(&mut self, ipv6: bool, closing: bool)
-        -> Option<(KernelDefaultRoute, KernelLinkPort)>
+        -> (DefaultRoute<(KernelDefaultRoute, KernelLinkPort)>, Option<usize>)
     {
-        let route = self.read_kernel_default(ipv6, closing)?;
-        let port = self.read_kernel_link_port(&route.device)?;
-        Some((route, port))
+        let (route, policy) = self.read_kernel_default(ipv6, closing);
+        let observation = match route {
+            DefaultRoute::Present(route) => self.read_kernel_link_port(&route.device)
+                .map(|port| (route, port)).into(),
+            DefaultRoute::VerifiedAbsent => DefaultRoute::VerifiedAbsent,
+            DefaultRoute::Unknown => DefaultRoute::Unknown,
+        };
+        (observation, policy)
     }
 
-    fn read_bound_default_interfaces(&mut self) -> [Option<String>; 2] {
+    fn read_bound_default_interfaces(&mut self) -> [DefaultRoute<String>; 2] {
         let v4 = self.read_default_port(false, false);
         let v6 = self.read_default_port(true, false);
         // Bracket the two families in one bounded read. A disappeared or
@@ -2113,18 +2141,20 @@ impl<E: Executor> Host<E> {
         // distinct and are display-only (never a speed-source selector).
         let v6_after = self.read_default_port(true, true);
         let v4_after = self.read_default_port(false, true);
-        type Witness = Option<(KernelDefaultRoute, KernelLinkPort)>;
+        type Witness = (DefaultRoute<(KernelDefaultRoute, KernelLinkPort)>, Option<usize>);
         let keep = |before: Witness, after: Witness| {
-            before.filter(|candidate| after.as_ref() == Some(candidate))
+            // Even two valid policies cannot be stitched if an IPv6 rule
+            // appeared/disappeared between the opening and closing samples.
+            if before == after { before.0 } else { DefaultRoute::Unknown }
         };
         let (v4, v6) = (keep(v4, v4_after), keep(v6, v6_after));
-        if let (Some((r4, p4)), Some((r6, p6))) = (&v4, &v6)
+        if let (Some((r4, p4)), Some((r6, p6))) = (v4.interface(), v6.interface())
             && ((r4.device == r6.device) != (p4.ifindex == p6.ifindex)
                 || (p4.ifindex == p6.ifindex && p4 != p6))
         {
             // Same name with two ifindices or one ifindex renamed between
             // family reads: there is no coherent joint observation.
-            return [None, None];
+            return Default::default();
         }
         [v4.map(|(r, _)| r.device), v6.map(|(r, _)| r.device)]
     }
@@ -2220,12 +2250,16 @@ impl<E: Executor> Host<E> {
         link: &net_diag::WifiLinkIdentity,
         ap: &str,
         identity_args: &[&str],
+        read_only_peer: &mut Option<String>,
     ) -> Result<Option<WifiLinkRates>, ()> {
         let ap_iface = "org.freedesktop.NetworkManager.AccessPoint";
         let Some(raw) = self.nm_wifi_properties(owner, ap, ap_iface, &["HwAddress"]) else {
             return Ok(None);
         };
         let Some(peer) = net_diag::nm_station_peer(&raw) else { return Ok(None) };
+        // Reuse this already-read BSSID. The caller still has to close the
+        // device/activation/AP/service bracket; no optional rate is required.
+        *read_only_peer = Some(peer.to_ascii_lowercase());
         let Some(port) = self.read_kernel_link_port(&link.device) else { return Ok(None) };
         let args = ["dev", link.device.as_str(), "station", "get", peer];
         // GET for exactly the verified station. No scan, active probe,
@@ -2349,9 +2383,10 @@ impl<E: Executor> Host<E> {
             // A reachability-only change invalidates that part, not the
             // otherwise stable witnessed local association.
             group.reachability = witness.stable_reachability(&closing, &group.network.detail, &group.ipv6);
+            let mut read_only_peer = None;
             if let Some(ap_path) = witness.ap.as_deref() {
                 group.network.detail.directional_link_rates =
-                    self.read_wifi_station_rates(owner, before, ap_path, IDENTITY).ok()?;
+                    self.read_wifi_station_rates(owner, before, ap_path, IDENTITY, &mut read_only_peer).ok()?;
             }
             if self.read_kernel_link_port(&before.device).as_ref() != Some(port) {
                 return None;
@@ -2378,7 +2413,7 @@ impl<E: Executor> Host<E> {
                 group.reachability = net_diag::WifiReachability::Unknown;
             }
             disconnect = witness.ap.as_ref().map(|ap| WifiDisconnectTarget {
-                owner: owner.to_owned(), link: before.clone(), ap: ap.clone(),
+                owner: owner.to_owned(), link: before.clone(), ap: ap.clone(), read_only_peer,
             });
             // A changing address withdraws the display group, but cannot
             // authorize or retire the independently exact disconnect target.
@@ -3284,7 +3319,7 @@ impl<E: Executor> Backend for Host<E> {
     fn ethernet_readback(&mut self) -> Option<net_diag::EthernetReadback> {
         self.read_bound_ethernet()
     }
-    fn default_route_interfaces(&mut self) -> [Option<String>; 2] {
+    fn default_route_interfaces(&mut self) -> [DefaultRoute<String>; 2] {
         self.read_bound_default_interfaces()
     }
     fn wifi_snapshot(&mut self, rescan: bool) -> WifiSnapshot {
@@ -3649,6 +3684,7 @@ mod w41_bound_wifi_tests {
         let target = WifiDisconnectTarget {
             owner: ":1.22".into(), link: net_diag::active_wifi_identity(LINK).unwrap(),
             ap: "/org/freedesktop/NetworkManager/AccessPoint/6".into(),
+            read_only_peer: None,
         };
         let changed = LINK.replace("ActiveConnection/9", "ActiveConnection/19");
         for case in 0..8 {
@@ -4039,7 +4075,7 @@ mod w41_bound_wifi_tests {
 }
 
 #[cfg(test)]
-mod w52_cold_route_tests {
+pub(super) mod w52_cold_route_tests {
     use super::*;
 
     const RULE4: &str = r#"[{"priority":0,"src":"all","table":"local"},
@@ -4071,8 +4107,10 @@ mod w52_cold_route_tests {
 
     impl Executor for Fixture {
         fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
-            assert_eq!(tool, "/usr/sbin/ip", "only the fixed, local read path");
             let (family, what, raw) = self.replies.pop_front().expect("no unplanned command");
+            let (path, what) = if what == "route-fallback" { ("/usr/bin/ip", "route") }
+                else { ("/usr/sbin/ip", what) };
+            assert_eq!(tool, path, "only the fixed, local read path");
             match (family, what) {
                 (family, "rule") => assert_eq!(args, ["-j", family, "rule", "show"]),
                 (device, "link") => assert_eq!(args, ["-j", "link", "show", "dev", device]),
@@ -4112,12 +4150,43 @@ mod w52_cold_route_tests {
         let mut host = Host { exec };
         let routes = host.read_bound_default_interfaces();
         assert!(host.exec.replies.is_empty());
-        routes
+        routes.each_ref().map(|route| route.interface().cloned())
     }
 
     fn observed(after4: &str, after6: &str) -> [Option<String>; 2] {
         let port4 = if after4.contains("\"metric\":50") { PORT_A } else { PORT_B };
         observed_ports(after4, after6, Some(port4), (after6 != "[]").then_some(PORT_A))
+    }
+
+    pub(in crate::bigpicture::system::controls) fn m29yr_execute_default_fixture(
+        job: &super::super::Job, case: u8,
+    ) -> super::super::Report {
+        let mut exec = Fixture::default();
+        let mut push = |family, key, raw: Option<&str>| {
+            exec.replies.push_back((family, key, raw.map(str::to_owned)));
+        };
+        let four = case == 5 || case == 6;
+        let six = !four;
+        let bypass = r#"[{"dst":"default","dev":"b-two","table":100}]"#;
+        let complex = RULE4.replace(r#""src":"all","table":"main""#, r#""src":"all","fwmark":"0x1","table":"main""#);
+        push("-4", "rule", Some(RULE4));
+        push("-4", "route", match case { 1 => Some("{}"), 4 => Some(bypass), 7 => None,
+            _ if four => Some(MIX), _ => Some("[]") });
+        if case == 7 { push("-4", "route-fallback", None); }
+        if four { push("b-two", "link", Some(PORT_B)); }
+        push("-6", "rule", Some(RULE6));
+        push("-6", "route", Some(if six { V6 } else { "[]" }));
+        if six { push("a-one", "link", Some(PORT_A)); }
+        push("-6", "route", Some(if six { V6 } else { "[]" }));
+        push("-6", "rule", Some(if case == 6 { RULE4 } else { RULE6 }));
+        if six { push("a-one", "link", Some(PORT_A)); }
+        push("-4", "route", Some(if four || case == 2 { MIX } else if case == 4 { bypass } else { "[]" }));
+        push("-4", "rule", Some(if case == 3 { &complex } else { RULE4 }));
+        if four || case == 2 { push("b-two", "link", Some(PORT_B)); }
+        let mut host = Host { exec };
+        let report = super::super::execute(&mut host, job, || true);
+        assert!(host.exec.replies.is_empty(), "all passive observations were consumed");
+        report
     }
 
     #[test]
