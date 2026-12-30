@@ -5687,6 +5687,14 @@ fn qam_wake_delay(animating: bool, poll_pending: bool) -> Option<Duration> {
     else if poll_pending { Some(Duration::from_millis(100)) } else { None }
 }
 
+fn qam_drawer_wake_delay(animating: bool, fast_native_motion: bool) -> Option<Duration> {
+    if animating && fast_native_motion {
+        Some(Duration::ZERO)
+    } else {
+        qam_wake_delay(animating, false)
+    }
+}
+
 fn qam_close_settle_delay(retired_this_frame: bool, layer: bool) -> Option<Duration> {
     (retired_this_frame && !layer).then_some(Duration::from_millis(16))
 }
@@ -6344,6 +6352,12 @@ fn settled_qam_has_no_timer_and_visible_focus_order_is_stable() {
     assert_eq!(qam_wake_delay(false, false), None);
     assert_eq!(qam_wake_delay(false, true), Some(Duration::from_millis(100)));
     assert_eq!(qam_wake_delay(true, true), Some(Duration::from_millis(16)));
+    // A native compositor slot remains fast only while the actual slide
+    // requests another sample, not during the rest of the open-age budget.
+    assert_eq!(qam_drawer_wake_delay(true, true), Some(Duration::ZERO));
+    assert_eq!(qam_drawer_wake_delay(true, false), Some(Duration::from_millis(16)));
+    assert_eq!(qam_drawer_wake_delay(false, true), None);
+    assert_eq!(qam_drawer_wake_delay(false, false), None);
     for count in 1..=STEAM_RAIL_TABS.len() {
         assert!(visible_rail_ids(count).iter().copied().eq(STEAM_RAIL_TABS[..count].iter().map(|t| t.tab_id())));
     }
@@ -6940,19 +6954,19 @@ fn w52_performance_view_reflows_after_manual_scroll_without_losing_the_button() 
 pub(super) fn show(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect, launcher: LauncherQamFrame,
 ) {
-    let _ = show_with_geometry(bp, ui, f, screen, Some(launcher));
+    let _ = show_with_geometry(bp, ui, f, screen, Some(launcher), false);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn show_with_native_paint(
-    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect,
+    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect, fast_native_motion: bool,
 ) -> Option<NativeQamPaint> {
-    show_with_geometry(bp, ui, f, screen, None)
+    show_with_geometry(bp, ui, f, screen, None, fast_native_motion)
 }
 
 fn show_with_geometry(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect,
-    launcher: Option<LauncherQamFrame>,
+    launcher: Option<LauncherQamFrame>, fast_native_motion: bool,
 ) -> Option<NativeQamPaint> {
     quick_settings::clear_painted_levels(ui.ctx());
     let Some(mut drawer) = bp.quick_access.take() else {
@@ -7059,7 +7073,9 @@ fn show_with_geometry(
             return None;
         }
     }
-    if let Some(wait) = qam_wake_delay(animating, false) { ui.ctx().request_repaint_after(wait); }
+    if let Some(wait) = qam_drawer_wake_delay(animating, fast_native_motion) {
+        ui.ctx().request_repaint_after(wait);
+    }
     #[cfg(target_os="linux")]
     let editing = drawer.report.owns_input() || drawer.receipt_text_shield || drawer.decky.has_receipt_text()
         || (!drawer.help_active && drawer.decky.editing());

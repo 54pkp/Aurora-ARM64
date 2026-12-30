@@ -1245,12 +1245,13 @@ fn native_passive_hud_paint(ctx: &egui::Context) -> Option<NativePassiveHudPaint
         .filter(|scope| scope.stamp == stamp)
 }
 
-// Move the entire measured panel, its text and graph together, if a
-// same-pass critical or hardware-level notice already occupies that space.
-// Do not change scaling, readings, or anchor on ordinary frames. If no
-// placement fits, preserve the real HUD paint below the notice layers;
-// never withhold a system warning to make space for telemetry.
-fn avoid_native_notice_bounds(layout: &mut PerfHudLayout, viewport: Rect, occupied: [Option<Rect>; 2]) {
+// Move the entire measured panel, its text and graph together, without
+// changing scaling/readings. The caller decides what to do if there is no
+// clear placement: native notices paint above the HUD, but an interactive
+// drawer must never be covered by a foreground HUD.
+fn place_hud_away_from(
+    layout: &mut PerfHudLayout, viewport: Rect, occupied: [Option<Rect>; 2],
+) -> bool {
     let gap = (8.0 * layout.scale).round();
     let blocked = occupied.map(|rect| rect
         .filter(|r| r.is_finite() && r.is_positive())
@@ -1260,7 +1261,7 @@ fn avoid_native_notice_bounds(layout: &mut PerfHudLayout, viewport: Rect, occupi
     let clear = |panel: Rect| blocked.iter().flatten()
         .all(|r| !panel.intersect(*r).is_positive());
     let panel = layout.panel_rect;
-    if clear(panel) { return; }
+    if clear(panel) { return true; }
     let size = panel.size();
     // Preserve the original safe inset when moving for a same-pass notice.
     // Otherwise clamping to the raw viewport can put text against a bezel.
@@ -1293,11 +1294,11 @@ fn avoid_native_notice_bounds(layout: &mut PerfHudLayout, viewport: Rect, occupi
             }
         }
     }
-    if let Some((_, delta)) = best {
-        layout.panel_rect = panel.translate(delta);
-        layout.content_rect = layout.content_rect.translate(delta);
-        layout.sparkline_rect = layout.sparkline_rect.map(|r| r.translate(delta));
-    }
+    let Some((_, delta)) = best else { return false; };
+    layout.panel_rect = panel.translate(delta);
+    layout.content_rect = layout.content_rect.translate(delta);
+    layout.sparkline_rect = layout.sparkline_rect.map(|r| r.translate(delta));
+    true
 }
 
 /// Paints the Performance Overlay HUD without registering an egui input surface.
@@ -1319,10 +1320,22 @@ pub(crate) fn paint_perf_hud_for_managed_game(
     ctx: &egui::Context, level: PerfOverlayLevel, snapshot: &PerfHudSnapshot,
     corner: HudCorner, launch: (model::AppId, u64),
 ) -> Option<PerfHudLayout> {
+    paint_perf_hud_for_managed_game_avoiding_menu(ctx, level, snapshot, corner, launch, [None; 2])
+}
+
+/// The hook paints its current menu first. Its exact occupied bounds are
+/// optional, absolute egui points in this pass; never retain them by title or
+/// infer them from render-resolution telemetry.
+pub(crate) fn paint_perf_hud_for_managed_game_avoiding_menu(
+    ctx: &egui::Context, level: PerfOverlayLevel, snapshot: &PerfHudSnapshot,
+    corner: HudCorner, launch: (model::AppId, u64), menu: [Option<Rect>; 2],
+) -> Option<PerfHudLayout> {
     if !level.is_visible() { return None; }
     let observed = managed_standalone_observation(ctx, launch);
     let managed = launch.0 != 0 && launch.1 != 0;
-    paint_perf_hud_with_observation(ctx, level, snapshot, corner, HudLocale::current(), observed, managed)
+    paint_perf_hud_with_observation_and_menu(
+        ctx, level, snapshot, corner, HudLocale::current(), observed, managed, menu,
+    )
 }
 
 fn managed_standalone_observation(
@@ -1428,6 +1441,16 @@ fn paint_perf_hud_with_observation(
     ctx: &egui::Context, level: PerfOverlayLevel, snapshot: &PerfHudSnapshot,
     corner: HudCorner, locale: HudLocale, observed: Option<HudObservation>, managed_game: bool,
 ) -> Option<PerfHudLayout> {
+    paint_perf_hud_with_observation_and_menu(
+        ctx, level, snapshot, corner, locale, observed, managed_game, [None; 2],
+    )
+}
+
+fn paint_perf_hud_with_observation_and_menu(
+    ctx: &egui::Context, level: PerfOverlayLevel, snapshot: &PerfHudSnapshot,
+    corner: HudCorner, locale: HudLocale, observed: Option<HudObservation>, managed_game: bool,
+    menu: [Option<Rect>; 2],
+) -> Option<PerfHudLayout> {
     if !level.is_visible() { return None; }
     let native = native_passive_hud_paint(ctx);
     let rates = HudRates::from_snapshot(snapshot, observed);
@@ -1496,7 +1519,13 @@ fn paint_perf_hud_with_observation(
     apply_hud_text_factor(&mut layout, viewport, corner, super::level_hud::passive_hud_text_factor(ctx));
     reflow_hud_rows(ctx, &mut layout, viewport, corner);
     if let Some(scope) = native {
-        avoid_native_notice_bounds(&mut layout, viewport, scope.reserved);
+        // Native notices paint above the HUD even if neither fits elsewhere.
+        let _ = place_hud_away_from(&mut layout, viewport, scope.reserved);
+    }
+    if menu.iter().any(Option::is_some) && !place_hud_away_from(&mut layout, viewport, menu) {
+        // Never submit an overlapping foreground mesh over menu controls.
+        // Without a receipt in the next pass the normal corner is restored.
+        return None;
     }
     // Draw absolute geometry in the current pass. An Area retains sizing
     // across level switches and can hide the first pass of a new HUD behind
@@ -3588,6 +3617,96 @@ mod tests {
         }
         assert_eq!(snap.frametime_history.latest(),Some(8.3));
         assert_eq!(snap.frametime_history.len(),1);
+    }
+
+
+    #[test]
+    fn m25d_hook_hud_bypasses_actual_menu_and_does_not_retain_its_bounds() {
+        use super::super::steam_skin_overlay::{InGameOverlaySpec, paint_ingame_overlay_drawer};
+
+        let ctx = egui::Context::default();
+        let fill = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+        for (physical, ppp, origin) in [
+            (vec2(1920.0, 1080.0), 1.5, pos2(17.0, 23.0)),
+            (vec2(640.0, 360.0), 1.25, pos2(3.25, 8.5)),
+            (vec2(180.0, 100.0), 1.0, pos2(0.0, 0.0)),
+        ] {
+            let viewport = Rect::from_min_size(origin, physical / ppp);
+            for level in [
+                PerfOverlayLevel::FullVertical,
+                PerfOverlayLevel::FpsOnly,
+                PerfOverlayLevel::HorizontalBar,
+                PerfOverlayLevel::DetailVertical,
+                PerfOverlayLevel::Off,
+                PerfOverlayLevel::FullVertical,
+            ] {
+                let mut snap = sample_snapshot();
+                if level <= PerfOverlayLevel::HorizontalBar {
+                    snap.native_fps = None;
+                    snap.frametime_ms = None;
+                }
+                let mut visible_without_menu = None;
+                for show_menu in [false, true, false] {
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(viewport),
+                        ..Default::default()
+                    };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap()
+                        .native_pixels_per_point = Some(ppp);
+                    let mut reserved = [None; 2];
+                    let mut hud = None;
+                    let out = ctx.run_ui(raw, |ui| {
+                        super::super::level_hud::publish_native_passive_text_factor(ui.ctx(), 1.5);
+                        let bounds = ui.ctx().content_rect().intersect(ui.clip_rect());
+                        let menu = if show_menu {
+                            let strip = Rect::from_min_max(bounds.min, pos2(bounds.right(), bounds.top() + 42.0));
+                            ui.painter().rect_filled(strip, 0, Color32::BLUE);
+                            let drawer_vp = Rect::from_min_max(strip.left_bottom(), bounds.max);
+                            let spec = InGameOverlaySpec::new(
+                                "Un jeu avec un titre volontairement long".to_owned(), "1:03".to_owned(),
+                            );
+                            let layout = paint_ingame_overlay_drawer(ui.painter(), drawer_vp, &spec);
+                            [Some(strip), Some(layout.panel_rect.intersect(ui.painter().clip_rect()))]
+                        } else {
+                            [None; 2]
+                        };
+                        reserved = menu;
+                        hud = paint_perf_hud_with_observation_and_menu(
+                            ui.ctx(), level, &snap, HudCorner::TopLeft, HudLocale::Fr, None, false, menu,
+                        ).map(|layout| layout.panel_rect);
+                        if let Some(panel) = hud {
+                            assert!(bounds.expand(0.001).contains_rect(panel));
+                            for control in menu.into_iter().flatten() {
+                                assert!(!panel.intersect(control).is_positive());
+                            }
+                        }
+                    });
+                    let drawn: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                        Shape::Rect(r) if r.fill == fill => Some(r.rect),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(drawn.as_slice(), hud.as_slice());
+                    if level == PerfOverlayLevel::Off {
+                        assert!(hud.is_none());
+                    } else if !show_menu {
+                        if let Some(baseline) = visible_without_menu {
+                            assert_eq!(hud, Some(baseline));
+                        } else {
+                            visible_without_menu = hud;
+                            assert!(hud.is_some());
+                        }
+                    } else {
+                        assert!(reserved.into_iter().flatten()
+                            .any(|menu| visible_without_menu.unwrap().intersect(menu).is_positive()));
+                        if physical.x == 1920.0 && level != PerfOverlayLevel::HorizontalBar {
+                            assert!(hud.is_some(), "normal-size viewport has room for {level:?}");
+                        } else if physical.x == 180.0 {
+                            assert!(hud.is_none(), "drawer fills the narrow viewport");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
