@@ -9799,6 +9799,12 @@ pub(crate) fn apply_library_action(
     match action {
         LibraryAction::SelectTab(tab) => {
             if bp.steam_library_tab != tab || bp.steam_library_collection.is_some() {
+                // Never carry the old category's sort focus/held action into
+                // the next tab even if the Library visit itself didn't change.
+                if bp.library_filter_drawer.as_ref().is_some_and(
+                    super::steam_ui::library::LibraryFilterDrawerState::is_sort_menu) {
+                    bp.close_library_filter_drawer();
+                }
                 let slot = collection_return_slot(bp);
                 ui.ctx().data_mut(|d| d.remove::<CollectionReturn>(slot));
                 bp.steam_library_tab = tab;
@@ -9955,16 +9961,20 @@ pub(crate) fn apply_library_action(
             if !nonsteam || view.shortcut_view!=expected {return;}
             let current=cached_library_model(bp,ui,f,false);
             if current.shortcut_revision!=revision || current.shortcut_view!=expected {return;}
-            if scoped && expected.sort != next.sort {
-                library_sort_prefs::persist(bp, f, library_sort_prefs::Choice::NonSteam(next.sort));
+            if scoped && expected.sort != next.sort && !f.app.demo
+                && !library_sort_prefs::persist(bp, f, library_sort_prefs::Choice::NonSteam(next.sort)) {
+                f.actions.push(extensions::Action::Toast(t!("Could not save settings.").into()));
+                bp.focus.pause_frame(); ui.ctx().request_repaint(); return;
             }
             view.shortcut_view=next;dirty_view=true;
         }
         LibraryAction::ToggleReady=>{view.steam_filter.ready_only=!view.steam_filter.ready_only;dirty_view=true;}
         LibraryAction::SetSort(mode) => {
             let Some(scope) = library_search_sort_scope(bp, f) else { return; };
-            if scoped && !bp.library_search_open && bp.library_query.trim().is_empty()
-                && library_sort_prefs::owner(bp,f).is_some() {
+            let persistent = scoped && !bp.library_search_open
+                && bp.library_query.trim().is_empty() && !f.app.demo;
+            if persistent {
+                if !library_search::LibrarySortMode::ALL.contains(&mode) { return; }
                 let tab=bp.steam_library_tab;
                 let collection=bp.steam_library_collection.as_ref().map(|(key,_)|key.clone());
                 let expected=library_sort_prefs::steam_view_key(tab,collection.as_ref(),scope.visit.owner);
@@ -9975,11 +9985,12 @@ pub(crate) fn apply_library_action(
                     || model.active_tab!=tab
                     || model.drilled_collection.as_ref().map(|(key,_)|key)!=collection.as_ref()
                     || library_sort_prefs::owner(bp,f)!=Some(scope.visit.owner) {return;}
+                if !library_sort_prefs::persist(bp, f, library_sort_prefs::Choice::Steam(mode)) {
+                    f.actions.push(extensions::Action::Toast(t!("Could not save settings.").into()));
+                    bp.focus.pause_frame(); ui.ctx().request_repaint(); return;
+                }
             }
             if !bp.library_search_open && view.set_sort(mode, scope, &bp.library_query) {
-                if scoped && bp.library_query.trim().is_empty() {
-                    library_sort_prefs::persist(bp, f, library_sort_prefs::Choice::Steam(mode));
-                }
                 sync_bp_sort_from_steam(bp, mode);
                 dirty_view = true;
             }
@@ -9988,7 +9999,10 @@ pub(crate) fn apply_library_action(
             if !scoped || bp.steam_library_tab != LibraryTab::Collections
                 || bp.steam_library_collection.is_some() || bp.library_search_open { return; }
             let Some(owner) = library_sort_prefs::owner(bp, f) else { return; };
-            library_sort_prefs::persist(bp, f, library_sort_prefs::Choice::Collections(sort));
+            if !library_sort_prefs::persist(bp, f, library_sort_prefs::Choice::Collections(sort)) {
+                f.actions.push(extensions::Action::Toast(t!("Could not save settings.").into()));
+                bp.focus.pause_frame(); ui.ctx().request_repaint(); return;
+            }
             super::steam_ui::library::set_root_collection_sort(ui.ctx(), owner, sort);
             dirty_view = true;
         }

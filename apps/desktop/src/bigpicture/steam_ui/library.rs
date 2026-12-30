@@ -1317,6 +1317,10 @@ pub(crate) struct LibraryFilterDrawerState {
     sort_choice_frame: Option<u64>,
     sort_choice_finished: bool,
     sort_scroll_input: bool,
+    // Library tab switches can retain a page epoch; bind a sort session
+    // separately from the filter draft and its timing.
+    sort_tab: Option<LibraryTab>,
+    sort_current: Option<SortMenuEntry>,
     gap16: gap16_filter::Navigation,
     w08_controls: bool,
     center_fallback: bool,
@@ -1352,6 +1356,8 @@ impl LibraryFilterDrawerState {
             sort_choice_frame: None,
             sort_choice_finished: false,
             sort_scroll_input: false,
+            sort_tab: None,
+            sort_current: None,
             gap16: Default::default(),
             w08_controls: false,
             center_fallback: false,
@@ -1602,6 +1608,8 @@ impl LibraryFilterDrawerState {
         self.sort_choice_frame = None;
         self.sort_choice_finished = false;
         self.sort_scroll_input = false;
+        self.sort_tab = None;
+        self.sort_current = None;
     }
 
     fn finish_filter(&mut self, apply: bool) -> (Option<LibraryAction>, bool) {
@@ -7996,10 +8004,23 @@ fn draw_sort_picker(
 ) -> (Option<SortMenuEntry>, bool) {
     if state.sort_choice_finished { return (None, true); }
     let game_sort = matches!(current, SortMenuEntry::Mode(_));
-    let was_painted = state.sort_cancel_painted.take();
+    let mut was_painted = state.sort_cancel_painted.take();
     let mut pointer = state.sort_cancel_pointer.take();
-    let prior_choices = state.sort_choice_painted.take();
+    let mut prior_choices = state.sort_choice_painted.take();
     let mut choice_pointer = state.sort_choice_pointer.take();
+    if state.sort_current.replace(current).is_some_and(|old| old != current) {
+        // A confirmed preference may change while the picker is covered.
+        // Re-anchor on the actual newly checked row and discard old edges.
+        state.focus = Focus::default();
+        state.scroll = Scroller::default();
+        state.dir = None;
+        state.press = false;
+        state.w08_touch = W08Touch::default();
+        prior_choices = None;
+        choice_pointer = None;
+        was_painted = None;
+        pointer = None;
+    }
     let frame = ui.ctx().cumulative_frame_nr();
     let fresh_pass = state.sort_choice_frame != Some(frame);
     state.sort_choice_frame = Some(frame);
@@ -8090,7 +8111,7 @@ fn draw_sort_picker(
         state.scroll.pos = state.scroll.target;
     }
     let input_dir = state.dir.take();
-    let dir = input_dir.filter(|dir| matches!(dir, Dir::Up | Dir::Down));
+    let dir = input_dir.filter(|dir| !opening && matches!(dir, Dir::Up | Dir::Down));
     let can_activate = std::mem::take(&mut state.press);
     let body = menu::clipped_child(ui, list, list);
     let events = body.input(|input| input.events.clone());
@@ -8515,11 +8536,23 @@ fn draw_shortcut_options(state: &mut LibraryFilterDrawerState, ui: &mut Ui, scre
     let ids: Vec<_> = (0..rows.len()).map(|i| key.with(i)).collect();
     let initial = ids[rows.iter().position(|(_, choice)| *choice == Some(draft)).unwrap_or(0)];
     let opening = !state.gap16.started;
-    if opening { state.focus.current = Some(initial); state.gap16.started = true; }
-    let dir = state.dir.take().filter(|d| matches!(d, Dir::Up | Dir::Down));
-    let activate = std::mem::take(&mut state.press) && dir.is_none() && !opening && !touch.blocks_tap;
-    let body = menu::clipped_child(ui, clip, clip);
     let content = row_h * rows.len() as f32;
+    if opening {
+        state.focus.current = Some(initial);
+        state.gap16.started = true;
+        if sorting {
+            let i = ids.iter().position(|id| *id == initial).unwrap_or(0);
+            let top = i as f32 * row_h;
+            state.scroll.reveal(top, top + row_h, clip.height(), 10.0);
+            state.scroll.clamp(content, clip.height());
+            state.scroll.pos = state.scroll.target;
+        }
+    }
+    let raw_dir = state.dir.take();
+    let dir = raw_dir.filter(|d| (!sorting || !opening) && matches!(d, Dir::Up | Dir::Down));
+    let activate = std::mem::take(&mut state.press) && dir.is_none() && !opening && !touch.blocks_tap
+        && (!sorting || raw_dir.is_none());
+    let body = menu::clipped_child(ui, clip, clip);
     touch.apply(&mut state.scroll);
     state.scroll.clamp(content, clip.height());
     let painted_pos = state.scroll.pos;
@@ -8538,11 +8571,12 @@ fn draw_shortcut_options(state: &mut LibraryFilterDrawerState, ui: &mut Ui, scre
         let accepted = if sorting && i == apply_idx + 1 {
             let settled = !opening && !touch.blocks_tap && sort_cancel_is_settled(rect, clip, painted_pos, &state.scroll);
             cancel_rect = Some(rect);
-            let ready = settled && was_painted == Some((rect, clip));
+            let ready = settled && raw_dir.is_none() && was_painted == Some((rect, clip));
             let released = sort_cancel_pointer_release(&mut pointer, rect, ready, &events);
             ready && (released || (activate && state.focus.current == Some(ids[i]) && hit.activated))
         } else {
             hit.activated && whole && !opening && !touch.blocks_tap
+                && (!sorting || raw_dir.is_none())
         };
         if accepted && !state.focus.moved && selected.is_none() { selected = Some(i); }
     }
@@ -8594,6 +8628,21 @@ pub(crate) fn draw_library_overlay(
         // Retire any staged A/release before drawing the next projection.
         // Closing the old overlay doesn't alter the new committed text.
         return state.finish_filter(false);
+    }
+    if state.is_sort_menu() {
+        if state.sort_choice_finished { return (None, true); }
+        match state.sort_tab {
+            Some(tab) if tab != model.active_tab => {
+                // Even two Steam tabs with the same picker entries have
+                // different saved preferences. No retained A/pointer/scroll
+                // witness may transfer from the old tab to its replacement.
+                let result = state.finish_filter(false);
+                state.sort_choice_finished = true;
+                return result;
+            }
+            None => state.sort_tab = Some(model.active_tab),
+            _ => {}
+        }
     }
     state.w08_controls = w08_native_path();
     state.stage_filters = false;
@@ -15493,6 +15542,67 @@ mod tests {
         let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, scale, &model, vec![]);
         assert_eq!((action, close), (None, true), "the terminal picker cannot write again");
         assert_eq!(model.sort_mode, LibrarySortMode::Title);
+    }
+
+    #[test]
+    fn m28g_sort_reopens_current_choice_and_retires_same_visit_category() {
+        for scale in [1.0, 1.5] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+            let mut model = sample_model(LibraryTab::AllGames);
+            model.sort_mode = LibrarySortMode::Size;
+            let frame = |state: &mut LibraryFilterDrawerState, m: &LibraryModel| {
+                let mut action = (None, false);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    action = draw_library_overlay(state, ui, screen, scale, 2.0, m, true);
+                });
+                out.textures_delta.clear();
+                action
+            };
+            let mut state = LibraryFilterDrawerState::sort_menu(1.0);
+            assert_eq!(frame(&mut state, &model), (None, false));
+            assert_eq!(state.focus.current, Some(sort_menu_id(LibrarySortMode::Size)));
+            assert!(!state.handle_press(Press::Move(Dir::Left), 2.1));
+            assert!(!state.handle_press(Press::A, 2.1));
+            assert_eq!(frame(&mut state, &model), (None, false));
+            assert_eq!(model.sort_mode, LibrarySortMode::Size);
+            // Same page scope, different category: even a held confirm cannot
+            // transfer to an equal sort row or a different non-Steam action.
+            model.active_tab = LibraryTab::Favorites;
+            model.sort_mode = LibrarySortMode::Recent;
+            assert!(!state.handle_press(Press::A, 2.2));
+            assert_eq!(frame(&mut state, &model), (None, true));
+            assert_eq!(frame(&mut state, &model), (None, true));
+            let mut reopened = LibraryFilterDrawerState::sort_menu(3.0);
+            assert_eq!(frame(&mut reopened, &model), (None, false));
+            assert_eq!(reopened.focus.current, Some(sort_menu_id(LibrarySortMode::Recent)));
+            model.sort_mode = LibrarySortMode::Title;
+            assert!(!reopened.handle_press(Press::A, 3.1));
+            assert_eq!(frame(&mut reopened, &model), (None, false));
+            assert_eq!(reopened.focus.current, Some(sort_menu_id(LibrarySortMode::Title)));
+
+            model.active_tab = LibraryTab::NonSteam;
+            model.shortcut_view.sort = ShortcutSort::Recent;
+            let mut shortcuts = LibraryFilterDrawerState::sort_menu(4.0);
+            assert_eq!(frame(&mut shortcuts, &model), (None, false));
+            let key = Id::unique(("bp-shortcut-filter", true));
+            assert_eq!(shortcuts.focus.current, Some(key.with(2usize)));
+            assert!(!shortcuts.handle_press(Press::Move(Dir::Right), 4.1));
+            assert!(!shortcuts.handle_press(Press::A, 4.1));
+            assert_eq!(frame(&mut shortcuts, &model), (None, false));
+            assert_eq!(shortcuts.shortcut_draft.as_ref().unwrap().3.sort, ShortcutSort::Recent);
+            assert_eq!(model.shortcut_view.sort, ShortcutSort::Recent);
+
+            model.active_tab = LibraryTab::Collections;
+            let who = model.filter_scope.unwrap().owner;
+            set_root_collection_sort(&ctx, who, CollectionSort::CountAscending);
+            assert_eq!(frame(&mut shortcuts, &model), (None, true));
+            let mut collections = LibraryFilterDrawerState::sort_menu(5.0);
+            assert_eq!(frame(&mut collections, &model), (None, false));
+            assert_eq!(collections.focus.current,
+                Some(SortMenuEntry::Collection(CollectionSort::CountAscending).id()));
+            assert_eq!(root_collection_sort(&ctx, who), CollectionSort::CountAscending);
+        }
     }
 
     #[test]
