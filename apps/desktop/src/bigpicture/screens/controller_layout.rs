@@ -1205,6 +1205,13 @@ fn display_context_for(bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&Binding
             let observed=std::time::Instant::now();
             let install=task.copy.as_ref().map(|copy|copy.path.as_path()).unwrap_or(Path::new(""));
             let read=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> DisplayRead {
+                if task.personal_turn.is_none() {
+                    // The overview observes only the in-memory store. Cold
+                    // initialization belongs to this already bounded reader,
+                    // with the same strict read-only path (no mkdir, no save).
+                    CONTROLLER_CONFIG_STORE.get_or_init(|| Mutex::new(load_controller_config_from_path(
+                        &client::store::config_dir_for_read().join(CONTROLLER_CONFIG_FILENAME))));
+                }
                 if task.personal_turn.is_some(){
                     // Keep the exact old PersonalProof selected source (incl.
                     // scoped offline local choices); no generic Auto default,
@@ -1654,9 +1661,16 @@ fn controller_config_store() -> &'static Mutex<GameControllerConfigStore> {
     CONTROLLER_CONFIG_STORE.get_or_init(|| Mutex::new(load_controller_config_from_path(&controller_config_path())))
 }
 
+// A failed read or CAS is not a verified absent entry. Snapshot this
+// distinction while holding the same store lock as the actual record.
+fn saved_record_from(store:&GameControllerConfigStore,id:AppId)->Result<Option<GameControllerConfig>,()>{
+    if id==0 || store.readback_failed { return Err(()); }
+    Ok(store.games.get(&id).cloned())
+}
+
 fn saved_view_config_from(store:&GameControllerConfigStore,app_id:AppId)->Option<super::controller_view::ViewConfig>{
     use super::controller_view::{ViewConfig,ViewMenu};
-    if app_id==0{return None;}
+    if app_id==0 || store.readback_failed{return None;}
     let cfg=store.games.get(&app_id)?;
     // An action-set-only record's absent virtual menus were not saved data.
     if cfg.action_set_only{return None;}
@@ -3127,28 +3141,41 @@ fn gyro_ui_scope(bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,endpoi
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SavedGyroViewConfig(GameControllerConfig);
 
-pub(super) fn saved_gyro_view_config(id:AppId)->Option<SavedGyroViewConfig>{
-    if id==0{return None;}
+pub(super) fn saved_gyro_view_config(id:AppId)->Result<Option<SavedGyroViewConfig>,()>{
+    if id==0{return Err(());}
     if let Some(store)=CONTROLLER_CONFIG_STORE.get(){
-        return store.try_lock().ok()?.games.get(&id).cloned().map(SavedGyroViewConfig);
+        let guard=store.try_lock().map_err(|_| ())?;
+        return Ok(saved_record_from(&guard,id)?.map(SavedGyroViewConfig));
     }
     let revision=client::preferences_revision();
-    let cold=read_controller_config_strict(&client::store::config_dir_for_read().join(CONTROLLER_CONFIG_FILENAME)).ok()?;
-    let cfg=cold.games.get(&id)?.clone();
-    if revision!=client::preferences_revision(){return None;}
+    let cold=read_controller_config_strict(&client::store::config_dir_for_read().join(CONTROLLER_CONFIG_FILENAME)).map_err(|_| ())?;
+    let cfg=saved_record_from(&cold,id)?;
+    if revision!=client::preferences_revision(){return Err(());}
     if let Some(store)=CONTROLLER_CONFIG_STORE.get(){
-        if store.try_lock().ok()?.games.get(&id)!=Some(&cfg){return None;}
+        let guard=store.try_lock().map_err(|_| ())?;
+        if saved_record_from(&guard,id)?!=cfg{return Err(());}
     }
-    Some(SavedGyroViewConfig(cfg))
+    Ok(cfg.map(SavedGyroViewConfig))
 }
 
+// Nonblocking check for an existing cold absence or saved record. A failed
+// authoritative read retires the worker result even if its old bytes match.
+pub(super) fn saved_view_record_current(id:AppId,record:Option<&SavedGyroViewConfig>)->bool{
+    id!=0 && CONTROLLER_CONFIG_STORE.get().is_none_or(|store|
+        store.try_lock().ok().is_some_and(|guard|
+            saved_record_from(&guard,id).is_ok_and(|current|
+                current.as_ref()==record.map(|cfg| &cfg.0))))
+}
+
+
 impl SavedGyroViewConfig {
+    pub(super) fn rear_not_saved(&self)->bool { self.0.action_set_only }
+
     fn still_current(&self,id:AppId)->bool{
         // The read worker captured the cold existing file. If a live store
         // was initialized since, it must still agree, never render its old
         // snapshot over a changed or busy authoritative editor entry.
-        CONTROLLER_CONFIG_STORE.get().is_none_or(|store|
-            store.try_lock().ok().is_some_and(|guard|guard.games.get(&id)==Some(&self.0)))
+        saved_view_record_current(id,Some(self))
     }
 }
 
@@ -3201,8 +3228,10 @@ pub(super) fn gyro_saved_view_scope(bp:&BigPicture,f:&Frame,id:AppId,
 // This is the same effective saved bank used by the overview, not a
 // template's suggested bindings or a claim that the pad emitted input.
 fn saved_rear_view_projection(id: AppId, saved: &BindingChoice, cfg: &GameControllerConfig,
-    identity: Option<&serde_json::Value>, digest: Option<&str>, device_key: String) -> Option<EffectiveRearView> {
-    if id == 0 || device_key.is_empty() || !rear_bank_reviewable(id, saved, cfg, identity) { return None; }
+    identity: Option<&serde_json::Value>, digest: Option<&str>, device_key: Option<String>) -> Option<EffectiveRearView> {
+    if id == 0 || device_key.as_ref().is_some_and(|key| key.is_empty())
+        || (identity.is_some() && device_key.is_none())
+        || !rear_bank_reviewable(id, saved, cfg, identity) { return None; }
     let preset = match (identity, digest) {
         (Some(identity), Some(digest)) if !digest.is_empty()
             && identity.get("game").and_then(|v|v.as_u64()) == Some(u64::from(id))
@@ -3229,8 +3258,9 @@ fn saved_rear_view_projection(id: AppId, saved: &BindingChoice, cfg: &GameContro
             label
         } else { main })
     });
-    labels.iter().any(Option::is_some).then(|| EffectiveRearView {
-        digest: digest.map(str::to_owned), preset, labels, device_key,
+    let unsupported=RearKey::UI.map(|key|rear.extended_buttons_enabled && !key.program_supported(&rear));
+    (labels.iter().any(Option::is_some) || unsupported.iter().any(|v|*v)).then(|| EffectiveRearView {
+        digest: digest.map(str::to_owned), preset, labels, unsupported, device_key,
     })
 }
 
@@ -3242,7 +3272,7 @@ fn w52_view_effective_rear_uses_known_auto_bank_and_never_guesses_invalid_or_sco
     cfg.back_paddles.l5 = "Unbound".into();
     cfg.back_paddles.r5 = "A".into();
     let read = |cfg: &GameControllerConfig| saved_rear_view_projection(42, &BindingChoice::Auto,
-        cfg, None, None, "fixture-device".into());
+        cfg, None, None, Some("fixture-device".into()));
     let before = cfg.clone();
     let view = read(&cfg).unwrap();
     assert_eq!(view.labels, [Some("X".into()), Some("Y".into()), Some(t!("Unbound").into()), Some("A".into())]);
@@ -3258,8 +3288,8 @@ fn w52_view_effective_rear_uses_known_auto_bank_and_never_guesses_invalid_or_sco
     cfg.action_set_scope = None;
     cfg.action_set_only = true;
     assert!(read(&cfg).is_none());
-    assert!(saved_rear_view_projection(0, &BindingChoice::Auto, &before, None, None, "fixture".into()).is_none());
-    assert!(saved_rear_view_projection(42, &BindingChoice::Workshop(123), &before, None, None, "fixture".into()).is_none());
+    assert!(saved_rear_view_projection(0, &BindingChoice::Auto, &before, None, None, Some("fixture".into())).is_none());
+    assert!(saved_rear_view_projection(42, &BindingChoice::Workshop(123), &before, None, None, Some("fixture".into())).is_none());
 }
 
 /// Exact current saved per-game rear projection for the already-authenticated
@@ -3275,11 +3305,11 @@ pub(super) fn rear_saved_view_scope(bp: &BigPicture, f: &Frame, id: AppId,
         client::ActionSetSummary::selection_revision(id));
     if stamp.0.0 == 0 || stamp.0.1 == 0 { return None; }
     let selected = bp.settings.layout.native_endpoint.as_ref();
-    let endpoint = selected_endpoint(&client::poll_controllers(), selected)?;
+    let endpoint = selected_endpoint(&client::poll_controllers(), selected);
     let cfg = &config.0;
     let base = if let Some(source) = source {
         Some(client::pads::scoped_native_editor_scope(visit.owner, stamp.0.0, id,
-            &saved, &source.digest, &install.path, &endpoint)?)
+            &saved, &source.digest, &install.path, endpoint.as_ref()?)?)
     } else { None };
     let identity = if let (Some(source), Some(base)) = (source, base.as_ref()) {
         // Same real unique selected base as ActionSetContext::selected, not an
@@ -3298,17 +3328,17 @@ pub(super) fn rear_saved_view_scope(bp: &BigPicture, f: &Frame, id: AppId,
         Some(exact)
     } else { None };
     let result = saved_rear_view_projection(id, &saved, cfg, identity.as_ref(),
-        source.map(|source| source.digest.as_str()), format!("{endpoint:?}"))?;
+        source.map(|source| source.digest.as_str()), endpoint.as_ref().map(|endpoint| format!("{endpoint:?}")))?;
     if !config.still_current(id) || visit != self::visit(bp, f, id)?
         || stamp != (catalog_login(f), client::preferences_revision(), client::ActionSetSummary::selection_revision(id))
         || !f.app.state.online() || client::app_binding(id) != saved
         || super::controller_view::selected_installation(bp, f, id).as_ref() != Some(&install)
-        || selected_endpoint(&client::poll_controllers(), selected).as_ref() != Some(&endpoint) {
+        || selected_endpoint(&client::poll_controllers(), selected) != endpoint {
         return None;
     }
     if let (Some(source), Some(base)) = (source, base.as_ref()) {
         if client::pads::scoped_native_editor_scope(visit.owner, stamp.0.0, id,
-            &saved, &source.digest, &install.path, &endpoint).as_ref() != Some(base) { return None; }
+            &saved, &source.digest, &install.path, endpoint.as_ref()?).as_ref() != Some(base) { return None; }
     }
     Some(result)
 }
@@ -8705,11 +8735,51 @@ fn overview_rear_proof(editor: &R5EditorScope, program: R5Program) -> Option<Id>
     )))
 }
 
-pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller::ControllerQuickSummary {
+fn overview_config_readback(id: AppId) -> Result<Option<GameControllerConfig>, ()> {
+    let guard=CONTROLLER_CONFIG_STORE.get().ok_or(())?.try_lock().map_err(|_| ())?;
+    saved_record_from(&guard,id)
+}
+
+fn rear_overview_origin(record: &Result<Option<GameControllerConfig>, ()>,
+    bank_reviewable: bool, endpoint_proven: bool)
+    -> super::super::steam_ui::controller::RearBindingOrigin {
+    use super::super::steam_ui::controller::RearBindingOrigin as O;
+    match record {
+        Err(()) => O::ReadUnavailable,
+        Ok(None) => O::Initial,
+        Ok(Some(cfg)) if cfg.action_set_only => O::Initial,
+        Ok(Some(_)) if !bank_reviewable => O::ScopeUnavailable,
+        Ok(Some(_)) if endpoint_proven => O::EndpointProven,
+        Ok(Some(_)) => O::SavedUnverified,
+    }
+}
+
+fn rear_overview_labels(record: &Result<Option<GameControllerConfig>, ()>, id:AppId,
+    origin:super::super::steam_ui::controller::RearBindingOrigin,
+    identity:Option<&serde_json::Value>)->[String;4]{
+    use super::super::steam_ui::controller::RearBindingOrigin as O;
+    match (origin,record) {
+        (O::SavedUnverified | O::EndpointProven,Ok(Some(cfg)))=>{
+            let rear=cfg.rear_display(id,identity);
+            RearKey::UI.map(|key| if key.program_supported(&rear) {
+                preset_action_label(key.mapping(&rear)).to_owned()
+            } else {t!("Unsupported").to_owned()})
+        },
+        (O::Initial,_)=>RearKey::UI.map(|_|t!("Not saved").to_owned()),
+        (O::ReadUnavailable,_)=>RearKey::UI.map(|_|t!("Readback unavailable").to_owned()),
+        _=>RearKey::UI.map(|_|t!("Unavailable").to_owned()),
+    }
+}
+
+fn overview_summary(record: &Result<Option<GameControllerConfig>, ()>)
+    -> super::super::steam_ui::controller::ControllerQuickSummary {
     use super::super::steam_ui::controller::ControllerQuickSummary;
-    let cfg = controller_config(id).rear_display(id, None);
-    let rear_bindings = RearKey::UI.map(|key| preset_action_label(key.mapping(&cfg)).to_owned());
-    ControllerQuickSummary { extended_buttons_enabled: cfg.extended_buttons_enabled, rear_bindings, gyro_mode: if client::STANDALONE_ARM{t!("Input unavailable")}else{cfg.gyro_behavior.label()},gyro_proof:None, odin_test:None,
+    let cfg=record.as_ref().ok().and_then(Option::as_ref).cloned().unwrap_or_default();
+    let rear_origin=rear_overview_origin(record,false,false);
+    let rear_bindings=rear_overview_labels(record,0,rear_origin,None);
+    ControllerQuickSummary {
+        extended_buttons_enabled: cfg.extended_buttons_enabled, rear_origin, rear_scope_proof:None,
+        rear_bindings, gyro_mode: if client::STANDALONE_ARM{t!("Input unavailable")}else{cfg.gyro_behavior.label()},gyro_proof:None, odin_test:None,
         action_sets: Vec::new(), active_action_set: None, saved_layout: None,
         r5_subcommand: None, r5_sub_proof: None, action_set_reason: Some(t!("Unavailable")),
         axes:client::STANDALONE_ARM.then(||ControllerQuickAxes::blocked(t!("Unavailable"))),
@@ -8725,6 +8795,60 @@ fn local_r5_source(display: &DisplayState, saved: &BindingChoice, cfg: &GameCont
         && cfg.rear_programs.r5.is_none() && cfg.action_set_scope.is_none()
         && cfg.active_action_set == 0 && cfg.action_set_history.is_empty() && !cfg.action_set_only
         && RearKey::R5.program_supported(cfg)
+}
+
+#[test]
+fn w52_rear_binding_origin_distinguishes_missing_equal_saved_action_only_and_failed() {
+    use super::super::steam_ui::controller::RearBindingOrigin as O;
+    let mut store=GameControllerConfigStore::default();
+    let classify=|store:&GameControllerConfigStore,id,bank,endpoint|{
+        let record=saved_record_from(store,id);
+        let origin=rear_overview_origin(&record,bank,endpoint);
+        (origin,rear_overview_labels(&record,id,origin,None))
+    };
+    let seed=GameControllerConfig::default();
+    assert_eq!(classify(&store,42,true,true),(O::Initial,RearKey::UI.map(|_|t!("Not saved").to_owned())));
+    assert!(store.games.is_empty());
+    assert!(local_r5_source(&DisplayState::Missing,&BindingChoice::Auto,&seed));
+    store.games.insert(42,GameControllerConfig{action_set_only:true,..seed.clone()});
+    assert_eq!(classify(&store,42,true,true).0,O::Initial);
+    store.games.insert(42,seed.clone());
+    assert_eq!(classify(&store,42,true,false).0,O::SavedUnverified);
+    assert_eq!(classify(&store,42,true,true).0,O::EndpointProven);
+    assert_eq!(classify(&store,42,true,true).1,RearKey::UI.map(|key|preset_action_label(key.mapping(&seed)).to_owned()));
+    assert_eq!(classify(&store,42,false,true).0,O::ScopeUnavailable);
+    assert_eq!(classify(&store,43,true,true).0,O::Initial);
+    let cfg=store.games.get_mut(&42).unwrap();
+    cfg.back_paddles.r4="unsupported-fixture".into();
+    assert_eq!(classify(&store,42,true,false).1[1],t!("Unsupported"));
+    // The actual CAS failure sets this flag while retaining games. Never
+    // resurrect the old same-value record merely because it still exists.
+    store.readback_failed=true;
+    assert!(store.games.contains_key(&42));
+    assert_eq!(classify(&store,42,true,true),(O::ReadUnavailable,RearKey::UI.map(|_|t!("Readback unavailable").to_owned())));
+    assert!(saved_view_config_from(&store,42).is_none());
+    assert!(saved_record_from(&store,42).is_err());
+    let lock=Mutex::new(store);
+    let held=lock.lock().unwrap();
+    assert!(lock.try_lock().is_err());
+    drop(held);
+    assert!(saved_record_from(&lock.try_lock().unwrap(),42).is_err());
+}
+
+#[test]
+fn w52_rear_saved_projection_no_endpoint_is_unverified_and_unsupported_is_explicit() {
+    let mut cfg=GameControllerConfig::default();
+    cfg.back_paddles.r4="unsupported-fixture".into();
+    let view=saved_rear_view_projection(42,&BindingChoice::Auto,&cfg,None,None,None).unwrap();
+    assert!(view.device_key.is_none());
+    assert_eq!(view.labels[0].as_deref(),Some(preset_action_label(RearKey::L4.mapping(&cfg))));
+    assert!(view.labels[1].is_none()&&view.unsupported[1]);
+    assert!(!view.unsupported[0]);
+    // A document-bound bank still requires a real endpoint and unique set.
+    let scope=serde_json::json!({"game":42,"index":0,"set":"Fixture","choice":BindingChoice::Auto,"layout_sha256":"fixture"});
+    assert!(saved_rear_view_projection(42,&BindingChoice::Auto,&cfg,Some(&scope),Some("fixture"),None).is_none());
+    cfg.action_set_only=true;
+    assert!(saved_rear_view_projection(42,&BindingChoice::Auto,&cfg,None,None,None).is_none());
 }
 
 #[test]
@@ -8762,10 +8886,11 @@ pub(super) fn overview_summary_scoped(
         if bp.preferred==Some(super::super::steam_ui::controller::choose_layout_id(id)) {pending}
         else {None}
     } else { None };
-    let mut out = overview_summary(id);
+    let record=overview_config_readback(id);
+    let mut out = overview_summary(&record);
     if let Some(scope) = visit(bp, f, id) {
         let saved = client::app_binding(id);
-        let cfg = controller_config(id);
+        let cfg=record.as_ref().ok().and_then(Option::as_ref).cloned().unwrap_or_default();
         let display=display_context(bp,ui,f,scope,&saved,bp.settings.layout.native_endpoint.as_ref());
         if matches!(&display, DisplayState::Missing) && let Some(snapshot) = observed {
             inspect_missing_auto(bp, ui, f, scope, &saved, snapshot);
@@ -8774,7 +8899,7 @@ pub(super) fn overview_summary_scoped(
         if client::STANDALONE_ARM{
             let endpoint=selected_endpoint(&client::poll_controllers(),bp.settings.layout.native_endpoint.as_ref());
             out.axes=Some(if overview_interactive(bp,ui,f,id){
-                axis_quick_presentation(&display,scope,&saved,&controller_config(id),endpoint.as_ref(),overview_busy(f,id))
+                axis_quick_presentation(&display,scope,&saved,&cfg,endpoint.as_ref(),overview_busy(f,id))
             }else{ControllerQuickAxes::blocked(t!("Read only"))});
         }
         let local_r5 = local_r5_source(&display, &saved, &cfg);
@@ -8785,9 +8910,18 @@ pub(super) fn overview_summary_scoped(
             && (matches!(display, DisplayState::Missing)
                 || display.ready().is_some_and(|ctx| ctx.browse_default));
         let bank_reviewable = rear_identity.is_some() || known_legacy;
-        if bank_reviewable {
+        let endpoint=observed.and_then(|snap| selected_endpoint(snap,bp.settings.layout.native_endpoint.as_ref()));
+        out.rear_origin=rear_overview_origin(&record,bank_reviewable,endpoint.is_some());
+        out.rear_scope_proof=Some(Id::unique(("rear-overview-origin",scope.owner,scope.game,scope.opened,
+            catalog_login(f),client::preferences_revision(),client::ActionSetSummary::selection_revision(id),
+            format!("{saved:?}"),format!("{endpoint:?}"),out.rear_origin)));
+        // A default-equivalent explicitly saved row is still real. A missing
+        // row is never promoted by equality with the seed or a ready endpoint.
+        out.rear_bindings=rear_overview_labels(&record,id,out.rear_origin,rear_identity.as_ref());
+        // Preserve the original first-edit opener and real Add command
+        // witness: an initial seed is editable but not a saved mapping.
+        if bank_reviewable && record.is_ok() {
             let rear_cfg = cfg.rear_display(id, rear_identity.as_ref());
-            out.rear_bindings = RearKey::UI.map(|key| preset_action_label(key.mapping(&rear_cfg)).to_owned());
             if (local_r5 || display.ready().is_some_and(|ctx| !ctx.browse_default))
                 && overview_interactive(bp,ui,f,id)
                 && RearKey::R5.program_supported(&rear_cfg) {
@@ -8805,10 +8939,6 @@ pub(super) fn overview_summary_scoped(
                     }
                 }
             }
-        } else {
-            // Missing/retired scoped identity is not evidence of the old
-            // per-game binding. Keep the overview consistent with the cards.
-            out.rear_bindings = RearKey::UI.map(|_| t!("Unavailable").to_owned());
         }
         if let Some(ctx) = display.ready() {
             if let Some((true,Some(anchor)))=returning {
@@ -8852,6 +8982,18 @@ pub(super) fn overview_summary_scoped(
         if out.odin_test.is_none() && bp.preferred == Some(crate::bigpicture::steam_ui::controller::odin_test_id(id)) {
             bp.preferred = Some(crate::bigpicture::steam_ui::controller::choose_layout_id(id));
         }
+    }
+    // A worker/CAS can retire the read during the pass. Do not present
+    // the earlier labels as fresh or mint a click receipt on the old bank.
+    if overview_config_readback(id)!=record {
+        let unavailable=overview_summary(&Err(()));
+        out.rear_bindings=unavailable.rear_bindings;
+        out.rear_origin=unavailable.rear_origin;
+        out.rear_scope_proof=None;
+        out.extended_buttons_enabled=unavailable.extended_buttons_enabled;
+        out.r5_subcommand=None;
+        out.r5_sub_proof=None;
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     }
     out
 }
@@ -9369,6 +9511,8 @@ pub(super) fn overview_control(
     use super::super::steam_ui::controller::{self, ControllerOverviewAction as Action};
     let Some(scope) = visit(bp, f, id) else { return; };
     if !interactive(bp, ui) || bp.focus.moved { return; }
+    if matches!(action, Action::ToggleExtendedButtons(_) | Action::OpenPaddle(..))
+        && overview_config_readback(id).is_err() { return; }
     let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
     let wake = input.as_ref().map(Input::stamp);
     if input.as_ref().zip(wake).is_some_and(|(source, stamp)| !source.accepts(stamp)) { return; }
@@ -15672,7 +15816,8 @@ mod w25_native_card_tests {
                 device_preset_label: None, observed: None, layout_name: "Auto", can_edit: true,
                 can_view: true, can_open_input: false, can_open_calibration: false, rumble_enabled: false,
                 quick: Some(c::ControllerQuickSummary {
-                    extended_buttons_enabled: false, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
+                    extended_buttons_enabled: false, rear_origin:c::RearBindingOrigin::EndpointProven,
+                    rear_scope_proof:None, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
                     r5_subcommand: None, r5_sub_proof: None, action_set_reason: None,
                     gyro_mode: label, gyro_proof: None, odin_test: None, action_sets: vec![], active_action_set: None,
                     saved_layout: None, axes: None,

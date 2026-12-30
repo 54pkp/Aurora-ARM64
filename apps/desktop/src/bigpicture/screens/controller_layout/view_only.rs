@@ -73,6 +73,8 @@ pub(super) struct ViewLayoutSnapshot {
     resolved_digest: Option<String>,
     saved_gyro: Option<SavedGyroView>,
     saved_rear: Option<EffectiveRearView>,
+    rear_status: super::RearViewReadback,
+    source_read: Option<super::ReadState>,
     rear_device: Option<String>,
     rear_retired: bool,
     pad_input: bool,
@@ -389,7 +391,8 @@ impl ViewLayoutSnapshot {
         });
         let mut out = Self { key: scope.back_id(), wake: scope.wake, choice: saved_choice.clone(), rows: Vec::new(),
             details: Vec::new(), document: resolved_document.map(DocumentView::from_document), resolved_identity,
-            resolved_digest, saved_gyro:None, saved_rear:None, rear_device:None, rear_retired:false, pad_input:false,
+            resolved_digest, saved_gyro:None, saved_rear:None, rear_status:super::RearViewReadback::Unknown, source_read:None,
+            rear_device:None, rear_retired:false, pad_input:false,
             preview_document: preview_projection, preview_identity };
         out.section(format!("{} · {}", t!("Local layouts"), t!("Read-only")));
         out.row(if game_title.is_empty() { format!("#{id}") } else { format!("#{id} · {game_title}") });
@@ -556,21 +559,59 @@ impl ViewLayoutSnapshot {
 
     pub(super) fn set_rear_readback(&mut self, readback: Option<EffectiveRearView>) {
         self.saved_rear = None;
-        let Some(view) = readback.filter(|view| !view.device_key.is_empty()
+        let Some(view) = readback.filter(|view| view.device_key.as_ref().is_none_or(|key|!key.is_empty())
             && match (view.digest.as_ref(), view.preset.as_ref()) {
-                (Some(digest), Some(_)) => self.resolved_digest.as_ref() == Some(digest),
+                (Some(digest), Some(_)) => view.device_key.is_some() && self.resolved_digest.as_ref() == Some(digest),
                 (None, None) => self.choice == BindingChoice::Auto && self.resolved_digest.is_none()
                     && self.preview_identity.is_none(),
                 _ => false,
             }) else { return; };
-        if self.rear_device.as_ref().is_some_and(|before| before != &view.device_key) {
+        if self.rear_device.as_ref().zip(view.device_key.as_ref()).is_some_and(|(before,current)| before != current) {
             // A real device replacement requires a new same-source visit/read,
             // not a carry-over of the old bank even in an A→B→A sequence.
             self.rear_retired = true;
         }
         if self.rear_retired { return; }
-        self.rear_device = Some(view.device_key.clone());
+        if view.device_key.is_some() { self.rear_device=view.device_key.clone(); }
         self.saved_rear = Some(view);
+    }
+
+    pub(super) fn set_rear_status(&mut self, source:Option<super::ReadState>, status:super::RearViewReadback) {
+        self.source_read=source;
+        if status==super::RearViewReadback::ReadUnavailable {
+            // An unavailable authoritative read cannot resurrect a former
+            // same-valued bank on this visit. A fresh reopen/read is required.
+            self.saved_rear=None;
+            self.rear_retired=true;
+        }
+        self.rear_status=if status==super::RearViewReadback::SavedUnverified && self.saved_rear.is_none() {
+            super::RearViewReadback::ScopeUnavailable
+        } else { status };
+    }
+
+    pub(super) fn set_source_read(&mut self, source:Option<super::ReadState>) {
+        self.source_read=source;
+    }
+
+    fn unresolved_caption(&self, surface:ViewSurface) -> &'static str {
+        match (self.source_read,surface) {
+            (Some(super::ReadState::Failed),_) => t!("Source layout unavailable"),
+            (Some(super::ReadState::Checking),_) => t!("Checking layout"),
+            (Some(super::ReadState::Missing | super::ReadState::Ready),ViewSurface::Desktop) => t!("No desktop mapping"),
+            (Some(super::ReadState::Missing),ViewSurface::Gamepad) => t!("No source layout"),
+            _ => super::layout_unresolved(),
+        }
+    }
+
+    fn rear_status_caption(&self,surface:ViewSurface)->Option<&'static str>{
+        if surface!=ViewSurface::Gamepad{return None;}
+        match self.rear_status {
+            super::RearViewReadback::Unknown=>None,
+            super::RearViewReadback::NotSaved=>Some(t!("Not saved")),
+            super::RearViewReadback::ReadUnavailable=>Some(t!("Readback unavailable")),
+            super::RearViewReadback::SavedUnverified=>Some(t!("Saved layout. Runtime bindings not verified.")),
+            super::RearViewReadback::ScopeUnavailable=>Some(t!("Source layout unavailable")),
+        }
     }
 
     pub(super) fn set_pad_input(&mut self, pad: bool) { self.pad_input = pad; }
@@ -595,8 +636,9 @@ impl ViewLayoutSnapshot {
         // A partially witnessed overlay must not turn an unobserved key into
         // an apparent effective Unassigned binding. Preserve explicit VDF rows.
         merged.mapping_uncertain |= view.labels.iter().any(|label| label.as_ref().is_none_or(|v| v.trim().is_empty()));
-        for (control, label) in [Control::L4, Control::R4, Control::L5, Control::R5].into_iter().zip(&view.labels) {
-            if let Some(label) = label.as_ref().filter(|label| !label.trim().is_empty()) {
+        for (index,(control,label)) in [Control::L4, Control::R4, Control::L5, Control::R5].into_iter().zip(&view.labels).enumerate() {
+            if let Some(label) = label.as_deref().filter(|label| !label.trim().is_empty())
+                .or_else(||view.unsupported[index].then(||t!("Unsupported"))) {
                 merged.bindings.push(DocumentBinding {
                     source: control.name().into(), input: String::new(),
                     label: format!("{}: {label}", t!("Saved")), control: Some(control),
@@ -1258,7 +1300,7 @@ pub(super) fn draw_selected(
     let rear = snapshot.rear_group(selection, source_group);
     let group = rear.as_ref().or(source_group);
     let preview_identity = snapshot.preview_identity.as_ref().filter(|_| selection.surface == ViewSurface::Gamepad);
-    let status = if let Some(identity) = preview_identity {
+    let mut status = if let Some(identity) = preview_identity {
         format!("{}\n{identity}", t!("Preview only. No settings will be written."))
     } else if source_group.is_some() {
         let status = format!("{} · {}",t!("Read-only"),t!("Saved layout. Runtime bindings not verified."));
@@ -1266,11 +1308,16 @@ pub(super) fn draw_selected(
             format!("{status}\n{identity}")
         } else { status }
     } else if rear.is_some() {
-        format!("{} · {}\n{}",t!("Read-only"),super::layout_unresolved(),
+        format!("{} · {}\n{}",t!("Read-only"),snapshot.unresolved_caption(selection.surface),
             t!("Saved layout. Runtime bindings not verified."))
     } else {
-        format!("{} · {}",t!("Read-only"),super::layout_unresolved())
+        format!("{} · {}",t!("Read-only"),snapshot.unresolved_caption(selection.surface))
     };
+    if preview_identity.is_none() && let Some(caption)=snapshot.rear_status_caption(selection.surface)
+        && !status.contains(caption) {
+        status.push('\n');
+        status.push_str(caption);
+    }
     let back_w = (108.0*s).min(width*0.30).max(1.0);
     let status_w = (width-back_w-gap).max(1.0);
     let info = cfg_paint::summary_text(p,&status,status_w,14.0*s,SpPalette::GREYNEUTRAL_12);
@@ -2465,13 +2512,50 @@ mod tests {
     }
 
     #[test]
+    fn w52_rear_view_status_retires_failed_projection_and_distinguishes_desktop_absence() {
+        use super::super::{ReadState,RearViewReadback as R};
+        let scope=ReadOnlyVisit{visit:ViewVisit{owner:1,game:42,opened:3},wake:None,generation:1};
+        let mut snapshot=ViewLayoutSnapshot::from_resolved_snapshot(scope,"Fixture",&BindingChoice::Auto,
+            None,None,None,None,"en").unwrap();
+        let gamepad=ViewSelection{surface:ViewSurface::Gamepad,group:0};
+        let desktop=ViewSelection{surface:ViewSurface::Desktop,group:0};
+        snapshot.set_rear_status(Some(ReadState::Missing),R::NotSaved);
+        assert_eq!(snapshot.unresolved_caption(gamepad.surface),t!("No source layout"));
+        assert_eq!(snapshot.unresolved_caption(desktop.surface),t!("No desktop mapping"));
+        assert_eq!(snapshot.rear_status_caption(gamepad.surface),Some(t!("Not saved")));
+        assert!(snapshot.rear_status_caption(desktop.surface).is_none());
+        assert!(snapshot.rear_group(gamepad,None).is_none());
+        let view=EffectiveRearView{digest:None,preset:None,labels:[Some("A".into()),None,None,None],
+            unsupported:[false,true,false,false],device_key:None};
+        snapshot.set_rear_readback(Some(view.clone()));
+        snapshot.set_rear_status(Some(ReadState::Missing),R::SavedUnverified);
+        let merged=snapshot.rear_group(gamepad,None).unwrap();
+        assert!(merged.bindings.iter().any(|b|b.control==Some(Control::R4)&&b.label.contains(t!("Unsupported"))));
+        assert!(snapshot.rear_group(desktop,None).is_none());
+        snapshot.set_rear_readback(None);
+        snapshot.set_rear_status(Some(ReadState::Missing),R::ReadUnavailable);
+        assert!(snapshot.rear_group(gamepad,None).is_none());
+        assert_eq!(snapshot.rear_status_caption(gamepad.surface),Some(t!("Readback unavailable")));
+        snapshot.set_rear_readback(Some(view.clone()));
+        assert!(snapshot.rear_group(gamepad,None).is_none(),"same-visit failed read retires old bank");
+        snapshot.set_source_read(Some(ReadState::Failed));
+        assert_eq!(snapshot.unresolved_caption(desktop.surface),t!("Source layout unavailable"));
+        assert_eq!(snapshot.unresolved_caption(gamepad.surface),t!("Source layout unavailable"));
+        let mut reopened=ViewLayoutSnapshot::from_resolved_snapshot(ReadOnlyVisit{visit:ViewVisit{owner:2,opened:4,..scope.visit},generation:2,..scope},"Fixture",
+            &BindingChoice::Auto,None,None,None,None,"en").unwrap();
+        assert!(reopened.rear_group(gamepad,None).is_none());
+        reopened.set_rear_readback(Some(view));
+        assert!(reopened.rear_group(gamepad,None).is_some(),"a new verified read can restore a saved overlay");
+    }
+
+    #[test]
     fn w52_effective_rear_only_overlays_current_gamepad_scope_and_retires_device_change() {
         let scope = visit();
         let choice = BindingChoice::Auto;
         let mut snapshot = ViewLayoutSnapshot::from_snapshot(scope, "Fixture", &choice, None, None, None, "en").unwrap();
         let proof = EffectiveRearView { digest: None, preset: None, labels: [
             Some("A".into()), Some("B".into()), None, Some("Y".into()),
-        ], device_key: "fixture-device-1".into() };
+        ], unsupported:[false;4],device_key:Some("fixture-device-1".into()) };
         let gamepad = ViewSelection::default();
         let desktop = ViewSelection {surface: ViewSurface::Desktop, group: 0};
         assert!(snapshot.rear_group(gamepad, None).is_none());
@@ -2489,7 +2573,7 @@ mod tests {
         assert!(snapshot.rear_group(gamepad, None).is_none());
         snapshot.set_rear_readback(Some(proof.clone()));
         assert!(snapshot.rear_group(gamepad, None).is_some());
-        snapshot.set_rear_readback(Some(EffectiveRearView {device_key:"fixture-device-2".into(), ..proof.clone()}));
+        snapshot.set_rear_readback(Some(EffectiveRearView {device_key:Some("fixture-device-2".into()), ..proof.clone()}));
         assert!(snapshot.rear_group(gamepad, None).is_none());
         snapshot.set_rear_readback(Some(proof));
         assert!(snapshot.rear_group(gamepad, None).is_none(), "device ABA is not a new verified view");
@@ -2507,7 +2591,7 @@ mod tests {
         let first = actual.group(gamepad).unwrap().clone();
         let preset = actual.preset_key(gamepad).unwrap().clone();
         let proof = EffectiveRearView { digest: snapshot.resolved_digest.clone(), preset: Some(preset),
-            labels: [Some("A".into()), None, Some("B".into()), None], device_key:"fixture-device".into() };
+            labels: [Some("A".into()), None, Some("B".into()), None], unsupported:[false;4],device_key:Some("fixture-device".into()) };
         snapshot.set_rear_readback(Some(proof.clone()));
         let merged = snapshot.rear_group(gamepad, Some(&first)).unwrap();
         assert_eq!(&merged.bindings[..first.bindings.len()], &first.bindings[..]);
