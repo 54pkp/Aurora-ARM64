@@ -54,6 +54,18 @@ pub fn inline_url(url: &str, max_w: f32, max_h: f32, ppp: f32) -> String {
     ui::widgets::sized_url(url, egui::vec2(w, h), false)
 }
 
+/// Exact forgets retain their original meaning. A raw source retirement
+/// additionally invalidates every *valid* sized derivative of that source.
+/// Strip the same optional filter as SizedLoader::load before parsing;
+/// never compare a URI prefix, basename, app ID or normalized path.
+pub(crate) fn forgotten_image_matches(candidate: &str, retired: &str) -> bool {
+    if candidate == retired { return true; }
+    let plain = candidate.strip_suffix(ui::widgets::BLUR_BOTTOM_SUFFIX)
+        .or_else(|| candidate.strip_suffix(ui::widgets::BLUR_SUFFIX))
+        .unwrap_or(candidate);
+    ui::widgets::parse_sized(plain).is_some_and(|(source, _, _, _)| source == retired)
+}
+
 /// Only unfiltered portrait covers participate. The full source URI (including
 /// its query or opaque local registration) is the identity, never an AppId,
 /// filename, or normalized path.
@@ -1000,7 +1012,10 @@ impl ImageLoader for SizedLoader {
     }
 
     fn forget(&self, uri: &str) {
-        self.entries.lock().unwrap().remove(uri);
+        // CoverEntries::retain also unindexes the dropped portrait keys.
+        // Dropping a Pending or Probing entry revokes that exact generation;
+        // a worker still holding the old request cannot republish it.
+        self.entries.lock().unwrap().retain(|candidate, _| !forgotten_image_matches(candidate, uri));
     }
 
     fn forget_all(&self) {
@@ -1473,6 +1488,73 @@ mod admission_tests {
             swept: Mutex::new(Instant::now()),
             source_retry: Default::default(),
         }, rx)
+    }
+
+    #[test]
+    fn m29yg_context_forget_raw_retires_sized_fit_blurs_and_pending_generation_only() {
+        let ctx = egui::Context::default();
+        let (loader, _rx) = w52_suspended_queue(); // no worker, disk or network
+        let loader = Arc::new(loader);
+        ctx.add_image_loader(loader.clone());
+        const RAW: &str = "file:///aurora-local-art/1234567890abcdef1234567890abcdef.png";
+        const OTHER: &str = "file:///aurora-local-art/1234567890abcdef1234567890abcdef.webp";
+        let fit = ui::widgets::sized_url(RAW, egui::vec2(64.0, 96.0), true);
+        let contain = ui::widgets::sized_url(RAW, egui::vec2(96.0, 64.0), false);
+        let blur = format!("{contain}{}", ui::widgets::BLUR_SUFFIX);
+        let bottom = format!("{fit}{}", ui::widgets::BLUR_BOTTOM_SUFFIX);
+        let other = ui::widgets::sized_url(OTHER, egui::vec2(64.0, 96.0), true);
+        let malformed = format!("{RAW}#sir-fit=cover,64x95");
+        let failed_variant = ui::widgets::sized_url(RAW, egui::vec2(128.0, 192.0), true);
+        let ready = || Entry::Ready(Arc::new(ColorImage::filled([4, 8], egui::Color32::RED)), Instant::now());
+        let pending = request(&loader.meter, 12);
+        let weak = Arc::downgrade(&pending);
+        {
+            let mut entries = loader.entries.lock().unwrap();
+            for uri in [RAW, &fit, &contain, &bottom, &other, &malformed] {
+                entries.insert(uri.to_string(), ready());
+            }
+            entries.insert(blur.clone(), Entry::Pending {
+                job: pending, waiters: Vec::new(), last_demand: Instant::now(),
+            });
+            entries.insert(failed_variant.clone(), Entry::Failed("fixture".into(), Instant::now()));
+            assert_eq!(entries.candidates(RAW).count(), 2);
+            assert_eq!(entries.candidates(OTHER).count(), 1);
+        }
+        assert_eq!(loader.with_ready_image(&fit, |image| image.pixels[0]), Some(egui::Color32::RED));
+        assert_eq!(loader.with_ready_image(&bottom, |image| image.pixels[0]), Some(egui::Color32::RED));
+        assert!(loader.has_pending());
+
+        // Exact derivative forget does not accidentally retire siblings.
+        ctx.forget_image(&fit);
+        assert!(loader.with_ready_image(&fit, |_| ()).is_none());
+        assert!(loader.with_ready_image(&bottom, |_| ()).is_some());
+        loader.entries.lock().unwrap().insert(fit.clone(), ready());
+
+        // Route through the real context callback used by local_art Change/Reset.
+        ctx.forget_image(RAW);
+        let entries = loader.entries.lock().unwrap();
+        for uri in [RAW, &fit, &contain, &blur, &bottom, &failed_variant] {
+            assert!(!entries.contains_key(uri), "retired cache entry: {uri}");
+        }
+        assert!(entries.contains_key(&other));
+        assert!(entries.contains_key(&malformed), "invalid suffix is not a parsed derivative");
+        assert_eq!(entries.candidates(RAW).count(), 0);
+        assert_eq!(entries.candidates(OTHER).count(), 1);
+        drop(entries);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(loader.meter.lock().unwrap().jobs, 0);
+        assert!(!loader.has_pending());
+        assert_eq!(loader.with_ready_image(&other, |image| image.pixels[0]), Some(egui::Color32::RED));
+
+        let http = "https://fixture.invalid/a/cover.png";
+        let same_basename = "https://fixture.invalid/b/cover.png";
+        let query = format!("{http}?other=1");
+        let http_fit = ui::widgets::sized_url(http, egui::vec2(64.0, 96.0), true);
+        let other_fit = ui::widgets::sized_url(same_basename, egui::vec2(64.0, 96.0), true);
+        let query_fit = ui::widgets::sized_url(&query, egui::vec2(64.0, 96.0), true);
+        assert!(forgotten_image_matches(&http_fit, http));
+        assert!(!forgotten_image_matches(&other_fit, http));
+        assert!(!forgotten_image_matches(&query_fit, http));
     }
 
     #[test]
