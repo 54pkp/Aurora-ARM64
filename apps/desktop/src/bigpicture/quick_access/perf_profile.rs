@@ -5682,7 +5682,7 @@ impl Panel {
             }
 
             if steam_skin {
-                use super::super::steam_ui::qam::performance::{gpu_exact_notch, gpu_notch_target, gpu_hz_label};
+                use super::super::steam_ui::qam::performance::{gpu_clock_readback_notes, gpu_exact_notch, gpu_notch_target};
                 let view_owner = self.armada_owner(&f.app.state, active_app);
                 let gpu_wake = super::current_wake_epoch();
                 let sample = self.armada.current_for(view_owner, Instant::now())
@@ -5839,18 +5839,9 @@ impl Panel {
                                     .collect::<Vec<_>>().join(" · "));
                             }
                         }
-                        if let Some(hz) = capability.current_hz {
-                            rows.note(&t!("Measured GPU frequency: {value}", value = gpu_hz_label(hz)));
-                        } else { rows.note(t!("Measured GPU frequency unavailable")); }
                         if !can_write { rows.note(t!("Managed GPU clock write authorization unavailable")); }
                     } else {
                         rows.note(t!("GPU device frequencies not confirmed"));
-                    }
-                    if let Some((manual, target)) = observed_gpu {
-                        let value = telemetry_quantity(target, "MHz");
-                        rows.note(&if manual { t!("Provider GPU target: {value}", value = value) }
-                            else { t!("Stored auto-mode target (not the measured clock): {value}", value = value) });
-                        rows.note(if manual { t!("GPU: manual") } else { t!("GPU: auto") });
                     }
                 }
                 if gpu_wake != super::current_wake_epoch() {
@@ -5876,14 +5867,16 @@ impl Panel {
                 if let Some(mhz) = configured {
                     rows.note(&t!("Selected GPU target: {value}", value = telemetry_quantity(mhz, "MHz")));
                 }
-                if !effective_owner && configured.is_some() {
+                if pending_gpu {
+                    // Pending is a service state, not permission to write. Losing
+                    // the writable set or clearing the preference cannot resolve it.
+                    rows.note(t!("GPU clock request unresolved; no repeat write until confirmed."));
+                } else if !effective_owner && configured.is_some() {
                     rows.note(t!("Applies the next time this game starts, if authorized."));
                 } else if original != configured {
                     rows.note(t!("GPU profile selection changed; hardware effect not confirmed."));
                 } else if configured.is_some() && live_gpu_choice.is_some_and(|active| active != configured) {
                     rows.note(t!("Applies the next time this game starts, if authorized."));
-                } else if pending_gpu && can_write {
-                    rows.note(t!("GPU clock request unresolved; no repeat write until confirmed."));
                 } else if configured.is_none() {
                     if self.diagnostics_open() && !self.gpu_target_picker.armed() {
                         rows.note(t!("No game GPU clock override; system mode is independent."));
@@ -5902,6 +5895,27 @@ impl Panel {
                         Some(GpuPolicyState::AuthorizationUnknown) => t!("GPU write access unavailable"),
                         _ => t!("GPU target not confirmed"),
                     });
+                }
+                // Keep live driver facts below all controls: they never change an
+                // editable notch or replay the action that selected it. While the
+                // managed request is unresolved, only the physical sample is shown;
+                // a cached mode/target is not proof of the result.
+                if let Some(fresh) = self.armada.current_for(view_owner, Instant::now())
+                    .filter(|fresh| fresh.ticket.view.in_wake(gpu_wake))
+                {
+                    let telemetry = &fresh.telemetry;
+                    let [mode, provider, measured] = gpu_clock_readback_notes(
+                        telemetry.gpu_manual.filter(|_| !pending_gpu),
+                        telemetry.gpu_clock_mhz,
+                        telemetry.gpu_capability.as_ref().and_then(|cap| cap.current_hz),
+                    );
+                    let diagnostics = self.diagnostics_open();
+                    if diagnostics && telemetry.gpu_capability.is_some() && measured.is_none() {
+                        rows.note(t!("Measured GPU frequency unavailable"));
+                    }
+                    for fact in [mode, provider.filter(|_| diagnostics), measured].into_iter().flatten() {
+                        rows.note(&fact);
+                    }
                 }
                 // Retain the actual feedback and Odin extension, but do not
                 // interleave their extra height before the four stock controls.
@@ -6277,12 +6291,13 @@ impl Panel {
                     let value = gov.label(i18n::language()).replace(' ', "\u{00A0}");
                     parts.push(t!("Governor: {gov}", gov = value));
                 }
-                if let Some(mode) = tel.gpu_manual {
-                    parts.push(if mode { t!("GPU: manual") } else { t!("GPU: auto") }.to_owned());
-                }
-                if let Some(mhz) = tel.gpu_clock_mhz { parts.push(t!("Provider GPU target: {value}", value = telemetry_quantity(mhz, "MHz"))); }
-                if let Some(hz) = tel.gpu_capability.as_ref().and_then(|cap| cap.current_hz) {
-                    parts.push(t!("Measured GPU frequency: {value}", value = super::super::steam_ui::qam::performance::gpu_hz_label(hz)));
+                // Native Advanced already shows these facts in the GPU block.
+                // Legacy diagnostics share the same Auto-vs-manual labels.
+                if !steam_skin || !show_advanced {
+                    parts.extend(super::super::steam_ui::qam::performance::gpu_clock_readback_notes(
+                        tel.gpu_manual, tel.gpu_clock_mhz,
+                        tel.gpu_capability.as_ref().and_then(|cap| cap.current_hz),
+                    ).into_iter().flatten());
                 }
                 if let Some(lavd) = tel.cpu_lavd {
                     parts.push(scheduler_readout(lavd));

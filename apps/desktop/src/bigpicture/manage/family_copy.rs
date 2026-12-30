@@ -156,8 +156,12 @@ impl Catalog {
     }
 
     fn waiting_for_exact_copy_use(&self) -> bool {
-        !self.has_personal_copy()
-            && self.copies.iter().any(|copy| self.copy_use(copy.owner) == CopyUse::Unknown)
+        if self.has_personal_copy() {
+            // A spare relative's copy does not resolve the required personal copy.
+            self.copy_use(self.key.0) == CopyUse::Unknown
+        } else {
+            self.copies.iter().any(|copy| self.copy_use(copy.owner) == CopyUse::Unknown)
+        }
     }
 
     fn occupancy_remedy(&self) -> Option<OccupancyRemedy> {
@@ -172,10 +176,14 @@ impl Catalog {
             return (pool.copy_use(self.key.0) == CopyUse::InUse)
                 .then_some(OccupancyRemedy::WaitForAvailability);
         }
-        let preferred = self.preferred?;
-        (pool.copy_use(preferred) == CopyUse::InUse
-            && self.copies.iter().any(|copy| copy.owner != preferred
-                && pool.copy_use(copy.owner) == CopyUse::NotInUseByOther))
+        // With no preferred copy, partial usage still leaves a review route
+        // only if the same row projection can identify an actionable owner.
+        // Aggregate capacity alone never selects a lender or grants launch.
+        let needs_selection = match self.preferred {
+            Some(owner) => pool.copy_use(owner) == CopyUse::InUse,
+            None => pool.in_use_by_others() != 0,
+        };
+        (needs_selection && self.copies.iter().any(|copy| self.review_target(copy.owner).is_some()))
             .then_some(OccupancyRemedy::ReviewUnusedCopy)
     }
 
@@ -2739,6 +2747,56 @@ mod tests {
         assert!(personal.review_target(9).is_none(), "never suggest borrowing around a personal copy");
         assert_eq!(personal.copy_use(9), CopyUse::NotInUseByOther,
             "an unused alternative does not overcome occupation of the required personal copy");
+    }
+
+    #[test]
+    fn m26o_family_unselected_copy_hint_follows_exact_partial_and_full_usage() {
+        let key = (7, 91);
+        let (mut state, mut family) = w47_copy_fixture(&[8, 9]);
+        family.preferred.clear();
+        w47_copy_catalogue(&mut state, &family);
+        let bound = model::FamilyPlayingMember { member: 8, owner: 8 };
+        let unbound = model::FamilyPlayingMember { member: 9, owner: 0 };
+        w47_copy_running(&mut state, key.1, vec![bound]);
+        let partial = Catalog::read(&state, key).unwrap();
+        assert_eq!(partial.preferred, None);
+        assert_eq!(partial.occupancy_remedy(), Some(OccupancyRemedy::ReviewUnusedCopy));
+        assert_eq!(chooser_actions(&partial), vec![9]);
+        let mut panel = Panel { fresh_for: Some(key.0), catalog: Some(partial), ..Default::default() };
+        panel.select(9, 10, None);
+        assert!(panel.review.is_some());
+
+        // Spare pool capacity with an unbound player cannot prove a specific
+        // unused copy. Re-entry cannot confirm the earlier row or auto-select it.
+        w47_copy_running(&mut state, key.1, vec![unbound]);
+        let ambiguous = Catalog::read(&state, key).unwrap();
+        assert!(ambiguous.waiting_for_exact_copy_use());
+        assert_eq!(ambiguous.occupancy_remedy(), None);
+        assert!(chooser_actions(&ambiguous).is_empty());
+        assert!(panel.replace_occupancy(ambiguous.occupancy.as_ref()));
+        assert!(panel.confirm(Some(&ambiguous), 11, None).is_none());
+
+        w47_copy_running(&mut state, key.1, vec![bound, unbound]);
+        let full = Catalog::read(&state, key).unwrap();
+        assert_eq!(full.occupancy_remedy(), Some(OccupancyRemedy::WaitForAvailability));
+        assert!(chooser_actions(&full).is_empty());
+        assert!(panel.replace_occupancy(full.occupancy.as_ref()));
+        w47_copy_running(&mut state, key.1, vec![bound]);
+        let returned = Catalog::read(&state, key).unwrap();
+        assert!(panel.replace_occupancy(returned.occupancy.as_ref()));
+        assert_eq!(returned.occupancy_remedy(), Some(OccupancyRemedy::ReviewUnusedCopy));
+        assert_eq!(chooser_actions(&returned), vec![9]);
+        assert!(panel.confirm(Some(&returned), 12, None).is_none());
+
+        // With a personal required copy, an anonymous report is still unknown.
+        // Keep the existing metadata preference policy, never suggest substitution.
+        family.shared[0].owners = vec![7, 9];
+        w47_copy_catalogue(&mut state, &family);
+        w47_copy_running(&mut state, key.1, vec![unbound]);
+        let personal = Catalog::read(&state, key).unwrap();
+        assert!(personal.has_personal_copy() && personal.waiting_for_exact_copy_use());
+        assert_eq!(personal.occupancy_remedy(), None);
+        assert!(personal.review_target(9).is_some());
     }
 
     #[test]

@@ -1,14 +1,14 @@
-use super::{NightPass, Receipt, Scope, coefficients, receipt, receipt_key, retire_root_night, safe_output};
+use super::{NightPass, Offer, Receipt, Scope, coefficients, receipt, receipt_key, retire_root_night, safe_output};
 use eframe::{egui_glow::CallbackFn, glow::{self, HasContext}};
 use egui::{Color32, Context, PaintCallback, PaintCallbackInfo, Shape, epaint::ClippedShape};
 use std::{cell::RefCell, sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}}};
 
 #[derive(Default)]
-pub(super) struct FinalPass(Option<(Scope, Option<NightPass>, [u8; 4])>);
+pub(super) struct FinalPass(Option<(Offer, Option<NightPass>, [u8; 4])>);
 
 impl FinalPass {
-    pub(super) fn queue(&mut self, scope: Scope, night: Option<NightPass>, fallback: [u8; 4]) {
-        self.0 = Some((scope, night, fallback));
+    pub(super) fn queue(&mut self, offer: Offer, night: Option<NightPass>, fallback: [u8; 4]) {
+        self.0 = Some((offer, night, fallback));
     }
 }
 
@@ -18,9 +18,9 @@ impl egui::plugin::Plugin for FinalPass {
     fn input_hook(&mut self, _: &Context, _: &mut egui::RawInput) { self.0 = None; }
 
     fn output_hook(&mut self, ctx: &Context, output: &mut egui::FullOutput) {
-        let Some((scope, night, fallback)) = self.0.take() else { return };
-        if !scope.admits_output(ctx, Scope::current(ctx), output.pixels_per_point) {
-            if scope.is_offered(ctx) {
+        let Some((offer, night, fallback)) = self.0.take() else { return };
+        if !offer.admits_output(ctx, Scope::current(ctx), output.pixels_per_point) {
+            if offer.is_offered(ctx) {
                 // Even the legacy rectangle belonged to the old target.
                 // Let the next ROOT pass choose its own route and coverage.
                 retire_root_night(ctx);
@@ -28,14 +28,14 @@ impl egui::plugin::Plugin for FinalPass {
             }
             return;
         }
-        scope.append(ctx, output, night, fallback, super::super::live_tier2_alpha(fallback[3]));
+        offer.append(ctx, output, night, fallback, super::super::live_tier2_alpha(fallback[3]));
     }
 }
 
-impl Scope {
+impl Offer {
     fn append(self, ctx: &Context, output: &mut egui::FullOutput, night: Option<NightPass>,
         [r,g,b,_]: [u8;4], safe_alpha: Option<u8>) {
-        let scope = self;
+        let scope = self.scope;
         let screen = scope.screen;
         let old = receipt(ctx, scope);
         // This pair owns exactly one texture. Never put sampled pixels into
@@ -45,11 +45,12 @@ impl Scope {
             let capture_source = Arc::clone(&source);
             let captured = AtomicBool::new(false);
             let capture_ctx = ctx.clone();
+            let capture_offer = self.clone();
             output.shapes.push(ClippedShape::new(screen, Shape::Callback(PaintCallback {
                 rect: screen,
                 callback: Arc::new(CallbackFn::new(move |info, painter| {
                     if !captured.swap(true, Ordering::Relaxed)
-                        && scope.admits_draw(&capture_ctx, Scope::current(&capture_ctx))
+                        && capture_offer.admits_draw(&capture_ctx, Scope::current(&capture_ctx))
                         && let Ok(mut slot) = capture_source.lock()
                         && let Some(target) = Target::current(painter.gl(), &info, scope)
                     {
@@ -70,13 +71,13 @@ impl Scope {
                 if consumed.swap(true, Ordering::Relaxed) { return; }
                 let gl = painter.gl();
                 let image = source.lock().ok().and_then(|mut slot| slot.take());
-                let current = scope.admits_draw(&ctx, Scope::current(&ctx));
+                let current = self.admits_draw(&ctx, Scope::current(&ctx));
                 let target = current.then(|| Target::current(gl, &info, scope)).flatten();
                 let program = target.and_then(|_| program(gl));
                 let success = match (night, target, program, image) {
                     (None, Some(_), Some(_), None) => true, // Settings capability check only.
                     (Some(grade), Some(target), Some(program), Some((from, texture)))
-                        if from == target && safe_output() == Some(scope.output) =>
+                        if from == target && safe_output() == Some(scope.output) && self.is_offered(&ctx) =>
                             draw(gl, program, texture, grade),
                     _ => false,
                 };
@@ -84,7 +85,13 @@ impl Scope {
                     unsafe { gl.delete_texture(texture) };
                 }
                 if success {
-                    ctx.data_mut(|d| d.insert_temp(receipt_key(), Receipt { scope, applied: night }));
+                    ctx.data_mut(|d| {
+                        if d.get_temp::<Arc<()>>(super::offer_key())
+                            .is_some_and(|latest| Arc::ptr_eq(&latest, &self.token))
+                        {
+                            d.insert_temp(receipt_key(), Receipt { scope, applied: night });
+                        }
+                    });
                 }
                 if old.map(|r| r.applied) != success.then_some(night) { ctx.request_repaint(); }
             })),
@@ -101,28 +108,27 @@ fn w52_night_orders_gpu_copy_before_legacy_fallback_and_replacement_only_once() 
     let night = NightPass { tint: Default::default(), strength: 0.7, base: [0;4] };
     let mut offer = FinalPass::default();
     for _ in 0..2 {
-        offer.queue(scope, Some(night), [255,144,85,60]);
+        offer.queue(scope.offer(&ctx), Some(night), [255,144,85,60]);
     }
     let (_, grade, fallback) = offer.0.take().unwrap();
     assert!(offer.0.is_none());
     let mut output = egui::FullOutput::default();
-    scope.append(&ctx, &mut output, grade, fallback, Some(60));
+    scope.offer(&ctx).append(&ctx, &mut output, grade, fallback, Some(60));
     let kinds = |out: &egui::FullOutput| out.shapes.iter().map(|s| match s.shape {
         Shape::Callback(_) => 'C', Shape::Rect(_) => 'R', _ => '?',
     }).collect::<String>();
     assert_eq!(kinds(&output), "CRC");
     output.shapes.clear();
-    scope.append(&ctx, &mut output, None, fallback, Some(60));
+    scope.offer(&ctx).append(&ctx, &mut output, None, fallback, Some(60));
     assert_eq!(kinds(&output), "C");
     output.shapes.clear();
-    scope.append(&ctx, &mut output, grade, fallback, None);
+    scope.offer(&ctx).append(&ctx, &mut output, grade, fallback, None);
     assert_eq!(kinds(&output), "CC");
     output.shapes.clear();
 
     // A still-queued but retired offer appends neither legacy nor GPU work.
     use egui::plugin::Plugin as _;
-    scope.offer(&ctx);
-    offer.queue(scope, grade, fallback);
+    offer.queue(scope.offer(&ctx), grade, fallback);
     retire_root_night(&ctx);
     offer.output_hook(&ctx, &mut output);
     assert!(output.shapes.is_empty());

@@ -4,6 +4,7 @@ use super::{ColorPassPlan, DisplayColorParams, MAX_TIER2_TINT_ALPHA};
 use super::ColorOutputIdentity;
 use crate::bigpicture::system::display_ergonomics::NightTint;
 use egui::{Context, Id, Rect, ViewportId};
+use std::sync::Arc;
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod gl;
@@ -145,23 +146,37 @@ impl Scope {
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    fn offer(self, ctx: &Context) {
-        ctx.data_mut(|d| d.insert_temp(offer_key(), self));
+    fn offer(self, ctx: &Context) -> Offer {
+        // The same frame/output can close and reopen with identical settings.
+        // A retained callback keeps its allocation alive, so reissue after
+        // retirement cannot accidentally authorize it again (even on wrap).
+        let token = Arc::new(());
+        ctx.data_mut(|d| d.insert_temp(offer_key(), Arc::clone(&token)));
+        Offer { scope: self, token }
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone)]
+struct Offer {
+    scope: Scope,
+    token: Arc<()>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl Offer {
+    fn is_offered(&self, ctx: &Context) -> bool {
+        ctx.data(|d| d.get_temp::<Arc<()>>(offer_key()))
+            .is_some_and(|current| Arc::ptr_eq(&self.token, &current))
     }
 
-    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    fn is_offered(self, ctx: &Context) -> bool {
-        ctx.data(|d| d.get_temp::<Self>(offer_key())) == Some(self)
+    fn admits_output(&self, ctx: &Context, current: Option<Scope>, ppp: f32) -> bool {
+        self.scope.output.1.is_some() && self.is_offered(ctx)
+            && current == Some(self.scope) && self.scope.ppp == ppp
     }
 
-    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    fn admits_output(self, ctx: &Context, current: Option<Self>, ppp: f32) -> bool {
-        self.output.1.is_some() && self.is_offered(ctx) && current == Some(self) && self.ppp == ppp
-    }
-
-    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    fn admits_draw(self, ctx: &Context, current: Option<Self>) -> bool {
-        self.is_offered(ctx) && current.is_some_and(|now| now.follows(self))
+    fn admits_draw(&self, ctx: &Context, current: Option<Scope>) -> bool {
+        self.is_offered(ctx) && current.is_some_and(|now| now.follows(self.scope))
     }
 }
 
@@ -216,7 +231,7 @@ pub(crate) fn retire_root_night(ctx: &Context) {
             d.remove::<PreparedNight>(prepared_key());
             d.remove::<Receipt>(receipt_key());
             d.remove::<Scope>(request_key());
-            d.remove::<Scope>(offer_key());
+            d.remove::<Arc<()>>(offer_key());
         });
     }
 }
@@ -247,9 +262,9 @@ pub(crate) fn paint_root_color_pass(ctx: &Context, plan: &ColorPassPlan, eligibl
         };
         let probe = ctx.data(|d| d.get_temp::<Scope>(request_key()) == Some(scope));
         if let Some((night, fallback)) = request && (night.is_some() || probe) {
-            scope.offer(ctx);
+            let offer = scope.offer(ctx);
             let plugin = ctx.plugin_or_default::<gl::FinalPass>();
-            plugin.lock().queue(scope, night, fallback);
+            plugin.lock().queue(offer, night, fallback);
             if night.is_none() {
                 super::paint_tier2_color_pass(ctx, plan);
             }
@@ -426,28 +441,50 @@ mod tests {
             output: (2, Some(output)),
         };
         let next = Scope { frame: 11, ..queued };
-        queued.offer(&ctx);
-        assert!(queued.admits_output(&ctx, Some(queued), 1.0));
-        assert!(queued.admits_draw(&ctx, Some(next)));
-        assert!(!queued.admits_output(&ctx, Some(queued), 1.25));
+        let ticket = queued.offer(&ctx);
+        assert!(ticket.admits_output(&ctx, Some(queued), 1.0));
+        assert!(ticket.admits_draw(&ctx, Some(next)));
+        assert!(!ticket.admits_output(&ctx, Some(queued), 1.25));
         let switched = Scope { output: (2, Some(ColorOutputIdentity { activation: 10, ..output })), ..queued };
-        assert!(!queued.admits_output(&ctx, Some(switched), 1.0));
-        assert!(!queued.admits_draw(&ctx, Some(Scope { frame: next.frame, ..switched })));
-        assert!(!queued.admits_output(&ctx, None, 1.0));
-        assert!(!queued.admits_draw(&ctx, None));
+        assert!(!ticket.admits_output(&ctx, Some(switched), 1.0));
+        assert!(!ticket.admits_draw(&ctx, Some(Scope { frame: next.frame, ..switched })));
+        assert!(!ticket.admits_output(&ctx, None, 1.0));
+        assert!(!ticket.admits_draw(&ctx, None));
         let unidentified = Scope { output: (2, None), ..queued };
-        unidentified.offer(&ctx);
-        assert!(!unidentified.admits_output(&ctx, Some(unidentified), 1.0));
-        assert!(!unidentified.admits_draw(&ctx, Some(Scope { frame: next.frame, ..unidentified })));
-        queued.offer(&ctx);
+        let unknown = unidentified.offer(&ctx);
+        assert!(!unknown.admits_output(&ctx, Some(unidentified), 1.0));
+        assert!(!unknown.admits_draw(&ctx, Some(Scope { frame: next.frame, ..unidentified })));
+        let ticket = queued.offer(&ctx);
 
         // A game host takeover in the same UI pass must not leave an old
         // CPU fallback or GPU replacement to race the current legacy route.
         retire_root_night(&ctx);
-        assert!(!queued.admits_output(&ctx, Some(queued), 1.0));
-        assert!(!queued.admits_draw(&ctx, Some(next)));
-        next.offer(&ctx);
-        assert!(next.admits_output(&ctx, Some(next), 1.0));
-        assert!(!queued.admits_draw(&ctx, Some(next)));
+        assert!(!ticket.admits_output(&ctx, Some(queued), 1.0));
+        assert!(!ticket.admits_draw(&ctx, Some(next)));
+        let next_ticket = next.offer(&ctx);
+        assert!(next_ticket.admits_output(&ctx, Some(next), 1.0));
+        assert!(!ticket.admits_draw(&ctx, Some(next)));
+    }
+
+    #[test]
+    fn m26o_same_frame_reopen_or_regrade_never_revives_a_retired_offer() {
+        let ctx = Context::default();
+        let now = Scope {
+            frame: 12, screen: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(16., 16.)),
+            ppp: 1., output: (3, Some(ColorOutputIdentity { node: 5, activation: 10 })),
+        };
+        let draw = Some(Scope { frame: now.frame + 1, ..now });
+        let old = now.offer(&ctx);
+        assert!(old.admits_output(&ctx, Some(now), 1.) && old.admits_draw(&ctx, draw));
+        retire_root_night(&ctx);                      // HDR handoff / night off
+        let reopened = now.offer(&ctx);               // same frame and the same physical output
+        assert!(!old.admits_output(&ctx, Some(now), 1.) && !old.admits_draw(&ctx, draw));
+        assert!(reopened.admits_output(&ctx, Some(now), 1.) && reopened.admits_draw(&ctx, draw));
+        let replacement = now.offer(&ctx);            // even a regrade without a retirement boundary
+        assert!(!reopened.admits_output(&ctx, Some(now), 1.) && !reopened.admits_draw(&ctx, draw));
+        assert!(!old.is_offered(&ctx));
+        assert!(replacement.admits_output(&ctx, Some(now), 1.));
+        assert!(replacement.admits_draw(&ctx, draw));
+        assert!(!replacement.admits_draw(&ctx, Some(now)));
     }
 }

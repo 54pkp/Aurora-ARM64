@@ -4181,6 +4181,52 @@ mod w34_bt_row_ticket_tests {
     }
 
     #[test]
+    fn m26o_bluetooth_same_name_arrival_reorder_disconnect_and_disappearance() {
+        let at = Instant::now();
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(BLUETOOTH, 0.0);
+        let scope = RadioSettingsVisit { page_epoch: bp.page_focus_epoch, viewport: egui::ViewportId::ROOT,
+            owner: Some(7), login_epoch: 2, online: true };
+        let initial = w52_focus_snapshot(at, true, true);
+        let mac = initial.devices[0].mac.clone();
+        let old = BtRowTicket::capture(&initial, &mac, at).unwrap();
+        restore_modal_origin(&mut bp, old.id());
+        w52_publish_focus(&ctx, &mut bp, w52_focus_visit(&initial, scope), false);
+
+        let mut prior = old;
+        for (tick, connected, pressed, present) in [
+            (1, true, true, true), (2, false, false, true), (3, false, true, false),
+        ] {
+            let observed = at + Duration::from_millis(tick);
+            let mut next = w52_focus_snapshot(observed, true, connected);
+            let mut arrival = next.devices[0].clone();
+            let mut witness = next.witnesses[0].clone();
+            arrival.mac = "02:00:00:00:00:09".into();
+            witness.mac = arrival.mac.clone();
+            witness.path = "/org/bluez/hci0/dev_02_00_00_00_00_09".into();
+            next.devices.insert(0, arrival);
+            next.witnesses.insert(0, witness);
+            if !present {
+                next.devices.retain(|d| d.mac != mac);
+                next.witnesses.retain(|d| d.mac != mac);
+            }
+            let visit = w52_focus_visit(&next, scope);
+            let first = BtRowTicket::capture(&next, &next.devices[0].mac, observed).unwrap();
+            assert_eq!(visit.rows[0].id(), first.id(), "same-name arrival changes the old index");
+            let fresh = BtRowTicket::capture(&next, &mac, observed);
+            w52_publish_focus(&ctx, &mut bp, visit, pressed);
+            let focus = fresh.as_ref().map_or_else(bt_forget_refresh_origin, BtRowTicket::id);
+            assert_eq!(bp.focus.current, Some(focus));
+            assert_eq!(bp.settings.last_focus, Some(focus));
+            assert_ne!(focus, first.id(), "name, rank, and group cannot substitute for the device");
+            assert!(!bp.focus.take_press(), "an old gesture must not be replayed");
+            assert!(!prior.matches(Some(&(observed, next)), observed, BT_FORGET_TTL));
+            if let Some(ticket) = fresh { prior = ticket; }
+        }
+    }
+
+    #[test]
     fn w52_bluetooth_poll_carries_manual_scroll_only_on_the_same_object_and_visit() {
         let at = Instant::now();
         let later = at + Duration::from_millis(1);
@@ -5411,6 +5457,26 @@ pub(super) struct BtForgetConfirm {
 }
 
 impl BtForgetConfirm {
+    fn current_parent(&self, bp: &BigPicture) -> bool {
+        self.scope.viewport == egui::ViewportId::ROOT
+            && self.scope.page_epoch == bp.page_focus_epoch
+            && matches!(bp.page(), Page::Settings)
+            && bp.settings.section == BLUETOOTH
+            && bp.settings.bluetooth_overview_parent.is_none()
+    }
+
+    fn retire(&self, bp: &mut BigPicture, scope: RadioSettingsVisit) {
+        // A retired review may fence its own input but must not retarget a
+        // new page, login or viewport to the previous owner's Refresh row.
+        if self.scope == scope && self.current_parent(bp) {
+            bp.settings.pending_step = None;
+            restore_bt_pair_origin(bp, bt_forget_refresh_origin());
+        } else {
+            bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+        }
+    }
+
     fn same_generation(&self, cache: Option<&(Instant, BluetoothProbeSnapshot)>, scope: RadioSettingsVisit, now: Instant) -> bool {
         self.scope == scope && cache.is_some_and(|(at, snap)| *at == self.generation
             && now.checked_duration_since(*at).is_some_and(|age| age < BT_FORGET_TTL)
@@ -5564,13 +5630,11 @@ fn show_bt_forget_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> bool
     let ctx = ui.ctx();
     if drain_receipts(f, &BT_RECEIPTS) { bp.settings.bt_cache = None; bp.settings.bt_rx = None; }
     let now = Instant::now();
+    let scope = RadioSettingsVisit::current(bp, f, ctx);
     let valid = bt_forget_scope_open(bp, f, ctx)
-        && modal.same_generation(bp.settings.bt_cache.as_ref(), RadioSettingsVisit::current(bp, f, ctx), now);
+        && modal.same_generation(bp.settings.bt_cache.as_ref(), scope, now);
     if !valid {
-        bp.focus.take_press();
-        if matches!(bp.page(), Page::Settings) && bp.settings.section == BLUETOOTH {
-            restore_modal_origin(bp, bt_forget_refresh_origin());
-        }
+        modal.retire(bp, scope);
         ctx.request_repaint();
         return true;
     }
@@ -6060,6 +6124,57 @@ mod w25_bt_forget_tests {
             scope: RadioSettingsVisit { login_epoch: scope.login_epoch + 1, ..scope }, rows: current.rows,
         };
         assert_eq!(bluetooth_focus_destination(original.id(), &old, &different_login), Some(bt_forget_refresh_origin()));
+    }
+
+    #[test]
+    fn m26o_expired_forget_retires_input_without_retargeting_a_different_owner() {
+        let at = Instant::now();
+        let mac = "AA:BB:CC:DD:EE:FF";
+        for case in ["missing", "expired", "same_name_replacement", "new_page", "new_login"] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(BLUETOOTH, 0.0);
+            let scope = RadioSettingsVisit {
+                page_epoch: bp.page_focus_epoch, viewport: egui::ViewportId::ROOT,
+                owner: Some(7), login_epoch: 2, online: true,
+            };
+            let device = bt_forget_device(&fixture(at), mac, at).unwrap();
+            let review = BtForgetConfirm {
+                generation: at, scope, origin: device.id(), device,
+                input: BtForgetInput::default(),
+            };
+            let mut current = scope;
+            if case == "new_page" {
+                bp.page_focus_epoch += 1;
+                current.page_epoch = bp.page_focus_epoch;
+            }
+            if case == "new_login" { current.login_epoch += 1; }
+            let mut snapshot = fixture(at);
+            if case == "missing" {
+                snapshot.devices.clear();
+                snapshot.witnesses.clear();
+            }
+            if case == "same_name_replacement" {
+                snapshot.witnesses[0].owner.push('9');
+            }
+            let now = if case == "expired" { at + BT_FORGET_TTL } else { at };
+            assert!(!review.same_generation(Some(&(at, snapshot)), current, now), "{case}");
+
+            let focus = Id::unique("m26o-bt-visible-owner");
+            restore_modal_origin(&mut bp, focus);
+            bp.settings.last_row_index = Some(7);
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, true);
+                review.retire(&mut bp, current);
+                assert!(!bp.focus.take_press(), "{case}: must consume the stale review press");
+            });
+            out.textures_delta.clear();
+            let owned = !matches!(case, "new_page" | "new_login");
+            let expected = if owned { bt_forget_refresh_origin() } else { focus };
+            assert_eq!(bp.focus.current, Some(expected), "{case}");
+            assert_eq!(bp.settings.last_focus, Some(expected), "{case}");
+            assert_eq!(bp.settings.last_row_index, if owned { None } else { Some(7) }, "{case}");
+        }
     }
 
     #[test]
@@ -9329,10 +9444,9 @@ fn restore_bt_pair_origin(bp: &mut BigPicture, id: Id) {
 
 pub(super) fn cancel_pair_back(bp: &mut BigPicture) -> bool {
     if let Some(modal) = bp.settings.bt_forget_confirm.take() {
-        bp.osk.reset_focus();
-        if matches!(bp.page(), Page::Settings) && bp.settings.section == BLUETOOTH {
-            let id = if modal.scope.page_epoch == bp.page_focus_epoch
-                && modal.device.row.matches(bp.settings.bt_cache.as_ref(), Instant::now(), BT_FORGET_TTL) {
+        if modal.current_parent(bp) {
+            bp.osk.reset_focus();
+            let id = if modal.device.row.matches(bp.settings.bt_cache.as_ref(), Instant::now(), BT_FORGET_TTL) {
                 modal.origin
             } else { bt_forget_refresh_origin() };
             restore_bt_pair_origin(bp, id);
