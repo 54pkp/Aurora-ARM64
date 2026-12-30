@@ -273,16 +273,20 @@ impl FrameCapBudget {
     }
 }
 
+type RootScrollOwner = (u64, egui::ViewportId, u64);
+
 std::thread_local! {
     static FRAME_CAP_WAIT: std::cell::Cell<Option<FrameCapBudget>> = const { std::cell::Cell::new(None) };
+    static ROOT_SCROLL_OWNER: std::cell::Cell<Option<RootScrollOwner>> = const { std::cell::Cell::new(None) };
 }
 
 /// Restores any enclosing frame-cap budget on drop (including early returns).
-pub(crate) struct FrameCapGuard(Option<FrameCapBudget>);
+pub(crate) struct FrameCapGuard(Option<FrameCapBudget>, Option<RootScrollOwner>);
 
 impl Drop for FrameCapGuard {
     fn drop(&mut self) {
         FRAME_CAP_WAIT.set(self.0);
+        ROOT_SCROLL_OWNER.set(self.1);
     }
 }
 
@@ -296,13 +300,39 @@ pub(crate) fn cap_fps_wait(cap_fps: bool, _previous_elapsed: Option<Duration>) -
 /// Scope a non-blocking minimum-frame-interval budget for `RepaintPlan::apply`.
 /// Only paces `ImmediateNextFrame`; never shortens `AfterDurationMs` or wakes
 /// an idle `WaitForEvent` frame.
-pub(crate) fn enter_frame_cap_wait(wait: Option<Duration>) -> FrameCapGuard {
-    enter_frame_cap_wait_at(wait, Instant::now())
+pub(crate) fn enter_frame_cap_wait(ctx: &egui::Context, wait: Option<Duration>) -> FrameCapGuard {
+    enter_frame_cap_wait_at(Some(ctx), wait, Instant::now())
 }
 
-fn enter_frame_cap_wait_at(wait: Option<Duration>, started: Instant) -> FrameCapGuard {
-    FrameCapGuard(FRAME_CAP_WAIT.replace(wait.filter(|d| !d.is_zero())
-        .map(|interval| FrameCapBudget { started, interval })))
+pub(super) fn enter_frame_cap_wait_at(
+    ctx: Option<&egui::Context>, wait: Option<Duration>, started: Instant,
+) -> FrameCapGuard {
+    let owner = ctx.filter(|ctx| ctx.viewport_id() == egui::ViewportId::ROOT).map(root_scroll_owner);
+    FrameCapGuard(
+        FRAME_CAP_WAIT.replace(wait.filter(|d| !d.is_zero())
+            .map(|interval| FrameCapBudget { started, interval })),
+        ROOT_SCROLL_OWNER.replace(owner),
+    )
+}
+
+fn root_scroll_owner(ctx: &egui::Context) -> RootScrollOwner {
+    (super::focus::input_context_id(ctx), ctx.viewport_id(), ctx.cumulative_frame_nr())
+}
+
+pub(super) fn owns_root_scroll(ctx: &egui::Context) -> bool {
+    ROOT_SCROLL_OWNER.get().is_some_and(|owner| owner == root_scroll_owner(ctx))
+}
+
+/// Schedule a continuation for the already admitted ROOT scroller. Only
+/// the matching app frame can pace this viewport; independent layers use
+/// their existing path. A positive one-shot at the next slot avoids egui's
+/// two-repaint fallback, including after the terminal snap was painted late.
+pub(super) fn request_root_scroll_repaint_at(ctx: &egui::Context, now: Instant) {
+    let delay = FRAME_CAP_WAIT.get()
+        // The caller has already matched the active ROOT scroll owner.
+        .and_then(|cap| cap.remaining_at(now))
+        .unwrap_or(Duration::from_nanos(1));
+    ctx.request_repaint_after(delay);
 }
 
 impl RepaintPlan {
@@ -929,17 +959,17 @@ mod tests {
         // Guard restores previous thread-local budget on nested scopes and drop.
         assert_eq!(FRAME_CAP_WAIT.get(), None);
         {
-            let _outer = enter_frame_cap_wait_at(cap,start);
+            let _outer = enter_frame_cap_wait_at(None,cap,start);
             let original=Some(FrameCapBudget {started:start,interval:cap.unwrap()});
             assert_eq!(FRAME_CAP_WAIT.get(), original);
             {
-                let _inner = enter_frame_cap_wait_at(Some(Duration::ZERO),start+Duration::from_millis(1));
+                let _inner = enter_frame_cap_wait_at(None,Some(Duration::ZERO),start+Duration::from_millis(1));
                 assert_eq!(FRAME_CAP_WAIT.get(), None);
             }
             assert_eq!(FRAME_CAP_WAIT.get(), original);
             {
                 let later=start+Duration::from_millis(5);
-                let _inner=enter_frame_cap_wait_at(Some(CAP_60FPS_INTERVAL),later);
+                let _inner=enter_frame_cap_wait_at(None,Some(CAP_60FPS_INTERVAL),later);
                 assert_eq!(FRAME_CAP_WAIT.get(),Some(FrameCapBudget {started:later,interval:CAP_60FPS_INTERVAL}));
             }
             assert_eq!(FRAME_CAP_WAIT.get(), original);
@@ -949,7 +979,7 @@ mod tests {
         // not an old frame timestamp or just a duration stored in TLS.
         {
             let before=Instant::now();
-            let _live=enter_frame_cap_wait(Some(CAP_60FPS_INTERVAL));
+            let _live=enter_frame_cap_wait(&egui::Context::default(),Some(CAP_60FPS_INTERVAL));
             let after=Instant::now();
             let observed=FRAME_CAP_WAIT.get().unwrap();
             assert!(before<=observed.started && observed.started<=after);
@@ -977,7 +1007,7 @@ mod tests {
                 count+=1;
                 let now=start+paint;
                 let capped=cap_fps_wait(true,preceding);
-                let _scope=enter_frame_cap_wait_at(capped,start);
+                let _scope=enter_frame_cap_wait_at(None,capped,start);
                 let remaining=FRAME_CAP_WAIT.get().unwrap().remaining_at(now);
                 let desired=CAP_60FPS_INTERVAL.checked_sub(paint).filter(|d|!d.is_zero());
                 assert_eq!(remaining,desired);
@@ -992,7 +1022,7 @@ mod tests {
                 assert_eq!(pacer.plan_repaint(count).effective_delay(remaining),Some(Duration::from_millis(45_000)));
                 // Uncapped actual output callbacks, including 90Hz external,
                 // are never replaced by a local nominal 120/60Hz sleep.
-                let _uncapped=enter_frame_cap_wait_at(cap_fps_wait(false,preceding),start);
+                let _uncapped=enter_frame_cap_wait_at(None,cap_fps_wait(false,preceding),start);
                 assert_eq!(FRAME_CAP_WAIT.get(),None);
                 assert_eq!(RepaintPlan::ImmediateNextFrame.effective_delay(None),Some(Duration::ZERO));
             }

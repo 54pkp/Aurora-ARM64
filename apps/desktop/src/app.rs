@@ -12369,6 +12369,7 @@ impl eframe::App for SteamApp {
         // budget so FramePacerState only delays ImmediateNextFrame repaints.
         let now = std::time::Instant::now();
         let _frame_cap = crate::bigpicture::frame_pacer::enter_frame_cap_wait(
+            &ctx,
             crate::bigpicture::frame_pacer::cap_fps_wait(
                 self.prefs.cap_fps,
                 self.last_frame.map(|last| now.saturating_duration_since(last)),

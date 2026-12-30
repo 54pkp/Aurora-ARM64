@@ -211,7 +211,7 @@ pub struct Hit {
 // ROOT viewport IDs and frame counters are only unique inside their egui
 // context. Keep an anonymous context-local token instead of retaining a
 // Context handle in every Focus (some controls themselves live in UI memory).
-fn input_context_id(ctx: &egui::Context) -> u64 {
+pub(super) fn input_context_id(ctx: &egui::Context) -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let id = Id::unique("w41-focus-context-owner");
@@ -1950,6 +1950,26 @@ impl Scroller {
 
     /// Move toward the target; true while still moving.
     pub fn step(&mut self, ui: &Ui) -> bool {
+        self.step_with(ui, None, || ui.ctx().request_repaint())
+    }
+
+    /// The admitted ROOT body already painted at its previous offset.
+    pub(super) fn step_root(&mut self, ui: &Ui, painted_pos: f32) -> bool {
+        self.step_root_at(ui, painted_pos, std::time::Instant::now)
+    }
+
+    fn step_root_at(
+        &mut self, ui: &Ui, painted_pos: f32, now: impl FnOnce() -> std::time::Instant,
+    ) -> bool {
+        if !super::frame_pacer::owns_root_scroll(ui.ctx()) {
+            return self.step(ui);
+        }
+        self.step_with(ui, Some(painted_pos), || {
+            super::frame_pacer::request_root_scroll_repaint_at(ui.ctx(), now());
+        })
+    }
+
+    fn step_with(&mut self, ui: &Ui, painted_pos: Option<f32>, repaint: impl FnOnce()) -> bool {
         if !self.target.is_finite() {
             self.target = 0.0;
         }
@@ -1974,13 +1994,14 @@ impl Scroller {
         let dt = if raw_dt.is_finite() { raw_dt.clamp(0.0, 0.1) } else { 0.0 };
         let k = 1.0 - (-dt * 12.0).exp();
         self.pos += (self.target - self.pos) * k;
-        if (self.target - self.pos).abs() < 0.5 {
+        let settled = (self.target - self.pos).abs() < 0.5;
+        if settled {
             self.pos = self.target;
-            false
-        } else {
-            ui.ctx().request_repaint();
-            true
         }
+        if !settled || painted_pos.is_some_and(|painted| painted != self.pos) {
+            repaint();
+        }
+        !settled
     }
 }
 
@@ -2228,6 +2249,112 @@ mod tests {
             assert!(clips.iter().all(|c| *c == drawer));
         } else {
             assert_steam_focus_outline(&output, &focus, bounds, drawer);
+        }
+    }
+
+    #[test]
+    fn m29zi_root_scroller_respects_current_frame_cap_without_retiring_focus() {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+        use super::super::frame_pacer::{cap_fps_wait, enter_frame_cap_wait_at};
+
+        for (locale, scale) in [("zh-CN", 1.0), ("en", 1.42), ("zh-CN", 1.5)] {
+            let ctx = egui::Context::default();
+            let other = egui::Context::default();
+            let root = egui::ViewportId::ROOT;
+            let child = egui::ViewportId::from_hash_of("w53-native-layer");
+            let mut textures = FrameTextures::default();
+            let observed = Arc::new(Mutex::new(Vec::new()));
+            let observer = observed.clone();
+            ctx.set_repaint_observer(move |info| {
+                observer.lock().unwrap().push((info.viewport_id, info.delay));
+            });
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 180.0));
+            let offscreen = Rect::from_min_size(egui::pos2(10.0, 160.0), egui::vec2(140.0, 30.0));
+            let opener = Id::new("w53-scroll-opener");
+            let mut focus = Focus { current: Some(opener), ..Default::default() };
+            let mut scroll = Scroller::default();
+            let mut tick = 0;
+            let next_slot = Duration::from_nanos(1);
+            let remaining = cap_fps_wait(true, None).unwrap() - Duration::from_millis(3);
+            let mut pass = |mode: &str, expected: Option<Duration>| {
+                tick += 1;
+                let viewport = if mode == "child" { child } else { root };
+                let start = Instant::now();
+                let wait = cap_fps_wait(mode != "uncapped", None);
+                let _outer = (mode == "child").then(|| enter_frame_cap_wait_at(Some(&ctx), wait, start));
+                let mut raw = egui::RawInput {
+                    viewport_id: viewport,
+                    screen_rect: Some(screen),
+                    time: Some(1.0 + f64::from(tick) / 60.0),
+                    ..Default::default()
+                };
+                raw.viewports.entry(viewport).or_default().native_pixels_per_point = Some(scale);
+                let mut out = ctx.run_ui(raw, |ui| {
+                    assert_eq!(ui.ctx().viewport_id(), viewport);
+                    let _cap = (mode != "child").then(|| {
+                        let owner = if mode == "foreign" { &other } else { ui.ctx() };
+                        enter_frame_cap_wait_at(Some(owner), wait, start)
+                    });
+                    super::super::paint::set_reduced_motion_ctx(ui.ctx(), mode == "reduced");
+                    let press = mode == "input";
+                    focus.begin(ui, None, press);
+                    if press {
+                        scroll.reveal(offscreen.top(), offscreen.bottom(), 100.0, 10.0);
+                        // An independently admitted input wake is never delayed by the scroller.
+                        ui.ctx().request_repaint();
+                    } else if mode == "snap" {
+                        scroll.target = scroll.pos + 0.2;
+                    } else if !matches!(mode, "warm" | "idle") {
+                        scroll.target = scroll.pos + 100.0;
+                    }
+                    let painted = scroll.pos;
+                    let row = offscreen.translate(egui::vec2(0.0, -painted));
+                    let clip = Rect::from_min_max(screen.min, egui::pos2(screen.right(), 100.0));
+                    assert_eq!(focus.item(ui, opener, row, clip, Place::Page).activated, press);
+                    ui.painter().text(row.left_top(), egui::Align2::LEFT_TOP,
+                        if locale == "zh-CN" { "浏览项目" } else { "Browse items" },
+                        egui::FontId::proportional(14.0), egui::Color32::WHITE);
+                    if mode == "hold" {
+                        scroll.drawer_gesture_frame = Some((input_context_id(ui.ctx()),
+                            viewport, ui.ctx().cumulative_frame_nr(), screen, true));
+                        scroll.drawer_gesture_sample.hold_visible = true;
+                    }
+                    let spend = if mode == "late" { 20 } else { 3 };
+                    observed.lock().unwrap().clear();
+                    let moving = scroll.step_root_at(ui, painted, || start + Duration::from_millis(spend));
+                    let actual = observed.lock().unwrap().clone();
+                    assert_eq!(actual, expected.map(|d| (viewport, d)).into_iter().collect::<Vec<_>>(), "{mode}");
+                    assert_eq!(focus.current, Some(opener));
+                    if mode == "snap" {
+                        assert!(!moving && painted < scroll.pos && scroll.pos == scroll.target);
+                    } else if mode == "idle" || mode == "hold" {
+                        assert!(!moving && painted == scroll.pos && scroll.pos == scroll.target);
+                    } else if mode == "reduced" {
+                        assert!(!moving && painted < scroll.pos && scroll.pos == scroll.target);
+                    } else if mode != "warm" {
+                        assert!(moving && scroll.pos < scroll.target);
+                    }
+                });
+                textures.finish(&mut out);
+                if mode == "input" {
+                    assert_eq!(out.viewport_output[&root].repaint_delay, Duration::ZERO);
+                } else if mode == "capped" {
+                    assert_eq!(out.viewport_output[&root].repaint_delay, remaining);
+                }
+            };
+
+            for _ in 0..3 { pass("warm", None); }
+            pass("capped", Some(remaining));
+            pass("input", Some(remaining));
+            pass("uncapped", Some(next_slot));
+            pass("late", Some(next_slot));
+            pass("foreign", Some(Duration::ZERO));
+            pass("child", Some(Duration::ZERO));
+            pass("snap", Some(remaining));
+            pass("idle", None);
+            pass("hold", None);
+            pass("reduced", None);
         }
     }
 
