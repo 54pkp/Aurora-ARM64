@@ -288,8 +288,11 @@ impl egui::plugin::Plugin for LauncherLens {
 }
 
 pub(super) fn present(ctx: &Context, screen: Rect, placement: Rect, focus: &Focus, zoom: f32, page: PublicPage) {
-    let focused = focus.reader_visible_focus(ctx).and_then(|_| focus.focused())
-        .map(|(rect, _)| rect.center()).filter(|&pos| pos.is_finite() && screen.contains(pos));
+    let focused = focus.magnifier_focus_rect(ctx)
+        .map(|rect| rect.intersect(screen))
+        .filter(|rect| rect.is_positive() && rect.is_finite())
+        .map(|rect| rect.center())
+        .filter(|&pos| pos.is_finite() && screen.contains(pos));
     // Existing edges only. A held button or old Focus::by_pointer cannot
     // grant the lens a pointer anchor after a different public surface.
     let (pointer, activity) = ctx.input(|i| (i.pointer.hover_pos(),
@@ -659,6 +662,82 @@ mod tests {
             let lens = Lens::new(screen, wanted, 1.5).unwrap();
             assert!(out.shapes.iter().any(|s| s.transform_after_tessellation == lens.transform));
             assert_eq!(focus.current, Some(id));
+        }
+    }
+
+    #[test]
+    fn m29ye_lens_anchors_clipped_public_focus_without_reader_regression() {
+        use super::super::focus::{Dir, Place};
+        let ctx = Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(34.0, 28.0), vec2(800.0, 500.0));
+        let text_scale = 1.5;
+        let placement = Rect::from_min_max(
+            screen.min + vec2(0.0, 40.0 * text_scale),
+            screen.max - vec2(0.0, 55.0 * text_scale),
+        );
+        let row = Rect::from_min_size(pos2(260.0, placement.bottom() - 60.0), vec2(200.0, 80.0));
+        let visible = row.intersect(placement);
+        let above = row.translate(vec2(0.0, -100.0));
+        let first = egui::Id::new("m29ye-first");
+        let clipped = egui::Id::new("m29ye-clipped");
+        let pointer = screen.min + vec2(110.0, 120.0);
+        let mut focus = Focus::default();
+        focus.current = Some(first);
+
+        for frame in ["warm", "direction", "steady", "stale", "duplicate", "disabled", "covered", "reopen"] {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events: if frame == "direction" { vec![egui::Event::PointerMoved(pointer)] } else { vec![] },
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                if frame != "stale" {
+                    focus.begin(ui, (frame == "direction").then_some(Dir::Down), false);
+                    assert!(!focus.item(ui, first, above, placement, Place::Page).activated);
+                    if frame == "disabled" {
+                        ui.add_enabled_ui(false, |ui| {
+                            assert!(!focus.item(ui, clipped, row, placement, Place::Page).activated);
+                        });
+                    } else {
+                        assert!(!focus.item(ui, clipped, row, placement, Place::Page).activated);
+                    }
+                    if frame == "duplicate" {
+                        // Even a second invisible registration makes this ID ambiguous.
+                        focus.item(ui, clipped, row.translate(vec2(0.0, 90.0)), placement, Place::Page);
+                    }
+                    if frame == "covered" {
+                        focus.pause_frame();
+                    }
+                }
+                if frame == "warm" {
+                    assert_eq!(focus.reader_visible_focus(ui.ctx()), Some(first));
+                } else {
+                    assert_eq!(focus.current, Some(clipped));
+                    assert_eq!(focus.reader_visible_focus(ui.ctx()), None);
+                }
+                if frame == "direction" {
+                    assert_eq!(focus.last_dir, Some(Dir::Down));
+                    assert!(ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::PointerMoved(pos) if *pos == pointer))));
+                }
+                let painter = ui.painter().with_clip_rect(placement);
+                painter.rect_filled(row, 0.0, Color32::DARK_GRAY);
+                painter.text(row.min + vec2(12.0, 8.0), egui::Align2::LEFT_TOP,
+                    "减少动态效果", egui::FontId::proportional(16.0 * text_scale), Color32::WHITE);
+                present(ui.ctx(), screen, placement, &focus, 3.0, fixture_page());
+            });
+            textures.finish(&mut out);
+            let has_anchor = |at| {
+                let lens = Lens::new_in(screen, placement, at, 3.0).unwrap();
+                out.shapes.iter().any(|shape| shape.transform_after_tessellation == lens.transform)
+            };
+            match frame {
+                "warm" => assert!(has_anchor(above.center())),
+                "direction" | "steady" | "reopen" => assert!(has_anchor(visible.center()), "{frame}"),
+                _ => assert!(out.shapes.iter().all(|shape| shape.transform_after_tessellation.scaling != 3.0), "{frame}"),
+            }
+            assert!(!has_anchor(row.center()) && !has_anchor(pointer), "{frame}");
         }
     }
 
