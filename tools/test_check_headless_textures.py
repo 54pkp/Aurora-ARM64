@@ -138,6 +138,248 @@ fn publish_native_replay_gate(ctx: &Context) {
                                "local.memory_mut(|m| local.viewport_id());"*2)
         self.assertEqual([f.key() for f in findings(twice)].count(fs[0].key()), 2)
 
+    def test_context_indirect_real_deadlocks_controller_and_chat_picker(self):
+        # Real deadlock #1: apps/desktop/src/bigpicture/steam_ui/controller.rs
+        # offer_overview_toggle passes `ui` into overview_toggle_witness_id inside data_mut.
+        controller = """use egui::{Align2, Id, Rect, Ui, pos2, vec2};
+fn overview_toggle_witness_id(ui: &Ui, app: AppId) -> Id {
+    overview_extended_buttons_id(app).with(("dispatch-witness", ui.ctx().viewport_id()))
+}
+fn offer_overview_toggle(ui: &Ui, app: AppId, rect: Rect, projection: Id, expected: bool) {
+    let receipt = OverviewToggleWitness { frame: ui.ctx().cumulative_frame_nr(), rect, projection, expected };
+    ui.ctx().data_mut(|d| d.insert_temp(overview_toggle_witness_id(ui, app), receipt));
+}
+fn take_overview_toggle_witness(ui: &Ui, app: AppId) -> bool {
+    let key = overview_toggle_witness_id(ui, app);
+    let seen = ui.ctx().data_mut(|d| d.get_temp::<OverviewToggleWitness>(key));
+    seen.is_some()
+}
+fn offer_overview_paddle(ui: &Ui, app: AppId, receipt: OverviewPaddleWitness) {
+    let key = overview_toggle_witness_id(ui, app);
+    ui.ctx().data_mut(|d| d.insert_temp(key, receipt));
+}"""
+        fs = findings(controller)
+        self.assertEqual([(f.line, f.code) for f in fs], [(7, "context-write-reentry")])
+        self.assertEqual(fs[0].detail, "ui.ctx().data_mut(...) -> overview_toggle_witness_id(...) -> ui.ctx().viewport_id()")
+
+        # Real deadlock #2: apps/desktop/src/builtin/chat_image_picker.rs
+        # mod tests inherits review_error_id via `use super::*;` and passes `&ctx` inside data_mut.
+        chat_picker = """use egui::{Align, Id, Key, Layout, Ui, vec2};
+pub(super) fn review_error_id(ctx: &egui::Context) -> Id {
+    Id::unique(("chat-image-review-error", ctx.viewport_id()))
+}
+pub(super) fn clear_review_error(ctx: &egui::Context) {
+    let error_id = review_error_id(ctx);
+    ctx.data_mut(|data| data.remove::<Id>(error_id));
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn same_pass_group_visit_retires_direct_review_but_keeps_local_draft() {
+        let ctx = egui::Context::default();
+        let id = Id::unique("synthetic-direct-attachment");
+        assert!(!observe_attachment_surface(&ctx, AttachmentSurface::Direct(id)));
+        replace_image_draft(&ctx, 1, 4, recipient, Some(p.clone()));
+        ctx.data_mut(|data| {
+            data.insert_temp(id, client::ChatAttachment::Image(p.clone()));
+            data.insert_temp(review_error_id(&ctx), id);
+        });
+        assert!(ctx.data(|data| data.get_temp::<Id>(review_error_id(&ctx))).is_none());
+    }
+}"""
+        fs2 = findings(chat_picker)
+        self.assertEqual([(f.line, f.code) for f in fs2], [(20, "context-write-reentry")])
+        self.assertEqual(fs2[0].detail, "ctx.data_mut(...) -> review_error_id(...) -> ctx.viewport_id()")
+
+    def test_context_indirect_ui_wrappers_same_origin_and_multihop(self):
+        # Covers ui.data_mut, non-0th param index, helper defined after caller,
+        # same-origin local borrow `let c = ui.ctx()` / `let b = &ctx`, multi-hop
+        # helpers, super:: / self:: paths, direct ui.ctx() reentry, and logical OR.
+        source = """use egui::{Id, Ui};
+fn open_detail_downloads(bp: &mut BigPicture, ui: &Ui, entry: Entry) {
+    ui.data_mut(|d| d.insert_temp(detail_download_entry_key(bp, ui), entry));
+}
+fn detail_download_entry_key(bp: &BigPicture, ui: &Ui) -> Id {
+    Id::new(("bp-detail-download-entry", ui.ctx().viewport_id(), bp.in_game()))
+}
+fn confirm_stop_frame(ctx: &egui::Context, frame: u64, a: bool, b: bool) {
+    let first = confirm_stop_dismiss_id(ctx);
+    ctx.data_mut(|d| d.insert_temp(first, frame));
+    egui::Modal::new(first).show(ctx, |ui| { let _ = ctx.content_rect(); });
+    ctx.data_mut(|d| {
+        if a || b {
+            d.insert_temp(confirm_stop_dismiss_id(ctx), frame);
+        }
+    });
+}
+fn confirm_stop_dismiss_id(ctx: &egui::Context) -> Id {
+    Id::unique(("overlay-confirm-stop-dismiss", ctx.viewport_id()))
+}
+fn outer_key(ctx: &egui::Context) -> Id {
+    inner_pass_key(ctx)
+}
+fn inner_pass_key(ctx: &egui::Context) -> Id {
+    Id::new(ctx.cumulative_pass_nr())
+}
+fn same_origin_and_multihop(ui: &Ui, ctx: &egui::Context) {
+    let c = ui.ctx();
+    c.data_mut(|d| d.insert_temp(detail_download_entry_key(&bp, ui), 1));
+    ui.ctx().data_mut(|d| d.insert_temp(confirm_stop_dismiss_id(c), 1));
+    let borrowed = &ctx;
+    ctx.memory_mut(|m| m.data.insert_temp(self::outer_key(borrowed), 1));
+    ui.ctx().data_mut(|d| d.insert_temp(Id::new(ui.ctx().viewport_id()), 1));
+    ui.data_mut(|d| d.insert_temp(Id::new(ui.ctx().cumulative_frame_nr()), 1));
+}
+mod sub {
+    fn via_super(ctx: &egui::Context) {
+        ctx.input_mut(|_| { let _ = super::confirm_stop_dismiss_id(ctx); });
+    }
+}"""
+        fs = findings(source)
+        self.assertEqual([(f.line, f.code) for f in fs], [
+            (3, "context-write-reentry"),
+            (14, "context-write-reentry"),
+            (29, "context-write-reentry"),
+            (30, "context-write-reentry"),
+            (32, "context-write-reentry"),
+            (33, "context-write-reentry"),
+            (34, "context-write-reentry"),
+            (38, "context-write-reentry"),
+        ])
+        self.assertIn("outer_key(...) -> inner_pass_key(...) -> ctx.cumulative_pass_nr()", fs[4].detail)
+
+        # Submodule file with `use super::*;` passing `ui.ctx()` to `&egui::Context` helper
+        # (store_shelf.rs pattern).
+        shelf = """use super::*;
+fn return_key(ctx: &egui::Context) -> Id {
+    Id::unique(("native-shelf-logical-return", ctx.viewport_id()))
+}
+pub(super) fn page(ui: &mut Ui) {
+    ui.ctx().data_mut(|d| d.remove::<ShelfReturn>(return_key(ui.ctx())));
+}"""
+        sfs = findings(shelf)
+        self.assertEqual([(f.line, f.code) for f in sfs], [(6, "context-write-reentry")])
+        self.assertEqual(sfs[0].detail, "ui.ctx().data_mut(...) -> return_key(...) -> ctx.viewport_id()")
+
+    def test_context_indirect_valid_controls_and_non_reentry(self):
+        helpers = """use egui::{Id, Ui};
+fn ctx_key(ctx: &egui::Context) -> Id { Id::new(ctx.viewport_id()) }
+fn ui_key(ui: &Ui) -> Id { Id::new(ui.ctx().viewport_id()) }
+fn pick_second(first: &egui::Context, second: &egui::Context) -> Id { Id::new(second.viewport_id()) }
+fn deferred_key(ctx: &egui::Context) -> impl FnOnce() -> egui::ViewportId + '_ { move || ctx.viewport_id() }
+async fn async_key(ctx: &egui::Context) -> Id { Id::new(ctx.viewport_id()) }
+fn async_block_key(ctx: &egui::Context) { let _ = async { ctx.viewport_id() }; }
+fn string_only_key(ctx: &egui::Context) -> Id {
+    // ctx.viewport_id()
+    let _ = "ctx.viewport_id()";
+    let _ = r#"ctx.cumulative_frame_nr()"#;
+    Id::new("static")
+}
+fn macro_only_key(ctx: &egui::Context) { quote!(ctx.viewport_id()); }
+fn safe_ui_key(ui: &Ui) -> Id { Id::new((ui.clip_rect(), ui.layer_id())) }
+"""
+        for body in (
+            # Snapshot outside lock
+            "let k = ctx_key(ctx); ctx.data_mut(|d| d.insert_temp(k, 1));",
+            "let k = ui_key(ui); ui.ctx().data_mut(|d| d.insert_temp(k, 1));",
+            # Different Context / Ui or non-reading parameter position
+            "ctx.data_mut(|d| d.insert_temp(ctx_key(other), 1));",
+            "ui.ctx().data_mut(|d| d.insert_temp(ui_key(other_ui), 1));",
+            "ctx.data_mut(|d| d.insert_temp(pick_second(ctx, other), 1));",
+            "let c = ui.ctx(); c.data_mut(|d| d.insert_temp(ui_key(other_ui), 1));",
+            "let c = ui.ctx(); let ui = other_ui; c.data_mut(|d| d.insert_temp(ui_key(ui), 1));",
+            # Shadowing, reassignment, mutable borrow, and clone
+            "ctx.data_mut(|ctx| ctx_key(ctx));",
+            "ctx.data_mut(|d| { let ctx = other; ctx_key(ctx) });",
+            "ctx.data_mut(|d| { let Some(ctx) = maybe() else { return }; ctx_key(ctx); });",
+            "ctx.data_mut(|d| { match maybe() { Some(ctx) => ctx_key(ctx), None => Id::NULL } });",
+            "ctx.data_mut(|ctx_key| ctx_key(ctx));",
+            "let mut ctx = egui::Context::default(); ctx = other.clone(); ctx.data_mut(|d| ctx_key(&ctx));",
+            "let mut ctx = egui::Context::default(); swap(&mut ctx, &mut other_mut); ctx.data_mut(|d| ctx_key(&ctx));",
+            "ctx.data_mut(|d| ctx_key(&ctx.clone()));",
+            "let copied = ctx.clone(); ctx.data_mut(|d| ctx_key(&copied));",
+            # Deferred closures / lazy iterator / async helpers
+            "ctx.data_mut(|d| later(|| ctx_key(ctx)));",
+            "ctx.data_mut(|d| values.iter().filter(|item| item.id == ctx_key(ctx)));",
+            "ctx.data_mut(|d| { let _f = deferred_key(ctx); });",
+            "ctx.data_mut(|d| { let _f = async_key(ctx); });",
+            "ctx.data_mut(|d| async_block_key(ctx));",
+            # Strings, comments, macros, and non-getter helpers
+            'ctx.data_mut(|d| { /* ctx_key(ctx) */ let _ = "ctx_key(ctx)"; let _ = r#"ui_key(ui)"#; });',
+            "ctx.data_mut(|d| quote!(ctx_key(ctx)));",
+            "ctx.data_mut(|d| string_only_key(ctx));",
+            "ctx.data_mut(|d| macro_only_key(ctx));",
+            "ui.ctx().data_mut(|d| safe_ui_key(ui));",
+            # Read-only data() lock
+            "ctx.data(|d| d.get_temp::<Id>(ctx_key(ctx)));",
+            "ui.ctx().data(|d| d.get_temp::<Id>(ui_key(ui)));",
+            # Shadowed helper name
+            "let ctx_key = |_| Id::NULL; ctx.data_mut(|d| d.insert_temp(ctx_key(ctx), 1));",
+        ):
+            with self.subTest(body=body):
+                src = (helpers
+                       + "fn caller(ctx: &egui::Context, other: &egui::Context, ui: &Ui, other_ui: &Ui) {"
+                       + body + "}")
+                self.assertEqual(codes(src), [])
+
+        # Non-egui types, sibling modules, and shadowed/imported helper names.
+        for src in (
+            "fn k(ctx: &egui::Context) -> Id { Id::new(ctx.viewport_id()) } "
+            "fn f(ui: &Ui) { ui.ctx().data_mut(|d| k(ui.ctx())); }",
+            "use super::*; struct Ui; fn k(ctx: &egui::Context) -> Id { Id::new(ctx.viewport_id()) } "
+            "fn f(ui: &Ui) { ui.ctx().data_mut(|d| k(ui.ctx())); }",
+            "fn k(ui: &foreign::Ui) -> Id { Id::new(ui.ctx().viewport_id()) } "
+            "fn f(ui: &foreign::Ui) { ui.ctx().data_mut(|d| k(ui)); }",
+            "mod egui { pub struct Ui; } use egui::Ui; "
+            "fn k(ui: &Ui) -> Id { Id::new(ui.ctx().viewport_id()) } "
+            "fn f(ui: &Ui) { ui.ctx().data_mut(|d| k(ui)); }",
+            "mod a { fn k(ctx: &egui::Context) -> Id { Id::new(ctx.viewport_id()) } } "
+            "mod b { fn f(ctx: &egui::Context) { ctx.data_mut(|d| k(ctx)); } }",
+            "fn k(ctx: &egui::Context) -> Id { Id::new(ctx.viewport_id()) } "
+            "fn f(ctx: &egui::Context, k: impl Fn(&egui::Context)) { ctx.data_mut(|d| k(ctx)); }",
+            "mod m { use other::k; fn f(ctx: &egui::Context) { ctx.data_mut(|d| k(ctx)); } } "
+            "fn k(ctx: &egui::Context) -> Id { Id::new(ctx.viewport_id()) }",
+        ):
+            with self.subTest(src=src):
+                self.assertEqual(codes(src), [])
+
+    def test_context_indirect_cli_delta_and_fingerprint_stability(self):
+        old = (
+            "use egui::{Id, Ui};\n"
+            "fn witness_id(ui: &Ui) -> Id { Id::new(ui.ctx().viewport_id()) }\n"
+            "fn offer(ui: &Ui) {\n"
+            "    ui.ctx().end_pass();\n"
+            "    ui.ctx().data_mut(|d| d.insert_temp(witness_id(ui), 1));\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="indirect-lock-delta-") as tmp:
+            root = Path(tmp)
+            f = root / FILE
+            f.parent.mkdir(parents=True)
+            f.write_text(old, encoding="utf-8")
+            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args], env=env).decode().strip()
+            git("init", "-q")
+            git("add", FILE)
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+            args = ["--root", str(root), "--base", git("rev-parse", "HEAD"), "--changed-only"]
+            line = "    ui.ctx().data_mut(|d| d.insert_temp(witness_id(ui), 1));"
+            fixed = "    let key = witness_id(ui);\n    ui.ctx().data_mut(|d| d.insert_temp(key, 1));"
+            for body, added in (("// shifted\n" + old, 0),
+                                (old.replace(line, line + "\n" + line), 1),
+                                (old.replace(line, fixed), 0)):
+                f.write_text(body, encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(lint.main(args), int(bool(added)))
+                self.assertIn(f"{added} new violations", out.getvalue())
+                if added:
+                    self.assertIn("ui.ctx().data_mut(...) -> witness_id(...) -> ui.ctx().viewport_id()", out.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root)]), 1)
+            self.assertIn("discarded-call", out.getvalue())
+
     def test_extracted_helper_uses_caller_cache(self):
         # Frozen library_search_entry regression: refactoring the frame loop
         # into a sibling fn left the cache declaration in its original caller.
