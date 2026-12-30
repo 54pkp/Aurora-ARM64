@@ -276,7 +276,7 @@ fn label_for_key(key:&str,cfg:&AccessibilityConfig,reduced_motion:bool,shown_tex
 }
 fn public_row_label(
     row: &Row, cfg: &AccessibilityConfig, reduced_motion: bool, shown_text_pct: u8,
-    text_preview: Option<(u8, u8)>,
+    text_preview: Option<(u8, u8)>, filter_feedback: Option<FilterOutputFeedback>,
 ) -> Option<(Id, String)> {
     let key = match row {
         Row::Toggle { key, .. } | Row::Choice { key, .. } | Row::Button { key, .. } => key.as_str(),
@@ -302,6 +302,24 @@ fn public_row_label(
     } else if matches!(key, "disp-scale-save" | "disp-scale-cancel") {
         if draft.is_none() || !matches!(row, Row::Button { .. }) { return None; }
         label_for_key(key, cfg, reduced_motion, shown_text_pct)?
+    } else if key == "disp-acc-colorblind" {
+        // Never speak an arbitrary Row note. Reconstruct the same typed
+        // public feedback that generated the current choice's short note.
+        let Row::Choice { value, note, wide_slider: None, step, .. } = row else { return None };
+        let menu = step.menu.as_ref()?;
+        let selected = menu.selected.and_then(|index| menu.entries.get(index))
+            .map(|(_, caption)| caption.as_str());
+        let mode = cfg.colorblind_mode.label(i18n::language());
+        if selected != Some(mode) || value.as_str() != mode
+            || note.as_str() != filter_row_note(filter_feedback)
+            || (cfg.colorblind_mode == accessibility::ColorblindFilterMode::None && filter_feedback.is_some()) {
+            return None;
+        }
+        let mut label = label_for_key(key, cfg, reduced_motion, shown_text_pct)?;
+        if let Some(feedback) = filter_feedback {
+            label.push_str(&format!(" · {}", feedback.reason()));
+        }
+        label
     } else if key == "disp-acc-mono-audio" {
         // Mono Audio is owned by the live mixer. Its painted toggle carries
         // the routing readback. A locked row can be pending or unsupported,
@@ -317,7 +335,8 @@ fn public_row_label(
 
 // Construction is not actual visible focus. READER-FOCUS alone can offer a
 // same-pass public entry after a genuine fully visible final focus witness.
-pub(super) fn publish_public_labels(bp:&BigPicture,ctx:&egui::Context,rows:&[Row],reduced_motion:bool,shown_text_pct:u8){
+pub(super) fn publish_public_labels(bp:&BigPicture,ctx:&egui::Context,rows:&[Row],reduced_motion:bool,
+    shown_text_pct:u8,filter_feedback:Option<FilterOutputFeedback>){
     let cfg=&bp.settings.accessibility_cfg;
     let allowed=Scope::capture(bp,ctx).is_some_and(|scope|read_known(ctx,scope))
         &&cfg.reader_settings().enabled&&!reader::failed();
@@ -325,7 +344,8 @@ pub(super) fn publish_public_labels(bp:&BigPicture,ctx:&egui::Context,rows:&[Row
         .filter(|p| p.visit == bp.page_focus_epoch)
         .and_then(|p| p.text());
     let labels:Vec<(Id,String)>=if allowed{
-        rows.iter().filter_map(|row| public_row_label(row, cfg, reduced_motion, shown_text_pct, text_preview)).collect()
+        rows.iter().filter_map(|row| public_row_label(row, cfg, reduced_motion, shown_text_pct,
+            text_preview, filter_feedback)).collect()
     }else{Vec::new()};
     publish_label_map(ctx,labels);
 }
@@ -638,22 +658,22 @@ mod tests{
         for value in [100_u8, 125, 150] {
             let row = slider(value, WideSliderKind::TextScale);
             let draft = (value != 100).then_some((100,value));
-            let (id,label) = public_row_label(&row,&cfg,false,value,draft).unwrap();
+            let (id,label) = public_row_label(&row,&cfg,false,value,draft,None).unwrap();
             assert_eq!(id,Id::unique(("bp-set-row",ACCESSIBILITY,"disp-acc-text-scale")));
             let expected = if draft.is_some() {
                 format!("{name} {value}% · {}",t!("Not saved"))
             } else { format!("{name} {value}%") };
             assert_eq!(label,expected);
-            assert_eq!(public_row_label(&save,&cfg,false,value,draft).is_some(),draft.is_some());
-            assert_eq!(public_row_label(&cancel,&cfg,false,value,draft).is_some(),draft.is_some());
+            assert_eq!(public_row_label(&save,&cfg,false,value,draft,None).is_some(),draft.is_some());
+            assert_eq!(public_row_label(&cancel,&cfg,false,value,draft,None).is_some(),draft.is_some());
             if value != 100 {
-                assert!(public_row_label(&row,&cfg,false,value,None).is_none());
-                assert!(public_row_label(&row,&cfg,false,value,Some((115,value))).is_none());
+                assert!(public_row_label(&row,&cfg,false,value,None,None).is_none());
+                assert!(public_row_label(&row,&cfg,false,value,Some((115,value)),None).is_none());
             }
         }
-        assert!(public_row_label(&slider(125,WideSliderKind::ViewScale), &cfg,false,125,Some((100,125))).is_none());
-        assert!(public_row_label(&slider(100,WideSliderKind::TextScale), &cfg,false,125,Some((100,125))).is_none());
-        assert!(public_row_label(&save,&cfg,false,125,Some((115,125))).is_none());
+        assert!(public_row_label(&slider(125,WideSliderKind::ViewScale), &cfg,false,125,Some((100,125)),None).is_none());
+        assert!(public_row_label(&slider(100,WideSliderKind::TextScale), &cfg,false,125,Some((100,125)),None).is_none());
+        assert!(public_row_label(&save,&cfg,false,125,Some((115,125)),None).is_none());
     }
 
     #[test]
@@ -669,7 +689,7 @@ mod tests{
             let ctx = egui::Context::default();
             let row = toggle_enabled(key, "private fixture", "untrusted note", on, enabled,
                 act(|_, _, _| panic!("focus must never change audio routing")));
-            let entry = public_row_label(&row, &cfg, false, 125, None).unwrap();
+            let entry = public_row_label(&row, &cfg, false, 125, None, None).unwrap();
             assert_eq!(entry.0, id);
             // Exercise the retained-pass arbiter only. No backend or speech worker.
             focus_reader::begin(&ctx, true);
@@ -687,9 +707,68 @@ mod tests{
             assert_eq!(focus_reader::end(&ctx, true), expected);
         }
         let wrong_kind = action_row(key, icons::REFRESH, "private fixture", act(|_, _, _| {}));
-        assert!(public_row_label(&wrong_kind, &cfg, false, 125, None).is_none());
+        assert!(public_row_label(&wrong_kind, &cfg, false, 125, None, None).is_none());
         let unknown = toggle("disp-acc-mono-audio-private", "private fixture", "", true, act(|_, _, _| {}));
-        assert!(public_row_label(&unknown, &cfg, false, 125, None).is_none());
+        assert!(public_row_label(&unknown, &cfg, false, 125, None, None).is_none());
+    }
+
+    #[test]
+    fn w52_reader_filter_uses_only_matching_public_feedback_and_visible_choice() {
+        use accessibility::ColorblindFilterMode as Mode;
+        use FilterOutputFeedback as Status;
+        let mut cfg = AccessibilityConfig::default();
+        let key = "disp-acc-colorblind";
+        let id = Id::unique(("bp-set-row", ACCESSIBILITY, key));
+        let make_row = |mode: Mode, note: &str| choice(key, "private fixture", note,
+            mode.label(i18n::language()).to_owned(), false, false,
+            menu_step(Mode::ALL.map(|m| m.label(i18n::language())),
+                Mode::ALL.iter().position(|candidate| *candidate == mode),
+                |_,_,_,_| panic!("reader never edits filter")));
+        let base = |mode: Mode| format!("{} {}", t!("Colorblind Filter"), mode.label(i18n::language()));
+        for (mode, feedback) in [
+            (Mode::None, None),
+            (Mode::Protanopia, Some(Status::HdrPaused)),
+            (Mode::Protanopia, Some(Status::ProtectionOnly)),
+            (Mode::Protanopia, Some(Status::Unconfirmed)),
+            (Mode::Deuteranopia, Some(Status::DirectScanoutPaused)),
+            (Mode::Tritanopia, Some(Status::Approximate)),
+        ] {
+            cfg.colorblind_mode = mode;
+            let row = make_row(mode, filter_row_note(feedback));
+            let (actual_id, label) = public_row_label(&row, &cfg, false, 125, None, feedback).unwrap();
+            let expected = feedback.map_or_else(|| base(mode), |f| format!("{} · {}", base(mode), f.reason()));
+            assert_eq!((actual_id, label.clone()), (id, expected.clone()));
+            // The ordinary final-focus arbiter alone may speak this public
+            // label. Construction and a clipped/covered control do not speak.
+            use crate::bigpicture::focus::reader as focus_reader;
+            let scope = focus_reader::Scope { owner: 1, login: 2, visit: 3, layer: focus_reader::Layer::Page };
+            for visible in [true, false] {
+                let ctx = egui::Context::default();
+                focus_reader::begin(&ctx, true);
+                focus_reader::begin_layer(&ctx, Some(scope));
+                publish_label_map(&ctx, vec![(id, label.clone())]);
+                focus_reader::offer_accessibility(&ctx, id, visible);
+                focus_reader::select_with_scope(&ctx, Some(scope), Some(id));
+                assert_eq!(focus_reader::end(&ctx, true), if visible {
+                    focus_reader::Effect::Speak(expected.clone())
+                } else { focus_reader::Effect::None });
+            }
+            let mut stale = make_row(mode, filter_row_note(feedback));
+            if let Row::Choice { step, .. } = &mut stale {
+                step.menu.as_mut().unwrap().selected = Some((Mode::ALL.iter().position(|m| *m == mode).unwrap() + 1) % Mode::ALL.len());
+            }
+            assert!(public_row_label(&stale, &cfg, false, 125, None, feedback).is_none());
+            assert!(public_row_label(&make_row(mode, "private provider data"), &cfg, false, 125, None, feedback).is_none());
+            if mode != Mode::None {
+                assert!(public_row_label(&make_row(Mode::None, filter_row_note(feedback)), &cfg, false, 125, None, feedback).is_none());
+                assert!(public_row_label(&row, &cfg, false, 125, None, None).is_none());
+            }
+        }
+        cfg.colorblind_mode = Mode::None;
+        let wrong = make_row(Mode::None, filter_row_note(Some(Status::HdrPaused)));
+        assert!(public_row_label(&wrong, &cfg, false, 125, None, Some(Status::HdrPaused)).is_none());
+        let wrong = action_row(key, icons::REFRESH, "private fixture", act(|_,_,_| {}));
+        assert!(public_row_label(&wrong, &cfg, false, 125, None, None).is_none());
     }
 
     #[test]
