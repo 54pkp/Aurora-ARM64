@@ -3768,6 +3768,7 @@ mod dlc_tests {
             for (physical, dpi) in [((1280.0, 720.0), 1.0), ((1920.0, 1080.0), 1.5)] {
                 let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(physical.0/dpi, physical.1/dpi));
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ctx.set_pixels_per_point(dpi);
                 let mut bp = super::BigPicture::default();
                 bp.skin.set_skin(skin);
@@ -3781,7 +3782,7 @@ mod dlc_tests {
                 // The previous opener was on screen, but the newly expanded block is not.
                 let row = Rect::from_min_size(pos2(12.0, view.bottom()-8.0*s), vec2(420.0, row_h));
                 let next = row.translate(vec2(0.0, step));
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     bp.focus.begin(ui, None, true);
                     super::enter_move_cancel(&mut bp, cancel);
                     assert!(bp.focus.moved && !bp.focus.by_pointer);
@@ -3802,10 +3803,12 @@ mod dlc_tests {
                     for r in [row, next] {
                         assert!(view.contains_rect(r.translate(vec2(0.0, -sc.target))));
                     }
-                }).textures_delta.clear();
-                ctx.run_ui(Default::default(), |_| {
+                });
+                textures.finish(&mut out);
+                let mut out = ctx.run_ui(Default::default(), |_| {
                     assert_eq!(general_reveal_margin(&ctx, &super::Page::GameManage(app)), None);
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
             }
         }
     }
@@ -3878,6 +3881,7 @@ mod dlc_tests {
         use egui::{Id, Rect, pos2, vec2};
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let fav_id = Id::unique(("bp-manage-fav", 70300u32));
         let uninst_id = Id::unique(("bp-manage-uninst", 70300u32));
         let cancel_id = Id::unique(("bp-manage-uninst-cancel", 70300u32));
@@ -3901,7 +3905,7 @@ mod dlc_tests {
             assert!(!assigned, "must not reassign focus to top-of-page preferred item on activation frame");
             assert_eq!(focus.current, Some(uninst_id));
         });
-        out1.textures_delta.clear();
+        textures.finish(&mut out1);
 
         // Frame 2: inline uninstall confirmation renders cancel_id & go_id; deferred handoff focuses cancel_id.
         preferred = Some(fav_id);
@@ -3917,7 +3921,7 @@ mod dlc_tests {
             assert_eq!(focus.current, Some(cancel_id));
             assert!(pending.is_none());
         });
-        out2.textures_delta.clear();
+        textures.finish(&mut out2);
 
         // Frame 3 & 4: cancelling restores focus to uninst_id without jumping to fav_id.
         pending = Some(uninst_id);
@@ -3931,7 +3935,7 @@ mod dlc_tests {
             assert!(assigned);
             assert_eq!(focus.current, Some(uninst_id));
         });
-        out3.textures_delta.clear();
+        textures.finish(&mut out3);
     }
 
     #[test]

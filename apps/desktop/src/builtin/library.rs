@@ -1796,6 +1796,7 @@ mod w32_library_stop_tests {
         check: impl FnOnce(&mut dyn FnMut(u64, Option<bool>) -> (bool, bool, Option<u64>)),
     ) {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut center = egui::pos2(0.0, 0.0);
         let mut time = 0.0;
         let mut frame = |ticket, pressed: Option<bool>| {
@@ -1823,7 +1824,7 @@ mod w32_library_stop_tests {
                 }
                 observed = (clicked, double_clicked, result);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             observed
         };
         assert_eq!(frame(101, None), (false, false, None));
@@ -14037,6 +14038,7 @@ mod themed_library_tests {
         let mut registry = extensions::Registry::default();
         let mut actions = Vec::new();
         let egui = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
 
         for steam_id in [20, 30] {
             let mut state = client::State::default();
@@ -14058,7 +14060,7 @@ mod themed_library_tests {
                 && library.menu_request.is_none() && library.importing.is_none());
             for _ in 0..2 {
                 let mut frame = egui.run_ui(egui::RawInput::default(), |ui| library.family_line(ui, &theme, &mut ctx, 620));
-                frame.textures_delta.clear();
+                textures.finish(&mut frame);
             }
             let mut loads = 0;
             while let Ok(command) = commands.try_recv() {
@@ -14304,6 +14306,7 @@ mod themed_library_tests {
     fn steam_collections_button_opens_overview_and_drops_dragged_games() {
         use crate::theme_renderer::LibraryHost as _;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut library = Library::default();
         library.selected = Some(42);
         library.collections.push(Collection { name: "My collection".into(), games: BTreeSet::new(), steam_id: None });
@@ -14331,7 +14334,7 @@ mod themed_library_tests {
             assert!(hovered);
             dropped = id;
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(dropped, Some(620));
         assert!(library.dragging_game.is_none());
 
@@ -14344,6 +14347,7 @@ mod themed_library_tests {
     #[test]
     fn sidebar_filters_and_collections_align_with_installed_and_star() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let theme = Theme::default();
         let width = 256.0;
@@ -14380,7 +14384,7 @@ mod themed_library_tests {
                 });
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!((filters_rect.left() - top_rects[0].left()).abs() < 0.5);
         assert!((filters_rect.right() - top_rects[1].right()).abs() < 0.5);
         assert!((collections_rect.left() - top_rects[2].left()).abs() < 0.5);
@@ -14390,6 +14394,7 @@ mod themed_library_tests {
     #[test]
     fn steam_featured_pane_and_text_follow_theme_roles_and_stay_inside_card() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut theme = Theme::default();
         theme.raised = Color32::from_rgb(50, 54, 48);
         theme.text = Color32::LIGHT_GREEN;
@@ -14400,7 +14405,7 @@ mod themed_library_tests {
             paint_featured_pane(ui, &theme, bar, 2);
             paint_featured_playtime(ui, &theme, bar, button, "123456 hours", Some("Last two weeks: 123 hours"));
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == theme.raised.gamma_multiply(225.0 / 255.0))), "pane ignores theme surface");
         for shape in &output.shapes {
             if let egui::Shape::Text(text) = &shape.shape {
@@ -14826,6 +14831,7 @@ mod themed_library_tests {
     #[test]
     fn sidebar_collection_dropdown_toggles_persists_and_cleans_up_on_delete() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let theme = Theme::default();
         let mut lib = Library::default();
         lib.collections = vec![
@@ -14834,7 +14840,7 @@ mod themed_library_tests {
         ];
         let key = collection_key(&lib.collections[0]);
         let header_center = std::cell::Cell::new(egui::Pos2::ZERO);
-        let render = |events: Vec<egui::Event>, lib: &mut Library| {
+        let mut render = |events: Vec<egui::Event>, lib: &mut Library| {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(300.0, 200.0))), events, ..Default::default() }, |ui| {
                 let open = lib.is_group_open(ui, &key, false);
                 let resp = sidebar_group_header(ui, &theme, "Capcom", 1, open, 240.0);
@@ -14843,7 +14849,7 @@ mod themed_library_tests {
                     lib.toggle_group(ui, &key, false);
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         };
         let click = |pos| vec![
             egui::Event::PointerMoved(pos),
