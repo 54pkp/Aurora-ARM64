@@ -2303,7 +2303,7 @@ fn move_review_offset(previous: f32, total_h: f32, visible_h: f32, delta: f32) -
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_move_review_body(
+pub(super) fn paint_move_review_body(
     ui: &Ui,
     body: Rect,
     identity: Id,
