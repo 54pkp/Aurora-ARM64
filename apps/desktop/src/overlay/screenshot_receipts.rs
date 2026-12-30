@@ -174,7 +174,12 @@ impl CaptureWorker {
         if now >= self.deadline {
             self.terminal=true;
             self.rx.close();
-            return Some(Err(t!("Screenshot save worker stopped.").into()));
+            let detail = if self.key.game == 0 {
+                t!("Request timed out")
+            } else {
+                t!("Game screenshot timed out.")
+            };
+            return Some(Err(detail.into()));
         }
         let result=match self.rx.try_recv() {
             Ok(result) => Some(result),
@@ -1735,6 +1740,33 @@ mod tests {
         assert!(worker.poll_allowed(true,t+WORKER_TIMEOUT).unwrap().is_err());
         assert!(tx.send(Ok(PathBuf::from("fixture/late.png"))).is_err());
         assert!(worker.poll_allowed(true,t+WORKER_TIMEOUT).is_none());
+    }
+
+    #[test]
+    fn m26l_screenshot_worker_distinguishes_timeout_from_interruption() {
+        use std::time::Instant;
+        let now = Instant::now();
+        for game in [0, 7] {
+            let active = (game != 0).then_some((game, now));
+            let key = CaptureKey::for_game(game, 11, active).unwrap();
+            let timeout = if game == 0 {
+                t!("Request timed out")
+            } else {
+                t!("Game screenshot timed out.")
+            };
+            let (mut expired, tx) = CaptureWorker::new(key, now);
+            tx.send(Ok(PathBuf::from("synthetic/no-actual-file.png"))).unwrap();
+            assert_eq!(expired.poll_allowed(true, expired.deadline), Some(Err(timeout.into())));
+            assert_eq!(expired.poll_allowed(true, expired.deadline), None);
+
+            let (mut interrupted, tx) = CaptureWorker::new(key, now);
+            drop(tx);
+            assert_eq!(
+                interrupted.poll_allowed(true, now),
+                Some(Err(t!("Screenshot save worker stopped.").into())),
+            );
+            assert_eq!(interrupted.poll_allowed(true, now), None);
+        }
     }
 
     #[test]
