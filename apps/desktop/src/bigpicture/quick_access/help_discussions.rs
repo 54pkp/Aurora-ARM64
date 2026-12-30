@@ -35,6 +35,34 @@ pub(super) struct EntryScope {
     pub language: client::hub::big_picture_topics::Language,
 }
 
+impl EntryScope {
+    fn has_login(self) -> bool {
+        self.visit.owner.is_some_and(|(owner, login)| owner != 0 && login != 0)
+    }
+}
+
+/// Paint availability and transient gesture eligibility are independent.
+/// A controller move or scroll can reveal an available entry without
+/// authorizing it. A missing login generation cannot paint a live action.
+/// Offline remains a legitimate local-reader destination; the Host still
+/// owns all board/read/permission checks.
+#[derive(Clone, Copy)]
+pub(super) struct EntryPresentation {
+    scope: EntryScope,
+    gesture: bool,
+    neutral: bool,
+}
+impl EntryPresentation {
+    pub(super) fn new(scope: EntryScope, gesture: bool, neutral: bool) -> Option<Self> {
+        scope.has_login().then_some(Self { scope, gesture, neutral })
+    }
+    pub(super) fn scope_for_gesture(self) -> Option<EntryScope> {
+        self.gesture.then_some(self.scope)
+    }
+    pub(super) fn is_neutral(self) -> bool { self.gesture && self.neutral }
+    pub(super) fn online(self) -> bool { self.scope.visit.online }
+}
+
 #[derive(Clone, Copy, Default)]
 struct EntryGate {
     scope: Option<EntryScope>, frame: Option<u64>, rect: Option<egui::Rect>,
@@ -45,6 +73,7 @@ impl EntryGate {
     fn present(&mut self, scope: Option<EntryScope>, frame: u64,
         rect: Option<egui::Rect>, focused: bool, pointer: bool, neutral: bool, hit: bool) -> bool
     {
+        let scope=scope.filter(|scope|scope.has_login());
         let rect=rect.filter(|r|r.is_finite()&&r.is_positive());
         if scope.is_none()||rect.is_none() {
             *self=Self{frame:Some(frame),..Self::default()};
@@ -176,6 +205,39 @@ mod tests {
         assert!(gate.present(Some(new),10,Some(rect),true,false,false,true));
         assert!(!gate.present(Some(new),10,Some(rect),true,false,false,true));
         assert!(!gate.present(Some(new),11,Some(rect),true,false,false,true));
+    }
+
+    #[test]
+    fn m26a_entry_login_availability_and_neutral_gesture_share_exact_scope() {
+        use egui::{pos2,vec2,Rect};
+        let original=EntryScope{visit:visit(),connection:2,wake:3,game:Some(42),
+            playing_revision:4,game_instance:5,
+            language:client::hub::big_picture_topics::Language::from_steam("english").unwrap()};
+        let rect=Rect::from_min_size(pos2(0.,0.),vec2(300.,60.));
+        let mut gate=EntryGate::default();
+        for owner in [None,Some((0,2)),Some((1,0))] {
+            let absent=EntryScope{visit:Visit{owner,..original.visit},..original};
+            assert!(EntryPresentation::new(absent,true,true).is_none());
+            assert!(!gate.present(Some(absent),1,Some(rect),true,false,true,false));
+            assert!(!gate.present(Some(absent),2,Some(rect),true,false,false,true));
+        }
+        let offline=EntryScope{visit:Visit{online:false,..original.visit},..original};
+        let reveal=EntryPresentation::new(offline,false,true).unwrap();
+        assert!(!reveal.online() && !reveal.is_neutral() && reveal.scope_for_gesture().is_none());
+        assert!(!gate.present(reveal.scope_for_gesture(),3,Some(rect),true,false,false,true));
+        let idle=EntryPresentation::new(offline,true,true).unwrap();
+        assert!(idle.scope_for_gesture()==Some(offline) && idle.is_neutral());
+        assert!(!gate.present(idle.scope_for_gesture(),4,Some(rect),true,false,true,false));
+        let edge=EntryPresentation::new(offline,true,false).unwrap();
+        assert!(gate.present(edge.scope_for_gesture(),5,Some(rect),true,false,false,true));
+        // A new authenticated generation must repaint the same row at
+        // neutral before a new gesture. Offline still does not grant Load.
+        let relog=EntryScope{visit:Visit{owner:Some((1,3)),online:true,..offline.visit},..offline};
+        let fresh=EntryPresentation::new(relog,true,false).unwrap();
+        assert!(!gate.present(fresh.scope_for_gesture(),6,Some(rect),true,false,false,true));
+        assert!(!gate.present(fresh.scope_for_gesture(),7,Some(rect),true,false,true,false));
+        assert!(gate.present(fresh.scope_for_gesture(),8,Some(rect),true,false,false,true));
+        assert!(!gate.present(fresh.scope_for_gesture(),8,Some(rect),true,false,false,true));
     }
 
     #[test]
