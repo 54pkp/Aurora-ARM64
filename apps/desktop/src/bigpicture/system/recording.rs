@@ -6608,13 +6608,11 @@ impl RecordingManager {
             } else {
                 probe_media_tool(&ffmpeg).map(|_| None).map_err(|e| e.reason(false))
             }.and_then(|key| probe_media_tool(&probe).map(|_| key).map_err(|e| e.reason(true)));
-            let (result,recovery) = match ready {
-                Ok(key) => export_live_tail(&ffmpeg,&probe,encoder,key,read,directory,&dir,&worker_path,&permit,&worker_scope,job_id,&quota,expected_audio),
-                Err(reason) => (Err(reason), None),
-            };
+            let result = ready.and_then(|key|
+                export_live_tail(&ffmpeg,&probe,encoder,key,read,directory,&dir,&worker_path,&permit,&worker_scope,job_id,&quota,expected_audio));
             let (path,ms,recovery)=match result{
                 Ok(clip)=>checked_saved_result(clip,Some(&worker_scope),job_id),
-                Err(e)=>(Err(e),None,recovery),
+                Err(e)=>(Err(e),None,None),
             };
             record_scoped_save_receipt(&worker_shared,job_id,Some(worker_scope.app_id),
                 Some(worker_path),Some(worker_scope),path,ms,recovery);
@@ -9254,9 +9252,9 @@ const REPLAY_MP4_VIDEO_ARGS: [&str; 10] = [
 fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Option<ReplayEncoderKey>,mut read:ReplayReadLease,
     directory:Arc<tempfile::TempDir>,root:&Path,target:&Path,permit:&PublicationPermit,scope:&RecordingScope,job_id:u64,
     quota:&PublicationQuota,expected_audio:bool)
-->(Result<PublishedClip,&'static str>,Option<PathBuf>){
+->Result<PublishedClip,&'static str>{
     use std::io::Write;
-    if target.parent()!=Some(root)||!is_supported_clip_extension(target){return (Err("Invalid replay destination"),None);}
+    if target.parent()!=Some(root)||!is_supported_clip_extension(target){return Err("Invalid replay destination");}
     // Retain only the clock stamp, not a stale ring reference/pin, after the
     // exact source fragments have been copied for the authorized export.
     #[cfg(target_arch = "aarch64")]
@@ -9270,29 +9268,28 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
     let current=||permit.valid() && wake_current();
     // Copy only the small source-owned inventory cell, not the ring/pin.
     let software_inventory=Arc::clone(&read.ledger.software_inventory);
-    if !current() || !scope.valid() || job_id==0{return (Err("Recording publication authorization revoked"),None);}
-    let Some(coverage)=read.coverage.take() else{return (Err("Replay source coverage unavailable"),None);};
+    if !current() || !scope.valid() || job_id==0{return Err("Recording publication authorization revoked");}
+    let Some(coverage)=read.coverage.take() else{return Err("Replay source coverage unavailable");};
     let selected = match read.wait_closed_while(&current) {
         Ok(segments) => segments,
-        Err(reason) => return (Err(reason), None),
+        Err(reason) => return Err(reason),
     };
-    if !current(){return (Err("Recording publication authorization revoked"),None);}
-    let Some(last) = selected.last() else { return (Err("No closed replay fragments"), None); };
+    if !current(){return Err("Recording publication authorization revoked");}
+    let Some(last) = selected.last() else { return Err("No closed replay fragments"); };
     // The read still pins the fragment; reserve before copying, probing or
     // muxing. Distinct pending cuts that close in the same fragment race here.
     let mut segment_save = match ReplaySegmentSave::claim(&read.ledger, last.seq) {
         Ok(save) => save,
-        Err(reason) => return (Err(reason), None),
+        Err(reason) => return Err(reason),
     };
     if let Err(error) = ensure_safe_directory(root) {
-        return (Err(recording_io_reason(error, "Invalid replay directory")), None);
+        return Err(recording_io_reason(error, "Invalid replay directory"));
     }
     let work = match tempfile::Builder::new().prefix(".replay-").tempdir_in(root) {
         Ok(dir) => dir,
-        Err(error) => return (Err(recording_io_reason(error, "Cannot create a private export directory")), None),
+        Err(error) => return Err(recording_io_reason(error, "Cannot create a private export directory")),
     };
-    let mut copied=false;
-    let result=(||{
+    let result = complete_replay_staging(work, &mut segment_save, |work| {
         if !current(){return Err("Recording publication authorization revoked");}
         let used=saved_recording_usage(root).map_err(|e|recording_io_reason(e,"Recording quota unavailable"))?.saved_bytes;
         quota.check(used,1)?; // early worker hint only; final size is authoritative
@@ -9305,15 +9302,14 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
         for seg in &selected{
             if !current(){return Err("Recording publication authorization revoked");}
             if TrimSourceStamp::read(&seg.path)?!=seg.stamp{return Err("Replay closed fragment changed");}
-            let snap=snapshot_ring_segment(&seg.path,directory.path(),work.path())?;
+            let snap=snapshot_ring_segment(&seg.path,directory.path(),work)?;
             if TrimSourceStamp::read(&seg.path)?!=seg.stamp{return Err("Replay closed fragment changed");}
             snapshots.push(snap);
         }
-        copied=true;
         // Freeze all source bytes before releasing pins, then do slow probes
         // and encode on the private copies. No ring access after this point.
         drop(read);drop(directory);
-        let list=work.path().join("segments.txt");let mut file=fs::File::create_new(&list).map_err(|e| recording_io_reason(e, "Failed to prepare replay"))?;
+        let list=work.join("segments.txt");let mut file=fs::File::create_new(&list).map_err(|e| recording_io_reason(e, "Failed to prepare replay"))?;
         let mut prerolls=Vec::with_capacity(selected.len());
         for (seg,snap) in selected.iter().zip(&snapshots){
             if !current(){return Err("Recording publication authorization revoked");}
@@ -9350,7 +9346,7 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
         if !current(){return Err("Recording publication authorization revoked");}
         // Every required byte is now frozen in a private independent directory.
         // Capture and quota pruning continue while we encode and verify.
-        let stage=work.path().join("tail.mp4");
+        let stage=work.join("tail.mp4");
         let offset=replay_microseconds_text(replay_shifted_us(offset,*prerolls.first().ok_or("Replay timing unavailable")?)
             .ok_or("Invalid replay start")?);
         let duration=format!("{}.{:03}",export_length/1000,export_length%1000);
@@ -9388,8 +9384,6 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
         cmd.args(["-c:v",export_encoder.name()])
             .args(REPLAY_MP4_VIDEO_ARGS).arg(&stage);
         if bounded_media_output_while(&mut cmd,Duration::from_secs((length/1000).saturating_mul(4).clamp(30,240)),&current).is_none() {
-            // A failed/aborted export must not keep an unusable cached hint.
-            software_inventory.invalidate(encoder_key.as_ref());
             return Err("Failed to export actual replay interval");
         }
         if !current(){return Err("Recording publication authorization revoked");}
@@ -9435,37 +9429,31 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
             if !wake_current(){return Err("Replay source crossed suspend or wake generation");}
             publish_finished_clip(root,&stage,stamp,target,measured,scope,job_id,permit)
         })
-    })();
-    // A linked file already occupies quota even if its asset index fails.
-    // Do not let another press duplicate that visible file. Pre-link failures
-    // release the claim, preserving the existing private recovery behavior.
-    if result.is_ok() { segment_save.mark_linked(); }
-    else { software_inventory.invalidate(encoder_key.as_ref()); }
-    // A hard scope/permission revocation or destination storage fault must not
-    // retain a new private recovery copy (which would pin .ts/tail.mp4 on a
-    // full, read-only, missing, or failing volume). Keep recoverable failures
-    // only while the already admitted publication authority has not been revoked.
-    let recovery = match &result {
-        Err(reason) if should_keep_replay_work_on_error(reason, copied, permit, wake_current()) => {
-            Some(work.keep())
-        }
-        _ => None,
-    };
-    (result,recovery)
+    });
+    // A failed/aborted export must not keep an unusable cached hint.
+    if result.is_err() { software_inventory.invalidate(encoder_key.as_ref()); }
+    result
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn should_keep_replay_work_on_error(
-    reason: &str,
-    copied: bool,
-    permit: &PublicationPermit,
-    wake_current: bool,
-) -> bool {
-    !recording_storage_fault(reason)
-        && copied
-        && permit.not_expired()
-        && !permit.user_cancel_requested()
-        && wake_current
+#[cfg(target_os="linux")]
+fn complete_replay_staging(
+    work: tempfile::TempDir,
+    segment_save: &mut ReplaySegmentSave,
+    export: impl FnOnce(&Path) -> Result<PublishedClip, &'static str>,
+) -> Result<PublishedClip, &'static str> {
+    let result = export(work.path());
+    // A successful link consumes the segment even when index or directory
+    // writeback fails. The exact linked file and its recovery note belong
+    // to publication, not to this private workspace.
+    if result.is_ok() { segment_save.mark_linked(); }
+    // Early failures never write a cold witness. A returned publication
+    // refusal attempts to retire its journal, not to promote a recoverable
+    // interruption. A crash after persisting a validated
+    // witness still leaves it and its stage for cold review: this destructor
+    // does not run on process interruption. Copied fragments and unverified
+    // output alone do not justify retaining private bytes on ordinary failure.
+    drop(work);
+    result
 }
 
 #[cfg(target_os="linux")]
@@ -16372,6 +16360,158 @@ mod m28o_replay_stop_disk_tests {
         assert!(!manual_grant.manual_pcm.tail_current());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w53_verified_replay_recovery_does_not_keep_unverified_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("recordings");
+        ensure_safe_directory(&root).unwrap();
+        let source_dir = tempfile::tempdir_in(dir.path()).unwrap();
+        let ledger = Arc::new(ReplayLedger::new(source_dir.path().to_owned(), "ring_777_".into()));
+        let begin = Instant::now();
+        for i in 0..=20 {
+            ledger.note_source_frame(begin + Duration::from_millis(i * 100),
+                1_000_000 + i * 100_000_000).unwrap();
+        }
+        let segment = "ring_777_000000.ts";
+        fs::write(source_dir.path().join(segment), b"synthetic closed fragment").unwrap();
+        ledger.append_closed(&format!("{segment},0.000,2.000")).unwrap();
+        let owner = scope(9);
+        let jobs = Mutex::new(AsyncSaveStatus::default());
+        let new_work = || tempfile::Builder::new().prefix(".replay-").tempdir_in(&root).unwrap();
+        let claim = || ReplaySegmentSave::claim(&ledger, 0).unwrap();
+        let assert_empty = || {
+            assert!(!fs::read_dir(&root).unwrap().any(|entry| entry.unwrap().file_name()
+                .to_str().is_some_and(|name| name.starts_with(".replay-"))));
+        };
+
+        // Nonzero and timeout produce the same empty encoder outcome; PTS
+        // rejection comes from the real report validator with the original cut.
+        let cases = [
+            ("nonzero", "Failed to export actual replay interval"),
+            ("timeout", "Failed to export actual replay interval"),
+            ("pts", "Replay video does not cover the requested captured interval"),
+            ("nonzero", "Failed to export actual replay interval"),
+            ("storage", RECORDING_VOLUME_FULL),
+            ("storage", RECORDING_FILESYSTEM_QUOTA),
+            ("storage", RECORDING_VOLUME_READ_ONLY),
+            ("storage", RECORDING_VOLUME_MISSING),
+            ("storage", RECORDING_VOLUME_PERMISSION_DENIED),
+            ("storage", RECORDING_VOLUME_IO_ERROR),
+        ];
+        for (step, (failure, reason)) in cases.into_iter().enumerate() {
+            let job = step as u64 + 1;
+            let target = root.join(format!("aurora_replay_42_100_{job}.mp4"));
+            let permit = PublicationPermit::new().for_managed_save();
+            permit.advance_save_job(SaveJobPhase::WritingClip);
+            {
+                let mut state = jobs.lock().unwrap();
+                state.in_flight += 1;
+                state.scoped_pending.insert(job, owner.clone());
+                state.save_permits.insert(job, permit.clone());
+            }
+            let mut read = ledger.admit_at(2, begin + Duration::from_secs(2)).unwrap();
+            let coverage = read.coverage.take().unwrap();
+            let cut = read.begin..read.end;
+            let closed = read.wait_closed_while(&|| true).unwrap();
+            assert_eq!(closed.len(), 1);
+            let result = complete_replay_staging(new_work(), &mut claim(), |work| {
+                let staged = snapshot_ring_segment(&closed[0].path, source_dir.path(), work).unwrap();
+                assert_ne!(staged, closed[0].path);
+                drop(read); // the real pin drops after the copy, not after failure
+                assert_eq!(ledger.state.lock().unwrap().readers, 0);
+                fs::write(work.join("tail.mp4"), b"synthetic unfinished stage").unwrap();
+                match failure {
+                    "pts" => {
+                        let make_report = |last_duration| {
+                            let mut report = String::new();
+                            for i in 0..20 {
+                                let pts = replay_microseconds_text(i * 100_000);
+                                let duration = if i == 19 { last_duration } else { "0.100000" };
+                                let flags = if i == 0 { "K__" } else { "___" };
+                                report.push_str(&format!(
+                                    "packet|pts_time={pts}|duration_time={duration}|flags={flags}\n"));
+                            }
+                            report + "format|start_time=0.000000\n"
+                        };
+                        assert!(replay_verified_video_report(&make_report("0.100000"),
+                            cut.clone(), 2_000, 20, &coverage, 1).is_some());
+                        replay_verified_video_report(&make_report("0.010000"),
+                            cut, 2_000, 20, &coverage, 1)
+                            .ok_or("Replay video does not cover the requested captured interval")?;
+                        panic!("short final PTS must not reach publication");
+                    }
+                    "nonzero" | "timeout" => Err("Failed to export actual replay interval"),
+                    "storage" => Err(reason),
+                    _ => unreachable!(),
+                }
+            });
+            assert_eq!(result.unwrap_err(), reason);
+            // The normal worker returns the exact failure with no path before
+            // the UI can observe its receipt. Repeated failures are independent.
+            assert_empty();
+            record_scoped_save_receipt(&jobs, job, Some(owner.app_id), Some(target.clone()),
+                Some(owner.clone()), Err(reason), None, None);
+            record_scoped_save_receipt(&jobs, job, Some(owner.app_id), Some(target.clone()),
+                Some(owner.clone()), Err("duplicate callback"), None, None);
+            let state = jobs.lock().unwrap();
+            let receipt = &state.completed[&job];
+            assert_eq!(receipt.result, Err(reason));
+            assert_eq!(receipt.recovery_path, None);
+            assert!(state.last_completed_clip.is_none());
+            assert_eq!(state.pending_delivery.len(), step + 1);
+            assert!(!target.exists());
+            assert!(ledger.state.lock().unwrap().saved_replay_segments.is_empty());
+            assert!(!permit.valid());
+            assert_eq!(fs::read(source_dir.path().join(segment)).unwrap(), b"synthetic closed fragment");
+        }
+        assert_eq!(recovery::preview(&root, owner.account, || true).unwrap(),
+            recovery::RecordingRecoveryPreview::default());
+
+        // Verify the actual durable note + hard link path independently.
+        // A failed index leaves the exact visible file, never a saved receipt.
+        let target = root.join("aurora_replay_42_100_60.mp4");
+        let clip = complete_replay_staging(new_work(), &mut claim(), |work| {
+            let stage = work.join("tail.mp4");
+            fs::write(&stage, b"synthetic verified clip").unwrap();
+            fs::File::open(&stage).unwrap().sync_all().unwrap();
+            let stamp = TrimSourceStamp::read(&stage).unwrap();
+            recovery::persist_note(&root, &stage, stamp, &target, &owner, 60, 2_000).unwrap();
+            fs::hard_link(&stage, &target).unwrap();
+            Ok(finish_linked_clip(&target, stamp, 2_000,
+                || fs::File::open(&root)?.sync_all(),
+                || fs::remove_file(&stage).is_ok(),
+                |_| Err(io::ErrorKind::Other.into())))
+        }).unwrap();
+        assert_eq!(checked_saved_result(clip, Some(&owner), 60),
+            (Err(UNCONFIRMED_INDEX), None, Some(target.clone())));
+        assert_empty();
+        assert_eq!(fs::read(&target).unwrap(), b"synthetic verified clip");
+        assert!(ReplaySegmentSave::claim(&ledger, 0).is_err());
+
+        // A real interruption after a verified, fsynced note (and with no
+        // Rust destructor) remains cold-discoverable before link, too.
+        let cold_work = new_work();
+        let stage = cold_work.path().join("tail.mp4");
+        fs::write(&stage, b"synthetic cold stage").unwrap();
+        fs::File::open(&stage).unwrap().sync_all().unwrap();
+        let cold_stamp = TrimSourceStamp::read(&stage).unwrap();
+        let cold_target = root.join("aurora_replay_42_100_61.mp4");
+        recovery::persist_note(&root, &stage, cold_stamp, &cold_target, &owner, 61, 2_000).unwrap();
+        let _interrupted = cold_work.keep(); // fixture only, simulates process interruption
+        for job in [60, 61] {
+            let notes = published_asset_dir(&root, false).unwrap();
+            let note = notes.join(format!("recovery-{}-{job}.json", owner.account));
+            let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&note).unwrap()).unwrap();
+            value["writer"]["pid"] = serde_json::json!(std::process::id() % u32::MAX + 1);
+            fs::write(note, serde_json::to_vec(&value).unwrap()).unwrap();
+        }
+        let preview = recovery::preview(&root, owner.account, || true).unwrap();
+        assert_eq!((preview.review, preview.unavailable, preview.incomplete), (2, 0, false));
+        assert!(stage.is_file());
+        assert!(!cold_target.exists());
+    }
+
     #[test]
     fn m29x_volume_faults_classify_disk_errors_and_never_keep_replay_tempdir() {
         for (kind, expected) in [
@@ -16385,44 +16525,9 @@ mod m28o_replay_stop_disk_tests {
             assert!(recording_storage_fault(expected));
         }
 
-        // On ENOSPC / EDQUOT / read-only / missing / permission / EIO failure,
-        // export_live_tail must never call work.keep() so .replay-* is freed.
+        // Real read-only root errors must still propagate unchanged after
+        // retiring the old copied-fragments retention policy.
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("recordings");
-        ensure_safe_directory(&root).unwrap();
-        let permit = PublicationPermit::new().for_managed_save();
-        for fault in [
-            RECORDING_VOLUME_FULL,
-            RECORDING_FILESYSTEM_QUOTA,
-            RECORDING_VOLUME_READ_ONLY,
-            RECORDING_VOLUME_MISSING,
-            RECORDING_VOLUME_PERMISSION_DENIED,
-            RECORDING_VOLUME_IO_ERROR,
-        ] {
-            let recovery = {
-                let work = tempfile::Builder::new().prefix(".replay-").tempdir_in(&root).unwrap();
-                fs::write(work.path().join("ring_777_000000.ts"), b"copied-segment").unwrap();
-                fs::write(work.path().join("tail.mp4"), b"partial-tail").unwrap();
-                assert!(!should_keep_replay_work_on_error(fault, true, &permit, true));
-                if should_keep_replay_work_on_error(fault, true, &permit, true) {
-                    Some(work.keep())
-                } else {
-                    None
-                }
-            };
-            assert!(recovery.is_none());
-            let leftover = fs::read_dir(&root)
-                .unwrap()
-                .flatten()
-                .any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(".replay-")));
-            assert!(!leftover, "storage fault {fault} must not leave .replay-* behind");
-        }
-        assert!(should_keep_replay_work_on_error(
-            "Failed to export actual replay interval",
-            true,
-            &permit,
-            true
-        ));
 
         #[cfg(target_os = "linux")]
         {
@@ -16474,7 +16579,7 @@ mod m28o_replay_stop_disk_tests {
                 let export_permit = PublicationPermit::new().for_managed_save();
                 let owner = scope(9);
                 fs::set_permissions(&ro_root, fs::Permissions::from_mode(0o500)).unwrap();
-                let (res, rec) = export_live_tail(
+                let res = export_live_tail(
                     Path::new("synthetic-ffmpeg"),
                     Path::new("synthetic-ffprobe"),
                     VideoEncoder::X264,
@@ -16491,7 +16596,6 @@ mod m28o_replay_stop_disk_tests {
                 );
                 fs::set_permissions(&ro_root, fs::Permissions::from_mode(0o700)).unwrap();
                 assert_eq!(res.err(), Some(RECORDING_VOLUME_PERMISSION_DENIED));
-                assert!(rec.is_none());
                 assert!(!fs::read_dir(&ro_root).unwrap().flatten().any(|e| {
                     e.file_name().to_str().is_some_and(|n| n.starts_with(".replay-"))
                 }));
