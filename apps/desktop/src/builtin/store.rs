@@ -4307,13 +4307,15 @@ fn w41_linked_article_keeps_unicode_ranges_and_wraps_without_caption_url_inferen
         assert_eq!(job.text.chars().skip(span.start).take(span.end - span.start).collect::<String>(), long);
         assert!(job.wrap.break_anywhere && job.wrap.max_rows == usize::MAX && job.wrap.overflow_character.is_none());
         let ctx = egui::Context::default();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("fixture")));
             let galley = p.layout_job(job.clone());
             let rects = article_link_rects(&galley, egui::Pos2::ZERO, span);
             assert!(rects.len() > 1);
             assert!(rects.iter().all(|r| r.is_positive() && r.right() <= galley.size().x + 1.0));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 }
 
@@ -4327,6 +4329,7 @@ fn w52_native_article_real_click_review_requires_later_frame_and_reflow_retires_
     let reflowed = original.translate(vec2(0., 84.));
     let id = egui::Id::new("w52-article-link-real-pointer");
     let mut time = 0.;
+    let mut textures = crate::test_textures::FrameTextures::default();
     let mut frame = |rect: Option<Rect>, events: Vec<Event>| {
         time += 0.02;
         let mut observed = (false, false, None);
@@ -4352,7 +4355,7 @@ fn w52_native_article_real_click_review_requires_later_frame_and_reflow_retires_
                     assert!(!button.clicked(), "article activation must not confirm a popup");
                 });
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         observed
     };
     let pointer = |at, pressed| Event::PointerButton {
@@ -5289,7 +5292,8 @@ mod tests {
         let second = super::Section { id:"you-second".into(), title:"Synthetic second".into(),
             items: [10, 11, 20, 20].into_iter().map(synthetic_home_item).collect() };
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1080.0));
-        let frame = |store: &mut super::Store, now, checking| {
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut frame = |store: &mut super::Store, now, checking| {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
                 ..Default::default() }, |ui| {
                 let mut shown = std::collections::HashSet::new();
@@ -5310,7 +5314,7 @@ mod tests {
                 assert_eq!(shown, std::collections::HashSet::from([10, 11, 20]));
                 assert_eq!(store.hero, if now >= 8.0 { 1 } else { 0 });
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(store.view == View::Home);
         };
         frame(&mut store, 1.0, true);
@@ -5330,7 +5334,8 @@ mod tests {
             price: Default::default(), header: String::new(), large: None, windows: false };
         let section = super::Section { id: "fixture".into(), title: "Fixture".into(), items: vec![item] };
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
-        let frame = |store: &mut super::Store, items: &[&super::Item]| {
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut frame = |store: &mut super::Store, items: &[&super::Item]| {
             let mut height = 0.0;
             let mut drawn = false;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -5342,7 +5347,7 @@ mod tests {
                 }).response.rect.height();
                 assert!(shown.is_empty(), "unresolved/denied cards never claim a visible slot");
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (height, drawn)
         };
         let earlier_projection = [&section.items[0]];
@@ -6013,8 +6018,9 @@ mod tests {
             if stacked { assert_eq!((left, right), (width, width)); }
             else { assert!((left + right + 24.0 - width).abs() < 0.01 && left >= 320.0); }
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width + 100.0, 1000.0));
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 ui.with_layout(super::detail_row_layout(stacked), |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(24.0, 24.0);
                     let (a, _) = ui.allocate_exact_size(egui::vec2(left, 20.0), egui::Sense::hover());
@@ -6022,7 +6028,8 @@ mod tests {
                     if stacked { assert!(b.top() >= a.bottom()); }
                     else { assert!(b.left() >= a.right()); }
                 });
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
