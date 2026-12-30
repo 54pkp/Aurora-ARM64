@@ -613,10 +613,10 @@ fn scaled_header_reason_width(
 
 fn steam_connection_badge(p: &Painter, layout: &TopBarLayout, text: &str)
     -> Option<(Rect,std::sync::Arc<egui::Galley>)> {
-    let cell = layout.live.and_then(|cells| cells.reason)?;
-    let cell = cell.intersect(layout.bar_rect).intersect(p.clip_rect());
+    let live = layout.live?;
+    let cell = live.reason?.intersect(layout.bar_rect).intersect(p.clip_rect());
     if !cell.is_positive() || text.is_empty() { return None; }
-    let s = layout.status_unit;
+    let s = live.nominal_unit.min(cell.height() / 24.0);
     let horizontal = (5.0 * s).min(cell.width() * 0.10);
     let vertical = (2.0 * s).min(cell.height() * 0.10);
     let font = header_reason_font(header_label_unit(layout, s), cell.height());
@@ -631,11 +631,23 @@ fn steam_connection_badge(p: &Painter, layout: &TopBarLayout, text: &str)
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('…');
     let galley = p.layout_job(job);
-    let size = vec2((galley.size().x + 2.0 * horizontal).min(cell.width() - 2.0 * horizontal),
-        (galley.size().y + 2.0 * vertical).min(cell.height() - 2.0 * vertical));
+    // A normal-height lane can fit a readable 24pt pill even if the measured
+    // one-line label is shorter. Keep that floor independent of adjacent slots.
+    let floor = if cell.height() >= 40.0 { 24.0 } else { 0.0 };
+    let width = (galley.size().x + 2.0 * horizontal).min(cell.width() - 2.0 * horizontal);
+    let width = if cell.width() >= 32.0 { width.max(32.0) } else { width };
+    let size = vec2(width, (galley.size().y + 2.0 * vertical).max(floor).min(cell.height() - 2.0 * vertical));
     if size.x <= 0.0 || size.y <= 0.0 { return None; }
     let r = Rect::from_center_size(cell.center(), size);
     Some((r,galley))
+}
+
+fn header_connection_target(p: &Painter, layout: &TopBarLayout, text: &str, clip: Rect) -> Option<Rect> {
+    visible_header_target(layout.live?.reason?, layout.bar_rect, clip)?;
+    let (rect, _) = steam_connection_badge(p, layout, text)?;
+    // A crushed explanation is still readable/passive, not a small hotspot.
+    if rect.width() < 32.0 || rect.height() < 24.0 { return None; }
+    visible_header_target(rect, layout.bar_rect, clip)
 }
 
 fn paint_steam_connection_reason(p: &Painter, layout: &TopBarLayout, text: &str) -> Option<Rect> {
@@ -643,7 +655,8 @@ fn paint_steam_connection_reason(p: &Painter, layout: &TopBarLayout, text: &str)
     let p=p.with_clip_rect(r);
     // Only actual transport/radio/voice messages reserve a cell. Preserve
     // their existing warning treatment, never paint a healthy-state badge.
-    p.rect_filled(r,primitives::corner_radius(4.0*layout.status_unit),Color32::from_rgb(65,54,34));
+    let unit = layout.live.map_or(layout.status_unit, |live| live.nominal_unit);
+    p.rect_filled(r, primitives::corner_radius((4.0 * unit).min(r.height() * 0.5)), Color32::from_rgb(65,54,34));
     let at=r.center()-galley.size()*0.5;
     p.galley(at,galley,SpPalette::HIGH_EMPHASIS);
     Some(r)
@@ -1979,6 +1992,16 @@ impl DownloadLinkGate {
         self.shown = target;
     }
 
+    fn observe_primary(&mut self, worker: Option<CapsuleWorker>, contacts: &HeaderStatusGate,
+        primary: &HeaderPrimary) {
+        let action = HeaderStatusAction::Download;
+        if primary.mixed || !contacts.stable(action) || contacts.pointer != Some(action) {
+            self.pointer = None;
+        } else if primary.pressed.is_some() {
+            self.pointer = worker;
+        }
+    }
+
     fn accepts(&self, worker: CapsuleWorker, pointer_click: bool) -> bool {
         self.previous == Some(worker) && self.shown == Some(worker)
             && (!pointer_click || self.pointer == Some(worker))
@@ -2045,6 +2068,119 @@ struct HeaderStatusIdentity {
     bell: Option<(model::SteamId, u64)>,
 }
 
+#[derive(Clone, Copy)]
+struct HeaderTouchContact {
+    device: egui::TouchDeviceId,
+    id: egui::TouchId,
+    origin: Pos2,
+    at: Pos2,
+    since: f64,
+    projected: bool,
+}
+
+#[derive(Default)]
+struct HeaderPrimary {
+    pressed: Option<Pos2>,
+    released: Option<Pos2>,
+    at: Option<Pos2>,
+    down: bool,
+    mixed: bool,
+    touch: Option<HeaderTouchContact>,
+    direct_touch_release: bool,
+}
+
+fn header_primary(ui: &Ui, held_touch: Option<HeaderTouchContact>, mouse_owned: bool) -> HeaderPrimary {
+    use egui::{Event, PointerButton, TouchPhase};
+    let from_global = ui.ctx().layer_transform_from_global(ui.layer_id());
+    let local = |pos: Pos2| from_global.map_or(pos, |t| t * pos);
+    ui.input(|i| {
+        let reject = || HeaderPrimary { mixed: true, ..Default::default() };
+        if !i.raw.focused || i.viewport().focused == Some(false) || i.viewport().minimized == Some(true) {
+            return reject();
+        }
+        let mut mouse_press = None;
+        let mut mouse_release = None;
+        let mut gone = false;
+        let mut touch = held_touch;
+        let mut touch_press = None;
+        let mut touch_release = None;
+        let mut saw_touch = held_touch.is_some();
+        for event in &i.raw.events {
+            match *event {
+                Event::WindowFocused(false)
+                | Event::Key { key: egui::Key::Escape, pressed: true, .. } => return reject(),
+                Event::PointerGone => gone = true,
+                Event::PointerButton { button: PointerButton::Primary, pressed, pos, .. } => {
+                    if pressed {
+                        if mouse_release.is_some() || mouse_press.replace(pos).is_some() { return reject(); }
+                    } else if mouse_release.replace(pos).is_some() {
+                        return reject();
+                    }
+                }
+                Event::Touch { device_id, id, phase, pos, .. } => {
+                    saw_touch = true;
+                    if touch_release.is_some() { return reject(); }
+                    match phase {
+                        TouchPhase::Start if touch.is_none() && touch_press.is_none() && !mouse_owned => {
+                            touch_press = Some(pos);
+                            touch = Some(HeaderTouchContact {
+                                device: device_id, id, origin: pos, at: pos, since: i.time, projected: false,
+                            });
+                        }
+                        TouchPhase::Move | TouchPhase::End if touch.is_some_and(|active| {
+                            active.device == device_id && active.id == id
+                                && pos.distance_sq(active.origin) <= 36.0
+                                && (0.0..=0.6).contains(&(i.time - active.since))
+                        }) => {
+                            if phase == TouchPhase::End {
+                                touch_release = Some(pos);
+                            } else if let Some(active) = &mut touch {
+                                active.at = pos;
+                            }
+                        }
+                        _ => return reject(), // Cancel, extra finger, or changed/dragged contact.
+                    }
+                }
+                _ => {}
+            }
+        }
+        if saw_touch {
+            // Winit may mirror native touch as a primary mouse edge. Pair
+            // only identical edges; a separate mouse edge must not arm or
+            // release either a native contact or the Download worker.
+            if mouse_press.is_some() && mouse_press != touch_press
+                || mouse_release.is_some() && mouse_release != touch_release
+                || touch_press.is_some() && i.pointer.primary_down() && mouse_press.is_none()
+                || gone && touch_release.is_none()
+            {
+                return reject();
+            }
+            let Some(mut active) = touch else { return reject(); };
+            if touch_press.is_some() { active.projected = mouse_press.is_some(); }
+            if let Some(pos) = touch_release {
+                if active.projected != mouse_release.is_some() { return reject(); }
+                return HeaderPrimary {
+                    pressed: touch_press.map(local), released: Some(local(pos)), at: Some(local(pos)),
+                    direct_touch_release: !active.projected, ..Default::default()
+                };
+            }
+            return HeaderPrimary {
+                pressed: touch_press.map(local), at: Some(local(active.at)), down: true, touch: Some(active),
+                ..Default::default()
+            };
+        }
+        if gone && mouse_release.is_none() { return reject(); }
+        let pressed = mouse_press.or_else(|| {
+            i.pointer.primary_pressed().then(|| i.pointer.press_origin()).flatten()
+        });
+        HeaderPrimary {
+            pressed: pressed.map(local), released: mouse_release.map(local),
+            at: mouse_release.or_else(|| i.pointer.interact_pos()).map(local),
+            down: i.pointer.primary_down(), ..Default::default()
+        }
+    })
+}
+
 /// Header navigation uses the last frame's focus geometry. A press must not
 /// activate a reflowed cell, or survive a clip/cover, account or visit change.
 #[derive(Clone, Default)]
@@ -2054,6 +2190,8 @@ struct HeaderStatusGate {
     previous: HeaderStatusRects,
     shown: HeaderStatusRects,
     pointer: Option<HeaderStatusAction>,
+    touch: Option<HeaderTouchContact>,
+    direct_touch_release: Option<Pos2>,
     identity: HeaderStatusIdentity,
 }
 
@@ -2132,6 +2270,42 @@ impl HeaderStatusGate {
         (connection_changed, voice_changed)
     }
 
+    fn primary_for_frame(&self, ui: &Ui) -> HeaderPrimary {
+        if ui.ctx().current_pass_index() != 0 {
+            return HeaderPrimary { mixed: true, ..Default::default() };
+        }
+        let frame = ui.ctx().cumulative_frame_nr();
+        let consecutive = self.frame.is_some_and(|old| old.saturating_add(1) == frame);
+        let held = if consecutive { self.touch } else { None };
+        header_primary(ui, held, consecutive && held.is_none() && self.pointer.is_some())
+    }
+
+    fn observe_primary(&mut self, ui: &Ui, primary: &HeaderPrimary) {
+        self.direct_touch_release = None;
+        if primary.mixed || ui.ctx().will_discard() {
+            self.pointer = None;
+        }
+        if primary.touch.is_some() || primary.direct_touch_release {
+            // Pure touch does not create an egui pointer. Still bind its down
+            // to the same enabled widget and layer on the preceding pass.
+            if let (Some(action), Some(pos)) = (self.pointer, primary.pressed) {
+                let visible = self.visible(action);
+                let same = ui.ctx().viewport(|v| v.prev_pass.widgets.get(action.id())
+                    .is_some_and(|w| w.enabled && w.layer_id == ui.layer_id()
+                        && Some(w.interact_rect) == visible && w.interact_rect.contains(pos)));
+                if !same || !header_touch_layer(ui, pos) { self.pointer = None; }
+            }
+        }
+        if primary.direct_touch_release && ui.ctx().current_pass_index() == 0 {
+            self.direct_touch_release = primary.released.filter(|&pos| header_touch_layer(ui, pos));
+        }
+        self.touch = primary.touch.filter(|_| self.pointer.is_some());
+    }
+
+    fn direct_touch_click(&self, action: HeaderStatusAction) -> bool {
+        self.direct_touch_release.is_some() && self.accepts(action, true, self.direct_touch_release)
+    }
+
     fn visible(&self, action: HeaderStatusAction) -> Option<Rect> {
         self.shown[action as usize]
     }
@@ -2169,6 +2343,13 @@ fn retire_header_status_confirm(focus: &mut super::super::focus::Focus, contacts
     }
 }
 
+fn header_touch_layer(ui: &Ui, pos: Pos2) -> bool {
+    let ctx = ui.ctx();
+    let global = ctx.layer_transform_from_global(ui.layer_id()).map_or(pos, |t| t.inverse() * pos);
+    ctx.layer_id_at(global).is_none_or(|layer| layer == ui.layer_id())
+        && ui.is_enabled() && ui.is_visible()
+}
+
 /// Egui may report a release on a surviving widget ID after reflow or target
 /// replacement. Rejection also undoes the click's focus assignment.
 fn header_status_hit(
@@ -2178,7 +2359,16 @@ fn header_status_hit(
     let id = action.id();
     let prior = (focus.current, focus.by_pointer);
     let mut hit = focus.item(ui, id, rect, clip, Place::Bar);
-    let accepted = contacts.activates(action, &hit, pointer_at);
+    let mut accepted = contacts.activates(action, &hit, pointer_at);
+    if !hit.activated && contacts.direct_touch_click(action)
+        && hit.response.as_ref().is_some_and(egui::Response::enabled)
+    {
+        focus.current = Some(id);
+        focus.by_pointer = false;
+        hit.focused = true;
+        super::super::nav_sound::play_generic_focus_confirm(ui.ctx());
+        accepted = true;
+    }
     if hit.activated && !accepted && hit.response.as_ref().is_some_and(|r| r.clicked()) {
         (focus.current, focus.by_pointer) = prior;
         hit.focused = prior.0 == Some(id);
@@ -2346,12 +2536,8 @@ fn paint_header_battery_mark(p: &Painter, layout: &TopBarLayout, battery: Header
     {
         return; // already painted by the unchanged measured battery painter
     }
-    let s = layout.status_unit;
-    let icon = if layout.live.is_some_and(|live| live.battery_text) {
-        Rect::from_min_size(cell.min, vec2((30.0 * s).min(cell.width() * 0.52), cell.height()))
-    } else {
-        cell
-    };
+    let s = layout.live.map_or(layout.status_unit, |live| live.nominal_unit);
+    let icon = header_battery_icon_cell(layout, cell, s);
     let Some(u) = primitives::fit_chrome_unit(icon, s, vec2(28.0, 16.5)) else { return; };
     let p = p.with_clip_rect(icon);
     let c = icon.center() - vec2(1.40 * u, 0.0);
@@ -2442,11 +2628,22 @@ fn header_wifi_reading(wifi: HeaderWifi) -> String {
     format!("{} · {reason}", t!("Wi-Fi"))
 }
 
-fn expose_passive_header_status(ui: &Ui, cell: Rect, key: &'static str, label: &str) -> Option<egui::Response> {
+fn header_bluetooth_reading(bluetooth: HeaderBluetooth) -> Option<String> {
+    let state = match bluetooth {
+        HeaderBluetooth::Powered => t!("On"),
+        HeaderBluetooth::Connected => t!("Connected"),
+        HeaderBluetooth::Hidden => return None,
+    };
+    Some(format!("{} · {state}", t!("Bluetooth")))
+}
+
+fn expose_passive_header_status(ui: &Ui, bar: Rect, cell: Rect, key: &'static str, label: &str) -> Option<egui::Response> {
     if !ui.is_enabled() || !ui.is_visible() || label.is_empty() {
         return None;
     }
-    let rect = header_clipped_cell(cell, ui.clip_rect()).filter(|r| r.is_positive())?;
+    let pixel = ui.ctx().pixels_per_point().recip();
+    let rect = header_clipped_cell(cell, bar.intersect(ui.clip_rect()))
+        .filter(|rect| rect.width() >= pixel && rect.height() >= pixel)?;
     let response = ui.interact(rect, Id::unique(key), Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
     Some(response.on_hover_text(label))
@@ -2566,16 +2763,16 @@ fn header_activity_allows_rate_detail(ink: HeaderActivityInk, pointer: Option<Po
     }))
 }
 
-fn expose_header_activity(ui: &Ui, ink: HeaderActivityInk, cloud: HeaderCloud)
+fn expose_header_activity(ui: &Ui, bar: Rect, ink: HeaderActivityInk, cloud: HeaderCloud)
     -> [Option<egui::Response>; 2]
 {
     [
         ink.cloud.zip(cloud.label()).and_then(|(rect, label)| {
-            expose_passive_header_status(ui, rect, "bp-header-cloud-sync", &label)
+            expose_passive_header_status(ui, bar, rect, "bp-header-cloud-sync", &label)
         }),
         ink.recording_save.and_then(|rect| {
             expose_passive_header_status(
-                ui, rect, "bp-header-recording-save", t!("Saving recording clip…"),
+                ui, bar, rect, "bp-header-recording-save", t!("Saving recording clip…"),
             )
         }),
     ]
@@ -2945,29 +3142,22 @@ fn draw_top_bar_with_clock(
             && active_overlay_kind(bp,ui,&route_page)==SteamOverlayKind::None
             && steam_status.settings_link(signed_in)
             && shell_label.as_deref()==Some(steam_status.label())
-            && layout.live.and_then(|cells|cells.reason).and_then(visible).is_some()
-            && let Some((rect,_))=steam_connection_badge(ui.painter(),&layout,steam_status.label())
-            // At extreme compression this is a passive explanation, not a
-            // tiny ellipsis hotspot; the ordinary Wi-Fi/Settings path remains.
-            && rect.width()>=32.0 && rect.height()>=24.0
         {
-            // The actual painted pill, not the allocated text lane, owns the action.
-            targets[Status::Connection as usize]=visible(rect);
+            // Only the actual painted pill owns the action. The destination and
+            // current authenticated connection still have to agree at activation.
+            targets[Status::Connection as usize] =
+                header_connection_target(ui.painter(), &layout, steam_status.label(), clip);
         }
     }
     let gate_id = top_download_id().with("same-worker");
     let mut gate = ui.ctx().data(|data| data.get_temp::<DownloadLinkGate>(gate_id)).unwrap_or_default();
-    let (primary_down, pressed_at, pointer_at) = ui.input(|i| (
-        i.pointer.primary_down(),
-        i.pointer.primary_pressed().then(|| i.events.iter().rev().find_map(|event| match event {
-            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
-            _ => None,
-        })).flatten(),
-        i.pointer.interact_pos(),
-    ));
     let visit = bp.page_focus_epoch;
     let contacts_id = Id::unique("bp-header-status-contacts").with(ui.ctx().viewport_id());
     let mut contacts = ui.ctx().data(|data| data.get_temp::<HeaderStatusGate>(contacts_id)).unwrap_or_default();
+    let frame = ui.ctx().cumulative_frame_nr();
+    let primary = contacts.primary_for_frame(ui);
+    // Hit testing must use the actual up, not a later move/hover in this batch.
+    let pointer_at = primary.released;
     let connection_id = Status::Connection.id();
     let connection_transport = f.app.state.launch_epoch;
     let avatar_replaced = contacts.identity.avatar != avatar_target || contacts.scope.is_some_and(|(_, old_owner, old_epoch)|
@@ -2976,14 +3166,19 @@ fn draw_top_bar_with_clock(
     let bell_replaced = contacts.identity.bell != bell_scope;
     let connection_key=targets[Status::Connection as usize].map(|_|(steam_status,f.app.qam_identity_epochs().0));
     let (connection_changed, voice_changed) = contacts.show_with_identity(
-        ui.ctx().cumulative_frame_nr(), (visit, owner, connection_transport), targets, pressed_at,
+        frame, (visit, owner, connection_transport), targets, primary.pressed,
         HeaderStatusIdentity {
             avatar: avatar_target, connection: connection_key, voice: voice_key,
             download: link.map(|(_, worker, _)| worker),
             bell: bell_scope,
         },
     );
+    contacts.observe_primary(ui, &primary);
     retire_header_status_confirm(&mut bp.focus, &contacts);
+    if contacts.pointer.is_some_and(|action| contacts.direct_touch_click(action)) {
+        // True native touch is the sole confirm in its release frame.
+        let _ = bp.focus.take_press();
+    }
     if bp.focus.current == Some(top_bell_id()) && (bell_replaced || bell_scope.is_none()) {
         bp.focus.current = None;
         ui.memory_mut(|m| m.surrender_focus(top_bell_id()));
@@ -3066,10 +3261,8 @@ fn draw_top_bar_with_clock(
         }
 
         let link = link.filter(|_| register_right);
-        gate.show(ui.ctx().cumulative_frame_nr(), link.map(|(_, worker, _)| worker));
-        if let Some(pos) = pressed_at {
-            gate.pointer = link.filter(|(rect, _, _)| rect.contains(pos)).map(|(_, worker, _)| worker);
-        }
+        gate.show(frame, link.map(|(_, worker, _)| worker));
+        gate.observe_primary(link.map(|(_, worker, _)| worker), &contacts, &primary);
         if let Some((dl_rect, worker, phase)) = link {
             // A replacement app (including a new job of the same app) must
             // not inherit either old controller focus or a held touch.
@@ -3079,9 +3272,10 @@ fn draw_top_bar_with_clock(
             let dl_hit = header_status_hit(&mut bp.focus, ui, Status::Download, dl_rect, clip, &contacts, pointer_at);
             dl_focused = dl_hit.focused;
             if dl_hit.focused { bp.focus.hide_ring(); }
-            let pointer_click = dl_hit.response.as_ref().is_some_and(|r| r.clicked());
+            let pointer_click = contacts.direct_touch_click(Status::Download)
+                || dl_hit.response.as_ref().is_some_and(|r| r.clicked());
             let stable = contacts.stable(Status::Download) && gate.accepts(worker, false);
-            let pointer_inside = pointer_at.is_some_and(|p| dl_rect.contains(p));
+            let pointer_inside = primary.at.is_some_and(|p| dl_rect.contains(p));
             let rate = if stable && f.app.state.online() {
                 dl_summary.filter(|capsule| capsule.worker == worker)
                     .and_then(|capsule| capsule.current_network_rate(f.app.state.steam_id,
@@ -3093,7 +3287,7 @@ fn draw_top_bar_with_clock(
                 ui.ctx().request_repaint_after((*remaining).max(std::time::Duration::from_millis(1)));
             }
             let detail = capsule_rate_detail(phase, rate.as_ref().map(|(text, _)| text.as_str()));
-            let contact = stable && primary_down && pointer_inside
+            let contact = stable && primary.down && pointer_inside
                 && gate.pointer == Some(worker) && contacts.pointer == Some(Status::Download);
             let focused_or_contact = stable && (dl_hit.focused || contact);
             if let Some(response) = &dl_hit.response {
@@ -3183,14 +3377,14 @@ fn draw_top_bar_with_clock(
     if !interactive {
         gate.show(ui.ctx().cumulative_frame_nr(), None);
     }
-    if !primary_down { gate.pointer = None; }
+    if !primary.down { gate.pointer = None; }
     ui.ctx().data_mut(|data| data.insert_temp(gate_id, gate));
     let status_focus = if register_right {
         draw_home_status_links(bp, ui, &contacts, clip, pointer_at, f.now, header_wifi, battery)
     } else {
         None
     };
-    if !primary_down { contacts.pointer = None; }
+    if !primary.down { contacts.pointer = None; }
 
     // Focus activation can open QAM or navigate in this frame. Re-resolve the live
     // `<Header>` group before painting the backdrop and left slot.
@@ -3435,21 +3629,23 @@ fn draw_top_bar_with_clock(
         let _ = paint_capsule_rate_detail(ui.ctx(), screen, anchor, paint_layout.bar_rect, chrome_s, &detail);
     }
     if !suppressed && ui.is_enabled() && paint_layout.live.is_some() {
-        let _ = expose_header_activity(ui, activity_ink, cloud);
+        let _ = expose_header_activity(ui, paint_layout.bar_rect, activity_ink, cloud);
         let download_label = dl_summary.filter(|d| d.focus_target().is_none())
             .map(|d| capsule_status(d.phase));
+        let bluetooth_label = header_bluetooth_reading(bluetooth);
         let wifi_label = (!home_wifi_linked).then(|| header_wifi_reading(header_wifi));
         let battery_label = (!home_battery_linked).then(|| header_battery_reading(battery)).flatten();
         for (cell, key, label) in [
             (paint_layout.recording_rect, "bp-header-recording-state", recording_header_label(recording)),
             (paint_layout.download_rect, "bp-header-download-state", download_label),
+            (paint_layout.bt_rect, "bp-header-bluetooth-state", bluetooth_label.as_deref()),
             (Some(paint_layout.wifi_rect), "bp-header-wifi-state", wifi_label.as_deref()),
             (paint_layout.battery_rect, "bp-header-battery-state", battery_label.as_deref()),
         ] {
             if let Some((rect, label)) = cell.zip(label) {
                 // Static status label only; no new button, focus item, speech
                 // priority or action. Existing Home/download links keep ownership.
-                let _ = expose_passive_header_status(ui, rect, key, label);
+                let _ = expose_passive_header_status(ui, paint_layout.bar_rect, rect, key, label);
             }
         }
     }
@@ -5060,7 +5256,7 @@ mod tests {
                     paint_top_bar_with_radio_and_full(&p, &layout, &status, Some(PageChrome::Home),
                         None, HeaderWifi::Connected(Some(4)), false);
                     let ink = paint_header_activity_badges(&p, &layout, cloud, saving, 1.0, true, false);
-                    let [cloud_label, save_label] = expose_header_activity(ui, ink, cloud);
+                    let [cloud_label, save_label] = expose_header_activity(ui, bar, ink, cloud);
                     let anchor = visible_header_target(dl, bar, bar.intersect(clip)).unwrap();
                     let show_rate = header_activity_allows_rate_detail(
                         ink, ui.input(|i| i.pointer.hover_pos()), true, contact,
@@ -8220,7 +8416,7 @@ mod tests {
                         let battery = HeaderBatteryDisplay { kind, percent, external, critical: false, charge_limit: None, power_source: Some(external) };
                         paint_header_battery_mark(ui.painter(), &layout, battery);
                         let icon = if text_on {
-                            Rect::from_min_size(cell.min, vec2((30.0 * layout.status_unit).min(0.52 * cell.width()), cell.height()))
+                            header_battery_icon_cell(&layout, cell, layout.live.unwrap().nominal_unit)
                         } else { cell };
                         bounds = Some((icon, layout.bell_rect));
                     });
@@ -9082,6 +9278,267 @@ mod tests {
         }
     }
 
+
+    fn m29yz_badge_layout(screen: Rect, scale: f32, factor: f32, page: PageChrome) -> TopBarLayout {
+        let left = if page == PageChrome::Home { Re5Left::Icon } else { Re5Left::Title };
+        re5_header_layout_with_text(screen, scale, left, Re5Indicators {
+            controller: true, download: true, settings: true, support: true, bell: true,
+            chat: true, recording: true, party: true, bluetooth: true, battery: true,
+            avatar: true,
+        }, true, Some(200.0 * scale), Re5Activity {
+            cloud_sync: true, recording_save: true, clock_ink_width: Some(105.0 * scale * factor),
+        }, Re5TextSizing { factor, battery_ink_width: Some(33.0 * scale * factor),
+            download_ink_width: Some(34.0 * scale * factor) })
+    }
+
+    #[test]
+    fn m29yz_header_badge_touch_and_same_batch_move_hits() {
+        use HeaderStatusAction as A;
+        use egui::{Event, PointerButton, TouchPhase};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let edge = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let touch = |id, pos, phase| Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos, force: None,
+        };
+        let worker = CapsuleWorker { owner: 7, app: 42, job: 10 };
+        let stale_worker = CapsuleWorker { job: 11, ..worker };
+        let mut time = 0.0;
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English, i18n::Lang::French] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0, 1.25, 1.42, 1.5] {
+                    for factor in [1.0, 1.5] {
+                        for page in [PageChrome::Home, PageChrome::Library, PageChrome::Detail] {
+                            let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+                            let layout = m29yz_badge_layout(screen, scale, factor, page);
+                            let bar = layout.bar_rect;
+                            let mut contacts = HeaderStatusGate::default();
+                            let mut download = DownloadLinkGate::default();
+                            let mut focus = super::super::super::focus::Focus::default();
+                            let mut paint = sample_top_state();
+                            paint.bluetooth = HeaderBluetooth::Connected;
+                            let mut frame = |events, active_worker| {
+                                time += 0.017;
+                                let mut result = Vec::new();
+                                let mut raw = egui::RawInput {
+                                    screen_rect: Some(screen), events, time: Some(time), ..Default::default()
+                                };
+                                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                                let mut out = ctx.run_ui(raw, |ui| {
+                                    let clip = ui.clip_rect().intersect(bar);
+                                    let mut cells = [None; A::ALL.len()];
+                                    cells[A::Download as usize] = layout.download_rect
+                                        .and_then(|rect| visible_header_target(rect, bar, clip));
+                                    for (link, rect) in home_status_links(&layout, page == PageChrome::Home) {
+                                        cells[link.action() as usize] = visible_header_target(rect, bar, clip);
+                                    }
+                                    paint_top_bar_with_radio_and_full(ui.painter(), &layout, &paint, Some(page),
+                                        None, HeaderWifi::Disconnected, false);
+                                    let _ = paint_header_activity_badges(ui.painter(), &layout,
+                                        HeaderCloud::Syncing, true, 0.0, false, false);
+                                    focus.begin(ui, None, false);
+                                    let nr = ui.ctx().cumulative_frame_nr();
+                                    let primary = contacts.primary_for_frame(ui);
+                                    contacts.show_with_identity(nr, (1, 7, 10), cells, primary.pressed,
+                                        HeaderStatusIdentity { download: Some(active_worker), ..Default::default() });
+                                    contacts.observe_primary(ui, &primary);
+                                    download.show(nr, Some(active_worker));
+                                    download.observe_primary(Some(active_worker), &contacts, &primary);
+                                    for action in [A::Download, A::Wifi, A::Battery] {
+                                        let Some(rect) = contacts.visible(action) else { continue; };
+                                        let hit = header_status_hit(&mut focus, ui, action, rect, clip,
+                                            &contacts, primary.released);
+                                        let pointer = contacts.direct_touch_click(action)
+                                            || hit.response.as_ref().is_some_and(|r| r.clicked());
+                                        if hit.activated && (action != A::Download || download.accepts(active_worker, pointer)) {
+                                            result.push(action.id());
+                                        }
+                                    }
+                                    if !primary.down { contacts.pointer = None; download.pointer = None; }
+                                });
+                                textures.finish(&mut out);
+                                result
+                            };
+                            let dl = layout.download_rect.unwrap();
+                            assert!(frame(vec![], worker).is_empty());
+                            for (action, rect) in [(A::Download, dl), (A::Wifi, layout.wifi_rect),
+                                (A::Battery, layout.battery_rect.unwrap())] {
+                                let target = rect.center();
+                                let allowed = action == A::Download || page == PageChrome::Home;
+                                assert!(frame(vec![touch(1, target, TouchPhase::Start)], worker).is_empty());
+                                let ended = frame(vec![touch(1, target, TouchPhase::End),
+                                    Event::PointerMoved(pos2(rect.right() + 1.0, target.y))], worker);
+                                assert_eq!(ended, if allowed { vec![action.id()] } else { Vec::new() });
+
+                                // A 2pt cross-boundary release can still look like
+                                // a click to egui. A trailing move cannot redeem it.
+                                let inside = pos2(rect.right() - 1.0, target.y);
+                                let outside = pos2(rect.right() + 1.0, target.y);
+                                assert!(frame(vec![Event::PointerMoved(inside), edge(inside, true)], worker).is_empty());
+                                let ended = frame(vec![edge(inside, false), Event::PointerMoved(outside)], worker);
+                                assert_eq!(ended, if allowed { vec![action.id()] } else { Vec::new() });
+                                assert!(frame(vec![Event::PointerMoved(inside), edge(inside, true)], worker).is_empty());
+                                assert!(frame(vec![edge(outside, false), Event::PointerMoved(inside)], worker).is_empty());
+                            }
+                            let target = dl.center();
+                            let other = layout.wifi_rect.center();
+                            assert!(frame(vec![touch(2, target, TouchPhase::Start), edge(other, true)], worker).is_empty());
+                            assert!(frame(vec![touch(2, target, TouchPhase::End), edge(other, false)], worker).is_empty());
+                            assert!(frame(vec![touch(3, target, TouchPhase::Start)], worker).is_empty());
+                            assert!(frame(vec![touch(3, target, TouchPhase::Cancel)], worker).is_empty());
+                            assert!(frame(vec![touch(3, target, TouchPhase::End)], worker).is_empty());
+                            assert!(frame(vec![touch(4, target, TouchPhase::Start)], worker).is_empty());
+                            assert!(frame(vec![touch(4, target, TouchPhase::End)], stale_worker).is_empty());
+                            assert!(frame(vec![touch(5, target, TouchPhase::Start), edge(target, true)], stale_worker).is_empty());
+                            assert_eq!(frame(vec![touch(5, target, TouchPhase::End), edge(target, false), Event::PointerGone],
+                                stale_worker), vec![A::Download.id()]);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn m29yz_header_bluetooth_and_subpixel_passive_disclosures() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English, i18n::Lang::French] {
+            crate::builtin::with_language(lang, || {
+                let powered = header_bluetooth_reading(HeaderBluetooth::Powered).unwrap();
+                let connected = header_bluetooth_reading(HeaderBluetooth::Connected).unwrap();
+                assert_eq!(powered, format!("{} · {}", t!("Bluetooth"), t!("On")));
+                assert_eq!(connected, format!("{} · {}", t!("Bluetooth"), t!("Connected")));
+                assert_ne!(powered, connected);
+                assert_eq!(header_bluetooth_reading(HeaderBluetooth::Hidden), None);
+                for scale in [1.0, 1.25, 1.42, 1.5] {
+                    for factor in [1.0, 1.5] {
+                        for page in [PageChrome::Home, PageChrome::Library, PageChrome::Detail] {
+                            let layout = m29yz_badge_layout(screen, scale, factor, page);
+                            let bar = layout.bar_rect;
+                            let bt = layout.bt_rect.unwrap();
+                            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                            let mut out = ctx.run_ui(raw, |ui| {
+                                let item = expose_passive_header_status(ui, bar, bt, "m29yz-bt-on", &powered).unwrap();
+                                assert_eq!(item.interact_rect, bt);
+                                assert!(!item.sense.senses_click());
+                                let item = expose_passive_header_status(ui, bar, bt, "m29yz-bt-connected", &connected).unwrap();
+                                assert!(!item.sense.senses_click());
+                                let wifi = layout.wifi_rect;
+                                let battery = layout.battery_rect.unwrap();
+                                let pixel = ui.ctx().pixels_per_point().recip();
+                                for (cell, label) in [(bt, connected.as_str()), (wifi, "Wi-Fi"), (battery, "Battery")] {
+                                    for clip in [
+                                        Rect::from_min_max(cell.min, pos2(cell.left() + 0.2 * pixel, cell.bottom())),
+                                        Rect::from_min_max(cell.min, pos2(cell.right(), cell.top() + 0.2 * pixel)),
+                                    ] {
+                                        let original = ui.clip_rect();
+                                        ui.set_clip_rect(clip);
+                                        assert!(expose_passive_header_status(ui, bar, cell, "m29yz-sliver", label).is_none());
+                                        ui.set_clip_rect(original);
+                                    }
+                                    let subpixel_bar = Rect::from_min_max(cell.min, pos2(cell.left() + 0.2 * pixel, cell.bottom()));
+                                    assert!(expose_passive_header_status(ui, subpixel_bar, cell, "m29yz-outside-bar", label).is_none());
+                                }
+                            });
+                            textures.finish(&mut out);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn m29yz_concurrent_badges_keep_consistent_scale_and_offline_link_height() {
+        let ctx = egui::Context::default();
+        install_chrome_footer_test_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut compressed = 0;
+        let mut links = 0;
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English, i18n::Lang::French] {
+            crate::builtin::with_language(lang, || {
+                let reason = SteamConnectionStatus::GoOnlineFailed.label();
+                for width in [600.0, 800.0, 960.0, 1280.0, 1353.5] {
+                    for scale in [1.0, 1.25, 1.42, 1.5] {
+                        for factor in [1.0, 1.5] {
+                            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 700.0));
+                            let layout = m29yz_badge_layout(screen, scale, factor, PageChrome::Home);
+                            let live = layout.live.unwrap();
+                            let reason_cell = live.reason.unwrap();
+                            let cells = [layout.download_rect.unwrap(), layout.bt_rect.unwrap(), layout.wifi_rect,
+                                layout.battery_rect.unwrap(), live.cloud_sync.unwrap(), live.recording_save.unwrap(), reason_cell];
+                            for (i, &cell) in cells.iter().enumerate() {
+                                assert!(cell.is_positive() && layout.bar_rect.contains_rect(cell));
+                                assert!(cells[i + 1..].iter().all(|&other| !cell.intersect(other).is_positive()));
+                            }
+                            compressed += usize::from(layout.status_unit < 0.95 * live.nominal_unit);
+                            let mut state = sample_top_state();
+                            state.download_summary = Some(HeaderDownload::Task { phase: CapsulePhase::Network,
+                                progress: Some((0.42, "42%")) });
+                            state.bluetooth = HeaderBluetooth::Connected;
+                            let mut paint = |layout: TopBarLayout, charging| {
+                                state.battery_percent = Some(if charging { 90 } else { 8 });
+                                state.battery_charging = charging;
+                                let battery = HeaderBatteryDisplay {
+                                    kind: if charging { HeaderBatteryKind::Charging } else { HeaderBatteryKind::Low },
+                                    percent: state.battery_percent, external: charging, critical: !charging,
+                                    charge_limit: None, power_source: Some(charging),
+                                };
+                                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                                    let p = ui.painter();
+                                    paint_top_bar_with_radio_and_full(p, &layout, &state, Some(PageChrome::Home),
+                                        None, HeaderWifi::Connected(Some(4)), false);
+                                    paint_header_battery_mark(p, &layout, battery);
+                                    let ink = paint_header_activity_badges(p, &layout, HeaderCloud::Syncing,
+                                        true, 0.0, false, false);
+                                    assert_eq!((ink.cloud, ink.recording_save), (live.cloud_sync, live.recording_save));
+                                    let pill = paint_steam_connection_reason(p, &layout, reason).unwrap();
+                                    assert!(reason_cell.contains_rect(pill));
+                                    let link = header_connection_target(p, &layout, reason, screen);
+                                    if layout.bar_rect.height() >= 40.0 && reason_cell.width() >= 32.1 {
+                                        assert!(pill.height() >= 24.0 && link == Some(pill));
+                                        links += 1;
+                                    } else if reason_cell.width() < 32.0 {
+                                        assert!(link.is_none());
+                                    }
+                                    let mut clipped = layout;
+                                    clipped.live.as_mut().unwrap().reason = Some(Rect::from_min_size(reason_cell.min,
+                                        vec2(31.0_f32.min(reason_cell.width()), reason_cell.height())));
+                                    assert!(header_connection_target(p, &clipped, reason, screen).is_none());
+                                });
+                                textures.with_frame(&mut out, |frame, output| {
+                                    assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                                    cells.map(|cell| {
+                                        let actual: Vec<_> = output.shapes.iter().filter_map(|shape| {
+                                            let ink = shape.shape.visual_bounding_rect().intersect(shape.clip_rect);
+                                            (cell.contains_rect(shape.clip_rect) && ink.is_positive()).then_some(ink)
+                                        }).collect();
+                                        assert!(!actual.is_empty());
+                                        assert!(actual.iter().all(|r| cell.contains_rect(*r)));
+                                        actual
+                                    })
+                                })
+                            };
+                            for charging in [false, true] {
+                                let mut wifi_only = layout;
+                                wifi_only.status_unit *= 0.55;
+                                assert_eq!(paint(layout, charging), paint(wifi_only, charging),
+                                    "only Wi-Fi-derived scale changed; width {width}, scale {scale}, text {factor}");
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        assert!(compressed > 0 && links > 0);
+    }
+
+
     #[test]
     fn w42_connection_reason_pill_stays_in_its_own_cell_at_native_ui_scales() {
         let ctx=egui::Context::default();
@@ -9661,18 +10118,18 @@ mod tests {
                     Re5Activity::default(), Re5TextSizing { factor: 1.5, battery_ink_width: Some(65.0), download_ink_width: None },
                 );
                 let cell = layout.battery_rect.unwrap();
-                let icon = Rect::from_min_size(cell.min, vec2((30.0 * layout.status_unit).min(0.52 * cell.width()), cell.height()));
+                let icon = header_battery_icon_cell(&layout, cell, layout.live.unwrap().nominal_unit);
                 icon_rect = icon;
                 let battery = HeaderBatteryDisplay { kind, percent, external, critical, charge_limit: None, power_source: Some(external) };
                 paint_header_battery_mark(ui.painter(), &layout, battery);
                 let wifi_label = header_wifi_reading(HeaderWifi::Disconnected);
                 assert!(wifi_label.contains(t!("Wi-Fi")) && wifi_label.contains(t!("Disconnected")));
-                let wifi_resp = expose_passive_header_status(ui, layout.wifi_rect, "bp-header-wifi-state", &wifi_label)
+                let wifi_resp = expose_passive_header_status(ui, layout.bar_rect, layout.wifi_rect, "bp-header-wifi-state", &wifi_label)
                     .expect("non-Home Wi-Fi exposes passive status disclosure");
                 assert_eq!(wifi_resp.rect, layout.wifi_rect);
                 assert_eq!(wifi_resp.sense, Sense::hover());
                 let bat_label = header_battery_reading(battery).unwrap();
-                let bat_resp = expose_passive_header_status(ui, cell, "bp-header-battery-state", &bat_label)
+                let bat_resp = expose_passive_header_status(ui, layout.bar_rect, cell, "bp-header-battery-state", &bat_label)
                     .expect("non-Home Battery exposes passive status disclosure");
                 assert_eq!(bat_resp.rect, cell);
                 assert_eq!(bat_resp.sense, Sense::hover());

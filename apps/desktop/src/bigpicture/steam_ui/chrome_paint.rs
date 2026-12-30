@@ -596,6 +596,15 @@ struct Re5TextSizing {
     download_ink_width: Option<f32>,
 }
 
+fn header_battery_icon_cell(layout: &TopBarLayout, cell: Rect, unit: f32) -> Rect {
+    if layout.live.is_some_and(|live| live.battery_text) {
+        let width = (30.0 * unit).min(cell.width() * 0.52);
+        Rect::from_min_size(cell.min, vec2(width, cell.height()))
+    } else {
+        cell
+    }
+}
+
 fn header_label_unit(layout: &TopBarLayout, legacy_unit: f32) -> f32 {
     layout.live.filter(|live| live.text_factor > 1.0)
         .map_or(legacy_unit, |live| live.nominal_unit * live.text_factor)
@@ -1410,7 +1419,11 @@ fn paint_top_bar_with_radio_and_full(
     if let (Some(dl_rect), Some(progress)) = (layout.download_rect, state.download_summary)
         && dl_rect.is_positive()
     {
-        paint_download_capsule_with_text(&p.with_clip_rect(dl_rect), dl_rect, progress, state.download_focused, s, text_unit);
+        let badge_unit = primitives::fit_chrome_unit(dl_rect, native_unit, vec2(36.0, 16.0));
+        if let Some(unit) = badge_unit {
+            paint_download_capsule_with_text(&p.with_clip_rect(dl_rect), dl_rect, progress,
+                state.download_focused, unit, header_label_unit(layout, native_unit));
+        }
     }
 
     // 4. Native layout reserves the current account's inbox entry even at
@@ -1455,15 +1468,14 @@ fn paint_top_bar_with_radio_and_full(
     {
         let p = p.with_clip_rect(bat_rect);
         if layout.live.is_some_and(|c| c.battery_text) {
-            let icon_w = (30.0 * s).min(bat_rect.width() * 0.52);
-            let icon = Rect::from_min_size(bat_rect.min, vec2(icon_w, bat_rect.height()));
-            paint_battery_indicator_observed(&p.with_clip_rect(icon), icon, pct, state.battery_charging, battery_full, s);
+            let icon = header_battery_icon_cell(layout, bat_rect, native_unit);
+            paint_battery_indicator_observed(&p.with_clip_rect(icon), icon, pct, state.battery_charging, battery_full, native_unit);
             let inner = Rect::from_min_max(pos2(icon.right(), bat_rect.top()), bat_rect.max);
             let text = format!("{pct}%");
-            paint_complete_header_text(&p, inner, &text, w::font_medium(14.0 * text_unit),
+            paint_complete_header_text(&p, inner, &text, w::font_medium(14.0 * header_label_unit(layout, native_unit)),
                 SpPalette::HIGH_EMPHASIS, false);
         } else {
-            paint_battery_indicator_observed(&p, bat_rect, pct, state.battery_charging, battery_full, s);
+            paint_battery_indicator_observed(&p, bat_rect, pct, state.battery_charging, battery_full, native_unit);
         }
     }
 
@@ -1830,15 +1842,15 @@ fn paint_header_activity_badges(p: &Painter, layout: &TopBarLayout, cloud:Header
     let ink = SpPalette::HIGH_EMPHASIS.gamma_multiply(factor);
     let cloud_rect = cell(cells.cloud_sync).filter(|&rect| match cloud {
         HeaderCloud::Syncing => paint_complete_header_text(
-            p, rect, icons::REFRESH, w::font(16.0 * layout.status_unit), ink, false,
+            p, rect, icons::REFRESH, w::font(16.0 * cells.nominal_unit), ink, false,
         ),
         HeaderCloud::Conflict | HeaderCloud::Failed =>
-            paint_cloud_warning(p, rect, layout.status_unit, cloud, high_contrast),
+            paint_cloud_warning(p, rect, cells.nominal_unit, cloud, high_contrast),
         HeaderCloud::Hidden => false,
     });
     let save_rect = cell(cells.recording_save).filter(|&rect| recording_save &&
         paint_complete_header_text(
-            p, rect, icons::CLOCK, w::font(16.0 * layout.status_unit), ink, false,
+            p, rect, icons::CLOCK, w::font(16.0 * cells.nominal_unit), ink, false,
         )
     );
     HeaderActivityInk {
