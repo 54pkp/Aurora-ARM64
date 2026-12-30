@@ -4046,6 +4046,154 @@ fn w52_qam_soundtrack_detail_back_is_exact_and_falls_to_browse_on_stale_readback
 }
 
 #[test]
+fn m29v_soundtrack_return_retires_across_pin_lock_and_wake() {
+    use system::family_pin::{
+        LockScreenPolicy, PinCode, PinLockController, PinLockRecord, PinSessionScope,
+        PinVerifyOutcome,
+    };
+    const CHILD: &str = "AURORA_M29V_SOUNDTRACK_RETURN_LOCK_WAKE_CHILD";
+    const DONE: &str = "M29V_SOUNDTRACK_RETURN_LOCK_WAKE_OK";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let test = format!("{module}::m29v_soundtrack_return_retires_across_pin_lock_and_wake");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact", &test, "--nocapture", "--skip", "--demo",
+            "--skip", "--no-local", "--skip", "--no-auto-login",
+        ])
+        .env(CHILD, "1")
+        .env("AURORA_WAYLAND_PROBE", "1")
+        .env("RUST_MIN_STACK", "8388608");
+        for key in [
+            "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+            "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT",
+        ] {
+            child.env(key, home.path());
+        }
+        let out = child.output().unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE),
+            "{out:?}"
+        );
+        return;
+    }
+
+    let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+    store::disable_for_preview().unwrap();
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+    app.demo = false;
+    app.state = w52_qam_soundtrack_catalog_fixture();
+
+    // Prime a focused 100% scale frame so handoff::focused(&ctx) is true.
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+    let mut out = ctx.run_ui(
+        egui::RawInput { screen_rect: Some(screen), time: Some(1.0), focused: true, ..Default::default() },
+        |_| {},
+    );
+    textures.finish(&mut out);
+
+    let code = PinCode::from_digits("1234").unwrap(); // anonymous synthetic fixture
+    let mark = QamSoundtrackBookmark {
+        app: 10,
+        generation: 11,
+        catalog: QamSoundtrackCatalogKey { turn: 1, label: Id::new("synthetic") },
+    };
+
+    for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+        crate::builtin::with_language(lang, || {
+            let setup = |policy: LockScreenPolicy| -> BigPicture {
+                let mut bp = BigPicture { active: true, tab: Tab::Home, ..Default::default() };
+                bp.surface = super::PictureSurface::Launcher;
+                bp.skin.set_skin(super::steam_skin_switch::ActiveSkin::SteamGameMode);
+                bp.pin_controller = Some(PinLockController::from_record(
+                    PinLockRecord::with_salt(&code, "synthetic-m29v-lock-wake", policy),
+                ));
+                bp.pin_session_scope = PinSessionScope::new(Some(7), 1);
+                bp.open(Page::Game(10), 2.0);
+                assert_eq!(bp.page(), Page::Game(10));
+                let foreground = QamSoundtrackForeground::current(&bp, &app, &ctx)
+                    .expect("live foreground on soundtrack detail");
+                bp.qam_soundtrack_return = Some(QamSoundtrackReturn {
+                    origin: Page::Tab(Tab::Home),
+                    depth: 0,
+                    opened: bp.page_focus_epoch,
+                    surface: super::PictureSurface::Launcher,
+                    foreground,
+                    bookmark: mark,
+                    scroll: 24.0,
+                });
+                bp
+            };
+
+            // Control: without lockscreen or wake intervention, exact QAM return works.
+            let mut bp = setup(LockScreenPolicy::default());
+            assert!(return_from_qam_soundtrack_detail(&mut bp, &app, &ctx, 3.0));
+            assert_eq!(bp.page(), Page::Tab(Tab::Home));
+            assert!(bp.quick_access.is_some());
+            assert!(bp.qam_soundtrack_return.is_none());
+
+            // 1. Manual PIN modal on soundtrack detail page retires the return bookmark.
+            let mut bp = setup(LockScreenPolicy::default());
+            bp.open_pin_modal(super::pin_modal::PinModalPurpose::Unlock, 100);
+            assert!(bp.pin_modal_open());
+            assert!(bp.qam_soundtrack_return.is_none());
+            bp.close_pin_modal();
+            assert!(!bp.pin_modal_open());
+            assert_eq!(bp.page(), Page::Game(10));
+            assert!(!return_from_qam_soundtrack_detail(&mut bp, &app, &ctx, 4.0));
+            assert!(bp.quick_access.is_none());
+            assert_eq!(bp.page(), Page::Game(10));
+            bp.back(4.0);
+            assert_eq!(bp.page(), Page::Tab(Tab::Home));
+            assert!(bp.quick_access.is_none());
+
+            // 2. Mandatory PIN lock on login retires the return bookmark across unlock.
+            let mut bp = setup(LockScreenPolicy::default());
+            assert!(bp.enforce_pin_on_login(110));
+            assert!(bp.pin_modal_open());
+            assert!(bp.qam_soundtrack_return.is_none());
+            let ch = bp.pin_controller_mut().mandatory_challenge().unwrap();
+            assert_eq!(bp.pin_controller_mut().verify_mandatory(ch, &code, 111), PinVerifyOutcome::Unlocked);
+            assert!(bp.pin_controller_mut().finish_mandatory(ch));
+            bp.close_pin_modal();
+            assert!(!bp.pin_modal_open() && !bp.is_lock_screen_active());
+            assert!(!return_from_qam_soundtrack_detail(&mut bp, &app, &ctx, 5.0));
+            assert!(bp.quick_access.is_none());
+            assert_eq!(bp.page(), Page::Game(10));
+
+            // 3. Sleep/wake with lock_on_wake=true retires the return bookmark across wake + unlock.
+            let mut bp = setup(LockScreenPolicy::default());
+            assert!(bp.on_wake_from_sleep(120));
+            assert!(bp.pin_modal_open());
+            assert!(bp.qam_soundtrack_return.is_none());
+            let ch = bp.pin_controller_mut().mandatory_challenge().unwrap();
+            assert_eq!(bp.pin_controller_mut().verify_mandatory(ch, &code, 121), PinVerifyOutcome::Unlocked);
+            assert!(bp.pin_controller_mut().finish_mandatory(ch));
+            bp.close_pin_modal();
+            assert!(!bp.pin_modal_open() && !bp.is_lock_screen_active());
+            assert!(!return_from_qam_soundtrack_detail(&mut bp, &app, &ctx, 6.0));
+            assert!(bp.quick_access.is_none());
+
+            // 4. Sleep/wake without lock_on_wake also retires the pre-sleep QAM bookmark.
+            let mut no_wake_lock = LockScreenPolicy::default();
+            no_wake_lock.lock_on_wake = false;
+            let mut bp = setup(no_wake_lock);
+            assert!(!bp.on_wake_from_sleep(130));
+            assert!(!bp.pin_modal_open());
+            assert!(bp.qam_soundtrack_return.is_none());
+            assert!(!return_from_qam_soundtrack_detail(&mut bp, &app, &ctx, 7.0));
+            assert!(bp.quick_access.is_none());
+        });
+    }
+    println!("{DONE}");
+}
+
+#[test]
 fn w52_qam_soundtrack_only_retires_focus_from_the_obsolete_card_action() {
     use qam::activity::SoundtrackAction as A;
     let scope = QamSoundtrackScope {
