@@ -40,6 +40,72 @@ pub(crate) fn effective_steam_pad_mode(
     }
 }
 
+/// Last positively observed input modality for presentation, not for
+/// physical action mapping. Unproved/synthetic navigation keeps the existing
+/// handheld gamepad-first fallback.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HintInputContext { #[default] Unproved, Pad, Keyboard, Mouse, Touch, Neutral }
+
+impl HintInputContext {
+    pub(crate) fn observe(events: &[egui::Event], mapped_key: impl Fn(egui::Key)->bool) -> Option<Self> {
+        let has_touch = events.iter().any(|event| matches!(event, egui::Event::Touch{..}));
+        // Direct touch emits a synthetic pointer edge too. Retire that mirror
+        // rather than letting it falsely select a mouse/keyboard legend.
+        events.iter().rev().find_map(|event| match event {
+            egui::Event::Touch { phase:egui::TouchPhase::Start,.. } => Some(Self::Touch),
+            egui::Event::PointerButton { pressed:true,.. } if !has_touch => Some(Self::Mouse),
+            egui::Event::Key { key, physical_key:Some(_), pressed:true, repeat:false,
+                modifiers, .. } if *modifiers==egui::Modifiers::NONE && mapped_key(*key) => Some(Self::Keyboard),
+            _ => None,
+        })
+    }
+}
+
+pub(crate) fn effective_steam_pad_mode_for_input(pref:ButtonHintMode, deck_mode:bool,
+    pads:usize, device:Device, odin_session:bool, context:HintInputContext)->bool {
+    if pref!=ButtonHintMode::Auto {
+        return effective_steam_pad_mode(pref,deck_mode,pads,device,odin_session);
+    }
+    match context {
+        HintInputContext::Keyboard | HintInputContext::Mouse => false,
+        HintInputContext::Pad => true,
+        // Touch is direct activation, not a physical keyboard. Keep the
+        // handheld/controller fallback when available; with no physical
+        // controller use the existing desktop legend.
+        HintInputContext::Touch | HintInputContext::Neutral => odin_session || deck_mode || pads>0,
+        HintInputContext::Unproved => effective_steam_pad_mode(pref,deck_mode,pads,device,odin_session),
+    }
+}
+
+/// Capture the active family and A/B display swap from one supplied live
+/// observation. A/B ink changes only; logical Press and capability badges
+/// remain independent.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct PromptPresentation {
+    pub(crate) family: GlyphFamily,
+    swap_face_ink: bool,
+}
+
+impl PromptPresentation {
+    pub(crate) fn capture(pad_mode:bool,steam_skin:bool,
+        observe_pad:impl FnOnce()->(Option<GlyphFamily>,bool))->Self {
+        if !pad_mode { return Self{family:GlyphFamily::Keyboard,swap_face_ink:false}; }
+        let (live_family,swapped_ab)=observe_pad();
+        let fallback=GlyphFamily::from_pad_mode(true,swapped_ab);
+        Self {
+            family:if steam_skin {live_family.unwrap_or(fallback)} else {fallback},
+            swap_face_ink:live_family.is_some()&&swapped_ab,
+        }
+    }
+    pub(crate) fn glyph(self,press:Press)->SteamGlyph {
+        let display=match (press,self.swap_face_ink) {
+            (Press::A,true)=>Press::B,(Press::B,true)=>Press::A,_=>press,
+        };
+        SteamGlyph::from_press(display,self.family)
+    }
+    pub(crate) fn gesture_key(self)->(GlyphFamily,bool){(self.family,self.swap_face_ink)}
+}
+
 impl SteamGlyph {
     /// Map a logical `Press` + `GlyphFamily` to a canonical `SteamGlyph`.
     /// INVARIANT: When `family != GlyphFamily::Keyboard`, MUST NEVER return `SteamGlyph::KeyCap(_)`.
@@ -378,6 +444,71 @@ mod tests {
             SteamGlyph::from_press(Press::Select, GlyphFamily::Keyboard),
             SteamGlyph::KeyCap("Tab")
         );
+    }
+
+    #[test]
+    fn w52_m24t_confirmed_input_changes_glyph_family_without_remapping() {
+        use HintInputContext::*;
+        let resolve=|context|effective_steam_pad_mode_for_input(ButtonHintMode::Auto,true,1,
+            Device::Keyboard,true,context);
+        assert!(resolve(Unproved) && resolve(Pad));
+        assert!(!resolve(Keyboard) && !resolve(Mouse));
+        assert!(resolve(Touch));
+        assert!(!effective_steam_pad_mode_for_input(ButtonHintMode::Auto,false,0,Device::Pad,false,Neutral));
+        assert!(effective_steam_pad_mode_for_input(ButtonHintMode::Controller,false,0,Device::Keyboard,false,Keyboard));
+        assert!(!effective_steam_pad_mode_for_input(ButtonHintMode::Keyboard,true,1,Device::Pad,true,Pad));
+        let nintendo=PromptPresentation::capture(true,true,|| (Some(GlyphFamily::Nintendo),true));
+        assert_eq!(nintendo.family,GlyphFamily::Nintendo);
+        assert_eq!(nintendo.glyph(Press::A),SteamGlyph::FaceBack);
+        assert_eq!(nintendo.glyph(Press::B),SteamGlyph::FaceConfirm);
+        assert_eq!(nintendo.glyph(Press::Lb),SteamGlyph::Lb);
+        let mouse=PromptPresentation::capture(false,true,|| panic!("pointer legend does not retain/read pad identity"));
+        assert_eq!(mouse.glyph(Press::A),SteamGlyph::KeyCap("Enter"));
+        let xbox=PromptPresentation::capture(true,true,|| (Some(GlyphFamily::Xbox),false));
+        assert_eq!(xbox.glyph(Press::A),SteamGlyph::FaceConfirm);
+        assert_eq!(xbox.glyph(Press::Select),SteamGlyph::View);
+    }
+
+    #[test]
+    fn w52_m24t_compact_shoulders_triggers_sticks_and_long_caps_fit_ink() {
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(500.0,280.0));
+        for family in [GlyphFamily::Xbox,GlyphFamily::Nintendo,GlyphFamily::PlayStation,GlyphFamily::SteamDeck,GlyphFamily::Keyboard] {
+            for scale in [1.0,1.25,1.5] {
+                for fit in [1.0,0.39] {
+                    let glyphs=[SteamGlyph::Lb,SteamGlyph::Rb,SteamGlyph::Lt,SteamGlyph::Rt,
+                        SteamGlyph::L3,SteamGlyph::R3,SteamGlyph::Menu,SteamGlyph::View,
+                        SteamGlyph::KeyCap("Ctrl + Shift + F10")];
+                    for glyph in glyphs {
+                        let mut cell=Rect::NOTHING;
+                        let shapes=run_shapes(screen,|p|{
+                            let height=SpMetrics::FOOTER_GLYPH_HEIGHT*scale;
+                            let width=measure_glyph(p,glyph,family,height,scale);
+                            cell=Rect::from_min_size(pos2(20.0,20.0),vec2(width,height)*fit);
+                            paint_glyph(p,cell,glyph,family,GlyphStyle::FooterLight,scale);
+                        });
+                        assert!(!shapes.is_empty());
+                        for shape in &shapes {
+                            if let Shape::Text(text)=shape {
+                                assert!(cell.expand(0.05).contains_rect(text.galley.mesh_bounds.translate(text.pos.to_vec2())),
+                                    "{glyph:?} {family:?} {fit} ink out of assigned cell");
+                            }
+                        }
+                    }
+                    let mut rect=Rect::NOTHING;
+                    let shapes=run_shapes(screen,|p|{
+                        rect=paint_prompt_item(p,pos2(20.0,200.0),SteamGlyph::View,
+                            "Options / View · Désactiver les fonctions",family,GlyphStyle::FooterLight,scale);
+                        assert!((rect.width()-measure_prompt_item(p,SteamGlyph::View,
+                            "Options / View · Désactiver les fonctions",family,scale)).abs()<0.05);
+                    });
+                    for shape in shapes {
+                        if let Shape::Text(text)=shape {
+                            assert!(rect.expand(0.05).contains_rect(text.galley.mesh_bounds.translate(text.pos.to_vec2())));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

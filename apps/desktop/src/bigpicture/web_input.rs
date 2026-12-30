@@ -73,6 +73,7 @@ struct Draft {
     value: String,
     secret: bool,
     fresh: bool,
+    web_open_frame: Option<u64>,
     physical_preedit: bool,
     dom_ack_capable: bool,
     needs_dom_ack: bool,
@@ -185,6 +186,7 @@ impl Draft {
             value: value.to_owned(),
             secret,
             fresh: true,
+            web_open_frame: None,
             physical_preedit: false,
             dom_ack_capable: false,
             needs_dom_ack: false,
@@ -603,6 +605,37 @@ impl WebInput {
             ui.ctx().request_repaint();
             return None;
         };
+        if !screen.is_finite() || !screen.is_positive() || !draft.osk.accepts_input(ui.ctx()) {
+            self.cancel();
+            retire_web_frame(ui.ctx());
+            ui.ctx().request_repaint();
+            return None;
+        }
+        let frame_nr = ui.ctx().cumulative_frame_nr();
+        if draft.web_id.is_some() && (draft.fresh || draft.web_open_frame == Some(frame_nr)) {
+            // The trusted WebKit binding has changed, but queued input belongs
+            // to the old presentation until the successor has drawn once. In
+            // particular, do this before mapped Back and physical Escape can
+            // close the new field. A second pass of the same frame stays inert.
+            draft.fresh = false;
+            draft.web_open_frame = Some(frame_nr);
+            keys.clear();
+            retire_web_frame(ui.ctx());
+            // frame() receives a shared &Ui from both platform routes.
+            // egui 0.37's scope()/new_child() require &mut Ui; a separate
+            // paint-only surface preserves the real caller and its clip.
+            if ui.is_visible() {
+                let mut passive = Ui::new(
+                    ui.ctx().clone(), ui.id().with(("web-input-opening", draft.web_id)),
+                    egui::UiBuilder::new().max_rect(ui.max_rect()).layer_id(ui.layer_id())
+                        .style(ui.style().clone()).disabled(),
+                );
+                passive.set_clip_rect(ui.clip_rect());
+                let _ = draft.draw(&passive, screen, s, t, now, OskInput::default());
+            }
+            ui.ctx().request_repaint();
+            return None;
+        }
         let mut input = OskInput::default();
         let mut active = !keys.is_empty();
         for press in keys.drain(..) {
@@ -613,12 +646,6 @@ impl WebInput {
                 return None;
             }
             input.handle_press(press, false);
-        }
-        if !screen.is_finite() || !screen.is_positive() || !draft.osk.accepts_input(ui.ctx()) {
-            self.cancel();
-            retire_web_frame(ui.ctx());
-            ui.ctx().request_repaint();
-            return None;
         }
         // The key that opened a field, or a late press from its predecessor,
         // must not edit or immediately confirm a freshly bound draft.
@@ -942,6 +969,92 @@ mod tests {
     }
 
     #[test]
+    fn m24t_web_handover_quarantines_opening_frame_and_old_revoke() {
+        for (mapped_back, reopened) in [(true, false), (false, true)] {
+            let mut pad = Pad::default();
+            let old = json!({"type":"keyboard","id":31,"secret":false,"value":"old"});
+            assert!(pad.editor.message_with_ui_language(&old, ZH).is_none());
+            pad.press(Press::Rt);
+            pad.type_letters("shi");
+            pad.press(Press::Rb);
+            assert_eq!(
+                pad.editor.draft.as_ref().unwrap().osk.demo_composition(),
+                Some(("shi", 2)),
+            );
+            // A different field replaces the old binding. A late revoke and
+            // duplicate open from the old field are not a blur of this one.
+            let revoke = json!({"type":"keyboard","id":31,"cancel":true});
+            if reopened {
+                assert!(pad.editor.message(&revoke).is_none());
+                assert!(!pad.editor.is_open());
+            }
+            let next = json!({"type":"keyboard","id":32,"secret":false,"value":"new"});
+            assert!(pad.editor.message_with_ui_language(&next, ZH).is_none());
+            assert!(pad.editor.message(&revoke).is_none());
+            assert!(pad.editor.message(&old).is_none());
+
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+            let mut raw = if mapped_back {
+                vec![egui::Event::Text("old draft".into())]
+            } else {
+                vec![
+                    egui::Event::Ime(egui::ImeEvent::Commit("old candidate".into())),
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            raw.push(egui::Event::PointerButton {
+                pos: pos2(35.0, 755.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            pad.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(pad.now + 0.3),
+                    focused: true,
+                    events: raw,
+                    ..Default::default()
+                },
+                |ui| {
+                    for _ in 0..2 {
+                        let mut keys = if mapped_back {
+                            vec![Press::B, Press::Rt]
+                        } else {
+                            vec![Press::Rt]
+                        };
+                        assert!(pad.editor.web_frame(
+                            ui, screen, 0.72, &Theme::default(), pad.now + 0.3, &mut keys, true,
+                        ).is_none());
+                        assert!(keys.is_empty());
+                        assert!(pad.editor.is_open());
+                        assert!(!ui.ctx().input(|i| i.events.iter().any(|event| matches!(event,
+                            egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Key { .. }
+                            | egui::Event::PointerButton { .. }
+                        ))));
+                    }
+                },
+            ).textures_delta.clear();
+            pad.now += 0.3;
+            let draft = pad.editor.draft.as_ref().unwrap();
+            assert_eq!(draft.web_id, Some(32));
+            assert_eq!(draft.value, "new");
+            assert_eq!(draft.osk.demo_composition(), Some(("", 0)));
+            assert!(!draft.physical_preedit);
+            let confirmed = pad.frame(&[Press::Rt], true).unwrap();
+            assert_eq!(confirmed.value, "new");
+            assert_eq!(confirmed.caret, 3);
+        }
+    }
+
+
+    #[test]
     fn webkit_reply_distinguishes_empty_replacement_from_cancel() {
         let ctx = egui::Context::default();
         let mut editor = WebInput::default();
@@ -968,6 +1081,10 @@ mod tests {
         assert_eq!(run(&mut editor, Press::Rt), None);
         msg["id"] = json!(8);
         assert!(editor.message(&msg).is_none());
+        // A predecessor's Back may arrive in the successor's opening batch.
+        // The new field survives that batch; its next Back still cancels.
+        assert_eq!(run(&mut editor, Press::B), None);
+        assert!(editor.is_open());
         assert_eq!(run(&mut editor, Press::B), Some(json!({"id":8,"cancel":true})));
         assert_eq!(run(&mut editor, Press::B), None);
     }

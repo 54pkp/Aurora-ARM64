@@ -1584,6 +1584,9 @@ pub struct BigPicture {
     pointer_hint: Option<Press>,
     // An actual page-local F-key edge, not a connected keyboard or mouse move.
     gap6_keyboard_active: bool,
+    // Confirmed direct ROOT input only; the modal/physical action routes
+    // and the synthetic footer pointer press queue remain independent.
+    steam_hint_context: steam_ui::glyphs::HintInputContext,
     support_pending: Option<((SteamId, Option<AppId>), u64)>,
     // Pure local detail Back ownership: scope, page visit, close requested.
     // Deliberately separate from external support consent.
@@ -2346,6 +2349,7 @@ impl BigPicture {
                 self.enter_requested(ctx, false, false);
             }
             self.device = Device::Pad;
+            self.steam_hint_context=steam_ui::glyphs::HintInputContext::Pad;
             return true;
         }
         false
@@ -3101,6 +3105,7 @@ impl BigPicture {
         self.qam_audio_return = None;
         self.clear_controller_property_returns();
         self.gap6_keyboard_active = false;
+        self.steam_hint_context=Default::default();
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         {
             self.settings.layout_view.reset();
@@ -5583,6 +5588,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                             bp.force_quit = Some(menu::ForceQuitAdmission::new(bp, identity, ticket));
                             bp.queued.push(Press::ForceQuitPrompt);
                             bp.device = Device::Pad;
+                            bp.steam_hint_context=steam_ui::glyphs::HintInputContext::Pad;
                         }
                     }
                     ForceQuitEvent::Neutral(ticket) => {
@@ -5600,7 +5606,10 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
             }
             PadEvent::GuideChordSheet(shown) => {
                 let visible = shown && focused && bp.active && !bp.in_game() && !show_window;
-                if visible { bp.device = Device::Pad; }
+                if visible {
+                    bp.device=Device::Pad;
+                    bp.steam_hint_context=steam_ui::glyphs::HintInputContext::Pad;
+                }
                 input::menu_chords::set_guide_sheet(ctx, &mut bp.guide_chord_sheet, &mut bp.guide_chord_visit,
                     bp.page_focus_epoch, Some(visible));
             }
@@ -10298,6 +10307,9 @@ impl BigPicture {
     fn controllers_connected(&mut self, count: usize) {
         if count > 0 {
             self.device = Device::Pad;
+        } else if self.pads>0 && matches!(self.steam_hint_context,
+            steam_ui::glyphs::HintInputContext::Pad|steam_ui::glyphs::HintInputContext::Unproved) {
+            self.steam_hint_context=steam_ui::glyphs::HintInputContext::Neutral;
         }
         self.pads = count;
     }
@@ -10415,26 +10427,53 @@ impl BigPicture {
     fn gap6_keyboard_edge(&mut self) {
         self.device = Device::Keyboard;
         self.gap6_keyboard_active = true;
+        self.steam_hint_context=steam_ui::glyphs::HintInputContext::Keyboard;
+    }
+
+    /// Presentation only: accept real fresh physical key evidence mapped by
+    /// the actual root route or a direct pointer/touch down. A queued pad edge
+    /// wins the same batch, pointer_hint is not a physical input source, and
+    /// a held/synthetic keyboard navigation event is not a new modality.
+    fn observe_steam_hint_input(&mut self,ctx:&egui::Context) {
+        use steam_ui::glyphs::HintInputContext;
+        if !self.is_steam_skin() || !self.active || !self.queued.is_empty()
+            || ctx.viewport_id()!=egui::ViewportId::ROOT || !handoff::focused(ctx)
+            || ctx.current_pass_index()!=0 || ctx.will_discard()
+            || input::menu_chords::modal_fenced(ctx) { return; }
+        let map=input::key_map(false);
+        let source=ctx.input(|i|HintInputContext::observe(&i.events,|key|
+            map.iter().any(|(bound,_)|*bound==key)));
+        if let Some(source)=source {
+            self.steam_hint_context=source;
+            // A direct pointer/touch must not inherit a retired contextual
+            // F-key legend. Generic keyboard evidence does not enable it.
+            if source!=HintInputContext::Keyboard { self.gap6_keyboard_active=false; }
+        }
     }
 
     fn gap6_keyboard_hints(&self, pref: ButtonHintMode) -> bool {
-        self.device == Device::Keyboard && match pref {
+        let direct_desktop=matches!(self.steam_hint_context,
+            steam_ui::glyphs::HintInputContext::Keyboard|steam_ui::glyphs::HintInputContext::Mouse);
+        match pref {
             ButtonHintMode::Controller => false,
-            ButtonHintMode::Keyboard => true,
-            // Auto normally remains gamepad-first on Odin. Only a real contextual F-key
-            // selects this rail, never attaching a keyboard, a timer, or a pointer click.
-            ButtonHintMode::Auto => self.gap6_keyboard_active,
+            ButtonHintMode::Keyboard => self.device==Device::Keyboard || direct_desktop,
+            // The library's actual contextual F-key rail/filter hints share
+            // current desktop modality, not just a historic special F-key.
+            // Unproved keyboard navigation and direct touch retain the old
+            // handheld fallback; no raw attachment/timer decides this.
+            ButtonHintMode::Auto => direct_desktop || (self.device==Device::Keyboard && self.gap6_keyboard_active),
         }
     }
 
     pub(crate) fn effective_pad_mode(&self, pref: ButtonHintMode) -> bool {
         if self.is_steam_skin() {
-            return steam_ui::glyphs::effective_steam_pad_mode(
+            return steam_ui::glyphs::effective_steam_pad_mode_for_input(
                 pref,
                 self.deck_mode(),
                 self.pads,
                 self.device,
                 is_odin_session_env(std::env::var_os("AURORA_ODIN_SESSION").as_deref()),
+                self.steam_hint_context,
             );
         }
         match pref {
@@ -10744,7 +10783,10 @@ impl BigPicture {
         let mut presses: Vec<_> = keys.into_iter().map(|p| (p, true)).collect();
         presses.extend(self.queued.drain(..).map(|p| (p, false)));
         if let Some(&(_, keyboard)) = presses.last() {
-            if !keyboard { self.gap6_keyboard_active = false; }
+            if !keyboard {
+                self.gap6_keyboard_active = false;
+                self.steam_hint_context=steam_ui::glyphs::HintInputContext::Pad;
+            }
             self.device = if keyboard { Device::Keyboard } else { Device::Pad };
         }
         presses.extend(self.pointer_hint.take().map(|press| (press, false)));
@@ -11840,6 +11882,19 @@ impl BigPicture {
                 && !root_return_replay && !restoring_running_controller && menu_web_normal);
         #[cfg(target_os = "linux")]
         self.media.capture_crop_direction(&ctx, &self.queued, self.pointer_hint.is_some());
+        // Only the live root may establish a new hint modality. The
+        // private/covered keyboard routes still own their exact inputs and
+        // never grant a lower page's display or action a new source.
+        if !pin_open && !conflict_open && !activate_open && !osk_active
+            && !menu_fenced && !family_owns_input && !embedded_typing && menu_web_normal
+            && !self.launch_dialog && !self.launch_modal_owns_input()
+            && !self.is_lock_screen_active() && !self.guide_chord_sheet
+            && !root_return_replay && !restoring_running_controller && !typing && !local_keyboard
+            && !private_beta_owned && !private_beta_fenced && !quick_chat_owned
+            && !settings::quick_chat_host::private_surface(self,&ctx)
+            && !detail_editor_owned && !home_thread_editor_owned && !app.exiting {
+            self.observe_steam_hint_input(&ctx);
+        }
         let mut presses = if pin_open {
             // A new mandatory challenge covers the old launch/editor as well:
             // its keyboard confirm and Back are routed solely to the PIN.
@@ -14735,11 +14790,8 @@ impl BigPicture {
 
     /// Resolve the active controller / keyboard [`paint::GlyphFamily`] for prompts and chord sheets.
     pub(crate) fn active_glyph_family(&self, pad_mode: bool) -> paint::GlyphFamily {
-        if !pad_mode { return paint::GlyphFamily::Keyboard; }
-        if self.is_steam_skin() && let Some(family) = input::active_pad_glyph_family() {
-            return family;
-        }
-        paint::GlyphFamily::from_pad_mode(true, input::swapped_ab())
+        steam_ui::glyphs::PromptPresentation::capture(pad_mode,self.is_steam_skin(),||
+            (if self.is_steam_skin(){input::active_pad_glyph_family()}else{None},input::swapped_ab())).family
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -17425,6 +17477,65 @@ mod layout_tests {
             });
             assert_eq!(exit_shortcut(&ctx), expected);
         }
+    }
+
+    #[test]
+    fn w52_m24t_root_hint_context_tracks_real_keyboard_mouse_touch_and_pad() {
+        use steam_ui::glyphs::HintInputContext as C;
+        use egui::{Event,Key,Modifiers,PointerButton,TouchPhase};
+        let mut bp=BigPicture {active:true,deck_preview:true,device:Device::Pad,..Default::default()};
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+        let keyboard=|physical|Event::Key{key:Key::ArrowDown,physical_key:physical,
+            pressed:true,repeat:false,modifiers:Modifiers::NONE};
+        let pointer=Event::PointerButton{pos:pos2(40.0,40.0),button:PointerButton::Primary,
+            pressed:true,modifiers:Modifiers::NONE};
+        // The helper is exercised with an actual normalized event list (no
+        // hardware/device/keyboard injection); the real root method applies
+        // the result before drawing the hints.
+        let ctx=egui::Context::default();
+        let observe=|bp:&mut BigPicture,events:Vec<Event>| {
+            let mut out=ctx.run_ui(egui::RawInput {focused:true,events,..Default::default()},|_| {
+                // The input router tests provide fresh physical evidence
+                // even when egui would treat duplicate downs as repeat.
+                bp.observe_steam_hint_input(&ctx);
+            });
+            out.textures_delta.clear();
+        };
+        assert!(bp.effective_pad_mode(ButtonHintMode::Auto));
+        observe(&mut bp,vec![keyboard(None)]);
+        assert_eq!(bp.steam_hint_context,C::Unproved);
+        assert!(bp.effective_pad_mode(ButtonHintMode::Auto));
+        // New Context avoids synthetic repetition of the previous fixture.
+        let fresh=egui::Context::default();
+        fresh.run_ui(egui::RawInput{focused:true,events:vec![keyboard(Some(Key::ArrowDown))],..Default::default()},|_|{
+            bp.observe_steam_hint_input(&fresh);
+        }).textures_delta.clear();
+        assert_eq!(bp.steam_hint_context,C::Keyboard);
+        assert!(!bp.effective_pad_mode(ButtonHintMode::Auto));
+        observe(&mut bp,vec![pointer.clone()]);
+        assert_eq!(bp.steam_hint_context,C::Mouse);
+        assert!(!bp.effective_pad_mode(ButtonHintMode::Auto));
+        assert!(bp.gap6_keyboard_hints(ButtonHintMode::Auto));
+        let raw=vec![Event::Touch{device_id:egui::TouchDeviceId(1),id:egui::TouchId(1),
+            phase:TouchPhase::Start,pos:pos2(40.0,40.0),force:None},pointer];
+        assert_eq!(C::observe(&raw,|_|true),Some(C::Touch));
+        let touch=egui::Context::default();
+        touch.run_ui(egui::RawInput{focused:true,events:raw,..Default::default()},|_|{
+            bp.observe_steam_hint_input(&touch);
+        }).textures_delta.clear();
+        assert_eq!(bp.steam_hint_context,C::Touch);
+        assert!(bp.effective_pad_mode(ButtonHintMode::Auto));
+        assert!(!bp.gap6_keyboard_hints(ButtonHintMode::Auto));
+        bp.queued.push(Press::A);
+        assert_eq!(bp.drain_presses(Vec::new(),1.0),[(Press::A,false)]);
+        assert_eq!(bp.steam_hint_context,C::Pad);
+        bp.gap6_keyboard_edge();
+        assert!(!bp.effective_pad_mode(ButtonHintMode::Auto));
+        bp.pointer_hint=Some(Press::A);
+        bp.drain_presses(Vec::new(),2.0);
+        assert_eq!(bp.steam_hint_context,C::Keyboard,"synthetic footer activation does not masquerade as pad");
+        assert!(bp.effective_pad_mode(ButtonHintMode::Controller));
+        assert!(!bp.effective_pad_mode(ButtonHintMode::Keyboard));
     }
 
     #[test]

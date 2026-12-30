@@ -94,7 +94,7 @@ fn text_width(p: &Painter, text: &str, font: FontId) -> f32 {
 // compacted the cell. Font hinting (and the minimum design size used for
 // normal cells) can make the actual ink wider than the scaled rectangle.
 fn draw_fitted_badge_text(p: &Painter, rect: Rect, label: &str, mut font: FontId, ink: Color32) {
-    if label.is_empty() || !rect.is_positive() {
+    if label.is_empty() || !rect_is_finite(rect) || !rect.is_positive() {
         return;
     }
     let center = rect.center();
@@ -736,6 +736,10 @@ pub(crate) fn paint_glyph(
     if !rect_is_finite(rect) || !rect.is_positive() {
         return;
     }
+    // Independently compacted prompts and tab flanks own one badge cell.
+    // Vector/stroke and fallback-font ink may never enter the next cell.
+    let cell=p.with_clip_rect(p.clip_rect().intersect(rect));
+    let p=&cell;
     let s = sanitize_scale(scale);
     let h = rect.height();
     let w = rect.width();
@@ -900,6 +904,10 @@ pub(crate) fn paint_glyph(
     }
 }
 
+fn footer_label_bounds(galley:&Galley)->Rect {
+    Rect::from_min_size(Pos2::ZERO,galley.size()).union(galley.mesh_bounds)
+}
+
 /// Measure total logical width of a `.ActionButtonLegend` prompt
 /// (`padding + glyph + 8px gap + uppercase label + padding`).
 pub(crate) fn measure_prompt_item(
@@ -925,7 +933,7 @@ pub(super) fn measure_prompt_item_inset(
     let glyph_h = SpMetrics::FOOTER_GLYPH_HEIGHT * s;
     let glyph_w = measure_glyph(p, glyph, family, glyph_h, s);
     let label_w = layout_footer_label(p, label, s, SpPalette::HIGH_EMPHASIS)
-        .map_or(0.0, |g| g.size().x);
+        .map_or(0.0, |g| footer_label_bounds(&g).width());
     if label_w > 0.0 {
         pad_x + glyph_w + 8.0 * s + label_w + pad_x
     } else {
@@ -969,13 +977,14 @@ pub(super) fn paint_prompt_item_inset(
     let glyph_h = SpMetrics::FOOTER_GLYPH_HEIGHT * s;
     let glyph_w = measure_glyph(p, glyph, family, glyph_h, s);
     let galley = layout_footer_label(p, label, s, SpPalette::HIGH_EMPHASIS);
-    let label_w = galley.as_ref().map_or(0.0, |g| g.size().x);
+    let label_bounds=galley.as_ref().map(|g|footer_label_bounds(g));
+    let label_w=label_bounds.map_or(0.0,|bounds|bounds.width());
     let total_w = if label_w > 0.0 {
         pad_x + glyph_w + gap + label_w + pad_x
     } else {
         pad_x + glyph_w + pad_x
     };
-    let item_h = glyph_h + pad_y * 2.0;
+    let item_h = glyph_h.max(label_bounds.map_or(0.0,|bounds|bounds.height()))+pad_y*2.0;
     let item_rect = Rect::from_min_size(pos2(pos.x, pos.y - item_h * 0.5), vec2(total_w, item_h));
 
     if matches!(style, GlyphStyle::PressedFlash) {
@@ -993,10 +1002,9 @@ pub(super) fn paint_prompt_item_inset(
     paint_glyph(p, glyph_rect, glyph, family, style, s);
 
     if let Some(g) = galley {
-        let text_pos = Align2::LEFT_CENTER
-            .anchor_size(pos2(glyph_rect.right() + gap, pos.y), g.size())
-            .min;
-        p.galley(text_pos, g, SpPalette::HIGH_EMPHASIS);
+        let bounds=footer_label_bounds(&g);
+        let text_pos=pos2(glyph_rect.right()+gap-bounds.left(),pos.y-bounds.center().y);
+        p.galley(text_pos,g,SpPalette::HIGH_EMPHASIS);
     }
 
     item_rect
