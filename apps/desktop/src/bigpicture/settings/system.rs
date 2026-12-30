@@ -11824,45 +11824,6 @@ mod w41_network_settings_tests {
     #[test]
     fn m29p_internet_advanced_proxy_readback_tracks_current_wifi_only() {
         use crate::bigpicture::steam_ui::settings_paint;
-        #[derive(Default)]
-        struct LocalFrameTextures {
-            images: std::collections::HashMap<egui::TextureId, egui::ColorImage>,
-        }
-        impl LocalFrameTextures {
-            fn with_frame<R>(
-                &mut self,
-                out: &mut egui::FullOutput,
-                f: impl FnOnce(&Self, &egui::FullOutput) -> R,
-            ) -> R {
-                let delta = std::mem::take(&mut out.textures_delta);
-                for (id, image_delta) in delta.set {
-                    let egui::ImageData::Color(src) = image_delta.image;
-                    if let Some([x, y]) = image_delta.pos {
-                        let dst = self.images.get_mut(&id)
-                            .expect("partial texture upload requires prior full image");
-                        let [dw, dh] = dst.size;
-                        let [sw, sh] = src.size;
-                        assert!(x + sw <= dw && y + sh <= dh);
-                        for row in 0..sh {
-                            let dst_off = (y + row) * dw + x;
-                            let src_off = row * sw;
-                            dst.pixels[dst_off..dst_off + sw]
-                                .copy_from_slice(&src.pixels[src_off..src_off + sw]);
-                        }
-                    } else {
-                        self.images.insert(id, (*src).clone());
-                    }
-                }
-                let result = f(self, out);
-                for id in delta.free {
-                    self.images.remove(&id);
-                }
-                result
-            }
-            fn image(&self, id: egui::TextureId) -> Option<&egui::ColorImage> {
-                self.images.get(&id)
-            }
-        }
 
         let make_group = |proxy: net_diag::HttpProxyState| net_diag::ScopedWifiReadback {
             network: net_diag::WifiNetworkDetails {
@@ -11959,7 +11920,7 @@ mod w41_network_settings_tests {
                 }
                 let ctx = egui::Context::default();
                 ::ui::install_fonts(&ctx);
-                let mut textures = LocalFrameTextures::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 400.0));
                 for pct in [100_u8, 150] {
                     settings_paint::publish_native_text_scale(&ctx, pct);

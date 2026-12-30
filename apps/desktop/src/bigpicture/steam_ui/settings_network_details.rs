@@ -2801,45 +2801,6 @@ mod tests {
         use crate::bigpicture::system::net_diag::{
             EthernetWitness, ethernet_samples, project_ethernet,
         };
-        #[derive(Default)]
-        struct LocalFrameTextures {
-            images: std::collections::HashMap<egui::TextureId, egui::ColorImage>,
-        }
-        impl LocalFrameTextures {
-            fn with_frame<R>(
-                &mut self,
-                out: &mut egui::FullOutput,
-                f: impl FnOnce(&Self, &egui::FullOutput) -> R,
-            ) -> R {
-                let delta = std::mem::take(&mut out.textures_delta);
-                for (id, image_delta) in delta.set {
-                    let egui::ImageData::Color(src) = image_delta.image;
-                    if let Some([x, y]) = image_delta.pos {
-                        let dst = self.images.get_mut(&id)
-                            .expect("partial texture upload requires prior full image");
-                        let [dw, dh] = dst.size;
-                        let [sw, sh] = src.size;
-                        assert!(x + sw <= dw && y + sh <= dh);
-                        for row in 0..sh {
-                            let dst_off = (y + row) * dw + x;
-                            let src_off = row * sw;
-                            dst.pixels[dst_off..dst_off + sw]
-                                .copy_from_slice(&src.pixels[src_off..src_off + sw]);
-                        }
-                    } else {
-                        self.images.insert(id, (*src).clone());
-                    }
-                }
-                let result = f(self, out);
-                for id in delta.free {
-                    self.images.remove(&id);
-                }
-                result
-            }
-            fn image(&self, id: egui::TextureId) -> Option<&egui::ColorImage> {
-                self.images.get(&id)
-            }
-        }
 
         crate::builtin::with_language(i18n::Lang::English, || {
             const PORT_A: &str = concat!(
@@ -2875,7 +2836,7 @@ mod tests {
 
             let ctx = egui::Context::default();
             ui::install_fonts(&ctx);
-            let mut textures = LocalFrameTextures::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 1200.0));
             let pane = Rect::from_min_size(pos2(160.0, 16.0), vec2(440.0, 1120.0));
             let mut focus = Focus::default();
