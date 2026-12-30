@@ -704,8 +704,11 @@ fn paint_settings_wide_slider_with_focus(
 }
 
 pub(super) fn osk_position_dropdown_root(bp: &BigPicture) -> bool {
-    let root = bp.is_steam_skin()
-        && matches!(bp.page(), Page::Settings)
+    bp.is_steam_skin() && keyboard_settings_root(bp)
+}
+
+pub(super) fn keyboard_settings_root(bp: &BigPicture) -> bool {
+    let root = matches!(bp.page(), Page::Settings)
         && bp.settings.section == KEYBOARD
         && !bp.osk_open()
         && bp.menu.is_none()
@@ -774,6 +777,7 @@ pub(super) fn try_open_osk_theme_row(
     }
     let eligible = osk_position_dropdown_root(bp) && crate::bigpicture::handoff::focused(ctx);
     let live = bp.settings.osk_prefs.theme;
+    osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx).publish(ctx);
     if !bp.settings.osk_theme_dropdown.open(ctx, eligible, live) {
         return false;
     }
@@ -3231,22 +3235,28 @@ pub(super) fn resolve_osk_position_dropdown(
 
 pub(super) fn resolve_osk_theme_dropdown(
     bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, input: &SettingsDropdownFrame,
-    save: impl FnOnce(&OskPreferences),
-) {
+    save: impl FnOnce(&OskPreferences, &OskPreferences) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     if !osk_position_dropdown_root(bp) || !bp.settings.osk_theme_dropdown.is_open() {
-        return;
+        return Ok(());
     }
+    osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ui.ctx()).publish(ui.ctx());
     let live = bp.settings.osk_prefs.theme;
     match bp.settings.osk_theme_dropdown.draw_with_batch(ui, screen, scale, live, i18n::language(), input.dir, input.confirm, input.raw_move) {
         osk_position_dropdown::ThemeOutcome::Selected(choice) => {
             restore_osk_theme_row_focus(bp);
-            if osk_position_dropdown_root(bp) && let Some(target) = choice.target_for(bp.settings.osk_prefs.theme) {
-                set_osk_theme(&mut bp.settings, ui.ctx(), target, save);
+            if osk_position_dropdown_root(bp) && bp.settings.osk_prefs_loaded
+                && !ui.ctx().will_discard() && ui.ctx().current_pass_index() == 0
+                && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+                && let Some(target) = choice.target_for(bp.settings.osk_prefs.theme)
+            {
+                set_osk_theme(&mut bp.settings, ui.ctx(), live, target, save)?;
             }
         }
         osk_position_dropdown::ThemeOutcome::Cancelled => restore_osk_theme_row_focus(bp),
         _ => {}
     }
+    Ok(())
 }
 
 pub(in crate::bigpicture) fn draw_settings_dropdown(
@@ -3294,10 +3304,19 @@ pub(in crate::bigpicture) fn draw_settings_dropdown(
         }
         return true;
     }
-    draw_settings_dropdown_host(
+    let writable = !f.app.demo && !f.app.exiting;
+    let result = draw_settings_dropdown_host(
         bp, ui, screen, f.s, input, draw_cancel_footer,
         |prefs| persist_osk_prefs_or_toast(prefs, |a| f.actions.push(a)),
-    )
+        |before, next| {
+            if !writable { return Err(std::io::ErrorKind::PermissionDenied.into()); }
+            OskPreferences::save_theme_confirmed(before, next)
+        },
+    );
+    result.unwrap_or_else(|error| {
+        f.actions.push(osk_theme_save_warning(error));
+        true // The picker still owned this frame on failure.
+    })
 }
 
 /// Share the actual full-screen presentation gate with the isolated test
@@ -3306,17 +3325,18 @@ pub(in crate::bigpicture) fn draw_settings_dropdown(
 pub(super) fn draw_settings_dropdown_host(
     bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, input: &SettingsDropdownFrame,
     draw_cancel_footer: impl FnOnce(&mut BigPicture),
-    save_osk: impl FnOnce(&OskPreferences),
-) -> bool {
-    let Some(picker) = visible_settings_dropdown(bp) else { return false };
+    save_position: impl FnOnce(&OskPreferences),
+    save_theme: impl FnOnce(&OskPreferences, &OskPreferences) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    let Some(picker) = visible_settings_dropdown(bp) else { return Ok(false) };
     draw_cancel_footer(bp);
     match picker {
-        VisibleSettingsDropdown::KeyboardPosition => resolve_osk_position_dropdown(bp, ui, screen, scale, input, save_osk),
-        VisibleSettingsDropdown::KeyboardTheme => resolve_osk_theme_dropdown(bp, ui, screen, scale, input, save_osk),
+        VisibleSettingsDropdown::KeyboardPosition => resolve_osk_position_dropdown(bp, ui, screen, scale, input, save_position),
+        VisibleSettingsDropdown::KeyboardTheme => resolve_osk_theme_dropdown(bp, ui, screen, scale, input, save_theme)?,
         // Only the real Frame-bearing host may validate and paint this child.
-        VisibleSettingsDropdown::KeyboardPreview => return false,
+        VisibleSettingsDropdown::KeyboardPreview => return Ok(false),
     }
-    true
+    Ok(true)
 }
 
 /// Only the visible active Themes layer consumes Back. The existing
