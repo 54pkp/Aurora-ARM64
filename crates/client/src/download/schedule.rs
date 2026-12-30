@@ -375,6 +375,62 @@ mod tests {
     fn release(build_id: u64) -> Release { Release { branch: "public".into(), build_id } }
 
     #[test]
+    fn m26o_sunday_booking_rebases_on_timezone_rollback_without_spending_the_offer() {
+        const HOUR: i64 = 3600;
+        const SUNDAY: i64 = 3 * 24 * HOUR; // 1970-01-04 UTC
+        let now = SUNDAY + 23 * HOUR + 30 * 60;
+        let monday_open = SUNDAY + 25 * HOUR;
+        let scope = sample_scope();
+        let next = release(77);
+        let policy = ThrottlePolicy {
+            allowed_window: Some(ScheduleWindow::from_hours(1, 6)),
+            ..Default::default()
+        };
+        let rule = (&policy, 1);
+        let utc = |_| Some(0);
+        let west = |_| Some(-2 * 3600);
+        let east = |_| Some(3 * 3600);
+        let mut book = AutomaticUpdateBook::default();
+        let offer = book
+            .publish(scope.owner, scope.login_epoch, 42, Some(next.clone()))
+            .unwrap();
+        let mut pending = DeferredAutomatic::new(scope, offer.clone(), native_request(), next.clone());
+        let booked = |at, offset: fn(i64) -> Option<i32>| {
+            book.booked(scope.owner, scope.login_epoch, 42, Path::new("fixture-library"),
+                &next, rule, at, offset).map(|p| p.opening.unix)
+        };
+
+        assert!(pending.arm(rule, now, utc));
+        assert_eq!(booked(now, utc), Some(monday_open));
+        assert_eq!(booked(now, west), None);
+        assert!(pending.arm(rule, now, west));
+        let rebased = monday_open + 2 * HOUR;
+        assert_eq!(booked(now, west), Some(rebased));
+
+        // UTC has not yet crossed midnight, but the new local day is already
+        // open. Retire the displayed appointment, not the retained offer.
+        assert_eq!(booked(now, east), None);
+        assert!(!pending.arm(rule, now, east));
+        assert!(pending.deadline().is_none());
+        assert!(offer.current(scope, 42, Some(&next)));
+
+        // Rolling back into the prior civil day must plan from current time.
+        assert!(pending.arm(rule, now, west));
+        assert_eq!(booked(rebased - 1, west), Some(rebased));
+        assert!(!pending.arm(rule, rebased, west));
+        assert_eq!(booked(rebased, west), None);
+        let writes = Cell::new(0);
+        let commit = |hour, minute| offer.admit(scope, 42, Some(&next), || {
+            admit(&policy, || clock(hour, minute), || writes.set(writes.get() + 1)).is_some()
+        });
+        assert!(!commit(0, 59));
+        assert_eq!(writes.get(), 0);
+        assert!(commit(1, 0));
+        assert!(!commit(1, 1));
+        assert_eq!(writes.get(), 1);
+    }
+
+    #[test]
     fn w52_window_wait_revocation_precedes_the_first_pin_and_a_fresh_offer_is_required() {
         let scope = sample_scope();
         let next = release(77);
