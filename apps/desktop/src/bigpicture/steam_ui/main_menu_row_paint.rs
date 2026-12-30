@@ -10,8 +10,10 @@ use super::glyphs::{parse_steam_svg_edges, rasterize_steam_svg_mask};
 /// SteamOS D02 `BackgroundGlass` `darkblur` constants (`sp.css` mod 136):
 /// `rgba(0, 0, 0, 0.70)` dim paired with `8 CSS px` (`σ ≈ 11.36px` at `1.42×`)
 /// right-hand Gaussian backdrop blur matching `home.steam-menu.{home,settings}.png`.
-pub(crate) const LAUNCHER_BACKDROP_DIM: f32 = 0.70;
-pub(crate) const LAUNCHER_BACKDROP_BLUR_CSS_PX: f32 = 8.0;
+pub(crate) use super::modal_backdrop_paint::{
+    BACKGROUND_GLASS_DIM as LAUNCHER_BACKDROP_DIM,
+    BACKGROUND_GLASS_BLUR_CSS_PX as LAUNCHER_BACKDROP_BLUR_CSS_PX,
+};
 
 /// Exposed right-hand launcher canvas to the right of the sliding Left Menu panel.
 pub(crate) fn launcher_exposed_backdrop_rect(bounds: Rect, panel_right: f32) -> Rect {

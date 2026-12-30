@@ -5401,11 +5401,15 @@ fn paint_steam_qam_outer_backdrop(
     let glass = (!acc_high_contrast).then(|| super::menu::root_glass_sample(
         painter.ctx(), super::menu::DrawerEdge::Right, extent)).flatten();
     let glass_extent = glass.map_or(extent, |glass| glass.extent);
+    // Use the same current ROOT glass geometry as the Guide, independent
+    // of local QAM layout/text density. Missing root evidence retains the
+    // existing explicit caller scale (e.g. independent/fixture surfaces).
+    let glass_scale = super::steam_ui::chrome::root_launcher_glass_scale(painter.ctx()).unwrap_or(scale);
     super::steam_ui::modal_backdrop_gl::paint_launcher_qam_backdrop(
         painter,
         bounds,
         panel_left,
-        scale,
+        glass_scale,
         glass_extent,
         !acc_high_contrast,
     );
@@ -21217,12 +21221,12 @@ fn w52_root_drawer_glass_direct_swap_keeps_real_paint_without_moving_panel_or_re
     use super::menu::{self, DrawerEdge::{Left, Right}, RootGlassScope};
     use super::steam_ui::main_menu::{self, MainMenuModel, MainMenuRoute, MainMenuScope};
     let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
-    for s in [1.0_f32, 1.5] {
+    for (s, ppp) in [(1.0_f32, 1.0_f32), (1.42, 1.0), (1.5, 1.0), (1.0, 1.5), (1.5, 2.0)] {
         let ctx = egui::Context::default();
         let _gl = super::steam_ui::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
         let body = Rect::from_min_max(pos2(0.0, 40.0*s), pos2(1920.0, 1080.0-40.0*s));
         let scope = RootGlassScope { owner: 17, login: 2, page: 3, playing: None, playing_revision: 5,
-            screen: full, body, picture_scale: s, ppp: 1.0, text_scale: 100, high_contrast: false };
+            screen: full, body, picture_scale: s, ppp, text_scale: 100, high_contrast: false };
         let model = MainMenuModel { active_route: MainMenuRoute::Home, running_game: None, settings_update_pending: false };
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
@@ -21231,7 +21235,10 @@ fn w52_root_drawer_glass_direct_swap_keeps_real_paint_without_moving_panel_or_re
         let mut draw = |side: menu::DrawerEdge, switch: Option<(menu::DrawerEdge, menu::DrawerEdge)>,
                         scope: RootGlassScope, panel: f32, now: f64, closing: Option<f64>, instant: bool, visible: bool| {
             let mut sigmas = Vec::new();
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), focused: true, ..Default::default() }, |ui| {
+            let mut raw = egui::RawInput { screen_rect: Some(full), focused: true, ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+            let mut out = ctx.run_ui(raw, |ui| {
+                assert!((ui.ctx().pixels_per_point() - ppp).abs() < 0.001);
                 menu::begin_root_glass(ui.ctx(), Some((scope, side)), switch);
                 menu::root_glass_motion(ui.ctx(), side, 1.0, now, closing, 0.30, instant);
                 if !visible { return; }
@@ -21265,23 +21272,60 @@ fn w52_root_drawer_glass_direct_swap_keeps_real_paint_without_moving_panel_or_re
             assert_eq!(callbacks.len(), sigmas.len(), "actual admitted callbacks must match the painted output");
             (callbacks, body_mask, sigmas)
         };
+        let compare_same_pre_glass = |left_sigma: f32, right_sigma: f32| {
+            use super::steam_ui::modal_backdrop_paint::{BlurKernel, blur_rgba8};
+            // Use the real admitted production parameters in the shared CPU
+            // implementation, not an assumed screenshot or a simulated GL pass.
+            let left = BlurKernel::launcher_qam(left_sigma, ppp).unwrap();
+            let right = BlurKernel::launcher_qam(right_sigma, ppp).unwrap();
+            assert_eq!(left.radius, right.radius);
+            assert_eq!(left.weights, right.weights);
+            const W: usize = 96;
+            const H: usize = 64;
+            let source: Vec<u8> = (0..W * H).flat_map(|i| {
+                let v = if (i % W / 12 + i / W / 9) % 2 == 0 { 30 } else { 210 };
+                [v, 255-v, v, (i % 191 + 64) as u8]
+            }).collect();
+            let mut l = source.clone();
+            let mut r = source.clone();
+            assert!(blur_rgba8(&mut l, W, H, Rect::from_min_max(pos2(20., 5.), pos2(W as f32, 59.)), &left));
+            assert!(blur_rgba8(&mut r, W, H, Rect::from_min_max(pos2(0., 5.), pos2(76., 59.)), &right));
+            let mut changed = false;
+            for y in 5..59 {
+                for x in 20..76 {
+                    let i = (y * W + x) * 4;
+                    assert_eq!(&l[i..i+4], &r[i..i+4], "same source, shared exposed pixel {x},{y}");
+                    assert_eq!(l[i+3], source[i+3], "destination alpha retained");
+                    changed |= l[i..i+3] != source[i..i+3];
+                }
+            }
+            assert!(changed, "the common overlap must be blurred, not a sharp fallback");
+            assert_eq!(&l[..W*4*5], &source[..W*4*5]);
+            assert_eq!(&r[..W*4*5], &source[..W*4*5]);
+        };
         let (left, mask, sigmas) = draw(Left, None, scope, 0.4, 1.0, None, false, true);
         assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 8.0*s*0.4).abs() < 0.001));
+        let left_partial = sigmas.clone();
         let alpha = (255.0 * 0.70 * 0.4_f32).round() as u8;
         assert_eq!(mask, vec![alpha]);
         assert!(left[0].left() > body.left());
         let (right, mask, sigmas) = draw(Right, Some((Left, Right)), scope, 0.0, 1.1, None, false, true);
-        // Preserve the independently calibrated right 6 CSS point token.
-        // P2 sigma unification is separate; the normalized prior strength is continuous.
-        assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 6.0*s*0.4).abs() < 0.001));
+        // Both actual admitted callbacks must now agree at the inherited
+        // openness, not merely at the same normalized animation strength.
+        assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 8.0*s*0.4).abs() < 0.001));
+        assert_eq!(sigmas, left_partial);
+        compare_same_pre_glass(left_partial[0], sigmas[0]);
         assert_eq!(mask, vec![alpha], "first right frame must match the actual prior paint");
         assert_eq!(right[0], body, "new panel still starts fully retracted");
         assert!(right.iter().skip(1).all(|r| !r.intersect(body).is_positive()));
         let (_, mask, sigmas) = draw(Right, None, scope, 1.0, 1.5, None, false, true);
         assert_eq!(mask, vec![179]);
-        assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 6.0*s).abs() < 0.001));
+        assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 8.0*s).abs() < 0.001));
+        let right_full = sigmas.clone();
         let (left, mask, sigmas) = draw(Left, Some((Right, Left)), scope, 0.0, 1.6, None, false, true);
         assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 8.0*s).abs() < 0.001));
+        assert_eq!(sigmas, right_full);
+        compare_same_pre_glass(sigmas[0], right_full[0]);
         assert_eq!(mask, vec![179], "steady right-to-left must not flash clear");
         assert_eq!(left[0], body);
         let (_, closing, _) = draw(Left, None, scope, 0.35, 1.8, Some(1.7), false, true);
@@ -21309,6 +21353,67 @@ fn w52_root_drawer_glass_direct_swap_keeps_real_paint_without_moving_panel_or_re
         let contrast = RootGlassScope { high_contrast: true, ..changed };
         let (callbacks, mask, _) = draw(Right, Some((Left, Right)), contrast, 0.0, 2.8, None, false, true);
         assert!(callbacks.is_empty() && mask.is_empty(), "contrast/geometry state may not inherit");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_idle_drawer_glass_uses_current_root_geometry_not_local_text_scale() {
+    use super::steam_ui::{chrome, main_menu::{self, MainMenuModel, MainMenuRoute, MainMenuScope}, modal_backdrop_gl};
+    use super::system::display_ergonomics::ViewScalePreference::{Auto, Manual};
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let body = Rect::from_min_max(pos2(0.0, 40.0), pos2(1920.0, 1020.0));
+    let model = MainMenuModel { active_route: MainMenuRoute::Home, running_game: None, settings_update_pending: false };
+    for (mode, picture, ppp, text, expected) in [
+        (Auto { restore: 1.35 }, 1.23_f32, 1.0_f32, 150_u8, 1.42_f32),
+        (Manual(1.35), 1.2, 1.5, 125, 1.2),
+        (Auto { restore: 1.35 }, 0.9, 2.0, 150, 1.42),
+    ] {
+        let mut receipts = [Vec::new(), Vec::new()];
+        for (i, left) in [true, false].into_iter().enumerate() {
+            let ctx = egui::Context::default();
+            let _gl = modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let mut selection = main_menu::MainMenuSelection::default();
+            let palette = SteamSkinPalette::steam_deck_dark();
+            let mut raw = egui::RawInput { screen_rect: Some(full), focused: true, ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                chrome::publish_root_launcher_geometry_with_text(ui.ctx(), full, Some(mode), picture,
+                    f32::from(text) / 100.0);
+                assert!((chrome::root_launcher_glass_scale(ui.ctx()).unwrap() - expected).abs() < 0.001);
+                // Existing menu/content projection still hides the root
+                // geometry from nonstock text; glass is the narrow exception.
+                assert!(chrome::root_launcher_geometry_scale(ui.ctx()).is_none());
+                if left {
+                    focus.begin_drawer(ui, None, false, |_| false, true);
+                    // Measured Home density fallback is picture * 5/6.
+                    let _ = main_menu::draw_with_shortcut(&mut focus, &mut scroll, &mut selection,
+                        MainMenuScope::default(), ui, full, picture * (5.0/6.0), 1.0, 0.0,
+                        false, false, false, false, &model, None, None, Some(body), false);
+                } else {
+                    let (layout, scale) = LauncherQamFrame {
+                        full, body, picture_scale: picture, auto_view: mode.is_auto(),
+                    }.layout(ppp, text, false, 1.0);
+                    assert!(scale > expected, "nonstock text affects QAM rows, not glass");
+                    let p = ui.painter().with_clip_rect(full);
+                    paint_steam_qam_outer_backdrop(&p, layout.bounds, layout.panel_rect.left(), scale, 1.0, false, false);
+                    let _ = draw_steam_qam_panel(ui, layout, &palette, scale, 1.0, false);
+                }
+                receipts[i] = modal_backdrop_gl::take_test_glass_sigmas(ui.ctx());
+            });
+            out.textures_delta.clear();
+            let callbacks = out.shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Callback(_))).count();
+            assert_eq!(callbacks, 2, "one exposed body and disjoint footer callback");
+            assert_eq!(receipts[i].len(), callbacks);
+            assert!(receipts[i].iter().all(|sigma| (*sigma - 8.0*expected).abs() < 0.001));
+            let mut next = ctx.run_ui(raw, |ui| {
+                assert!(chrome::root_launcher_glass_scale(ui.ctx()).is_none(), "no stale root geometry");
+            });
+            next.textures_delta.clear();
+        }
+        assert_eq!(receipts[0], receipts[1], "actual left and right callbacks have equal sigma");
     }
 }
 
