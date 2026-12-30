@@ -326,6 +326,8 @@ fn project_family_note(state: &State, view: &FamilyProjection) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FamilyRemedy {
     ReviewCopies,
+    // Detail-only: explicit retry of the current read, never launch access.
+    RetryAvailability,
     ViewStore,
     NoAction,
 }

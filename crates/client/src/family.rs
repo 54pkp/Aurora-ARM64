@@ -210,6 +210,9 @@ pub struct RunningSnapshot {
     // Per-app identity distinguishes a fresh report from identical values
     // that return after a contradictory row or retired catalogue.
     witnesses: BTreeMap<AppId, RunningReportWitness>,
+    // Local-only negative revision: an unknown row after a contradictory
+    // report cannot resurrect an earlier missing-row gesture.
+    retired: BTreeMap<AppId, u64>,
 }
 
 impl RunningSnapshot {
@@ -682,6 +685,8 @@ pub fn refresh_trusted_copies(state: &mut State) {
                         });
                         let apps = &running.apps;
                         running.witnesses.retain(|id, _| apps.contains_key(id));
+                        running.retired.retain(|id, _| old.apps.get(id) == new.apps.get(id)
+                            && new.apps.contains_key(id));
                     }
                 }
             } else {
@@ -791,6 +796,7 @@ fn apply_running_report_at(
             steam_id,
             connection,
             witnesses: BTreeMap::new(),
+            retired: BTreeMap::new(),
         });
     }
     let Some(snapshot) = state.family_running.as_mut() else { return };
@@ -801,6 +807,7 @@ fn apply_running_report_at(
         index.missing_fenced.insert(id);
         match value {
             Some(members) => {
+                snapshot.retired.remove(&id);
                 // An equivalent fresh row renews the readout without disturbing
                 // an armed review. If it went stale, an equal row is new evidence
                 // and may not resurrect the old review across that gap.
@@ -816,6 +823,7 @@ fn apply_running_report_at(
             None => {
                 snapshot.apps.remove(&id);
                 snapshot.witnesses.remove(&id);
+                snapshot.retired.insert(id, NEXT_RUNNING_REPORT.fetch_add(1, Ordering::Relaxed));
             }
         }
     }
@@ -954,31 +962,53 @@ fn copy_occupancy_at(
     }, remaining))
 }
 
-/// Exact local review identity for one family borrowing conflict. These values
-/// are never sent as a new protocol or used to authorize launching.
+/// Exact local read identity for a family borrowing conflict or a currently
+/// scoped catalogue whose app occupancy cannot be verified. Neither is a
+/// launch grant, and the existing RPC sends only the verified group ID.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecheckKind { BorrowedBusy, Availability }
+
 #[derive(Clone, PartialEq, Eq)]
 struct FamilyRecheckKey {
+    kind: RecheckKind,
     owner: SteamId,
     epoch: u64,
     group: u64,
     app: AppId,
     source: CopySource,
     owners: Vec<SteamId>,
-    holders: Vec<FamilyPlayingMember>,
+    // None is an omitted/retired app row, never an observed empty row.
+    holders: Option<Vec<FamilyPlayingMember>>,
 }
 
 impl FamilyRecheckKey {
-    fn current(state: &State, app: AppId) -> Option<Self> {
+    fn current(state: &State, app: AppId, kind: RecheckKind) -> Option<Self> {
         let index = current_index(state)?;
-        let row = index.apps.get(&app).filter(|row| !row.excluded && !row.owned_by_viewer)?;
+        let row = index.apps.get(&app).filter(|row| !row.excluded)?;
+        if app == 0 || !state.online() || state.launch_epoch == 0
+            || !index.scope.has_connection_identity() { return None; }
         let status = inspect(state, app);
-        if !state.online() || state.launch_epoch == 0 || !status.is_borrowed() || !status.is_busy() {
-            return None;
+        let report = app_running_report(state, index, app);
+        match kind {
+            RecheckKind::BorrowedBusy => {
+                if row.owned_by_viewer || !status.is_borrowed() || !status.is_busy()
+                    || report.is_none() { return None; }
+            }
+            RecheckKind::Availability => {
+                // Static verified ownership is not occupancy. Only an actual
+                // present catalogue row whose availability is unresolved (or
+                // whose display report expired) may request a read. No absent
+                // licence, excluded app, offline or unknown family is admitted.
+                if !(status.is_owned_by_viewer() || status.is_borrowed())
+                    || (!matches!(&status.availability, Availability::Unknown)
+                        && copy_occupancy_with_lifetime(state, app).is_some()) {
+                    return None;
+                }
+            }
         }
-        let (holders, _) = app_running_report(state, index, app)?;
-        Some(Self { owner: index.scope.steam_id, epoch: state.launch_epoch,
+        Some(Self { kind, owner: index.scope.steam_id, epoch: state.launch_epoch,
             group: index.scope.family_id, app, source: status.source,
-            owners: row.owners.clone(), holders: holders.to_vec() })
+            owners: row.owners.clone(), holders: report.map(|(rows, _)| rows.to_vec()) })
     }
 }
 
@@ -1005,15 +1035,33 @@ impl PartialEq for FamilyRecheckOffer {
 impl Eq for FamilyRecheckOffer {}
 impl FamilyRecheckOffer {
     pub fn current(state: &State, app: AppId) -> Option<Self> {
-        let key = FamilyRecheckKey::current(state, app)?;
+        Self::for_kind(state, app, RecheckKind::BorrowedBusy)
+    }
+
+    /// Explicit detail-side read only for a current known family catalogue
+    /// with unavailable occupancy. Preserve the older busy-popup offer.
+    pub fn current_availability(state: &State, app: AppId) -> Option<Self> {
+        Self::for_kind(state, app, RecheckKind::Availability)
+    }
+
+    fn for_kind(state: &State, app: AppId, kind: RecheckKind) -> Option<Self> {
+        let key = FamilyRecheckKey::current(state, app, kind)?;
         let scope = family_guard_scope(state)?;
         if !scope.has_connection_identity() { return None; }
-        let (_, witness) = app_running_report(state, current_index(state)?, app)?;
+        let index = current_index(state)?;
+        let witness = app_running_report(state, index, app).map(|(_, witness)| witness);
+        // Missing versus exact empty is part of the key. A contradictory
+        // row also carries a new local-only negative revision, so an ABA
+        // of unresolved values cannot resurrect a former presentation.
+        let missing_revision = current_running(state, index)
+            .and_then(|running| running.retired.get(&app)).copied().unwrap_or(0);
+        let (running_revision, received) = witness.map_or_else(
+            || (missing_revision, RunningReportStamp::now()), |w| (w.revision, w.received));
         Some(Self { key, scope, revision: authority_revision(state)?,
-            running_revision: witness.revision, received: witness.received })
+            running_revision, received })
     }
     pub fn matches(&self, state: &State) -> bool {
-        Self::current(state, self.key.app).as_ref() == Some(self)
+        Self::for_kind(state, self.key.app, self.key.kind).as_ref() == Some(self)
     }
     /// An independently delivered, exact matching live row arrived since
     /// this offer. It is NOT an identified response to our request.
@@ -1066,14 +1114,14 @@ impl FamilyRecheckRequest {
     pub(crate) fn confirms_members(&self, members: &[SteamId]) -> bool {
         members.contains(&self.key.owner)
             && self.key.owners.iter().all(|owner| members.contains(owner))
-            && self.key.holders.iter().all(|holder| members.contains(&holder.member))
+            && self.key.holders.iter().flatten().all(|holder| members.contains(&holder.member))
     }
 }
 
 impl FamilyLaunchSnapshot {
     pub(crate) fn authorizes_recheck(&self, request: &FamilyRecheckRequest) -> bool {
         request.live() && self.0.lock().is_ok_and(|cache|
-            FamilyRecheckKey::current(&cache.state, request.key.app).as_ref() == Some(&request.key))
+            FamilyRecheckKey::current(&cache.state, request.key.app, request.key.kind).as_ref() == Some(&request.key))
     }
 }
 
@@ -1262,6 +1310,87 @@ mod tests {
 
     fn connect(s: &mut State, owner: SteamId) {
         s.apply(&Event::InventoryAccess { owner, key: std::sync::Arc::new(()) });
+    }
+
+
+    #[test]
+    fn w52_family_availability_read_only_offer_requires_live_app_and_independent_report() {
+        let status=make_family(5,&[7,8,9],vec![
+            SharedApp{app_id:42,owners:vec![8],..Default::default()},
+            SharedApp{app_id:43,owners:vec![7],..Default::default()},
+            SharedApp{app_id:44,owners:vec![8],excluded:true,..Default::default()},
+        ],vec![]);
+        let mut ui=logged_in_state(7,status.clone());
+        ui.launch_epoch=11;
+        ui.link=crate::Link::Online;
+        let actor=FamilyLaunchSnapshot::connected(7,11);
+        actor.observe(&Event::Family{steam_id:7,result:Ok(status)});
+        assert!(FamilyRecheckOffer::current(&ui,42).is_none(), "old borrowed-busy contract preserved");
+        assert!(FamilyRecheckOffer::current_availability(&ui,43).is_some(), "owned catalogue may request a read");
+        assert!(FamilyRecheckOffer::current_availability(&ui,44).is_none());
+        assert!(FamilyRecheckOffer::current_availability(&ui,45).is_none());
+        let unknown=FamilyRecheckOffer::current_availability(&ui,42).unwrap();
+        let (request,lease,mut received)=FamilyRecheckRequest::new(unknown.clone());
+        assert!(actor.authorizes_recheck(&request)&&request.belongs_to(7,11));
+        assert!(request.confirms_members(&[7,8,9])&&!request.confirms_members(&[7,9]));
+        assert!(request.take_reply().unwrap().send(FamilyRecheckResult::Requested).is_ok());
+        assert!(request.clone().take_reply().is_none());
+        assert_eq!(received.try_recv(),Ok(FamilyRecheckResult::Requested));
+        assert_eq!(inspect(&ui,42).availability,Availability::Unknown);
+        assert!(copy_occupancy(&ui,42).is_none(),"read acknowledgement isn't a copy observation");
+        assert!(unknown.matches(&ui));
+        let omitted=Event::FamilyRunningApps{steam_id:7,family_id:5,apps:vec![]};
+        actor.observe(&omitted);ui.apply(&omitted);
+        assert!(unknown.matches(&ui) && copy_occupancy(&ui,42).is_none());
+        let row=|member|Event::FamilyRunningApps{steam_id:7,family_id:5,apps:vec![
+            FamilyRunningApp{app_id:42,playing_members:vec![FamilyPlayingMember{member,owner:8}]}]};
+        let real=row(8);
+        actor.observe(&real);ui.apply(&real);
+        assert!(inspect(&ui,42).is_busy());
+        assert!(FamilyRecheckOffer::current_availability(&ui,42).is_none());
+        assert!(FamilyRecheckOffer::current(&ui,42).is_some());
+        assert!(!unknown.matches(&ui)&&!actor.authorizes_recheck(&request));
+        let contradictory=row(0);
+        actor.observe(&contradictory);ui.apply(&contradictory);
+        assert!(copy_occupancy(&ui,42).is_none());
+        let again=FamilyRecheckOffer::current_availability(&ui,42).unwrap();
+        assert_ne!(again.running_revision,unknown.running_revision);
+        assert!(!unknown.matches(&ui), "unknown ABA must retire old presentation");
+        assert!(again.matches(&ui));
+        drop(lease);
+        assert!(!request.live());
+        let (again_request,again_lease,_)=FamilyRecheckRequest::new(again);
+        assert!(actor.authorizes_recheck(&again_request));
+        actor.retire();
+        assert!(!actor.authorizes_recheck(&again_request));
+        drop(again_lease);
+        ui.link=crate::Link::Offline;
+        assert!(FamilyRecheckOffer::current_availability(&ui,42).is_none());
+    }
+
+    #[test]
+    fn w52_family_availability_stale_busy_report_does_not_clear_negative_gate() {
+        let status=make_family(5,&[7,8],vec![
+            SharedApp{app_id:42,owners:vec![8],..Default::default()}
+        ],vec![]);
+        let mut ui=logged_in_state(7,status);
+        ui.launch_epoch=11;
+        ui.link=crate::Link::Online;
+        let now=RunningReportStamp::now();
+        let stamp=RunningReportStamp{monotonic:now.monotonic-COPY_DISPLAY_AGE,
+            wall:now.wall-COPY_DISPLAY_AGE};
+        apply_running_report_at(&mut ui,7,5,&[FamilyRunningApp{app_id:42,
+            playing_members:vec![FamilyPlayingMember{member:8,owner:8}]}],stamp);
+        assert!(copy_occupancy(&ui,42).is_none());
+        assert!(FamilyRecheckOffer::current_availability(&ui,42).is_some());
+        assert!(inspect(&ui,42).is_busy());
+        assert_eq!(known_family_play_block(&ui,42),Some("All family copies in use"));
+        let prior=FamilyRecheckOffer::current_availability(&ui,42).unwrap();
+        connect(&mut ui,7);
+        assert!(!prior.matches(&ui),"retired connection can never reuse the old offer");
+        if let Some(replacement)=FamilyRecheckOffer::current_availability(&ui,42) {
+            assert!(replacement!=prior,"a valid rebuilt catalogue gets only its new offer");
+        }
     }
 
     #[test]
