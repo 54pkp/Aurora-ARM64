@@ -18585,15 +18585,28 @@ fn global_library_hits_impl(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, raw: &s
     });
     let history: std::collections::HashMap<_, _> = f.app.state.player_games.get(&f.app.state.steam_id)
         .and_then(|r| r.as_ref().ok()).into_iter().flatten().map(|g| (g.app_id, g.name.as_str())).collect();
+    // Keep the admitted native row's names only until ranking, and only under
+    // its own AppID. The cached row still contains just the chosen display
+    // title; neither hidden names nor other accounts enter this rank map.
+    let mut rank_aliases = std::collections::HashMap::<AppId, Vec<&str>>::new();
     let mut rows: Vec<_> = crate::builtin::entries(&f.app.state, &f.app.local).iter().filter_map(|e| {
         let names = [e.name, e.installed.map_or("", |g| g.name.as_str()), history.get(&e.app_id).copied().unwrap_or("")];
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let names = library_search::expand_titles(&names, aliases.as_ref()
             .and_then(|all| all.get(&e.app_id)).map(Vec::as_slice));
         let title = global_search_title(&query, &names, hidden.contains(&e.app_id), prefer_han)?;
+        if visibility.is_some() {
+            for (i, &name) in names.iter().enumerate() {
+                if name != title && !name.is_empty() && !names[..i].contains(&name) {
+                    rank_aliases.entry(e.app_id).or_default().push(name);
+                }
+            }
+        }
         Some((e.app_id, title.to_owned(), e.installed.is_some()))
     }).collect();
-    library_search::rank_filtered_entries(raw, &mut rows, |(id, title, installed)| (*id, title.as_str(), *installed, 0));
+    library_search::rank_filtered_entries_with_aliases(raw, &mut rows,
+        |(id, title, installed)| (*id, title.as_str(), *installed, 0),
+        |id| rank_aliases.get(&id).map_or(&[], Vec::as_slice));
     let hits = std::sync::Arc::new(rows);
     ui.ctx().data_mut(|d| d.insert_temp(key, (signature, proof, hits.clone())));
     Some(hits)
