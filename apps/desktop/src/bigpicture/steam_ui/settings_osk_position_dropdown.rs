@@ -73,6 +73,7 @@ pub(super) trait PickerValue: Copy + Default + Eq + 'static {
     const CHECK_LEAF_FOCUS: bool = false;
     const CHECK_KEYBOARD_VISIT: bool = false;
     const RETIRE_POINTER_ON_MOVE: bool = false;
+    const STRICT_POSITION_INPUT: bool = false;
     fn title() -> &'static str;
     fn label(self, lang: i18n::Lang) -> &'static str;
 }
@@ -82,6 +83,7 @@ impl PickerValue for OskPositionMode {
     const CHECK_LEAF_FOCUS: bool = true;
     const CHECK_KEYBOARD_VISIT: bool = true;
     const RETIRE_POINTER_ON_MOVE: bool = true;
+    const STRICT_POSITION_INPUT: bool = true;
     fn title() -> &'static str {
         title()
     }
@@ -151,6 +153,8 @@ pub(super) struct KeyboardDropdown<T> {
     focus: Focus,
     geometry: super::dropdowns::SettingsPickerGeometry,
     mixed_pointer_frame: Option<u64>,
+    composing: bool,
+    composition_frame: Option<u64>,
 }
 
 impl<T: PickerValue> KeyboardDropdown<T> {
@@ -185,6 +189,8 @@ impl<T: PickerValue> KeyboardDropdown<T> {
         self.focus = Focus::default();
         self.geometry = Default::default();
         self.mixed_pointer_frame = None;
+        self.composing = false;
+        self.composition_frame = None;
         ctx.request_repaint();
         true
     }
@@ -255,7 +261,32 @@ impl<T: PickerValue> KeyboardDropdown<T> {
             self.cancel(ctx);
             return PickerOutcome::Cancelled;
         };
-        if opened.frame == ctx.cumulative_frame_nr() {
+        let frame = ctx.cumulative_frame_nr();
+        // Inspect the original batch even when a text owner filtered the
+        // usable events earlier. This picker never consumes or retains text.
+        if T::STRICT_POSITION_INPUT {
+            use egui::{Event, ImeEvent};
+            ui.input(|input| {
+                for event in &input.raw.events {
+                    match event {
+                        Event::Ime(ImeEvent::Preedit { text, .. }) => {
+                            self.composing = !text.is_empty();
+                            self.composition_frame = Some(frame);
+                        }
+                        Event::Ime(ImeEvent::Commit(_) | ImeEvent::Disabled) => {
+                            self.composing = false;
+                            self.composition_frame = Some(frame);
+                        }
+                        Event::Ime(ImeEvent::DeleteSurrounding { .. }) => {
+                            self.composition_frame = Some(frame);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+        let composition_busy = self.composing || self.composition_frame == Some(frame);
+        if opened.frame == frame {
             ctx.request_repaint();
             return PickerOutcome::Open;
         }
@@ -269,13 +300,14 @@ impl<T: PickerValue> KeyboardDropdown<T> {
         // same card size; a prior gesture still belongs to the old surface.
         let (reflow, retired_pointer) =
             self.geometry.observe_surface(ctx, screen, requested_scale, Some(scale), pointer);
-        let frame = ctx.cumulative_frame_nr();
-        if T::RETIRE_POINTER_ON_MOVE && pointer && (moved_in_batch || self.mixed_pointer_frame.is_some()) {
+        if pointer && ((T::RETIRE_POINTER_ON_MOVE && moved_in_batch)
+            || composition_busy || self.mixed_pointer_frame.is_some())
+        {
             self.mixed_pointer_frame = Some(frame);
         } else if !pointer && self.mixed_pointer_frame != Some(frame) {
             self.mixed_pointer_frame = None;
         }
-        // A Move while the position picker owns a touch makes the whole
+        // Move or composition during an owned touch makes the entire
         // gesture ambiguous, including a later release over a row or scrim.
         // Don't re-arm on a discarded pass with no copy of the contact event.
         let mixed_pointer = self.mixed_pointer_frame.is_some();
@@ -287,7 +319,7 @@ impl<T: PickerValue> KeyboardDropdown<T> {
         let retired_pointer = retired_pointer || mixed_pointer;
         let dir = dir.filter(|dir| !pointer && !reflow && !mixed_pointer && matches!(dir, Dir::Up | Dir::Down));
         self.focus.begin_drawer(ui, dir, confirm && !pointer && !moved_in_batch
-            && !reflow && !retired_pointer, |_| false, false);
+            && !reflow && !retired_pointer && !composition_busy, |_| false, false);
         if reflow {
             self.focus.moved = self.focus.current.is_some();
             self.focus.by_pointer = false;
@@ -324,7 +356,9 @@ impl<T: PickerValue> KeyboardDropdown<T> {
                 // when the batch also contains Move. That is not consent.
                 // Its compatibility overlay retains stable option IDs, so keep
                 // the previous logical focus and await a distinct fresh input.
-                if moved_in_batch || reflow || retired_pointer {
+                if moved_in_batch || reflow || retired_pointer || composition_busy
+                    || (T::STRICT_POSITION_INPUT && (ctx.will_discard() || ctx.current_pass_index() != 0))
+                {
                     self.focus.current = prior_focus;
                     self.focus.by_pointer = false;
                     ctx.request_repaint();
@@ -604,6 +638,104 @@ pub(super) mod tests {
                 assert_eq!(bp.scroller("rows").pos, 27.0);
                 assert_eq!(bp.scroller("rows").target, 53.0);
             }
+        }
+    }
+
+    #[test]
+    fn w52_position_cjk_batch_retires_selection_without_losing_parent_at_narrow_scales() {
+        use egui::ImeEvent;
+        use super::super::dropdowns::{
+            capture_settings_dropdown, resolve_osk_position_dropdown, try_open_osk_position_row,
+        };
+        use super::super::super::Press;
+
+        for scale in [1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(KEYBOARD, 0.0);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+            super::super::super::paint::set_reduced_motion_ctx(&ctx, true);
+            bp.settings.osk_prefs_loaded = true;
+            bp.scroller("rows").pos = 27.0;
+            bp.scroller("rows").target = 53.0;
+            let initial = bp.settings.osk_prefs.position;
+            let target = OskPositionMode::DockTop;
+            assert_ne!(initial, target);
+            let id = Id::unique(("sp-dropdown-opt", title(), index(target)));
+            let mut writes = Vec::<OskPreferences>::new();
+            let viewport = Rect::from_min_size(Pos2::ZERO, vec2(436.0, 320.0));
+            let drive = |bp: &mut BigPicture, writes: &mut Vec<OskPreferences>,
+                         opening, events, mut presses| {
+                let mut raw = egui::RawInput {
+                    focused: true, screen_rect: Some(viewport), events, ..Default::default()
+                };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                let mut out = ctx.run_ui(raw, |ui| {
+                    if opening {
+                        assert!(try_open_osk_position_row(bp, &ctx, ROW_KEY, true, true));
+                    }
+                    let input = capture_settings_dropdown(bp, &ctx, &mut presses, true, true);
+                    assert!(input.blocks_background && presses.is_empty());
+                    bp.focus.pause_frame();
+                    resolve_osk_position_dropdown(bp, ui, viewport, scale, &input, |prefs| {
+                        writes.push(prefs.clone());
+                    });
+                });
+                out.textures_delta.clear();
+            };
+            let preedit = || Event::Ime(ImeEvent::Preedit { text: "ni".into(), active_range_chars: None });
+            let commit = || Event::Ime(ImeEvent::Commit("\u{4f60}".into()));
+            let confirm = || vec![(Press::A, false)];
+            drive(&mut bp, &mut writes, true, vec![], vec![]);
+            drive(&mut bp, &mut writes, false, vec![], vec![]);
+            let pos = ctx.read_response(id).expect("visible narrow option").interact_rect.center();
+            assert!(viewport.contains(pos));
+            bp.settings.osk_position_dropdown.focus.redirect_direction(id);
+            drive(&mut bp, &mut writes, false, vec![preedit()], confirm());
+            drive(&mut bp, &mut writes, false, vec![], confirm());
+            drive(&mut bp, &mut writes, false, vec![commit()], confirm());
+            assert!(writes.is_empty());
+            assert!(bp.settings.osk_position_dropdown.is_open());
+            assert_eq!(bp.settings.osk_position_dropdown.focus.current, Some(id));
+
+            let pointer = |pressed| Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            drive(&mut bp, &mut writes, false, vec![preedit(), Event::PointerMoved(pos), pointer(true)], vec![]);
+            drive(&mut bp, &mut writes, false, vec![commit()], vec![]);
+            drive(&mut bp, &mut writes, false, vec![pointer(false)], vec![]);
+            assert!(writes.is_empty(), "old contact must not re-arm after commit at {scale}");
+            assert!(bp.settings.osk_position_dropdown.is_open());
+
+            // Cancel still beats the composition and A in the same batch.
+            drive(&mut bp, &mut writes, false, vec![preedit()], vec![(Press::A, false), (Press::B, false)]);
+            assert!(writes.is_empty());
+            assert!(!bp.settings.osk_position_dropdown.is_open());
+            assert_eq!(bp.focus.current, Some(root_focus_id()));
+            assert_eq!(bp.page(), Page::Settings);
+
+            drive(&mut bp, &mut writes, true, vec![], vec![]);
+            drive(&mut bp, &mut writes, false, vec![], vec![]);
+            let old_visit = bp.settings.osk_position_dropdown.opened.unwrap().visit;
+            assert_eq!(old_visit, Some(KeyboardPrefsVisit::for_root(&bp, &ctx)));
+            bp.settings.osk_position_dropdown.focus.redirect_direction(id);
+            bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
+            drive(&mut bp, &mut writes, false, vec![], confirm());
+            assert!(writes.is_empty(), "A belonged to the retired visit at {scale}");
+            assert!(!bp.settings.osk_position_dropdown.is_open());
+            assert_eq!(bp.focus.current, Some(root_focus_id()));
+
+            drive(&mut bp, &mut writes, true, vec![], vec![]);
+            drive(&mut bp, &mut writes, false, vec![], vec![]);
+            bp.settings.osk_position_dropdown.focus.redirect_direction(id);
+            drive(&mut bp, &mut writes, false, vec![], confirm());
+            assert_eq!(writes.len(), 1, "fresh A should save exactly once at {scale}");
+            assert_eq!(bp.settings.osk_prefs.position, target);
+            assert_eq!(bp.focus.current, Some(root_focus_id()));
+            assert_eq!(bp.scroller("rows").pos, 27.0);
+            assert_eq!(bp.scroller("rows").target, 53.0);
         }
     }
 
