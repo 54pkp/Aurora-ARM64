@@ -5363,6 +5363,20 @@ fn hud_copy(toast: &crate::app::Toast, hide_chat_previews: bool) -> (String, Str
     achievement_notifications::format_hud_toast(&title, &body, hide_chat_previews)
 }
 
+fn has_renderable_priority_feedback(
+    toasts: HudView<'_>, hide_chat_previews: bool, main_now: f64, feedback_only: bool,
+) -> bool {
+    hud_candidates(toasts, feedback_only).any(|toast| {
+        if !toast.feedback_priority().survives_quiet()
+            || hud_elapsed_ms(toast.until, main_now).is_none()
+        {
+            return false;
+        }
+        let (title, body) = hud_copy(toast, hide_chat_previews);
+        !title.is_empty() || !body.is_empty()
+    })
+}
+
 fn overlay_toast_signature(toasts: HudView<'_>, hide_chat_previews: bool, feedback_only: bool) -> Vec<(String, String, u64, bool)> {
     hud_candidates(toasts, feedback_only)
         .map(|toast| {
@@ -6342,21 +6356,31 @@ fn content(
     sync_hud_quiet(app, main_now);
     app.overlay.set_achievement_private(app.prefs.hide_chat_previews);
     let notifications_enabled = popups.achievements && app.overlay.enabled && app.prefs.overlay_enabled;
-    if (notifications_enabled && app.overlay.achievement_notifications.visible()) || !app.overlay.hud_quiet.allowed(&app.toasts).is_empty() {
+    let hud_toasts = app.overlay.hud_quiet.allowed(&app.toasts);
+    let award_visible = notifications_enabled && app.overlay.achievement_notifications.visible();
+    if award_visible || !hud_toasts.is_empty() {
         let corner = popups.corner;
         let reduced_motion = steam_skin && crate::bigpicture::steam_skin_overlay::toast_reduced_motion(
             &mut app.bigpicture, &app.prefs,
         );
         let placement = ToastPlacement::from_policy(ctx.content_rect(), corner, app.overlay.open);
-        let occupied = if notifications_enabled {
+        let feedback_only = app.overlay.game.is_some() && suppress_passive_in_drm();
+        // A routine achievement must not reserve the only card's space ahead
+        // of visible, higher-priority typed feedback. Both skins use this gate.
+        let feedback_preempts_award = award_visible && placement.bounds.is_positive()
+            && (in_game_renderer || !is_odin_session())
+            && has_renderable_priority_feedback(hud_toasts, app.prefs.hide_chat_previews, main_now, feedback_only);
+        let occupied = if feedback_preempts_award {
+            app.overlay.achievement_notifications.yield_to_priority_feedback();
+            None
+        } else if award_visible {
             app.overlay.achievement_notifications.show_at(&ctx, chrome_t, placement, reduced_motion)
         } else {
             None
         };
         render_toasts_hud_view(
-            app.overlay.hud_quiet.allowed(&app.toasts), app.prefs.hide_chat_previews, steam_skin, &ctx, chrome_t,
-            main_now, in_game_renderer, placement.after(occupied), reduced_motion,
-            app.overlay.game.is_some() && suppress_passive_in_drm(),
+            hud_toasts, app.prefs.hide_chat_previews, steam_skin, &ctx, chrome_t,
+            main_now, in_game_renderer, placement.after(occupied), reduced_motion, feedback_only,
         );
     }
     overview_window(app, &ctx, chrome_t);
@@ -9970,6 +9994,22 @@ mod overlay_page_tests {
         assert_eq!(toast_opacity(hold.elapsed_ms, hold.duration_ms), 1.0);
         let exit = steam_hud_toast_spec(&toast, false, 4.9).unwrap();
         assert!(toast_opacity(exit.elapsed_ms, exit.duration_ms) < 1.0);
+    }
+
+    #[test]
+    fn m25h_only_renderable_typed_feedback_preempts_an_award() {
+        use crate::app::Toast;
+        let quiet = HudQuiet { muted: true, hidden_through: Some(300.0) };
+        let feedback = |title, body, until| Toast::feedback_for_test(title, body, until);
+        let live = [feedback("Recording failed", "", 104.5)];
+        assert!(has_renderable_priority_feedback(quiet.allowed(&live), false, 100.0, true));
+        assert!(!has_renderable_priority_feedback(quiet.allowed(&live), false, 99.0, true));
+        assert!(!has_renderable_priority_feedback(quiet.allowed(&live), false, 104.5, true));
+        assert!(!has_renderable_priority_feedback(quiet.allowed(&live), false, f64::NAN, true));
+        let blank = [feedback(" \t", " \n", 104.5)];
+        assert!(!has_renderable_priority_feedback(quiet.allowed(&blank), false, 100.0, true));
+        let routine = [Toast::chat_for_test("Critical error", "not typed feedback", 104.5)];
+        assert!(!has_renderable_priority_feedback(HudQuiet::default().allowed(&routine), false, 100.0, false));
     }
 
     #[test]
