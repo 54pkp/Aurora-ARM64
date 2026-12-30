@@ -647,3 +647,71 @@ mod tests {
         assert!(!bp.osk_open());
     }
 }
+
+#[cfg(test)]
+#[test]
+fn m26o_nickname_back_then_adjacent_friend_does_not_adopt_draft_or_ime() {
+    use egui::{Event, ImeEvent};
+
+    let mut bp = BigPicture::game_drawer();
+    bp.switch_tab(Tab::Friends, 0.1, true);
+    let context = egui::Context::default();
+    let open_fixture = |bp: &mut BigPicture, recipient, visit_time, original: &str| {
+        bp.open(Page::Friend(recipient), visit_time);
+        let scope = Scope {
+            friend: FriendInviteScope {
+                owner: 7, login: 8, launch: 9, visit: bp.page_focus_epoch, recipient,
+            },
+            connection_floor: 2,
+        };
+        let opener = Id::unique(("nickname-opener-fixture", recipient));
+        bp.friend_nickname = Some(Editor::new(scope, 12, Some(original.into()), opener));
+        (scope, opener)
+    };
+
+    let (old_scope, old_opener) = open_fixture(&mut bp, 17, 1.0, "old alias");
+    let old_target = bp.friend_nickname.as_ref().unwrap().target(&bp).unwrap();
+    bp.friend_nickname.as_mut().unwrap().text = "unsaved synthetic draft".into();
+    bp.back(1.1); // OSK
+    assert_eq!(bp.friend_nickname.as_ref().unwrap().text, "unsaved synthetic draft");
+    bp.back(1.2); // editor
+    assert!(bp.friend_nickname.is_none());
+    assert_eq!(bp.focus.current, Some(old_opener));
+    bp.back(1.3); // actual Friends root
+    assert_eq!(bp.page(), Page::Tab(Tab::Friends));
+
+    for (recipient, time, alias) in [(29, 2.0, "another alias"), (17, 3.0, "renamed alias")] {
+        let (scope, opener) = open_fixture(&mut bp, recipient, time, alias);
+        assert!(scope != old_scope);
+        let edit = bp.friend_nickname.as_ref().unwrap();
+        assert_ne!(edit.target(&bp), Some(old_target));
+        assert_eq!(edit.text, alias);
+
+        // A terminal IME commit (and its same-batch Text echo) from the old
+        // editor cannot enter the new editor without a fresh preedit.
+        let mut output = context.run_ui(egui::RawInput {
+            focused: true,
+            events: vec![Event::Ime(ImeEvent::Commit("late fixture".into())), Event::Text("late fixture".into())],
+            ..Default::default()
+        }, |ui| {
+            prepare_native_ime(&mut bp, ui.ctx());
+            assert!(!ui.input(|i| i.events.iter().any(|e| matches!(e,
+                Event::Text(s) if s == "late fixture"))));
+            assert_eq!(bp.friend_nickname.as_ref().unwrap().text, alias);
+        });
+        output.textures_delta.clear();
+
+        bp.back(time + 0.1);
+        let edit = bp.friend_nickname.as_mut().unwrap();
+        edit.text = "fresh synthetic draft".into();
+        edit.sync_final_text();
+        let desired = edit.desired();
+        assert!(!edit.request_ready(Some(old_scope), Some(&edit.original), u64::MAX, &desired));
+        assert!(edit.request_ready(Some(scope), Some(&edit.original), u64::MAX, &desired));
+        bp.back(time + 0.2);
+        assert!(bp.friend_nickname.is_none());
+        assert_eq!(bp.focus.current, Some(opener));
+        bp.back(time + 0.3);
+        assert_eq!(bp.page(), Page::Tab(Tab::Friends));
+    }
+}
