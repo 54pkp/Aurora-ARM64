@@ -1826,6 +1826,7 @@ struct SectionState {
     // Once the user scrolls away, don't pull this row back until focus moves.
     steam_manual_row: Option<Id>,
     soundtrack_presented: QamPresentedGate<QamSoundtrackPaintKey>,
+    soundtrack_return_seed: Option<(QamSoundtrackScope, QamSoundtrackBookmark)>,
 }
 
 // The renderer and the focus reveal use exactly the same complete card.
@@ -2787,6 +2788,48 @@ fn qam_soundtrack_cover_for<T>(
     lookup(metadata.bookmark.app)
 }
 
+/// Managed cover lookup can straddle a worker publication. Publish neither
+/// the old text nor the old cover/actions if that exact readback has retired.
+fn qam_soundtrack_confirm_paint<T>(
+    shown: &super::soundtrack::Snapshot,
+    cover: Option<T>,
+    current: Option<super::soundtrack::Snapshot>,
+) -> Option<Option<T>> {
+    (current.as_ref() == Some(shown)).then_some(cover)
+}
+
+fn qam_soundtrack_return_retarget(
+    seed: &mut Option<(QamSoundtrackScope, QamSoundtrackBookmark)>,
+    focused: Option<Id>,
+    scope: Option<QamSoundtrackScope>,
+    current: Option<QamSoundtrackBookmark>,
+) -> Option<Id> {
+    let (original_scope, original) = seed.take()?;
+    (focused == Some(original.detail_id(original_scope))
+        && (scope != Some(original_scope) || current != Some(original)))
+        .then(|| qa_id("browse-soundtracks"))
+}
+
+fn settle_qam_soundtrack_return(
+    rows: &mut DrawerRows<'_>,
+    seed: &mut Option<(QamSoundtrackScope, QamSoundtrackBookmark)>,
+    scope: Option<QamSoundtrackScope>,
+    detail: Option<QamSoundtrackBookmark>,
+) {
+    // Do not settle from a sizing/inert pass before the reopened drawer can
+    // present its real current source. An old A/touch cannot fall to Browse.
+    if !rows.active || !rows.ui.is_enabled() || !rows.ui.is_visible()
+        || rows.ui.is_sizing_pass() || rows.ui.ctx().will_discard()
+    {
+        return;
+    }
+    if let Some(id) = qam_soundtrack_return_retarget(seed, rows.focus.current, scope, detail) {
+        rows.focus.take_press();
+        rows.focus.retire_drawer_pointer_for_repaint();
+        rows.focus.redirect_direction(id);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct QamSoundtrackPaintKey {
     scope: QamSoundtrackScope,
@@ -2846,6 +2889,26 @@ fn retire_qam_soundtrack_focus(
     rows.focus.redirect_direction(browse);
 }
 
+fn retire_qam_soundtrack_source(
+    rows: &mut DrawerRows<'_>,
+    gate: &mut QamPresentedGate<QamSoundtrackPaintKey>,
+    frame: u64,
+    admit_input: bool,
+    speculative: bool,
+) {
+    if admit_input && (speculative || gate.scope.is_some())
+        && rows.active && rows.ui.is_enabled() && rows.ui.is_visible()
+        && !rows.ui.ctx().will_discard()
+    {
+        retire_qam_soundtrack_focus(rows, gate.scope, None);
+        // Geometry may move Browse into a retired action's rectangle. A
+        // held/released press cannot transfer with that geometry.
+        rows.focus.take_press();
+        rows.focus.retire_drawer_pointer_for_repaint();
+    }
+    gate.observe(None, frame);
+}
+
 fn qam_soundtrack_command(
     shown: QamSoundtrackWitness,
     current: QamSoundtrackWitness,
@@ -2868,6 +2931,7 @@ fn draw_qam_soundtrack(
     rows: &mut DrawerRows<'_>,
     app: &crate::app::SteamApp,
     gate: &mut QamPresentedGate<QamSoundtrackPaintKey>,
+    return_seed: &mut Option<(QamSoundtrackScope, QamSoundtrackBookmark)>,
     scope: Option<QamSoundtrackScope>,
     admit_input: bool,
     detail_admit: bool,
@@ -2877,8 +2941,8 @@ fn draw_qam_soundtrack(
     let ctx = rows.ui.ctx().clone();
     let frame = ctx.cumulative_frame_nr();
     let Some(scope) = scope else {
-        if admit_input { retire_qam_soundtrack_focus(rows, gate.scope, None); }
-        gate.observe(None, frame);
+        settle_qam_soundtrack_return(rows, return_seed, None, None);
+        retire_qam_soundtrack_source(rows, gate, frame, admit_input, false);
         return None;
     };
     // Observe only the native worker's published readback; no I/O or media request.
@@ -2886,8 +2950,8 @@ fn draw_qam_soundtrack(
         ctx.request_repaint_after(Duration::from_millis(250));
     }
     let Some(snapshot) = super::soundtrack::snapshot(app) else {
-        if admit_input { retire_qam_soundtrack_focus(rows, gate.scope, None); }
-        gate.observe(None, frame);
+        settle_qam_soundtrack_return(rows, return_seed, Some(scope), None);
+        retire_qam_soundtrack_source(rows, gate, frame, admit_input, false);
         return None;
     };
     let shown = QamSoundtrackWitness::from_snapshot(&snapshot);
@@ -2895,8 +2959,8 @@ fn draw_qam_soundtrack(
     let detail = metadata.as_ref().map(|m| m.bookmark);
     let card = rows.next_rect(if detail.is_some() { 138.0 } else { 90.0 });
     let Some(layout) = qam::panel_paint::SoundtrackCardLayout::new(card, rows.s, detail.is_some()) else {
-        if admit_input { retire_qam_soundtrack_focus(rows, gate.scope, None); }
-        gate.observe(None, frame);
+        settle_qam_soundtrack_return(rows, return_seed, Some(scope), None);
+        retire_qam_soundtrack_source(rows, gate, frame, admit_input, false);
         return None;
     };
     let clip = rows.clip.intersect(rows.ui.clip_rect());
@@ -2909,12 +2973,21 @@ fn draw_qam_soundtrack(
         scope, shown, card, clip, detail,
         paint_metrics: (rows.s.to_bits(), ctx.pixels_per_point().to_bits()),
     };
-    if admit_input { retire_qam_soundtrack_focus(rows, gate.scope, Some(key)); }
-    let armed = gate.observe(visible.then_some(key), frame);
-    let cover = layout.cover_rect(rows.s)
+    let candidate = layout.cover_rect(rows.s)
         .filter(|rect| rect.intersect(clip).is_positive())
         .and_then(|rect| qam_soundtrack_cover_for(&app.state, Some(scope), Some(&snapshot), |current|
             qam::activity::soundtrack_cover(rows.ui, app, current, rect)));
+    let Some(cover) = qam_soundtrack_confirm_paint(&snapshot, candidate, super::soundtrack::snapshot(app)) else {
+        settle_qam_soundtrack_return(rows, return_seed, Some(scope), None);
+        retire_qam_soundtrack_source(rows, gate, frame, admit_input, true);
+        // Discard the speculative card layout before registering idle Browse.
+        rows.y = card.top();
+        ctx.request_repaint();
+        return None;
+    };
+    settle_qam_soundtrack_return(rows, return_seed, Some(scope), detail);
+    if admit_input { retire_qam_soundtrack_focus(rows, gate.scope, Some(key)); }
+    let armed = gate.observe(visible.then_some(key), frame);
     let (intent, pressed) = qam::activity::soundtrack_card(
         rows, card, layout, &snapshot.title, metadata.as_ref().map(|m| m.album), cover,
         key.identity(), key.detail_id(), shown.controls(),
@@ -3068,9 +3141,6 @@ pub(super) fn return_from_qam_soundtrack_detail(
     {
         return false;
     }
-    let current = super::soundtrack::snapshot(app).as_ref()
-        .and_then(|snapshot| qam_soundtrack_metadata(&app.state, snapshot))
-        .map(|m| m.bookmark);
     bp.back(now);
     if bp.stack.len() != saved.depth || bp.page() != saved.origin {
         // The ordinary Back already received this edge. Do not retry it.
@@ -3088,11 +3158,17 @@ pub(super) fn return_from_qam_soundtrack_detail(
         visit: drawer.visit, page: bp.page_focus_epoch, wake: saved.foreground.wake,
         viewport: saved.foreground.viewport,
     };
+    let current = super::soundtrack::snapshot(app).as_ref()
+        .and_then(|snapshot| qam_soundtrack_metadata(&app.state, snapshot))
+        .map(|m| m.bookmark);
     let section = &mut drawer.sections[Section::Media.index()];
     section.focus.redirect_direction(qam_soundtrack_return_focus(scope, saved.bookmark, current));
-    if current == Some(saved.bookmark) && saved.scroll.is_finite() && saved.scroll >= 0.0 {
-        section.scroll.pos = saved.scroll;
-        section.scroll.target = saved.scroll;
+    if current == Some(saved.bookmark) {
+        section.soundtrack_return_seed = Some((scope, saved.bookmark));
+        if saved.scroll.is_finite() && saved.scroll >= 0.0 {
+            section.scroll.pos = saved.scroll;
+            section.scroll.target = saved.scroll;
+        }
     }
     bp.quick_access = Some(drawer);
     bp.apply_focus_event(FocusEvent::OpenRightQam);
@@ -3175,6 +3251,34 @@ fn w52_qam_soundtrack_cover_never_reuses_previous_album_or_owner() {
 }
 
 #[test]
+fn w52_qam_soundtrack_late_cover_needs_the_same_live_worker_readback() {
+    let first = super::soundtrack::Snapshot {
+        app_id: 10, title: "Synthetic track".into(), paused: false, generation: 9,
+        can_previous: false, can_next: true,
+    };
+    // Same title and album, different track generation; then same title on
+    // another album, then stopped/expired/revoked. Old paint is never adopted.
+    let next = super::soundtrack::Snapshot { generation: 10, ..first.clone() };
+    let other = super::soundtrack::Snapshot { app_id: 11, generation: 11, ..first.clone() };
+    let blank_cover = Some([0_u8; 4]);
+    let mut gate = QamPresentedGate::default();
+    assert!(!gate.observe(Some(first.generation), 40));
+    assert!(gate.presented(40, true, true));
+    assert!(gate.observe(Some(first.generation), 41));
+    for readback in [Some(next.clone()), Some(other.clone()), None] {
+        assert_eq!(qam_soundtrack_confirm_paint(&first, blank_cover, readback), None);
+    }
+    assert!(!gate.observe(None, 41));
+    assert_eq!(qam_soundtrack_confirm_paint(&next, None::<[u8; 4]>, Some(next.clone())), Some(None));
+    assert_eq!(qam_soundtrack_confirm_paint(&other, blank_cover, Some(other.clone())), Some(blank_cover));
+    assert!(!gate.observe(Some(other.generation), 42));
+    assert!(!gate.presented(42, true, false)); // release from the retired card
+    assert!(!gate.observe(Some(other.generation), 43));
+    assert!(gate.presented(43, true, true));
+    assert!(gate.observe(Some(other.generation), 44)); // a new edge is admissible
+}
+
+#[test]
 fn w52_qam_soundtrack_detail_back_is_exact_and_falls_to_browse_on_stale_readback() {
     let mut bp = BigPicture::default();
     let scope = QamSoundtrackScope {
@@ -3199,6 +3303,20 @@ fn w52_qam_soundtrack_detail_back_is_exact_and_falls_to_browse_on_stale_readback
     assert_ne!(saved.foreground, QamSoundtrackForeground { wake: 4, ..current });
     assert_ne!(saved.foreground, QamSoundtrackForeground { configure: Some(4), ..current });
     assert_eq!(qam_soundtrack_return_focus(scope, mark, Some(mark)), mark.detail_id(scope));
+    // A later retirement between Back and the first real QAM paint cannot
+    // restore the old detail row or transfer focus from a user's new choice.
+    let mut seed = Some((scope, mark));
+    assert_eq!(qam_soundtrack_return_retarget(&mut seed, Some(mark.detail_id(scope)), Some(scope), Some(mark)), None);
+    assert_eq!(seed, None);
+    let mut seed = Some((scope, mark));
+    assert_eq!(qam_soundtrack_return_retarget(&mut seed, Some(mark.detail_id(scope)), Some(scope), None),
+        Some(qa_id("browse-soundtracks")));
+    let mut seed = Some((scope, mark));
+    assert_eq!(qam_soundtrack_return_retarget(&mut seed, Some(mark.detail_id(scope)),
+        Some(QamSoundtrackScope { wake: scope.wake + 1, ..scope }), Some(mark)),
+        Some(qa_id("browse-soundtracks")));
+    let mut seed = Some((scope, mark));
+    assert_eq!(qam_soundtrack_return_retarget(&mut seed, Some(Id::new("other-row")), Some(scope), None), None);
     for retired in [None, Some(QamSoundtrackBookmark { generation: 13, ..mark }),
         Some(QamSoundtrackBookmark { app: 11, ..mark }),
         Some(QamSoundtrackBookmark { catalog: QamSoundtrackCatalogKey { turn: 13, ..mark.catalog }, ..mark })]
@@ -7983,8 +8101,8 @@ fn show_with_geometry(
                     && input.dir.is_none() && input.stick == 0.0;
                 let neutral = !input.press && input.dir.is_none() && input.stick == 0.0;
                 let detail = draw_qam_soundtrack(
-                    &mut rows, f.app, &mut section.soundtrack_presented, scope,
-                    admit, detail_admit, neutral,
+                    &mut rows, f.app, &mut section.soundtrack_presented, &mut section.soundtrack_return_seed,
+                    scope, admit, detail_admit, neutral,
                 );
                 if let Some(detail) = detail
                     && open_qam_soundtrack_detail(bp, f.app, rows.ui.ctx(), detail, section.scroll.pos, f.now)
