@@ -691,6 +691,7 @@ fn w52_device_badges_use_slots_or_stable_private_key_order_without_showing_keys(
 #[test]
 fn w52_device_long_labels_wrap_at_150_percent_without_losing_discriminator() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let label = "#2 LangerContr\u{00f4}leurSansEspace\u{2013}mandat\u{00e9}\u{2013}\u{041a}\u{043e}\u{043d}\u{0442}\u{0440}\u{043e}\u{043b}\u{043b}\u{0435}\u{0440}UltraLongEdition";
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         let width = 150.0;
@@ -702,7 +703,7 @@ fn w52_device_long_labels_wrap_at_150_percent_without_losing_discriminator() {
         assert!(galley.size().x <= width + 1.0);
         assert!(galley.size().y + 14.0 * 1.5 > 64.0 * 1.5);
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
 
 pub(crate) fn settings_id(app_id: AppId) -> Id {
@@ -1763,6 +1764,7 @@ fn w34_overview_axis_real_pointer_and_pad_only_emit_scoped_review() {
     let pointer=|pressed|Event::PointerButton{pos:target,button:PointerButton::Primary,pressed,
         modifiers:Modifiers::NONE};
     let ctx=egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let mut focus=Focus::default();
     let mut time=1.0;
     let mut frame=|field,axes,dir,press,events,clip|{
@@ -1778,7 +1780,7 @@ fn w34_overview_axis_real_pointer_and_pad_only_emit_scoped_review() {
                 assert!(!take_overview_axis_witness(ui,42,field,proof,proposed,card));
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         action
     };
     assert_eq!(frame(Field::StickGain,axes,None,false,vec![],screen),None);
@@ -1841,6 +1843,7 @@ fn w34_axis_touch_keeps_its_contact_even_on_a_long_slider_drag(){
 fn w34_axis_review_witness_rejects_stale_or_discarded_draw(){
     use ControllerAxisField as Field;
     let ctx=egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ctx.options_mut(|o|o.max_passes=std::num::NonZeroUsize::new(2).unwrap());
     let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(800.0,600.0));
     let row=overview_paint::overview_axis_row(60.0,500.0,100.0,1.0,true);
@@ -1860,7 +1863,7 @@ fn w34_axis_review_witness_rejects_stale_or_discarded_draw(){
         ui.ctx().data_mut(|d|d.insert_temp(key,actual));
         assert!(!take_overview_axis_witness(ui,42,Field::StickGain,proof,Some(137),row.card));
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     assert_eq!(passes,2);
 }
 
@@ -2702,6 +2705,7 @@ mod tests {
         assert_eq!(action_set_labels(quick),vec!["Verified source set",t!("Browse Action Sets")]);
         assert!(action_set_browse_needed(quick));
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut focus=Focus::default();
         let mut target=None;
         let mut intent=None;
@@ -2715,7 +2719,7 @@ mod tests {
                 focus.begin(ui,None,false);
                 intent=draw_controller_overview(ui,&mut focus,view,0.0,1.0,&model).1;
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let labels:Vec<_>=out.shapes.iter().filter_map(|shape|match &shape.shape{
                 egui::Shape::Text(text)=>Some(text.galley.text()), _=>None
             }).collect();
@@ -2735,6 +2739,7 @@ mod tests {
         use ControllerOverviewAction as Action;
         for s in [1.0_f32, 1.25, 1.42, 1.5] {
             let ctx=egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus=Focus::default();
             let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,1800.0));
             let mut fixture=ControllerOverviewModel {
@@ -2759,12 +2764,12 @@ mod tests {
                 assert_eq!(action_set_labels(quick),vec![t!("Browse Action Sets")]);
                 assert!(quick.active_action_set.is_none());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),..Default::default()},|ui|{
                 focus.begin(ui,None,true);
                 assert_eq!(draw_controller_overview_mode(ui,&mut focus,view,0.0,s,&fixture,None).1,Some(Action::SelectActionSet(None)));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             // Readback supersedes recovery: the old action cannot remain a hit
             // target when the actual source supplies selectable identities.
             fixture.quick.as_mut().unwrap().action_sets=test_action_sets();
@@ -2778,7 +2783,7 @@ mod tests {
                     assert!(ui.ctx().read_response(overview_action_set_id(fixture.app_id,Some(proof))).is_some());
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -2795,6 +2800,7 @@ mod tests {
             (Some(t!("No source layout")), false, false),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             let app_id = 42;
             let model = ControllerOverviewModel {
@@ -2835,7 +2841,7 @@ mod tests {
                 focus.begin(ui, None, false);
                 intent = draw_controller_overview_mode(ui, &mut focus, view, 0.0, 1.0, &model, None).1;
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(intent, None);
             let card_contains = |label: &str| out.shapes.iter().any(|item| match &item.shape {
                 egui::Shape::Text(text) => text.galley.text() == label && layout.current.contains(text.pos),
@@ -2858,7 +2864,7 @@ mod tests {
                 focus.begin(ui, None, true);
                 intent = draw_controller_overview_mode(ui, &mut focus, view, 0.0, 1.0, &model, None).1;
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(intent, can_edit.then_some(Action::ChooseLayout));
         }
     }
@@ -2897,6 +2903,7 @@ mod tests {
                 Action::ToggleExtendedButtons(true)),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             let mut actual = None;
             let quick = fixture.quick.as_mut().unwrap();
@@ -2922,7 +2929,7 @@ mod tests {
                     focus.begin(ui, None, false);
                     actual = draw_controller_overview(ui, &mut focus, view, 0.0, 1.0, &fixture).1;
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let labels: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) => Some(text.galley.text()),
                     _ => None,
@@ -2965,6 +2972,7 @@ mod tests {
         use ControllerOverviewAction as A;
         for (scale,lang) in [(1.0,i18n::Lang::English),(1.42,i18n::Lang::SimplifiedChinese),(1.5,i18n::Lang::French)] {
             let ctx=egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,1800.0));
             let mut bp=BigPicture::default();
@@ -3016,7 +3024,7 @@ mod tests {
                         }
                     }
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert_eq!(actual,want);
                 assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
                     if text.galley.text()==status && !text.galley.elided)));
@@ -3038,6 +3046,7 @@ mod tests {
     fn w52_odin_motion_settings_touch_cannot_follow_reader_generation() {
         use ControllerOverviewAction as A;
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,1800.0));
         let mut focus=Focus::default();
         let id=42;
@@ -3087,7 +3096,7 @@ mod tests {
                     }
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(actual,want);
             time+=0.1;
         }
@@ -3096,6 +3105,7 @@ mod tests {
     #[test]
     fn w52_controller_browse_arrow_protects_only_real_painted_glyph_not_card() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,1600.0));
         let mut focus=Focus::default();
@@ -3119,7 +3129,7 @@ mod tests {
                         if editing {card=ui.ctx().read_response(choose_layout_id(id)).map(|r|r.rect);}
                     }
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 if editing {
                     let arrow=protection.expect("real emitted Browse arrow");
                     let card=card.expect("original actual Browse target");
@@ -3137,6 +3147,7 @@ mod tests {
     fn w50_gyro_overview_requires_current_painted_qualification_not_sensor_advertisement() {
         use ControllerOverviewAction as A;
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1400.0,1600.0));
         let mut focus=Focus::default();
         let id=42;
@@ -3175,7 +3186,7 @@ mod tests {
                     }
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             if proof.is_none() {
                 let painted=|label:&str|out.shapes.iter().any(|shape|
                     matches!(&shape.shape,egui::Shape::Text(text) if text.galley.text()==label));
@@ -3188,6 +3199,7 @@ mod tests {
     #[test]
     fn w50_r5_independent_sub_geometry_and_stale_contact_guard() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,1080.0));
         let mut output=ctx.run_ui(egui::RawInput {screen_rect:Some(view),..Default::default()},|ui|{
             for s in [1.0,1.25,1.42,1.5] {
@@ -3206,7 +3218,7 @@ mod tests {
                 assert!(narrow.height>=narrow.gear.bottom()-20.0);
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         let id=Id::new("r5-sub-contact");
         let a=Id::new("old-scope");
         let b=Id::new("new-scope");
@@ -3224,7 +3236,7 @@ mod tests {
                 let actual=rear_sub_witness(ui,id,card,view,proof,true,edge==Some(false));
                 if ui.ctx().current_pass_index()==0 {assert_eq!(actual,want);}
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 
@@ -3261,6 +3273,7 @@ mod tests {
         ]);
         for (id,want) in targets {
             let ctx=egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus=Focus::default();
             let mut target=None;
             let mut action=None;
@@ -3274,7 +3287,7 @@ mod tests {
                     focus.begin(ui,None,false);
                     action=draw_controller_overview_mode(ui,&mut focus,view,0.0,1.5,&model,None).1;
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 if edge.is_none(){
                     let hit=|id|ctx.read_response(id).expect("registered production control").rect;
                     let pills=proofs.map(|proof|hit(overview_action_set_id(42,Some(proof))));
@@ -3318,13 +3331,14 @@ mod tests {
             (overview_gyro_id(42), None),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 focus.current = Some(target);
                 focus.begin(ui, None, false);
                 assert_eq!(draw_controller_overview(ui, &mut focus, view, 0.0, 1.0, &fixture).1,None);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let mut out=ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 focus.current = Some(target);
                 focus.begin(ui, None, true);
@@ -3339,7 +3353,7 @@ mod tests {
                 assert!(sub.bottom()>sub.top() && gear.right()<=rect_for(0,true).right()+1.0);
                 assert!(ui.ctx().read_response(overview_gyro_id(42)).is_none());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -3371,6 +3385,7 @@ mod tests {
                 };
                 let id=if toggle{overview_extended_buttons_id(42)}else{overview_action_set_id(42,Some(proof))};
                 let ctx=egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut focus=Focus::default();
                 let mut target=None;
                 for (frame,edge) in [None,Some(true),Some(false),None,Some(true),Some(false)].into_iter().enumerate(){
@@ -3389,7 +3404,7 @@ mod tests {
                         assert_eq!(action,if frame==5 {Some(if toggle{Action::ToggleExtendedButtons(true)}
                             else{Action::SelectActionSet(Some(proof))})}else{None});
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let point=ctx.read_response(id).expect("real control remains registered").rect.center();
                     if let Some(old)=target {assert_eq!(old,point);}
                     target=Some(point);
@@ -3405,6 +3420,7 @@ mod tests {
         for s in [1.42_f32,1.5] {
             for width in [780.0*s,320.0*s,125.0*s] {
                 let ctx=egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut output=ctx.run_ui(egui::RawInput::default(),|ui|{
                     let p=ui.painter();
                     let l=overview_paint::overview_gyro_layout(p,0.0,0.0,width,s,64.0*s,title,Some(t!("Read only")),&value,true);
@@ -3424,7 +3440,7 @@ mod tests {
                         egui::Color32::WHITE,l.value.width(),Align2::LEFT_CENTER);
                     assert!(g.size().y<=l.value.height());
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
             }
         }
     }
@@ -3460,6 +3476,7 @@ mod tests {
             let id = overview_paddle_id(model.app_id, 1, gear);
             let source = if gear { PaddleSource::Gear } else { PaddleSource::Binding };
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             let mut target = None;
             for (frame, edge) in [None, Some(true), Some(false), None, Some(true), Some(false)]
@@ -3525,7 +3542,7 @@ mod tests {
                         assert!(focus.moved);
                     }
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 if lose_scope && frame == 2 { continue; }
                 let point = ctx.read_response(id).expect("actual rear control remains registered").rect.center();
                 if let Some(target) = target { assert_eq!(target, point); }
@@ -3550,6 +3567,7 @@ mod tests {
         ] {
             for scale in [1.0,1.25,1.42,1.5] {
                 let ctx=egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let rear_enabled=source && can_edit;
                 let fixture=ControllerOverviewModel{
                     app_id:42,game_title:"Fixture",steam_input_preference:ControllerInputPreference::Enabled,
@@ -3576,7 +3594,7 @@ mod tests {
                         assert_eq!(ui.ctx().read_response(overview_paddle_id(42,slot,gear)).is_some(),rear_enabled);
                     }}
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let note=extended_overview_note(fixture.quick.as_ref().unwrap(),can_edit);
                 assert!(note.contains(origin.label()));
                 let painted = |label: &str| out.shapes.iter().filter_map(|s| match &s.shape {
@@ -3628,6 +3646,7 @@ mod tests {
                 }),
             };
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             let toggle = overview_extended_buttons_id(42);
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
@@ -3642,7 +3661,7 @@ mod tests {
                     }
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             if !enabled {
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                     focus.current = Some(overview_paddle_id(42, 3, true));
@@ -3650,7 +3669,7 @@ mod tests {
                     assert_eq!(draw_controller_overview(ui, &mut focus, view, 0.0, 1.0, &fixture).1,None);
                     assert_eq!(focus.current, Some(toggle));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
             }
         }
     }
@@ -3660,6 +3679,7 @@ mod tests {
         use crate::bigpicture::focus::Dir;
         use ControllerOverviewAction as Action;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 520.0));
         let s = 0.55;
         let layout = overview_layout(view, 0.0, s);
@@ -3691,7 +3711,7 @@ mod tests {
                 focus.begin(ui, direction, press);
                 actual = draw_controller_overview(ui, &mut focus, view, 0.0, s, &fixture).1;
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(actual, expected);
             if direction.is_some() {
                 let expected_focus = if time < 1.2 { edit_layout_id(fixture.app_id) } else { settings_id(fixture.app_id) };
@@ -3730,6 +3750,7 @@ mod tests {
     #[test]
     fn calibration_readback_only_registers_back_and_one_app_cannot_close_another() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 520.0));
         let mut focus = Focus::default();
         for (selected, press, expected) in [
@@ -3749,7 +3770,7 @@ mod tests {
                 assert!(!focus.exists(calibration_entry_id(42)));
                 assert!(!focus.exists(calibration_back_id(7)));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let labels: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) => Some(text.galley.text()),
                 _ => None,
@@ -3791,6 +3812,7 @@ mod tests {
         for (width, scale) in [(1280.0, 1.0), (1920.0, 1.5), (360.0, 1.5)] {
             let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 1300.0));
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut focus = Focus::default();
             for gear in [None, Some(Settings(proof)), None, Some(ReadOnly(proof))] {
@@ -3803,7 +3825,7 @@ mod tests {
                         ui, &mut focus, view, 0.0, scale, &fixture, None, gear);
                     assert_eq!(action, None);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let rect = |id| ctx.read_response(id).expect("existing control").interact_rect;
                 let (inspect, edit, gear_rect) = (rect(view_layout_id(42)), rect(edit_layout_id(42)), rect(settings_id(42)));
                 assert!(rect(overview_help_id(42)).is_positive());
@@ -3829,6 +3851,7 @@ mod tests {
     #[test]
     fn view_only_overview_focuses_view_and_does_not_register_unavailable_actions() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 520.0));
         let model = ControllerOverviewModel {
             app_id: 42, game_title: "Game", steam_input_preference: ControllerInputPreference::Unknown,
@@ -3850,7 +3873,7 @@ mod tests {
                 assert!(ui.ctx().read_response(id).is_none());
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let text_pos = |label: &str| out.shapes.iter().find_map(|item| match &item.shape {
             egui::Shape::Text(text) if text.galley.text() == label && layout.current.contains(text.pos) => Some(text.pos),
             _ => None,
@@ -3874,6 +3897,7 @@ mod tests {
                                 ("face-layout", ControllerOverviewAction::CycleFaceLayout),
                                 ("device-preset", ControllerOverviewAction::OpenDevicePreferences)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             for pressed in [false, true] {
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
@@ -3882,7 +3906,7 @@ mod tests {
                     assert_eq!(draw_controller_overview(ui, &mut focus, view, 0.0, 1.0, &model).1,
                         pressed.then_some(expected));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
             }
         }
     }
@@ -3890,6 +3914,7 @@ mod tests {
     #[test]
     fn configured_virtual_controller_does_not_count_as_connected_and_only_settings_can_open() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let mut focus = Focus::default();
         let empty = DetectionSnapshot { backend: "SDL3", ..Default::default() };
@@ -3924,7 +3949,7 @@ mod tests {
                         }
                     },
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let text: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) => Some(text.galley.text()),
                     _ => None,
@@ -3963,12 +3988,13 @@ mod tests {
         };
         let render = |scope, choice: client::BindingChoice, doc_opt: Option<&client::LayoutDocument>| {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 paint_saved_layout_summary_section(
                     ui.painter(), view, 50.0, 800.0, 40.0, 1.0, scope, &choice, doc_opt,
                 );
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             out.shapes.into_iter().filter_map(|shape| match shape.shape {
                 egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
                 _ => None,
@@ -4067,6 +4093,7 @@ mod tests {
                 (auto, None, 150, 1.38, 508.3),
             ] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let input = || {
                     let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
                     raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
@@ -4094,7 +4121,7 @@ mod tests {
                     gear_hit = ui.ctx().read_response(settings_id(model.app_id))
                         .expect("gear pointer target in the painting pass").rect;
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let card = out.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Rect(rect) if rect.fill == SpPalette::GREYNEUTRAL_5
                         && rect.rect.width() * ppp > 800.0 => Some(rect.rect),
@@ -4115,14 +4142,15 @@ mod tests {
                 let edit_right = exact_hit.right() + 10.0 * expected_physical / ppp + exact_hit.width();
                 assert!(gear_hit.left() - edit_right >= 1.0 - 0.1, "gear overlaps the edit target");
                 if expected_physical == 1.42 {
-                    ctx.run_ui(input(), |ui| {
+                    let mut out = ctx.run_ui(input(), |ui| {
                         // The previous pass cannot authorize the Auto reference.
                         let stale = controller_overview_frame_scale(ui, view, frame, Some(pref));
                         assert!((stale - frame).abs() < 0.001);
                         super::super::chrome::publish_root_launcher_geometry(ui.ctx(), screen, root_pref, frame);
                         let panel = view.shrink2(vec2(120.0 / ppp, 0.0));
                         assert!((controller_overview_frame_scale(ui, panel, frame, Some(pref)) - frame).abs() < 0.001);
-                    }).textures_delta.clear();
+                    });
+                    textures.finish(&mut out);
                 }
             }
         }
@@ -4155,6 +4183,7 @@ mod tests {
                 }),
             };
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             let rumble = quick_id(42, "rumble");
             let mut height = 0.0;
@@ -4174,7 +4203,7 @@ mod tests {
                 browse = ui.ctx().read_response(overview_action_set_id(42, None))
                     .expect("actual Browse target in the painting pass").rect;
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let visible_reason = |shapes: &[egui::epaint::ClippedShape]| {
                 shapes.iter().filter_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) if text.galley.text() == reason => {
@@ -4205,7 +4234,7 @@ mod tests {
                 scrolled_browse = ui.ctx().read_response(overview_action_set_id(42, None))
                     .expect("the real catalog target remains registered").rect;
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(body.contains_rect(scrolled_browse));
             let notes = visible_reason(&out.shapes);
             assert_eq!(notes.len(), 1);
@@ -4238,17 +4267,18 @@ mod tests {
                 let pointer = ui.ctx().read_response(rumble).expect("bottom real row is reachable").rect;
                 assert_eq!(pointer, last, "whole current row must accept pointer input");
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!((height - scroll_h).abs() < 0.1);
 
             model.quick.as_mut().unwrap().action_set_reason = None;
             let mut no_reason_height = 0.0;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
                 ui.set_clip_rect(full);
                 focus.begin(ui, None, false);
                 no_reason_height =
                     draw_controller_overview_mode(ui, &mut focus, full, full.top(), scale, &model, None).0;
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             if inline {
                 assert!((height - no_reason_height).abs() < 0.1);
             } else {
@@ -4273,6 +4303,7 @@ mod tests {
         let auto = Some(ViewScalePreference::Auto { restore: 1.30 });
         let measure_card_and_hit = |high_contrast: bool, skin: Option<ActiveSkin>| {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.data_mut(|d| {
                 d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast);
                 d.insert_temp(Id::unique("aurora_decky_live_scale_pct"), 100_u8);
@@ -4286,7 +4317,7 @@ mod tests {
                 focus.begin(ui, None, false);
                 hit = draw_controller_overview_mode(ui, &mut focus, view, view.top(), inflated, &model, auto).2;
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let width = out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Rect(rect) if rect.fill == SpPalette::GREYNEUTRAL_5 && rect.rect.width() > 700.0 => {
                     Some(rect.rect.width())
@@ -4306,6 +4337,7 @@ mod tests {
 
         // The calibration entry remains a real visible overview action at this scale.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.data_mut(|d| {
             d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), false);
             d.insert_temp(Id::unique("aurora_decky_live_scale_pct"), 130_u8);
@@ -4322,7 +4354,7 @@ mod tests {
             assert!(hit.interact_rect.is_positive() && view.contains_rect(hit.interact_rect));
             assert!((hit.interact_rect.width() - 1136.0).abs() < 0.2);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.text() == t!("Calibration and advanced settings")
                 && !text.galley.elided && view.intersect(shape.clip_rect)
@@ -4335,6 +4367,7 @@ mod tests {
             left: Some((0.875, 0.625)), right: Some((-0.875, -0.625)),
         })] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.data_mut(|d| {
                 d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), false);
                 d.insert_temp(Id::unique("aurora_decky_live_scale_pct"), 130_u8);
@@ -4349,7 +4382,7 @@ mod tests {
                 assert!(focus.exists(calibration_back_id(42)));
                 assert!(!focus.exists(calibration_entry_id(42)));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let separator_w = out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::LineSegment { points, stroke } if stroke.color == SpPalette::FIELD_SEPARATOR => {
                     Some((points[1].x - points[0].x).abs())
@@ -4475,6 +4508,7 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut focus = Focus::default();
         let mut height = 0.0;
         for (time, events, want) in [
@@ -4494,7 +4528,7 @@ mod tests {
                 assert_eq!(action, want);
                 height = h;
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
 
         // A partially clipped draw still returns the real visible target, but
@@ -4514,7 +4548,7 @@ mod tests {
             assert!(rect.is_positive() && rect.height() < partial.height());
             assert_eq!(action, None);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         assert!(height > view.height());
         let scroll = layout.top_h.min(height - view.height());
@@ -4526,7 +4560,7 @@ mod tests {
             focus.begin(ui, None, false);
             draw_controller_overview_mode(ui, &mut focus, view, detail_top, scale, &model, mode);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let (clip, wrapped) = out.shapes.iter().find_map(|shape| {
             if let egui::Shape::Text(text) = &shape.shape
                 && text.galley.text().trim_end() == long.trim_end()
@@ -4552,6 +4586,7 @@ mod tests {
             (None, 100, 2.07),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.data_mut(|d| {
                 d.insert_temp(Id::unique("aurora_decky_live_scale_pct"), text_pct);
                 d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
@@ -4568,8 +4603,7 @@ mod tests {
                 );
                 assert!(height > 0.0 && back);
             });
-            // This fixture inspects shapes without a texture-rendering backend.
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let width = out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::LineSegment { points, stroke } if stroke.color == SpPalette::FIELD_SEPARATOR => {
                     Some((points[1].x - points[0].x).abs())
@@ -4605,12 +4639,13 @@ mod tests {
         };
         let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut focus = Focus::default();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
             draw_controller_overview(ui, &mut focus, view, 0.0, 1.0, &model);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let labels: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
             _ => None,
@@ -4649,6 +4684,7 @@ mod tests {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 56.8), pos2(1920.0, 1021.1));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.data_mut(|d| {
             d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), false);
             d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
@@ -4667,7 +4703,7 @@ mod tests {
             let (_, back) = draw_calibration_with_axes(ui, &mut focus, view, top, 1.42, 42, Some(cal), Some(sample));
             assert!(!back);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let outer_circles = out.shapes.iter().filter(|sh| {
             matches!(&sh.shape, egui::Shape::Circle(c) if c.fill == controller_calibration_paint::CALIBRATION_OUTER_FILL)
         }).count();
@@ -4705,6 +4741,7 @@ fn narrow_controller_overview_keeps_real_gear_height() {
 fn w52_overview_device_gear_actual_paint_clips_and_retires_notice_footprint() {
     for scale in [1.0, 1.42, 1.5] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
         let rect = Rect::from_min_size(pos2(100.0, 80.0), vec2(40.0 * scale, 40.0 * scale));
@@ -4725,7 +4762,7 @@ fn w52_overview_device_gear_actual_paint_clips_and_retires_notice_footprint() {
                 assert_eq!(&receipts[..4], &[None; 4]);
                 seen = receipts[4];
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(seen, expected);
             let mesh_clip = out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Mesh(mesh) if mesh.vertices.len() == 64 && mesh.indices.len() == 192
@@ -4742,6 +4779,7 @@ fn w52_overview_device_gear_actual_paint_clips_and_retires_notice_footprint() {
 fn w52_overview_device_gear_requires_same_painted_endpoint_through_touch_release() {
     for scale in [1.0,1.42,1.5] {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let view=Rect::from_min_size(pos2(0.0,0.0),vec2(640.0,360.0));
         let rect=Rect::from_min_size(pos2(100.0,80.0),vec2(40.0*scale,40.0*scale));
@@ -4761,7 +4799,7 @@ fn w52_overview_device_gear_requires_same_painted_endpoint_through_touch_release
                 assert_eq!(crate::shell::painted_controller_notice_top(ui.ctx()), [None,None,None,None,Some(rect)]);
                 focus.end(&[id],id);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 }
