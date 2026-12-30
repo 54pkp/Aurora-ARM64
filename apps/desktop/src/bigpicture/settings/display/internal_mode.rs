@@ -23,7 +23,7 @@ impl Scope {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ReviewUi {
     scope: Scope, generation: u64, ticket: u64, choice: ModeChoice,
-    identity: [u8;32], target: Mode, rotation: &'static str,
+    identity: [u8;32], original: Mode, target: Mode, rotation: &'static str,
     last_frame: u64, preview_frame: Option<u64>, keep_at: std::time::Instant,
     decision: Option<bool>,
 }
@@ -31,6 +31,7 @@ impl ReviewUi {
     fn matches(&self, scope: Option<Scope>, source: &Readback, frame: u64) -> bool {
         scope == Some(self.scope) && frame.saturating_sub(self.last_frame) <= 1
             && source.generation == self.generation && source.ticket == Some(self.ticket) && source.armed()
+            && source.connector == dock_profile::HANDHELD_CONNECTOR
             && source.identity == Some(self.identity) && source.rotation == self.rotation
             && (source.phase != Phase::Preview || source.current == Some(self.target))
     }
@@ -43,6 +44,68 @@ impl ReviewUi {
 fn review(ctx: &egui::Context) -> Option<ReviewUi> { ctx.data(|d| d.get_temp(key())) }
 fn store_review(ctx: &egui::Context, review: ReviewUi) { ctx.data_mut(|d| d.insert_temp(key(), review)); }
 fn remove_review(ctx: &egui::Context) { ctx.data_mut(|d| d.remove::<ReviewUi>(key())); }
+
+#[derive(Clone)]
+struct ReceiptWriteUi {
+    review: ReviewUi,
+    confirmed_generation: u64,
+    record: preference::Receipt,
+    work: preference::PendingWrite,
+}
+fn receipt_key() -> Id { Id::unique("aurora-internal-resolution-receipt-write") }
+fn receipt_job(ctx: &egui::Context) -> Option<ReceiptWriteUi> {
+    ctx.data(|d| d.get_temp(receipt_key()))
+}
+fn retire_receipt_job(ctx: &egui::Context, job: &ReceiptWriteUi) {
+    job.work.revoke();
+    ctx.data_mut(|d| d.remove::<ReceiptWriteUi>(receipt_key()));
+}
+fn receipt_matches(r: &ReviewUi, generation: u64, record: &preference::Receipt, s: &Readback) -> bool {
+    s.generation == generation && preference::confirmed(r, s).as_ref() == Some(record)
+}
+fn queue_receipt(ctx: &egui::Context, r: ReviewUi, generation: u64, record: preference::Receipt)
+    -> std::io::Result<()> {
+    if let Some(existing) = receipt_job(ctx) {
+        if existing.review.scope == r.scope && existing.review.ticket == r.ticket
+            && existing.review.generation == r.generation && existing.confirmed_generation == generation && existing.record == record {
+            return Ok(());
+        }
+        retire_receipt_job(ctx, &existing);
+    }
+    let clock = ctx.clone();
+    let repaint = ctx.clone();
+    let to_write = record.clone();
+    let work = preference::PendingWrite::spawn(ctx.cumulative_frame_nr(), move |lease| {
+        preference::persist(&to_write, || {
+            lease.covers(clock.cumulative_frame_nr()) && current_wake_epoch() == r.scope.wake
+                && receipt_matches(&r, generation, &to_write, &backend::snapshot())
+        })
+    }, move || repaint.request_repaint())?;
+    ctx.data_mut(|d| d.insert_temp(receipt_key(), ReceiptWriteUi {
+        review: r, confirmed_generation: generation, record, work,
+    }));
+    Ok(())
+}
+fn handle_receipt_job(ctx: &egui::Context, f: &mut Frame, scope: Option<Scope>, frame: u64) {
+    if ctx.current_pass_index() != 0 || ctx.will_discard() {
+        return;
+    }
+    let Some(job) = receipt_job(ctx) else { return; };
+    if scope != Some(job.review.scope) || !job.work.painted(frame) {
+        retire_receipt_job(ctx, &job);
+        return;
+    }
+    let Some(saved) = job.work.take_result() else {
+        ctx.request_repaint_after(std::time::Duration::from_millis(180));
+        return;
+    };
+    retire_receipt_job(ctx, &job);
+    // A late disk result cannot speak for a different output, scope, ticket,
+    // or generation. The live mode was confirmed independently of this I/O.
+    if !saved && receipt_matches(&job.review, job.confirmed_generation, &job.record, &backend::snapshot()) {
+        f.actions.push(Action::Toast(format!("{} · {}", t!("Display mode kept"), t!("Preference was not saved"))));
+    }
+}
 fn row_id(key:&str)->Id {Id::unique(("bp-set-row",DISPLAY,key))}
 fn review_focus(bp:&BigPicture)->bool {
     bp.focus.current.is_some_and(|id| id==row_id(CANCEL)||id==row_id(KEEP))
@@ -127,10 +190,11 @@ fn start(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
         || Scope::current(bp,f,ctx,launcher_output_scope(ctx)) != Some(scope)
         || !source.admits(choice) || source.choice == Some(choice) { return; }
     let Some(identity)=source.identity else {return;};
+    let Some(original)=source.current else {return;};
     let Some(target)=source.target_for(choice) else {return;};
     let Some(rotation)=panel_refresh::known_panel_rotation(&source.rotation) else {return;};
     if let Ok(ticket) = backend::begin(source,choice) {
-        store_review(ctx, ReviewUi { scope,generation:source.generation,ticket,choice,identity,target,rotation,
+        store_review(ctx, ReviewUi { scope,generation:source.generation,ticket,choice,identity,original,target,rotation,
             last_frame:ctx.cumulative_frame_nr(),preview_frame:None,
             keep_at:std::time::Instant::now(),decision:None });
         ctx.request_repaint();
@@ -235,10 +299,100 @@ fn idle_rows(s: &Readback, scope: Scope) -> Vec<Row> {
         locked,locked,step(s,scope,true));
     vec![auto,resolution]
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewPresentation {
+    Applying,
+    Preview(u32),
+    ConfirmRequested,
+    CancelRequested,
+    AwaitingReadback,
+}
+impl ReviewPresentation {
+    fn current(s: &Readback, r: &ReviewUi) -> Self {
+        match (s.phase, r.decision, s.remaining_ms) {
+            (Phase::Applying, _, _) => Self::Applying,
+            (Phase::Preview, Some(true), _) => Self::ConfirmRequested,
+            (Phase::Preview, Some(false), _) => Self::CancelRequested,
+            (Phase::Preview, None, 0) => Self::AwaitingReadback,
+            (Phase::Preview, None, ms) => Self::Preview(ms.div_ceil(1000)),
+            _ => Self::AwaitingReadback,
+        }
+    }
+
+    fn note(self) -> String {
+        match self {
+            Self::Applying => t!("Applying…").into(),
+            Self::Preview(seconds) => format!(
+                "{} · {}: {seconds} s",
+                t!("Preview: not saved yet"),
+                t!("Time remaining"),
+            ),
+            Self::ConfirmRequested => t!("Waiting for hardware confirmation").into(),
+            Self::AwaitingReadback => t!("Waiting for exact display mode readback...").into(),
+            Self::CancelRequested => t!("Waiting for cancellation confirmation…").into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RevertReason {
+    Cancelled,
+    TimedOut,
+    Unconfirmed,
+    Other,
+}
+impl RevertReason {
+    // Use only known, exact guardian reasons. Never display raw diagnostic text.
+    fn from_guardian(detail: &str) -> Self {
+        match detail {
+            "Internal mode cancelled" => Self::Cancelled,
+            "Internal preview timed out" | "Internal review expired" => Self::TimedOut,
+            "Internal apply failed or expired" | "Internal panel scope changed"
+                | "Internal mode changed before confirmation" => Self::Unconfirmed,
+            _ => Self::Other,
+        }
+    }
+
+    fn notice(self) -> String {
+        let restored = t!("Previous display mode restored.");
+        let reason = match self {
+            Self::Cancelled => t!("Cancelled"),
+            Self::TimedOut => t!("Confirmation timed out"),
+            Self::Unconfirmed => t!("Not confirmed"),
+            Self::Other => return restored.into(),
+        };
+        format!("{reason} · {restored}")
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TerminalReview {
+    Save(preference::Receipt),
+    Reverted(RevertReason),
+    Failed,
+    Unverified,
+}
+fn terminal_review(s: &Readback, r: &ReviewUi, scope: Option<Scope>) -> Option<TerminalReview> {
+    if scope != Some(r.scope) || r.ticket == 0 || s.ticket != Some(r.ticket) || s.armed() {
+        return None;
+    }
+    Some(match s.phase {
+        Phase::Confirmed => preference::confirmed(r, s)
+            .map(TerminalReview::Save)
+            .unwrap_or(TerminalReview::Unverified),
+        Phase::Reverted if s.ready() && s.generation == r.generation && s.remaining_ms == 0
+            && s.identity == Some(r.identity) && s.rotation == r.rotation && s.current == Some(r.original) =>
+            TerminalReview::Reverted(RevertReason::from_guardian(&s.detail)),
+        Phase::Failed => TerminalReview::Failed,
+        _ => TerminalReview::Unverified,
+    })
+}
+
 fn preview_rows(s: &Readback, r: ReviewUi) -> Vec<Row> {
-    let label=format!("{} · {}",current_label(s),t!("Not saved"));
-    let mut rows=vec![choice(MODE,t!("Resolution"),"",label,true,true,step_act(|_,_,_,_|{}))];
-    if r.decision.is_none() && s.phase==Phase::Preview && s.remaining_ms!=0 {
+    let state = ReviewPresentation::current(s, &r);
+    let mut rows = vec![choice(MODE, t!("Resolution"), &state.note(), current_label(s),
+        true, true, step_act(|_,_,_,_|{}))];
+    if matches!(state, ReviewPresentation::Preview(_)) {
         // Native Cancel is first/default. Confirm cannot consume the same A
         // that opened a selector, nor a stale painted row on another visit.
         rows.push(action_row(CANCEL,icons::X,t!("Cancel preview"),act(move |bp,f,ctx| {
@@ -270,6 +424,7 @@ pub(super) fn rows(bp: &mut BigPicture,f: &mut Frame,ctx: &egui::Context,output:
     passive: Option<PanelMode>) -> Vec<Row> {
     let scope=Scope::current(bp,f,ctx,output);
     let frame=ctx.cumulative_frame_nr();
+    handle_receipt_job(ctx, f, scope, frame);
     if let Some(mut r)=review(ctx) {
         let s=backend::snapshot();
         if s.ticket==Some(r.ticket) && !s.armed() {
@@ -281,18 +436,28 @@ pub(super) fn rows(bp: &mut BigPicture,f: &mut Frame,ctx: &egui::Context,output:
             remove_review(ctx);
             if scope==Some(r.scope) && ctx.current_pass_index()==0 && !ctx.will_discard() {
                 focus_row(bp,MODE);
-                if r.decision==Some(true) {
-                    // Only the exact new guardian-confirmed generation and
-                    // current physical readback qualify for the private record.
-                    // Never read/apply this file on launch or infer live state from it.
-                    if preference::confirmed(&r,&s).is_none_or(|record| preference::persist(&record,|| {
-                        Scope::current(bp,f,ctx,output)==Some(r.scope)
-                            && preference::confirmed(&r,&backend::snapshot()).as_ref()==Some(&record)
-                    }).is_err()) {
-                        f.actions.push(Action::Toast(t!("Could not save display settings.").into()));
+                let notice = match terminal_review(&s, &r, scope) {
+                    // A verified live mode has its own receipt. The private
+                    // preference write must not hold up painting the next frame.
+                    Some(TerminalReview::Save(record)) => {
+                        let kept = format!("{}: {}", t!("Display mode kept"), current_label(&s));
+                        let notice = if queue_receipt(ctx, r, s.generation, record).is_err() {
+                            format!("{kept} · {}", t!("Preference was not saved"))
+                        } else {
+                            kept
+                        };
+                        Some(notice)
                     }
-                } else if s.phase==Phase::Failed || s.phase==Phase::Unavailable {
-                    f.actions.push(Action::Toast(t!("Could not save display settings.").into()));
+                    Some(TerminalReview::Reverted(reason)) =>
+                        Some(format!("{} · {}", reason.notice(), current_label(&s))),
+                    Some(TerminalReview::Failed) =>
+                        Some(t!("Display mode preview failed. Current output is not confirmed.").into()),
+                    Some(TerminalReview::Unverified) =>
+                        Some(t!("Output guardian receipt unavailable; restoration is not confirmed.").into()),
+                    None => None,
+                };
+                if let Some(text) = notice {
+                    f.actions.push(Action::Toast(text));
                 }
             }
         } else if !r.matches(scope,&s,frame)
@@ -305,12 +470,12 @@ pub(super) fn rows(bp: &mut BigPicture,f: &mut Frame,ctx: &egui::Context,output:
         } else {
             if ctx.current_pass_index()==0 && !ctx.will_discard() {
                 r.last_frame=frame;
-                if s.phase==Phase::Preview {
+                if s.phase==Phase::Preview && s.remaining_ms!=0 && r.decision.is_none() {
                     if r.preview_frame.is_none() {
                         r.preview_frame=Some(frame);
                         focus_row(bp,CANCEL);
                     }
-                    if r.decision.is_none() && std::time::Instant::now()>=r.keep_at {
+                    if std::time::Instant::now()>=r.keep_at {
                         let _=backend::keep(r.generation,r.ticket);
                         r.keep_at=std::time::Instant::now()+std::time::Duration::from_millis(250);
                     }
@@ -608,11 +773,191 @@ mod tests {
         }
     }
 
+    fn resolution_review_fixture() -> (Readback, ReviewUi) {
+        let mut s = fixture();
+        let original = s.current.unwrap();
+        let target = Mode { width: 720, height: 1280, ..original };
+        s.resolutions.push(target.into());
+        s.preferred = Some(target.into());
+        s.ticket = Some(11);
+        let r = ReviewUi {
+            scope: scope(), generation: s.generation, ticket: 11, choice: ModeChoice::Auto,
+            identity: s.identity.unwrap(), original, target, rotation: "90", last_frame: 10,
+            preview_frame: None, keep_at: std::time::Instant::now(), decision: None,
+        };
+        (s, r)
+    }
+
+    #[test]
+    fn internal_mode_review_feedback_tracks_guardian_phase() {
+        let (mut s, mut r) = resolution_review_fixture();
+        s.phase = Phase::Applying;
+        s.remaining_ms = 9_000;
+        let rows = preview_rows(&s, r);
+        assert!(matches!(&rows[..], [Row::Choice { key, note, value, at_start: true, at_end: true, .. }]
+            if key == MODE && note == t!("Applying…") && value == "1920 × 1080 @ 120.000 Hz"));
+
+        s.phase = Phase::Preview;
+        s.current = Some(r.target);
+        assert_eq!(ReviewPresentation::current(&s, &r), ReviewPresentation::Preview(9));
+        s.remaining_ms = 1_001;
+        r.preview_frame = Some(10);
+        let rows = preview_rows(&s, r);
+        assert!(matches!(&rows[..], [Row::Choice { key, note, value, .. },
+            Row::Button { key: cancel, .. }, Row::Button { key: keep, .. }]
+            if key == MODE && cancel == CANCEL && keep == KEEP
+                && note.contains(t!("Preview: not saved yet"))
+                && note.ends_with("2 s") && value == "1280 × 720 @ 120.000 Hz"));
+        assert!(!r.deliberate(Some(scope()), &s, 10));
+        assert!(r.deliberate(Some(scope()), &s, 11));
+        s.remaining_ms = 1;
+        assert_eq!(ReviewPresentation::current(&s, &r), ReviewPresentation::Preview(1));
+
+        for (decision, note) in [
+            (Some(true), t!("Waiting for hardware confirmation")),
+            (Some(false), t!("Waiting for cancellation confirmation…")),
+        ] {
+            let pending = ReviewUi { decision, ..r };
+            assert!(matches!(&preview_rows(&s, pending)[..], [Row::Choice { note: shown, .. }]
+                if shown == note));
+            assert!(!pending.deliberate(Some(scope()), &s, 11));
+        }
+        s.remaining_ms = 0;
+        assert!(matches!(&preview_rows(&s, r)[..], [Row::Choice { note, .. }]
+            if note == t!("Waiting for exact display mode readback...")));
+        assert!(!r.deliberate(Some(scope()), &s, 11));
+    }
+
+    #[test]
+    fn w53_internal_mode_review_terminal_restores_only_the_original_scope_and_mode() {
+        let (mut s, mut r) = resolution_review_fixture();
+        r.preview_frame = Some(10);
+        r.decision = Some(true);
+        s.phase = Phase::Reverted;
+        s.detail = "Internal review expired".into();
+        let classify = |s: &Readback| terminal_review(s, &r, Some(scope()));
+        assert_eq!(classify(&s), Some(TerminalReview::Reverted(RevertReason::TimedOut)));
+        assert!(RevertReason::TimedOut.notice().contains(t!("Confirmation timed out")));
+        assert!(RevertReason::TimedOut.notice().contains(t!("Previous display mode restored.")));
+        assert_ne!(RevertReason::TimedOut.notice(), t!("Could not save display settings."));
+        assert_eq!(terminal_review(&s, &r, Some(Scope { owner: 8, ..scope() })), None);
+        assert_eq!(terminal_review(&s, &r, Some(Scope { visit: 9, ..scope() })), None);
+        assert_eq!(terminal_review(&s, &r, None), None);
+        assert_eq!(classify(&Readback { ticket: Some(12), ..s.clone() }), None);
+        for invalid in [
+            Readback { current: Some(r.target), ..s.clone() },
+            Readback { generation: r.generation + 1, ..s.clone() },
+            Readback { identity: Some([4;32]), ..s.clone() },
+            Readback { rotation: "270".into(), ..s.clone() },
+            Readback { connector: "HDMI-A-1".into(), ..s.clone() },
+            Readback { remaining_ms: 1, ..s.clone() },
+            Readback { phase: Phase::Unavailable, ..s.clone() },
+            Readback { phase: Phase::Idle, ..s.clone() },
+        ] {
+            assert_eq!(classify(&invalid), Some(TerminalReview::Unverified));
+        }
+        let cancelled = Readback { detail: "Internal mode cancelled".into(), ..s.clone() };
+        let cancel = ReviewUi { decision: Some(false), ..r };
+        assert_eq!(terminal_review(&cancelled, &cancel, Some(scope())),
+            Some(TerminalReview::Reverted(RevertReason::Cancelled)));
+        let unknown = Readback { detail: "private diagnostic".into(), ..s.clone() };
+        assert_eq!(classify(&unknown), Some(TerminalReview::Reverted(RevertReason::Other)));
+        assert!(!RevertReason::Other.notice().contains("private diagnostic"));
+
+        let confirmed = Readback {
+            phase: Phase::Confirmed, generation: r.generation + 1,
+            current: Some(r.target), choice: Some(r.choice), ..s
+        };
+        let Some(TerminalReview::Save(record)) = classify(&confirmed) else {
+            panic!("exact confirmation requires a private receipt");
+        };
+        assert!(receipt_matches(&r, confirmed.generation, &record, &confirmed));
+        assert!(!receipt_matches(&r, confirmed.generation + 1, &record, &confirmed));
+        assert_eq!(terminal_review(&confirmed, &cancel, Some(scope())), Some(TerminalReview::Unverified));
+        assert_eq!(classify(&Readback { phase: Phase::Failed, ..confirmed.clone() }),
+            Some(TerminalReview::Failed));
+        assert_eq!(classify(&Readback { phase: Phase::Preview, ..confirmed }), None);
+    }
+
+    #[test]
+    fn internal_receipt_io_does_not_block_frames() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (started_tx, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let timeout = Duration::from_secs(10);
+        let pending = preference::PendingWrite::spawn(ctx.cumulative_frame_nr(), move |lease| {
+            started_tx.send(()).unwrap();
+            wait.recv_timeout(timeout).map_err(std::io::Error::other)?;
+            if lease.covers(3) { Ok(()) } else { Err(std::io::ErrorKind::WouldBlock.into()) }
+        }, move || done_tx.send(()).unwrap()).unwrap();
+        started.recv_timeout(timeout).unwrap();
+        let (mut s, mut r) = resolution_review_fixture();
+        s.phase = Phase::Confirmed;
+        s.current = Some(r.target);
+        s.choice = Some(r.choice);
+        s.generation += 1;
+        r.preview_frame = Some(10);
+        r.decision = Some(true);
+        let original_scope = r.scope;
+        let mut texture_atlas = std::collections::HashMap::<egui::TextureId, egui::ColorImage>::new();
+
+        // Paint three actual native value cards with the same context while
+        // the worker is blocked. Consume real font-atlas deltas and verify
+        // the resulting textured meshes before processing their frees.
+        for (i, width) in [640.0, 520.0, 780.0].into_iter().enumerate() {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 240.0));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                assert!(pending.painted(ui.ctx().cumulative_frame_nr()));
+                assert_eq!(pending.take_result(), None);
+                let rows = idle_rows(&s, original_scope);
+                let Row::Choice { label, value, note, .. } = &rows[1] else { panic!("native resolution row") };
+                let card = egui::Rect::from_min_size(egui::pos2(4.0, 4.0), egui::vec2(width - 8.0, 56.0));
+                steam_skin_settings::paint_settings_value_row(ui.painter(), card, label,
+                    (!note.is_empty()).then_some(note.as_str()), value, i == 0);
+            });
+            for (id, updates) in std::mem::take(&mut out.textures_delta.set) {
+                for update in updates {
+                    let egui::ImageData::Color(image) = update.image;
+                    if let Some([x, y]) = update.pos {
+                        let stored = texture_atlas.get_mut(&id).expect("partial font atlas, no base");
+                        let [w, h] = image.size;
+                        assert!(x + w <= stored.size[0] && y + h <= stored.size[1]);
+                        for row in 0..h {
+                            let dst = (y + row) * stored.size[0] + x;
+                            stored.pixels[dst..dst+w].copy_from_slice(&image.pixels[row*w..(row+1)*w]);
+                        }
+                    } else {
+                        texture_atlas.insert(id, (*image).clone());
+                    }
+                }
+            }
+            let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
+            assert!(meshes.iter().any(|p| matches!(&p.primitive, egui::epaint::Primitive::Mesh(m)
+                if !m.indices.is_empty() && texture_atlas.contains_key(&m.texture_id))));
+            for id in std::mem::take(&mut out.textures_delta.free) {
+                texture_atlas.remove(&id);
+            }
+        }
+        assert_eq!(ctx.cumulative_frame_nr(), 3);
+        assert_eq!(pending.take_result(), None);
+        release.send(()).unwrap();
+        done.recv_timeout(timeout).unwrap();
+        assert_eq!(pending.take_result(), Some(true));
+        assert_eq!(pending.take_result(), None);
+        pending.revoke();
+        assert!(!pending.painted(3));
+    }
+
     #[test]
     fn w52_internal_resolution_cancel_first_and_exact_later_frame() {
         let mut s=fixture();s.ticket=Some(11);s.phase=Phase::Preview;s.remaining_ms=9000;
         let r=ReviewUi{scope:scope(),generation:7,ticket:11,choice:ModeChoice::Auto,
-            identity:[3;32],target:s.current.unwrap(),rotation:"90",
+            identity:[3;32],original:s.current.unwrap(),target:s.current.unwrap(),rotation:"90",
             last_frame:10,preview_frame:Some(10),keep_at:std::time::Instant::now(),decision:None};
         let rows=preview_rows(&s,r);
         assert!(matches!(&rows[1],Row::Button{key,..} if key==CANCEL));
@@ -637,6 +982,10 @@ mod tests {
 
         assert!(!r.deliberate(Some(scope()),&s,10));
         assert!(r.deliberate(Some(scope()),&s,11));
+        assert!(!ReviewUi { decision: Some(false), ..r }.deliberate(Some(scope()), &s, 11));
+        s.remaining_ms = 0;
+        assert!(!r.deliberate(Some(scope()), &s, 11));
+        s.remaining_ms = 9_000;
         assert!(!r.deliberate(Some(Scope{wake:2,..scope()}),&s,11));
         assert!(!r.deliberate(Some(Scope{login:9,..scope()}),&s,11));
         assert!(!r.deliberate(None,&s,11));
