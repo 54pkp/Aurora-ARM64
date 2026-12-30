@@ -3322,6 +3322,50 @@ pub(crate) fn select_visible_toasts(
     selected.into_iter().map(|(_, toast)| toast).collect()
 }
 
+/// Only the live notices admitted to this renderer participate. The app has
+/// already retired disallowed account/transport receipts, and this same pass
+/// coalesces feedback before either painter sees it.
+pub(crate) fn live_toast_count(toasts: &[crate::app::Toast], now: f64) -> usize {
+    toasts.iter().filter(|toast| steam_notice_elapsed_ms(toast, now).is_some()).count()
+}
+
+const TOAST_OVERFLOW_COPY: i18n::PluralForms = i18n::PluralForms {
+    one: "{n} more notification",
+    few: "{n} more notifications|few",
+    many: "{n} more notifications",
+    other: "{n} more notifications",
+};
+
+/// A passive count, never a toast/Area/response. A complete line may use the
+/// remaining space after the already-selected receipts, but cannot move or
+/// evict one. The fit includes the galley's ink, not only its logical bounds.
+pub(crate) fn paint_toast_overflow_count(
+    painter: &egui::Painter, omitted: usize, safe: Rect, stack: Rect,
+    anchor: egui::Align2, gap: f32, text_size: f32,
+    fill: egui::Color32, text: egui::Color32, blocked: &[Rect],
+) -> bool {
+    if omitted == 0 || !stack.is_finite() || !stack.is_positive() { return false; }
+    let safe = safe.intersect(painter.clip_rect());
+    let galley = painter.layout_no_wrap(TOAST_OVERFLOW_COPY.format(omitted as u64),
+        w::font_semibold(text_size), text);
+    let ink = galley.rect.union(galley.mesh_bounds);
+    let pad = vec2(8.0, 4.0) * (text_size / 14.0).clamp(1.0, 2.2);
+    let size = ink.size() + 2.0 * pad;
+    let x = if anchor.x() == egui::Align::Min { stack.left() } else { stack.right() - size.x };
+    let y = if anchor.y() == egui::Align::Min { stack.bottom() + gap }
+        else { stack.top() - gap - size.y };
+    let slot = Rect::from_min_size(egui::pos2(x, y), size);
+    if !safe.is_positive() || !slot.is_finite() || !slot.is_positive()
+        || !safe.contains_rect(slot)
+        || blocked.iter().any(|r| r.is_finite() && r.is_positive() && r.expand(gap).intersects(slot))
+    {
+        return false;
+    }
+    painter.rect_filled(slot, egui::CornerRadius::same(4), fill);
+    painter.galley(slot.min + pad - ink.min.to_vec2(), galley, text);
+    true
+}
+
 fn measured_toast_stack(
     ctx: &egui::Context, viewport: Rect, v: &ToastVisuals,
     toasts: &[&crate::app::Toast], hide_chat_previews: bool,
@@ -3478,18 +3522,18 @@ fn render_toasts(
     let scoped_pose = scoped_motion.then(|| selection(1).into_iter().next()).flatten().and_then(notice_pose);
     let offset = vec2(if desktop_collision { 0.0 }
         else { scoped_pose.as_ref().map_or(0.0, |pose| pose.dx) }, 0.0);
+    let leading_floor = (viewport.top() + header_inset.unwrap_or(4.0)).max(keyboard_top_floor);
+    let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(settings_popup).chain(keyboard)
+        .chain(qam).chain(left_drawer).chain(controller).chain(controller_top.iter().copied().flatten())
+        .chain(keyboard_regions.iter().copied().flatten()).chain(controller_view_tabs).chain(controller_view_empty.iter().copied().flatten())
+        .chain(clock).chain(form_first)
+        .chain(switches.iter().copied()).chain(storage.iter().copied()).collect();
+    let slot_viewport = match qam {
+        Some(panel) => qam_notice_left_region(viewport, panel, v.card_gap),
+        None => Some(viewport),
+    };
     let mut moved = None;
     if scoped_slot {
-        let leading_floor = (viewport.top() + header_inset.unwrap_or(4.0)).max(keyboard_top_floor);
-        let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(settings_popup).chain(keyboard)
-            .chain(qam).chain(left_drawer).chain(controller).chain(controller_top.iter().copied().flatten())
-            .chain(keyboard_regions.iter().copied().flatten()).chain(controller_view_tabs).chain(controller_view_empty.iter().copied().flatten())
-            .chain(clock).chain(form_first)
-            .chain(switches.iter().copied()).chain(storage.iter().copied()).collect();
-        let slot_viewport = match qam {
-            Some(panel) => qam_notice_left_region(viewport, panel, v.card_gap),
-            None => Some(viewport),
-        };
         if let Some(slot_viewport) = slot_viewport {
             let fit = |visual: &ToastVisuals, required_side| {
                 let preferred = preferred_stack(visual, count).translate(offset);
@@ -3601,6 +3645,8 @@ fn render_toasts(
         area.anchor(v.anchor, offset)
     };
     let visible = selection(count);
+    let mut drawn = 0usize;
+    let mut painted = Rect::NOTHING;
     area.show(ctx, |ui| {
             if let Some(clear) = moved { ui.set_clip_rect(ui.clip_rect().intersect(clear)); }
             for &toast in &visible {
@@ -3632,6 +3678,7 @@ fn render_toasts(
                         egui::pos2(r.left() + v.bar_inset_x + v.bar_width, r.bottom() - v.bar_inset_y),
                     );
                     ui.painter().rect_filled(bar, egui::CornerRadius::same(v.bar_radius), v.accent);
+                    r
                 };
                 if steam_skin {
                     use crate::bigpicture::steam_skin_overlay::SteamToastPose;
@@ -3646,7 +3693,16 @@ fn render_toasts(
                         let tr = egui::emath::TSTransform::from_translation(vec2(dx, 0.0));
                         ui.with_visual_transform(tr, |ui| {
                             ui.multiply_opacity(alpha);
-                            paint_card(ui);
+                            let rect = paint_card(ui);
+                            let clip = moved.unwrap_or(viewport).intersect(viewport);
+                            if ui.is_visible() && alpha > 0.0
+                                && rect.translate(vec2(dx, 0.0)).intersect(clip).is_positive()
+                            {
+                                drawn += 1;
+                                // Place the passive footer against the settled
+                                // stack, not its changing horizontal pose.
+                                painted = painted.union(rect);
+                            }
                         });
                     }
                 } else {
@@ -3655,10 +3711,96 @@ fn render_toasts(
                 ui.add_space(v.card_gap);
             }
         });
-    if let Some(delay) = toast_expiry_delay(visible.iter().map(|toast| toast.until), now) {
+    let summarized = if steam_skin && ctx.viewport_id() == egui::ViewportId::ROOT && drawn != 0
+        && let Some(region) = slot_viewport
+    {
+        let safe = Rect::from_min_max(
+            egui::pos2(region.left() + 4.0, leading_floor),
+            egui::pos2(region.right() - 4.0, limit_bottom),
+        );
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, toast_id));
+        paint_toast_overflow_count(&painter, live_toast_count(toasts, now).saturating_sub(drawn),
+            safe, painted, anchor, v.card_gap, v.body_size, v.fill, v.text, &blocked)
+    } else { false };
+    let delay = if summarized {
+        toast_expiry_delay(toasts.iter().filter(|toast| steam_notice_elapsed_ms(toast, now).is_some())
+            .map(|toast| toast.until), now)
+    } else {
+        toast_expiry_delay(visible.iter().map(|toast| toast.until), now)
+    };
+    if let Some(delay) = delay {
         crate::perf_trace::wake(crate::perf_trace::Wake::Toast);
         ctx.request_repaint_after(delay);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_launcher_overflow_count_tracks_admitted_live_undrawn_receipts() {
+    use crate::app::Toast;
+    use crate::bigpicture::system::notif_rules::ToastCorner;
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 680.0));
+    let footer = Rect::from_min_max(egui::pos2(0.0, 620.0), screen.max);
+    let protected = Rect::from_min_size(egui::pos2(40.0, 100.0), vec2(150.0, 48.0));
+    let mut queue = vec![Toast::feedback_for_test("oldest", "", 3.0),
+        Toast::feedback_for_test("oldest", "", 4.0)];
+    queue.extend((1..=4).map(|n| Toast::feedback_for_test(format!("receipt {n}"), "", 5.0)));
+    queue.push(Toast::chat_for_test("private fixture sender", "private fixture text", 5.0));
+    // This record never belonged to the current frame. The same production
+    // age check used for card selection also excludes it from the fold.
+    queue.push(Toast::feedback_for_test("not started", "", 10.0));
+
+    for (now, scale, obstacle, cards, omitted) in [
+        (1.0, 1.0, None, 4, 2),
+        (1.1, 1.0, None, 4, 2),
+        (2.0, 1.5, Some(protected), 1, 5),
+        (2.1, 1.5, Some(protected), 1, 5),
+        (2.2, 1.5, Some(screen), 0, 0),
+        (3.5, 1.0, None, 4, 1),
+        (3.6, 1.0, None, 4, 1),
+    ] {
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(now), ..Default::default()
+        }, |ui| {
+            set_steam_chrome_footprint(ui.ctx(), footer, scale, None, false);
+            let prior = ui.ctx().memory(|m| m.focused());
+            render_toasts(&mut queue, ui.ctx(), &Theme::default(), 48.0, scale, true, true,
+                true, ToastCorner::TopRight, now, obstacle);
+            assert_eq!(ui.ctx().memory(|m| m.focused()), prior);
+        });
+        textures.with_frame(&mut out, |frame, out| {
+            // The first frame for a given Area may legitimately size only.
+            if now == 1.0 || now == 2.0 || now == 3.5 { return; }
+            let texts: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some((&t.galley.job.text, t.visual_bounding_rect())),
+                _ => None,
+            }).collect();
+            let expected = TOAST_OVERFLOW_COPY.format(omitted);
+            assert!(!texts.iter().any(|(t, _)| t.contains("private fixture") || t.as_str() == "not started"));
+            assert_eq!(texts.iter().filter(|(t, _)| t.starts_with("receipt ")
+                || t.as_str() == "oldest" || t.as_str() == i18n::tr_dyn("New chat messages")).count(), cards);
+            if omitted == 0 {
+                assert!((1..=6).all(|n| !texts.iter().any(|(t, _)| **t == TOAST_OVERFLOW_COPY.format(n))));
+            } else {
+                let ink = texts.iter().find(|(t, _)| **t == expected).expect("measured passive count").1;
+                assert!(ink.is_positive() && screen.contains_rect(ink) && ink.bottom() < footer.top());
+                if let Some(obstacle) = obstacle { assert!(!ink.intersects(obstacle)); }
+                assert!(ctx.tessellate(out.shapes.clone(), out.pixels_per_point).iter().any(|primitive|
+                    matches!(&primitive.primitive, egui::epaint::Primitive::Mesh(mesh)
+                        if !mesh.indices.is_empty() && frame.image(mesh.texture_id).is_some())));
+            }
+        });
+    }
+    assert_eq!(queue.iter().map(|toast| toast.until).collect::<Vec<_>>(), [5.0; 5].into_iter()
+        .chain([10.0]).collect::<Vec<_>>());
+
+    use i18n::Lang::*;
+    assert_eq!(TOAST_OVERFLOW_COPY.format_for_language(SimplifiedChinese, 5), "还有 5 条通知");
+    assert_eq!(TOAST_OVERFLOW_COPY.format_for_language(French, 1), "1 notification de plus");
+    assert_eq!(TOAST_OVERFLOW_COPY.format_for_language(French, 2), "2 notifications de plus");
+    assert_eq!(TOAST_OVERFLOW_COPY.format_for_language(Russian, 22), "Ещё 22 уведомления");
 }
 
 // Test-only entry to the exact production solver/Area painter. The View

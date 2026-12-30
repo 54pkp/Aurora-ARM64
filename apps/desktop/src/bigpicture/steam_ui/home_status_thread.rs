@@ -46,7 +46,177 @@ impl Stage {
     }
 }
 
-pub(in crate::bigpicture) enum Action { Older, Retry }
+pub(in crate::bigpicture) enum Action { Older, Retry, Link(CommentLink) }
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(in crate::bigpicture) struct CommentLink {
+    comment: u64,
+    body: Id,
+    start: usize,
+    end: usize,
+    page: String,
+    arg: String,
+}
+impl CommentLink {
+    pub(in crate::bigpicture) fn destination(&self) -> (&str, &str) { (&self.page, &self.arg) }
+    pub(in crate::bigpicture) fn is_current(&self, rows: &[FriendThreadComment]) -> bool {
+        let mut matching = rows.iter().filter(|row| row.id == self.comment);
+        let Some(row) = matching.next() else { return false; };
+        matching.next().is_none() && comment_links(row).contains(self)
+    }
+}
+
+fn decimal(raw: &str) -> bool {
+    !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) && raw.parse::<u64>().is_ok()
+}
+fn positive(raw: &str) -> bool { decimal(raw) && raw.parse::<u64>().is_ok_and(|id| id > 0) }
+fn safe_name(raw: &str) -> bool {
+    !raw.is_empty() && raw.len() <= 128
+        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Comments do not inherit the generic link opener's browser, command,
+/// launch, cart or inventory paths. Only native read destinations whose
+/// exact syntax can be checked here are promoted from literal text.
+fn native_comment_target(raw: &str) -> Option<(String, String)> {
+    if raw.split('/').any(|segment| matches!(segment, "." | "..")) { return None; }
+    if raw.len() > 512 || raw.contains(['\\', '%', '#', '@']) || raw.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("steam://") {
+        let parts: Vec<_> = rest.trim_end_matches('/').split('/').collect();
+        if !matches!(parts.as_slice(),
+            ["open" | "nav", "games", "details", id] if positive(id))
+            && !matches!(parts.as_slice(), ["url", "SteamIDPage", id] if positive(id))
+        { return None; }
+    } else {
+        let parsed = crate::links::safe_web_target(raw)?;
+        if parsed.scheme() != "https" || parsed.port().is_some() { return None; }
+        let host = parsed.host_str()?;
+        let parts: Vec<_> = parsed.path().trim_matches('/').split('/').collect();
+        let query = parsed.query();
+        match (host, parts.as_slice()) {
+            ("store.steampowered.com" | "www.store.steampowered.com", ["app", id]) if positive(id) && query.is_none() => (),
+            ("store.steampowered.com" | "www.store.steampowered.com", ["app", id, slug]) if positive(id) && safe_name(slug) && query.is_none() => (),
+            ("steamcommunity.com" | "www.steamcommunity.com", ["profiles", id]) if positive(id) && query.is_none() => (),
+            ("steamcommunity.com" | "www.steamcommunity.com", ["id", name]) if safe_name(name) && query.is_none() => (),
+            ("steamcommunity.com", ["app", id]) if positive(id) && query.is_none() => (),
+            ("steamcommunity.com", ["app", id, "guides" | "workshop" | "discussions" | "screenshots" | "images" | "videos" | "allnews" | "news" | "achievements"])
+                if positive(id) && query.is_none() => (),
+            ("steamcommunity.com", ["app", id, "discussions", forum])
+                if positive(id) && decimal(forum) && query.is_none() => (),
+            ("steamcommunity.com", ["app", id, "discussions", forum, topic])
+                if positive(id) && decimal(forum) && positive(topic) && query.is_none() => (),
+            ("steamcommunity.com", ["sharedfiles" | "workshop", "filedetails"])
+                if query.and_then(|q| q.strip_prefix("id=")).is_some_and(positive) => (),
+            ("steamcommunity.com", ["workshop", "browse"])
+                if query.and_then(|q| q.strip_prefix("appid=")).is_some_and(positive) => (),
+            _ => return None,
+        }
+    }
+    let (page, arg) = crate::links::in_app(raw)?;
+    let arg = arg?;
+    // Existing native navigator has explicit branches for these targets.
+    match page.as_str() {
+        "library" if arg.parse::<model::AppId>().is_ok_and(|id|
+            id != 0 && !model::art::is_shortcut_app_id(id)) => (),
+        "store" if arg.strip_prefix("app:").and_then(|id| id.parse::<model::AppId>().ok())
+            .is_some_and(|id| id != 0 && !model::art::is_shortcut_app_id(id)) => (),
+        "profile" if arg.strip_prefix("id:").is_some_and(safe_name)
+            || arg.parse::<u64>().is_ok_and(|id|
+                id == model::account_to_steam_id(model::steam_id_to_account(id)) && model::steam_id_to_account(id) != 0) => (),
+        "hub" | "guides" | "discussions" | "workshop" | "achievements"
+            if arg.split('/').next().and_then(|id| id.parse::<model::AppId>().ok())
+                .is_some_and(|id| id != 0 && !model::art::is_shortcut_app_id(id)) => (),
+        "workshop_item" if positive(&arg) => (),
+        "thread" if arg.starts_with("https://steamcommunity.com/app/") => (),
+        _ => return None,
+    }
+    Some((page, arg))
+}
+
+pub(in crate::bigpicture) fn comment_links(row: &FriendThreadComment) -> Vec<CommentLink> {
+    let text = &row.text;
+    let mut links = Vec::new();
+    let mut start = 0;
+    for (end, ch) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+        if ch.is_whitespace() || matches!(ch, '(' | ')' | '<' | '>' | '"' | '\'' | '，' | '。' | '！' | '？' | '；' | '（' | '）' | '《' | '》' | '、') {
+            if start < end {
+                let token = text[start..end].trim_end_matches(['.', ',', ';', '!']);
+                if let Some((page,arg)) = native_comment_target(token) {
+                    links.push(CommentLink { comment: row.id, body: Id::new(text), start, end: start + token.len(), page, arg });
+                }
+            }
+            start = end + ch.len_utf8();
+        }
+    }
+    links
+}
+
+pub(in crate::bigpicture) fn linked_galley(p: &egui::Painter, text: &str, links: &[CommentLink], width: f32, s: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width.max(1.0);
+    job.wrap.break_anywhere = true;
+    let font = w::font(22.0*s);
+    let format = |linked| egui::TextFormat { font_id: font.clone(),
+        color: if linked { Color32::from_rgb(133, 196, 246) } else { Color32::WHITE },
+        underline: if linked { egui::Stroke::new(1.0, Color32::from_rgb(133,196,246)) } else { egui::Stroke::NONE },
+        line_height: Some((26.0*s).max(paint::MIN_HIT_TARGET_PX + 1.0)), ..Default::default() };
+    let mut from = 0;
+    for link in links {
+        job.append(&text[from..link.start], 0.0, format(false));
+        job.append(&text[link.start..link.end], 0.0, format(true));
+        from = link.end;
+    }
+    job.append(&text[from..], 0.0, format(false));
+    p.layout_job(job)
+}
+
+pub(in crate::bigpicture) fn link_fragments(galley: &egui::Galley, text: &str, link: &CommentLink, origin: egui::Pos2) -> Vec<Rect> {
+    let from = text[..link.start].chars().count();
+    let to = from + text[link.start..link.end].chars().count();
+    let mut start = 0;
+    let mut rects = Vec::new();
+    for row in &galley.rows {
+        let end = start + row.glyphs.len();
+        let left = from.max(start);
+        let right = to.min(end);
+        if left < right {
+            let x = |i| origin.x + row.pos.x + row.x_offset(egui::text::CCursor::new(i-start).index);
+            let r = Rect::from_min_max(pos2(x(left), origin.y+row.min_y()), pos2(x(right), origin.y+row.max_y()));
+            if r.is_finite() && r.is_positive() { rects.push(r); }
+        }
+        start = end + row.ends_with_newline as usize;
+        if start >= to { break; }
+    }
+    rects
+}
+
+pub(in crate::bigpicture) fn comment_link_id(scope: Id, revision: u64, row: &FriendThreadComment,
+    link: &CommentLink, fragment: usize) -> Id
+{
+    scope.with(("detail-comment-link", revision, row.id, Id::new(&row.text), link, fragment))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::bigpicture) fn link_hit(bp: &mut BigPicture, ui: &Ui, id: Id, rect: Rect, bounds: Rect,
+    label: &str, active: bool,
+    activate: &mut impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
+) -> bool {
+    let enabled = active && bounds.contains_rect(rect) && rect.width() >= paint::MIN_HIT_TARGET_PX
+        && rect.height() >= paint::MIN_HIT_TARGET_PX;
+    let controller = enabled && bp.recording_fresh_a && bp.focus.controller_press_on(id)
+        && bp.focus.last_dir.is_none() && !bp.focus.moved;
+    if !enabled && bp.focus.current == Some(id) { bp.focus.take_press(); }
+    let hit = bp.focus.item(ui,id,rect,if enabled { bounds } else { Rect::NOTHING },Place::Page);
+    if let Some(response)=&hit.response {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, enabled, label));
+    }
+    if hit.focused && enabled { bp.focus.ring_around(rect, 0.0); }
+    // Restrict gesture's floor/press witness to actual link ink row, never
+    // expand into adjacent literal text. Hidden/clipped fragments retire it.
+    activate(bp,ui,id,rect,bounds,&hit,enabled,controller)
+}
 
 fn reader_stop(bp: &mut BigPicture, ui: &Ui, id: Id, rect: Rect) {
     if !rect.is_finite() || !rect.is_positive() { return; }
@@ -84,7 +254,17 @@ pub(in crate::bigpicture) fn draw_scoped_with_prefix(
     prefix: impl FnOnce(&mut BigPicture, &Ui, &Frame, f32, f32, f32, Rect) -> f32,
     activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
 ) -> (f32, Option<Action>) {
-    draw_with_prefix(bp,ui,f,top,scope,revision,stage,rows,has_next,active,true,prefix,activate)
+    draw_with_prefix(bp,ui,f,top,scope,revision,stage,rows,has_next,active,true,false,prefix,activate)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::bigpicture) fn draw_detail_scoped_with_prefix(
+    bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, scope: Id, revision: u64,
+    stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool, links_active: bool,
+    prefix: impl FnOnce(&mut BigPicture, &Ui, &Frame, f32, f32, f32, Rect) -> f32,
+    activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
+) -> (f32, Option<Action>) {
+    draw_with_prefix(bp,ui,f,top,scope,revision,stage,rows,has_next,active,true,links_active,prefix,activate)
 }
 
 /// Stable *focus* only for Home's exact thread visit. Action admission
@@ -112,7 +292,7 @@ pub(in crate::bigpicture) fn draw_home_scoped_with_prefix(
     prefix: impl FnOnce(&mut BigPicture, &Ui, &Frame, f32, f32, f32, Rect) -> f32,
     activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
 ) -> (f32, Option<Action>) {
-    draw_with_prefix(bp,ui,f,top,scope,revision,stage,rows,has_next,active,true,prefix,activate)
+    draw_with_prefix(bp,ui,f,top,scope,revision,stage,rows,has_next,active,true,false,prefix,activate)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -146,7 +326,7 @@ fn draw_control(
 #[allow(clippy::too_many_arguments)]
 fn draw_with_prefix(
     bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, scope: Id, revision: u64,
-    stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool, stable_history:bool,
+    stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool, stable_history:bool, detail_links:bool,
     prefix: impl FnOnce(&mut BigPicture, &Ui, &Frame, f32, f32, f32, Rect) -> f32,
     mut activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
 ) -> (f32, Option<Action>) {
@@ -164,10 +344,18 @@ fn draw_with_prefix(
     reader_stop(bp, ui, id, Rect::from_min_max(header.min, pos2(left + width, header.bottom())));
     bp.preferred = Some(id);
     let mut y = prefix(bp, ui, f, left, width, header.bottom() + 24.0 * s, bounds);
+    let mut output = None;
     for row in rows {
-        // Literal text only: no rich markup, URLs, images, actions or writes.
-        let text = paint::wrapped(&p, pos2(left, y), &row.text, w::font(22.0 * s),
-            Color32::WHITE, width, usize::MAX);
+        let links = if detail_links && stage.has_verified_content() { comment_links(row) } else { Vec::new() };
+        let origin = pos2(left,y);
+        let galley = (!links.is_empty()).then(|| linked_galley(&p,&row.text,&links,width,s));
+        let text = if let Some(galley) = &galley {
+            p.galley(origin,galley.clone(),Color32::WHITE);
+            Rect::from_min_size(origin,galley.size())
+        } else {
+            // Home and ordinary/unverified text keep the exact passive reader.
+            paint::wrapped(&p, origin, &row.text, w::font(22.0 * s), Color32::WHITE, width, usize::MAX)
+        };
         let step = (bounds.height() * 0.45).max(24.0 * s);
         let mut at = 0.0;
         let mut part = 0;
@@ -177,6 +365,19 @@ fn draw_with_prefix(
                 Rect::from_min_size(pos2(left, y + at), vec2(width, h)));
             at += h;
             part += 1;
+        }
+        if let Some(galley) = &galley {
+            for link in links {
+                let fragments = link_fragments(galley,&row.text,&link,origin);
+                let fully_visible = !fragments.is_empty() && fragments.iter().all(|r| bounds.contains_rect(*r));
+                for (fragment,rect) in fragments.into_iter().enumerate() {
+                    let id = comment_link_id(scope,revision,row,&link,fragment);
+                    if link_hit(bp,ui,id,rect,bounds,&row.text[link.start..link.end],
+                        active && fully_visible,&mut activate) && output.is_none() {
+                        output = Some(Action::Link(link.clone()));
+                    }
+                }
+            }
         }
         y = text.bottom() + 18.0 * s;
         p.hline(left..=left + width, y, egui::Stroke::new(1.0, Color32::from_white_alpha(36)));
@@ -202,12 +403,11 @@ fn draw_with_prefix(
             let _=activate(bp,ui,id,rect,bounds,&hit,false,false);
         }
     }
-    let mut output = None;
     if let Some((action, label)) = control {
         let id = if stable_history {history_anchor(scope)}
             else{scope.with(("thread-button", stage as u8, revision))};
         let (rect, accepted) = draw_control(bp, ui, s, f.t.text_dim, left, y, width, bounds, id, label, active, &mut activate);
-        if accepted { output = Some(action); }
+        if accepted && output.is_none() { output = Some(action); }
         y = rect.bottom();
     }
     ((y - top + 36.0 * s).max(f.view.height()), output)

@@ -3375,10 +3375,14 @@ impl Drawer {
                         crate::shell::painted_qam_panel_rect(ui.ctx()),
                     )
                 {
-                    let notices: Vec<_> = visible_notices(&app.toasts, notice_now, direct_scanout_toast_suppressed()).collect();
                     // The current QAM paint witness reserves exactly its own
                     // footer strip; no legacy 56px minimum on this path.
                     let footer = if bp.menu.is_none() && qam_footer.is_some() { footer } else { footer.max(56.0) };
+                    let notices = select_native_notices_for_height(
+                        ui, notice_screen, &app.toasts, notice_now, direct_scanout_toast_suppressed(),
+                        &app.prefs.theme, app.prefs.hide_chat_previews, footer, corner, occupied,
+                        critical_rect, steam, merged_rm,
+                    );
                     let painted = paint_ingame_toasts_scoped(ui, notice_screen, &notices, &app.prefs.theme,
                         app.prefs.hide_chat_previews, footer, corner, occupied, critical_rect, steam, merged_rm);
                     if let Some(view) = replay_view.filter(|_| native_replay_uncovered(bp))
@@ -3956,12 +3960,61 @@ fn notice_copy(toast: &crate::app::Toast, private: bool) -> (String, String) {
     } else { (title, body) }
 }
 
+fn native_notice_source(toast: &crate::app::Toast) -> Option<usize> {
+    if toast.replay_feedback_key().is_some() { Some(0) }
+    else if toast.is_screenshot() { Some(1) }
+    else if toast.is_download_complete() { Some(2) }
+    else if toast.is_friend_presence() { Some(3) }
+    else { None }
+}
+
+/// Reuse M29E's source-budget principle for native Wayland receipts:
+/// preserve newest-first order, feedback_only, privacy, and original expiry,
+/// reserving one slot per competing distinct source before filling spare slots
+/// by recency. Never creates a new timer or mixes local achievement queues
+/// into the global Toast budget.
+fn select_visible_native_notices(
+    toasts: &[crate::app::Toast], now: f64, feedback_only: bool, count: usize,
+) -> Vec<(&crate::app::Toast, u32)> {
+    let current = || toasts.iter().enumerate().rev()
+        .filter(move |(_, t)| !feedback_only || t.is_feedback())
+        .filter_map(move |(index, t)| Some((index, t, crate::shell::steam_notice_elapsed_ms(t, now)?)));
+    let newest: Vec<_> = current().take(count.saturating_add(1)).collect();
+    if count < 2 || newest.len() <= count {
+        return newest.into_iter().take(count).map(|(_, t, elapsed)| (t, elapsed)).collect();
+    }
+
+    let mut selected = Vec::with_capacity(count);
+    let mut sources = [false; 4];
+    for (index, toast, elapsed) in current() {
+        let Some(source) = native_notice_source(toast) else { continue; };
+        if !sources[source] {
+            sources[source] = true;
+            selected.push((index, toast, elapsed));
+            if selected.len() == count || sources.iter().all(|seen| *seen) { break; }
+        }
+    }
+    // Reservation is for competition between distinct sources, never promoting
+    // a single source ahead of unrelated notices.
+    if selected.len() < 2 {
+        return newest.into_iter().take(count).map(|(_, t, elapsed)| (t, elapsed)).collect();
+    }
+    for (index, toast, elapsed) in newest {
+        if selected.len() == count { break; }
+        if !selected.iter().any(|(picked, _, _)| *picked == index) {
+            selected.push((index, toast, elapsed));
+        }
+    }
+    selected.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    selected.into_iter().map(|(_, t, elapsed)| (t, elapsed)).collect()
+}
+
 fn visible_notices(toasts: &[crate::app::Toast], now: f64, feedback_only: bool)
     -> impl Iterator<Item = (&crate::app::Toast, u32)> {
-    // Keep four simultaneous native receipts eligible; the geometry budget
-    // below still admits only cards that actually fit. Never extend expiry.
-    toasts.iter().rev().filter(move |t| !feedback_only || t.is_feedback())
-        .filter_map(move |t| Some((t, crate::shell::steam_notice_elapsed_ms(t, now)?))).take(4)
+    // Keep up to four simultaneous native receipts eligible under the source
+    // budget; the geometry budget below reselects for actually fitting cards.
+    // Never extend expiry.
+    select_visible_native_notices(toasts, now, feedback_only, 4).into_iter()
 }
 
 type NativeToastSignature = Vec<(String, String, u64, u32)>;
@@ -4819,7 +4872,11 @@ impl ToastOverlay {
                     .filter(|draw| draw.sequence != 0);
             }
             if app.overlay.ingame.is_none() {
-                let _ = paint_ingame_toasts_scoped(ui, screen, &toasts, t, hide_chat, 0.0, corner, occupied, critical_rect, steam, reduced);
+                let notices = select_native_notices_for_height(
+                    ui, screen, &app.toasts, main_now, suppressed, t, hide_chat, 0.0,
+                    corner, occupied, critical_rect, steam, reduced,
+                );
+                let _ = paint_ingame_toasts_scoped(ui, screen, &notices, t, hide_chat, 0.0, corner, occupied, critical_rect, steam, reduced);
             }
             if hud_active {
                 use super::steam_skin_switch::ActiveSkin;
@@ -5749,17 +5806,22 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             continue;
         }
         if key == Press::Screenshot {
-            // Guard's ordered reader, not this drain, owns the screenshot
-            // stamp. Keep existing bridge capture-epoch checks above.
-            if from_bridge && !shot_cover_edge && recording_visible && odin_session
-                && !probe && layer.drawer.is_none() && layer.toast_layer.is_none() && !layer.paused
-            {
-                app.overlay.request_stamped_screenshot(screenshot);
+            // Guard's ordered reader binds the screenshot hold at TAKING and
+            // stamps at most once for that same live publication. A missing or
+            // invalidated hold only retires capture, without requesting on B.
+            if from_bridge {
+                if let Some(stamp) = screenshot {
+                    if !shot_cover_edge && recording_visible && odin_session
+                        && !probe && layer.drawer.is_none() && layer.toast_layer.is_none() && !layer.paused
+                    {
+                        app.overlay.request_stamped_screenshot(Some(stamp));
+                    } else {
+                        app.overlay.request_screenshot(); // denied intent/feedback only
+                    }
+                }
+                bridge_instant_action = true;
             } else {
                 app.overlay.request_screenshot(); // unscoped intent/feedback only
-            }
-            if from_bridge {
-                bridge_instant_action = true;
             }
             continue;
         }
@@ -6279,7 +6341,7 @@ fn native_qam_battery_modal_paints_select_back_only_in_calibrated_strip() {
     }
 }
 
-fn paint_ingame_footer_hint_strip(
+pub(super) fn paint_ingame_footer_hint_strip(
     ui: &egui::Ui,
     screen: Rect,
     s: f32,
@@ -6339,7 +6401,7 @@ fn paint_ingame_footer_hint_strip(
     let cy = strip.center().y;
     for &(glyph, label) in hints.iter().rev() {
         if qam_select == Some(false) && matches!(glyph, "A" | "Enter") {
-            continue; // No Help action under the current focus.
+            continue; // No Help/discussion action under the current focus.
         }
         let label_galley = p.layout_no_wrap(
             label.to_string(),
@@ -6554,8 +6616,13 @@ fn paint_ingame_toasts(
     hide_chat_previews: bool, footer: f32, corner: super::system::notif_rules::ToastCorner,
     now: f64, occupied: Option<Rect>, reduced: bool,
 ) {
-    let refs: Vec<_> = visible_notices(toasts, now, direct_scanout_toast_suppressed()).collect();
-    paint_ingame_toasts_refs(ui, screen, &refs, t, hide_chat_previews, footer, corner, occupied, reduced);
+    let steam = menu::is_steam_skin(ui.ctx());
+    let reduced = reduced || super::paint::is_reduced_motion_ctx(ui.ctx());
+    let refs = select_native_notices_for_height(
+        ui, screen, toasts, now, direct_scanout_toast_suppressed(),
+        t, hide_chat_previews, footer, corner, occupied, None, steam, reduced,
+    );
+    let _ = paint_ingame_toasts_scoped(ui, screen, &refs, t, hide_chat_previews, footer, corner, occupied, None, steam, reduced);
 }
 
 #[cfg(test)]
@@ -6607,14 +6674,12 @@ fn native_notice_visuals(t: &ui::Theme, steam: bool) -> NativeNoticeVisuals {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_ingame_toasts_scoped(
-    ui: &egui::Ui, screen: Rect, toasts: &[(&crate::app::Toast,u32)], t: &ui::Theme,
-    hide_chat_previews: bool, footer: f32, corner: super::system::notif_rules::ToastCorner,
-    occupied: Option<Rect>, critical: Option<Rect>, steam: bool, reduced: bool,
-) -> Option<(crate::app::ReplayFeedbackKey, u64, Rect)> {
+fn ingame_notice_frame_geometry(
+    ui: &egui::Ui, screen: Rect, footer: f32, corner: super::system::notif_rules::ToastCorner,
+    occupied: Option<Rect>, critical: Option<Rect>,
+) -> Option<(f32, f32, f32, f32, Rect)> {
     use super::system::notif_rules::ToastCorner;
-    if toasts.is_empty() || screen.width() < 220.0 || screen.height() < 120.0 {
+    if screen.width() < 220.0 || screen.height() < 120.0 {
         return None;
     }
     let card_w = 340.0_f32.min(screen.width() - 40.0);
@@ -6630,22 +6695,22 @@ fn paint_ingame_toasts_scoped(
     if hi - lo < 46.0 {
         return None;
     }
-    let clip = Rect::from_min_max(egui::pos2(screen.left(), lo), egui::pos2(screen.right(), hi)).intersect(ui.clip_rect());
-    if !clip.is_positive() { return None; }
-    let mut visible_replay = None;
-    let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
-    let pad_left = 22.0;
-    let pad_right = 16.0;
-    let pad_y = INGAME_TOAST_PAD_Y;
-    let inner_w = (card_w - pad_left - pad_right).max(80.0);
+    let clip = Rect::from_min_max(egui::pos2(screen.left(), lo), egui::pos2(screen.right(), hi))
+        .intersect(ui.clip_rect());
+    clip.is_positive().then_some((card_w, left_x, lo, hi, clip))
+}
+
+fn measure_ingame_notice_layouts(
+    painter: &egui::Painter,
+    toasts: &[(&crate::app::Toast, u32)],
+    hide_chat_previews: bool,
+    inner_w: f32,
+    visuals: &NativeNoticeVisuals,
+) -> Vec<IngameNoticeLayout> {
     let title_font = ui::widgets::font_semibold(15.0);
     let body_font = ui::widgets::font(13.5);
-    let visuals = native_notice_visuals(t, steam);
-    let from_top = matches!(corner, ToastCorner::TopRight | ToastCorner::TopLeft);
-    let mut cursor_y = if from_top { lo } else { hi };
-    let painter = ui.painter();
     // Redact before measurement so no private detail enters a galley/cache.
-    let layouts: Vec<_> = toasts.iter().map(|&(toast, _)| {
+    toasts.iter().map(|&(toast, _)| {
         let (title, body) = notice_copy(toast, hide_chat_previews);
         IngameNoticeLayout {
             title: std::array::from_fn(|n| bounded_ingame_notice_text(
@@ -6655,7 +6720,103 @@ fn paint_ingame_toasts_scoped(
                 painter, &body, body_font.clone(), visuals.body, inner_w, n + 1,
             ))),
         }
-    }).collect();
+    }).collect()
+}
+
+fn ingame_notice_fit_count(
+    toasts: &[(&crate::app::Toast, u32)],
+    layouts: &[IngameNoticeLayout],
+    total_height: f32,
+    anchor: egui::Align2,
+    steam: bool,
+    reduced: bool,
+) -> usize {
+    let mut used = 0.0_f32;
+    let mut fitted = 0;
+    for (i, (&(_, elapsed), layout)) in toasts.iter().zip(layouts).enumerate() {
+        if native_notice_pose(elapsed, anchor, steam, reduced).is_none() {
+            continue;
+        }
+        let available = total_height - used;
+        let budget = ingame_notice_budget(
+            available,
+            layout.minimum_height(),
+            layouts[i + 1..].iter().map(|l| (l.minimum_height(), l.short_height())),
+        );
+        let Some((_, _, card_h)) = layout.fit(budget) else {
+            continue;
+        };
+        used += card_h + INGAME_TOAST_GAP;
+        fitted += 1;
+    }
+    fitted
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_native_notices_for_height<'a>(
+    ui: &egui::Ui, screen: Rect, toasts: &'a [crate::app::Toast], now: f64,
+    feedback_only: bool, t: &ui::Theme, hide_chat_previews: bool, footer: f32,
+    corner: super::system::notif_rules::ToastCorner, occupied: Option<Rect>,
+    critical: Option<Rect>, steam: bool, reduced: bool,
+) -> Vec<(&'a crate::app::Toast, u32)> {
+    let notices = select_visible_native_notices(toasts, now, feedback_only, 4);
+    if notices.len() <= 1 {
+        return notices;
+    }
+    let Some((card_w, _, lo, hi, _)) = ingame_notice_frame_geometry(
+        ui, screen, footer, corner, occupied, critical,
+    ) else {
+        return notices;
+    };
+    let inner_w = (card_w - 22.0 - 16.0).max(80.0);
+    let visuals = native_notice_visuals(t, steam);
+    let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
+    let painter = ui.painter();
+    let layouts = measure_ingame_notice_layouts(painter, &notices, hide_chat_previews, inner_w, &visuals);
+    if ingame_notice_fit_count(&notices, &layouts, hi - lo, anchor, steam, reduced) == notices.len() {
+        return notices;
+    }
+    // When less vertical room fits (e.g. narrow/150% viewport or active
+    // HUD/footer), reselect for the smaller budget rather than letting
+    // earlier screenshots push a distinct replay receipt off-screen.
+    for count in (1..notices.len()).rev() {
+        let fewer = select_visible_native_notices(toasts, now, feedback_only, count);
+        let fewer_layouts = measure_ingame_notice_layouts(
+            painter, &fewer, hide_chat_previews, inner_w, &visuals,
+        );
+        if ingame_notice_fit_count(&fewer, &fewer_layouts, hi - lo, anchor, steam, reduced) == fewer.len() {
+            return fewer;
+        }
+    }
+    select_visible_native_notices(toasts, now, feedback_only, 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_ingame_toasts_scoped(
+    ui: &egui::Ui, screen: Rect, toasts: &[(&crate::app::Toast,u32)], t: &ui::Theme,
+    hide_chat_previews: bool, footer: f32, corner: super::system::notif_rules::ToastCorner,
+    occupied: Option<Rect>, critical: Option<Rect>, steam: bool, reduced: bool,
+) -> Option<(crate::app::ReplayFeedbackKey, u64, Rect)> {
+    use super::system::notif_rules::ToastCorner;
+    if toasts.is_empty() {
+        return None;
+    }
+    let Some((card_w, left_x, lo, hi, clip)) = ingame_notice_frame_geometry(
+        ui, screen, footer, corner, occupied, critical,
+    ) else {
+        return None;
+    };
+    let mut visible_replay = None;
+    let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
+    let pad_left = 22.0;
+    let pad_right = 16.0;
+    let pad_y = INGAME_TOAST_PAD_Y;
+    let inner_w = (card_w - pad_left - pad_right).max(80.0);
+    let visuals = native_notice_visuals(t, steam);
+    let from_top = matches!(corner, ToastCorner::TopRight | ToastCorner::TopLeft);
+    let mut cursor_y = if from_top { lo } else { hi };
+    let painter = ui.painter();
+    let layouts = measure_ingame_notice_layouts(painter, toasts, hide_chat_previews, inner_w, &visuals);
 
     for (i, (&(toast, elapsed), layout)) in toasts.iter().zip(&layouts).enumerate() {
         let Some((dx, alpha)) = native_notice_pose(elapsed, anchor, steam, reduced) else { continue };
@@ -6881,6 +7042,146 @@ mod tests {
         });
         textures.finish(&mut out);
         assert!(clipped.is_none(), "unpainted geometry cannot authorize native navigation");
+    }
+
+    #[test]
+    fn w53_native_notice_budget_keeps_distinct_recording_and_screenshot_receipts() {
+        use super::super::system::notif_rules::ToastCorner;
+        use crate::app::{ReplayFeedbackKey, Toast};
+
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
+            crate::builtin::with_language(lang, || {
+                let ctx = Context::default();
+                ui::install_fonts(&ctx);
+                let theme = ui::Theme::default();
+                let now = 10.0;
+                let key = ReplayFeedbackKey::new(11, 22, 33, 44, 55);
+                let toasts = vec![
+                    Toast::saved_screenshot_for_test("Expired shot", "stale", 9.0),
+                    Toast::download_complete_for_test(i18n::t!("Download complete"), "Synthetic game", 14.4),
+                    Toast::replay_feedback_for_test(
+                        key,
+                        i18n::t!("Clip saved"),
+                        i18n::t!("View in Recordings & Screenshots"),
+                        14.5,
+                    ),
+                    Toast::saved_screenshot_for_test(i18n::t!("Screenshot saved"), "shot-1", 14.6),
+                    Toast::saved_screenshot_for_test(i18n::t!("Screenshot saved"), "shot-2", 14.7),
+                    Toast::saved_screenshot_for_test(i18n::t!("Screenshot saved"), "shot-3", 14.8),
+                    Toast::saved_screenshot_for_test(i18n::t!("Screenshot saved"), "shot-4", 14.9),
+                ];
+
+                // Both feedback_only modes preserve recording + screenshot visibility,
+                // never revive the expired receipt, and keep original expiry/waits.
+                for feedback_only in [false, true] {
+                    let selected: Vec<_> = visible_notices(&toasts, now, feedback_only).collect();
+                    assert_eq!(selected.len(), 4);
+                    assert!(selected.iter().all(|(t, _)| t.until > now));
+                    assert!(selected.iter().any(|(t, _)| t.replay_feedback_key() == Some(key) && t.until == 14.5));
+                    assert!(selected.iter().any(|(t, _)| t.is_screenshot() && t.until == 14.9));
+                    if feedback_only {
+                        assert!(selected.iter().all(|(t, _)| t.is_feedback()));
+                    } else {
+                        assert!(selected.iter().any(|(t, _)| t.is_download_complete()));
+                    }
+                    // Elapsed=100ms for shot-4 (until=14.9) stays inside the original 300ms phase.
+                    assert_eq!(
+                        native_notice_wait(&selected, true, false, true),
+                        Some(super::super::frame_pacer::NATIVE_120HZ_INTERVAL),
+                    );
+                }
+
+                // Narrow/150% viewport that fits only 2 cards vertically reselects
+                // so both the newest screenshot and the settled replay receipt fit.
+                for ppp in [1.0_f32, 1.5_f32] {
+                    ctx.set_pixels_per_point(ppp);
+                    let narrow_two = Rect::from_min_size(Pos2::ZERO, egui::vec2(280.0, 230.0));
+                    let mut picked_two = Vec::new();
+                    let mut hit_two = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(narrow_two), ..Default::default() }, |ui| {
+                        let notices = select_native_notices_for_height(
+                            ui, narrow_two, &toasts, now, true, &theme, true, 56.0,
+                            ToastCorner::TopRight, None, None, true, false,
+                        );
+                        picked_two = notices.iter().map(|(t, e)| (t.replay_feedback_key(), t.is_screenshot(), t.until, *e)).collect();
+                        hit_two = paint_ingame_toasts_scoped(
+                            ui, narrow_two, &notices, &theme, true, 56.0,
+                            ToastCorner::TopRight, None, None, true, false,
+                        );
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    assert_eq!(picked_two.len(), 2, "narrow viewport should reselect to 2 fitting cards");
+                    assert!(picked_two.iter().any(|(k, _, u, _)| *k == Some(key) && *u == 14.5));
+                    assert!(picked_two.iter().any(|(_, shot, u, _)| *shot && *u == 14.9));
+                    let (hit_key, hit_until, hit_rect) = hit_two.expect("fully painted settled replay card admits hit");
+                    assert_eq!(hit_key, key);
+                    assert_eq!(hit_until, 14.5_f64.to_bits());
+                    assert!(narrow_two.contains_rect(hit_rect));
+
+                    // Single-card height cannot fit both: newest screenshot wins and
+                    // no false replay hit is fabricated.
+                    let narrow_one = Rect::from_min_size(Pos2::ZERO, egui::vec2(280.0, 140.0));
+                    let mut picked_one = 0usize;
+                    let mut hit_one = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(narrow_one), ..Default::default() }, |ui| {
+                        let notices = select_native_notices_for_height(
+                            ui, narrow_one, &toasts, now, true, &theme, true, 56.0,
+                            ToastCorner::TopRight, None, None, true, false,
+                        );
+                        picked_one = notices.len();
+                        hit_one = paint_ingame_toasts_scoped(
+                            ui, narrow_one, &notices, &theme, true, 56.0,
+                            ToastCorner::TopRight, None, None, true, false,
+                        );
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    assert_eq!(picked_one, 1);
+                    assert!(hit_one.is_none(), "unpainted replay must never produce a hit");
+
+                    // Non-steam surface still denies replay activation even when visible.
+                    let mut non_steam_hit = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(narrow_two), ..Default::default() }, |ui| {
+                        let notices = select_native_notices_for_height(
+                            ui, narrow_two, &toasts, now, true, &theme, true, 56.0,
+                            ToastCorner::TopRight, None, None, false, true,
+                        );
+                        non_steam_hit = paint_ingame_toasts_scoped(
+                            ui, narrow_two, &notices, &theme, true, 56.0,
+                            ToastCorner::TopRight, None, None, false, true,
+                        );
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    assert!(non_steam_hit.is_none());
+                }
+
+                // Once the replay receipt reaches its original expiry, it disappears
+                // immediately without any extended display timer.
+                let after_replay: Vec<_> = visible_notices(&toasts, 14.5, true).collect();
+                assert_eq!(after_replay.len(), 4);
+                assert!(after_replay.iter().all(|(t, _)| t.is_screenshot()));
+                assert!(visible_notices(&toasts, 14.9, false).next().is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn w53_native_help_subpage_footer_hides_select_when_focus_has_no_action() {
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 540.0));
+        for keyboard in [false, true] {
+            for qam_select in [None, Some(true), Some(false)] {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    assert!(paint_ingame_footer_hint_strip(ui, screen, 1.0, keyboard, qam_select, None, None, false) > 0.0);
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                let has = |label: &str| out.shapes.iter().any(|s|
+                    matches!(&s.shape, egui::Shape::Text(text) if text.galley.text() == label));
+                assert_eq!(has(i18n::t!("Select")), qam_select != Some(false));
+                assert_eq!(has(if keyboard { "Enter" } else { "A" }), qam_select != Some(false));
+                assert!(has(i18n::t!("Back")));
+            }
+        }
     }
 
     #[test]

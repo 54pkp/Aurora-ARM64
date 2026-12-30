@@ -966,9 +966,7 @@ impl RecordingSettingsButton {
             Self::Confirm => t!("Confirm"),
             Self::Cancel | Self::CancelDiscard(_) => t!("Cancel"),
             Self::SaveManual(_) | Self::SaveRecent => t!("Save"),
-            Self::AskDiscard(_) | Self::ConfirmDiscard(_) => {
-                if i18n::language() == i18n::Lang::SimplifiedChinese { "丢弃" } else { t!("Discard") }
-            }
+            Self::AskDiscard(_) | Self::ConfirmDiscard(_) => t!("Discard|recording"),
             Self::Stop => t!("Stop"),
             Self::RevokeSealed => recording_missing_text(RecordingMissingText::Revoke),
         }

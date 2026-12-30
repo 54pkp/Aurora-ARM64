@@ -114,6 +114,8 @@ pub(crate) struct MainMenuRunningGame {
     pub can_resume: bool,
     /// True while the actor reports `GameExitStatus::Closing` for this launch.
     pub closing: bool,
+    /// Capture/notes/controller rows need the signed, settled running card.
+    pub controls_available: bool,
     /// None is the unchanged non-native route; native readiness includes the
     /// signed reader generation, not merely a connected icon.
     pub guides: Result<Option<u64>, RunningGuidesBlock>,
@@ -165,6 +167,12 @@ fn shortcut_entry(running: &MainMenuRunningShortcut, opened: bool) -> MainMenuRo
         danger: false,
         target: MainMenuTarget::OpenRunningShortcut(running.identity),
     }
+}
+
+pub(crate) fn active_running_shortcut(
+    steam_running: bool, shortcut: Option<&MainMenuRunningShortcut>,
+) -> Option<&MainMenuRunningShortcut> {
+    shortcut.filter(|running| !steam_running && (running.in_game || running.details_available))
 }
 
 fn build_running_shortcut_rows(running: &MainMenuRunningShortcut) -> Vec<MainMenuRow> {
@@ -436,7 +444,8 @@ pub(crate) fn build_running_game_rows(running: &MainMenuRunningGame) -> Vec<Main
     if running.in_game && running.can_resume && !running.closing {
         add("resume-game", icons::PLAY, t!("Resume game"), Target::ResumeGame(id), false);
     }
-    if !running.closing {
+    let controls = running.controls_available && !running.closing;
+    if controls {
         add("controller", icons::CONTROLLER, t!("Controller settings"), Target::ControllerSettings(id), false);
     }
     add("game", icons::INFO, t!("View game details"), Target::GameDetails(id), false);
@@ -449,10 +458,10 @@ pub(crate) fn build_running_game_rows(running: &MainMenuRunningGame) -> Vec<Main
         Ok(generation) => add("running-guides", icons::BOOKS, t!("Guides"), Target::Guides(id, generation), false),
         Err(reason) => add("running-guides", icons::BOOKS, &reason.label(t!("Guides")), Target::GuidesUnavailable(id, reason), false),
     }
-    if running.notes_available {
+    if controls && running.notes_available {
         add("running-notes", icons::NOTE, t!("Notes"), Target::Notes(id), false);
     }
-    if running.recording_available {
+    if controls && running.recording_available {
         use crate::app::client_lifecycle::RecentRecordingState as Recent;
         let label = match running.recording.and_then(|recording| recording.recent) {
             Some(Recent::Saving) => t!("Game Recording: Saving clip…").to_owned(),
@@ -479,7 +488,7 @@ pub(crate) fn build_running_game_rows(running: &MainMenuRunningGame) -> Vec<Main
             }
         }
     }
-    if running.can_switch_windows {
+    if !running.closing && running.can_switch_windows {
         add("running-windows", icons::MONITOR, t!("Switch Windows"), Target::SwitchWindows(id), false);
     }
     if running.closing {
@@ -958,7 +967,7 @@ pub(crate) fn draw_with_shortcut(
 ) -> (Option<MainMenuTarget>, bool) {
     // An actual Steam game takes the existing Steam-only path, even if a
     // background shortcut is still present.
-    let shortcut = shortcut.filter(|_| model.running_game.is_none());
+    let shortcut = active_running_shortcut(model.running_game.is_some(), shortcut);
     let local_rows = shortcut.map(build_running_shortcut_rows).unwrap_or_default();
     let has_running = model.running_game.is_some() || shortcut.is_some();
     // A ROOT aperture comes with its own unified scale. Keep the existing
@@ -1538,7 +1547,7 @@ mod tests {
         let mut model=sample_idle_model(MainMenuRoute::Home);
         let launch=(101,42,12);
         let ticket=std::time::Instant::now();
-        model.running_game=Some(MainMenuRunningGame{app_id:42,name:"Synthetic".into(),icon_uri:None,in_game:true,can_resume:true,closing:false,
+        model.running_game=Some(MainMenuRunningGame{app_id:42,name:"Synthetic".into(),icon_uri:None,in_game:true,can_resume:true,closing:false, controls_available: true,
             guides: Ok(None), achievement_notice: None, notes_available:false,recording_available:true,recording:Some(RunningRecording{launch,
                 sealed_ticket:Some(ticket),savable_ms:Some(3000),recent:None}),can_switch_windows:false});
         let replay=main_menu_item_id("running-save-replay").with((launch,ticket));
@@ -1579,7 +1588,7 @@ mod tests {
             let ticket = Instant::now();
             let replacement = ticket + Duration::from_millis(1);
             model.running_game = Some(MainMenuRunningGame {
-                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true, closing: false,
+                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true, closing: false, controls_available: true,
                 guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: true, can_switch_windows: false,
                 recording: Some(RunningRecording { launch, sealed_ticket: Some(ticket),
                     savable_ms: Some(3000), recent: None }),
@@ -1640,7 +1649,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
         let model = MainMenuModel {
             running_game: Some(MainMenuRunningGame {
-                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true, closing: false,
+                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true, closing: false, controls_available: true,
                 guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
             }), ..sample_idle_model(MainMenuRoute::Home)
         };
@@ -1686,7 +1695,7 @@ mod tests {
         let idle = sample_idle_model(MainMenuRoute::Home);
         let running = MainMenuModel {
             running_game: Some(MainMenuRunningGame {
-                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true, closing: false,
+                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true, closing: false, controls_available: true,
                 guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false, recording: None,
                 can_switch_windows: false,
             }), ..sample_idle_model(MainMenuRoute::Home)
@@ -1745,7 +1754,7 @@ mod tests {
             app_id,
             name: "Synthetic".into(),
             icon_uri: None,
-            in_game: true, can_resume: true, closing: false,
+            in_game: true, can_resume: true, closing: false, controls_available: true,
             guides: Ok(None), achievement_notice: None, notes_available: false,
             recording_available: false,
             recording: None,
@@ -1829,7 +1838,7 @@ mod tests {
             let screen = Rect::from_min_size(pos2(19.0, 13.0), vec2(1024.0, 640.0));
             let model = |app: Option<AppId>| MainMenuModel {
                 running_game: app.map(|app_id| MainMenuRunningGame {
-                    app_id, name: "Same synthetic title".into(), icon_uri: None, in_game: true, can_resume: true, closing: false,
+                    app_id, name: "Same synthetic title".into(), icon_uri: None, in_game: true, can_resume: true, closing: false, controls_available: true,
                     guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false,
                     recording: None, can_switch_windows: false,
                 }),
@@ -1884,7 +1893,7 @@ mod tests {
             app_id: 42,
             name: "Synthetic".into(),
             icon_uri: None,
-            in_game: true, can_resume: true, closing: false,
+            in_game: true, can_resume: true, closing: false, controls_available: true,
             guides: Ok(None), achievement_notice: None, notes_available: true,
             recording_available: true,
             recording: None,
@@ -1949,7 +1958,7 @@ mod tests {
         let host = Rect::from_min_max(screen.min + vec2(12.0, 9.0), screen.max - vec2(27.0, 52.0));
         let game = MainMenuRunningGame {
             app_id: 42, name: "Synthetic long game title for clipped viewport".repeat(3),
-            icon_uri: None, in_game: true, can_resume: true, closing: false, guides: Ok(None), achievement_notice: None, notes_available: true,
+            icon_uri: None, in_game: true, can_resume: true, closing: false, controls_available: true, guides: Ok(None), achievement_notice: None, notes_available: true,
             recording_available: true, recording: None, can_switch_windows: false,
         };
         let rows = build_running_game_rows(&game);
@@ -2024,7 +2033,7 @@ mod tests {
         let title = "Synthetic long game title ".repeat(24);
         let running = MainMenuRunningGame {
             app_id: 42, name: title.clone(), icon_uri: None,
-            in_game: true, can_resume: true, closing: false, guides: Ok(None), achievement_notice: None, notes_available: true,
+            in_game: true, can_resume: true, closing: false, controls_available: true, guides: Ok(None), achievement_notice: None, notes_available: true,
             recording_available: true, recording: None, can_switch_windows: false,
         };
         let game_rows = build_running_game_rows(&running);
@@ -2225,7 +2234,8 @@ mod tests {
 
     #[test]
     fn m28c_closing_game_hides_controller_and_invalidates_stale_press_at_142_and_150() {
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+        // Keep the final Closing row below the fold after Notes and Recording retire too.
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 280.0));
         let scope = MainMenuScope { owner: 101, login: 7, playing_revision: 12, page: 8, account: None };
         for s in [1.42_f32, 1.50_f32] {
             let ctx = egui::Context::default();
@@ -2237,7 +2247,7 @@ mod tests {
                 icon_uri: None,
                 in_game: true,
                 can_resume: true,
-                closing: false,
+                closing: false, controls_available: true,
                 guides: Ok(None),
                 achievement_notice: None,
                 notes_available: true,
@@ -2371,7 +2381,7 @@ mod tests {
                 let make_model = |app: Option<AppId>| MainMenuModel {
                     running_game: app.map(|app_id| MainMenuRunningGame {
                         app_id, name: "Synthetic".into(), icon_uri: None, in_game: true,
-                        can_resume: true, closing: false, guides: Ok(None), achievement_notice: None,
+                        can_resume: true, closing: false, controls_available: true, guides: Ok(None), achievement_notice: None,
                         notes_available: false, recording_available: false, recording: None,
                         can_switch_windows: false,
                     }),
@@ -2435,7 +2445,7 @@ mod tests {
                 paint::set_reduced_motion_ctx(&ctx,true);
                 let model=MainMenuModel{running_game:running.then(||MainMenuRunningGame{
                     app_id:42,name:"Synthetic long game title ".repeat(10),icon_uri:None,
-                    in_game:false,can_resume:true,closing:false,guides: Ok(None), achievement_notice: None, notes_available:false,recording_available:false,
+                    in_game:false,can_resume:true,closing:false, controls_available: true,guides: Ok(None), achievement_notice: None, notes_available:false,recording_available:false,
                     recording:None,can_switch_windows:false,
                 }),..sample_idle_model(MainMenuRoute::Home)};
                 let rows=build_idle_menu_rows(&model);
@@ -2667,7 +2677,7 @@ mod tests {
                 app_id: 440,
                 name: "Running game".to_owned(),
                 icon_uri: None,
-                in_game: true, can_resume: true, closing: false,
+                in_game: true, can_resume: true, closing: false, controls_available: true,
                 guides: Ok(None), achievement_notice: None, notes_available: false,
                 recording_available: false,
                 recording: None,
@@ -2867,7 +2877,7 @@ mod tests {
         use MainMenuTarget as T;
         use RunningGuidesBlock as Block;
         let mut game = MainMenuRunningGame { app_id: 42, name: "Synthetic".into(),
-            icon_uri: None, in_game: true, can_resume: true, closing: false, guides: Ok(Some(9)),
+            icon_uri: None, in_game: true, can_resume: true, closing: false, controls_available: true, guides: Ok(Some(9)),
             achievement_notice: None, notes_available: false, recording_available: false,
             recording: None, can_switch_windows: false };
         let row = |g: &MainMenuRunningGame, key| build_running_game_rows(g).into_iter()
@@ -2902,7 +2912,7 @@ mod tests {
     fn w29_long_running_title_stays_on_one_line_before_the_caret() {
         let running = MainMenuRunningGame {
             app_id: 440, name: "正在运行的超长游戏名称".repeat(32), icon_uri: None,
-            in_game: true, can_resume: true, closing: false, guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
+            in_game: true, can_resume: true, closing: false, controls_available: true, guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
         };
         let entry = running_game_entry(&running, false);
         let ctx = egui::Context::default();
@@ -2934,7 +2944,7 @@ mod tests {
     fn w42_running_menu_receipt_shows_safe_failure_and_new_saving_without_media_success() {
         use crate::app::client_lifecycle::{RecentRecordingState as Recent, RecordingSaveFailure as Failure};
         let mut running = MainMenuRunningGame {
-            app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true, closing: false,
+            app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true, closing: false, controls_available: true,
             guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: true, can_switch_windows: false,
             recording: Some(RunningRecording { launch: (7, 42, 3), sealed_ticket: None, savable_ms: None,
                 recent: Some(Recent::Failed { reason: Failure::Writeback }) }),
@@ -2960,7 +2970,7 @@ mod tests {
         let app = 440;
         let mut running = MainMenuRunningGame {
             app_id: app, name: "Team Fortress 2".to_owned(), icon_uri: None,
-            in_game: true, can_resume: true, closing: false, guides: Ok(None), achievement_notice: None, notes_available: true, recording_available: true, recording: None, can_switch_windows: false,
+            in_game: true, can_resume: true, closing: false, controls_available: true, guides: Ok(None), achievement_notice: None, notes_available: true, recording_available: true, recording: None, can_switch_windows: false,
         };
         let normal = [
             Target::ResumeGame(app), Target::ControllerSettings(app), Target::GameDetails(app),

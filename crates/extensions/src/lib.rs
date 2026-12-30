@@ -247,6 +247,38 @@ impl<'a> Ctx<'a> {
             && self.client.try_enqueue_cancel_verify_scoped(ticket)
     }
 
+    /// Narrow desktop adapter: revalidate the painted raw worker and phase,
+    /// then forward to the existing actor gate without exposing the Client.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn try_manual_download(&self, owner: model::SteamId, epoch: u64,
+        worker: (model::AppId,u64), sample: &model::DownloadStatus,
+        direction: client::ManualDownloadDirection) -> bool {
+        let state=self.state;
+        if state.phase!=client::state::Phase::LoggedIn || state.account=="demo"
+            || state.steam_id!=owner || state.launch_epoch!=epoch || state.held.worker()!=Some(worker)
+            || !state.downloads.get(&worker.0).is_some_and(|current|
+                current.app_id==sample.app_id && current.phase==sample.phase
+                    && current.paused==sample.paused && current.error==sample.error) {return false;}
+        client::ManualDownloadIntent::capture(owner,epoch,worker,sample,direction)
+            .is_some_and(|intent|self.client.try_manual_download(intent))
+    }
+
+    /// Terminal result poller. No optimistic response and no new runtime dependency.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn try_reorder_downloads(&self, witness: client::DownloadReorderWitness, moved: model::AppId,
+        target: model::AppId, published: bool, upcoming: &[model::AppId], worker:Option<(model::AppId,u64)>)
+        -> Option<Box<dyn FnMut()->std::task::Poll<Option<client::DownloadReorderOutcome>>+Send>> {
+        if !self.state.online() {return None;}
+        let current=client::DownloadReorderWitness::capture(self.state,published,upcoming,worker)?;
+        if current!=witness {return None;}
+        let mut rx=self.client.try_reorder_downloads(witness,moved,target)?;
+        Some(Box::new(move || match rx.try_recv() {
+            Ok(outcome)=>std::task::Poll::Ready(Some(outcome)),
+            Err(_) if rx.is_terminated()=>std::task::Poll::Ready(None),
+            Err(_)=>std::task::Poll::Pending,
+        }))
+    }
+
     /// Queue admission only. The matching worker event confirms a readback.
     pub fn try_download_settings(&self, request_id: u64, settings: client::DownloadSettings) -> bool {
         self.state.online()

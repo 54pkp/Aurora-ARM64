@@ -1,6 +1,7 @@
 //! Reader preference controls and public, same-pass focus label data.
 //! This panel never speaks directly or consumes private/raw UI strings.
 use super::*;
+use std::sync::{Arc, Mutex};
 use crate::bigpicture::steam_skin::SpPalette;
 use crate::bigpicture::system::accessibility::{AccessibilityConfig, ReaderLanguage, ReaderSettings, reader};
 
@@ -89,7 +90,7 @@ fn revoke_reader(ctx: &egui::Context) {
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-struct Scope {viewport:egui::ViewportId,visit:u64,since:u64,in_game:bool,wake:u64}
+struct Scope {viewport:egui::ViewportId,visit:u64,since:u64,in_game:bool,wake:u64,owner:Option<PreferenceOwner>}
 impl Scope {
     fn capture(bp:&BigPicture,ctx:&egui::Context)->Option<Self>{
         (ctx.viewport_id()==egui::ViewportId::ROOT
@@ -98,61 +99,173 @@ impl Scope {
             &&!bp.is_lock_screen_active()&&!bp.launch_modal_owns_input()
             &&!bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings))
             .then_some(Self{viewport:ctx.viewport_id(),visit:bp.page_focus_epoch,
-                since:bp.page_since.to_bits(),in_game:bp.in_game(),wake:reader::live_wake_epoch()})
+                since:bp.page_since.to_bits(),in_game:bp.in_game(),wake:reader::live_wake_epoch(),owner:current_owner(ctx)})
     }
     fn current(self,bp:&BigPicture,f:&Frame,ctx:&egui::Context)->bool{
-        Self::capture(bp,ctx)==Some(self)&&!ctx.will_discard()
+        Self::capture(bp,ctx)==Some(self)&&PreferenceOwner::capture(f).is_some_and(|owner| Some(owner)==current_owner(ctx))
+            &&!ctx.will_discard()
             &&ctx.current_pass_index()==0&&!settings_dropdown_open(bp)
             &&!f.app.exiting&&!f.app.demo&&!f.app.overlay.is_visible()&&f.app.launch_popup.is_none()
             &&crate::bigpicture::handoff::focused(ctx)
     }
 }
+// Actual session identity, not a stored account name. Never sent to the
+// persistence provider; used only to reject a stale UI completion.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct PreferenceOwner { owner:model::SteamId, launch:u64, login:u64 }
+impl PreferenceOwner {
+    fn capture(f:&Frame)->Option<Self>{
+        let owner=crate::offline_ui::session_owner(&f.app.state)?;
+        let launch=f.app.state.launch_epoch;
+        let login=f.app.qam_identity_epochs().0;
+        (launch!=0&&login!=0&&!f.app.demo&&!f.app.exiting&&!f.app.overlay.is_visible()
+            &&f.app.launch_popup.is_none()).then_some(Self{owner,launch,login})
+    }
+}
+fn owner_id(ctx:&egui::Context)->Id{Id::new(("m29x-reader-preference-owner",ctx.viewport_id()))}
+fn current_owner(ctx:&egui::Context)->Option<PreferenceOwner>{
+    let id=owner_id(ctx);
+    ctx.data(|d|d.get_temp::<PreferenceOwner>(id))
+}
+fn set_owner(ctx:&egui::Context,owner:Option<PreferenceOwner>){
+    let id=owner_id(ctx);
+    ctx.data_mut(|d|{if let Some(owner)=owner{d.insert_temp(id,owner);}else{d.remove::<PreferenceOwner>(id);}});
+}
+
 #[derive(Clone,Copy)]
-struct ReadStatus{scope:Scope,known:bool,frame:u64}
+struct ReadStatus{scope:Scope,owner:Option<PreferenceOwner>,known:bool,failed_write:bool,frame:u64}
 fn status_id(ctx:&egui::Context)->Id{Id::new(("w50-reader-panel-status",ctx.viewport_id()))}
 fn set_status(ctx:&egui::Context,scope:Scope,known:bool){
-    // Viewport and frame getters also lock the egui Context. Capture before
-    // borrowing its data so the actual panel cannot deadlock itself.
+    set_status_result(ctx,scope,known,false);
+}
+fn set_status_result(ctx:&egui::Context,scope:Scope,known:bool,failed_write:bool){
     let id=status_id(ctx);
     let frame=ctx.cumulative_frame_nr();
-    ctx.data_mut(|d|d.insert_temp(id,ReadStatus{scope,known,frame}));
+    let owner=current_owner(ctx);
+    ctx.data_mut(|d|d.insert_temp(id,ReadStatus{scope,owner,known,failed_write,frame}));
     crate::bigpicture::focus::reader::set_preference_read_known(ctx,known);
 }
 fn read_known(ctx:&egui::Context,scope:Scope)->bool{
     let id=status_id(ctx);
     let frame=ctx.cumulative_frame_nr();
-    ctx.data(|d|d.get_temp::<ReadStatus>(id)).is_some_and(|v|v.scope==scope&&v.known
+    let owner=current_owner(ctx);
+    ctx.data(|d|d.get_temp::<ReadStatus>(id)).is_some_and(|v|v.scope==scope&&v.owner==owner&&v.known
         &&frame.checked_sub(v.frame).is_some_and(|gap|gap<=1))
 }
-// A failed read cannot manufacture a known default for an invalid file.
-// Refresh only for an actual new settings visit or explicit Retry.
-fn refresh(bp:&mut BigPicture,ctx:&egui::Context,scope:Scope)->bool{
-    match display_ergonomics::read_scale_preferences(){
-        Ok(confirmed)=>{
-            let current=confirmed.reader_settings();
-            if !current.enabled || current!=bp.settings.accessibility_cfg.reader_settings(){
-                revoke_reader(ctx);
-            }
-            bp.settings.accessibility_cfg=confirmed;
-            // Only the authenticated/root presentation wrapper publishes the
-            // effective setting. A panel construction is not permission.
-            set_status(ctx,scope,true);true
-        }
-        Err(_)=>{
-            revoke_reader(ctx);set_status(ctx,scope,false);false
+
+struct PreferenceOutcome { confirmed:Option<AccessibilityConfig>, failed_write:bool }
+#[derive(Clone)]
+struct PreferenceFlight {
+    scope:Scope,
+    owner:PreferenceOwner,
+    before:AccessibilityConfig,
+    last_frame:u64,
+    retired:bool,
+    result:Arc<Mutex<Option<PreferenceOutcome>>>,
+}
+enum PreferencePoll { Pending, Stale, Current(PreferenceOutcome) }
+impl PreferenceFlight {
+    fn spawn(scope:Scope,owner:PreferenceOwner,before:AccessibilityConfig,frame:u64,
+        ctx:&egui::Context, work:impl FnOnce()->PreferenceOutcome+Send+'static)->std::io::Result<Self>{
+        let result=Arc::new(Mutex::new(None));
+        let publish=Arc::clone(&result);
+        let repaint=ctx.clone();
+        std::thread::Builder::new().name("aurora-reader-preferences".into()).spawn(move||{
+            // The result mutex is not held across any provider I/O.
+            let outcome=work();
+            *publish.lock().unwrap_or_else(|e|e.into_inner())=Some(outcome);
+            repaint.request_repaint();
+        })?;
+        Ok(Self{scope,owner,before,last_frame:frame,retired:false,result})
+    }
+    fn poll(&mut self,scope:Scope,owner:Option<PreferenceOwner>,frame:u64,
+        live:&AccessibilityConfig)->PreferencePoll{
+        self.retired|=self.scope!=scope||Some(self.owner)!=owner
+            ||frame.checked_sub(self.last_frame).is_none_or(|gap|gap>1);
+        self.last_frame=frame;
+        let result=self.result.lock().unwrap_or_else(|e|e.into_inner()).take();
+        match result{
+            None=>PreferencePoll::Pending,
+            Some(_) if self.retired||*live!=self.before=>PreferencePoll::Stale,
+            Some(outcome)=>PreferencePoll::Current(outcome),
         }
     }
 }
-pub(super) fn prepare(bp:&mut BigPicture,ctx:&egui::Context){
+fn flight_id(ctx:&egui::Context)->Id{Id::new(("m29x-reader-preference-flight",ctx.viewport_id()))}
+fn flight(ctx:&egui::Context)->Option<PreferenceFlight>{
+    let id=flight_id(ctx);
+    ctx.data(|d|d.get_temp::<PreferenceFlight>(id))
+}
+fn store_flight(ctx:&egui::Context,value:Option<PreferenceFlight>){
+    let id=flight_id(ctx);
+    ctx.data_mut(|d|{if let Some(value)=value{d.insert_temp(id,value);}else{d.remove::<PreferenceFlight>(id);}});
+}
+fn start_flight(bp:&BigPicture,ctx:&egui::Context,scope:Scope,owner:PreferenceOwner,
+    work:impl FnOnce()->PreferenceOutcome+Send+'static){
+    if flight(ctx).is_some(){return;}
+    // Pending read or edit never grants speech admission or optimistic UI.
+    // Revoke before scheduling the worker (including a disable shortcut).
+    revoke_reader(ctx);
+    set_status(ctx,scope,false);
+    if let Ok(pending)=PreferenceFlight::spawn(scope,owner,bp.settings.accessibility_cfg.clone(),
+        ctx.cumulative_frame_nr(),ctx,work){
+        store_flight(ctx,Some(pending));
+    }
+    ctx.request_repaint();
+}
+fn refresh(bp:&BigPicture,ctx:&egui::Context,scope:Scope){
+    let Some(owner)=current_owner(ctx) else{return;};
+    start_flight(bp,ctx,scope,owner,||PreferenceOutcome{
+        confirmed:display_ergonomics::read_scale_preferences().ok(),failed_write:false,
+    });
+}
+pub(super) fn prepare(bp:&mut BigPicture,frame:Option<&Frame>,ctx:&egui::Context){
     let Some(scope)=Scope::capture(bp,ctx) else {return;};
+    let owner=frame.and_then(PreferenceOwner::capture)
+        .filter(|_|crate::bigpicture::handoff::focused(ctx));
+    set_owner(ctx,owner);
+    let scope=Scope{owner,..scope};
+    if ctx.current_pass_index()!=0 {return;}
+    let frame=ctx.cumulative_frame_nr();
+    if let Some(mut pending)=flight(ctx){
+        match pending.poll(scope,owner,frame,&bp.settings.accessibility_cfg){
+            PreferencePoll::Pending=>{
+                store_flight(ctx,Some(pending));
+                set_status(ctx,scope,false);
+                // No spin; the worker requests repaint when it publishes.
+                return;
+            }
+            PreferencePoll::Stale=>{
+                store_flight(ctx,None);
+                // Never consume a different login/visit or a stale
+                // appearance generation. Only a new read may re-admit.
+                set_status(ctx,scope,false);
+                if owner.is_some(){refresh(bp,ctx,scope);}
+                return;
+            }
+            PreferencePoll::Current(outcome)=>{
+                store_flight(ctx,None);
+                revoke_reader(ctx);
+                if let Some(confirmed)=outcome.confirmed{
+                    bp.settings.publish_view_scale_config(confirmed);
+                    set_status_result(ctx,scope,true,outcome.failed_write);
+                }else{
+                    set_status_result(ctx,scope,false,outcome.failed_write);
+                }
+                return;
+            }
+        }
+    }
+    if owner.is_none(){
+        revoke_reader(ctx);
+        set_status(ctx,scope,false);
+        return;
+    }
     let id=status_id(ctx);
     let prior=ctx.data(|d|d.get_temp::<ReadStatus>(id));
-    let frame=ctx.cumulative_frame_nr();
-    if let Some(previous)=prior.filter(|v|v.scope==scope&&
+    if let Some(previous)=prior.filter(|v|v.scope==scope&&v.owner==owner&&
         frame.checked_sub(v.frame).is_some_and(|gap|gap<=1)) {
-        // A live contiguous paint does not hit storage. Re-entering after
-        // another category/cover missed a frame must read the file again.
-        set_status(ctx,scope,previous.known);
+        set_status_result(ctx,scope,previous.known,previous.failed_write);
     }else{
         refresh(bp,ctx,scope);
     }
@@ -177,40 +290,33 @@ fn save_with(
     *live=actual;
     Ok(next)
 }
-fn apply(scope:Scope,before:ReaderSettings,next:ReaderSettings,bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context){
-    if !scope.current(bp,f,ctx)||!read_known(ctx,scope)||next==before{return;}
-    // Every real change to a playing voice retires its old ticket before
-    // the persistence/CAS call can stall, including muting by volume=0,
-    // pitch or rate. Re-read still decides the saved value; no optimistic
-    // setting or speech can escape a failed commit.
-    if before.enabled { revoke_reader(ctx); }
+fn persist_reader_edit_with(cached:&AccessibilityConfig,before:ReaderSettings,next:ReaderSettings,
+    read:impl Fn()->std::io::Result<AccessibilityConfig>,
+    persist:impl FnOnce(&AccessibilityConfig,&AccessibilityConfig)->std::io::Result<AccessibilityConfig>,
+)->PreferenceOutcome{
     let outcome=(||{
-        let cached=&bp.settings.accessibility_cfg;
-        let mut current=display_ergonomics::read_scale_preferences()?;
-        if current.reader_settings()!=before || cached.reader_settings()!=before
-            || current.ui_view_scale!=cached.ui_view_scale || current.ui_text_scale_pct!=cached.ui_text_scale_pct{
-            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,"reader surface changed"));
+        let mut current=read()?;
+        if current.reader_settings()!=before||cached.reader_settings()!=before
+            ||current.ui_view_scale!=cached.ui_view_scale||current.ui_text_scale_pct!=cached.ui_text_scale_pct{
+            return Err(std::io::ErrorKind::WouldBlock.into());
         }
-        let verified=save_with(&mut current,before,next,display_ergonomics::commit_accessibility_appearance)?;
-        bp.settings.accessibility_cfg=current;
-        Ok(verified)
+        save_with(&mut current,before,next,persist)?;
+        Ok::<_,std::io::Error>(current)
     })();
     match outcome{
-        Ok(_verified)=>{
-            // Revoke the old voice/selection immediately. The retained ROOT
-            // wrapper publishes the confirmed new setting after this draw.
-            revoke_reader(ctx);
-            set_status(ctx,scope,true);
-        }
-        Err(error)=>{
-            // Reconcile real persisted values; never publish an optimistic
-            // preference or forward the raw failure as speech.
-            refresh(bp,ctx,scope);
-            revoke_reader(ctx);
-            display_save_error(f.actions,t!("Could not save accessibility settings."),error);
-        }
+        Ok(confirmed)=>PreferenceOutcome{confirmed:Some(confirmed),failed_write:false},
+        // Reconcile through the same provider on this worker. No raw error
+        // details or stale settings escape the receipt.
+        Err(_)=>PreferenceOutcome{confirmed:read().ok(),failed_write:true},
     }
-    ctx.request_repaint();
+}
+fn apply(scope:Scope,before:ReaderSettings,next:ReaderSettings,bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context){
+    if !scope.current(bp,f,ctx)||!read_known(ctx,scope)||next==before||flight(ctx).is_some(){return;}
+    let Some(owner)=PreferenceOwner::capture(f) else{return;};
+    let cached=bp.settings.accessibility_cfg.clone();
+    start_flight(bp,ctx,scope,owner,move||persist_reader_edit_with(&cached,before,next,
+        display_ergonomics::read_scale_preferences,
+        display_ergonomics::commit_accessibility_appearance));
 }
 /// The chord reads only this page's already confirmed, same-visit snapshot.
 /// A cached default/read failure or disabled private/QuickTest surface cannot
@@ -364,20 +470,28 @@ pub(super) fn rows(bp:&BigPicture,ctx:&egui::Context)->Vec<Row>{
     let Some(scope)=Scope::capture(bp,ctx) else {return Vec::new();};
     if !read_known(ctx,scope){
         // Unknown is not an off toggle or an artificial zero thumb.
-        let mut out=vec![Row::Info{label:heading(),value:t!("Screen reader settings unavailable.").into()},
+        let pending=flight(ctx).is_some();
+        let id=status_id(ctx);
+        let failed_write=ctx.data(|d|d.get_temp::<ReadStatus>(id)).is_some_and(|v|v.failed_write);
+        let note=if pending{t!("Unknown")}else if failed_write{t!("Could not save accessibility settings.")}else{t!("Screen reader settings unavailable.")};
+        let mut out=vec![Row::Info{label:heading(),value:note.into()},
             Row::Info{label:enable_label(),value:t!("Unknown").into()}];
         out.extend(Slider::ALL.into_iter().map(|which|Row::Info{label:which.label(),value:t!("Unknown").into()}));
         out.push(Row::Info{label:language_label(),value:t!("Unknown").into()});
-        out.push(action_row("disp-reader-retry",icons::REFRESH,t!("Retry"),act(move|bp,f,ctx|{
-            if scope.current(bp,f,ctx){refresh(bp,ctx,scope);ctx.request_repaint();}
-        })));
+        if !pending{
+            out.push(action_row("disp-reader-retry",icons::REFRESH,t!("Retry"),act(move|bp,f,ctx|{
+                if scope.current(bp,f,ctx){refresh(bp,ctx,scope);}
+            })));
+        }
         return out;
     }
     let current=bp.settings.accessibility_cfg.reader_settings();
     // Same settings + locale publish is idempotent; engine owns dispatch.
     // Reading/painting a row never starts the speech worker itself.
     let failed=current.enabled&&reader::failed();
-    let note=enable_row_note(failed);
+    let id=status_id(ctx);
+    let failed_write=ctx.data(|d|d.get_temp::<ReadStatus>(id)).is_some_and(|v|v.failed_write);
+    let note=if failed_write{t!("Could not save accessibility settings.")}else{enable_row_note(failed)};
     let mut out=vec![Row::Info{label:heading(),value:String::new()},
         toggle("disp-reader-enabled",&enable_label(),note,current.enabled,act(move|bp,f,ctx|{
             let mut next=current;next.enabled=!next.enabled;apply(scope,current,next,bp,f,ctx);
@@ -697,6 +811,89 @@ mod tests{
 
 
     #[test]
+    fn m29v_reader_slow_preference_write_keeps_root_painting(){
+        use std::sync::{mpsc,atomic::{AtomicUsize,Ordering}};
+        use std::time::Duration;
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let owner=PreferenceOwner{owner:1,launch:2,login:3};
+        let scope=Scope{viewport:egui::ViewportId::ROOT,visit:4,since:8,in_game:false,wake:0,owner:Some(owner)};
+        let mut cfg=AccessibilityConfig::default();
+        cfg.ui_text_scale_pct=150;
+        cfg.ui_view_scale=Some(ViewScalePreference::Manual(1.25));
+        let before=cfg.reader_settings();
+        let next=ReaderSettings{enabled:!before.enabled,..before};
+        let cached=cfg.clone();
+        let calls=Arc::new(AtomicUsize::new(0));
+        let count=Arc::clone(&calls);
+        let (entered,was_entered)=mpsc::channel();
+        let (release,blocked)=mpsc::channel();
+        let (finished,was_finished)=mpsc::channel();
+        let mut flight=PreferenceFlight::spawn(scope,owner,cfg.clone(),0,&ctx,move||{
+            let out=persist_reader_edit_with(&cached,before,next,||Ok(cached.clone()),|_,wanted|{
+                count.fetch_add(1,Ordering::SeqCst);
+                entered.send(()).unwrap();
+                blocked.recv().unwrap();
+                Ok(wanted.clone())
+            });
+            finished.send(()).unwrap();
+            out
+        }).unwrap();
+        was_entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        for i in 1..=3 {
+            let mut output=ctx.run_ui(egui::RawInput::default(),|ui|{
+                assert!(matches!(flight.poll(scope,Some(owner),i,&cfg),PreferencePoll::Pending));
+                ui.label("Public reader control");
+                assert_eq!(cfg.reader_settings(),before);
+            });
+            textures.finish(&mut output);
+            assert!(!output.shapes.is_empty());
+        }
+        // B leaves the visit; a later draw has a different owner and cannot
+        // take the old receipt even when the write completes successfully.
+        let other=PreferenceOwner{login:4,..owner};
+        assert!(matches!(flight.poll(Scope{visit:5,owner:Some(other),..scope},Some(other),4,&cfg),PreferencePoll::Pending));
+        release.send(()).unwrap();
+        was_finished.recv_timeout(Duration::from_secs(2)).unwrap();
+        let deadline=std::time::Instant::now()+Duration::from_secs(2);
+        loop{
+            match flight.poll(scope,Some(owner),5,&cfg){
+                PreferencePoll::Pending if std::time::Instant::now()<deadline=>std::thread::yield_now(),
+                PreferencePoll::Stale=>break,
+                _=>panic!("retired write was published"),
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst),1);
+        let cached=cfg.clone();
+        let count=Arc::clone(&calls);
+        let mut fresh=PreferenceFlight::spawn(scope,owner,cfg.clone(),6,&ctx,move||
+            persist_reader_edit_with(&cached,before,next,||Ok(cached.clone()),|_,wanted|{
+                count.fetch_add(1,Ordering::SeqCst);
+                Ok(wanted.clone())
+            })).unwrap();
+        let deadline=std::time::Instant::now()+Duration::from_secs(2);
+        loop{
+            match fresh.poll(scope,Some(owner),7,&cfg){
+                PreferencePoll::Pending if std::time::Instant::now()<deadline=>std::thread::yield_now(),
+                PreferencePoll::Current(successful)=>{
+                    assert!(!successful.failed_write);
+                    cfg=successful.confirmed.unwrap();
+                    break;
+                }
+                _=>panic!("current confirmed write receipt required"),
+            }
+        }
+        assert_eq!(cfg.reader_settings(),next);
+        assert_eq!(cfg.ui_text_scale_pct,150);
+        assert_eq!(cfg.ui_view_scale,Some(ViewScalePreference::Manual(1.25)));
+        assert_eq!(calls.load(Ordering::SeqCst),2); // one actual CAS per intent
+        assert!(matches!(fresh.poll(scope,Some(owner),7,&cfg),PreferencePoll::Pending));
+        let failure=persist_reader_edit_with(&cfg,next,before,||Ok(cfg.clone()),|_,_|Err(std::io::ErrorKind::PermissionDenied.into()));
+        assert!(failure.failed_write);
+        assert_eq!(failure.confirmed.unwrap().reader_settings(),next);
+    }
+
+    #[test]
     fn w52_reader_view_hint_actual_native_geometry_remains_below_original_toggle(){
         let ctx=egui::Context::default();
         let mut textures = FrameTextures::default();
@@ -842,7 +1039,7 @@ mod tests{
     #[test]
     fn w50_reader_language_dropdown_is_separate_and_selectable_when_off(){
         let ctx=egui::Context::default();
-        let scope=Scope{viewport:ctx.viewport_id(),visit:1,since:2,in_game:false,wake:0};
+        let scope=Scope{viewport:ctx.viewport_id(),visit:1,since:2,in_game:false,wake:0,owner:None};
         let mut current=ReaderSettings::default();current.volume=80;
         let old_locale=i18n::language();
         for (index,expected) in ReaderLanguage::ALL.into_iter().enumerate(){
@@ -953,7 +1150,7 @@ mod tests{
     fn w52_access_speech_drain_panel_known_read_cannot_cross_wake_or_missing_frames(){
         let ctx=egui::Context::default();
         let mut textures = FrameTextures::default();
-        let scope=Scope{viewport:ctx.viewport_id(),visit:9,since:17,in_game:false,wake:0};
+        let scope=Scope{viewport:ctx.viewport_id(),visit:9,since:17,in_game:false,wake:0,owner:None};
         let mut out = ctx.run_ui(egui::RawInput::default(),|ui|{
             set_status(ui.ctx(),scope,true);
             assert!(read_known(ui.ctx(),scope));
@@ -974,7 +1171,7 @@ mod tests{
     #[test]
     fn w50_reader_panel_stamp_and_unknown_preference_revoke_root_permission(){
         let ctx=egui::Context::default();
-        let scope=Scope{viewport:ctx.viewport_id(),visit:9,since:17,in_game:false,wake:0};
+        let scope=Scope{viewport:ctx.viewport_id(),visit:9,since:17,in_game:false,wake:0,owner:None};
         let other=Scope{visit:10,..scope};
         use crate::bigpicture::focus::reader::preference_read_known;
         assert!(preference_read_known(&ctx));
@@ -1092,7 +1289,7 @@ mod tests{
 
     #[test]
     fn m28g_accessibility_reader_rejects_stale_toggle_language_and_text_thumb() {
-        let scope=Scope{viewport:egui::ViewportId::ROOT,visit:1,since:2,in_game:false,wake:0};
+        let scope=Scope{viewport:egui::ViewportId::ROOT,visit:1,since:2,in_game:false,wake:0,owner:None};
         let mut cfg=AccessibilityConfig::default();
         let mut prefs=cfg.reader_settings();
         prefs.enabled=true;

@@ -38,7 +38,7 @@ fn step_power_preset<T: Copy + Ord>(presets: &[T], current: T, delta: i32) -> T 
     .unwrap_or(current)
 }
 
-const BATTERY_TEXT_SAVE_ERROR: &str = "aurora_battery_percentage_display_save_error";
+#[cfg(test)]
 const SLEEP_SAVE_ERROR: &str = "aurora_power_sleep_save_error";
 const CHARGE_SAVE_ERROR: &str = "aurora_power_charge_save_error";
 static CHARGE_REQUEST:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
@@ -90,51 +90,328 @@ fn preference_readback(ctx: &egui::Context) -> Option<PowerPreferenceReadback> {
     ctx.data(|d| d.get_temp::<PowerPreferenceReadback>(preference_key()))
 }
 
-fn update_preference_readback(ctx: &egui::Context, update: impl FnOnce(&mut PowerPreferenceReadback)) {
-    ctx.data_mut(|d| {
-        if let Some(mut observed) = d.get_temp::<PowerPreferenceReadback>(preference_key()) {
-            let previous = observed;
-            update(&mut observed);
-            observed.revise_from(Some(previous));
-            d.insert_temp(preference_key(), observed);
-        }
-    });
-}
-
 // Missing is a known factory default; unreadable/corrupt is not a confirmed
 // preference. Neither an old UI cache nor a failed read can authorize a write.
 fn observed_preference<T: Default>(read: std::io::Result<Option<T>>) -> Option<T> {
     read.ok().map(Option::unwrap_or_default)
 }
 
-fn observe_power_preferences(bp: &mut BigPicture, ctx: &egui::Context, demo: bool) -> PowerPreferenceReadback {
-    let visit = bp.page_focus_epoch;
-    let wake = super::system::current_wake_epoch();
-    let now = Instant::now();
-    if demo {
-        return PowerPreferenceReadback { visit, wake, sampled: now, charge_revision: 0, sleep_revision: 0,
-            charge: Some(Default::default()), sleep: Some(Default::default()) };
+const POWER_PREFERENCE_LEASE: Duration = Duration::from_secs(6);
+
+#[derive(Clone)]
+enum PowerPreferenceWork {
+    Read,
+    Battery { before: native_power::BatteryPercentageSnapshot },
+    Sleep { before: PowerSleepPolicy, after: PowerSleepPolicy },
+    Charge { before: armada_power::ChargeLimitPolicy, after: armada_power::ChargeLimitPolicy,
+        scope: ChargeScope, apply: Option<ChargePreferenceApply> },
+}
+
+#[derive(Clone)]
+struct ChargePreferenceApply {
+    scope: ChargeScope,
+    before: armada_power::ChargeCapability,
+    policy: armada_power::ChargeLimitPolicy,
+}
+
+impl PowerPreferenceWork {
+    fn is_edit(&self) -> bool { !matches!(self, Self::Read) }
+}
+
+#[derive(Clone)]
+struct PowerPreferenceTicket {
+    id: u64,
+    view: u64,
+    requested: Instant,
+    work: PowerPreferenceWork,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PowerPreferenceFailure {
+    Battery,
+    Sleep(std::io::ErrorKind),
+}
+
+#[derive(Clone)]
+enum PowerPreferenceResult {
+    Read {
+        charge: Option<armada_power::ChargeLimitPolicy>,
+        sleep: Option<PowerSleepPolicy>,
+        battery_known: bool,
+    },
+    Battery(bool),
+    Sleep { observed: Option<PowerSleepPolicy>, error: Option<std::io::ErrorKind> },
+    Charge { observed: Option<armada_power::ChargeLimitPolicy>, saved: bool },
+    Unconfirmed,
+}
+
+#[derive(Clone, Default)]
+struct PowerPreferenceIo {
+    boundary: Option<ChargeScope>,
+    view: u64,
+    frame: Option<u64>,
+    next_id: u64,
+    pending: Option<PowerPreferenceTicket>,
+    inbox: Option<PowerPreferenceResult>,
+    last_read: Option<Instant>,
+    failure: Option<PowerPreferenceFailure>,
+}
+
+impl PowerPreferenceIo {
+    fn present(&mut self, boundary: Option<ChargeScope>, frame: u64) -> bool {
+        let changed = self.boundary != boundary
+            || self.frame.is_none_or(|previous| frame.saturating_sub(previous) > 1);
+        if changed {
+            self.view = self.view.wrapping_add(1);
+            self.boundary = boundary;
+            self.last_read = None;
+            self.failure = None;
+        }
+        self.frame = Some(frame);
+        changed
     }
-    let old = preference_readback(ctx);
-    let observed = if let Some(old) = old.filter(|old| old.visit == visit && old.wake == wake
-        && now.saturating_duration_since(old.sampled) < PREFERENCE_READBACK_PERIOD) {
-        old
-    } else {
-        let mut observed = PowerPreferenceReadback {
-            visit, wake, sampled: now, charge_revision: 0, sleep_revision: 0,
-            charge: observed_preference(read_charge_pref(&client::store::config_dir().join(CHARGE_LIMIT_FILENAME))),
-            sleep: observed_preference(read_sleep_pref(&PowerSleepPolicy::default_path())),
-        };
-        observed.revise_from(old);
-        ctx.data_mut(|d| d.insert_temp(preference_key(), observed));
-        observed
-    };
-    if let Some(saved) = observed.charge { bp.settings.charge_limit_policy = saved; }
-    if let Some(saved) = observed.sleep { bp.settings.power_sleep_policy = saved; }
-    bp.settings.charge_limit_loaded = observed.charge.is_some();
-    bp.settings.power_sleep_loaded = observed.sleep.is_some();
-    ctx.request_repaint_after(PREFERENCE_READBACK_PERIOD);
-    observed
+
+    fn start(&mut self, work: PowerPreferenceWork, now: Instant) -> Option<PowerPreferenceTicket> {
+        self.boundary?;
+        if self.pending.is_some() { return None; }
+        if !work.is_edit() {
+            if self.last_read.is_some_and(|at| now.saturating_duration_since(at) < PREFERENCE_READBACK_PERIOD) {
+                return None;
+            }
+            self.last_read = Some(now);
+        }
+        self.next_id = self.next_id.wrapping_add(1);
+        let ticket = PowerPreferenceTicket { id: self.next_id, view: self.view, requested: now, work };
+        self.pending = Some(ticket.clone());
+        Some(ticket)
+    }
+
+    fn accepts(&self, ticket: &PowerPreferenceTicket, now: Instant, frame: u64) -> bool {
+        self.view_live(ticket.view, frame)
+            && now.checked_duration_since(ticket.requested).is_some_and(|age| age < POWER_PREFERENCE_LEASE)
+    }
+
+    fn view_live(&self, view: u64, frame: u64) -> bool {
+        self.boundary.is_some() && self.view == view
+            && self.frame.is_some_and(|previous| frame.saturating_sub(previous) <= 1)
+    }
+
+    fn complete(&mut self, id: u64, result: PowerPreferenceResult) -> bool {
+        if self.pending.as_ref().is_none_or(|ticket| ticket.id != id) || self.inbox.is_some() { return false; }
+        self.inbox = Some(result);
+        true
+    }
+
+    fn take(&mut self, now: Instant, frame: u64) -> Option<(PowerPreferenceTicket, PowerPreferenceResult)> {
+        let result = self.inbox.take()?;
+        let ticket = self.pending.take()?;
+        if !self.accepts(&ticket, now, frame) {
+            // The operation really ended; schedule only a passive read. No
+            // old failure, edit, or hardware action carries into this visit.
+            self.last_read = None;
+            return None;
+        }
+        Some((ticket, result))
+    }
+}
+
+fn power_io_key() -> Id { Id::unique("w53-power-preference-worker") }
+
+fn preference_io_current(ctx: &egui::Context, gate: &ChargeGate, ticket: &PowerPreferenceTicket) -> bool {
+    gate.current() && super::super::handoff::focused(ctx)
+        && ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key())).is_some_and(|io| {
+            io.pending.as_ref().is_some_and(|pending| pending.id == ticket.id)
+                && io.accepts(ticket, Instant::now(), ctx.cumulative_frame_nr())
+        })
+}
+
+#[cfg(not(test))]
+fn perform_power_preference(ctx: &egui::Context, gate: &ChargeGate, ticket: &PowerPreferenceTicket) -> PowerPreferenceResult {
+    let current = || preference_io_current(ctx, gate, ticket);
+    if !current() { return PowerPreferenceResult::Unconfirmed; }
+    match &ticket.work {
+        PowerPreferenceWork::Read => {
+            let dir = client::store::config_dir();
+            PowerPreferenceResult::Read {
+                charge: observed_preference(read_charge_pref(&dir.join(CHARGE_LIMIT_FILENAME))),
+                sleep: observed_preference(read_sleep_pref(&dir.join(display_ergonomics::POWER_SLEEP_POLICY_FILENAME))),
+                battery_known: native_power::refresh_battery_percentage(),
+            }
+        }
+        PowerPreferenceWork::Battery { before } =>
+            PowerPreferenceResult::Battery(native_power::edit_battery_percentage(*before, current)),
+        PowerPreferenceWork::Sleep { before, after } => {
+            let path = PowerSleepPolicy::default_path();
+            let saved = display_ergonomics::persist_preference_fields_checked(
+                &path, before, after, PowerSleepPolicy::default(), current,
+            );
+            let error = saved.as_ref().err().map(std::io::Error::kind);
+            let observed = match saved {
+                Ok(actual) => Some(actual.sanitized()),
+                Err(_) => observed_preference(read_sleep_pref(&path)),
+            };
+            PowerPreferenceResult::Sleep { observed, error }
+        }
+        PowerPreferenceWork::Charge { before, after, .. } => {
+            let saved = save_charge_limit_policy_to_disk(*before, *after, || current() && gate.live(ctx)).is_ok();
+            let observed = if saved { Some(*after) } else {
+                observed_preference(read_charge_pref(&client::store::config_dir().join(CHARGE_LIMIT_FILENAME)))
+            };
+            PowerPreferenceResult::Charge { observed, saved }
+        }
+    }
+}
+
+fn launch_power_preference(f: &Frame, ctx: &egui::Context, gate: ChargeGate, ticket: PowerPreferenceTicket) {
+    #[cfg(not(test))]
+    {
+        let ctx = ctx.clone();
+        f.app._rt.spawn_blocking(move || {
+            let terminal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                perform_power_preference(&ctx, &gate, &ticket)
+            )).unwrap_or(PowerPreferenceResult::Unconfirmed);
+            complete_power_preference(&ctx, ticket.id, terminal);
+        });
+    }
+    #[cfg(test)]
+    {
+        let _ = (f, gate);
+        // Tests inject results through the same mailbox without reading any
+        // real profile. Polling frames still behave as a nonblocking client.
+        let _ = (ctx, ticket);
+    }
+}
+
+fn complete_power_preference(ctx: &egui::Context, id: u64, terminal: PowerPreferenceResult) {
+    let changed = ctx.data_mut(|d| {
+        let Some(mut io) = d.get_temp::<PowerPreferenceIo>(power_io_key()) else { return false; };
+        if !io.complete(id, terminal) { return false; }
+        d.insert_temp(power_io_key(), io);
+        true
+    });
+    if changed { ctx.request_repaint(); }
+}
+
+fn observe_power_preferences(
+    bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, gate: &ChargeGate,
+) -> (PowerPreferenceReadback, PowerPreferenceIo, Option<ChargePreferenceApply>) {
+    let visit = bp.page_focus_epoch;
+    let wake = gate.scope.wake;
+    let now = Instant::now();
+    let empty = PowerPreferenceReadback { visit, wake, sampled: now, charge_revision: 0, sleep_revision: 0,
+        charge: None, sleep: None };
+    if f.app.demo {
+        return (PowerPreferenceReadback { charge: Some(Default::default()), sleep: Some(Default::default()), ..empty },
+            PowerPreferenceIo::default(), None);
+    }
+    let frame = ctx.cumulative_frame_nr();
+    let boundary = (!f.app.exiting && bp.page() == Page::Settings && bp.settings.section == super::POWER
+        && super::super::handoff::focused(ctx) && gate.current())
+        .then_some(gate.scope.boundary());
+    let (snapshot, io, request, apply) = ctx.data_mut(|d| {
+        let mut io = d.get_temp::<PowerPreferenceIo>(power_io_key()).unwrap_or_default();
+        let changed = io.present(boundary, frame);
+        let old = d.get_temp::<PowerPreferenceReadback>(preference_key());
+        let mut observed = old.unwrap_or(empty);
+        let expired = now.saturating_duration_since(observed.sampled) >= POWER_PREFERENCE_LEASE;
+        if changed || expired {
+            if expired { io.failure = None; }
+            let previous = observed;
+            observed.charge = None;
+            observed.sleep = None;
+            observed.visit = visit;
+            observed.wake = wake;
+            observed.revise_from(Some(previous));
+            d.remove::<ChargeSaveFailure>(Id::unique(CHARGE_SAVE_ERROR));
+        }
+        let mut apply = None;
+        if let Some((ticket, result)) = io.take(now, frame) {
+            let previous = observed;
+            let mut refreshed = false;
+            match result {
+                PowerPreferenceResult::Read { charge, sleep, battery_known } => {
+                    observed.charge = charge;
+                    observed.sleep = sleep;
+                    refreshed = true;
+                    if matches!(io.failure, Some(PowerPreferenceFailure::Battery)) && battery_known
+                        || matches!(io.failure, Some(PowerPreferenceFailure::Sleep(_))) && sleep.is_some()
+                    { io.failure = None; }
+                    if charge.is_some() { d.remove::<ChargeSaveFailure>(Id::unique(CHARGE_SAVE_ERROR)); }
+                }
+                PowerPreferenceResult::Battery(saved) => {
+                    io.failure = (!saved).then_some(PowerPreferenceFailure::Battery);
+                }
+                PowerPreferenceResult::Sleep { observed: actual, error } => {
+                    observed.sleep = actual;
+                    io.failure = error.map(PowerPreferenceFailure::Sleep);
+                    if error.is_none() { bump_sleep_preference_revision(d); }
+                }
+                PowerPreferenceResult::Charge { observed: actual, saved } => {
+                    let PowerPreferenceWork::Charge { apply: candidate, scope, .. } = &ticket.work else {
+                        unreachable!("charge receipt without its local preference ticket")
+                    };
+                    d.remove::<ChargeSaveFailure>(Id::unique(CHARGE_SAVE_ERROR));
+                    if *scope != gate.scope {
+                        // A source switch during I/O leaves its completion
+                        // advisory only. The next pass requests passive evidence.
+                        observed.charge = None;
+                    } else {
+                        observed.charge = actual;
+                        // A failed setting must not resurrect a prior hardware transaction.
+                        d.remove::<ChargeJournal>(journal_key());
+                        observed.revise_from(Some(previous));
+                        if saved { apply = candidate.clone(); }
+                        else {
+                            d.insert_temp(Id::unique(CHARGE_SAVE_ERROR), ChargeSaveFailure { scope: *scope, readback: observed });
+                        }
+                    }
+                }
+                PowerPreferenceResult::Unconfirmed => {
+                    io.failure = match &ticket.work {
+                        PowerPreferenceWork::Battery { .. } => Some(PowerPreferenceFailure::Battery),
+                        PowerPreferenceWork::Sleep { .. } => Some(PowerPreferenceFailure::Sleep(std::io::ErrorKind::Other)),
+                        _ => None,
+                    };
+                },
+            }
+            if refreshed { observed.sampled = ticket.requested; }
+            observed.revise_from(Some(previous));
+            if ticket.work.is_edit() {
+                // Do not make unrelated preference evidence younger. Keep
+                // a scoped failure visible for one ordinary refresh cycle.
+                io.last_read = Some(now);
+            }
+        }
+        let request = if apply.is_none() && boundary.is_some() {
+            io.start(PowerPreferenceWork::Read, now)
+        } else { None };
+        d.insert_temp(preference_key(), observed);
+        d.insert_temp(power_io_key(), io.clone());
+        (observed, io, request, apply)
+    });
+    if let Some(ticket) = request { launch_power_preference(f, ctx, gate.clone(), ticket); }
+    if let Some(saved) = snapshot.charge { bp.settings.charge_limit_policy = saved; }
+    if let Some(saved) = snapshot.sleep { bp.settings.power_sleep_policy = saved; }
+    bp.settings.charge_limit_loaded = snapshot.charge.is_some();
+    bp.settings.power_sleep_loaded = snapshot.sleep.is_some();
+    // Keep an active preference page repainting while a result is pending,
+    // without blocking its input path or allowing repeated writes.
+    ctx.request_repaint_after(if io.pending.is_some() { Duration::from_millis(125) } else { PREFERENCE_READBACK_PERIOD });
+    (snapshot, io, apply)
+}
+
+fn queue_power_edit(f: &Frame, ctx: &egui::Context, gate: ChargeGate, work: PowerPreferenceWork) {
+    let ticket = ctx.data_mut(|d| {
+        let mut io = d.get_temp::<PowerPreferenceIo>(power_io_key())?;
+        if io.boundary != Some(gate.scope.boundary()) || io.pending.is_some() { return None; }
+        let ticket = io.start(work, Instant::now())?;
+        d.insert_temp(power_io_key(), io);
+        Some(ticket)
+    });
+    if let Some(ticket) = ticket {
+        launch_power_preference(f, ctx, gate, ticket);
+        ctx.request_repaint();
+    }
 }
 
 fn preference_view_current(bp: &BigPicture, ctx: &egui::Context, visit: u64) -> Option<PowerPreferenceReadback> {
@@ -143,7 +420,7 @@ fn preference_view_current(bp: &BigPicture, ctx: &egui::Context, visit: u64) -> 
     }
     preference_readback(ctx).filter(|observed| observed.visit == visit
         && observed.wake == super::system::current_wake_epoch()
-        && observed.sampled.elapsed() < PREFERENCE_READBACK_PERIOD)
+        && observed.sampled.elapsed() < POWER_PREFERENCE_LEASE)
 }
 
 fn power_edit_origin_current(bp: &BigPicture, f: &Frame, ctx: &egui::Context, visit: u64, wake: u64) -> bool {
@@ -1042,16 +1319,17 @@ fn poll_power_fans(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Ve
 }
 
 pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
-    let prefs = observe_power_preferences(bp, ctx, f.app.demo);
-    let visit = prefs.visit;
+    let visit = bp.page_focus_epoch;
     let mut charge_gate = ChargeGate::capture(ctx, visit);
+    let (prefs, io, apply) = observe_power_preferences(bp, f, ctx, &charge_gate);
+    let io_busy = io.pending.is_some();
     // Render the source readback and bind the pickers to the same observation.
     // A newly published AC reading must not leave an old review alive for a frame.
     let mut idle_readback_rows = Vec::new();
     append_idle_policy_readback(&mut idle_readback_rows, prefs.sleep, f, ctx, &mut charge_gate);
     let idle_scope = charge_gate.scope;
     let sleep_known = prefs.sleep.is_some();
-    let sleep_enabled = sleep_known && !f.app.demo;
+    let sleep_enabled = sleep_known && !f.app.demo && !io_busy;
     if let Some(rx) = &bp.settings.hw_rx {
         match rx.try_recv() {
             Ok(snap) => {
@@ -1084,29 +1362,23 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             value: battery.detail.clone(),
         });
     }
-    let battery_text = native_power::show_battery_percentage();
+    let battery_text = native_power::cached_battery_percentage();
     out.push(toggle_enabled(
         "power-show-battery-percentage",
         t!("Show battery percentage"),
         t!("Show the measured battery level in the top bar."),
-        battery_text,
-        !f.app.demo,
+        battery_text.is_some_and(|snapshot| snapshot.value),
+        !f.app.demo && battery_text.is_some() && !io_busy,
         act(move |bp, f, ctx| {
+            let Some(before) = battery_text else { return; };
             if !power_edit_origin_current(bp, f, ctx, visit, prefs.wake)
-                || native_power::show_battery_percentage() != battery_text
+                || native_power::cached_battery_percentage() != Some(before)
                 || !claim_power_edit_frame(ctx) { return; }
-            let path = client::store::config_dir().join(native_power::BATTERY_TEXT_PREFERENCE);
-            let saved = native_power::edit_battery_percentage(|next| {
-                // The helper computes the toggle under its own lock; reject
-                // even if another writer changed it after our displayed check.
-                next != battery_text && serde_json::to_string(&next).ok()
-                    .is_some_and(|json| save_json_atomic(&path, &json).is_ok())
-            });
-            ctx.data_mut(|d| d.insert_temp(Id::unique(BATTERY_TEXT_SAVE_ERROR), !saved));
-            ctx.request_repaint();
+            let gate = ChargeGate::capture(ctx, visit);
+            queue_power_edit(f, ctx, gate, PowerPreferenceWork::Battery { before });
         }),
     ));
-    if ctx.data(|d| d.get_temp::<bool>(Id::unique(BATTERY_TEXT_SAVE_ERROR))).unwrap_or(false) {
+    if matches!(io.failure, Some(PowerPreferenceFailure::Battery)) {
         out.push(Row::Info {
             label: t!("Show battery percentage").into(),
             value: t!("Preference was not saved").into(),
@@ -1152,7 +1424,8 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
                     if let Some(proposed) = sleep_timeout_selection(sp, source, timer, change)
                         && claim_power_edit_frame(ctx)
                     {
-                        publish_sleep_preference(&mut bp.settings.power_sleep_policy, proposed, ctx);
+                        queue_power_edit(f, ctx, ChargeGate::capture(ctx, visit),
+                            PowerPreferenceWork::Sleep { before: sp, after: proposed });
                     }
                 },
             ), idle_scope, prefs.sleep_revision),
@@ -1216,20 +1489,35 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
                 || !sleep_edit_current(bp, ctx, prefs, sp) || !claim_power_edit_frame(ctx) { return; }
             let mut proposed = sp;
             proposed.inhibit_during_activity = !proposed.inhibit_during_activity;
-            publish_sleep_preference(&mut bp.settings.power_sleep_policy, proposed, ctx);
+            queue_power_edit(f, ctx, ChargeGate::capture(ctx, visit),
+                            PowerPreferenceWork::Sleep { before: sp, after: proposed });
         }),
     ));
     out.extend(idle_readback_rows);
-    if let Some(reason) = ctx.data(|d| d.get_temp::<String>(Id::unique(SLEEP_SAVE_ERROR))) {
+    if let Some(PowerPreferenceFailure::Sleep(error)) = io.failure {
+        let reason = if error == std::io::ErrorKind::PermissionDenied { t!("Permission denied") }
+            else { t!("Sleep preference write not confirmed") };
         out.push(Row::Info {
             label: t!("Sleep preference write not confirmed").into(),
-            value: reason,
+            value: reason.into(),
         });
     }
     // Keep the toggle and any applicable slider even while probing, unavailable or stale.
     // The value is the saved preference; only a matching request readback
     // below it may say that this attempt was applied.
     let charge_scope = charge_gate.scope;
+    if let Some(apply) = apply
+        && charge_scope == apply.scope && charge_gate.live(ctx)
+        && prefs.charge == Some(apply.policy)
+        && current_charge_view(ctx, &charge_gate).writable() == Some(&apply.before)
+        && !charge_pending(ctx)
+    {
+        let ticket = CHARGE_REQUEST.fetch_add(1, std::sync::atomic::Ordering::AcqRel).wrapping_add(1);
+        if ticket != 0 {
+            spawn_hardware_charge_limit(f, ctx, charge_gate.clone(), prefs, io.view,
+                armada_power::ChargeRequest { ticket, before: apply.before, policy: apply.policy });
+        }
+    }
     let charge = refresh_charge_probe(f, ctx, &charge_gate);
     let journal = charge_journal(ctx);
     let scope_live = !f.app.demo && charge_gate.live(ctx);
@@ -1241,7 +1529,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         && (j.result.is_some() || pending == ChargePendingView::Current));
     let cap=charge.writable().cloned();
     let saved = if prefs.wake == charge_scope.wake { prefs.charge.map(|p| p.sanitized()) } else { None };
-    let enabled = cap.is_some() && !pending.blocks_edit() && saved.is_some() && scope_live;
+    let enabled = cap.is_some() && !pending.blocks_edit() && saved.is_some() && scope_live && !io_busy;
     // Present the saved control, measured threshold and measured phase
     // independently. A pending request never makes its percentage a sample.
     // The writer-specific observation remains the sole transaction receipt;
@@ -1622,38 +1910,16 @@ fn sleep_edit_current(bp: &BigPicture, ctx: &egui::Context, prefs: PowerPreferen
 }
 
 fn read_sleep_pref(path: &std::path::Path) -> std::io::Result<Option<PowerSleepPolicy>> {
-    use std::io::{Read, Error, ErrorKind};
-    const LIMIT: u64 = 64 * 1024;
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if !meta.is_file() || meta.len() > LIMIT { return Err(Error::new(ErrorKind::InvalidData, "invalid sleep preference")); }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK); }
-    let file = opts.open(path)?;
-    if !file.metadata()?.is_file() { return Err(Error::new(ErrorKind::InvalidData, "sleep preference changed type")); }
-    let mut bytes = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > LIMIT { return Err(Error::new(ErrorKind::InvalidData, "sleep preference oversized")); }
-    serde_json::from_slice::<PowerSleepPolicy>(&bytes).map(|p| Some(p.sanitized()))
-        .map_err(|_| Error::new(ErrorKind::InvalidData, "sleep preference invalid"))
+    PowerSleepPolicy::read_preference(path)
 }
 
-fn publish_sleep_preference(current: &mut PowerSleepPolicy, proposed: PowerSleepPolicy, ctx: &egui::Context) {
-    let path = PowerSleepPolicy::default_path();
-    let expected = *current;
-    let saved = publish_sleep_preference_with(current, proposed, ctx, |policy| {
-        display_ergonomics::persist_preference_fields(&path, &expected, policy, PowerSleepPolicy::default())
-    });
-    let observed = if saved { Some(*current) } else { observed_preference(read_sleep_pref(&path)) };
-    if let Some(actual) = observed { *current = actual; }
-    update_preference_readback(ctx, |memo| memo.sleep = observed);
-    ctx.request_repaint();
+fn bump_sleep_preference_revision(d: &mut egui::util::IdTypeMap) {
+    let key = Id::unique(display_ergonomics::POWER_SLEEP_POLICY_REV_CTX_KEY);
+    let next = d.get_temp::<u64>(key).unwrap_or(0).wrapping_add(1);
+    d.insert_temp(key, next);
 }
 
+#[cfg(test)]
 fn publish_sleep_preference_with(
     current: &mut PowerSleepPolicy,
     proposed: PowerSleepPolicy,
@@ -1675,9 +1941,7 @@ fn publish_sleep_preference_with(
     *current = saved;
     ctx.data_mut(|d| {
         d.remove::<String>(Id::unique(SLEEP_SAVE_ERROR));
-        let key = Id::unique(display_ergonomics::POWER_SLEEP_POLICY_REV_CTX_KEY);
-        let next = d.get_temp::<u64>(key).unwrap_or(0).wrapping_add(1);
-        d.insert_temp(key, next);
+        bump_sleep_preference_revision(d);
     });
     true
 }
@@ -1685,6 +1949,68 @@ fn publish_sleep_preference_with(
 #[cfg(test)]
 mod a04_idle_preference_tests {
     use super::*;
+
+    #[test]
+    fn w53_power_settings_blocked_preference_io_leaves_frames_live_and_retires_old_receipts() {
+        use std::sync::mpsc;
+        let ctx = egui::Context::default();
+        let at = Instant::now();
+        let boundary = ChargeScope { visit: 9, wake: 2, input: None, power: ChargePowerStamp::default() };
+        let before = PowerSleepPolicy { ac_dim_mins: 10, battery_dim_mins: 15, ..Default::default() };
+        let after = PowerSleepPolicy { ac_dim_mins: 30, ..before };
+        let mut io = PowerPreferenceIo::default();
+        assert!(io.present(Some(boundary), 1));
+        let ticket = io.start(PowerPreferenceWork::Sleep { before, after }, at).unwrap();
+        ctx.data_mut(|d| d.insert_temp(power_io_key(), io));
+        let (release, blocked) = mpsc::sync_channel(0);
+        let (finished, done) = mpsc::channel();
+        std::thread::scope(|threads| {
+            let worker = ctx.clone();
+            threads.spawn(move || {
+                if blocked.recv_timeout(Duration::from_secs(2)).is_ok() {
+                    complete_power_preference(&worker, ticket.id, PowerPreferenceResult::Sleep {
+                        observed: Some(after), error: Some(std::io::ErrorKind::PermissionDenied),
+                    });
+                    let _ = finished.send(());
+                }
+            });
+            // The injected worker has not returned. The real page mailbox
+            // can still process frames, leave, and enter a fresh visit.
+            ctx.data_mut(|d| {
+                let mut io = d.get_temp::<PowerPreferenceIo>(power_io_key()).unwrap();
+                assert!(!io.present(Some(boundary), 2));
+                assert!(io.take(at, 2).is_none());
+                assert!(io.start(PowerPreferenceWork::Sleep { before, after }, at).is_none());
+                assert!(io.present(None, 3));
+                assert!(io.present(Some(boundary), 4));
+                assert!(io.start(PowerPreferenceWork::Read, at).is_none());
+                d.insert_temp(power_io_key(), io);
+            });
+            release.send(()).unwrap();
+            done.recv_timeout(Duration::from_secs(2)).unwrap();
+            ctx.data_mut(|d| {
+                let mut io = d.get_temp::<PowerPreferenceIo>(power_io_key()).unwrap();
+                assert!(io.take(at, 4).is_none());
+                assert!(io.failure.is_none());
+                assert!(io.pending.is_none());
+                let read = io.start(PowerPreferenceWork::Read, at).unwrap();
+                assert!(io.complete(read.id, PowerPreferenceResult::Read {
+                    charge: None, sleep: Some(after), battery_known: false,
+                }));
+                let (_, result) = io.take(at, 4).unwrap();
+                let PowerPreferenceResult::Read { sleep: Some(policy), .. } = result else { unreachable!() };
+                assert_eq!((policy.ac_dim_mins, policy.battery_dim_mins), (30, 15));
+                let next = io.start(PowerPreferenceWork::Sleep { before: after, after: before }, at).unwrap();
+                let overdue = at + POWER_PREFERENCE_LEASE;
+                assert!(!io.accepts(&next, overdue, 4));
+                assert!(io.start(PowerPreferenceWork::Read, overdue).is_none());
+                assert!(!io.complete(read.id, PowerPreferenceResult::Unconfirmed));
+                assert!(io.complete(next.id, PowerPreferenceResult::Unconfirmed));
+                assert!(io.take(overdue, 4).is_none());
+                assert!(io.start(PowerPreferenceWork::Read, overdue).is_some());
+            });
+        });
+    }
 
     #[test]
     fn a04_idle_preference_updates_one_field_only_after_successful_save() {
@@ -1842,16 +2168,28 @@ fn persist_charge_policy_with(previous:armada_power::ChargeLimitPolicy,next:arma
     if snapshot.unwrap_or_default()!=previous||read()?!=snapshot{
         return Err(Error::new(ErrorKind::WouldBlock,"charge preference changed"));
     }
+    if previous == next { return Ok(()); }
     write()?;
     if read()?!=Some(next){return Err(Error::new(ErrorKind::InvalidData,"charge preference readback differs"));}
     Ok(())
 }
-pub(super) fn save_charge_limit_policy_to_disk(previous:armada_power::ChargeLimitPolicy,policy:armada_power::ChargeLimitPolicy)->std::io::Result<()>{
+fn save_charge_limit_policy_to_disk(previous:armada_power::ChargeLimitPolicy, policy:armada_power::ChargeLimitPolicy,
+    current: impl Fn() -> bool) -> std::io::Result<()> {
     use std::io::{Error,ErrorKind};
     let _serial=CHARGE_PREF_SERIAL.lock().unwrap_or_else(|p|p.into_inner());
     let path=client::store::config_dir().join(CHARGE_LIMIT_FILENAME);
     let policy=policy.sanitized();
     let result=(||{
+        if !current() { return Err(ErrorKind::WouldBlock.into()); }
+        if previous == policy {
+            // Applying an existing configuration does not need to create a
+            // sidecar or acquire write access. Check the same saved policy
+            // twice under the process guard; the hardware worker rechecks it.
+            return persist_charge_policy_with(previous, policy, || {
+                if !current() { return Err(ErrorKind::WouldBlock.into()); }
+                read_charge_pref(&path)
+            }, || Ok(()));
+        }
         // Cooperating Aurora processes serialize the compare/save/readback on a
         // stable sidecar rather than locking the inode replaced by atomic rename.
         #[cfg(unix)]
@@ -1864,8 +2202,19 @@ pub(super) fn save_charge_limit_policy_to_disk(previous:armada_power::ChargeLimi
             if unsafe{libc::flock(file.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err(Error::last_os_error());}
             file
         };
-        let json=serde_json::to_string_pretty(&policy).map_err(|_|Error::new(ErrorKind::InvalidData,"charge preference serialization"))?;
-        persist_charge_policy_with(previous,policy,||read_charge_pref(&path),||display_ergonomics::save_json_atomic_private(&path,&json))
+        // The serialized filesystem update retains unrelated JSON siblings,
+        // and validates the visible gesture again after awaiting the lock.
+        if observed_preference(read_charge_pref(&path)) != Some(previous) {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let saved = display_ergonomics::persist_preference_fields_checked(
+            &path, &previous, &policy, armada_power::ChargeLimitPolicy::default(),
+            || current() && observed_preference(read_charge_pref(&path)) == Some(previous),
+        )?;
+        if saved.sanitized() != policy || read_charge_pref(&path)? != Some(policy) {
+            return Err(Error::new(ErrorKind::InvalidData, "charge preference readback differs"));
+        }
+        Ok(())
     })();
     result
 }
@@ -1908,36 +2257,9 @@ fn charge_edit(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,scope:ChargeScope,
         _ => return,
     };
     if !claim_power_edit_frame(ctx) || !gate.live(ctx) { return; }
-    if save_charge_limit_policy_to_disk(before,next).is_err(){
-        // A removed file means known defaults; unreadable data is unknown.
-        // An unreadable preference must render as Unknown, not as the cache.
-        let observed = observed_preference(read_charge_pref(&client::store::config_dir().join(CHARGE_LIMIT_FILENAME)));
-        if let Some(p) = observed { bp.settings.charge_limit_policy = p; }
-        bp.settings.charge_limit_loaded = observed.is_some();
-        update_preference_readback(ctx, |memo| memo.charge = observed);
-        CHARGE_REQUEST.fetch_add(1,std::sync::atomic::Ordering::AcqRel);
-        ctx.data_mut(|d| {
-            // The write did not confirm. Scope the message to the preference
-            // actually read after failure; a different power or preference
-            // generation must not inherit an old failure.
-            if let Some(readback) = d.get_temp::<PowerPreferenceReadback>(preference_key()) {
-                d.insert_temp(Id::unique(CHARGE_SAVE_ERROR), ChargeSaveFailure { scope, readback });
-            }
-            d.remove::<ChargeJournal>(journal_key());
-        });
-        ctx.request_repaint();return;
-    }
-    ctx.data_mut(|d| d.remove::<ChargeSaveFailure>(Id::unique(CHARGE_SAVE_ERROR)));
-    bp.settings.charge_limit_policy=next;
-    update_preference_readback(ctx, |memo| memo.charge = Some(next));
-    let ticket=CHARGE_REQUEST.fetch_add(1,std::sync::atomic::Ordering::AcqRel).wrapping_add(1);
-    if !apply||ticket==0{
-        ctx.data_mut(|d|d.remove::<ChargeJournal>(journal_key()));
-        ctx.request_repaint();return;
-    }
-    let Some(saved) = preference_readback(ctx).filter(|p| p.visit == scope.visit
-        && p.wake == scope.wake && p.charge == Some(next)) else { return };
-    spawn_hardware_charge_limit(f,ctx,gate,saved,armada_power::ChargeRequest{ticket,before:cap,policy:next});
+    queue_power_edit(f, ctx, gate, PowerPreferenceWork::Charge {
+        before, after: next, scope, apply: apply.then_some(ChargePreferenceApply { scope, before: cap, policy: next }),
+    });
 }
 // The worker's last authority check precedes publication. A wake, AC
 // revision, or saved-preference revision may change before the UI lock is
@@ -1958,7 +2280,7 @@ fn scoped_charge_completion(
 }
 
 fn spawn_hardware_charge_limit(f: &Frame, ctx: &egui::Context, gate: ChargeGate,
-    saved: PowerPreferenceReadback, request: armada_power::ChargeRequest) {
+    saved: PowerPreferenceReadback, preference_view: u64, request: armada_power::ChargeRequest) {
     #[cfg(target_os = "linux")]
     {
         use std::sync::atomic::Ordering;
@@ -1976,12 +2298,19 @@ fn spawn_hardware_charge_limit(f: &Frame, ctx: &egui::Context, gate: ChargeGate,
         });
         let ctx = ctx.clone();
         f.app._rt.spawn_blocking(move || {
-            let live = || CHARGE_REQUEST.load(Ordering::Acquire) == request.ticket && gate.live(&ctx)
-                && preference_readback(&ctx).is_some_and(|p| p.same_charge(saved));
+            let live = || {
+                let frame = ctx.cumulative_frame_nr();
+                CHARGE_REQUEST.load(Ordering::Acquire) == request.ticket && gate.live(&ctx)
+                    && super::super::handoff::focused(&ctx)
+                    && ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key())
+                        .is_some_and(|io| io.view_live(preference_view, frame)))
+                    && preference_readback(&ctx).is_some_and(|p| p.same_charge(saved))
+            };
             let current = || live()
-                && read_charge_pref(&client::store::config_dir().join(CHARGE_LIMIT_FILENAME)).ok().flatten() == Some(request.policy)
+                && observed_preference(read_charge_pref(&client::store::config_dir().join(CHARGE_LIMIT_FILENAME))) == Some(request.policy)
                 && live();
             let result = armada_power::apply_charge_request_blocking(&request, current);
+            let frame = ctx.cumulative_frame_nr();
             ctx.data_mut(|d| {
                 if CHARGE_REQUEST.load(Ordering::Acquire) != request.ticket
                     || d.get_temp::<ChargeJournal>(journal_key())
@@ -1989,7 +2318,9 @@ fn spawn_hardware_charge_limit(f: &Frame, ctx: &egui::Context, gate: ChargeGate,
                             || !j.saved.same_charge(saved) || j.result.is_some())
                 { return; }
                 let scope_live = gate.source_ready() && gate.current()
-                    && gate.power_current(|key| d.get_temp(key));
+                    && gate.power_current(|key| d.get_temp(key))
+                    && d.get_temp::<PowerPreferenceIo>(power_io_key())
+                        .is_some_and(|io| io.view_live(preference_view, frame));
                 let result = scoped_charge_completion(
                     result, saved, d.get_temp::<PowerPreferenceReadback>(preference_key()), scope_live,
                 );
@@ -2002,7 +2333,7 @@ fn spawn_hardware_charge_limit(f: &Frame, ctx: &egui::Context, gate: ChargeGate,
         });
     }
     #[cfg(not(target_os = "linux"))]
-    { let _ = (f, ctx, gate, saved, request); }
+    { let _ = (f, ctx, gate, saved, preference_view, request); }
 }
 
 #[cfg(test)]
@@ -2016,6 +2347,7 @@ mod w16_charge_pref_tests{
         let wrote=Cell::new(false);
         assert!(persist_charge_policy_with(old,next,||Ok(Some(next)),||{wrote.set(true);Ok(())}).is_err());
         assert!(!wrote.get());
+        assert!(persist_charge_policy_with(old,old,||Ok(Some(old)),||panic!("retry must not write")).is_ok());
         assert!(persist_charge_policy_with(old,next,||Ok(Some(old)),||Err(Error::new(ErrorKind::PermissionDenied,"fixture"))).is_err());
         assert!(persist_charge_policy_with(old,next,||Ok(Some(old)),||Ok(())).is_err());
         let disk=Cell::new(Some(old));

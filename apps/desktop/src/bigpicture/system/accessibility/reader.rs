@@ -19,6 +19,7 @@ const FOCUS_SETTLE: Duration = Duration::from_millis(75);
 // slow backend launch must not start speaking that same label much later.
 const MAX_HANDOFF_AGE: Duration = Duration::from_millis(500);
 const MISSING_BACKEND_REPROBE: Duration = Duration::from_secs(1);
+const MAX_MISSING_BACKEND_REPROBES: u8 = 4;
 
 // The existing process-wide wake epoch is a second fence independent of
 // the retained ROOT frame. No power probe, extra thread or device access.
@@ -88,6 +89,8 @@ struct Mailbox {
     settings_revision: u64,
     probe_pending: bool,
     unavailable_until: Option<Instant>,
+    backend_missing: bool,
+    reprobes_left: u8,
     worker_started: bool,
     start_attempted: bool,
 }
@@ -111,6 +114,8 @@ impl Default for Mailbox {
             settings_revision: 0,
             probe_pending: false,
             unavailable_until: None,
+            backend_missing: false,
+            reprobes_left: 0,
             worker_started: false,
             start_attempted: false,
         }
@@ -212,6 +217,8 @@ impl Mailbox {
         self.settings_revision = self.settings_revision.wrapping_add(1);
         self.probe_pending = settings.enabled && !self.drain_uncertain;
         self.unavailable_until = None;
+        self.backend_missing = false;
+        self.reprobes_left = MAX_MISSING_BACKEND_REPROBES;
         // An explicitly changed voice/setting is a fresh attempt. Do not
         // let an old voice's failure suppress the new one indefinitely.
         // Identical frame publication still preserves the failure receipt.
@@ -233,9 +240,16 @@ impl Mailbox {
     fn finish_probe_at(&mut self, revision: u64, available: bool, now: Instant) {
         // Focus offers and covers retire speech, not backend availability.
         // Only reconfiguration may make this receipt stale.
-        if self.settings.enabled && self.settings_revision == revision {
-            self.unavailable_until = (!available).then_some(now + MISSING_BACKEND_REPROBE);
-            if !available {
+        if self.settings.enabled && self.settings_revision == revision && !self.drain_uncertain
+            && !(self.start_attempted && !self.worker_started) {
+            self.unavailable_until = (!available && self.reprobes_left > 0)
+                .then_some(now + MISSING_BACKEND_REPROBE);
+            if available {
+                // Clear only recoverable absence, never an unrelated output failure.
+                if self.backend_missing { self.failed = false; }
+                self.backend_missing = false;
+            } else {
+                self.backend_missing = true;
                 // A label admitted while availability was unknown is not
                 // a ticket to try an already disproved backend. Drop the
                 // actual queued text and require a new visible focus after a
@@ -257,6 +271,9 @@ impl Mailbox {
 
     fn worker_start_failed(&mut self) {
         self.worker_started = false;
+        self.probe_pending = false;
+        self.unavailable_until = None;
+        self.backend_missing = false;
         self.failed = self.settings.enabled;
         self.revoke_if_live();
     }
@@ -295,15 +312,9 @@ impl Mailbox {
         if text.is_empty() {
             return self.wake_on_revoke();
         }
-        if let Some(retry) = self.unavailable_until {
-            // A proven missing backend must not consume navigation feedback.
-            // A new real public focus can request a bounded reprobe, never
-            // retain its label for playback after the focus has gone.
-            if now >= retry && !self.probe_pending {
-                self.unavailable_until = Some(now + MISSING_BACKEND_REPROBE);
-                self.probe_pending = true;
-                return SpeechAdmission::WakeOnly;
-            }
+        if self.backend_missing {
+            // Reprobe is worker-owned time-only work. Never retain label
+            // text during a reprobe or after the bounded budget is exhausted.
             return SpeechAdmission::Unchanged;
         }
         // A short phrase may have finished before the next retained pass,
@@ -366,6 +377,17 @@ impl Mailbox {
         if let Some(revision) = self.take_probe() {
             return Work::Probe(revision);
         }
+        if self.backend_missing {
+            if let Some(retry) = self.unavailable_until {
+                if now < retry { return Work::WaitUntil(retry); }
+                self.unavailable_until = None;
+                if self.reprobes_left > 0 {
+                    self.reprobes_left -= 1;
+                    return Work::Probe(self.settings_revision);
+                }
+            }
+            return Work::Idle;
+        }
         if let Some(ready_at) = self.pending.as_ref().map(|job| job.ready_at) {
             if ready_at > now {
                 return Work::WaitUntil(ready_at);
@@ -399,6 +421,8 @@ impl Mailbox {
             self.active = None;
             self.drain_uncertain = true;
             self.probe_pending = false;
+            self.unavailable_until = None;
+            self.backend_missing = false;
             self.failed = true;
             return;
         }
@@ -590,7 +614,7 @@ pub(crate) fn resume_boundary(boundary: ResumeBoundary) {
 }
 
 /// This is an unavailable/error indication, not a claim that sound reached
-/// the speakers. Only a current utterance's successful exit clears an error.
+/// the speakers. A current successful reprobe clears only backend absence.
 pub(crate) fn failed() -> bool {
     let state = engine().lock();
     state.settings.enabled && (state.failed || !cfg!(all(target_os = "linux", not(test))))
@@ -1179,6 +1203,11 @@ mod tests {
         assert!(state.take_speech().is_none());
         state.finish_probe(initial_probe, false);
         assert!(state.failed); // Focus revocation must not mask an absent backend.
+        let retry = state.unavailable_until.unwrap();
+        let Work::Probe(recovered) = state.next_work(retry, i18n::Lang::English)
+            else { panic!("cover must not strand a missing-backend timer"); };
+        state.finish_probe_at(recovered, true, retry);
+        assert!(!state.failed && state.pending.is_none());
 
         assert!(state.configure(on(), i18n::Lang::French));
         let fresh_probe = state.take_probe().unwrap();
@@ -1194,14 +1223,64 @@ mod tests {
     }
 
     #[test]
+    fn m29v_reader_recovers_backend_without_replaying_stale_focus() {
+        let mut state = Mailbox::default();
+        let start = Instant::now();
+        let en = i18n::Lang::English;
+        let zh = i18n::Lang::SimplifiedChinese;
+        state.configure_at(on(), en, start);
+        let initial = state.take_probe().unwrap();
+        assert_eq!(state.admit("Old public row", start, en), SpeechAdmission::Claimed);
+        state.finish_probe_at(initial, false, start);
+        assert!(state.failed && state.pending.is_none());
+        let at = start + MISSING_BACKEND_REPROBE;
+        assert!(matches!(state.next_work(start, en), Work::WaitUntil(t) if t == at));
+        let Work::Probe(revision) = state.next_work(at, en) else { panic!("worker timer"); };
+        assert_eq!(state.admit("Hidden prior row", at, en), SpeechAdmission::Unchanged);
+        state.configure_at(on(), zh, at);
+        state.finish_probe_at(revision, true, at);
+        assert!(state.pending.is_none() && state.probe_pending);
+        let revision = state.take_probe().unwrap();
+        state.finish_probe_at(revision, false, at);
+        let next = at + MISSING_BACKEND_REPROBE;
+        let Work::Probe(revision) = state.next_work(next, zh) else { panic!("current timer"); };
+        state.finish_probe_at(revision, true, next);
+        assert!(!state.failed && !state.backend_missing && state.pending.is_none());
+        assert!(matches!(state.next_work(next, zh), Work::Idle));
+        let fresh = "\u{6717}\u{8bfb}\u{5668}\u{97f3}\u{91cf} 75%";
+        assert_eq!(state.admit(fresh, next, zh), SpeechAdmission::Claimed);
+        let job = ready(&mut state, next, zh);
+        assert_eq!(job.text, fresh);
+        state.finish_drained(job.generation, zh, None, false);
+        state.finish_probe_at(revision, true, next);
+        assert!(state.failed && state.drain_uncertain);
+        assert!(matches!(state.next_work(next + MISSING_BACKEND_REPROBE, zh), Work::Idle));
+        let mut exhausted = Mailbox::default();
+        exhausted.configure_at(on(), en, start);
+        let initial = exhausted.take_probe().unwrap();
+        exhausted.finish_probe_at(initial, false, start);
+        for i in 1..=MAX_MISSING_BACKEND_REPROBES {
+            let now = start + MISSING_BACKEND_REPROBE * u32::from(i);
+            let Work::Probe(revision) = exhausted.next_work(now, en) else { panic!("bounded timer"); };
+            exhausted.finish_probe_at(revision, false, now);
+        }
+        let late = start + MISSING_BACKEND_REPROBE * 10;
+        assert!(matches!(exhausted.next_work(late, en), Work::Idle));
+        assert_eq!(exhausted.admit("No stale replay", late, en), SpeechAdmission::Unchanged);
+        assert!(exhausted.failed && exhausted.pending.is_none());
+    }
+
+    #[test]
     fn w51_reader_failed_worker_retries_only_on_changed_configuration() {
         let mut state = Mailbox::default();
         assert!(!state.reserve_worker_start());
         assert!(state.configure(on(), i18n::Lang::English));
         assert!(state.reserve_worker_start());
         assert!(state.offer("Public control"));
+        let retired_revision = state.settings_revision;
         state.worker_start_failed();
-        assert!(state.failed);
+        state.finish_probe(retired_revision, true);
+        assert!(state.failed && !state.backend_missing);
         assert!(state.take_speech().is_none());
         assert!(!state.configure(on(), i18n::Lang::English));
         assert!(!state.reserve_worker_start()); // Identical frames never spin.
@@ -1395,10 +1474,10 @@ mod tests {
         assert_eq!(state.admit("Public queued during probe", start, en), SpeechAdmission::Claimed);
         state.finish_probe_at(probe, false, start);
         assert!(state.failed && state.pending.is_none());
-        assert!(matches!(state.next_work(start, en), Work::Idle));
         let retry = start + MISSING_BACKEND_REPROBE;
-        assert_eq!(state.admit("Public reprobe request", retry, en), SpeechAdmission::WakeOnly);
-        let probe = state.take_probe().unwrap();
+        assert!(matches!(state.next_work(start, en), Work::WaitUntil(at) if at == retry));
+        assert_eq!(state.admit("Public reprobe request", retry, en), SpeechAdmission::Unchanged);
+        let Work::Probe(probe) = state.next_work(retry, en) else { panic!("timed reprobe"); };
         state.finish_probe_at(probe, true, retry);
         assert!(state.pending.is_none());
         assert!(matches!(state.next_work(retry, en), Work::Idle));
@@ -1875,10 +1954,10 @@ mod tests {
         state.finish_probe_at(probe, false, start);
         assert_eq!(state.admit("Commande publique", start, fr), Unchanged);
         let retry = start + MISSING_BACKEND_REPROBE;
-        assert_eq!(state.admit("Commande publique", retry, fr), WakeOnly);
+        assert_eq!(state.admit("Commande publique", retry, fr), Unchanged);
         assert_eq!(state.admit("Commande publique", retry, fr), Unchanged);
         assert!(state.pending.is_none()); // no delayed speech when a backend appears
-        let reprobe = state.take_probe().unwrap();
+        let Work::Probe(reprobe) = state.next_work(retry, fr) else { panic!("timed reprobe"); };
         state.finish_probe_at(reprobe, true, retry);
         assert_eq!(state.admit("Commande publique", retry, fr), Claimed);
         assert_eq!(state.admit("  ", retry, fr), WakeOnly);

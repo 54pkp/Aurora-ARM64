@@ -1187,7 +1187,8 @@ pub(crate) const SLEEP_INHIBIT_STATUS_CTX_KEY: &str = "aurora_sleep_inhibit_stat
 pub(crate) const KEEPALIVE_INHIBIT_WHAT_ENV: &str = "AURORA_KEEPALIVE_INHIBIT_WHAT";
 
 const MAX_POLICY_FILE_BYTES: u64 = 64 * 1024;
-const POLICY_MTIME_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const POLICY_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const POLICY_LAST_CONFIRMED_AGE: Duration = Duration::from_secs(15);
 const CRITICAL_BATTERY_COUNTDOWN_SECS: u64 = 15;
 
 /// Extensible `systemd-logind` inhibit scope for Aurora's keep-alive lock.
@@ -1388,17 +1389,25 @@ pub(crate) fn persist_preference_fields<T>(
     path: &Path, expected: &T, desired: &T, defaults: T,
 ) -> std::io::Result<T>
 where T: serde::Serialize + serde::de::DeserializeOwned + PartialEq {
-    persist_preference_fields_at(path, expected, desired, defaults, false)
+    persist_preference_fields_at(path, expected, desired, defaults, false, || true)
+}
+
+pub(crate) fn persist_preference_fields_checked<T>(
+    path: &Path, expected: &T, desired: &T, defaults: T, current: impl Fn() -> bool,
+) -> std::io::Result<T>
+where T: serde::Serialize + serde::de::DeserializeOwned + PartialEq {
+    persist_preference_fields_at(path, expected, desired, defaults, false, current)
 }
 
 fn persist_preference_fields_at<T>(
-    path: &Path, expected: &T, desired: &T, defaults: T, qa: bool,
+    path: &Path, expected: &T, desired: &T, defaults: T, qa: bool, current: impl Fn() -> bool,
 ) -> std::io::Result<T>
 where T: serde::Serialize + serde::de::DeserializeOwned + PartialEq {
     use std::io::{Error, ErrorKind, Read};
     static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
     const LIMIT: u64 = PREFERENCE_FILE_LIMIT;
     let _lock = GUARD.lock().map_err(|_| Error::other("preference store unavailable"))?;
+    if !current() { return Err(ErrorKind::WouldBlock.into()); }
     let read = || -> std::io::Result<Option<Vec<u8>>> {
         if qa { return read_qa_accessibility_bytes(path); }
         let meta = match std::fs::symlink_metadata(path) {
@@ -1426,9 +1435,10 @@ where T: serde::Serialize + serde::de::DeserializeOwned + PartialEq {
         (defaults, raw)
     };
     let merged = merge_preference_fields(expected, desired, &observed, &mut raw)?;
+    if !current() { return Err(ErrorKind::WouldBlock.into()); }
     if merged == observed { return Ok(observed); }
     let next = serde_json::to_string_pretty(&raw).map_err(invalid)?;
-    if next.len() as u64 > LIMIT || read()? != revision {
+    if next.len() as u64 > LIMIT || read()? != revision || !current() {
         return Err(Error::new(ErrorKind::WouldBlock, "preference revision changed"));
     }
     save_json_atomic_private(path, &next)?;
@@ -1520,31 +1530,122 @@ impl PowerSleepPolicy {
         save_json_atomic_private(path, &json)
     }
 
-    pub(crate) fn load_from_path(path: &Path) -> Self {
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            return Self::default();
+    /// Only a proven missing file implies factory defaults. Settings and
+    /// runtime use the same bounded reader for valid and unknown evidence.
+    pub(crate) fn read_preference(path: &Path) -> std::io::Result<Option<Self>> {
+        use std::io::{Error, ErrorKind, Read};
+        let before = match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            other => other?,
         };
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_POLICY_FILE_BYTES {
-            return Self::default();
+        let invalid = || Error::new(ErrorKind::InvalidData, "invalid sleep preference file");
+        if !regular_policy_file(&before) { return Err(invalid()); }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return Self::default();
-        };
-        serde_json::from_str::<Self>(&raw)
-            .map(Self::sanitized)
-            .unwrap_or_default()
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let mut file = opts.open(path)?;
+        let opened = file.metadata()?;
+        if !same_policy_file(&before, &opened) { return Err(invalid()); }
+        let mut bytes = Vec::new();
+        (&mut file).take(MAX_POLICY_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_POLICY_FILE_BYTES
+            || !same_policy_file(&opened, &file.metadata()?)
+            || !same_policy_file(&opened, &std::fs::symlink_metadata(path)?)
+        { return Err(invalid()); }
+        let json: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        if !json.is_object() { return Err(invalid()); }
+        serde_json::from_value::<Self>(json)
+            .map(|policy| Some(policy.sanitized()))
+            .map_err(|e| Error::new(ErrorKind::InvalidData, e))
+    }
+
+    fn without_idle_timers(self) -> Self {
+        Self { ac_sleep_mins: 0, battery_sleep_mins: 0, ac_dim_mins: 0, battery_dim_mins: 0, ..self }
     }
 }
 
-/// Mtime + UI-revision aware cache for `power_sleep_policy.json` (zero frame-path disk churn).
+fn regular_policy_file(m: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 { return false; }
+    }
+    m.is_file() && m.len() <= MAX_POLICY_FILE_BYTES
+}
+
+fn same_policy_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    if !regular_policy_file(a) || !regular_policy_file(b)
+        || a.len() != b.len() || a.modified().ok() != b.modified().ok()
+    { return false; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (a.dev(), a.ino(), a.ctime(), a.ctime_nsec()) != (b.dev(), b.ino(), b.ctime(), b.ctime_nsec()) {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if a.creation_time() != b.creation_time() { return false; }
+    }
+    true
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PowerSleepEvidence {
+    Missing,
+    Confirmed(PowerSleepPolicy, Instant),
+    Unknown(Option<(PowerSleepPolicy, Instant)>),
+}
+
+impl PowerSleepEvidence {
+    fn update(self, observed: std::io::Result<Option<PowerSleepPolicy>>, now: Instant) -> Self {
+        match observed {
+            Ok(None) => Self::Missing,
+            Ok(Some(policy)) => Self::Confirmed(policy, now),
+            Err(_) => Self::Unknown(match self {
+                Self::Missing => None,
+                Self::Confirmed(policy, sampled) => Some((policy, sampled)),
+                Self::Unknown(prior) => prior,
+            }),
+        }
+    }
+
+    fn effective_policy(self, now: Instant) -> PowerSleepPolicy {
+        match self {
+            Self::Missing => PowerSleepPolicy::default(),
+            Self::Confirmed(policy, _) => policy,
+            Self::Unknown(Some((policy, sampled)))
+                if now.saturating_duration_since(sampled) < POLICY_LAST_CONFIRMED_AGE => policy,
+            // There is no finite timer authority after a prolonged evidence
+            // loss. Engine manual/critical-battery decisions remain independent.
+            Self::Unknown(prior) => prior.map_or_else(PowerSleepPolicy::default, |(p, _)| p)
+                .without_idle_timers(),
+        }
+    }
+}
+
+/// Bounded, revision-aware content refresh. Metadata alone cannot detect a
+/// replacement that intentionally retained the old length and timestamp.
 #[derive(Clone, Debug)]
 pub(crate) struct PowerSleepPolicyCache {
     path: PathBuf,
-    last_mtime: Option<SystemTime>,
-    last_len: Option<u64>,
     last_checked: Option<Instant>,
     last_rev: u64,
-    policy: PowerSleepPolicy,
+    evidence: PowerSleepEvidence,
 }
 
 impl Default for PowerSleepPolicyCache {
@@ -1555,61 +1656,23 @@ impl Default for PowerSleepPolicyCache {
 
 impl PowerSleepPolicyCache {
     pub(crate) fn new(path: PathBuf) -> Self {
-        let mut cache = Self {
-            path,
-            last_mtime: None,
-            last_len: None,
-            last_checked: None,
-            last_rev: 0,
-            policy: PowerSleepPolicy::default(),
-        };
-        cache.reload_now();
-        cache
+        Self { path, last_checked: None, last_rev: 0, evidence: PowerSleepEvidence::Unknown(None) }
     }
 
-    fn reload_now(&mut self) {
-        if let Ok(meta) = std::fs::symlink_metadata(&self.path)
-            && !meta.file_type().is_symlink()
-            && meta.is_file()
-            && meta.len() <= MAX_POLICY_FILE_BYTES
-        {
-            self.last_mtime = meta.modified().ok();
-            self.last_len = Some(meta.len());
-            self.policy = PowerSleepPolicy::load_from_path(&self.path);
-        } else {
-            self.last_mtime = None;
-            self.last_len = None;
-            self.policy = PowerSleepPolicy::default();
-        }
-    }
-
-    /// Return the current policy, reloading immediately when `ctx_rev` advances
-    /// or `force` is set, and otherwise polling file mtime at most every 5 seconds.
     pub(crate) fn get_or_reload(&mut self, now: Instant, ctx_rev: u64, force: bool) -> PowerSleepPolicy {
-        let rev_changed = ctx_rev != self.last_rev;
-        if force || rev_changed {
+        self.get_or_reload_with(now, ctx_rev, force, PowerSleepPolicy::read_preference)
+    }
+
+    fn get_or_reload_with(&mut self, now: Instant, ctx_rev: u64, force: bool,
+        read: impl FnOnce(&Path) -> std::io::Result<Option<PowerSleepPolicy>>) -> PowerSleepPolicy {
+        if force || ctx_rev != self.last_rev
+            || self.last_checked.is_none_or(|at| now.saturating_duration_since(at) >= POLICY_POLL_INTERVAL)
+        {
             self.last_rev = ctx_rev;
             self.last_checked = Some(now);
-            self.reload_now();
-            return self.policy;
+            self.evidence = self.evidence.update(read(&self.path), now);
         }
-        let due = self
-            .last_checked
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= POLICY_MTIME_POLL_INTERVAL);
-        if due {
-            self.last_checked = Some(now);
-            let meta = std::fs::symlink_metadata(&self.path).ok();
-            let (mtime, len) = match meta {
-                Some(m) if !m.file_type().is_symlink() && m.is_file() => {
-                    (m.modified().ok(), Some(m.len()))
-                }
-                _ => (None, None),
-            };
-            if mtime != self.last_mtime || len != self.last_len {
-                self.reload_now();
-            }
-        }
-        self.policy
+        self.evidence.effective_policy(now)
     }
 }
 
@@ -2168,6 +2231,53 @@ mod tests {
         assert_eq!(after_reset.advanced, None);
         assert!(raw.get("advanced").is_none());
         assert_eq!(raw["future_night_field"], "keep");
+    }
+
+    #[test]
+    fn w53_idle_policy_cache_unknown_never_invents_finite_timers_and_same_metadata_recovers() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(POWER_SLEEP_POLICY_FILENAME);
+        let at = Instant::now();
+        let mut cache = PowerSleepPolicyCache::new(path.clone());
+        assert_eq!(cache.get_or_reload(at, 0, false), PowerSleepPolicy::default());
+        let never = PowerSleepPolicy::default().without_idle_timers();
+        never.save_to_path(&path).unwrap();
+        assert_eq!(cache.get_or_reload(at, 1, false), never);
+        let corrupt = b"not a policy";
+        std::fs::write(&path, corrupt).unwrap();
+        let observed = cache.get_or_reload(at + POLICY_POLL_INTERVAL, 1, false);
+        assert_eq!(observed, never);
+        assert!(matches!(cache.evidence, PowerSleepEvidence::Unknown(Some(_))));
+        let expired = cache.get_or_reload_with(at + POLICY_LAST_CONFIRMED_AGE, 1, false,
+            |_| Err(std::io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(expired, never);
+        let mut unknown = PowerSleepPolicyCache::new(path.clone());
+        assert_eq!(unknown.get_or_reload(at, 0, false), never);
+
+        let stale = br#"{"battery_sleep_mins":0,"battery_dim_mins":0,"ac_sleep_mins":8}"#;
+        let replacement = br#"{"battery_sleep_mins":5,"battery_dim_mins":6,"ac_sleep_mins":8}"#;
+        std::fs::write(&path, stale).unwrap();
+        let read_at = at + POLICY_LAST_CONFIRMED_AGE + POLICY_POLL_INTERVAL;
+        assert_eq!(cache.get_or_reload(read_at, 1, false).battery_sleep_mins, 0);
+        let old_meta = std::fs::metadata(&path).unwrap();
+        let staged = root.path().join("staged");
+        std::fs::write(&staged, replacement).unwrap();
+        std::fs::File::options().write(true).open(&staged).unwrap()
+            .set_modified(old_meta.modified().unwrap()).unwrap();
+        std::fs::rename(staged, &path).unwrap();
+        let new_meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(new_meta.modified().unwrap(), old_meta.modified().unwrap());
+        assert_eq!(new_meta.len(), old_meta.len());
+        let recovered = cache.get_or_reload(read_at + POLICY_POLL_INTERVAL, 1, false);
+        assert_eq!((recovered.ac_sleep_mins, recovered.battery_sleep_mins, recovered.battery_dim_mins), (8, 5, 6));
+        assert!(!evaluate_keepalive(expired, KeepAliveInput {
+            on_ac: false, active_game: true, manual_sleep_releasing: true,
+            ..Default::default()
+        }).active);
+        let stale_finite = PowerSleepEvidence::Confirmed(recovered, at)
+            .update(Err(std::io::ErrorKind::PermissionDenied.into()), at + POLICY_POLL_INTERVAL);
+        assert_eq!(stale_finite.effective_policy(at + POLICY_POLL_INTERVAL), recovered);
+        assert_eq!(stale_finite.effective_policy(at + POLICY_LAST_CONFIRMED_AGE), recovered.without_idle_timers());
     }
 
     #[test]
@@ -2813,7 +2923,7 @@ fn commit_accessibility_appearance_at(
         return Err(Error::new(ErrorKind::WouldBlock, "interface scale preference changed"));
     }
     persist_preference_fields_at(path, &expected.clone().sanitized(), &desired.clone().sanitized(),
-        AccessibilityConfig::default(), qa)
+        AccessibilityConfig::default(), qa, || true)
 }
 
 #[cfg(test)]

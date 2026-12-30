@@ -18,6 +18,47 @@ pub(in crate::bigpicture) struct Editor {
     target: Id,
     // Local to this exact editor. Retained across keyboard reflow, not visits.
     scroll_y: f32,
+    blurred: Option<BlurCursor>,
+}
+
+#[derive(Clone, Copy)]
+struct BlurCursor {
+    target: Id,
+    viewport: egui::ViewportId,
+    cursor: Option<osk::ActivityCursor>,
+}
+
+fn context_witness(target: Id) -> Id { target.with("thread-editor-context") }
+
+pub(in crate::bigpicture) fn focus_only_blur(ctx: &Context) -> bool {
+    !crate::bigpicture::handoff::focused(ctx)
+        && ctx.input(|i| i.viewport().minimized != Some(true))
+}
+
+impl Editor {
+    fn pause_focus(&mut self, ctx: &Context, draft: &str) {
+        if self.blurred.is_none() {
+            self.blurred = Some(BlurCursor { target: self.target, viewport: ctx.viewport_id(),
+                cursor: self.keyboard.activity_cursor(self.target, draft) });
+        }
+        self.input = None;
+        // The shared OSK retires composition, candidate undo, selection
+        // surface, held triggers and pending input on real focus loss.
+        self.keyboard.accepts_input(ctx);
+        self.keyboard.discard_presses();
+    }
+
+    /// Call only after this exact field was registered in a fresh visible
+    /// pass. This frame never consumes text, IME, or a review/input edge.
+    fn resume_focus(&mut self, ctx: &Context, draft: &str) {
+        if let Some(saved) = self.blurred.take()
+            && saved.target == self.target && saved.viewport == ctx.viewport_id()
+            && ctx.data(|d| d.get_temp::<bool>(context_witness(self.target)) == Some(true))
+            && let Some(cursor) = saved.cursor.filter(|c| c.current(draft))
+        {
+            self.keyboard.restore_activity_cursor(draft, cursor);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -140,10 +181,30 @@ impl Actions {
         let target = scope.with(("thread-local-reply", self.revision));
         keyboard.bind_activity_cursor(target, &self.draft, self.cursor);
         keyboard.discard_presses();
-        self.editor = Some(Editor { keyboard, input: None, opened: ctx.cumulative_frame_nr(), target, scroll_y: 0.0 });
+        ctx.data_mut(|d| d.insert_temp(context_witness(target), true));
+        self.editor = Some(Editor { keyboard, input: None, opened: ctx.cumulative_frame_nr(), target,
+            scroll_y: 0.0, blurred: None });
     }
+    pub(in crate::bigpicture) fn pause_editor_focus(&mut self, ctx: &Context) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.pause_focus(ctx, &self.draft);
+        }
+        ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_)
+            | egui::Event::Ime(_) | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut)));
+    }
+
     pub(in crate::bigpicture) fn route_editor(&mut self, ctx: &Context, presses: &mut Vec<(Press, bool)>) {
         let Some(editor) = self.editor.as_mut() else { return; };
+        if editor.blurred.is_some() {
+            // Refocus is not fresh input. The actual visible field must be
+            // painted and restore/retire its selection first.
+            presses.clear();
+            editor.input = None;
+            editor.keyboard.discard_presses();
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_)
+                | egui::Event::Ime(_) | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut)));
+            return;
+        }
         let mut input = osk::OskInput::default();
         // Ambiguous batches cannot type/finish on the same release.
         if presses.len()==1 { let (press,from_keys)=presses[0]; input.handle_press(press,from_keys); }
@@ -189,8 +250,12 @@ impl Actions {
         }
         let input = ed.input.take().filter(|(n, _)| *n == frame).map(|(_, e)| e);
         let presented = ui.is_visible() && ui.is_enabled() && ui.opacity() >= 0.99;
+        if stable && focus_only_blur(ctx) {
+            ed.pause_focus(ctx, &self.draft);
+        }
+        let focused = ed.keyboard.accepts_input(ctx);
         let owned = stable && presented && frame > ed.opened && input.is_some()
-            && ed.keyboard.accepts_input(ctx);
+            && focused && ed.blurred.is_none();
         let input = input.unwrap_or_default();
         let before = self.draft.clone();
         let before_edit = ed.keyboard.activity_cursor(ed.target,&self.draft);
@@ -216,7 +281,10 @@ impl Actions {
         // keyboard and a wrapped galley after applying this frame's edits.
         if let Some((field,inner)) = home_field {
             p.rect_filled(field, 4.0*f.s, Color32::from_rgb(43,53,67));
-            if stable && presented { ed.keyboard.observe_activity_selection(ctx,ed.target); }
+            if stable && presented && focused && bounds.contains_rect(inner) {
+                ed.keyboard.observe_activity_selection(ctx,ed.target);
+                ed.resume_focus(ctx,&self.draft);
+            }
             osk::paint_single_line_selection(&p,inner,&self.draft,t!("Reply"),w::font(18.0*f.s),&f.t,
                 f.now,true,ed.keyboard.caret,ed.keyboard.activity_selection_range(&self.draft));
         }
@@ -232,8 +300,9 @@ impl Actions {
         // field that can change the auto-dock decision on the next pass.
         let detail_field = detail.then(|| osk::painted_keyboard_rect(ctx))
             .flatten().and_then(|keyboard| super::activity_compose_rects(bounds, keyboard, f.s, false));
-        if stable && presented && detail_field.is_some_and(|(_, inner, _)| bounds.contains_rect(inner)) {
+        if stable && presented && focused && detail_field.is_some_and(|(_, inner, _)| bounds.contains_rect(inner)) {
             ed.keyboard.observe_activity_selection(ctx,ed.target);
+            ed.resume_focus(ctx,&self.draft);
         }
         let single=ops.len()==1;
         let mut close=false;
@@ -624,6 +693,7 @@ fn w52_detail_thread_local_editor_owns_only_its_fresh_batch() {
     assert_eq!(state.focus(scope),scope.with(("thread-action-card","rating")));
     state.set_return(Choice::Edit);
     state.open_editor(&ctx,scope);
+    assert!(state.editor.as_ref().unwrap().blurred.is_none());
     let mut presses=vec![(Press::A,false),(Press::Move(crate::bigpicture::focus::Dir::Down),false)];
     state.route_editor(&ctx,&mut presses);
     let input=state.editor.as_ref().unwrap().input.unwrap().1;
@@ -633,6 +703,105 @@ fn w52_detail_thread_local_editor_owns_only_its_fresh_batch() {
     assert!(presses.is_empty()&&state.editor.as_ref().unwrap().input.unwrap().1.back);
     state.cancel();
     assert!(!state.engaged());
+}
+
+#[cfg(test)]
+#[test]
+fn w53_thread_reply_preserves_committed_selection_but_retires_preedit_on_blur() {
+    use crate::test_textures::FrameTextures;
+    use egui::{Event,ImeEvent,RawInput};
+    for (zh,inserted) in [(false,"X"),(true,"\u{65b0}")] {
+        let ctx=Context::default();
+        let mut textures=FrameTextures::default();
+        let scope=Id::new("synthetic-reply-blur");
+        let mut state=Actions::default();
+        state.draft="A\u{4f60}e\u{301}B".into();
+        let original=state.draft.clone();
+        let selected=osk::ActivityCursor::capture(&original,1,Some(4),false);
+        let mut out=ctx.run_ui(RawInput{focused:true,..Default::default()},|_|{
+            state.open_editor(&ctx,scope);
+            let ed=state.editor.as_mut().unwrap();
+            ed.keyboard.observe_activity_selection(&ctx,ed.target);
+            ed.keyboard.restore_activity_cursor(&state.draft,selected);
+        });
+        textures.finish(&mut out);
+        let mut out=ctx.run_ui(RawInput{focused:true,events:vec![Event::Ime(ImeEvent::Preedit{text:"".into(),active_range_chars:None}),
+            Event::Ime(ImeEvent::Preedit{text:"old".into(),active_range_chars:None})],..Default::default()},|_|{
+            let ed=state.editor.as_mut().unwrap();
+            ed.keyboard.route_activity_ime(&ctx,ed.target);
+            assert!(ed.keyboard.physical_draft_frame(&ctx)); // IME ownership, not pinyin state
+            assert_eq!(ed.keyboard.activity_cursor(ed.target,&state.draft),Some(selected));
+        });
+        textures.finish(&mut out);
+        let mut out=ctx.run_ui(RawInput{focused:false,events:vec![Event::WindowFocused(false),
+            Event::Ime(ImeEvent::Commit("stale".into()))],..Default::default()},|_|{
+            state.pause_editor_focus(&ctx);
+            let ed=state.editor.as_ref().unwrap();
+            assert_eq!(ed.blurred.and_then(|b|b.cursor),Some(selected));
+            assert!(!ed.keyboard.composing() && ed.input.is_none());
+            assert_eq!(state.draft,original);
+            assert!(!ctx.input(|i|i.events.iter().any(|e|matches!(e,Event::Ime(_)|Event::Text(_)))));
+        });
+        textures.finish(&mut out);
+        // A queued RT/commit on the refocus edge cannot enter the editor.
+        let mut out=ctx.run_ui(RawInput{focused:true,events:vec![Event::WindowFocused(true),
+            Event::Ime(ImeEvent::Commit("late".into()))],..Default::default()},|_|{
+            let mut presses=vec![(Press::A,true)];
+            state.route_editor(&ctx,&mut presses);
+            let ed=state.editor.as_mut().unwrap();
+            assert!(ed.blurred.is_some() && presses.is_empty() && ed.input.is_none());
+            assert!(!ctx.input(|i|i.events.iter().any(|e|matches!(e,Event::Ime(_)|Event::Text(_)))));
+            ed.keyboard.observe_activity_selection(&ctx,ed.target);
+            ed.resume_focus(&ctx,&state.draft);
+            assert_eq!(ed.keyboard.activity_cursor(ed.target,&state.draft),Some(selected));
+            assert!(!ed.keyboard.composing());
+        });
+        textures.finish(&mut out);
+        let mut out=ctx.run_ui(RawInput{focused:true,events:vec![Event::Ime(ImeEvent::Commit("later stale".into()))],..Default::default()},|_|{
+            let ed=state.editor.as_mut().unwrap();
+            ed.keyboard.route_activity_ime(&ctx,ed.target);
+            assert!(!ctx.input(|i|i.events.iter().any(|e|matches!(e,Event::Text(_)))));
+            assert_eq!(ed.keyboard.activity_cursor(ed.target,&state.draft),Some(selected));
+            ed.keyboard.observe_activity_selection(&ctx,ed.target);
+        });
+        textures.finish(&mut out);
+        let mut out=ctx.run_ui(RawInput{focused:true,events:vec![Event::Text(inserted.into())],..Default::default()},|_|{
+            let ed=state.editor.as_mut().unwrap();
+            ed.keyboard.route_activity_ime(&ctx,ed.target);
+            osk::edit_template_search_physical(&mut ed.keyboard,&mut state.draft,&ctx,zh);
+            assert_eq!(state.draft,format!("A{inserted}B"));
+            assert!(state.offer.is_none() && state.pending.is_none() && !state.sending);
+        });
+        textures.finish(&mut out);
+        // New thread cannot inherit the old selection or old composition.
+        state.open_editor(&ctx,scope.with("different"));
+        let ed=state.editor.as_ref().unwrap();
+        assert!(ed.blurred.is_none() && !ed.keyboard.composing());
+        assert!(ed.keyboard.activity_selection_range(&state.draft).is_none());
+
+        // A text-version change during the pause invalidates the committed
+        // selection even if the same editor id and viewport are retained.
+        let before_change=state.draft.clone();
+        let mut out=ctx.run_ui(RawInput{focused:true,..Default::default()},|_|{
+            let ed=state.editor.as_mut().unwrap();
+            ed.keyboard.observe_activity_selection(&ctx,ed.target);
+            ed.keyboard.restore_activity_cursor(&state.draft,osk::ActivityCursor::capture(&before_change,0,Some(1),false));
+        });
+        textures.finish(&mut out);
+        let mut out=ctx.run_ui(RawInput{focused:false,events:vec![Event::WindowFocused(false)],..Default::default()},|_|{
+            state.pause_editor_focus(&ctx);
+        });
+        textures.finish(&mut out);
+        state.draft.push('!');
+        let mut out=ctx.run_ui(RawInput{focused:true,events:vec![Event::WindowFocused(true)],..Default::default()},|_|{
+            let ed=state.editor.as_mut().unwrap();
+            ed.keyboard.observe_activity_selection(&ctx,ed.target);
+            ed.resume_focus(&ctx,&state.draft);
+            assert!(ed.blurred.is_none());
+            assert!(ed.keyboard.activity_selection_range(&state.draft).is_none());
+        });
+        textures.finish(&mut out);
+    }
 }
 
 #[cfg(test)]

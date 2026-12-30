@@ -14,6 +14,7 @@ pub(super) enum Stage { #[default] Home, Editing, Review, Confirm }
 
 #[derive(Default)]
 struct Presentation {
+    observed_frame: Option<u64>,
     visible_frame: Option<u64>,
     armed_frame: Option<u64>,
     activated_frame: Option<u64>,
@@ -21,13 +22,19 @@ struct Presentation {
 
 impl Presentation {
     fn observe(&mut self, frame: u64, visible: bool, activated: bool, neutral: bool) {
+        let duplicate = self.observed_frame == Some(frame);
+        self.observed_frame = Some(frame);
         // A frame in which this row was not actually painted must not
         // carry the prior review across an obscured or skipped pass.
         if !visible || self.visible_frame.is_some_and(|last|
             last != frame && last.checked_add(1) != Some(frame)) {
-            *self = Self::default();
+            self.visible_frame = None;
+            self.armed_frame = None;
+            self.activated_frame = None;
         }
-        if !visible { return; }
+        // A later multi-pass redraw in the same frame must not overwrite the
+        // first pass's armed_frame or activated_frame.
+        if !visible || duplicate { return; }
         self.visible_frame = Some(frame);
         self.activated_frame = activated.then_some(frame);
         if !activated && neutral { self.armed_frame = Some(frame); }

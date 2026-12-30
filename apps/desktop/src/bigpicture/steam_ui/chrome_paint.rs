@@ -1766,16 +1766,18 @@ fn paint_complete_header_text(
     false
 }
 
-fn paint_cloud_warning(p:&Painter, rect:Rect, s:f32, cloud:HeaderCloud, high_contrast:bool) {
+fn paint_cloud_warning(p:&Painter, rect:Rect, s:f32, cloud:HeaderCloud, high_contrast:bool) -> bool {
     let r=(8.0*s).min(rect.width().min(rect.height())*0.38);
-    if !r.is_finite() || r < 1.0 { return; }
+    if !r.is_finite() || r < 1.0 { return false; }
     let c=rect.center();
     let pt=|x:f32,y:f32|c+vec2(x*r,y*r);
     let ink=if high_contrast {SpPalette::HIGH_EMPHASIS} else {
         match cloud {HeaderCloud::Conflict=>SpPalette::AMBER,HeaderCloud::Failed=>SpPalette::DANGER,
-            _=>return}
+            _=>return false}
     };
-    let stroke=Stroke::new((1.5*s).min(r*0.25),ink);
+    let width=(1.5*s).min(r*0.25);
+    if !width.is_finite() || width <= 0.0 { return false; }
+    let stroke=Stroke::new(width,ink);
     let p=p.with_clip_rect(rect);
     match cloud {
         HeaderCloud::Conflict => {
@@ -1794,42 +1796,57 @@ fn paint_cloud_warning(p:&Painter, rect:Rect, s:f32, cloud:HeaderCloud, high_con
             { p.line_segment([a,b],stroke); }
             p.circle_filled(pt(0.,0.46), (0.12*r).max(stroke.width*0.45), ink);
         }
-        _=>{}
+        _=>return false,
     }
+    true
 }
 
-/// Current status cells are painter-only. Only genuinely pending sync/save
-/// cells pulse; persistent cloud warnings never enqueue animation or claim success.
+/// Frame-local clipped ownership of badges whose ink was actually submitted.
+/// This is not state/readback or an actionable header target.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct HeaderActivityInk {
+    cloud: Option<Rect>,
+    recording_save: Option<Rect>,
+    pending_visible: bool,
+}
+
+/// Only genuinely pending sync/save cells pulse; persistent cloud warnings
+/// never enqueue animation or claim success.
 fn paint_header_activity_badges(p: &Painter, layout: &TopBarLayout, cloud:HeaderCloud,
-    recording_save:bool, now: f64, animate: bool, high_contrast:bool) -> bool {
-    let Some(cells) = layout.live else { return false; };
-    let mut pending_visible = false;
+    recording_save:bool, now: f64, animate: bool, high_contrast:bool) -> HeaderActivityInk {
+    let Some(cells) = layout.live else { return HeaderActivityInk::default(); };
+    if !p.is_visible() || p.opacity() <= 0.0 {
+        return HeaderActivityInk::default();
+    }
     let factor = if animate && now.is_finite() {
         (0.82 + 0.18 * (now.rem_euclid(1.5) * std::f64::consts::TAU / 1.5).cos()) as f32
     } else { 1.0 };
-    let clip=p.clip_rect().intersect(layout.bar_rect);
-    let cell=|r:Option<Rect>|r.and_then(|r|header_clipped_cell(r,clip)).filter(|r|r.is_positive());
+    let clip = p.clip_rect().intersect(layout.bar_rect);
+    let pixel = p.ctx().pixels_per_point().recip();
+    let cell = |r: Option<Rect>| {
+        r.and_then(|rect| header_clipped_cell(rect, clip))
+            .filter(|rect| rect.width() >= pixel && rect.height() >= pixel)
+    };
     let ink = SpPalette::HIGH_EMPHASIS.gamma_multiply(factor);
-    if let Some(rect)=cell(cells.cloud_sync) {
-        match cloud {
-            HeaderCloud::Syncing => {
-                pending_visible = paint_complete_header_text(
-                    p, rect, icons::REFRESH, w::font(16.0 * layout.status_unit), ink, false,
-                );
-            }
-            HeaderCloud::Conflict | HeaderCloud::Failed =>
-                paint_cloud_warning(p,rect,layout.status_unit,cloud,high_contrast),
-            HeaderCloud::Hidden => {}
-        }
-    }
-    if recording_save && let Some(rect)=cell(cells.recording_save) {
-        // A sliver of a cell may be visible without enough room for ink.
-        // Still draw the second badge when the first one already fits.
-        pending_visible |= paint_complete_header_text(
+    let cloud_rect = cell(cells.cloud_sync).filter(|&rect| match cloud {
+        HeaderCloud::Syncing => paint_complete_header_text(
+            p, rect, icons::REFRESH, w::font(16.0 * layout.status_unit), ink, false,
+        ),
+        HeaderCloud::Conflict | HeaderCloud::Failed =>
+            paint_cloud_warning(p, rect, layout.status_unit, cloud, high_contrast),
+        HeaderCloud::Hidden => false,
+    });
+    let save_rect = cell(cells.recording_save).filter(|&rect| recording_save &&
+        paint_complete_header_text(
             p, rect, icons::CLOCK, w::font(16.0 * layout.status_unit), ink, false,
-        );
+        )
+    );
+    HeaderActivityInk {
+        cloud: cloud_rect,
+        recording_save: save_rect,
+        pending_visible: save_rect.is_some()
+            || (cloud == HeaderCloud::Syncing && cloud_rect.is_some()),
     }
-    pending_visible
 }
 
 #[cfg(test)]
@@ -3165,7 +3182,9 @@ mod chrome_footer_material_tests {
                     (HeaderCloud::Failed,true,SpPalette::HIGH_EMPHASIS),
                 ] {
                     let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
-                        assert!(!paint_header_activity_badges(ui.painter(),&l,cloud,false,1.,true,high_contrast));
+                        let activity = paint_header_activity_badges(ui.painter(),&l,cloud,false,1.,true,high_contrast);
+                        assert!(activity.cloud.is_some());
+                        assert!(!activity.pending_visible);
                         paint_recording_indicator(&ui.painter().with_clip_rect(rec_rect),rec_rect,
                             l.status_unit,HeaderRecording::BackgroundReplay);
                     });
@@ -3201,7 +3220,7 @@ mod chrome_footer_material_tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let wake = paint_header_activity_badges(&ui.painter().with_clip_rect(clip),
                     &layout, HeaderCloud::Syncing, true, 1.0, true, false);
-                assert_eq!(wake, count != 0);
+                assert_eq!(wake.pending_visible, count != 0);
             });
             textures.finish(&mut out);
             let drawn = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t)

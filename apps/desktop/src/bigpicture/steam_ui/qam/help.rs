@@ -193,10 +193,10 @@ fn help_label(p: &egui::Painter, label: &str, width: f32, scale: f32) -> std::sy
     p.layout_job(job)
 }
 
-// A long read-only report is part of the scroll content, not an activation
+// Long read-only text is part of the scroll content, not an activation
 // target. Give each bounded group of measured lines its own D-pad reveal
 // anchor. The actual action remains a separate, fully visible button.
-fn report_reveal_pages(galley: &egui::Galley, viewport_h: f32) -> Vec<(usize, f32, f32)> {
+pub(crate) fn text_reveal_pages(galley: &egui::Galley, viewport_h: f32) -> Vec<(usize, f32, f32)> {
     if !viewport_h.is_finite() || viewport_h <= 0.0 {
         return Vec::new();
     }
@@ -240,7 +240,7 @@ pub(crate) fn draw_report_body(rows: &mut super::DrawerRows<'_>, text: &str) {
     let origin = pos2(rows.span.min, rows.y) - galley.rect.min.to_vec2();
     // Keep the reveal anchor shorter than the viewport so an adjacent
     // direction or manual scroll can always expose the next group.
-    for (start, top, bottom) in report_reveal_pages(&galley, (clip.height() * 0.7).max(1.0)) {
+    for (start, top, bottom) in text_reveal_pages(&galley, (clip.height() * 0.7).max(1.0)) {
         let rect = Rect::from_min_max(
             pos2(rows.span.min, origin.y + top),
             pos2(rows.span.max, origin.y + bottom),
@@ -656,7 +656,7 @@ mod tests {
                 job.wrap.max_rows = usize::MAX;
                 job.wrap.overflow_character = None;
                 let galley = ui.painter().layout_job(job);
-                let pages = report_reveal_pages(&galley, height * 0.7);
+                let pages = text_reveal_pages(&galley, height * 0.7);
                 assert!(pages.len() > 1 && !galley.elided);
                 assert_eq!(pages.first().unwrap().1, galley.rows.first().unwrap().rect().top());
                 assert_eq!(pages.last().unwrap().2, galley.rows.last().unwrap().rect().bottom());

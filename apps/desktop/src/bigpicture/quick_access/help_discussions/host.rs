@@ -214,6 +214,8 @@ pub(in crate::bigpicture::quick_access) struct Host {
     board: Option<Active>,
     last_frame: Option<u64>,
     resume: Option<Resume>,
+    view_revision: u64,
+    post_anchors: Vec<egui::Id>,
 }
 pub(in crate::bigpicture::quick_access) enum Navigation {
     Position(Position),
@@ -254,13 +256,41 @@ impl Host {
     pub fn is_notification(&self) -> bool { self.notice.is_some() }
     pub fn is_open(&self) -> bool { self.opener.is_some() }
     pub fn focus(&self) -> egui::Id { self.view.focus() }
+    pub fn is_read_only_focus(&self, id: egui::Id) -> bool { self.post_anchors.contains(&id) }
     pub fn retire(&mut self) -> Option<Position> {
         let original = self.opener.take();
         self.view.close();
         self.entry = None; self.notice = None; self.identity = None; self.access = None;
         self.board = None; self.last_frame = None; self.resume = None;
+        self.post_anchors.clear();
         self.probe.retire();
         original
+    }
+    fn post_anchor_id(scope: reader::Scope, revision: u64, ordinal: usize) -> egui::Id {
+        let visit = Some((
+            scope.visit.drawer,
+            scope.visit.visit,
+            scope.visit.page,
+            scope.visit.viewport,
+            scope.authorization_epoch,
+        ));
+        egui::Id::unique(("qam-group-reader-post", visit, revision, ordinal))
+    }
+    fn record_post_anchors(
+        &mut self,
+        scope: reader::Scope,
+        thread_replies: Option<usize>,
+        focus: &crate::bigpicture::focus::Focus,
+    ) {
+        self.post_anchors.clear();
+        let Some(replies) = thread_replies else { return; };
+        let start = self.view_revision.saturating_sub(4).max(1);
+        let end = self.view_revision.saturating_add(16);
+        let Some(revision) = (start..=end).find(|&rev| focus.exists(Self::post_anchor_id(scope, rev, 0))) else {
+            return;
+        };
+        self.view_revision = revision;
+        self.post_anchors.extend((0..=replies).map(|i| Self::post_anchor_id(scope, revision, i)));
     }
     fn exit(&mut self, position: Position, restore_notice: bool) -> Navigation {
         let notice = self.notice;
@@ -304,8 +334,44 @@ impl Host {
             // Same origin losing online state displays the real offline
             // reason, with no retained board, old page, or local proof.
             self.board=None;
+            self.post_anchors.clear();
             self.identity=Some(identity);
             self.probe.retire();
+        }
+        let transient_pass = ctx.current_pass_index() != 0 || ctx.will_discard() || rows.ui.is_sizing_pass();
+        if transient_pass {
+            // Transient sizing/discard/multi-pass redraws keep the open
+            // discussion visit completely silent: do not exit, do not abort an
+            // in-flight board, do not spawn/poll Probe, and never submit Read.
+            if let Some(current) = self.access {
+                let scope = reader::Scope {
+                    visit: identity.visit,
+                    language: identity.language,
+                    authorization_epoch: self.authorization_epoch,
+                };
+                let clear_probe = self.probe.fresh(Clock::now()).is_some_and(DiscussionLocalSession::is_clear);
+                let page = if let Some(board) = self.board.as_mut().filter(|b| b.delivered)
+                    && five_clear(access) && identity.visit.online && state.online() && clear_probe
+                {
+                    access.remote_lock = LocalGate::Clear;
+                    let ticket = board.ticket;
+                    match board.visit.poll(state, ticket.attempt(), ticket.read(), access) {
+                        BoardStatus::Ready(receipt) => Some(receipt),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let _ = self.view.draw(rows, style, FrameInput {
+                    scope, access: current, foreground: true, neutral: false, back: false, scroll,
+                }, page);
+                let thread_replies = match page {
+                    Some(client::hub::big_picture_topics::Page::Thread(thread)) => Some(thread.replies.len()),
+                    _ => None,
+                };
+                self.record_post_anchors(scope, thread_replies, rows.focus);
+            }
+            return None;
         }
         access.remote_lock = if five_clear(access) && identity.visit.online {
             self.probe.poll(Clock::now(), rt, &ctx)
@@ -323,19 +389,30 @@ impl Host {
         let scope = reader::Scope { visit: identity.visit, language: identity.language,
             authorization_epoch: self.authorization_epoch };
         let mut landing = self.view.observe_from(Some(scope), current, opener, self.notice.map(|notice| notice.topic))
-            .map(Navigation::Position);
+            .map(|pos| {
+                self.view_revision = self.view_revision.saturating_add(1);
+                Navigation::Position(pos)
+            });
         if let Some(resume) = self.resume {
             if !resume.matches(identity) || !matches!(current, Access::Ready | Access::Checking) {
                 self.resume = None;
             } else if current == Access::Ready {
                 self.resume = None;
-                landing = self.view.restore_history(resume.history).map(Navigation::Position).or(landing);
+                landing = self.view.restore_history(resume.history).map(|pos| {
+                    self.view_revision = self.view_revision.saturating_add(1);
+                    Navigation::Position(pos)
+                }).or(landing);
             }
         }
         // B is already a scoped fresh native edge. No network call; it
         // wins even when the ordinary body gate suppresses this return pass.
         if back {
-            return self.view.back().and_then(|intent| self.navigate(intent)).or(landing);
+            return self.view.back().and_then(|intent| {
+                if matches!(intent, Intent::Restore(_)) {
+                    self.view_revision = self.view_revision.saturating_add(1);
+                }
+                self.navigate(intent)
+            }).or(landing);
         }
 
         let mut drop_board = false;
@@ -345,7 +422,10 @@ impl Host {
             match board.visit.poll(state, ticket.attempt(), ticket.read(), access) {
                 BoardStatus::Ready(receipt) => {
                     if !board.delivered {
-                        landing = self.view.complete(ticket, Ok(receipt)).map(Navigation::Position).or(landing);
+                        landing = self.view.complete(ticket, Ok(receipt)).map(|pos| {
+                            self.view_revision = self.view_revision.saturating_add(1);
+                            Navigation::Position(pos)
+                        }).or(landing);
                         board.delivered = true;
                     }
                     page = Some(receipt);
@@ -354,11 +434,17 @@ impl Host {
                 BoardStatus::Failed(reason) => {
                     let issue = problem(reason);
                     landing = if board.delivered { self.view.discard_page(issue) }
-                        else { self.view.complete(ticket, Err(issue)) }.map(Navigation::Position).or(landing);
+                        else { self.view.complete(ticket, Err(issue)) }.map(|pos| {
+                            self.view_revision = self.view_revision.saturating_add(1);
+                            Navigation::Position(pos)
+                        }).or(landing);
                     drop_board = true;
                 }
                 BoardStatus::NotRequested => {
-                    landing = self.view.complete(ticket, Err(Problem::Rejected)).map(Navigation::Position).or(landing);
+                    landing = self.view.complete(ticket, Err(Problem::Rejected)).map(|pos| {
+                        self.view_revision = self.view_revision.saturating_add(1);
+                        Navigation::Position(pos)
+                    }).or(landing);
                     drop_board = true;
                 }
             }
@@ -366,6 +452,14 @@ impl Host {
         let intent = self.view.draw(rows, style, FrameInput {
             scope, access: current, foreground, neutral, back: false, scroll
         }, page);
+        if matches!(intent, Some(Intent::Read { .. } | Intent::Restore(_))) {
+            self.view_revision = self.view_revision.saturating_add(1);
+        }
+        let thread_replies = match page {
+            Some(client::hub::big_picture_topics::Page::Thread(thread)) => Some(thread.replies.len()),
+            _ => None,
+        };
+        self.record_post_anchors(scope, thread_replies, rows.focus);
         if drop_board { self.board = None; }
         match intent {
             Some(Intent::Read{ticket, landing: pos}) => {
@@ -382,7 +476,10 @@ impl Host {
                     }
                 }
                 if self.board.is_none() {
-                    return self.view.complete(ticket, Err(Problem::Rejected)).map(Navigation::Position).or(landing);
+                    return self.view.complete(ticket, Err(Problem::Rejected)).map(|pos| {
+                        self.view_revision = self.view_revision.saturating_add(1);
+                        Navigation::Position(pos)
+                    }).or(landing);
                 }
                 ctx.request_repaint();
                 Some(Navigation::Position(pos))
@@ -519,5 +616,274 @@ mod tests {
         assert_eq!(elapsed.elapsed(then),Some(Duration::from_secs(4)));
         let rollback=Clock{mono:elapsed.mono,wall:then.wall-Duration::from_secs(1)};
         assert!(rollback.elapsed(then).is_none());
+    }
+
+    #[test]
+    fn w53_qam_discussion_host_survives_egui_sizing_and_discard_pass() {
+        use super::super::super::{Focus, Place, clipped_child};
+        use crate::bigpicture::focus::Dir;
+        use client::{Event, Link, hub::big_picture_topics::{ResponseEvidence, parse_response}};
+        use egui::{Context, Rect, pos2, vec2};
+        use ui::Theme;
+
+        let mut state = State::default();
+        state.apply(&Event::ConnectingScoped { attempt: 8 });
+        state.apply(&Event::LoggedIn { steam_id: 76_561_198_000_074_217, account: "synthetic".into() });
+        state.apply(&Event::LaunchEpoch { owner: 76_561_198_000_074_217, epoch: 3 });
+        state.apply(&Event::Link(Link::Online));
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = Client::from_sender(cmd_tx);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let theme = Theme::daylight();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 900.0));
+        let clip = Rect::from_min_size(pos2(40.0, 40.0), vec2(360.0, 700.0));
+        let visit = Visit {
+            owner: Some((state.steam_id, 3)), transport: 3, drawer: 4,
+            visit: 5, page: 6, viewport: egui::ViewportId::ROOT, online: true,
+        };
+        let identity = Identity {
+            visit, connection: state.connection_attempt_floor, wake: 0, game: None,
+            playing_revision: 0, game_instance: 0, pin_revision: 1,
+            language: Language::from_steam("english").unwrap(),
+        };
+        let clear = LocalAccess {
+            normal_visible_entry: LocalGate::Clear, family: LocalGate::Clear,
+            pin: LocalGate::Clear, oobe: LocalGate::Clear, kiosk: LocalGate::Clear,
+            remote_lock: LocalGate::Clear,
+        };
+        let opener = Position { focus: egui::Id::new("synthetic-opener"), scroll: 18.0, manual: true };
+
+        // 0 = Idle, 1 = Waiting, 2 = Ready
+        for phase in [0u8, 1, 2] {
+            let ctx = Context::default();
+            ui::install_fonts(&ctx);
+            let mut focus = Focus::default();
+            let mut host = Host::default();
+            host.open_scoped(opener, identity.entry());
+            host.identity = Some(identity);
+            host.access = Some(Access::Ready);
+            host.authorization_epoch = 1;
+            let scope = reader::Scope {
+                visit: identity.visit, language: identity.language, authorization_epoch: 1,
+            };
+            let landing = host.view.observe(Some(scope), Access::Ready, opener).unwrap();
+            host.view_revision = 1;
+            focus.current = Some(landing.focus);
+
+            if phase != 0 {
+                // Walk the real Idle -> Load activation path to get a genuine Ticket.
+                let mut ticket = None;
+                for (step, (dir, neutral, press)) in [
+                    (None, true, false),
+                    (Some(Dir::Down), false, false),
+                    (None, true, false),
+                    (None, false, true),
+                ].into_iter().enumerate() {
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        focused: true, screen_rect: Some(screen), ..Default::default()
+                    }, |ui| {
+                        let body = clipped_child(ui, clip, clip);
+                        focus.begin(&body, dir, press);
+                        let mut rows = DrawerRows {
+                            ui: &body, theme: &theme, focus: &mut focus, clip,
+                            span: clip.x_range(), y: clip.top(), s: 1.0, active: true,
+                            place: Place::Page, open_style: true,
+                        };
+                        if let Some(Intent::Read { ticket: issued, .. }) = host.view.draw(
+                            &mut rows, None,
+                            FrameInput { scope, access: Access::Ready, foreground: true, neutral, back: false, scroll: 0.0 },
+                            None,
+                        ) {
+                            ticket = Some(issued);
+                            host.view_revision = host.view_revision.saturating_add(1);
+                        }
+                        focus.end(&[landing.focus], landing.focus);
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    if step == 1 {
+                        assert_ne!(focus.current, Some(landing.focus), "Down should focus Load");
+                    }
+                }
+                let ticket = ticket.expect("real Load gesture must emit a Ticket");
+                let board_visit = GroupBoardVisit::new(&state, ticket.attempt(), clear).unwrap();
+                if phase == 2 {
+                    let html = format!(
+                        r#"<div class="forum_breadcrumbs"><a href="{ROOT_URL}">Board</a></div>
+                        <div class="forum_paging_summary"><span id="p_pagestart">1</span><span id="p_pageend">1</span><span id="p_pagetotal">1</span></div>
+                        <div class="forum_topics"><div class="forum_topic" data-gidforumtopic="42"><a class="forum_topic_overlay" href="{ROOT_URL}42/"></a>
+                        <div class="forum_topic_name">Synthetic topic</div><div class="forum_topic_op">Author</div>
+                        <div class="forum_topic_reply_count">0</div></div></div>"#
+                    );
+                    let page = parse_response(
+                        ticket.read(),
+                        ResponseEvidence { status: 200, final_url: &ticket.read().url(), redirected: false },
+                        &html,
+                    ).unwrap();
+                    assert!(host.view.complete(ticket, Ok(&page)).is_some());
+                    host.view_revision = host.view_revision.saturating_add(1);
+                }
+                host.board = Some(Active { ticket, visit: board_visit, delivered: phase == 2 });
+            }
+
+            // 1. Trigger ctx.request_discard -> exercises pass 0 (will_discard) and pass 1.
+            let mut passes = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                let pass = ui.ctx().current_pass_index();
+                passes.push(pass);
+                if pass == 0 {
+                    ui.ctx().request_discard("synthetic dpi/font reflow");
+                }
+                let body = clipped_child(ui, clip, clip);
+                focus.begin(&body, None, true);
+                let mut rows = DrawerRows {
+                    ui: &body, theme: &theme, focus: &mut focus, clip,
+                    span: clip.x_range(), y: clip.top(), s: 1.0, active: true,
+                    place: Place::Page, open_style: true,
+                };
+                let nav = host.frame(
+                    &mut rows, None, identity, clear, true, false, true, 0.0, &state, &client, &rt,
+                );
+                assert!(nav.is_none(), "phase={phase} pass={pass}: discard/second pass must not exit or submit");
+                assert!(host.is_open(), "phase={phase} pass={pass}: host must remain open");
+                focus.end(&[host.focus()], host.focus());
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            assert_eq!(passes, vec![0, 1], "request_discard must trigger second pass");
+            assert!(host.is_open());
+            assert!(host.probe.flight.is_none() && host.probe.last.is_none(), "no Probe side effects");
+            assert!(cmd_rx.try_recv().is_err(), "discard/second pass must never submit a read");
+            assert_eq!(host.board.is_some(), phase != 0, "in-flight/ready board must remain intact");
+
+            // 2. Explicit egui sizing pass keeps host open and silent too.
+            let mut saw_sizing = false;
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                let sizing = ui.new_child(egui::UiBuilder::new().max_rect(clip).sizing_pass());
+                assert!(sizing.is_sizing_pass());
+                saw_sizing = true;
+                focus.begin(&sizing, None, true);
+                let mut rows = DrawerRows {
+                    ui: &sizing, theme: &theme, focus: &mut focus, clip,
+                    span: clip.x_range(), y: clip.top(), s: 1.0, active: true,
+                    place: Place::Page, open_style: true,
+                };
+                let nav = host.frame(
+                    &mut rows, None, identity, clear, true, false, true, 0.0, &state, &client, &rt,
+                );
+                assert!(nav.is_none(), "phase={phase}: sizing pass must remain silent");
+                assert!(host.is_open(), "phase={phase}: host must survive sizing pass");
+                focus.end(&[host.focus()], host.focus());
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            assert!(saw_sizing && host.is_open());
+            assert!(host.probe.flight.is_none() && host.probe.last.is_none());
+            assert!(cmd_rx.try_recv().is_err());
+            assert_eq!(host.board.is_some(), phase != 0);
+
+            // 3. Genuine !foreground immediately exits and retires board.
+            let mut exit_nav = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                let body = clipped_child(ui, clip, clip);
+                focus.begin(&body, None, false);
+                let mut rows = DrawerRows {
+                    ui: &body, theme: &theme, focus: &mut focus, clip,
+                    span: clip.x_range(), y: clip.top(), s: 1.0, active: true,
+                    place: Place::Page, open_style: true,
+                };
+                exit_nav = host.frame(
+                    &mut rows, None, identity, clear, false, true, false, 0.0, &state, &client, &rt,
+                );
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            assert!(matches!(exit_nav, Some(Navigation::Exit(pos)) if pos == opener));
+            assert!(!host.is_open() && host.board.is_none());
+        }
+
+        // 4. Read-only thread post_anchor IDs are distinguished from actionable buttons.
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        let mut focus = Focus::default();
+        let mut host = Host::default();
+        let topic = TopicId::new(42).unwrap();
+        let thread_read = client::hub::big_picture_topics::Read::thread(topic, 1, identity.language).unwrap();
+        let thread_html = format!(
+            r#"<div class="forum_breadcrumbs"><a href="{ROOT_URL}">Board</a></div>
+            <div class="forum_op" id="forum_op_42"><a class="forum_op_author">Sample author</a>
+            <div class="topic" id="forum_op_topic_42">Synthetic thread</div><div class="content" id="forum_op_content_42">Synthetic body.</div></div>
+            <div class="commentthread_paging"><span id="p_pagestart">1</span><span id="p_pageend">1</span><span id="p_pagetotal">1</span></div>
+            <div class="commentthread_comments" id="sample_posts"><div class="commentthread_comment" id="comment_51">
+            <a class="commentthread_author_link">Second sample</a><div class="commentthread_comment_text" id="comment_content_51">Reply text</div></div></div>"#
+        );
+        let thread_page = parse_response(
+            thread_read,
+            ResponseEvidence { status: 200, final_url: &thread_read.url(), redirected: false },
+            &thread_html,
+        ).unwrap();
+        host.open_scoped(opener, identity.entry());
+        let scope = reader::Scope { visit: identity.visit, language: identity.language, authorization_epoch: 1 };
+        let landing = host.view.observe_from(Some(scope), Access::Ready, opener, Some(topic)).unwrap();
+        host.view_revision = 1;
+        focus.current = Some(landing.focus);
+        let mut ticket = None;
+        for (dir, neutral, press) in [
+            (None, true, false),
+            (Some(Dir::Down), false, false),
+            (None, true, false),
+            (None, false, true),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                let body = clipped_child(ui, clip, clip);
+                focus.begin(&body, dir, press);
+                let mut rows = DrawerRows {
+                    ui: &body, theme: &theme, focus: &mut focus, clip,
+                    span: clip.x_range(), y: clip.top(), s: 1.0, active: true,
+                    place: Place::Page, open_style: true,
+                };
+                if let Some(Intent::Read { ticket: issued, .. }) = host.view.draw(
+                    &mut rows, None,
+                    FrameInput { scope, access: Access::Ready, foreground: true, neutral, back: false, scroll: 0.0 },
+                    None,
+                ) {
+                    ticket = Some(issued);
+                    host.view_revision = host.view_revision.saturating_add(1);
+                }
+                focus.end(&[landing.focus], landing.focus);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+        }
+        let ticket = ticket.expect("thread load ticket");
+        assert!(host.view.complete(ticket, Ok(&thread_page)).is_some());
+        host.view_revision = host.view_revision.saturating_add(1);
+        let mut out = ctx.run_ui(egui::RawInput {
+            focused: true, screen_rect: Some(screen), ..Default::default()
+        }, |ui| {
+            let body = clipped_child(ui, clip, clip);
+            focus.begin(&body, None, false);
+            let mut rows = DrawerRows {
+                ui: &body, theme: &theme, focus: &mut focus, clip,
+                span: clip.x_range(), y: clip.top(), s: 1.0, active: true,
+                place: Place::Page, open_style: true,
+            };
+            let _ = host.view.draw(
+                &mut rows, None,
+                FrameInput { scope, access: Access::Ready, foreground: true, neutral: true, back: false, scroll: 0.0 },
+                Some(&thread_page),
+            );
+            host.record_post_anchors(scope, Some(1), rows.focus);
+            focus.end(&[host.focus()], host.focus());
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        let op_anchor = Host::post_anchor_id(scope, host.view_revision, 0);
+        let reply_anchor = Host::post_anchor_id(scope, host.view_revision, 1);
+        assert!(host.is_read_only_focus(op_anchor));
+        assert!(host.is_read_only_focus(reply_anchor));
+        assert!(!host.is_read_only_focus(host.focus()));
     }
 }

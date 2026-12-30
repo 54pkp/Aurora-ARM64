@@ -6102,7 +6102,7 @@ fn accessibility_rows_with_view(bp: &mut BigPicture, instant_menus: bool, steam_
     let _ = bp.settings.ensure_accessibility_loaded();
     let native_appearance = steam_ui && bp.page() == Page::Settings && bp.settings.section == ACCESSIBILITY;
     if steam_ui && bp.settings.section == ACCESSIBILITY && let Some(ctx) = ctx {
-        reader_panel::prepare(bp, ctx);
+        reader_panel::prepare(bp, frame, ctx);
     }
     let appearance = ctx.filter(|_| native_appearance).and_then(|ctx| {
         let visit = AppearanceVisit::capture(bp, ctx)?;

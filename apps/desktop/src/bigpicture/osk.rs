@@ -42,6 +42,13 @@ mod layout_switch_ime_tests;
 
 const OSK_PREFS_CTX_KEY: &str = "aurora_osk_prefs";
 
+/// Read-only status of the live candidate rail. The painter never owns
+/// or modifies the underlying Pinyin buffer or its actions.
+pub(crate) enum CandidateBarStatus<'a> {
+    Banner(&'a str),
+    Editing { spelling: &'a str, limit: Option<&'a str> },
+}
+
 fn startup_osk_prefs() -> OskPreferences {
     #[cfg(test)]
     {
@@ -300,6 +307,10 @@ fn emoji_category_id(category: usize) -> Id {
         EMOJI_SYMBOL_CATEGORY => SteamExtraPage::Symbols.tab_id(),
         _ => Id::unique(("bp-steam-osk-emoji-cat", category)),
     }
+}
+
+fn emoji_layout_key_id() -> Id {
+    Id::unique("bp-osk-emoji-layout")
 }
 
 fn emoji_page_id(next: bool) -> Id {
@@ -6498,13 +6509,8 @@ fn draw_panel(
             let full_band = Rect::from_min_size(pos2(grid_left, y), vec2(grid_w, hit_h));
             // Keep the exact hit band x-edges and derive only its compact ink height.
             let bar_face = g.candidate_face(full_band);
-            let raw = state.pinyin.preedit();
-            let tail = &raw[raw.char_indices().rev().nth(13).map_or(0, |(i, _)| i)..];
-            let mut preedit_label = tail.to_owned();
-            if state.pinyin.at_capacity() {
-                preedit_label.push_str("  ");
-                preedit_label.push_str(t!("Pinyin limit reached"));
-            }
+            let preedit = state.pinyin.preedit().to_owned();
+            let limit = state.pinyin.at_capacity().then(|| t!("Pinyin limit reached"));
             let cands: Vec<&str> = state.pinyin.candidates().iter().copied().take(5).collect();
             let bar_layout=layout_candidate_bar_measured(panel_ui.painter(),bar_face,&cands,
                 state.pinyin.page(),state.pinyin.page_count(),g.scale);
@@ -6558,7 +6564,7 @@ fn draw_panel(
             }
             // Paint only after all caps have registered current geometry and
             // the final-page fallback has selected a live candidate.
-            steam_candidate_paint = Some((bar_layout, preedit_label, cands, g.scale));
+            steam_candidate_paint = Some((bar_layout, preedit, limit, cands, g.scale));
             y += hit_h;
         } else {
         let hit_h = master_h;
@@ -6853,8 +6859,26 @@ fn draw_panel(
             SteamExtraPage::Emoji.entry_id(), bot[0], "ABC", None, None,
             CapStyle::ActiveModifier, KeyOp::SteamPage(SteamExtraPage::Keyboard), None, None,
         );
+        // Keep the calibrated action-row anchors. Share only the wide second
+        // cell: its layout cap is an explicit action, while Y still inserts Space.
+        let mut space = bot[1];
+        if multi_ime {
+            let split = space.left() + space.width() * 0.64;
+            let gap = (2.0 * s).min(space.width() * 0.04);
+            let layout_cap = Rect::from_min_max(space.min, pos2(split, space.bottom()));
+            space.min.x = split + gap;
+            let label = if layout_cap.width() >= 145.0 * s {
+                language.display_name(i18n::language())
+            } else {
+                language.short_label()
+            };
+            push_cap(
+                emoji_layout_key_id(), layout_cap, label, next_lang_hint, None,
+                CapStyle::Modifier, KeyOp::ToggleLang, None, None,
+            );
+        }
         push_cap(
-            Id::unique(("bp-osk-k", 4usize, 2usize)), bot[1], t!("Space"), None, Some("Y"),
+            Id::unique(("bp-osk-k", 4usize, 2usize)), space, t!("Space"), None, Some("Y"),
             CapStyle::Char, KeyOp::Action(OverlayAction::Char(' ')), None, None,
         );
         push_cap(
@@ -7262,7 +7286,7 @@ fn draw_panel(
         state.focus.current = Some(target);
         state.focus.by_pointer = false;
     }
-    if let Some((layout, preedit, words, scale)) = steam_candidate_paint {
+    if let Some((layout, preedit, limit, words, scale)) = steam_candidate_paint {
         let focused = state.focus.current.filter(|&id| state.focus.exists(id));
         let focus = focused.and_then(|id| {
             if id == candidate(1) {
@@ -7273,10 +7297,20 @@ fn draw_panel(
                 (0..words.len()).find(|&i| id == candidate(i + 2)).map(CandidateBarFocus::Word)
             }
         });
-        paint_candidate_bar(
-            panel_ui.painter(), &layout, &preedit, &words, 0, focus,
+        let status = if preedit.is_empty() {
+            CandidateBarStatus::Banner("")
+        } else {
+            CandidateBarStatus::Editing { spelling: &preedit, limit }
+        };
+        if let Some((bounds, notice)) = paint_candidate_bar(
+            panel_ui.painter(), &layout, status, &words, 0, focus,
             state.pinyin.page(), state.pinyin.page_count(), scale,
-        );
+        ) {
+            // Read-only explanation for the compact warning badge; no key or
+            // focus target is inserted into the existing candidate rail.
+            panel_ui.interact(bounds, Id::unique("bp-osk-pinyin-limit"), egui::Sense::hover())
+                .on_hover_text(notice);
+        }
     }
 
     // Do not retain or dispatch a pointer/controller/trackpad event from an
@@ -14024,6 +14058,11 @@ mod tests {
         assert!(frame(&mut state, 1.3, OskInput::default()).is_empty());
         assert!(state.focus.exists(emoji_category_id(0)));
         assert_eq!(state.focus.current, Some(emoji_category_id(0)));
+        assert!(state.focus.exists(emoji_layout_key_id()), "the live rail has an explicit layout cap");
+        let layout = state.current_language();
+        assert_eq!(frame(&mut state, 1.35, OskInput { y: true, ..Default::default() }),
+            [OverlayAction::Char(' ')], "Y is still a direct Space shortcut");
+        assert_eq!(state.current_language(), layout);
         assert!(frame(&mut state, 1.4, OskInput { back: true, ..Default::default() }).is_empty());
         assert_eq!(state.steam_extra_page, SteamExtraPage::Keyboard);
         assert!(frame(&mut state, 1.5, OskInput::default()).is_empty());
