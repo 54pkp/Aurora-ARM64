@@ -1,0 +1,699 @@
+//! Native, read-only QAM group reader. This surface owns only ephemeral
+//! presentation and typed intents. It never calls a client, opens a URL,
+//! uses a clipboard, captures content, posts, or persists an author/body.
+use super::Visit;
+use super::super::{DrawerRows, SectionState, Gap12, qam, qam_full_text_layout, paint};
+use client::hub::big_picture_topics::{Language, TopicId, Read, Page, TopicPage, ThreadPage, Failure};
+use egui::{Color32, Id, Rect, pos2, vec2};
+use i18n::t;
+use ui::widgets as w;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(in crate::bigpicture::quick_access) struct Scope {
+    pub visit: Visit,
+    pub language: Language,
+    /// Current independently-authorized read generation; never invent from
+    /// the view. Ready is a presentation status, not a transport capability.
+    pub authorization_epoch: u64,
+}
+impl Scope {
+    fn visible(self) -> bool {
+        self.visit.drawer != 0 && self.visit.visit != 0 && self.visit.page != 0
+    }
+    fn eligible(self) -> bool {
+        self.visible() && self.visit.online && self.visit.transport != 0 && self.authorization_epoch != 0
+            && self.visit.owner.is_some_and(|(owner, login)| owner != 0 && login != 0)
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(in crate::bigpicture::quick_access) enum Access { Ready, Checking, Offline, SignIn, Restricted, Unavailable }
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(in crate::bigpicture::quick_access) struct Ticket {
+    scope: Scope,
+    attempt: u64,
+    read: Read,
+}
+impl Ticket {
+    pub fn scope(self) -> Scope { self.scope }
+    pub fn attempt(self) -> u64 { self.attempt }
+    pub fn read(self) -> Read { self.read }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(in crate::bigpicture::quick_access) enum Problem { Parsed(Failure), Denied, Offline, Rejected, TimedOut }
+impl Problem {
+    fn retryable(self) -> bool {
+        !matches!(self, Self::Denied | Self::Offline | Self::Parsed(Failure::LoginRequired | Failure::Blocked | Failure::WrongDestination | Failure::Redirected))
+    }
+    fn revoke(self) -> bool { !self.retryable() }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Denied | Self::Parsed(Failure::Blocked) => t!("Discussion access restricted"),
+            Self::Offline => t!("You're offline"),
+            Self::Parsed(Failure::LoginRequired) => t!("Sign in"),
+            Self::Parsed(Failure::LimitExceeded) => t!("Discussion page exceeds the supported limit"),
+            Self::Parsed(Failure::WrongBoard | Failure::WrongTopic | Failure::WrongPage | Failure::WrongDestination | Failure::Redirected | Failure::InvalidMarkup) =>
+                t!("Could not verify the discussion page"),
+            Self::Parsed(Failure::Unavailable) | Self::Rejected => t!("Discussion unavailable"),
+            Self::TimedOut => t!("Discussion request timed out"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::bigpicture::quick_access) struct Position {
+    pub focus: Id,
+    pub scroll: f32,
+    /// Keep the exact returned scroll position until a new focus move.
+    pub manual: bool,
+}
+impl Position {
+    fn new(focus: Id, scroll: f32, manual: bool) -> Self {
+        Self { focus, scroll: if scroll.is_finite() { scroll.max(0.0) } else { 0.0 }, manual }
+    }
+    /// Call after the old pass's focus.end, never from inside the renderer.
+    /// Preserve the retired pointer drain instead of replacing its state.
+    pub fn apply(self, state: &mut SectionState) {
+        state.scroll.cancel_drawer_gesture();
+        state.scroll.pos = self.scroll;
+        state.scroll.target = self.scroll;
+        state.focus.current = Some(self.focus);
+        state.focus.by_pointer = false;
+        state.steam_manual_row = self.manual.then_some(self.focus);
+    }
+}
+
+pub(in crate::bigpicture::quick_access) enum Intent {
+    /// A candidate, not a read grant; owner must explicitly validate and submit.
+    Read { ticket: Ticket, landing: Position },
+    /// Pure local navigation, e.g. B from thread to the remembered list.
+    Restore(Position),
+    /// B from list returns to the original Help/Report entry, no network.
+    Exit(Position),
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::bigpicture::quick_access) struct FrameInput {
+    pub scope: Scope,
+    pub access: Access,
+    pub foreground: bool,
+    /// Real host input neutral: no held confirm/back or competing owner input.
+    /// Combined with actual current pointer and native full geometry below.
+    pub neutral: bool,
+    /// Host's current, scoped B edge; priority over all pointer/A actions.
+    pub back: bool,
+    pub scroll: f32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum Action { Load, Retry, Topic(TopicId), Page(Read), Back }
+#[derive(Clone, Copy, PartialEq)]
+struct Painted { action: Action, rect: Rect }
+
+#[derive(Default)]
+struct Presented {
+    last: Option<u64>,
+    revision: u64,
+    armed: Vec<Painted>,
+}
+impl Presented {
+    fn retire(&mut self) { *self = Self::default(); }
+    fn accept(&mut self, frame: u64, revision: u64, visible: bool, neutral: bool,
+        current: &[Painted], activated: Option<Action>) -> Option<Action> {
+        if !visible {
+            self.retire();
+            return None;
+        }
+        if self.revision == revision && self.last == Some(frame) { return None; }
+        if self.revision != revision || self.last.and_then(|last| last.checked_add(1)) != Some(frame) {
+            self.armed.clear();
+        }
+        self.revision = revision;
+        self.last = Some(frame);
+        // Scroll/reflow/clip changes invalidate the exact old presented row.
+        self.armed.retain(|old| current.contains(old));
+        if neutral {
+            // A real separate neutral frame is required for every new input.
+            self.armed = current.to_vec();
+            return None;
+        }
+        let hit = activated.filter(|key| self.armed.iter().any(|old| old.action == *key));
+        if hit.is_some() { self.armed.clear(); }
+        hit
+    }
+}
+
+enum Status { Idle, Waiting(Ticket), Ready(Page), Failed(Problem) }
+#[derive(Clone, Copy, PartialEq)]
+struct Layout { clip: Rect, span_min: f32, span_max: f32, scale: f32 }
+struct Bookmark {
+    page: TopicPage,
+    position: Position,
+    revision: u64,
+    layout: Option<Layout>,
+}
+pub(in crate::bigpicture::quick_access) struct View {
+    scope: Option<Scope>,
+    access: Access,
+    opener: Option<Position>,
+    read: Option<Read>,
+    status: Status,
+    bookmark: Option<Bookmark>,
+    // Monotonic across visits for ABA retirement. No persisted state.
+    attempt: u64,
+    revision: u64,
+    // Monotonic source for unique revisions even after a prior list is restored.
+    ordinal: u64,
+    layout: Option<Layout>,
+    gate: Presented,
+}
+impl Default for View {
+    fn default() -> Self {
+        Self { scope: None, access: Access::Unavailable, opener: None, read: None,
+            status: Status::Idle, bookmark: None, attempt: 0, revision: 0, ordinal: 0, layout: None, gate: Presented::default() }
+    }
+}
+
+impl View {
+    fn bump(&mut self) -> bool {
+        self.gate.retire();
+        let Some(value) = self.ordinal.checked_add(1) else { self.close(); return false; };
+        self.ordinal = value;
+        self.revision = value;
+        true
+    }
+    pub fn close(&mut self) {
+        self.scope = None; self.opener = None; self.read = None;
+        self.status = Status::Idle; self.bookmark = None; self.access = Access::Unavailable; self.layout = None;
+        self.gate.retire();
+    }
+
+    /// Observe current route and access generation before rendering, even
+    /// when owner closes or switches. Never queues a read by opening.
+    pub fn observe(&mut self, scope: Option<Scope>, access: Access, opener: Position) -> Option<Position> {
+        let Some(scope) = scope.filter(|s| s.visible()) else { self.close(); return None; };
+        let access = if access == Access::Ready && !scope.eligible() { Access::Unavailable } else { access };
+        if self.scope == Some(scope) && self.access == access { return None; }
+        let old_opener = if self.scope == Some(scope) { self.opener } else { None };
+        self.close();
+        self.scope = Some(scope); self.access = access; self.opener = Some(old_opener.unwrap_or(opener));
+        self.read = Some(Read::root(scope.language));
+        if !self.bump() { return None; }
+        Some(self.home_position())
+    }
+
+    fn action_id(&self, key: Action) -> Id {
+        let visit = self.scope.map(|s| (s.visit.drawer,s.visit.visit,s.visit.page,s.visit.viewport,s.authorization_epoch));
+        Id::unique(("qam-group-reader-action", visit, self.revision, key))
+    }
+    fn post_id(&self, ordinal: usize) -> Id {
+        let visit = self.scope.map(|s| (s.visit.drawer,s.visit.visit,s.visit.page,s.visit.viewport,s.authorization_epoch));
+        Id::unique(("qam-group-reader-post", visit, self.revision, ordinal))
+    }
+    fn home_position(&self) -> Position { Position::new(self.action_id(Action::Back), 0.0, false) }
+
+    fn begin(&mut self, read: Read) -> Option<Intent> {
+        let scope = self.scope?;
+        if self.access != Access::Ready || !scope.eligible() || scope.language != read.language() { return None; }
+        self.attempt = self.attempt.checked_add(1)?;
+        if !self.bump() { return None; }
+        let ticket = Ticket { scope, attempt: self.attempt, read };
+        self.read = Some(read);
+        self.status = Status::Waiting(ticket);
+        Some(Intent::Read { ticket, landing: self.home_position() })
+    }
+
+    /// Host observes current scope/access before delivering any receipt.
+    /// Receipt is consumed only for this exact outstanding read, attempt,
+    /// visit, owner/login, transport, language and authority generation.
+    /// Returns a local landing for the host after focus.end; no chained read.
+    pub fn complete(&mut self, ticket: Ticket, result: Result<Page, Problem>) -> Option<Position> {
+        if self.scope != Some(ticket.scope) || self.access != Access::Ready
+            || !ticket.scope.eligible() || !matches!(&self.status, Status::Waiting(expected) if *expected == ticket) {
+            return None;
+        }
+        let result = result.and_then(|p| if valid_page(ticket.read, &p) { Ok(p) } else { Err(Problem::Parsed(Failure::WrongPage)) });
+        self.status = match result {
+            Ok(p) => Status::Ready(p),
+            Err(e) => {
+                if e.revoke() { self.bookmark = None; }
+                Status::Failed(e)
+            }
+        };
+        if !self.bump() { return None; }
+        Some(self.home_position())
+    }
+
+    fn back(&mut self) -> Option<Intent> {
+        if self.read.is_some_and(|r| r.topic().is_some()) && let Some(bookmark) = self.bookmark.take() {
+            self.read = Some(bookmark.page.read);
+            self.status = Status::Ready(Page::Topics(bookmark.page));
+            self.revision = bookmark.revision;
+            self.gate.retire();
+            let mut position = bookmark.position;
+            // Preserve exact scroll for identical layout. On real zoom or
+            // viewport reflow keep the old scroll as the starting point but
+            // let the existing scroller reveal the exact restored focus row.
+            position.manual &= bookmark.layout == self.layout;
+            return Some(Intent::Restore(position));
+        }
+        let origin = self.opener?;
+        self.close();
+        Some(Intent::Exit(origin))
+    }
+
+    fn accept(&mut self, key: Action, scroll: f32) -> Option<Intent> {
+        if key == Action::Back { return self.back(); }
+        if self.access != Access::Ready || !self.scope.is_some_and(Scope::eligible) { return None; }
+        let current = self.read?;
+        match key {
+            Action::Load if matches!(&self.status, Status::Idle) => self.begin(current),
+            Action::Retry if matches!(&self.status, Status::Failed(p) if p.retryable()) => self.begin(current),
+            Action::Topic(id) => {
+                let Status::Ready(Page::Topics(page)) = &self.status else { return None; };
+                if !page.rows.iter().any(|row| row.id == id) { return None; }
+                let next = Read::thread(id, 1, current.language())?;
+                let bookmark = Bookmark { page: page.clone(), position: Position::new(self.action_id(key), scroll, true), revision: self.revision, layout: self.layout };
+                let intent = self.begin(next)?;
+                self.bookmark = Some(bookmark);
+                Some(intent)
+            }
+            Action::Page(target) => {
+                let (next, prev) = match &self.status {
+                    Status::Ready(Page::Topics(page)) => (page.next, previous(page.read)),
+                    Status::Ready(Page::Thread(page)) => (page.next, previous(page.read)),
+                    _ => return None,
+                };
+                if Some(target) != next && Some(target) != prev { return None; }
+                self.begin(target)
+            }
+            _ => None,
+        }
+    }
+
+    /// Host uses its existing transparent DrawerRows scroll body and passes
+    /// the actual current scope/neutral/B witness. No navigation on paint.
+    pub fn draw(&mut self, rows: &mut DrawerRows<'_>, style: Option<Gap12>, input: FrameInput) -> Option<Intent> {
+        let access = if input.access == Access::Ready && !input.scope.eligible() { Access::Unavailable } else { input.access };
+        if self.scope != Some(input.scope) || self.access != access {
+            // Never even paint the previous visit on a different surface.
+            self.close();
+            return None;
+        }
+        let ctx = rows.ui.ctx();
+        let active = rows.active && input.foreground && ctx.viewport_id() == input.scope.visit.viewport
+            && rows.ui.is_enabled() && rows.ui.is_visible() && !rows.ui.is_sizing_pass()
+            && !ctx.will_discard() && ctx.current_pass_index() == 0
+            && rows.ui.input(|i| i.raw.focused && i.viewport().focused != Some(false)
+                && i.viewport().minimized != Some(true));
+        if !input.foreground || ctx.viewport_id() != input.scope.visit.viewport {
+            self.gate.retire();
+            return None;
+        }
+        self.layout = Some(Layout { clip: rows.clip.intersect(rows.ui.clip_rect()),
+            span_min: rows.span.min, span_max: rows.span.max, scale: rows.s });
+        if active && input.back { self.gate.retire(); return self.back(); }
+        let frame = ctx.cumulative_frame_nr();
+        let neutral = input.neutral && rows.ui.input(|i| !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released());
+        let before = rows.active;
+        rows.active = active;
+        let (painted, activated) = draw_body(self,rows,style);
+        rows.active = before;
+        let key = self.gate.accept(frame,self.revision,active,neutral,&painted,activated)?;
+        self.accept(key,input.scroll)
+    }
+}
+
+fn previous(read: Read) -> Option<Read> {
+    let p = read.page().checked_sub(1)?;
+    match read.topic() {
+        Some(id) => Read::thread(id,p,read.language()),
+        None => Read::list(p,read.language()),
+    }
+}
+fn next_read(read: Read) -> Option<Read> {
+    let p = read.page().checked_add(1)?;
+    match read.topic() {
+        Some(id) => Read::thread(id,p,read.language()),
+        None => Read::list(p,read.language()),
+    }
+}
+fn valid_page(read: Read, page: &Page) -> bool {
+    let (actual,total,len,next,more) = match page {
+        Page::Topics(p) if read.topic().is_none() => {
+            let unique = p.rows.iter().map(|r|r.id).collect::<std::collections::HashSet<_>>();
+            if unique.len()!=p.rows.len() { return false; }
+            (p.read,p.total,p.rows.len(),p.next,p.has_more)
+        }
+        Page::Thread(p) if read.topic().is_some() => (p.read,p.total_replies,p.replies.len(),p.next,p.has_more),
+        _ => return false,
+    };
+    if actual != read || total > 1_000_000 { return false; }
+    let offset=(read.page()-1)*15;
+    if total == 0 { return offset==0 && len==0 && !more && next.is_none(); }
+    if offset>=total { return false; }
+    let expected=(total-offset).min(15);
+    let has_more=offset+expected<total;
+    len==expected as usize && more==has_more && next==(if has_more {next_read(read)} else {None})
+}
+
+// Native measured rows, using the same focused card and pointer witness as
+// the rest of QAM Help. User-written content is inert galley text, never
+// passed into hyperlink/preview/QA-control metadata or a click label.
+fn paragraph(rows: &mut DrawerRows<'_>, text: &str, title: bool) {
+    let width = rows.span.span();
+    if !width.is_finite() || width <= 0.0 || !rows.s.is_finite() || rows.s <= 0.0 { return; }
+    let pad = (8.0*rows.s).min(width*0.15);
+    let font = if title { w::font_semibold(19.0*rows.s) } else { w::font(16.0*rows.s) };
+    let color = if title { rows.theme.text } else { rows.theme.text_dim };
+    let p = rows.ui.painter().clone();
+    let galley = qam_full_text_layout(&p,text,font,color,(width-2.0*pad).max(1.0));
+    let rect = Rect::from_min_size(pos2(rows.span.min,rows.y),vec2(width,galley.size().y+2.0*pad));
+    let clipped=rows.clip.intersect(rows.ui.clip_rect()).intersect(rect);
+    if clipped.is_positive() {
+        p.with_clip_rect(clipped).galley(rect.min+vec2(pad,pad)-galley.rect.min.to_vec2(),galley,color);
+    }
+    rows.y=rect.bottom()+4.0*rows.s;
+}
+fn topic_card(rows: &mut DrawerRows<'_>, topic: &client::hub::big_picture_topics::TopicRow) {
+    let width=rows.span.span();
+    if !width.is_finite() || width<=0.0 || !rows.s.is_finite() || rows.s<=0.0 { return; }
+    let pad=(10.0*rows.s).min(width*0.15);
+    let p=rows.ui.painter().clone();
+    let size=(width-2.0*pad).max(1.0);
+    let title=qam_full_text_layout(&p,topic.title.as_str(),w::font_semibold(18.0*rows.s),rows.theme.text,size);
+    let mut meta=format!("{} · {} {}",topic.author.as_str(),t!("Replies"),topic.replies);
+    if topic.pinned { meta.push_str(" · ");meta.push_str(t!("Pinned")); }
+    if topic.locked { meta.push_str(" · ");meta.push_str(t!("Discussion locked")); }
+    let secondary=qam_full_text_layout(&p,&meta,w::font(15.0*rows.s),rows.theme.text_faint,size);
+    let gap=5.0*rows.s;
+    let rect=Rect::from_min_size(pos2(rows.span.min,rows.y),vec2(width,title.size().y+secondary.size().y+2.0*pad+gap));
+    let clip=rows.clip.intersect(rows.ui.clip_rect()).intersect(rect);
+    if clip.is_positive() {
+        let p=p.with_clip_rect(clip);
+        p.rect_filled(rect,paint::radius(8.0*rows.s),Color32::from_white_alpha(9));
+        let at=rect.min+vec2(pad,pad);
+        let secondary_at=at+vec2(0.0,title.size().y+gap);
+        p.galley(at-title.rect.min.to_vec2(),title,rows.theme.text);
+        p.galley(secondary_at-secondary.rect.min.to_vec2(),secondary,rows.theme.text_faint);
+    }
+    rows.y=rect.bottom()+3.0*rows.s;
+}
+
+/// Reading anchor: controller/touch can focus the post header to reveal a
+/// particular post. Activating it is intentionally a no-op; only footer/
+/// navigation buttons have an Intent consumer.
+fn post_anchor(rows: &mut DrawerRows<'_>, id: Id, label: &str) {
+    let width=rows.span.span();
+    if !width.is_finite() || width<=0.0 || !rows.s.is_finite() || rows.s<=0.0 { return; }
+    let pad=(7.0*rows.s).min(width*0.2);
+    let p=rows.ui.painter().clone();
+    let galley=qam_full_text_layout(&p,label,w::font_semibold(16.0*rows.s),rows.theme.text,(width-2.0*pad).max(1.0));
+    let height=(galley.size().y+2.0*pad).max(paint::MIN_HIT_TARGET_PX);
+    let rect=Rect::from_min_size(pos2(rows.span.min,rows.y),vec2(width,height));
+    let clip=rows.clip.intersect(rows.ui.clip_rect());
+    let visible=rect.intersect(clip);
+    let hit=rows.focus.item(rows.ui,id,rect,if rows.active && clip.contains_rect(rect) {clip} else {Rect::NOTHING},rows.place);
+    if visible.is_positive() {
+        let p=p.with_clip_rect(visible);
+        p.rect_filled(rect,paint::radius(7.0*rows.s),Color32::from_white_alpha(9));
+        p.galley(rect.min+vec2(pad,pad)-galley.rect.min.to_vec2(),galley,rows.theme.text);
+        if hit.focused { rows.focus.ring_around_clipped(rect,7.0*rows.s,clip); }
+    }
+    rows.y=rect.bottom()+4.0*rows.s;
+}
+fn action(rows: &mut DrawerRows<'_>, style: Option<Gap12>, id: Id, key: Action, label: &str, enabled: bool) -> (Option<Painted>, bool) {
+    if !rows.s.is_finite() || rows.s<=0.0 || !rows.span.span().is_finite() || rows.span.span()<=0.0 { return (None,false); }
+    let (height,gap,font,pad_x,pad_y)=if let Some(style)=style {
+        (style.px(60.0).max(paint::MIN_HIT_TARGET_PX),style.px(18.0),style.px(24.0),style.px(10.0),style.px(7.0))
+    } else { (paint::row_height(40.0,rows.s),12.0*rows.s,16.0*rows.s,10.0*rows.s,5.0*rows.s) };
+    let y=rows.y;
+    let (accepted,full)=qam::help::draw_action(rows,id,label,enabled,qam::help::ActionStyle{
+        min_height:height,gap,font,pad_x,pad_y,radius:2.0*rows.s,emphasize_focus:false,
+    });
+    // The production helper lays out the real row then appends this exact gap.
+    let rect=Rect::from_min_max(pos2(rows.span.min,y),pos2(rows.span.max,rows.y-gap));
+    let witness=(rows.active && enabled && full && rect.is_finite() && rect.is_positive()
+        && rows.clip.intersect(rows.ui.clip_rect()).contains_rect(rect)).then_some(Painted{action:key,rect});
+    (witness,accepted && witness.is_some())
+}
+
+fn draw_body(view:&View, rows:&mut DrawerRows<'_>, style:Option<Gap12>)->(Vec<Painted>,Option<Action>) {
+    let mut painted=Vec::new();
+    let mut hits=Vec::new();
+    let mut button=|rows:&mut DrawerRows<'_>,key:Action,label:&str,enabled:bool|{
+        let (p,hit)=action(rows,style,view.action_id(key),key,label,enabled);
+        if let Some(p)=p {painted.push(p);}
+        if hit {hits.push(key);}
+    };
+    paragraph(rows,t!("Big Picture discussions"),true);
+    paragraph(rows,t!("Read-only"),false);
+    button(rows,Action::Back,t!("Back"),true);
+    if view.access!=Access::Ready {
+        paragraph(rows,match view.access {
+            Access::Ready=>unreachable!(),
+            Access::Checking=>t!("Checking discussion access"),
+            Access::Offline=>t!("You're offline"),
+            Access::SignIn=>t!("Sign in"),
+            Access::Restricted=>t!("Discussion access restricted"),
+            Access::Unavailable=>t!("Discussion unavailable"),
+        },false);
+    } else {
+        match &view.status {
+            Status::Idle=>button(rows,Action::Load,t!("Open discussions"),true),
+            Status::Waiting(_)=>paragraph(rows,t!("Waiting for discussion response"),false),
+            Status::Failed(problem)=>{
+                paragraph(rows,problem.label(),false);
+                if problem.retryable() {button(rows,Action::Retry,t!("Try again"),true);}
+            }
+            Status::Ready(Page::Topics(page))=>{
+                paragraph(rows,&format!("{} {}",t!("Page"),page.read.page()),false);
+                if page.rows.is_empty() {paragraph(rows,t!("No discussions"),false);}
+                for row in &page.rows {
+                    topic_card(rows,row);
+                    // Separate real action with a bounded label; title remains
+                    // complete, even if a multilingual title needs scrolling.
+                    button(rows,Action::Topic(row.id),t!("Open discussion"),true);
+                }
+                if let Some(prev)=previous(page.read) {button(rows,Action::Page(prev),t!("Previous"),true);}
+                if let Some(next)=page.next {button(rows,Action::Page(next),t!("Next"),true);}
+                else if page.has_more {paragraph(rows,t!("Discussion page limit reached"),false);}
+            }
+            Status::Ready(Page::Thread(page))=>{
+                paragraph(rows,page.title.as_str(),true);
+                paragraph(rows,&format!("{} {}",t!("Page"),page.read.page()),false);
+                post_anchor(rows,view.post_id(0),t!("Original post"));
+                paragraph(rows,page.original.author.as_str(),true);
+                paragraph(rows,page.original.text.as_str(),false);
+                if page.replies.is_empty() {paragraph(rows,t!("No replies"),false);}
+                for (i,post) in page.replies.iter().enumerate() {
+                    let number=(page.read.page()-1)*15+i as u32+1;
+                    post_anchor(rows,view.post_id(i+1),&format!("{} {number}",t!("Reply")));
+                    paragraph(rows,post.author.as_str(),true);
+                    paragraph(rows,post.text.as_str(),false);
+                }
+                if let Some(prev)=previous(page.read) {button(rows,Action::Page(prev),t!("Previous"),true);}
+                if let Some(next)=page.next {button(rows,Action::Page(next),t!("Next"),true);}
+                else if page.has_more {paragraph(rows,t!("Discussion page limit reached"),false);}
+            }
+        }
+    }
+    let hit=if hits.contains(&Action::Back) {Some(Action::Back)}
+        else if hits.len()==1 {hits.first().copied()} else {None};
+    (painted,hit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::super::{Focus, Place, clipped_child};
+    use client::hub::big_picture_topics::{ROOT_URL, ResponseEvidence, parse_response};
+    use egui::{Context, Event, Modifiers, PointerButton, Rangef, RawInput};
+    use ui::Theme;
+
+    fn scope(generation:u64) -> Scope {
+        Scope{visit:Visit{owner:Some((1,2)),transport:3,drawer:4,visit:5,page:6,viewport:egui::ViewportId::ROOT,online:true},
+            language:Language::from_steam("english").unwrap(),authorization_epoch:generation}
+    }
+    fn origin()->Position { Position::new(Id::unique("test-qam-report-opener"),67.0,true) }
+    fn load(view:&mut View)->Ticket {
+        let Some(Intent::Read{ticket,..})=view.accept(Action::Load,0.0) else {panic!("explicit load");};
+        ticket
+    }
+    fn page(read:Read,title:&str)->Page {
+        let html=format!(r#"<div class="forum_breadcrumbs"><a href="{ROOT_URL}">Board</a></div>
+            <div class="forum_paging_summary"><span id="p_pagestart">1</span><span id="p_pageend">1</span><span id="p_pagetotal">1</span></div>
+            <div class="forum_topics"><div class="forum_topic" data-gidforumtopic="42"><a class="forum_topic_overlay" href="{ROOT_URL}42/"></a>
+            <div class="forum_topic_name">{title}</div><div class="forum_topic_op">Anonymous sample</div>
+            <div class="forum_topic_reply_count">0</div></div></div>"#);
+        parse_response(read,ResponseEvidence{status:200,final_url:&read.url(),redirected:false},&html).unwrap()
+    }
+    fn thread(read:Read)->Page {
+        let html=format!(r#"<div class="forum_breadcrumbs"><a href="{ROOT_URL}">Board</a></div>
+            <div class="forum_op" id="forum_op_42"><a class="forum_op_author">Sample author</a>
+            <div class="topic" id="forum_op_topic_42">Synthetic thread</div><div class="content" id="forum_op_content_42">Synthetic multiline body.</div></div>
+            <div class="commentthread_paging"><span id="p_pagestart">1</span><span id="p_pageend">1</span><span id="p_pagetotal">1</span></div>
+            <div class="commentthread_comments" id="sample_posts"><div class="commentthread_comment" id="comment_51">
+            <a class="commentthread_author_link">Second sample</a><div class="commentthread_comment_text" id="comment_content_51">Reply text</div></div></div>"#);
+        parse_response(read,ResponseEvidence{status:200,final_url:&read.url(),redirected:false},&html).unwrap()
+    }
+
+    #[test]
+    fn w52_qam_group_view_neutral_geometry_and_single_activation_scope_gate() {
+        let mut gate=Presented::default();
+        let rect=Rect::from_min_size(pos2(10.0,20.0),vec2(200.0,45.0));
+        let witness=Painted{action:Action::Load,rect};
+        assert!(gate.accept(1,1,true,false,&[witness],Some(Action::Load)).is_none());
+        assert!(gate.accept(2,1,true,true,&[witness],None).is_none());
+        assert!(gate.accept(2,1,true,false,&[witness],Some(Action::Load)).is_none());
+        assert_eq!(gate.accept(3,1,true,false,&[witness],Some(Action::Load)),Some(Action::Load));
+        assert!(gate.accept(4,1,true,false,&[witness],Some(Action::Load)).is_none());
+        gate.accept(5,1,true,true,&[witness],None);
+        let moved=Painted{rect:rect.translate(vec2(0.0,7.0)),..witness};
+        assert!(gate.accept(6,1,true,false,&[moved],Some(Action::Load)).is_none());
+        gate.accept(7,1,true,true,&[moved],None);
+        assert!(gate.accept(8,2,true,false,&[moved],Some(Action::Load)).is_none());
+        gate.accept(9,2,true,true,&[moved],None);
+        assert!(gate.accept(10,2,false,false,&[moved],Some(Action::Load)).is_none());
+        assert!(gate.accept(11,2,true,false,&[moved],Some(Action::Load)).is_none());
+    }
+
+    #[test]
+    fn w52_qam_group_view_ticket_replacement_and_failure_never_load_automatically() {
+        let mut v=View::default();
+        let one=scope(1);
+        assert!(v.observe(Some(one),Access::Ready,origin()).is_some());
+        assert!(matches!(v.status,Status::Idle));
+        assert!(v.observe(Some(one),Access::Ready,origin()).is_none());
+        let first=load(&mut v);
+        assert!(v.accept(Action::Load,0.0).is_none());
+        assert!(v.complete(first,Err(Problem::TimedOut)).is_some());
+        assert!(matches!(v.status,Status::Failed(Problem::TimedOut)));
+        let Some(Intent::Read{ticket:second,..})=v.accept(Action::Retry,0.0) else {panic!("retry");};
+        assert!(first.attempt()!=second.attempt() && first.read()==second.read());
+        assert!(v.complete(first,Ok(page(first.read(),"Late"))).is_none());
+        assert!(v.observe(Some(scope(2)),Access::Ready,origin()).is_some());
+        assert!(v.complete(second,Ok(page(second.read(),"Old generation"))).is_none());
+        assert!(matches!(v.status,Status::Idle));
+        let third=load(&mut v);
+        assert!(v.complete(third,Err(Problem::Denied)).is_some());
+        assert!(v.accept(Action::Retry,0.0).is_none());
+        v.observe(None,Access::Unavailable,origin());
+        assert!(v.scope.is_none() && v.read.is_none() && v.bookmark.is_none() && matches!(v.status,Status::Idle));
+    }
+
+    #[test]
+    fn w52_qam_group_view_thread_back_restores_exact_list_id_scroll_and_opener() {
+        let mut v=View::default();
+        v.observe(Some(scope(1)),Access::Ready,origin());
+        let r=load(&mut v);
+        v.complete(r,Ok(page(r.read(),"Same title")));
+        assert!(v.accept(Action::Topic(TopicId::new(77).unwrap()),9.0).is_none());
+        let key=Action::Topic(TopicId::new(42).unwrap());
+        let id=v.action_id(key);
+        let Some(Intent::Read{ticket:topic,..})=v.accept(key,138.5) else {panic!("thread read");};
+        assert_eq!(topic.read().topic().unwrap().get(),42);
+        assert!(v.complete(topic,Ok(thread(topic.read()))).is_some());
+        assert!(matches!(v.status,Status::Ready(Page::Thread(_))));
+        let Some(Intent::Restore(pos))=v.back() else {panic!("restore list");};
+        assert!(pos.focus==id && pos.scroll==138.5 && pos.manual);
+        assert_eq!(v.action_id(key),id);
+        assert!(matches!(v.status,Status::Ready(Page::Topics(_))));
+        let Some(Intent::Exit(pos))=v.back() else {panic!("exit");};
+        assert!(pos==origin());
+        assert!(v.scope.is_none() && v.bookmark.is_none());
+        assert!(v.complete(topic,Ok(thread(topic.read()))).is_none());
+    }
+
+    #[test]
+    fn w52_qam_group_view_access_loss_clears_content_and_no_wrong_page_receipt() {
+        let mut v=View::default();
+        let s=scope(1);
+        v.observe(Some(s),Access::Ready,origin());
+        let r=load(&mut v);
+        let wrong=Read::thread(TopicId::new(42).unwrap(),1,s.language).unwrap();
+        assert!(v.complete(r,Ok(thread(wrong))).is_some());
+        assert!(matches!(v.status,Status::Failed(Problem::Parsed(Failure::WrongPage))));
+        let Some(Intent::Read{ticket,..})=v.accept(Action::Retry,0.0) else {panic!("retry");};
+        assert!(v.complete(ticket,Ok(page(ticket.read(),"Current"))).is_some());
+        let mut offline=s;
+        offline.visit.online=false;
+        v.observe(Some(offline),Access::Offline,origin());
+        assert!(matches!(v.status,Status::Idle) && v.bookmark.is_none());
+        assert!(v.accept(Action::Load,0.0).is_none());
+        assert!(v.complete(ticket,Ok(page(ticket.read(),"Old"))).is_none());
+        let bad=Scope{authorization_epoch:0,..s};
+        v.observe(Some(bad),Access::Ready,origin());
+        assert!(v.access==Access::Unavailable && v.accept(Action::Load,0.0).is_none());
+    }
+
+    // Production renderer + actual Focus / egui input; no test-only shortcut
+    // to the action gate. Scope/neutral are the host's synthetic witnesses.
+    #[test]
+    fn w52_qam_group_view_real_native_pad_touch_and_back_at_scales() {
+        for scale in [1.0,1.25,1.42,1.5] {
+            let ctx=Context::default();ui::install_fonts(&ctx);
+            let full=Rect::from_min_size(pos2(0.0,0.0),vec2(540.0,800.0));
+            let mut v=View::default();let s=scope(1);v.observe(Some(s),Access::Ready,origin());
+            let mut focus=Focus::default();let theme=Theme::daylight();
+            let mut frame=|v:&mut View, s:Scope, preferred:Option<Id>, press:bool, back:bool, events:Vec<Event>| {
+                if preferred.is_some(){focus.current=preferred;}
+                let mut nav=None;let mut focused=None;
+                let mut out=ctx.run_ui(RawInput{events,focused:true,screen_rect:Some(full),..Default::default()},|ui|{
+                    let body=clipped_child(ui,full,full);
+                    focus.begin(&body,None,press);
+                    let mut rows=DrawerRows{ui:&body,theme:&theme,focus:&mut focus,clip:full,
+                        span:Rangef::new(35.0,505.0),y:20.0,s:scale,active:true,place:Place::Page,open_style:true};
+                    nav=v.draw(&mut rows,None,FrameInput{scope:s,access:Access::Ready,foreground:true,neutral:!press&&!back,back,scroll:0.0});
+                    focused=rows.focus.focused().map(|(r,_)|r);
+                });
+                assert!(!out.platform_output.commands.iter().any(|c| matches!(c,egui::OutputCommand::CopyText(_))));
+                out.textures_delta.clear();
+                (nav,focused)
+            };
+            let id=v.action_id(Action::Load);
+            assert!(frame(&mut v,s,Some(id),true,false,vec![]).0.is_none());
+            let (_,rect)=frame(&mut v,s,Some(id),false,false,vec![]);
+            let rect=rect.expect("real native load focus");
+            assert!(full.contains_rect(rect));
+            assert!(matches!(frame(&mut v,s,Some(id),true,false,vec![]).0,Some(Intent::Read{..})));
+            assert!(frame(&mut v,s,None,true,false,vec![]).0.is_none());
+            assert!(matches!(frame(&mut v,s,None,true,true,vec![]).0,Some(Intent::Exit(_))));
+            let s2=scope(2);v.observe(Some(s2),Access::Ready,origin());
+            let id2=v.action_id(Action::Load);
+            let _=frame(&mut v,s2,Some(id2),false,false,vec![]);
+            let (_,rect)=frame(&mut v,s2,Some(id2),false,false,vec![]);
+            let at=rect.expect("visible fresh touch row").center();
+            let pointer=|pressed| Event::PointerButton{pos:at,pressed,button:PointerButton::Primary,modifiers:Modifiers::NONE};
+            assert!(frame(&mut v,s2,None,false,false,vec![Event::PointerMoved(at),pointer(true)]).0.is_none());
+            assert!(matches!(frame(&mut v,s2,None,false,false,vec![pointer(false)]).0,Some(Intent::Read{..})));
+        }
+    }
+
+    #[test]
+    fn w52_qam_group_view_long_plain_multilingual_title_wraps_without_fake_action() {
+        let title="多语言 Norsk déjà vu información русский ".repeat(12);
+        for scale in [1.0,1.25,1.42,1.5] {
+            let ctx=Context::default();ui::install_fonts(&ctx);
+            let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(250.0,620.0));let theme=Theme::daylight();
+            let mut v=View::default();let s=scope(1);v.observe(Some(s),Access::Ready,origin());
+            let ticket=load(&mut v);v.complete(ticket,Ok(page(ticket.read(),title.trim())));
+            let mut focus=Focus::default();let mut extent=0.0;
+            let mut out=ctx.run_ui(RawInput{screen_rect:Some(screen),focused:true,..Default::default()},|ui|{
+                let body=clipped_child(ui,screen,screen);
+                focus.begin(&body,None,false);
+                let mut rows=DrawerRows{ui:&body,theme:&theme,focus:&mut focus,clip:screen,span:Rangef::new(12.0,238.0),
+                    y:12.0,s:scale,active:true,place:Place::Page,open_style:true};
+                assert!(v.draw(&mut rows,None,FrameInput{scope:s,access:Access::Ready,foreground:true,neutral:true,back:false,scroll:0.0}).is_none());
+                extent=rows.y;
+            });
+            assert!(extent>100.0);
+            assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
+                if text.galley.job.text==title.trim() && !text.galley.elided)));
+            assert!(!out.platform_output.commands.iter().any(|c|matches!(c,egui::OutputCommand::CopyText(_))));
+            out.textures_delta.clear();
+        }
+    }
+}
