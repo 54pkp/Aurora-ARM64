@@ -6,7 +6,7 @@ use super::{
     plumber::{self, Lease, Result},
 };
 use crate::{
-    bigpicture::{Dir, Press},
+    bigpicture::{Dir, Press, quick_access::chord_bridge::ReplayGuardHold},
     odin_layer::Wake,
 };
 use std::{
@@ -55,17 +55,6 @@ fn observe_capture(capture: &mut Option<CaptureEpoch>, code: u8) {
     }
     if code == plumber::TAKING {
         *capture = Some(CaptureEpoch::new());
-    }
-}
-
-#[derive(Default)]
-struct ManualGuardEdge { seen:bool }
-impl ManualGuardEdge {
-    fn taking(&mut self){self.seen=false;}
-    fn take(&mut self,capture:Option<&CaptureEpoch>)->bool{
-        if self.seen || !capture.is_some_and(CaptureEpoch::is_live){return false;}
-        self.seen=true;
-        true
     }
 }
 
@@ -356,15 +345,16 @@ impl Bridge {
                         let _ = receiver.shutdown(std::net::Shutdown::Write);
                     }
                     let mut capture = None;
-                    // The exact guard capture owns one Manual packet; a
-                    // repeat in this same physical hold cannot become Stop
-                    // after the manager reports the first frame.
-                    let mut manual_edge=ManualGuardEdge::default();
+                    // The exact capture owns one packet for its original
+                    // publication, not for whatever game or mode is active later.
+                    let mut replay_hold = ReplayGuardHold::default();
                     while receiver.read_exact(&mut buf).is_ok() {
                         let code = buf[0];
                         if receipt.as_mut().is_some_and(|r| r.update(code)) {
                             observe_capture(&mut capture, code);
-                            if code==plumber::TAKING{manual_edge.taking();}
+                            if code == plumber::TAKING {
+                                replay_hold.taking(super::super::guard_replay_publication());
+                            }
                             if sending && code == plumber::RELEASED {
                                 // The layer may still be waiting for Hidden/Closed.
                                 wake.request();
@@ -387,10 +377,10 @@ impl Bridge {
                             // Never route a direct OSK without the guard's preceding TAKING.
                             continue;
                         } else if code == Key::SaveClip as u8 {
-                            // Spend the native capture edge even if there is
-                            // no current Manual ticket: a held/pre-approval
-                            // chord may not be promoted after a phase changes.
-                            let queued=super::super::capture_guard_replay_queue_stamp(manual_edge.take(capture.as_ref()));
+                            // Spend even a refused edge. A late report may
+                            // neither borrow a new publication nor replay this hold.
+                            let queued = replay_hold.take(capture.as_ref().is_some_and(CaptureEpoch::is_live))
+                                .and_then(super::super::capture_guard_replay_queue_stamp);
                             Event::Replay(queued, capture.clone())
                         } else if code == Key::Screenshot as u8 {
                             Event::Screenshot(crate::overlay::shot_route::capture_pad_stamp(), capture.clone())
@@ -873,17 +863,21 @@ mod tests {
 
     #[test]
     fn w52_manual_clip_key_one_edge_per_actual_guard_capture_even_before_approval(){
-        let mut edge=ManualGuardEdge::default();
-        let a=CaptureEpoch::new();
-        assert!(!edge.take(None));
-        assert!(edge.take(Some(&a))); // even an unapproved packet spends this hold
-        assert!(!edge.take(Some(&a)));
-        a.revoke();assert!(!edge.take(Some(&a)));
-        edge.taking();
-        assert!(!edge.take(Some(&a)));
-        let b=CaptureEpoch::new();
-        assert!(edge.take(Some(&b)));
-        assert!(!edge.take(Some(&b)));
+        let mut edge = ReplayGuardHold::default();
+        let a = CaptureEpoch::new();
+        assert_eq!(edge.take(false), None);
+        assert_eq!(edge.take(a.is_live()), None); // no publication observed at TAKING
+        edge.taking(Some(1));
+        assert_eq!(edge.take(a.is_live()), Some(1));
+        assert_eq!(edge.take(a.is_live()), None);
+        a.revoke();
+        edge.taking(Some(2));
+        assert_eq!(edge.take(a.is_live()), None);
+        let b = CaptureEpoch::new();
+        assert_eq!(edge.take(b.is_live()), None); // cannot rescue a revoked press
+        edge.taking(Some(3));
+        assert_eq!(edge.take(b.is_live()), Some(3));
+        assert_eq!(edge.take(b.is_live()), None);
     }
 
     #[test]

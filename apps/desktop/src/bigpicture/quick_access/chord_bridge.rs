@@ -81,6 +81,24 @@ pub(crate) enum ChordTrigger {
     SaveClip,
 }
 
+/// A native Guide capture may produce one replay chord, and only for the
+/// publication already visible when TAKING arrived. None is a real observation:
+/// enabling recording while a button is down must not arm that old gesture.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+pub(crate) struct ReplayGuardHold(Option<u64>);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ReplayGuardHold {
+    pub(crate) fn taking(&mut self, publication: Option<u64>) {
+        self.0 = publication;
+    }
+
+    pub(crate) fn take(&mut self, capture_live: bool) -> Option<u64> {
+        self.0.take().filter(|_| capture_live)
+    }
+}
+
 /// A retiring drawer and a logged Guide press belong to the same InputPlumber
 /// stream as its held chords. A new owner must inherit none of these clocks.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]

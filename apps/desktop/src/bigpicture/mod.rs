@@ -6333,6 +6333,15 @@ impl ReplayQueueOwner {
         self.stamp_guard(queued_at,false)
     }
 
+    fn guard_publication(&self) -> Option<u64> {
+        self.target.as_ref().map(|_| self.generation)
+    }
+
+    fn stamp_guard_hold(&mut self, publication: u64, queued_at: Instant) -> Option<ReplayQueueStamp> {
+        if self.guard_publication() != Some(publication) { return None; }
+        self.stamp_guard(queued_at, true)
+    }
+
     fn stamp_guard(&mut self,queued_at:Instant,manual_capture:bool)->Option<ReplayQueueStamp>{
         let target=self.target.clone()?;
         if self.generation==0 || (matches!(self.intent,ReplayQueueIntent::Manual(_))&&!manual_capture){return None;}
@@ -6386,8 +6395,14 @@ pub(super) fn capture_replay_queue_stamp() -> Option<ReplayQueueStamp> {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub(super) fn capture_guard_replay_queue_stamp(manual_capture:bool)->Option<ReplayQueueStamp>{
-    replay_queue_owner().lock().unwrap_or_else(|e|e.into_inner()).stamp_guard(Instant::now(),manual_capture)
+pub(super) fn guard_replay_publication() -> Option<u64> {
+    replay_queue_owner().lock().unwrap_or_else(|e| e.into_inner()).guard_publication()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn capture_guard_replay_queue_stamp(publication: u64) -> Option<ReplayQueueStamp> {
+    replay_queue_owner().lock().unwrap_or_else(|e| e.into_inner())
+        .stamp_guard_hold(publication, Instant::now())
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6525,6 +6540,66 @@ fn trigger_scoped_replay(app: &mut SteamApp, now: f64, uncovered: bool, queued: 
         };
         if let Err(reason)=result{app.toast(now,t!("Recording"),i18n::tr(reason));}
     }
+}
+
+#[test]
+fn w52_replay_input_chord_binds_original_publication_and_consumes_each_guard_hold() {
+    use quick_access::chord_bridge::ReplayGuardHold;
+    use std::time::Duration;
+
+    let at = Instant::now();
+    let game = ReplayQueueTarget {
+        scope: RecordingScope { account: 1, app_id: 2, session: 3, output: "synthetic".into() },
+        launch_epoch: 4, login_generation: 5, game_instance: 6,
+    };
+    let mut queue = ReplayQueueOwner::default();
+    let mut hold = ReplayGuardHold::default();
+    let press = |q: &mut ReplayQueueOwner, h: &mut ReplayGuardHold, live, t| {
+        h.take(live).and_then(|original| q.stamp_guard_hold(original, t))
+    };
+
+    hold.taking(queue.guard_publication()); // disabled or no observed source at Guide-down
+    queue.publish(Some(game.clone()));
+    assert!(press(&mut queue, &mut hold, true, at).is_none());
+
+    hold.taking(queue.guard_publication());
+    queue.publish(Some(ReplayQueueTarget { game_instance: 7, ..game.clone() }));
+    queue.publish(Some(game.clone())); // a return to identical values is still a new generation
+    assert!(press(&mut queue, &mut hold, true, at).is_none());
+    hold.taking(queue.guard_publication());
+    queue.publish(None); // focus/cover invalidation
+    queue.publish(Some(game.clone()));
+    assert!(press(&mut queue, &mut hold, true, at).is_none());
+
+    hold.taking(queue.guard_publication());
+    let start = ReplayQueueIntent::Manual(manual_clip_key::Phase::Start { segment: 4 });
+    queue.publish_intent(Some(game.clone()), start);
+    assert!(press(&mut queue, &mut hold, true, at).is_none()); // no borrowed explicit arm
+    assert!(queue.stamp(at).is_none()); // unbridged input remains Background-only
+    hold.taking(queue.guard_publication());
+    assert!(press(&mut queue, &mut hold, false, at).is_none()); // disconnect/sleep
+    assert!(press(&mut queue, &mut hold, true, at).is_none());
+
+    hold.taking(queue.guard_publication());
+    let late = at + Duration::from_secs(4); // hold age is not packet age
+    let stamp = press(&mut queue, &mut hold, true, late).unwrap();
+    assert_eq!(stamp.queued_at, late);
+    assert!(queue.admit(&stamp, Some(&game), late));
+    let stop = ReplayQueueIntent::Manual(manual_clip_key::Phase::Stop { segment: 4, attempt: 8 });
+    queue.publish_intent(Some(game.clone()), stop);
+    assert!(press(&mut queue, &mut hold, true, late).is_none()); // repeat cannot stop
+    hold.taking(queue.guard_publication());
+    let next = press(&mut queue, &mut hold, true, late).unwrap();
+    assert_eq!(next.intent, stop);
+    assert!(queue.admit(&next, Some(&game), late));
+
+    queue.publish(Some(game.clone()));
+    hold.taking(queue.guard_publication());
+    let bg = press(&mut queue, &mut hold, true, late).unwrap();
+    assert_eq!(bg.intent, ReplayQueueIntent::Background);
+    assert!(queue.admit(&bg, Some(&game), late));
+    assert!(press(&mut queue, &mut hold, true, late + Duration::from_secs(2)).is_none());
+    assert!(queue.stamp(late).is_some()); // independent background producer remains available
 }
 
 #[test]
