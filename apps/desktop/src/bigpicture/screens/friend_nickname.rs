@@ -37,6 +37,11 @@ pub(in crate::bigpicture) struct Editor {
     final_text: Option<String>,
     final_revision: u64,
     native_preedit: bool,
+    native_retired: bool,
+    native_observed_frame: Option<u64>,
+    // Private pre-batch draft only until Back/next frame. If controller B
+    // and OS commit coincide, cancellation owns that composition layer.
+    native_batch_draft: Option<String>,
     ime_frame: Option<u64>,
     pub(in crate::bigpicture) text: String,
     keyboard: bool,
@@ -47,7 +52,8 @@ pub(in crate::bigpicture) struct Editor {
 impl Editor {
     fn new(scope: Scope, frame: u64, original: Option<String>, opener: Id) -> Self {
         Self { scope, instance:frame, revision:0, text:original.clone().unwrap_or_default(),
-            original, final_text:None, final_revision:0, native_preedit:false, ime_frame:None,
+            original, final_text:None, final_revision:0, native_preedit:false,native_retired:true,
+            native_observed_frame:None,native_batch_draft:None,ime_frame:None,
             keyboard:true,stage:Stage::Edit,opener }
     }
 
@@ -77,20 +83,72 @@ impl Editor {
         (!value.is_empty() && value.len()<=512 && !value.chars().any(char::is_control)).then(||value.to_owned())
     }
 
-    fn observe_ime(&mut self, ui: &Ui) {
-        let frame = ui.ctx().cumulative_frame_nr();
-        ui.input(|input| {
-            if !input.raw.focused { self.native_preedit = false; }
-            for event in &input.events {
-                if let egui::Event::Ime(ime) = event {
-                    self.ime_frame = Some(frame);
-                    match ime {
-                        egui::ImeEvent::Preedit { text, .. } => self.native_preedit = !text.is_empty(),
-                        egui::ImeEvent::DeleteSurrounding { .. } => {}
-                        _ => self.native_preedit = false,
+    fn observe_ime(&mut self, ui: &Ui) { self.route_native_ime(ui.ctx()); }
+
+    /// Before the existing physical editor consumes Text, normalize only the
+    /// current nickname's native IME stream. No preedit text is stored.
+    #[allow(deprecated)]
+    fn route_native_ime(&mut self,ctx:&egui::Context) {
+        use egui::{Event,ImeEvent,Key};
+        let frame=ctx.cumulative_frame_nr();
+        let replay=self.native_observed_frame==Some(frame)||ctx.current_pass_index()!=0||ctx.will_discard();
+        if !replay {
+            self.native_observed_frame=Some(frame);
+            self.native_batch_draft=None;
+        }
+        let focused=super::super::handoff::focused(ctx);
+        ctx.input_mut(|input| {
+            if !focused || !input.raw.focused || !self.keyboard {
+                self.native_preedit=false;
+                self.native_retired=true;
+            }
+            let has_ime=input.events.iter().any(|event|matches!(event,Event::Ime(_)));
+            if !has_ime && !self.native_preedit {return;}
+            let events=std::mem::take(&mut input.events);
+            let fresh=events.iter().any(|event|matches!(event,Event::Ime(ImeEvent::Preedit{text,..}) if !text.is_empty()));
+            let terminal=events.iter().any(|event|matches!(event,
+                Event::Ime(ImeEvent::Commit(_) | ImeEvent::DeleteSurrounding{..})));
+            let replacement=events.iter().any(|event|matches!(event,Event::Ime(ImeEvent::DeleteSurrounding{..})));
+            let editing=self.native_preedit||fresh||terminal;
+            let cancel=editing&&events.iter().any(|event|matches!(event,
+                Event::Key{key:Key::Escape,pressed:true,repeat:false,..}));
+            let live=focused&&input.raw.focused&&self.keyboard&&!replay;
+            let permitted=live&&!cancel&&!replacement&&(!self.native_retired || fresh&&!terminal);
+            if live&&editing&&(!self.native_retired||fresh)&&self.native_batch_draft.is_none() {
+                self.native_batch_draft=Some(self.text.clone());
+            }
+            if has_ime&&!replay {self.ime_frame=Some(frame);}
+            let echo:Vec<bool>=events.iter().map(|event|{
+                let Event::Text(value)=event else{return false;};
+                // Some backends insert key events between Commit and its
+                // Text echo. Same-batch ambiguous repeats are never a
+                // second independent nickname edit.
+                events.iter().any(|e|matches!(e,Event::Ime(ImeEvent::Commit(text)) if text==value))
+            }).collect();
+            for (n,event) in events.into_iter().enumerate(){
+                match event {
+                    Event::Ime(ImeEvent::Preedit{text,..}) if permitted
+                        && (!self.native_retired||(!text.is_empty()&&!terminal))=>{
+                        if !text.is_empty(){self.native_retired=false;}
+                        self.native_preedit=!text.is_empty();
                     }
+                    Event::Ime(ImeEvent::Commit(text))=>{
+                        if permitted&&!self.native_retired&&!text.is_empty(){input.events.push(Event::Text(text));}
+                        if !replay {self.native_preedit=false;self.native_retired=true;}
+                    }
+                    Event::Ime(ImeEvent::Disabled|ImeEvent::DeleteSurrounding{..}) if !replay=>{
+                        self.native_preedit=false;self.native_retired=true;
+                    }
+                    Event::Ime(_)=>{}
+                    Event::Text(_) if echo[n]||editing&&(!permitted||self.native_preedit||cancel||replacement||replay)=>{}
+                    Event::Key{key:Key::Enter|Key::Space|Key::Backspace|Key::Delete|
+                        Key::ArrowLeft|Key::ArrowRight|Key::ArrowUp|Key::ArrowDown,..} if editing=>{}
+                    // Keep Escape for the actual Back owner; it retires exactly
+                    // one layer. Ordinary physical text remains unchanged.
+                    other=>input.events.push(other),
                 }
             }
+            if cancel&&!replay {self.native_retired=true;self.native_preedit=false;}
         });
     }
 
@@ -139,6 +197,7 @@ impl Editor {
 
 fn redirect(bp:&mut BigPicture,id:Id) {
     bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
     bp.focus.redirect_direction(id);
     bp.preferred=Some(id);
 }
@@ -147,13 +206,17 @@ pub(in crate::bigpicture) fn close_keyboard(bp:&mut BigPicture) -> bool {
     let Some(edit)=bp.friend_nickname.as_mut().filter(|e|e.keyboard) else{return false;};
     // Hiding the keyboard while a candidate/preedit is active is not a
     // commit. Keep the editor open so another independent action is needed.
-    if bp.osk.composing() || edit.native_preedit {
+    if bp.osk.composing() || edit.native_preedit || edit.native_batch_draft.is_some() {
         bp.osk.retire_for_physical_text();
-        edit.native_preedit = false;
+        if let Some(before)=edit.native_batch_draft.take(){edit.text=before;}
+        edit.native_preedit=false;
+        edit.native_retired=true;
         edit.revision=edit.revision.wrapping_add(1);
         bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
         return false;
     }
+    edit.native_retired=true;
     edit.keyboard=false;
     edit.sync_final_text();
     edit.revision=edit.revision.wrapping_add(1);
@@ -188,12 +251,19 @@ pub(in crate::bigpicture) fn back(bp:&mut BigPicture) -> bool {
     true
 }
 
+pub(in crate::bigpicture) fn prepare_native_ime(bp:&mut BigPicture,ctx:&egui::Context) {
+    if bp.friend_nickname.as_ref().is_some_and(|edit|edit.keyboard(bp)) {
+        if let Some(edit)=bp.friend_nickname.as_mut(){edit.route_native_ime(ctx);}
+    }
+}
+
 pub(in crate::bigpicture) fn retire(bp:&mut BigPicture, app:&SteamApp, ctx:&egui::Context) {
     if bp.friend_nickname.as_ref().is_some_and(|e|
         scope(bp,app,e.scope.friend.recipient)!=Some(e.scope) || !super::super::handoff::focused(ctx)) {
         if bp.friend_nickname.take().is_some_and(|e|e.keyboard) {bp.osk.reset_focus();}
         bp.osk.field_rect=None;
         bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
     }
 }
 
@@ -225,6 +295,14 @@ fn row(bp:&mut BigPicture, ui:&mut Ui, f:&Frame, edit:&Editor, key:&'static str,
 fn note(ui:&Ui,f:&Frame,y:&mut f32,msg:&str) {
     *y=paint::wrapped(ui.painter(),pos2(f.view.left()+f.pad,*y),msg,w::font(24.0*f.s),
         f.t.text,(f.view.width()-2.0*f.pad).max(1.0),usize::MAX).bottom()+12.0*f.s;
+}
+
+fn nickname_review_layout(p:&egui::Painter,text:&str,font:egui::FontId,color:Color32,width:f32)
+    -> Option<std::sync::Arc<egui::Galley>> {
+    if text.is_empty()||text.len()>512||text.chars().any(char::is_control){return None;}
+    let mut job=egui::text::LayoutJob::simple(text.to_owned(),font,color,width.max(1.0));
+    job.wrap.break_anywhere=true;
+    Some(p.layout_job(job))
 }
 
 fn submit(edit:&mut Editor, bp:&BigPicture, ui:&Ui, f:&Frame, desired: Option<String>) {
@@ -260,7 +338,19 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,mut y:f32,top:f32)
         Stage::Edit => {
             let field=edit.id("field");
             if !edit.keyboard && bp.focus.current.is_none() {bp.preferred=Some(field);}
-            let open_field = row(bp,ui,f,&edit,"field",11,&mut y,t!("Nickname"),&edit.text);
+            // Never route a private nickname through compact_row's generic
+            // value/QA label path. The local draft is painted separately.
+            let open_field = row(bp,ui,f,&edit,"field",11,&mut y,t!("Nickname"),"");
+            if !edit.keyboard && !edit.text.is_empty() {
+                let pos=pos2(f.view.left()+f.pad,y);
+                let width=(f.view.width()-2.0*f.pad).max(1.0);
+                let painter=ui.painter().with_clip_rect(ui.clip_rect().intersect(f.view));
+                if let Some(galley)=nickname_review_layout(&painter,&edit.text,w::font(18.0*f.s),f.t.text,width) {
+                    let h=galley.size().y;
+                    painter.galley(pos,galley,f.t.text);
+                    y+=h+8.0*f.s;
+                }else{note(ui,f,&mut y,t!("Not confirmed"));}
+            }
             if open_field && !edit.keyboard {
                 edit.keyboard=true;
                 edit.revision=edit.revision.wrapping_add(1);
@@ -438,6 +528,73 @@ mod tests {
         assert_eq!(edit.text,final_text.unwrap());
         edit.text=draft.repeat(5);
         assert!(edit.desired().is_none(), "oversize composed text is rejected, not split");
+    }
+
+    #[test]
+    fn w52_m25l_nickname_native_b_fences_late_commit_and_only_fresh_composition() {
+        use egui::{Event,ImeEvent};
+        let (mut bp,opener)=open_fixture();
+        let ctx=egui::Context::default();
+        let pre=|text:&str|Event::Ime(ImeEvent::Preedit{text:text.into(),active_range_chars:None});
+        let commit=|text:&str|Event::Ime(ImeEvent::Commit(text.into()));
+        let text=|s:&str|Event::Text(s.into());
+        let frame=|bp:&mut BigPicture,events:Vec<Event>| {
+            let mut result=ctx.run_ui(egui::RawInput{focused:true,events,..Default::default()},|ui| {
+                prepare_native_ime(bp,ui.ctx());
+                let edit=bp.friend_nickname.as_mut().unwrap();
+                let target=edit.id("field");
+                bp.osk.sync_target(target,&edit.text);
+                super::super::super::osk::edit_launcher_physical_segment(&mut bp.osk,&mut edit.text,ui.ctx(),
+                    true,true,false,None);
+            });
+            result.textures_delta.clear();
+        };
+        let original=bp.friend_nickname.as_ref().unwrap().text.clone();
+        frame(&mut bp,vec![pre("ni")]);
+        assert!(bp.friend_nickname.as_ref().unwrap().native_preedit);
+        bp.back(2.0); // composition only
+        assert!(bp.osk_open());
+        frame(&mut bp,vec![commit("迟到"),text("迟到")]);
+        assert_eq!(bp.friend_nickname.as_ref().unwrap().text,original);
+        frame(&mut bp,vec![pre("xin"),commit("同批旧"),text("同批旧")]);
+        assert_eq!(bp.friend_nickname.as_ref().unwrap().text,original);
+        frame(&mut bp,vec![pre("xin")]);
+        frame(&mut bp,vec![commit("新"),text("新")]);
+        let after=bp.friend_nickname.as_ref().unwrap().text.clone();
+        assert!(after.contains('新') && after.matches('新').count()==1);
+        // Back in this terminal event batch cancels, not saves or exits.
+        bp.back(2.1);
+        assert!(bp.osk_open());
+        assert_eq!(bp.friend_nickname.as_ref().unwrap().text,original);
+        frame(&mut bp,vec![pre("fresh")]);
+        frame(&mut bp,vec![commit("更"),text("更")]);
+        frame(&mut bp,vec![commit("更"),text("更")]); // duplicate has no new preedit
+        assert_eq!(bp.friend_nickname.as_ref().unwrap().text.matches('更').count(),1);
+        bp.back(2.2);
+        assert!(!bp.osk_open());
+        bp.back(2.3);
+        assert!(bp.friend_nickname.is_none());
+        assert_eq!(bp.focus.current,Some(opener));
+        assert_eq!(bp.page(),Page::Friend(13));
+    }
+
+    #[test]
+    fn w52_m25l_nickname_private_review_wraps_full_long_value_at_scale() {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let value="很长中文 e\u{301} 🧪".repeat(16);
+        assert!(value.len()<=512);
+        let mut out=ctx.run_ui(egui::RawInput{focused:true,..Default::default()},|ui| {
+            for scale in [1.0,1.5] {
+                let layout=nickname_review_layout(ui.painter(),&value,w::font(18.0*scale),
+                    Color32::WHITE,260.0).unwrap();
+                assert_eq!(layout.text(),value.as_str());
+                assert!(!layout.elided&&layout.size().x<=261.0);
+                assert!(layout.rows.len()>1);
+            }
+            assert!(nickname_review_layout(ui.painter(),&"a".repeat(513),w::font(18.),Color32::WHITE,260.).is_none());
+        });
+        out.textures_delta.clear();
     }
 
     #[test]
