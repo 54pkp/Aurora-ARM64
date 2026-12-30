@@ -743,6 +743,24 @@ struct CoverFade {
     start: f64,
 }
 
+impl CoverFade {
+    fn is_early(&self, now: f64) -> bool {
+        (0.0..0.075).contains(&(now - self.start))
+    }
+}
+
+impl ResidentCoverEntry {
+    // Alternate cover kinds are not a shortcut to an incoming texture
+    // that has not yet become the dominant visible layer. In particular,
+    // an early cold fade deliberately has no usable base at all.
+    fn visible_art(&self, now: f64) -> Option<&ResidentArt> {
+        match self.fade.as_ref().filter(|fade| fade.is_early(now)) {
+            Some(fade) => fade.base.as_ref().map(|(art, _)| art),
+            None => self.art.as_ref(),
+        }
+    }
+}
+
 struct CoverLayers {
     base: Option<(egui::load::SizedTexture, bool)>,
     opacity: f32,
@@ -777,7 +795,7 @@ impl ResidentCoverCache {
     const MAX_ENTRIES: usize = 256;
 
     fn with_entry<R>(
-        &self, key: ResidentCoverKey,
+        &self, key: ResidentCoverKey, now: f64,
         f: impl FnOnce(&mut ResidentCoverEntry, Option<&ResidentArt>) -> R,
     ) -> R {
         let mut entries = self.entries.lock();
@@ -785,7 +803,7 @@ impl ResidentCoverCache {
             .and_then(|i| entries.remove(i)).map(|(_, e)| e).unwrap_or_default();
         let alt = key.kind.fallback_kind().and_then(|kind| {
             let other = ResidentCoverKey { kind, ..key };
-            entries.iter().find(|(k, _)| *k == other)?.1.art.as_ref()
+            entries.iter().find(|(k, _)| *k == other)?.1.visible_art(now)
         });
         let result = f(&mut entry, alt);
         if entries.len() >= Self::MAX_ENTRIES { entries.pop_front(); }
@@ -798,7 +816,7 @@ impl ResidentCoverCache {
     ) -> CoverLayers {
         let solid = || CoverLayers { base: None, opacity: 1.0 };
         if key.app_id == 0 || key.account == 0 || !cover_is_live(ctx,art.texture) { return solid(); }
-        self.with_entry(key, |entry, alt| {
+        self.with_entry(key, now, |entry, alt| {
             let prior = entry.art.take().filter(|p| cover_is_live(ctx, p.texture));
             // A new animated frame of one resident URI is not a new cover.
             let unseen = entry.loading && !alt.is_some_and(|p| p.texture.id == art.texture.id && cover_is_live(ctx, p.texture));
@@ -808,10 +826,14 @@ impl ResidentCoverCache {
                 entry.fade = None;
             } else if changed {
                 // A replacement before the midpoint must not briefly promote a barely visible image.
-                let visible = entry.fade.take().filter(|f| (0.0..0.075).contains(&(now - f.start)))
-                    .and_then(|f| f.base).filter(|(p, _)| cover_is_live(ctx, p.texture));
-                let base = visible.or_else(|| prior.map(|p| (p, true))).or_else(|| alt
-                    .filter(|p| cover_is_live(ctx, p.texture)).cloned().map(|p| (p, false)));
+                let base = match entry.fade.take().filter(|fade| fade.is_early(now)) {
+                    // None here means the matte was the actual dominant
+                    // source. Do not replace it with the unseen incoming
+                    // texture (or another size that was never on this card).
+                    Some(fade) => fade.base.filter(|(p, _)| cover_is_live(ctx, p.texture)),
+                    None => prior.map(|p| (p, true)).or_else(|| alt
+                        .filter(|p| cover_is_live(ctx, p.texture)).cloned().map(|p| (p, false))),
+                };
                 entry.fade = (!base.as_ref().is_some_and(|(p, _)| p.texture.id == art.texture.id))
                     .then_some(CoverFade { base, start: now });
             }
@@ -845,7 +867,8 @@ impl ResidentCoverCache {
     fn retain_other_bucket(&self,ctx:&egui::Context,key:ResidentCoverKey,urls:&[&str],px:Vec2)
         ->Option<egui::load::SizedTexture>{
         if key.app_id==0 || key.account==0{return None;}
-        self.with_entry(key,|entry,_|{
+        let now = ctx.input(|i| i.time);
+        self.with_entry(key,now,|entry,_|{
             let matches=|art:&ResidentArt|{
                 let Some((base,cover,_,_))=w::parse_sized(&art.uri_hint) else{return false;};
                 if !cover || !urls.contains(&base)||!cover_is_live(ctx,art.texture){return false;}
@@ -853,12 +876,11 @@ impl ResidentCoverCache {
                 target!=art.uri_hint && w::parse_sized(&target).is_some()
             };
             // A fade never promotes an unseen or revoked candidate on a miss.
-            let visible=entry.fade.as_ref()
-                .filter(|f|(0.0..0.075).contains(&(ctx.input(|i|i.time)-f.start)))
-                .and_then(|f|f.base.as_ref())
-                .filter(|(a,exact)|*exact&&matches(a))
-                .map(|(a,_)|a.clone());
-            let art=visible.or_else(||entry.art.as_ref().filter(|a|matches(a)).cloned())?;
+            let art=match entry.fade.as_ref().filter(|f|f.is_early(now)) {
+                Some(fade) => fade.base.as_ref().filter(|(a,exact)|*exact&&matches(a))
+                    .map(|(a,_)|a.clone()),
+                None => entry.art.as_ref().filter(|a|matches(a)).cloned(),
+            }?;
             let texture=art.texture;
             entry.art=Some(art);
             entry.fade=None;
@@ -872,15 +894,14 @@ impl ResidentCoverCache {
     ) -> Option<(egui::load::SizedTexture, bool)> {
         if key.app_id == 0 || key.account == 0 { return None; }
         let now = ctx.input(|i| i.time);
-        self.with_entry(key, |entry, alt| {
+        self.with_entry(key, now, |entry, alt| {
             entry.loading = true;
-            if let Some((visible, exact)) = entry.fade.take()
-                .filter(|f| (0.0..0.075).contains(&(now - f.start)))
-                .and_then(|f| f.base).filter(|(p, _)| cover_is_live(ctx, p.texture))
-            {
-                let texture = visible.texture;
-                entry.art = exact.then_some(visible);
-                return Some((texture, exact));
+            if let Some(fade) = entry.fade.take().filter(|f| f.is_early(now)) {
+                let visible = fade.base.filter(|(p, _)| cover_is_live(ctx, p.texture));
+                entry.art = visible.as_ref().filter(|(_, exact)| *exact).map(|(p, _)| p.clone());
+                // A cold/retired base is authoritative absence. The pending
+                // sample cannot promote the incoming texture to full ink.
+                return visible.map(|(p, exact)| (p.texture, exact));
             }
             if let Some(art) = &entry.art {
                 if cover_is_live(ctx, art.texture) { return Some((art.texture, true)); }
@@ -983,6 +1004,13 @@ fn paint_capsule_card(
     let shown = sp_capsule_card_rect(rect, hit.glow, reduced_motion);
     let cr = corner_radius(SpMetrics::RADIUS_SM * s);
     let p = ui.painter();
+    // A hidden/discarded pass owns no paint-side texture access or fade
+    // wake. Geometry is still returned for virtualized focus registration.
+    if !ui.is_visible() || ui.ctx().will_discard() || p.opacity() <= 0.0
+        || !shown.is_positive() || !p.clip_rect().is_positive()
+    {
+        return shown;
+    }
 
     let elev_t = if reduced_motion {
         if hit.focused { 1.0 } else { 0.0 }
@@ -1015,6 +1043,19 @@ fn paint_capsule_card(
         p.add(drop.as_shape(shown, cr));
     } else {
         paint_capsule_resting_shadow(p, shown, cr, s);
+    }
+
+    // A shadow, date or logical hit may overlap the body while the actual
+    // cover is clipped. Preserve the shadow just drawn, but do not resolve
+    // images, touch the resident LRU or advance/wake a fade for unseen art.
+    // The measured idle painter independently snaps its actual raster;
+    // don't discard a fractional physical edge it can really paint.
+    let measured_edge = matches!(treatment, CapsuleArtTreatment::OdinLibraryMeasuredIdle)
+        && super::library_material_paint::visible_portrait_raster(
+            p, shown, p.pixels_per_point(), false,
+        ).is_some();
+    if !shown.intersect(p.clip_rect()).is_positive() && !measured_edge {
+        return shown;
     }
 
     // 3. Capsule artwork, retained resident cover, dark Loading matte, or Missing title fallback.
@@ -4917,6 +4958,124 @@ mod tests {
         }
         assert_eq!(cache.entries.lock().len(), ResidentCoverCache::MAX_ENTRIES);
         assert!(cache.lookup_live(&ctx, key).is_none(), "evicted scope must return to neutral");
+    }
+
+    #[test]
+    fn w53_m28w_visible_cold_cover_reversal_never_promotes_unpainted_or_other_slot_art() {
+        use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const A: &str = "https://fixture.invalid/m28w/a.jpg";
+        const B: &str = "https://fixture.invalid/m28w/b.jpg";
+        const WAIT: &str = "https://fixture.invalid/m28w/pending.jpg";
+        struct Loader { calls: AtomicUsize }
+        impl TextureLoader for Loader {
+            fn id(&self) -> &str { "w53-m28w-visible-cover-fixture" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let base = w::parse_sized(uri).map_or(uri, |(base, ..)| base);
+                match base {
+                    WAIT => Ok(TexturePoll::Pending { size: None }),
+                    A | B => Ok(TexturePoll::Ready {
+                        texture: SizedTexture::new(
+                            egui::TextureId::User(if base == A { 531 } else { 532 }),
+                            vec2(200.0, 300.0),
+                        ),
+                    }),
+                    _ => Err(LoadError::NotSupported),
+                }
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+        let ctx = egui::Context::default();
+        let loader = Arc::new(Loader { calls: AtomicUsize::new(0) });
+        ctx.add_texture_loader(loader.clone());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 400.0));
+        let card = Rect::from_min_size(pos2(80.0, 60.0), vec2(100.0, 150.0));
+        let shadow_only = Rect::from_min_max(
+            pos2(card.left()-8.0, card.bottom()+2.0),
+            pos2(card.right()+8.0, card.bottom()+12.0),
+        );
+        let source = Id::new("m28w-public-synthetic-source");
+        let reused = Id::new("m28w-new-synthetic-source");
+        let frame = |time, account, app_id, kind, origin, url, clip, opacity| {
+            loader.calls.store(0, Ordering::Relaxed);
+            let meta = CapsuleCoverMeta { account, app_id, kind, request_size: card.size(),
+                upstream_pending: CardArtProbe::Checked(origin) };
+            let hit = Hit { focused: false, activated: false, glow: 0.0, response: None };
+            let mut out = ctx.run_ui(egui::RawInput {
+                time: Some(time), screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(screen));
+                child.set_clip_rect(clip);
+                child.set_opacity(opacity);
+                assert_eq!(sp_capsule_card_with_meta(&child, card, &[url], meta, &hit,
+                    SpCapsuleStyle::default(), 1.0, 0.0, CapsuleArtTreatment::Standard,
+                    |_, _| panic!("cold/pending/ready never emits missing title")), card);
+            });
+            out.textures_delta.clear();
+            let layers = flatten_clipped_shapes(&out.shapes).into_iter().filter_map(|shape| {
+                let (id, alpha) = match shape {
+                    egui::Shape::Rect(r) => (r.brush.as_ref()?.fill_texture_id, r.fill.a()),
+                    egui::Shape::Mesh(m) => (m.texture_id, m.vertices.iter().map(|v| v.color.a()).max()?),
+                    _ => return None,
+                };
+                match id {
+                    egui::TextureId::User(n @ (531 | 532)) if alpha > 0 => Some((n, alpha)),
+                    _ => None,
+                }
+            }).collect::<Vec<_>>();
+            (layers, loader.calls.load(Ordering::Relaxed))
+        };
+        let portrait = CapsuleCoverKind::Portrait;
+        assert!(frame(0.0, 7, 42, portrait, source, WAIT, screen, 1.0).0.is_empty());
+        assert!(frame(0.01, 7, 42, portrait, source, A, screen, 1.0).0.is_empty(),
+            "first ready must start from the actual matte");
+        assert_eq!(frame(0.02, 7, 43, portrait, reused, B, shadow_only, 1.0), (vec![], 0),
+            "shadow-only virtualization must not resolve or pre-promote a different card");
+        assert_eq!(frame(0.025, 7, 43, portrait, reused, B, screen, 0.0), (vec![], 0),
+            "zero-opacity body does not consume cover or wake state");
+        assert!(frame(0.03, 7, 42, portrait, source, WAIT, screen, 1.0).0.is_empty(),
+            "pending reversal has no dominant incoming A to promote");
+        assert!(frame(0.04, 7, 42, portrait, source, B, screen, 1.0).0.is_empty());
+        assert!(frame(0.05, 7, 42, portrait, source, A, screen, 1.0).0.is_empty(),
+            "another replacement during cold fade starts from matte, not unseen B");
+        assert!(frame(0.06, 7, 42, CapsuleCoverKind::Header, source, WAIT, screen, 1.0).0.is_empty(),
+            "alternate kind cannot borrow the early cold incoming portrait");
+        assert!(frame(0.07, 7, 43, portrait, reused, WAIT, screen, 1.0).0.is_empty());
+        assert!(frame(0.08, 7, 43, portrait, reused, B, screen, 1.0).0.is_empty(),
+            "hidden probes did not bypass this card's cold fade");
+        let now_visible = frame(0.11, 7, 43, portrait, reused, B, screen, 1.0).0;
+        assert_eq!(now_visible.len(), 1);
+        assert_eq!(now_visible[0].0, 532);
+        assert!((1..128).contains(&now_visible[0].1));
+        assert_eq!(frame(0.25, 7, 43, portrait, reused, B, screen, 1.0).0, [(532, 255)]);
+        assert!(frame(0.26, 8, 43, portrait, reused, WAIT, screen, 1.0).0.is_empty(),
+            "different account owns no former card");
+    }
+
+    #[test]
+    fn w53_m28w_early_cold_missing_other_bucket_cannot_admit_unseen_candidate() {
+        use egui::load::SizedTexture;
+        let ctx = egui::Context::default();
+        let key = ResidentCoverKey { account: 7, app_id: 42, kind: CapsuleCoverKind::Portrait,
+            source: Id::new("m28w-bucket") };
+        let cache = ResidentCoverCache::default();
+        let uri = "https://fixture.invalid/m28w/portrait.jpg";
+        let px = vec2(128.0, 192.0);
+        let art = ResidentArt { texture: SizedTexture::new(egui::TextureId::User(533), px),
+            uri_hint: w::sized_url(uri, px, true) };
+        let _ = ctx.run_ui(egui::RawInput { time: Some(1.0), ..Default::default() }, |_| {
+            assert!(cache.lookup_live(&ctx, key).is_none());
+            assert_eq!(cache.ready(&ctx, key, art.clone(), 1.0, false).opacity, 0.0);
+            assert!(cache.retain_other_bucket(&ctx,key,&[uri],px*2.0).is_none(),
+                "the current URL alone cannot turn invisible incoming art into resident fallback");
+        });
+        let _ = ctx.run_ui(egui::RawInput { time: Some(1.2), ..Default::default() }, |_| {
+            assert_eq!(cache.ready(&ctx,key,art.clone(),1.2,false).opacity,1.0);
+            assert_eq!(cache.retain_other_bucket(&ctx,key,&[uri],px*2.0).unwrap().id,art.texture.id);
+        });
     }
 
     #[test]

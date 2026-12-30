@@ -145,6 +145,16 @@ struct Editor { visit: Visit, gate: InputGate, layout_geometry: Option<Geometry>
 
 fn editor_id(ctx: &egui::Context) -> Id { Id::unique(("display-color-editor", ctx.viewport_id())) }
 
+fn recovery_focus(last_focus: Option<Id>, editable: bool) -> Control {
+    if !editable {
+        return Control::Back;
+    }
+    Control::ALL
+        .into_iter()
+        .find(|c| last_focus == Some(c.id()))
+        .unwrap_or(Control::Vibrance)
+}
+
 fn retire_input(bp: &mut BigPicture) {
     bp.focus.take_press();
     bp.focus.suppress_drawer_pointer();
@@ -441,8 +451,9 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) {
     if primary && (!ready || shown.focus.is_none_or(|c| !allowed(c))) {
         retire_input(bp);
         if shown.focus.is_none_or(|c| !allowed(c)) {
-            bp.focus.redirect_direction(Control::Back.id());
-            shown.focus = Some(Control::Back);
+            let fallback = recovery_focus(bp.settings.last_focus, shown_witness.editable);
+            bp.focus.redirect_direction(fallback.id());
+            shown.focus = Some(fallback);
         }
     } else if primary && ready && let (Some(dir), Some(source), Some(control)) = (dir, source, focused_before)
         && source == control.id() && allowed(control)
@@ -1088,6 +1099,87 @@ mod tests {
                 }
             }
         }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w53_color_editor_focus_recovery_respects_open_unfocus_hdr_lock_and_reopen() {
+        let overview_entry = Id::unique(("bp-set-row", DISPLAY, DISPLAY_COLOR_DISCLOSURE));
+        assert_eq!(recovery_focus(None, true), Control::Vibrance);
+        assert_eq!(recovery_focus(Some(overview_entry), true), Control::Vibrance);
+        for control in Control::ALL {
+            assert_eq!(recovery_focus(Some(control.id()), true), control);
+            assert_eq!(recovery_focus(Some(control.id()), false), Control::Back);
+        }
+        assert_eq!(recovery_focus(None, false), Control::Back);
+        assert_eq!(recovery_focus(Some(overview_entry), false), Control::Back);
+    }
+
+    #[test]
+    fn w53_color_editor_unfocus_and_scale_change_require_fresh_neutral_frame() {
+        let editable = sample_witness();
+        let target = screen_targets()[Control::Temperature.index()].center();
+        let press = PointerInput { down: true, pressed: true, released: false, position: Some(target) };
+        let hold = PointerInput { pressed: false, ..press };
+        let release = PointerInput { down: false, pressed: false, released: true, ..press };
+        let base = shot(3, editable);
+        for disrupted in [
+            Presentation { active: false, ..base },
+            Presentation { geometry: Geometry { unit: 1.42, ..base.geometry }, ..base },
+            Presentation { geometry: Geometry { text_scale: 1.25, ..base.geometry }, ..base },
+        ] {
+            let mut gate = InputGate::default();
+            assert!(!gate.begin(shot(1, editable), idle()));
+            gate.finish(shot(1, editable));
+            assert!(gate.begin(shot(2, editable), press));
+            assert_eq!(gate.pointer(shot(2, editable), true, press, Some(Control::Temperature)), None);
+            gate.finish(shot(2, editable));
+            assert!(!gate.begin(disrupted, hold));
+            gate.finish(disrupted);
+            // Returning to the original presentation while still holding cannot commit.
+            assert!(!gate.begin(shot(4, editable), hold));
+            gate.finish(shot(4, editable));
+            assert!(!gate.begin(shot(5, editable), release));
+            assert_eq!(gate.pointer(shot(5, editable), false, release, None), None);
+            gate.finish(shot(5, editable));
+            // A neutral frame re-arms the gate for a fresh press+release.
+            let _ = gate.begin(shot(6, editable), idle());
+            gate.finish(shot(6, editable));
+            assert!(gate.begin(shot(7, editable), press));
+            assert_eq!(gate.pointer(shot(7, editable), true, press, Some(Control::Temperature)), None);
+            gate.finish(shot(7, editable));
+            assert!(gate.begin(shot(8, editable), release));
+            assert_eq!(gate.pointer(shot(8, editable), true, release, None), Some((Control::Temperature, 0.5)));
+        }
+    }
+
+    #[test]
+    fn w53_hdr_preview_preset_and_reset_consistency_across_reopen() {
+        let visit = Visit { owner: Default::default(), launch: 9, connection: None, epochs: (2, 3),
+            page: 5, page_since: 6, viewport: egui::ViewportId::ROOT };
+        let closed = HdrDraft::initial(visit, 14);
+        let opened = closed.next(HdrAction::Toggle).unwrap();
+        let soft = opened.next(HdrAction::Preset(1)).unwrap();
+        let custom = soft.next(HdrAction::Parameter(0, 12)).unwrap();
+        let preset_row = |draft: HdrDraft, enabled: bool| {
+            let mut rows = Vec::new();
+            hdr_rows(&mut rows, draft, enabled);
+            rows.into_iter().find_map(|r| match r {
+                Row::Choice { key, value, at_start, at_end, .. } if key == "disp-hdr-preview-preset" => {
+                    Some((value, at_start, at_end))
+                }
+                _ => None,
+            }).unwrap()
+        };
+        assert_eq!(preset_row(opened, true), (t!("Standard").into(), true, false));
+        assert_eq!(preset_row(soft, true), (t!("Soft highlights").into(), false, true));
+        assert_eq!(preset_row(custom, true), (t!("Custom").into(), false, false));
+        assert_eq!(preset_row(custom, false), (t!("Custom").into(), true, true));
+        let reset = custom.next(HdrAction::Reset).unwrap();
+        assert_eq!(reset.steps, HDR_STD);
+        assert_eq!(preset_row(reset, true), (t!("Standard").into(), true, false));
+        let reopened = custom.next(HdrAction::Toggle).unwrap().next(HdrAction::Toggle).unwrap();
+        assert_eq!(reopened.steps, HDR_STD);
+        assert_eq!(preset_row(reopened, true), (t!("Standard").into(), true, false));
     }
 
 }

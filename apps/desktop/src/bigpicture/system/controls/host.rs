@@ -1888,6 +1888,7 @@ impl<E: Executor> Host<E> {
                 .streams
                 .into_iter()
                 .map(|st| AppAudioStream {
+                    app_identity: Default::default(),
                     stream_id: st.id,
                     app_name: st.friendly_name,
                     binary_name: String::new(),
@@ -2371,14 +2372,6 @@ impl<E: Executor> Host<E> {
             if let Some(ap_path) = witness.ap.as_deref() {
                 group.network.detail.directional_link_rates =
                     self.read_wifi_station_rates(owner, before, ap_path, IDENTITY).ok()?;
-                // Even an optional unavailable rate may race reassociation.
-                // Close the entire route/AP bracket again after that read;
-                // don't reuse the previously proved address/DNS receipt.
-                let final_witness = self.wifi_route_witness(owner, before)?;
-                if !witness.same_routes(&final_witness) { return None; }
-                if group.reachability != witness.stable_reachability(&final_witness, &group.network.detail, &group.ipv6) {
-                    group.reachability = net_diag::WifiReachability::Unknown;
-                }
             }
             if self.read_kernel_link_port(&before.device).as_ref() != Some(port) {
                 return None;
@@ -2388,8 +2381,21 @@ impl<E: Executor> Host<E> {
             let latest = self.exec.command("/usr/bin/nmcli", ROUTES)?;
             let (closing_link, closing_routes, closing_ipv6) =
                 net_diag::scoped_wifi_lease(&latest)?;
-            if &closing_link != before || self.nm_service_owner().as_deref() != Some(owner) {
+            if &closing_link != before { return None; }
+            // ROUTES carries activation and address payload, not the active AP.
+            // Same-name roaming can preserve both. Close the AP/config/default
+            // witness after the last payload read (also for an anonymous AP),
+            // rather than accepting a route read taken after our last AP proof.
+            // The optional station rate read is still inside this bracket.
+            let final_witness = self.wifi_route_witness(owner, before)?;
+            if !witness.same_routes(&final_witness)
+                || self.nm_service_owner().as_deref() != Some(owner) {
                 return None;
+            }
+            if group.reachability != witness.stable_reachability(
+                &final_witness, &group.network.detail, &group.ipv6,
+            ) {
+                group.reachability = net_diag::WifiReachability::Unknown;
             }
             disconnect = witness.ap.as_ref().map(|ap| WifiDisconnectTarget {
                 owner: owner.to_owned(), link: before.clone(), ap: ap.clone(),
@@ -3780,11 +3786,11 @@ mod w41_bound_wifi_tests {
                 // Existing AP/route/Bitrate fixture is unchanged even if
                 // directional evidence is absent from the managed service.
                 script.0.push_back((PEER, None));
+                script.push(PORT, LINK_PORT);
+                script.push(ROUTES, routes);
                 script.push(CONFIG, format!("{DEVICE_CONFIG}u 1\nu 4\n"));
                 script.push(ACTIVE_AP, AP6);
                 script.push(DEFAULTS, "b false\nb true\n");
-                script.push(PORT, LINK_PORT);
-                script.push(ROUTES, routes);
                 script.push(OWNER, "s \":1.22\"");
             }
         }
@@ -3934,6 +3940,81 @@ mod w41_bound_wifi_tests {
         assert_eq!(group.reachability, net_diag::WifiReachability::Unknown);
         assert_eq!(group.ipv6.address.unwrap().0.to_string(), "fd00::17");
         assert!(group.ap.is_some() && local_only.exec.0.is_empty());
+    }
+
+    #[test]
+    fn m28y_wifi_final_route_payload_cannot_mask_same_ssid_ap_roam() {
+        let mut old = fixture(AP6, true, Some("s \":1.22\""));
+        let final_routes = old.exec.0.iter().rposition(|(cmd, _)| *cmd == ROUTES).unwrap();
+        let final_ap = old.exec.0.iter().rposition(|(cmd, _)| *cmd == ACTIVE_AP).unwrap();
+        assert!(final_ap > final_routes, "same activation and lease can hide a late AP switch");
+        // Keep the actual final activation, IPv6, gateway, DNS and profile
+        // payload unchanged; only the current AP object moves after ROUTES.
+        old.exec.0[final_ap].1 = Some(AP7.into());
+        old.exec.0.truncate(final_ap + 2); // closing default fields, then fail closed
+        let (legacy, group, disconnect) = old.read_bound_wifi_details_and_target();
+        assert!(legacy.is_some());
+        assert!(group.is_none(), "no old name/signal/address/DNS/rate may publish");
+        assert!(disconnect.is_none(), "old AP is no longer a proved target");
+        assert!(old.exec.0.is_empty());
+
+        // Next independent sample sees that new AP throughout, broadcasting
+        // the exact same bytes but a new genuine signal and lease.
+        const AP_AT_7: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/AccessPoint/7 org.freedesktop.NetworkManager.AccessPoint Ssid Strength";
+        const PEER_AT_7: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/AccessPoint/7 org.freedesktop.NetworkManager.AccessPoint HwAddress";
+        let mut next = fixture(AP6, true, Some("s \":1.22\""));
+        for (cmd, reply) in &mut next.exec.0 {
+            match *cmd {
+                ACTIVE_AP => *reply = Some(AP7.into()),
+                AP => {
+                    *cmd = AP_AT_7;
+                    *reply = Some("ay 4 65 58 92 66\ny 42\n".into());
+                }
+                PEER => *cmd = PEER_AT_7,
+                ROUTES => *reply = reply.take().map(|raw| raw
+                    .replace("2001:db8::17/64", "2001:db8::27/64")
+                    .replace("IP6.GATEWAY:fe80::1", "IP6.GATEWAY:fe80::2")
+                    .replace("2001:db8::53", "2001:db8::54")),
+                _ => {}
+            }
+        }
+        let (_, group, disconnect) = next.read_bound_wifi_details_and_target();
+        let group = group.expect("coherent new AP").0;
+        assert_eq!(group.ap.unwrap(), net_diag::WifiBroadcast { ssid: "A:\\B".into(), signal: Some(42) });
+        assert_eq!(group.ipv6.address.unwrap().0.to_string(), "2001:db8::27");
+        assert_eq!(group.ipv6.gateway.unwrap().to_string(), "fe80::2");
+        assert_eq!(group.network.detail.dns, ["2001:db8::54"]);
+        assert_eq!(disconnect.unwrap().ap, "/org/freedesktop/NetworkManager/AccessPoint/7");
+        assert!(next.exec.0.is_empty());
+    }
+
+    #[test]
+    fn m28y_wifi_final_ap_presence_change_retires_anonymous_or_named_group() {
+        const NO_AP: &str = "o \"/\"\n";
+        for (anonymous, closing_ap, accepted) in [
+            (false, NO_AP, false), (true, AP7, false), (true, NO_AP, true),
+        ] {
+            let mut host = fixture(AP6, true, Some("s \":1.22\""));
+            if anonymous {
+                // No SSID/rate commands are permitted without an established AP.
+                host.exec.0.retain(|(cmd, _)| ![AP, BITRATE, PEER].contains(cmd));
+                for (_, reply) in host.exec.0.iter_mut().filter(|(cmd, _)| *cmd == ACTIVE_AP) {
+                    *reply = Some(NO_AP.into());
+                }
+            }
+            let final_ap = host.exec.0.iter().rposition(|(cmd, _)| *cmd == ACTIVE_AP).unwrap();
+            host.exec.0[final_ap].1 = Some(closing_ap.into());
+            if !accepted { host.exec.0.truncate(final_ap + 2); }
+            let (_, group, disconnect) = host.read_bound_wifi_details_and_target();
+            assert_eq!(group.is_some(), accepted);
+            assert!(disconnect.is_none());
+            if let Some((group, _)) = group {
+                assert!(group.ap.is_none() && group.link_rate_kbps.is_none());
+                assert_eq!(group.reachability, net_diag::WifiReachability::Unknown);
+                assert!(group.ipv6.address.is_some(), "stable anonymous routes remain usable");
+            }
+            assert!(host.exec.0.is_empty());
+        }
     }
 
     #[test]

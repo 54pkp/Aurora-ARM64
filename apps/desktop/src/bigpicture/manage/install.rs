@@ -4203,3 +4203,89 @@ fn w52_m27y_install_disk_choice_readout_summary_and_150_percent_recheck() {
     });
     out.textures_delta.clear();
 }
+
+#[cfg(test)]
+#[test]
+fn w53_m28w_install_same_volume_multi_library_insufficient_and_removal() {
+    let lib_a = Path::new("/fixture/shared/LibA");
+    let lib_b = Path::new("/fixture/shared/LibB");
+    let main = Path::new("/fixture/internal");
+    let probe = |root: &Path, mount: u64, mount_point: &Path, inode: u64, available: u64| -> Probe {
+        Ok((
+            serde_json::from_value(serde_json::json!({
+                "root": root,
+                "canonical": root,
+                "boot": "fixture",
+                "mount": mount,
+                "unique_mount": mount,
+                "mount_point": mount_point,
+                "device": mount,
+                "root_inode": inode,
+                "apps_inode": inode + 1,
+                "apps_device": mount
+            }))
+            .unwrap(),
+            Space { available, allocation_unit: 4096 },
+        ))
+    };
+
+    let mut app = model::OwnedApp::default();
+    app.depots.push(model::DepotInfo {
+        os: "windows".to_owned(),
+        manifests: vec![("public".to_owned(), 1, 96 << 20)],
+        ..Default::default()
+    });
+    let need = install_required_bytes(96 << 20).unwrap();
+
+    // 1. Two distinct libraries on the same volume are both uniquely admitted,
+    //    keep distinct selection binding, and expose capacity.
+    let shared_mp = Path::new("/fixture/shared");
+    let pa = probe(lib_a, 42, shared_mp, 10, need + 4096);
+    let pb = probe(lib_b, 42, shared_mp, 20, need + 4096);
+    let mut picker = Picker::default();
+    let mut chosen = PathBuf::new();
+    picker.select(&mut chosen, lib_a, &pa);
+    picker.rows.set(vec![(lib_a.to_owned(), pa.clone()), (lib_b.to_owned(), pb.clone())]).unwrap();
+
+    assert!(picker.marks_selected(&chosen, lib_a, &pa));
+    assert!(!picker.marks_selected(&chosen, lib_b, &pb));
+    let ra = install_location_readout(Some(&app), "windows", &picker, lib_a, false);
+    assert!(ra.ready && ra.available_bytes == Some(need + 4096) && ra.issue.is_none());
+
+    let mut ordinals = InstallOrdinals::default();
+    let title_a = install_target_title(lib_a, main, &pa, ordinals.number(lib_a));
+    let title_b = install_target_title(lib_b, main, &pb, ordinals.number(lib_b));
+    assert_ne!(title_a, title_b);
+
+    // 2. One byte short on the shared volume blocks BOTH libraries, withdraws approval,
+    //    and preserves distinct rounded need/free strings.
+    let short_a = probe(lib_a, 42, shared_mp, 10, need - 1);
+    let short_b = probe(lib_b, 42, shared_mp, 20, need - 1);
+    picker.rows = Arc::new(Results::new());
+    picker.rows.set(vec![(lib_a.to_owned(), short_a.clone()), (lib_b.to_owned(), short_b.clone())]).unwrap();
+    let short_ra = install_location_readout(Some(&app), "windows", &picker, lib_a, false);
+    let short_rb = install_location_readout(Some(&app), "windows", &picker, lib_b, false);
+    assert!(!short_ra.ready && !short_rb.ready);
+    assert_eq!(short_ra.available_bytes, Some(need - 1));
+    assert_eq!(short_rb.available_bytes, Some(need - 1));
+    let issue = short_ra.issue.as_deref().unwrap();
+    assert!(issue.contains(&capacity_bound(need, true)));
+    assert!(issue.contains(&capacity_bound(need - 1, false)));
+    withdraw_unavailable_approval(&mut picker, &mut chosen, Some(&short_a), false);
+    assert!(!picker.marks_selected(&chosen, lib_a, &short_a));
+    assert_eq!(confirmation(None, true, false, "windows"), Location::Review);
+
+    // 3. Removing the shared volume revokes approval without falling back to internal.
+    let internal = probe(main, 1, Path::new("/"), 1, need * 4);
+    picker.rows = Arc::new(Results::new());
+    picker.rows.set(vec![(main.to_owned(), internal.clone())]).unwrap();
+    withdraw_unavailable_approval(&mut picker, &mut chosen, None, false);
+    assert_eq!(chosen.as_path(), lib_a);
+    assert!(!picker.marks_selected(&chosen, main, &internal));
+    let removed = install_location_readout(Some(&app), "windows", &picker, &chosen, false);
+    assert!(!removed.ready && removed.available_bytes.is_none());
+    assert_eq!(removed.issue.as_deref(), Some(t!("Target unavailable")));
+    let mut details = Details::default();
+    details.observe("1 · Main", "4.0 GB free", None, true, false, false);
+    assert_eq!(details.resolve(true), None);
+}

@@ -2100,4 +2100,107 @@ mod tests {
         assert_eq!(detailed.breakdown.workshop_bytes, 0);
         assert_eq!(detailed.per_game[&100].workshop_bytes, 0);
     }
+
+    #[test]
+    fn w53_same_volume_multiple_libraries_and_removed_root_accounting() {
+        let tmp = TempDir::new("w53-same-vol-multi-lib");
+        let lib_a = tmp.path().join("LibA");
+        let lib_b = tmp.path().join("LibB");
+        let removed = tmp.path().join("RemovedSD");
+
+        write_bytes(&lib_a.join("steamapps/common/GameA/main.pak"), 2048);
+        // Leftover staging directory from an interrupted/cancelled move must
+        // not inflate installed game category totals.
+        write_bytes(&lib_a.join("steamapps/common/.aurora-move-100-1/partial.pak"), 4096);
+        write_bytes(&lib_b.join("steamapps/common/GameB/main.pak"), 1024);
+
+        let snap = libraries_accounted_storage(&[
+            (lib_a.clone(), vec![100]),
+            (lib_b.clone(), vec![200]),
+            (removed.clone(), vec![300]),
+        ]);
+
+        assert_eq!(snap.libraries.len(), 3);
+        assert_eq!(snap.volumes.len(), 1, "two libraries on one volume share a single capacity receipt");
+        assert_eq!(snap.volumes[0].roots, vec![lib_a.clone(), lib_b.clone()]);
+        assert!(snap.volumes[0].usage.capacity.is_some());
+        let cats = snap.volumes[0].usage.categories.expect("complete volume categories");
+        assert_eq!(cats.games, 2048 + 1024);
+        assert_eq!(cats.dlc, None);
+
+        // Only the first root carries the legacy free_space_bytes sentinel so
+        // callers never sum one volume's free space twice; removed root has none.
+        assert_eq!(snap.libraries[0].breakdown.games_bytes, 2048);
+        assert_eq!(snap.libraries[1].breakdown.games_bytes, 1024);
+        assert!(snap.libraries[0].breakdown.free_space_bytes.is_some());
+        assert_eq!(snap.libraries[1].breakdown.free_space_bytes, None);
+        assert_eq!(snap.libraries[2].breakdown.used_bytes(), 0);
+        assert_eq!(snap.libraries[2].breakdown.free_space_bytes, None);
+    }
+
+    #[test]
+    fn w53_cancelled_move_file_count_change_and_post_publish_residue_do_not_pass() {
+        let tmp = TempDir::new("w53-cancel-file-count");
+        let src = tmp.path().join("SrcLib");
+        let dst = tmp.path().join("DstLib");
+        fs::create_dir_all(dst.join("steamapps/common")).unwrap();
+
+        let game = sample_game(&src, 901, 0);
+        write_bytes(&game.install_dir.join("part1.bin"), 1024);
+        write_bytes(&game.install_dir.join("part2.bin"), 1024);
+
+        let margin = 1024;
+        let probe = TargetLibraryProbe {
+            mounted: true,
+            writable: true,
+            free_space_bytes: Some(4096),
+        };
+        let before = preflight_move_game_with_probe(&game, &dst, &[], margin, probe).unwrap();
+        assert_eq!((before.game_bytes, before.required_bytes), (2048, 3072));
+
+        // After cancellation, the source file count/size grows while manifest size
+        // is still 0: preflight must re-measure and reject insufficient space.
+        write_bytes(&game.install_dir.join("part3.bin"), 1024);
+        write_bytes(&game.install_dir.join("part4.bin"), 1024);
+        assert_eq!(
+            preflight_move_game_with_probe(&game, &dst, &[], margin, probe).unwrap_err(),
+            MovePreflightError::InsufficientSpace {
+                required_bytes: 5120,
+                margin_bytes: margin,
+                available_bytes: 4096,
+            }
+        );
+
+        // Post-publish cancellation (CopiedSourceRetained) leaves destination
+        // folder/manifest present: destination vacancy check must fail closed.
+        let leftover_dir = dst.join("steamapps/common/TestGame");
+        write_bytes(&leftover_dir.join("part1.bin"), 1024);
+        assert_eq!(
+            check_destination_vacant(&game, &dst).unwrap_err(),
+            MovePreflightError::DestinationOccupied(leftover_dir)
+        );
+
+        // Same-mount multi-library reserve still rejects 0 or short headroom and
+        // unmounted source.
+        let reserve = 16 * 1024 * 1024;
+        assert!(matches!(
+            preflight_requirement(
+                &game,
+                &dst,
+                &[],
+                DEFAULT_MOVE_SAFETY_MARGIN_BYTES,
+                TargetLibraryProbe { mounted: true, writable: true, free_space_bytes: Some(reserve - 1) },
+                Some(reserve),
+            ),
+            Err(MovePreflightError::InsufficientSpace { required_bytes, available_bytes, .. })
+                if required_bytes == reserve && available_bytes == reserve - 1
+        ));
+        assert!(matches!(
+            check_move_source(
+                &src,
+                TargetLibraryProbe { mounted: false, writable: false, free_space_bytes: None }
+            ),
+            Err(MovePreflightError::SourceUnavailable(_))
+        ));
+    }
 }

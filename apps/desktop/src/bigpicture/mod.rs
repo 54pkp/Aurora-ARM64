@@ -2110,6 +2110,25 @@ impl BigPicture {
         self.pin_input_boundary = true;
     }
 
+    /// Drain old edges while retaining connection receipts. Only an active
+    /// PIN needs the full ordered inventory history rather than its last
+    /// count; ordinary launch/menu fences retain their prior behavior.
+    fn drain_pad_connection_receipts(&mut self) {
+        if self.pin_modal.is_some() {
+            let counts: Vec<usize> = self.pad.as_ref().map(|rx|
+                rx.try_iter().filter_map(|event| match event {
+                    PadEvent::Connected(n) => Some(n),
+                    _ => None,
+                }).collect()
+            ).unwrap_or_default();
+            for n in counts { self.controllers_connected(n); }
+        } else {
+            let last_connected = self.pad.as_ref().and_then(|rx| rx.try_iter().filter_map(|event|
+                if let PadEvent::Connected(n) = event { Some(n) } else { None }).last());
+            if let Some(n) = last_connected { self.controllers_connected(n); }
+        }
+    }
+
     /// Rotate the existing launcher focus/input fence so controls held before
     /// a new mandatory challenge cannot be interpreted as fresh PIN entries.
     fn apply_pin_input_boundary(&mut self, ctx: &egui::Context) {
@@ -2121,9 +2140,7 @@ impl BigPicture {
         }
         // The producer's next focus generation baselines held controls. Drop
         // already-delivered old edges but retain actual connection inventory.
-        let last_connected = self.pad.as_ref().and_then(|rx| rx.try_iter().filter_map(|event|
-            if let PadEvent::Connected(n) = event { Some(n) } else { None }).last());
-        if let Some(n) = last_connected { self.controllers_connected(n); }
+        self.drain_pad_connection_receipts();
         self.queued.clear();
         self.modal_keys.clear();
         self.pointer_hint = None;
@@ -2827,9 +2844,7 @@ impl BigPicture {
             input::pad_focus_changed(ctx, false);
             input::pad_focus_changed(ctx, handoff::focused(ctx));
         }
-        let last_connected = self.pad.as_ref().and_then(|rx| rx.try_iter().filter_map(|event|
-            if let PadEvent::Connected(n) = event { Some(n) } else { None }).last());
-        if let Some(n) = last_connected { self.controllers_connected(n); }
+        self.drain_pad_connection_receipts();
         self.queued.clear();
         self.modal_keys.clear();
         self.pointer_hint = None;
@@ -10311,7 +10326,15 @@ impl BigPicture {
             steam_ui::glyphs::HintInputContext::Pad|steam_ui::glyphs::HintInputContext::Unproved) {
             self.steam_hint_context=steam_ui::glyphs::HintInputContext::Neutral;
         }
+        let changed = self.pads != count;
         self.pads = count;
+        if changed && let Some(modal) = self.pin_modal.as_mut() {
+            // This is the real inventory event boundary, not the final count
+            // on a later paint. A disconnect and reconnect in the same batch
+            // must not donate either part of its old PIN draft or input.
+            modal.retire_controller_entry(count);
+            self.retire_pin_input();
+        }
     }
 
     /// The first ROOT logic pass reads the existing persisted view preference
@@ -14272,7 +14295,8 @@ impl BigPicture {
             let prefs = self.settings.ensure_accessibility_loaded();
             let zoom = system::accessibility::effective_magnifier_zoom(prefs);
             let focus = self.menu.as_ref().map_or(&self.focus, |menu| menu.focus());
-            magnifier::present(&ctx, screen, focus, zoom, scope);
+            // Same-pass page reserve keeps the lens and its border clear of launcher chrome.
+            magnifier::present(&ctx, screen, view, focus, zoom, scope);
         }
     }
 

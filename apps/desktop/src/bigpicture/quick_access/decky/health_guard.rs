@@ -840,4 +840,40 @@ mod wave4_budget_tests {
         assert!(guard.is_quarantined("Flaky"));
         assert!(guard.can_load("Slow"));
     }
+
+    #[test]
+    fn w53_m28w_actionable_notice_and_recovery_boundaries_stay_continuous() {
+        let mut guard = HealthGuard::new();
+        let t0 = Instant::now();
+
+        // Missing/untracked plugin reports clean loadable state with no stale notice.
+        let missing = guard.health_at("MissingFrameGenPlugin", t0);
+        assert!(!missing.quarantined);
+        assert_eq!(missing.current_quarantine_notice(), None);
+        assert!(!guard.reset_plugin("MissingFrameGenPlugin"));
+
+        // Crash quarantine preserves actionable notice across window expiry and resets on manual retry.
+        for step in 0..MAX_CRASHES {
+            guard.record_crash_at("LSFG-VK + SGSR", t0 + Duration::from_secs(step as u64 * 10));
+        }
+        let expired = guard.health_at("LSFG-VK + SGSR", t0 + WINDOW * 2);
+        assert!(expired.quarantined);
+        assert_eq!(expired.crashes_in_window, 0);
+        assert_eq!(expired.current_quarantine_notice(), Some(QUARANTINE_NOTICE_KEY));
+        assert!(guard.on_user_retry("LSFG-VK + SGSR"));
+        assert_eq!(guard.health_at("LSFG-VK + SGSR", t0 + WINDOW * 2).current_quarantine_notice(), None);
+
+        // DisconnectRecovery: exhausted retries require manual reconnect; Steam preempts even after exhaustion.
+        let mut rec = DisconnectRecovery::new();
+        for _ in 0..RECONNECT_BACKOFF_SCHEDULE.len() {
+            assert!(rec.record_failure(Failure::Unreachable, t0).is_some());
+            rec.on_attempt_started();
+        }
+        assert_eq!(rec.record_failure(Failure::Unreachable, t0), None);
+        assert_eq!(rec.poll(t0), RecoveryDecision::ManualRequired);
+        assert_eq!(rec.record_failure(Failure::Steam, t0), None);
+        assert_eq!(rec.poll(t0), RecoveryDecision::YieldedToSteam);
+        rec.on_connected();
+        assert_eq!(rec.poll(t0), RecoveryDecision::Ready);
+    }
 }

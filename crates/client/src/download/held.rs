@@ -57,6 +57,22 @@ impl Reason {
             _ => None,
         }
     }
+
+    fn manual_review_blocked(&mut self, error: Option<StorageError>) {
+        // These are two separate facts: the user paused, and a later attempt
+        // to review that same destination was blocked. A failed check is not
+        // consent to resume and must not make the row look unpaused.
+        match error {
+            Some(error) if matches!(self, Self::Paused | Self::PausedFailure(_)) => {
+                *self = Self::PausedFailure(Some(error.to_string()));
+            }
+            Some(error) => *self = Self::Storage(error.to_string()),
+            // Unready catalog/queue is not fresh disk evidence. Keep the last
+            // known disk problem and any manual pause, rather than replacing it.
+            None if matches!(self, Self::Paused | Self::PausedFailure(_) | Self::Storage(_)) => {}
+            None => *self = Self::NotReady,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -832,6 +848,21 @@ impl Queue {
 
     // True requests a durable commit; only a successful enqueue may dispatch.
     pub(crate) fn resolve(&mut self, key: u64, visit: u64, action: Action, ready: bool, queue: &mut VecDeque<InstallRequest>) -> bool {
+        self.resolve_with_storage(key, visit, action, ready, queue, (Target::review, Target::check))
+    }
+
+    fn resolve_with_storage(
+        &mut self,
+        key: u64,
+        visit: u64,
+        action: Action,
+        ready: bool,
+        queue: &mut VecDeque<InstallRequest>,
+        (review, check): (
+            impl FnOnce(&InstallRequest) -> Result<Target, StorageError>,
+            impl FnOnce(&Target, AppId) -> Result<(), StorageError>,
+        ),
+    ) -> bool {
         if self.visit() != visit { return false; }
         if let Some(skip) = self.dismissed.values_mut().find(|s| s.ticket == key) {
             let id = skip.app_id;
@@ -892,19 +923,19 @@ impl Queue {
             }
             (Action::Review, Step::Idle) if row.request.target.is_some() => {
                 if !ready {
-                    row.reason = Reason::NotReady;
+                    row.reason.manual_review_blocked(None);
                 } else {
-                    match Target::review(&row.request) {
+                    match review(&row.request) {
                         Ok(candidate) => row.step = Step::Review(candidate),
-                        Err(e) => row.reason = Reason::Storage(e.to_string()),
+                        Err(e) => row.reason.manual_review_blocked(Some(e)),
                     }
                 }
             }
             (Action::Confirm, Step::Review(candidate)) => {
                 if !ready || queue.iter().any(|q| q.app_id == id) {
-                    row.reason = Reason::NotReady;
-                } else if let Err(e) = candidate.check(id) {
-                    row.reason = Reason::Storage(e.to_string());
+                    row.reason.manual_review_blocked(None);
+                } else if let Err(e) = check(candidate, id) {
+                    row.reason.manual_review_blocked(Some(e));
                 } else {
                     row.request.target = Some(candidate.clone());
                     queue.push_back(self.rows.remove(index).request);
@@ -1522,6 +1553,116 @@ mod tests {
             assert_eq!(reason.as_deref(), storage.map(|s| s.to_string()).as_deref());
             assert_eq!(frozen(&next.rows[0].request), Some(&release(13)));
             assert!(next.has_skip(17));
+        }
+    }
+
+    #[test]
+    fn m28y_held_review_and_confirm_keep_manual_pause_and_exact_failed_volume() {
+        let mut q = live();
+        let mut req = request("public");
+        let game = app("public", 13);
+        q.pin(&mut req, Some(&game));
+        assert!(q.dispatch(&mut req, &game));
+        q.manual_control(17, true);
+        let full = super::super::Failure::from(StorageError::Full);
+        q.complete(17, Some(&req), Err(&full));
+
+        let mut sibling = request("public");
+        sibling.app_id = 42;
+        sibling.library = "/other-volume".into();
+        q.hold(sibling, Reason::Paused);
+        let sibling_ticket = q.rows[1].ticket;
+        let original = req.target.as_ref().unwrap();
+        let mut pending = VecDeque::new();
+        let visit = q.visit();
+        let row_id = q.rows[0].row_id;
+        let mut key = q.rows[0].ticket;
+
+        // No catalog yet: do not probe the disk or replace the last known reason.
+        assert!(!q.resolve_with_storage(key, visit, Action::Review, false, &mut pending, (
+            |_| panic!("not ready to review"),
+            |_, _| panic!("unreviewed confirm"),
+        )));
+        assert_eq!(q.rows[0].reason.paused_failure_detail(), Some(StorageError::Full.to_string().as_str()));
+
+        // The same original request is rechecked; simulate the target going offline.
+        key = q.rows[0].ticket;
+        assert!(!q.resolve_with_storage(key, visit, Action::Review, true, &mut pending, (
+            |request| {
+                assert_eq!(request.app_id, 17);
+                assert_eq!(request.target.as_ref(), Some(original));
+                Err(StorageError::Unavailable)
+            },
+            |_, _| panic!("review cannot confirm"),
+        )));
+        assert_eq!(q.rows[0].reason.paused_failure_detail(), Some(StorageError::Unavailable.to_string().as_str()));
+        assert_eq!(q.rows[0].row_id, row_id);
+        assert_eq!(q.rows[1].ticket, sibling_ticket);
+        assert!(matches!(q.rows[1].reason, Reason::Paused));
+
+        // A fresh review succeeds but the original volume becomes full before
+        // confirmation. Revalidation uses this app and reviewed target only.
+        assert!(!q.resolve_with_storage(q.rows[0].ticket, visit, Action::Review, true, &mut pending, (
+            |request| Ok(request.target.as_ref().unwrap().clone()),
+            |_, _| panic!("review cannot confirm"),
+        )));
+        assert!(matches!(q.rows[0].step(visit), Step::Review(_)));
+        assert!(!q.resolve_with_storage(q.rows[0].ticket, visit, Action::Confirm, true, &mut pending, (
+            |_| panic!("confirm cannot rebind"),
+            |candidate, app| {
+                assert_eq!(app, 17);
+                assert_eq!(candidate, original);
+                Err(StorageError::Full)
+            },
+        )));
+        // Neither the previous review key nor a different visit may probe
+        // or spend the latest confirmation.
+        for (stale_key, stale_visit) in [(key, visit), (q.rows[0].ticket, visit.wrapping_sub(1))] {
+            assert!(!q.resolve_with_storage(stale_key, stale_visit, Action::Confirm, true, &mut pending, (
+                |_| panic!("stale confirmation"),
+                |_, _| panic!("stale confirmation"),
+            )));
+        }
+        assert!(matches!(q.rows[0].step(visit), Step::Idle));
+        assert_eq!(q.rows[0].row_id, row_id);
+        assert_eq!(q.rows[0].request.target.as_ref(), Some(original));
+        assert!(q.rows[0].reconnect_ticket().is_none());
+        assert!(pending.is_empty());
+
+        // No saved pause or failed disk review can queue itself on restart.
+        let mut restored = restart(&q, &pending);
+        restored.restore(&mut pending, |_| true);
+        assert!(pending.is_empty());
+        assert_eq!(restored.rows[0].reason.paused_failure_detail(), Some(StorageError::Full.to_string().as_str()));
+        assert_eq!(restored.rows[0].request.target.as_ref(), Some(original));
+        assert_eq!(restored.rows[1].request.library, std::path::Path::new("/other-volume"));
+    }
+
+    #[test]
+    fn m28y_blocked_readback_does_not_erase_known_disk_or_create_pause() {
+        for initial in [Reason::Paused, Reason::Storage(StorageError::Full.to_string())] {
+            let paused = matches!(initial, Reason::Paused);
+            let mut q = live();
+            q.hold(request("public"), initial);
+            let visit = q.visit();
+            let mut pending = VecDeque::new();
+            assert!(!q.resolve(q.rows[0].ticket, visit, Action::Review, false, &mut pending));
+            if paused {
+                assert!(matches!(q.rows[0].reason, Reason::Paused));
+            } else {
+                assert!(matches!(&q.rows[0].reason, Reason::Storage(text) if text == &StorageError::Full.to_string()));
+            }
+            assert!(!q.resolve_with_storage(q.rows[0].ticket, visit, Action::Review, true, &mut pending, (
+                |_| Err(StorageError::Unavailable),
+                |_, _| panic!("review cannot confirm"),
+            )));
+            if paused {
+                assert_eq!(q.rows[0].reason.paused_failure_detail(), Some(StorageError::Unavailable.to_string().as_str()));
+            } else {
+                assert!(matches!(&q.rows[0].reason, Reason::Storage(text) if text == &StorageError::Unavailable.to_string()));
+            }
+            assert!(pending.is_empty());
+            assert!(q.rows[0].reconnect_ticket().is_none());
         }
     }
 

@@ -1732,17 +1732,26 @@ fn steam_clock_text(hm: &str, use_24h: bool) -> Option<String> {
     Some(format!("{}:{minute:02} {suffix}", (hour + 11) % 12 + 1))
 }
 
+fn steam_launcher_clock_text(
+    pref: SteamClockPreference,
+    system_hm: &str,
+    utc_seconds: impl FnOnce() -> Option<u64>,
+) -> Option<String> {
+    if pref.zone == 0 {
+        // Both formats share the same live system projection. In particular,
+        // 12-hour mode must not replace an expired/wake-invalidated reading
+        // with a separate localtime conversion using stale timezone rules.
+        return if pref.use_24h { None } else { steam_clock_text(system_hm, false) };
+    }
+    steam_clock_text(&gap2_clock_at(pref.zone, utc_seconds()?)?, pref.use_24h)
+}
+
 impl SettingsState {
-    pub(in crate::bigpicture) fn gap2_session_clock(&self) -> Option<String> {
+    pub(in crate::bigpicture) fn gap2_session_clock(&self, system_hm: &str) -> Option<String> {
         let (pref, _) = steam_clock_preference();
-        let use_24h = pref.use_24h;
-        if pref.zone == 0 {
-            // In 24-hour/follow-system mode the chrome already has the live clock.
-            if use_24h { return None; }
-            return steam_clock_text(&crate::bigpicture::system::local_clock_hm().0, false);
-        }
-        let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
-        steam_clock_text(&gap2_clock_at(pref.zone, seconds)?, use_24h)
+        steam_launcher_clock_text(pref, system_hm, || {
+            Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())
+        })
     }
 }
 
@@ -12687,6 +12696,33 @@ mod uiw06_system_controls {
         assert!(steam_clock_text("--:--", false).is_none());
         assert!(steam_clock_text("24:00", false).is_none());
         assert!(steam_clock_text("24:00", true).is_none());
+    }
+
+    #[test]
+    fn w53_m28y_follow_system_formats_one_current_projection_across_wake() {
+        let mut pref = SteamClockPreference { use_24h: false, ..SteamClockPreference::default() };
+        let project = |pref, system_hm: &str| {
+            steam_launcher_clock_text(pref, system_hm, || panic!("follow system must not take another reading"))
+                .unwrap_or_else(|| system_hm.to_owned())
+        };
+
+        // These are successive frames from the real SystemStatus contract:
+        // old confirmed time, no valid post-wake sample, then fresh midnight.
+        assert_eq!(project(pref, "23:59"), format!("11:59 {}", t!("PM")));
+        assert_eq!(project(pref, "--:--"), "--:--");
+        assert_eq!(project(pref, "00:00"), format!("12:00 {}", t!("AM")));
+        assert_eq!(project(pref, "12:00"), format!("12:00 {}", t!("PM")));
+
+        pref.use_24h = true;
+        assert_eq!(project(pref, "--:--"), "--:--");
+        assert_eq!(project(pref, "00:00"), "00:00");
+        assert_eq!(project(pref, "12:00"), "12:00");
+
+        // An explicitly selected launcher zone still derives from UTC
+        // and remains independent of the host-local status sample.
+        pref.zone = 4;
+        assert_eq!(steam_launcher_clock_text(pref, "--:--", || Some(16 * 3600)).as_deref(), Some("00:00"));
+        assert!(steam_launcher_clock_text(pref, "23:59", || None).is_none());
     }
 
     #[test]

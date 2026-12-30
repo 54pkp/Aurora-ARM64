@@ -84,8 +84,13 @@ impl FrameGenEnv {
     /// Capture LSFG-VK environment variables strictly read-only from the current process.
     pub(crate) fn from_process_env() -> Self {
         let get = |key: &str| std::env::var(key).ok();
+        let disabled = is_env_flag_enabled(get("DISABLE_LSFG_VK").as_deref());
         Self {
-            enable_lsfg_vk: get("ENABLE_LSFG_VK"),
+            enable_lsfg_vk: if disabled {
+                None
+            } else {
+                get("ENABLE_LSFG_VK").or_else(|| get("ENABLE_LSFG"))
+            },
             multiplier: get("LSFG_MULTIPLIER"),
             present_mode: get("LSFG_PRESENT_MODE").or_else(|| get("LSFG_VK_PRESENT_MODE")),
         }
@@ -664,6 +669,7 @@ fn game_pipeline_intent_with_strict(raw: &str, strict: bool) -> PipelineIntent {
     let mut sgsr = false;
     let mut vela = false;
     let mut lsfg_disabled = false;
+    let mut multiplier_disabled = false;
     let mut sgsr_disabled = false;
     let mut vela_disabled = false;
     let mut multiplier = None;
@@ -686,12 +692,23 @@ fn game_pipeline_intent_with_strict(raw: &str, strict: bool) -> PipelineIntent {
                 fg |= v == "0";
                 lsfg_disabled |= v == "1";
             }
+            "ENABLE_SGSR" | "ENABLE_LSFG_SGSR" => {
+                sgsr |= is_env_flag_enabled(Some(v));
+                sgsr_disabled |= matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no");
+            }
             "DISABLE_LSFG_SGSR" => {
                 sgsr |= v == "0";
                 sgsr_disabled |= v == "1";
             }
             "LSFG_MULTIPLIER" => {
-                multiplier = v.parse::<u8>().ok().filter(|m| (2..=4).contains(m));
+                if let Some(m) = v.parse::<u8>().ok().filter(|m| (2..=4).contains(m)) {
+                    fg = true;
+                    multiplier = Some(m);
+                    multiplier_disabled = false;
+                } else {
+                    multiplier = None;
+                    multiplier_disabled = matches!(v, "0" | "1");
+                }
             }
             "ENABLE_VELA" | "VELA_ENABLED" | "VELA_FRAMEGEN" => {
                 vela |= is_env_flag_enabled(Some(v));
@@ -709,8 +726,9 @@ fn game_pipeline_intent_with_strict(raw: &str, strict: bool) -> PipelineIntent {
             _ => {}
         }
     }
-    PipelineIntent { lsfg: fg && !lsfg_disabled, vela: vela && !vela_disabled,
-        sgsr: sgsr && !sgsr_disabled, multiplier, ..Default::default() }
+    let lsfg = fg && !lsfg_disabled && !multiplier_disabled;
+    PipelineIntent { lsfg, vela: vela && !vela_disabled,
+        sgsr: sgsr && !sgsr_disabled, multiplier: if lsfg { multiplier } else { None }, ..Default::default() }
 }
 
 pub(super) fn configured_pipeline(raw: &str) -> ConfiguredPipeline {
@@ -743,7 +761,7 @@ pub(super) fn publish_pipeline_preference(ctx: &egui::Context, scope: Option<Pip
     intent: Option<PipelineIntent>, now: std::time::Instant) {
     let key = egui::Id::unique(PIPELINE_PREFERENCE_KEY);
     ctx.data_mut(|d| {
-        if let Some(scope) = scope {
+        if let Some(scope) = scope.filter(|s| s.viewport == ctx.viewport_id()) {
             d.insert_temp(key, PipelinePreference { scope, intent, sampled_at: now });
         } else {
             d.remove::<PipelinePreference>(key);
@@ -2263,5 +2281,84 @@ mod w21_launch_scope_tests {
         assert_eq!(configured_pipeline("DISABLE_LSFG_SGSR=0 %command%"), ConfiguredPipeline::Upscale);
         assert_eq!(configured_pipeline("ENABLE_LSFG_VK=1 LSFG_MULTIPLIER=3 %command%"),
                    ConfiguredPipeline::FrameGeneration(Some(3)));
+    }
+
+    #[test]
+    fn w53_m28w_framegen_lifecycle_multiplier_and_exit_reset_prevent_stale_2x_leak() {
+        use std::time::{Duration, Instant, UNIX_EPOCH};
+
+        // 1. Missing layer with session request stays Unavailable (never active).
+        let req_2x = FrameGenEnv {
+            enable_lsfg_vk: Some("1".into()),
+            multiplier: Some("2".into()),
+            present_mode: None,
+        };
+        let missing = detect_framegen_from(false, false, &req_2x);
+        assert_eq!(missing.state, FrameGenState::Unavailable);
+        assert_eq!(missing.backend, FrameGenBackend::None);
+
+        // 2. Multiplier-only opt-in vs explicit 0x/1x disable and cleared multiplier.
+        assert_eq!(
+            configured_pipeline("LSFG_MULTIPLIER=3 %command%"),
+            ConfiguredPipeline::FrameGeneration(Some(3))
+        );
+        let disabled_1x = game_pipeline_intent("ENABLE_LSFG_VK=1 LSFG_MULTIPLIER=1 %command%");
+        assert!(!disabled_1x.lsfg);
+        assert_eq!(disabled_1x.configured(), ConfiguredPipeline::None);
+        assert_eq!(disabled_1x.multiplier, None);
+        let disabled_0 = game_pipeline_intent("ENABLE_LSFG_VK=0 LSFG_MULTIPLIER=2 %command%");
+        assert!(!disabled_0.lsfg);
+        assert_eq!(disabled_0.multiplier, None);
+        let sgsr_only = game_pipeline_intent("ENABLE_SGSR=1 %command%");
+        assert!(sgsr_only.sgsr && !sgsr_only.lsfg);
+        assert_eq!(sgsr_only.configured(), ConfiguredPipeline::Upscale);
+
+        // 3. Starting/launching (count=0 or single receipt) is not confirmed active;
+        //    exiting clears scoped 2x preference so the next game cannot inherit it.
+        let ctx = egui::Context::default();
+        let now = Instant::now();
+        let scope_a = PipelinePreferenceScope::new(7, 1, 100, 1, ctx.viewport_id(), 1).unwrap();
+        let scope_b = PipelinePreferenceScope::new(7, 1, 200, 2, ctx.viewport_id(), 1).unwrap();
+        let intent_2x = game_pipeline_intent("ENABLE_LSFG_VK=1 LSFG_MULTIPLIER=2 %command%");
+        assert_eq!(intent_2x.configured(), ConfiguredPipeline::FrameGeneration(Some(2)));
+        publish_pipeline_preference(&ctx, Some(scope_a), Some(intent_2x), now);
+        assert_eq!(current_pipeline_preference(&ctx, scope_a, now).unwrap().intent, Some(intent_2x));
+        assert!(current_pipeline_preference(&ctx, scope_b, now).is_none());
+
+        // Mismatched viewport publication clears rather than storing stale state.
+        let foreign = PipelinePreferenceScope::new(
+            7, 1, 100, 1, egui::ViewportId::from_hash_of("foreign-viewport"), 1,
+        ).unwrap();
+        publish_pipeline_preference(&ctx, Some(foreign), Some(intent_2x), now);
+        assert!(current_pipeline_preference(&ctx, scope_a, now).is_none());
+
+        // Explicit exit reset clears preference before game B starts.
+        publish_pipeline_preference(&ctx, Some(scope_a), Some(intent_2x), now);
+        publish_pipeline_preference(&ctx, None, None, now);
+        assert!(current_pipeline_preference(&ctx, scope_a, now).is_none());
+        assert!(current_pipeline_preference(&ctx, scope_b, now).is_none());
+
+        // 4. Producer receipts across launching -> running -> exit -> next game.
+        let wall = UNIX_EPOCH + Duration::from_secs(500);
+        let launch_a = (100, 1);
+        let launch_b = (200, 2);
+        let starting = parse_layer_report(
+            br#"{"app_id":"100","launch_revision":1,"fg_active":true,"native_fps":40.0,"output_fps":40.0,"actual_gen_frames":0}"#,
+            launch_a,
+        ).unwrap();
+        assert!(!observed_framegen(Some(starting)));
+        let running = parse_layer_report(
+            br#"{"app_id":"100","launch_revision":1,"fg_active":true,"native_fps":40.0,"output_fps":120.0,"actual_gen_frames":12}"#,
+            launch_a,
+        ).unwrap();
+        assert!(observed_framegen(Some(running)));
+        let mut snap = FrameGenSnapshot {
+            launch: Some(launch_a),
+            report: Some((wall + Duration::from_secs(1), running)),
+            ..Default::default()
+        };
+        // Next game B must reject and destructively clear game A's report.
+        assert!(snap.take_qam_readout_at(launch_b, wall, wall + Duration::from_secs(2), now).is_none());
+        assert!(snap.report.is_none());
     }
 }

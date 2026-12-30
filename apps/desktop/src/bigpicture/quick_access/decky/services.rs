@@ -124,6 +124,7 @@ fn launch_wrapper_readout(raw: &str) -> Option<WrapperReadout> {
     if words[marker+1..].contains(&"%command%") { return None; }
     let mut out = WrapperReadout::default();
     let mut disabled = [false; 4];
+    let mut lsfg_from_multiplier = false;
     let labels = ["lsfg-vk", "vela", "armada","sgsr"];
     let mut prefix = true;
     for raw in &words[..marker] {
@@ -143,21 +144,26 @@ fn launch_wrapper_readout(raw: &str) -> Option<WrapperReadout> {
                     || !key.bytes().all(|c|c.is_ascii_alphanumeric() || c == b'_') { return None; }
                 let (id, on) = match key {
                     "ENABLE_LSFG"|"ENABLE_LSFG_VK" => (0,true), "DISABLE_LSFG_VK" => (0,false),
-                    "DISABLE_LSFG_SGSR" => (3,false),
+                    "ENABLE_SGSR"|"ENABLE_LSFG_SGSR" => (3,true), "DISABLE_LSFG_SGSR" => (3,false),
                     "LSFG_MULTIPLIER"=>{
-                        if !value.parse::<u8>().ok().is_some_and(|n|(2..=4).contains(&n))
-                            && !out.out_of_range.contains(&"lsfg-multiplier"){out.out_of_range.push("lsfg-multiplier");}
+                        if value.parse::<u8>().ok().is_some_and(|n|(2..=4).contains(&n)) {
+                            lsfg_from_multiplier = true;
+                        } else {
+                            if matches!(value, "0" | "1") { disabled[0] = true; }
+                            if !out.out_of_range.contains(&"lsfg-multiplier"){out.out_of_range.push("lsfg-multiplier");}
+                        }
                         continue;
                     }
-                    "ENABLE_VELA" => (1,true), "DISABLE_VELA" => (1,false),
+                    "ENABLE_VELA"|"VELA_ENABLED"|"VELA_FRAMEGEN"|"VELA_NPUFG" => (1,true), "DISABLE_VELA" => (1,false),
                     "ENABLE_ARMADA_CONTROL" => (2,true), "DISABLE_ARMADA_CONTROL" => (2,false),
                     _ => continue,
                 };
-                match value {
-                    "1" if on => id, "0" if on => { disabled[id] = true; continue; }
-                    "1" => { disabled[id] = true; continue; }
-                    "0" if matches!(key,"DISABLE_LSFG_SGSR"|"DISABLE_LSFG_VK")=>id,
-                    "0" => continue,
+                match value.to_ascii_lowercase().as_str() {
+                    "1"|"true"|"yes"|"on" if on => id,
+                    "0"|"false"|"no"|"off" if on => { disabled[id] = true; continue; }
+                    "1"|"true"|"yes"|"on" => { disabled[id] = true; continue; }
+                    "0"|"false"|"no"|"off" if matches!(key,"DISABLE_LSFG_SGSR"|"DISABLE_LSFG_VK")=>id,
+                    "0"|"false"|"no"|"off" => continue,
                     _ => return None,
                 }
             }
@@ -168,6 +174,9 @@ fn launch_wrapper_readout(raw: &str) -> Option<WrapperReadout> {
         if out.names.contains(&name) {
             if !out.duplicates.contains(&name) { out.duplicates.push(name); }
         } else { out.names.push(name); }
+    }
+    if lsfg_from_multiplier && !disabled[0] && !out.names.contains(&labels[0]) {
+        out.names.push(labels[0]);
     }
     if out.names.contains(&labels[0]) && out.names.contains(&labels[1]) { out.conflicts.push("frame-generation"); }
     if out.names.contains(&"sgsr") && out.names.contains(&"vela"){out.conflicts.push("upscaling");}
@@ -3474,5 +3483,49 @@ mod wave25_wrapper_bounds {
         }
         assert!(launch_wrapper_readout(&format!("{} %command%","env ".repeat(96))).is_none());
         assert!(launch_wrapper_readout(&format!("{} %command%","x".repeat(2049))).is_none());
+    }
+
+    #[test]
+    fn w53_m28w_wrapper_readout_detects_vela_aliases_booleans_and_multiplier_without_false_dups() {
+        for raw in [
+            "ENABLE_LSFG_VK=1 VELA_ENABLED=1 %command%",
+            "ENABLE_LSFG_VK=true VELA_ENABLED=true %command%",
+            "ENABLE_LSFG_VK=on VELA_FRAMEGEN=yes %command%",
+            "VELA_NPUFG=1 lsfg-vk %command%",
+            "LSFG_MULTIPLIER=3 VELA_ENABLED=1 %command%",
+        ] {
+            let out = launch_wrapper_readout(raw).expect(raw);
+            assert!(out.names.contains(&"lsfg-vk"), "{raw}: {out:?}");
+            assert!(out.names.contains(&"vela"), "{raw}: {out:?}");
+            assert!(out.conflicts.contains(&"frame-generation"), "{raw}: {out:?}");
+        }
+
+        // Valid LSFG_MULTIPLIER paired with ENABLE_LSFG_VK must not report a duplicate.
+        let paired = launch_wrapper_readout("ENABLE_LSFG_VK=1 LSFG_MULTIPLIER=3 %command%").unwrap();
+        assert_eq!(paired.names, ["lsfg-vk"]);
+        assert!(paired.duplicates.is_empty());
+        assert!(paired.conflicts.is_empty());
+        assert!(paired.out_of_range.is_empty());
+
+        // Disabled LSFG with leftover 2x multiplier must not report lsfg-vk active.
+        let disabled = launch_wrapper_readout("ENABLE_LSFG_VK=0 LSFG_MULTIPLIER=2 %command%").unwrap();
+        assert!(disabled.names.is_empty());
+        assert!(disabled.conflicts.is_empty());
+
+        // Vela NPU SR coexists with LSFG-VK without frame-generation conflict.
+        let coexist = launch_wrapper_readout("ENABLE_LSFG_VK=1 VELA_NPUSR=1 %command%").unwrap();
+        assert_eq!(coexist.names, ["lsfg-vk"]);
+        assert!(coexist.conflicts.is_empty());
+
+        // Explicit 1x multiplier with ENABLE_LSFG=1 flags out_of_range and conflict.
+        let one_x = launch_wrapper_readout("ENABLE_LSFG=1 LSFG_MULTIPLIER=1 %command%").unwrap();
+        assert!(one_x.out_of_range.contains(&"lsfg-multiplier"));
+        assert!(one_x.conflicts.contains(&"lsfg-vk"));
+
+        // Explicit empty string resets per-app launch options cleanly.
+        assert_eq!(
+            parse_host_action("set_launch_options", &json!({"appid": 42, "options": ""})),
+            Ok(HostServiceAction::SetLaunchOptions { appid: 42, options: String::new() })
+        );
     }
 }

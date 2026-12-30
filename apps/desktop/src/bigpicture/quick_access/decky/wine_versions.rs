@@ -153,6 +153,19 @@ pub(super) struct Picker {
     read_focus: Option<ReadFocus>,
 }
 
+fn nonblank(value: &str) -> bool {
+    !value.trim().is_empty() && !value.chars().any(char::is_control)
+}
+
+fn format_version_status(verified: Option<&str>, current: Option<&str>) -> String {
+    match (verified, current) {
+        (Some(version), _) => version.to_owned(),
+        (None, Some(saved)) if nonblank(saved) => format!("{} ({saved})", t!("Unavailable")),
+        (None, Some(_)) => t!("Unavailable").to_owned(),
+        (None, None) => t!("Not set").to_owned(),
+    }
+}
+
 fn allowed(
     host: Option<&str>,
     available: &[String],
@@ -163,8 +176,8 @@ fn allowed(
     match request {
         Some(value) => {
             custom_wrapper == Some(false)
-                && !value.is_empty()
-                && host.is_some_and(|h| !h.is_empty())
+                && nonblank(value)
+                && host.is_some_and(nonblank)
                 && current != Some(value)
                 && available.iter().any(|known| known == value)
         }
@@ -183,14 +196,14 @@ fn witnessed_version<T: PartialEq>(
 ) -> bool {
     original == refreshed
         && custom_wrapper == Some(false)
-        && !version.is_empty()
+        && nonblank(version)
         && available.iter().any(|known| known == version)
 }
 
 fn verified_arm64_carrier(host: Option<&str>, available: &[String]) -> bool {
     // The backend only fills available from an inspected ARM64 payload with
     // a registered, explicit host. A display name alone proves neither fact.
-    host.is_some_and(|key| !key.is_empty()) && available.iter().any(|version| !version.is_empty())
+    host.is_some_and(nonblank) && available.iter().any(|version| nonblank(version))
 }
 
 fn verified_selection<'a>(
@@ -202,7 +215,7 @@ fn verified_selection<'a>(
     current.filter(|saved| {
         custom_wrapper == Some(false)
             && verified_arm64_carrier(host, available)
-            && !saved.is_empty()
+            && nonblank(saved)
             && available.iter().any(|version| version.as_str() == *saved)
     })
 }
@@ -326,7 +339,8 @@ impl Picker {
                         witness, snap, version, &snap.available, self.custom_wrapper,
                     ) =>
             {
-                self.row_id("wine-version-select").with((app, snap.host.as_deref(), version.as_str()))
+                let host = snap.host.as_deref().filter(|h| nonblank(h));
+                self.row_id("wine-version-select").with((app, host, version.as_str()))
             }
             _ => self.row_id("wine-version-refresh"),
         }
@@ -361,6 +375,31 @@ impl Picker {
         });
     }
 
+    /// Synchronize target binding. Returns `(return_early, consume_press)`.
+    /// Preserves the return press fence across `close()` -> same-game rebind.
+    fn reconcile_target(&mut self, current: Option<Target>) -> (bool, bool) {
+        if current != self.target {
+            // Drop the old receiver and any pending A press. A result from a different
+            // owner/game, even with the same displayed Wine version, cannot be applied here.
+            let was_bound = self.target.is_some();
+            let was_returning = self.return_pending;
+            self.reset();
+            self.target = current;
+            if was_bound {
+                self.return_pending = true;
+                return (true, true);
+            }
+            if was_returning {
+                return (false, true);
+            }
+        }
+        if self.return_pending {
+            self.return_pending = false;
+            return (false, true);
+        }
+        (false, false)
+    }
+
     pub(super) fn show(
         &mut self,
         rows: &mut DrawerRows<'_>,
@@ -369,22 +408,13 @@ impl Picker {
         detail: Option<u32>,
     ) -> bool {
         let current = target(f, playback, detail);
-        if current != self.target {
-            // Drop the old receiver and any pending A press. A result from a different
-            // owner/game, even with the same displayed Wine version, cannot be applied here.
-            let was_bound = self.target.is_some();
-            self.reset();
-            self.target = current;
-            if was_bound {
-                self.return_pending = true;
-                rows.focus.take_press();
-                rows.ui.ctx().request_repaint();
-                return true;
-            }
-        }
-        if self.return_pending {
+        let (return_early, consume_press) = self.reconcile_target(current);
+        if consume_press {
             rows.focus.take_press();
-            self.return_pending = false;
+        }
+        if return_early {
+            rows.ui.ctx().request_repaint();
+            return true;
         }
         let Some(target) = self.target.as_ref() else {
             rows.note(t!(
@@ -454,7 +484,7 @@ impl Picker {
         let Some(snap) = self.snapshot.as_ref() else {
             return true;
         };
-        let host = snap.host.as_deref();
+        let host = snap.host.as_deref().filter(|h| nonblank(h));
         let current = snap.current.as_deref();
         let verified = verified_selection(current, host, &snap.available, self.custom_wrapper);
         if let Some(host) = host {
@@ -466,11 +496,7 @@ impl Picker {
                 rows.note(&format!("{}: {}", t!("Proton host"), host));
             }
         }
-        let version_status = match (verified, current) {
-            (Some(version), _) => version.to_owned(),
-            (None, Some(saved)) => format!("{} ({saved})", t!("Unavailable")),
-            (None, None) => t!("Not set").to_owned(),
-        };
+        let version_status = format_version_status(verified, current);
         rows.note(&format!("{}: {}", t!("Wine version"), version_status));
         let mut request = None;
         if current.is_some()
@@ -483,15 +509,16 @@ impl Picker {
             rows.note(t!("This game's custom launch wrapper prevents Wine version verification. Temporarily remove the wrapper in Properties > Launch Options, or leave the Wine version unset."));
         } else if self.custom_wrapper.is_none() {
             rows.note(t!("Wine version information is unavailable."));
-        } else if snap.host.as_deref().is_none_or(str::is_empty) {
+        } else if host.is_none() {
             rows.note(t!(
                 "Select a Proton host for this game in Compatibility first."
             ));
-        } else if !snap.available.iter().any(|version| !version.is_empty()) {
+        } else if !snap.available.iter().any(|version| nonblank(version)) {
             rows.note(t!("No verified Wine version for this Proton host."));
         } else {
+            let mut seen = std::collections::HashSet::new();
             for version in &snap.available {
-                if version.is_empty() {
+                if !nonblank(version) || !seen.insert(version.as_str()) {
                     continue;
                 }
                 let selected = verified == Some(version.as_str());
@@ -781,5 +808,97 @@ mod tests {
         }
         assert!(!allowed(Some("host"), &versions, None, Some("11.0"), None));
         assert!(allowed(None, &[], Some("11.0"), None, None));
+    }
+
+    #[test]
+    fn w53_wine_picker_close_preserves_return_press_fence_and_game_switch_retires_state() {
+        let game_a = Target {
+            owner: 17,
+            login_epoch: 3,
+            playing_revision: 5,
+            playback: Playback::Idle,
+            app: 101,
+            title: "Synthetic Game A".into(),
+        };
+        let game_b = Target {
+            app: 202,
+            title: "Synthetic Game B".into(),
+            ..game_a.clone()
+        };
+
+        // Terminal Back/Cancel inside subpage must still consume any queued press
+        // when the same game rebinds on the return frame.
+        let mut picker = Picker {
+            target: Some(game_a.clone()),
+            open: true,
+            read_failed: true,
+            write_notice: Some(WriteNotice::Unconfirmed),
+            ..Default::default()
+        };
+        picker.close();
+        assert!(picker.return_pending);
+        assert!(picker.target.is_none());
+        assert_eq!(picker.reconcile_target(Some(game_a.clone())), (false, true));
+        assert!(!picker.return_pending);
+        assert!(!picker.open);
+        assert_eq!(picker.target.as_ref(), Some(&game_a));
+        assert_eq!(picker.reconcile_target(Some(game_a.clone())), (false, false));
+
+        // Switching from Game A to Game B retires any in-flight read and
+        // consumes press on both the retirement frame and the repaint frame.
+        let (tx, rx) = mpsc::channel();
+        picker.open = true;
+        picker.pending = Some(PendingRead { rx, started: Instant::now() });
+        assert_eq!(picker.reconcile_target(Some(game_b.clone())), (true, true));
+        assert!(tx.send(Err(std::io::ErrorKind::Interrupted.into())).is_err());
+        assert!(!picker.open);
+        assert_eq!(picker.target.as_ref(), Some(&game_b));
+        assert!(picker.return_pending);
+        assert_eq!(picker.reconcile_target(Some(game_b.clone())), (false, true));
+        assert!(!picker.return_pending);
+    }
+
+    #[test]
+    fn w53_wine_picker_rejects_blank_or_control_host_and_versions_and_formats_status() {
+        let blank_versions = vec!["   ".to_owned(), "\t\n".to_owned(), "\u{0007}".to_owned()];
+        let valid_versions = vec!["11.0".to_owned()];
+
+        assert!(!verified_arm64_carrier(Some("   "), &valid_versions));
+        assert!(!verified_arm64_carrier(Some("host\n"), &valid_versions));
+        assert!(!verified_arm64_carrier(Some("explicit-host"), &blank_versions));
+        assert_eq!(
+            verified_selection(Some("   "), Some("explicit-host"), &blank_versions, Some(false)),
+            None
+        );
+        assert!(!allowed(
+            Some("   "),
+            &valid_versions,
+            None,
+            Some("11.0"),
+            Some(false)
+        ));
+        assert!(!allowed(
+            Some("explicit-host"),
+            &blank_versions,
+            None,
+            Some("   "),
+            Some(false)
+        ));
+        assert!(!witnessed_version(
+            &1_u8,
+            &1_u8,
+            "   ",
+            &blank_versions,
+            Some(false)
+        ));
+
+        // Corrupt/blank persisted values show "Unavailable" (not "Unavailable ()")
+        // while still allowing explicit Clear.
+        assert_eq!(format_version_status(None, Some("   ")), t!("Unavailable"));
+        assert_eq!(format_version_status(None, Some("")), t!("Unavailable"));
+        assert_eq!(format_version_status(None, Some("10.0")), format!("{} (10.0)", t!("Unavailable")));
+        assert_eq!(format_version_status(Some("11.0"), Some("11.0")), "11.0");
+        assert_eq!(format_version_status(None, None), t!("Not set"));
+        assert!(allowed(None, &[], Some("   "), None, Some(false)));
     }
 }
