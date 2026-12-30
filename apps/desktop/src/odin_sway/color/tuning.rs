@@ -129,7 +129,15 @@ impl Tuning {
     // function. Preview grid coordinates are exact fitted LUT knots, not RGB
     // screen captures, backlight settings or proof of an applied output.
     pub(super) fn map_source(self, curve: Curve, encoded: [f64; 3]) -> [f64; 3] {
-        self.apply(curve.map(encoded))
+        let original = curve.map(encoded);
+        // The paired runtime Soft preset is derived from the actual stock
+        // table's stored 16-bit knots. Use those same knots in both previews
+        // and the offline export. Arbitrary draft combination remains preview.
+        if self == Self::SOFT {
+            self.apply(original.map(|v| (v.clamp(0., 1.) * 65535.).round() / 65535.))
+        } else {
+            self.apply(original)
+        }
     }
 
     pub(super) fn from_steps(indices: [usize; 4]) -> Option<Self> {

@@ -1341,6 +1341,37 @@ pub(crate) fn observe_display_mode_hint(wake: u64, generation: u64, connector: &
 /// Nonblocking scheduling: a single worker, one current request ticket,
 /// finite read time and bounded failure backoff. A stale request can never
 /// publish a result after its scope/sequence changes.
+pub(crate) use super::ipc::ManagedHdrProfile;
+
+/// The actual paired compositor owns admission, request revision and the
+/// physical receipt. Reuse the existing supervised peer/watch and pin the
+/// socket instance/wake across connect and response; an env hint is insufficient.
+pub(crate) async fn read_or_select_managed_hdr(
+    wake: u64, edit: Option<(ManagedHdrProfile, u8)>,
+) -> Option<ManagedHdrProfile> {
+    use crate::odin_resume::recovery::global_wake_epoch;
+    use super::recording_scope::ManagedPeer;
+    let req = Request::detect(false)?;
+    let scope = display_scope(wake)?;
+    if scope.connection.as_ref() != Some(&req.display_connection()) { return None; }
+    let watch = {
+        let cache = DISPLAY_FEEDBACK.try_lock().ok()?;
+        if cache.scope.as_ref() != Some(&scope) { return None; }
+        cache.watch.clone()?
+    };
+    let current = || global_wake_epoch() == wake && !*watch.retired.borrow()
+        && socket_instance(&req.socket).as_ref() == Some(&watch.connection)
+        && ManagedPeer::current().as_ref() == Some(&watch.peer);
+    if !current() { return None; }
+    let mut socket = timeout(Duration::from_millis(200), UnixStream::connect(&req.socket)).await.ok()?.ok()?;
+    let credential = socket.peer_cred().ok()?;
+    if credential.pid() != Some(req.pid) || credential.uid() != unsafe { libc::geteuid() } || !current() {
+        return None;
+    }
+    let result = ipc::managed_hdr_profile(&mut socket, edit).await?;
+    current().then_some(result)
+}
+
 pub(crate) fn schedule_display_feedback(ctx: &egui::Context, wake: u64) {
     schedule_display_feedback_inner(ctx, wake, None);
 }
