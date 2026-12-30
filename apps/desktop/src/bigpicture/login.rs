@@ -3348,7 +3348,7 @@ fn m29h_login_offline_and_account_picker_scale_scroll_hit() {
                     assert!(!login_hit.clicked(), "remove cannot sign in to the synthetic account");
                     assert_eq!(remove_hit.clicked(), expected);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
             }
         }
     }

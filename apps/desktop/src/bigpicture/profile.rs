@@ -4994,9 +4994,10 @@ mod tests {
             let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0 * scale, 260.0 * scale));
             for id in ["Summer", "FutureFixture", ""] {
                 draft.theme = id.into();
-                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                     paint_theme_preview(ui, &theme, view.shrink(12.0 * scale), &state, &draft, scale, steam_skin);
                 });
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let has = |label: &str| out.shapes.iter().any(|shape| {
                     matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == label)
                 });

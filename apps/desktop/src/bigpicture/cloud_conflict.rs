@@ -5145,7 +5145,7 @@ mod tests {
                 let ctx = egui::Context::default();
                 ui::install_fonts(&ctx);
                 for (steam, text_s) in [(true, 1.0), (true, 1.5), (false, 1.0), (false, 1.5)] {
-                    let _output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                         let mut session = ReviewSession::open(7, 440, PathBuf::from("synthetic/copy"),
                             sample_local_only_report(), None, DriveLocation::Internal, 10);
                         let cancel = Action(Cancel);
@@ -5179,6 +5179,7 @@ mod tests {
                         assert_eq!(press(&[(Press::A, false), (Press::B, false)], 14), Some(Cancel));
                         assert_eq!(session.selected_source(), None);
                     });
+                    crate::test_textures::finish_frame(&ctx, &mut output);
                 }
             });
         }

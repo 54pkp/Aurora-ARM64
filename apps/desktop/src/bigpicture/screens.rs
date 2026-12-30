@@ -5707,10 +5707,11 @@ mod w20_news_visits {
             fonts.families.insert(w::font_medium(19.0).family, faces);
             ctx.set_fonts(fonts);
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width + 16.0, 200.0));
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 ui.set_clip_rect(screen);
                 paint_news_metadata(ui.painter(), pos2(8.0, 8.0), &event, scale, Color32::WHITE, width);
             });
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let expected = format!("{} · {}", i18n::tr_dyn(event.kind.label()),
                 ui::date(news_local_wall_time(event.time).unwrap_or(event.time)));
             assert!(out.shapes.iter().any(|s| matches!(&s.shape,

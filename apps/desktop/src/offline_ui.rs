@@ -1475,7 +1475,7 @@ fn m29h_desktop_offline_modal_scale_scroll_hit() {
                 });
                 assert!(rendered.content_size.y > viewport.height());
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             point
         };
         assert!(content(Vec::new(), None, false).is_none());
