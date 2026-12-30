@@ -292,4 +292,23 @@ mod tests {
         assert_eq!(manual_targets(1, &games).count(), 0);
         assert_eq!(manual_targets(1, &[]).count(), 0);
     }
+
+    #[test]
+    fn empty_manifest_never_passes_or_produces_repair_files() {
+        let empty = VerifyReport::default();
+        assert_eq!(classify(&empty), Outcome::Incomplete);
+        assert!(repair_files(&empty).is_none());
+
+        let stray_ok = VerifyReport { files: 0, ok: 1, ..Default::default() };
+        assert_eq!(classify(&stray_ok), Outcome::Incomplete);
+        assert!(repair_files(&stray_ok).is_none());
+
+        let stray_missing = VerifyReport { files: 0, missing: vec!["bin/app".into()], ..Default::default() };
+        assert_eq!(classify(&stray_missing), Outcome::Incomplete);
+        assert!(repair_files(&stray_missing).is_none());
+
+        let cancelled_empty = VerifyReport { files: 0, cancelled: true, ..Default::default() };
+        assert_eq!(classify(&cancelled_empty), Outcome::Cancelled);
+        assert!(repair_files(&cancelled_empty).is_none());
+    }
 }
