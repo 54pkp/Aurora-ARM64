@@ -45,6 +45,12 @@ fn drain_reply_events(ctx: &Context) {
     )));
 }
 
+fn clear_reply_ime(ctx: &Context) {
+    if ctx.current_pass_index() == 0 {
+        ctx.output_mut(|out| out.ime = None);
+    }
+}
+
 impl Editor {
     fn retire_occluded_input(&mut self, draft: &str, cursor: Option<osk::ActivityCursor>) {
         self.keyboard.retire_occluded_activity_input();
@@ -64,6 +70,7 @@ impl Editor {
         // surface, held triggers and pending input on real focus loss.
         self.keyboard.accepts_input(ctx);
         self.keyboard.discard_presses();
+        clear_reply_ime(ctx);
     }
 
     /// Call only after this exact field was registered in a fresh visible
@@ -272,6 +279,7 @@ impl Actions {
         let before_edit = ed.keyboard.activity_cursor(ed.target, &self.draft);
         if !bounds.is_finite() || !bounds.is_positive() || !scale.is_finite() || scale <= 0.0 {
             drain_reply_events(ctx);
+            clear_reply_ime(ctx);
             if stable {
                 ed.concealed = true;
                 ed.retire_occluded_input(&self.draft, before_edit);
@@ -370,21 +378,49 @@ impl Actions {
             ed.concealed = true;
             ed.retire_occluded_input(&self.draft, before_edit);
         }
+        let offer_ime = cfg!(any(test, target_os = "linux"))
+            && visible && !close && !apply && !ed.keyboard.has_extended_popup();
+        let mut ime_target: Option<(Rect, Rect)> = None;
         if let Some((field, inner)) = home_field {
             p.rect_filled(field, 4.0 * scale, Color32::from_rgb(43, 53, 67));
-            osk::paint_single_line_selection(&p, inner, &self.draft, t!("Reply"), w::font(18.0 * scale), theme,
+            let font = w::font(18.0 * scale);
+            osk::paint_single_line_selection(&p, inner, &self.draft, t!("Reply"), font.clone(), theme,
                 now, true, ed.keyboard.caret, ed.keyboard.activity_selection_range(&self.draft));
+            if offer_ime {
+                let cursor_rect = osk::single_line_ime_cursor_rect(
+                    &p.with_clip_rect(inner), inner, &self.draft, font, theme.text, ed.keyboard.caret,
+                );
+                ime_target = Some((inner, cursor_rect));
+            }
         }
         if let Some((field, inner)) = detail_field {
             p.rect_filled(field, 4.0 * scale, Color32::from_rgb(43, 53, 67));
             let blink = if paint::is_reduced_motion_ctx(ctx) || ((now * 2.0) as u64).is_multiple_of(2) {
                 1.0
             } else { 0.25 };
-            paint_wrapped_reply(
+            let cursor_rect = paint_wrapped_reply(
                 &p, inner, &self.draft, w::font((18.0 * scale).min(inner.height() * 0.76)),
                 theme.text, theme.text_faint, theme.accent, blink, ed.keyboard.caret,
                 ed.keyboard.activity_selection_range(&self.draft), &mut ed.scroll_y,
             );
+            if offer_ime && let Some(cursor_rect) = cursor_rect {
+                ime_target = Some((inner, cursor_rect));
+            }
+        }
+        if let Some((rect, cursor_rect)) = ime_target
+            && rect.is_finite() && rect.is_positive() && cursor_rect.is_finite()
+        {
+            let to_global = ctx.layer_transform_to_global(ui.layer_id()).unwrap_or_default();
+            ctx.output_mut(|out| {
+                out.ime = Some(egui::output::IMEOutput {
+                    purpose: egui::IMEPurpose::Normal,
+                    rect: to_global * rect,
+                    cursor_rect: to_global * cursor_rect,
+                    should_interrupt_composition: false,
+                });
+            });
+        } else {
+            clear_reply_ime(ctx);
         }
         if close || apply {
             let cursor = if close && !visible { before_edit } else {
@@ -409,6 +445,7 @@ impl Actions {
         bp.focus.by_pointer = false;
         bp.focus.moved = true;
         bp.recording_fresh_a = false;
+        clear_reply_ime(ctx);
         ctx.request_repaint();
     }
 }
@@ -435,10 +472,10 @@ fn paint_wrapped_reply(
     p: &egui::Painter, inner: Rect, text: &str, font: egui::FontId,
     ink: Color32, faint: Color32, accent: Color32, blink: f32, caret: usize,
     selection: Option<std::ops::Range<usize>>, scroll_y: &mut f32,
-) {
+) -> Option<Rect> {
     let clip = inner.intersect(p.clip_rect());
     if !clip.is_finite() || !clip.is_positive() {
-        return;
+        return None;
     }
     let p = p.with_clip_rect(clip);
     let cursor = egui::text::CCursor::new;
@@ -487,6 +524,10 @@ fn paint_wrapped_reply(
     if !y.is_empty() {
         p.vline(x, y, egui::Stroke::new(stroke_width, accent.gamma_multiply(blink)));
     }
+    let cx = x.clamp(clip.left(), clip.right());
+    let top = caret.top().clamp(clip.top(), clip.bottom());
+    let bottom = caret.bottom().clamp(top, clip.bottom());
+    Some(Rect::from_min_max(pos2(cx, top), pos2(cx, bottom)))
 }
 
 #[cfg(test)]
@@ -946,6 +987,133 @@ fn w53_thread_reply_never_edits_until_actual_field_visible() {
                             }
                         }
                     });
+                    textures.finish(&mut out);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_thread_reply_publishes_wayland_ime_rect_only_when_visible_and_focused() {
+    use crate::bigpicture::{osk_prefs::{OskPositionMode, OskPreferences}, steam_skin_switch::ActiveSkin};
+    use crate::test_textures::FrameTextures;
+    use egui::{Event, IMEPurpose, RawInput, ViewportId};
+    let draft = "中文回复 / 日本語テスト\n第二行ひらがな・カタカナ🙂";
+    let cursor = osk::ActivityCursor::capture(draft, draft.chars().count(), None, false);
+
+    for scale in [1.0_f32, 1.42, 1.5] {
+        for dock_top in [false, true] {
+            for detail in [false, true] {
+                let ctx = Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                let mut textures = FrameTextures::default();
+                let mut bp = BigPicture::default();
+                bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                bp.sync_skin_with_ctx(&ctx);
+                paint::set_reduced_motion_ctx(&ctx, true);
+                let theme = ui::Theme::default();
+                let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 800.0));
+                let clip_y = if dock_top { bounds.top() } else { bounds.bottom() - 4.0 };
+                let tiny = Rect::from_min_size(pos2(0.0, clip_y), vec2(bounds.width(), 4.0));
+                let scope = Id::new(("fixture-reply-wayland-ime", dock_top, detail));
+                let position = if dock_top { OskPositionMode::DockTop } else { OskPositionMode::DockBottom };
+                let mut reply = Actions::default();
+                reply.draft = draft.into();
+                reply.cursor = Some(cursor);
+
+                for step in 0..=7_usize {
+                    let now = 1.0 + step as f64;
+                    let (clip, focused, events, button) = match step {
+                        0 | 2 | 5 => (bounds, true, vec![], None),
+                        1 => (tiny, true, vec![], None),
+                        3 => (bounds, false, vec![Event::WindowFocused(false)], None),
+                        4 => (bounds, true, vec![Event::WindowFocused(true)], None),
+                        6 | 7 => (bounds, true, vec![], Some(Press::B)),
+                        _ => unreachable!(),
+                    };
+                    let mut input = RawInput {
+                        screen_rect: Some(bounds),
+                        time: Some(now),
+                        focused,
+                        events,
+                        ..Default::default()
+                    };
+                    let viewport = input.viewports.entry(ViewportId::ROOT).or_default();
+                    viewport.native_pixels_per_point = Some(scale);
+                    viewport.focused = Some(focused);
+                    viewport.minimized = Some(false);
+                    let mut actual_keyboard = None;
+                    let mut out = ctx.run_ui(input, |ui| {
+                        ui.set_clip_rect(clip);
+                        if step == 0 {
+                            reply.open_editor(&ctx, scope);
+                            let ed = reply.editor.as_mut().unwrap();
+                            ed.keyboard.apply_preferences(OskPreferences { position, ..Default::default() });
+                            ed.keyboard.restore_activity_cursor(draft, cursor);
+                        }
+                        if step == 3 {
+                            assert!(focus_only_blur(&ctx), "step={step} scale={scale} top={dock_top} detail={detail}");
+                        }
+                        if step == 5 {
+                            let ed = reply.editor.as_mut().unwrap();
+                            assert!(ed.keyboard.open_extended_popup(
+                                Id::new(("fixture-reply-ime-popup", dock_top, detail)),
+                                Rect::from_min_size(pos2(120.0, 480.0), vec2(48.0, 48.0)),
+                                'a',
+                            ));
+                            assert!(ed.keyboard.has_extended_popup());
+                        }
+                        let mut presses: Vec<_> = button.into_iter().map(|p| (p, false)).collect();
+                        reply.route_editor(&ctx, &mut presses);
+                        assert!(presses.is_empty());
+                        reply.draw_reply_frame(&mut bp, ui, bounds, scale, &theme, now, scope, detail);
+                        actual_keyboard = osk::painted_keyboard_rect(&ctx);
+                    });
+
+                    let expect_ime = matches!(step, 0 | 2 | 4 | 6);
+                    if expect_ime {
+                        let keyboard = actual_keyboard.expect("real keyboard paint");
+                        assert_eq!(keyboard.center().y < bounds.center().y, dock_top);
+                        let ime = out.platform_output.ime.expect("expected Wayland IME output when visible and focused");
+                        assert_eq!(ime.purpose, IMEPurpose::Normal);
+                        assert!(!ime.should_interrupt_composition);
+                        assert!(ime.rect.is_finite() && ime.rect.is_positive(),
+                            "step={step} scale={scale} top={dock_top} detail={detail}");
+                        assert!(ime.cursor_rect.is_finite(),
+                            "step={step} scale={scale} top={dock_top} detail={detail}");
+                        assert!(bounds.contains_rect(ime.rect),
+                            "ime.rect={:?} outside bounds={:?} step={step} scale={scale} top={dock_top} detail={detail}",
+                            ime.rect, bounds);
+                        assert!(ime.rect.contains_rect(ime.cursor_rect),
+                            "cursor_rect={:?} outside ime.rect={:?} step={step} scale={scale} top={dock_top} detail={detail}",
+                            ime.cursor_rect, ime.rect);
+                        assert!(!keyboard.intersect(ime.rect).is_positive(),
+                            "ime.rect={:?} overlaps keyboard={:?} step={step} scale={scale} top={dock_top} detail={detail}",
+                            ime.rect, keyboard);
+                        assert!(!keyboard.intersect(ime.cursor_rect).is_positive(),
+                            "cursor_rect={:?} overlaps keyboard={:?} step={step} scale={scale} top={dock_top} detail={detail}",
+                            ime.cursor_rect, keyboard);
+                        if step == 6 {
+                            let ed = reply.editor.as_ref().expect("B on extended popup must keep editor open");
+                            assert!(!ed.keyboard.has_extended_popup());
+                        }
+                    } else {
+                        assert!(out.platform_output.ime.is_none(),
+                            "IME must be cleared on step={step} scale={scale} top={dock_top} detail={detail}");
+                        match step {
+                            1 => assert!(reply.editor.as_ref().unwrap().concealed),
+                            3 => assert!(reply.editor.as_ref().unwrap().blurred.is_some()),
+                            5 => assert!(reply.editor.as_ref().unwrap().keyboard.has_extended_popup()),
+                            7 => {
+                                assert!(reply.editor.is_none());
+                                assert_eq!(bp.focus.current, Some(scope.with(("thread-action-card", "reply"))));
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
                     textures.finish(&mut out);
                 }
             }
