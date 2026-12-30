@@ -1761,16 +1761,29 @@ fn selection_header_label(mode: &str, range: ClipTrimRangeMs,
     else { duration }
 }
 
-// A selection's rail is real presented video time, which may end before
-// the selected interval. Never round a short fractional selection label
-// to whole seconds merely to fit; reduce the number of values instead.
+// A selection's rail is actual submitted video time, which may end before
+// the millisecond-aligned selected/export interval. Keep the exact ms readback
+// for millisecond boundaries and preserve real microseconds when necessary.
+// The separate header still reports the immutable interval.
+fn selection_readback_time(seconds: f64, duration: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 || !duration.is_finite() || duration <= 0.0 {
+        return playback_readback_ms(seconds, duration);
+    }
+    let us = (seconds.min(duration) * 1e6).round() as u64;
+    let duration_us = (duration * 1e6).round() as u64;
+    let ms = format_trim_ms(us / 1000);
+    if us % 1000 != 0 || duration_us % 1000 != 0 {
+        format!("{ms}{:03}", us % 1000)
+    } else {
+        ms
+    }
+}
+
+// Never round an actual selection cursor to whole seconds merely to fit.
 fn selection_time_label(timeline: RailRange, draft: Option<RailDraft>,
     fits: impl Fn(&str) -> bool) -> String
 {
-    let exact = |seconds: f64| {
-        let ms = ((seconds.clamp(0.0, timeline.duration) * 1_000_000.0).round() as u64) / 1000;
-        format_trim_ms(ms)
-    };
+    let exact = |seconds: f64| selection_readback_time(seconds, timeline.duration);
     let current = exact(timeline.position);
     let end = exact(timeline.duration);
     let shown = format!("{current} / {end}");
@@ -1781,7 +1794,6 @@ fn selection_time_label(timeline: RailRange, draft: Option<RailDraft>,
     else if fits(&current) { current }
     else { String::new() }
 }
-
 
 fn rail_draft_label(shown: &str, target: String, input: RailInput, fits: impl Fn(&str) -> bool) -> String {
     let keys = if input == RailInput::Keys { "  ← → · A" } else { "" };
@@ -3289,8 +3301,8 @@ mod tests{
             final_readback = Some(rail);
         }
         let rail = final_readback.unwrap();
-        assert_eq!(selection_time_label(rail, None, |_| true), "00:01.261 / 00:01.423");
-        assert_eq!(selection_time_label(rail, None, |s| s.chars().count() <= 13), "00:01.261");
+        assert_eq!(selection_time_label(rail, None, |_| true), "00:01.261125 / 00:01.423");
+        assert_eq!(selection_time_label(rail, None, |s| s.chars().count() <= 13), "00:01.261125");
         assert_eq!(selection_header_label("Preview", range, |_| true),
             "Preview · 00:00.017 – 00:01.440 (00:01.423)");
         assert_eq!(selection_header_label("Preview", range, |s| s.chars().count() <= 9), "00:01.423");
@@ -3299,7 +3311,7 @@ mod tests{
         // real decoder evidence, not a reason to relabel a submitted picture
         // or to shorten the user's immutable source interval.
         let ended = selection_readback(&mut tail, version, range, 1.278_125, Some(1.310)).unwrap();
-        assert_eq!(selection_time_label(ended, None, |_| true), "00:01.261 / 00:01.293");
+        assert_eq!(selection_time_label(ended, None, |_| true), "00:01.261125 / 00:01.293");
         assert_eq!(selection_header_label("Preview", range, |s| s.chars().count() <= 9), "00:01.423");
         assert_eq!(range.duration_ms(), 1423);
         let (target, resume) = selection_position_request(PlaybackAction::Seek(10.0), ButtonIntent::Replay, ended).unwrap();
@@ -3311,11 +3323,11 @@ mod tests{
             duration_bits: ended.duration.to_bits(),
             seek_window: Some(SeekWindow::new(ButtonIntent::Replay, 1.423, Some(ended))) };
         let draft = RailDraft { view, input: RailInput::Keys, target: ended.duration };
-        assert_eq!(selection_time_label(ended, Some(draft), |s| s.chars().count() <= 9), "00:01.292");
+        assert_eq!(selection_time_label(ended, Some(draft), |s| s.chars().count() <= 9), "00:01.292999");
         let next_version = Version(1, 2, 3, 4, 6);
         let reopened = selection_readback(&mut tail, next_version, range, 0.052_001, None).unwrap();
         assert!(tail.is_none());
-        assert_eq!(selection_time_label(reopened,None, |_| true), "00:00.035 / 00:01.423");
+        assert_eq!(selection_time_label(reopened,None, |_| true), "00:00.035001 / 00:01.423");
         assert!(draft.current(Some(RailView {
             proof: FrameProof { ticket: 43, verified: next_version, ..view.proof },
             duration_bits: reopened.duration.to_bits(),
@@ -3324,6 +3336,32 @@ mod tests{
         })).is_none());
     }
 
+
+    #[test]
+    fn m28g_selection_submillisecond_tail_labels_exact_playable_window_and_seek() {
+        let range=ClipTrimRangeMs {start_ms:29_999,end_ms:30_000};
+        let version=Version(1,2,3,4,5);
+        let mut witness=None;
+        let rail=selection_readback(&mut witness,version,range,29.999,Some(29.999_5)).unwrap();
+        assert_eq!((rail.position,rail.duration),(0.0,0.000_5));
+        assert_eq!(selection_time_label(rail,None,|_|true),"00:00.000000 / 00:00.000500");
+        let seek=selection_position_request(PlaybackAction::Seek(rail.duration),ButtonIntent::Replay,rail).unwrap();
+        assert!(!seek.1);
+        let target=selection_seek_target(range,seek.0).unwrap();
+        assert_eq!((target*1e6).round() as u64,29_999_499);
+        assert_eq!(selection_readback_time(seek.0,rail.duration),"00:00.000499");
+        // The smaller playable decoder tail cannot rewrite the ms export key.
+        assert_eq!(range.duration_ms(),1);
+        let next=selection_readback(&mut witness,version,range,target,None).unwrap();
+        assert_eq!(selection_time_label(next,None,|_|true),"00:00.000499 / 00:00.000500");
+        assert!(selection_timeline(range,30.0).is_none());
+        let changed=selection_readback(&mut witness,Version(1,2,3,4,6),range,29.999,None).unwrap();
+        assert_eq!(selection_time_label(changed,None,|_|true),"00:00.000 / 00:00.001");
+        assert!(witness.is_none());
+        let wide=RailRange::from_readback(1.000_499,2.0).unwrap();
+        assert_eq!(selection_time_label(wide,None,|text|text.len()<=13),"00:01.000499");
+        assert_eq!(ordinary_time_label(wide,None,|text|text.len()<=13),"00:01 / 00:02");
+    }
 
     #[test]
     fn w52_selection_seek_uses_proved_tail_without_retiming_the_picture() {
@@ -3428,7 +3466,7 @@ mod tests{
                 let label = selection_time_label(rail, Some(draft), |_| true);
                 assert_eq!(label, rail_draft_label(
                     &format!("{} / {}", format_trim_ms(0), format_trim_ms(length_ms)),
-                    format_trim_ms(as_us(relative) / 1000), input, |_| true));
+                    format!("{}999", format_trim_ms(length_ms - 1)), input, |_| true));
                 assert_eq!(as_us(selection_seek_target(range, relative).unwrap()), range.end_ms * 1_000 - 1);
                 assert!(draft.current(Some(RailView {
                     proof: FrameProof { ticket: 8, ..proof }, ..view

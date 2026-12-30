@@ -5402,10 +5402,8 @@ mod tests {
                 continue;
             }
 
-            // Real painted Menu art: one white plate and exactly three dark,
-            // horizontal, separated bars wholly within both the plate and
-            // the Options hit. The compact Xbox Home plate is distinct from
-            // the normal-height Menu on ordinary Xbox/Nintendo routes.
+            // Real painted Menu art: a white plate contains the device's
+            // physical Menu mark, while the hit still dispatches Press::Start.
             let plates: Vec<_> = shapes.iter().filter_map(|shape| match shape {
                 egui::Shape::Rect(r) if r.fill == SpPalette::HIGH_EMPHASIS
                     && r.rect.is_positive() && options.contains_rect(r.rect) => Some(r.rect),
@@ -5413,6 +5411,14 @@ mod tests {
             }).collect();
             assert_eq!(plates.len(), 1, "{family:?} {odin:?}: one Options plate");
             let plate = plates[0];
+            if family == GlyphFamily::Nintendo {
+                assert_eq!(bars.len(), 2, "Switch Options paints +, not Xbox Menu");
+                assert!(bars.iter().all(|rect| plate.contains_rect(*rect)));
+                assert!(bars[0].width() > bars[0].height());
+                assert!(bars[1].height() > bars[1].width());
+                assert!(bars.iter().all(|rect| rect.center().distance(plate.center()) < 0.05));
+                continue;
+            }
             let compact = expected_glyph == SteamGlyph::XboxStart;
             let glyph_height = plate.width() / if compact { 1.15 } else { 1.35 };
             let expected_height = if compact { glyph_height * 0.52 } else { glyph_height };

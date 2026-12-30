@@ -1761,7 +1761,10 @@ pub(super) fn draw_selected(
                 group_intent=Some(ViewLayoutIntent::SelectGroup(target.group,next));
             }
         }
-        paint::line_galley(p,pos2(left+width*0.5,y+h*0.5),egui::Align2::CENTER_CENTER,
+        let title_clip = p.with_clip_rect(p.clip_rect().intersect(
+            Rect::from_min_size(pos2(left + side + gap, y), vec2(title_w, h)),
+        ));
+        paint::line_galley(&title_clip,pos2(left+width*0.5,y+h*0.5),egui::Align2::CENTER_CENTER,
             &progress,title,SpPalette::HIGH_EMPHASIS);
         if let Some(intent)=group_intent{return (y+h-top,Some(intent));}
         y += h+gap;
@@ -3985,6 +3988,63 @@ Details"}else{"Ready"};
             });
             assert_eq!(has_focus_fill, steam_skin, "steam_skin={steam_skin}");
             assert_eq!(has_black_row_text, steam_skin, "steam_skin={steam_skin}");
+        }
+    }
+
+    #[test]
+    fn m28j_multi_set_switch_and_scale_keep_physical_callouts_disjoint() {
+        let scope = visit();
+        let doc = LayoutDocument::parse(W26_LAYOUT).unwrap();
+        let choice = BindingChoice::Auto;
+        let sheet = ViewLayoutSnapshot::from_resolved_snapshot(
+            scope, "Fixture", &choice, Some(&doc), None, None, None, "en",
+        ).unwrap();
+        assert_eq!(sheet.group_count(ViewSelection::default()), 2);
+
+        let key_label = Output::parse("key_press VK_20").unwrap().display_label();
+        for (width, scale) in [(1200.0, 1.0), (960.0, 1.25), (680.0, 1.5)] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width + 20.0, 1800.0));
+            for (group_idx, expected_label, expected_binding, absent_label) in [
+                (0usize, "1 / 2", key_label.as_str(), "different_action"),
+                (1usize, "2 / 2", "different_action", key_label.as_str()),
+            ] {
+                let selection = ViewSelection { surface: ViewSurface::Gamepad, group: group_idx };
+                let mut focus = Focus::default();
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        focus.begin(ui, None, false);
+                        let (height, intent) = draw_selected(
+                            ui, &mut focus, 10.0, 20.0, width, scale, scope,
+                            &sheet, &choice, selection, false, true,
+                        );
+                        assert_eq!(intent, None);
+                        assert!(height > 100.0);
+                    },
+                );
+                out.textures_delta.clear();
+                let has = |needle: &str| out.shapes.iter().any(|s| matches!(
+                    &s.shape,
+                    egui::Shape::Text(t) if t.galley.text().contains(needle)
+                ));
+                assert!(has(expected_label), "missing {expected_label} at width={width} scale={scale}");
+                assert!(has(expected_binding), "missing {expected_binding} at width={width} scale={scale}");
+                assert!(!has(absent_label), "stale {absent_label} leaked into group {group_idx}");
+                // Group progress label must stay strictly clipped between the left and right switcher buttons.
+                let side = (76.0 * scale).min(width * 0.20).max(1.0);
+                let gap = (8.0 * scale).min(width * 0.04).max(1.0);
+                let center_left = 10.0 + side + gap;
+                let center_right = 10.0 + width - side - gap;
+                let progress_shape = out.shapes.iter().find(|s| matches!(
+                    &s.shape,
+                    egui::Shape::Text(t) if t.galley.text().contains(expected_label)
+                )).expect("group progress text");
+                assert!(progress_shape.clip_rect.left() >= center_left - 0.5
+                    && progress_shape.clip_rect.right() <= center_right + 0.5,
+                    "group progress clip {:?} overlaps side buttons [{center_left}, {center_right}]",
+                    progress_shape.clip_rect);
+            }
         }
     }
 }
