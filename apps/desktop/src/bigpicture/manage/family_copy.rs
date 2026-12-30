@@ -2963,6 +2963,58 @@ mod tests {
     }
 
     #[test]
+    fn w52_resume_raw_touch_cannot_complete_old_family_occupancy_review() {
+        use crate::odin_resume::Action;
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let ctx = egui::Context::default();
+        let (input, publish) = Input::test_pair();
+        ctx.data_mut(|d| d.insert_temp(Id::NULL, input.clone()));
+        Input::install_output_gate(&ctx);
+        let close = Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 50.0));
+        let review = close.translate(vec2(0.0, 60.0));
+        let pos = review.center();
+        let filter = |events: Vec<Event>, held: bool| {
+            let mut raw = egui::RawInput { events, ..Default::default() };
+            Input::filter_wake_touches(&ctx, &mut raw, Input::output_blocked(&ctx));
+            OwnerPointer::from_events(&raw.events, held)
+        };
+        let touch = |phase| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1),
+            phase, pos, force: None };
+        let pointer = |pressed| Event::PointerButton { pos, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        let before = BlockButtons { frame: 10, viewport: egui::ViewportId::ROOT,
+            wake: Some(input.stamp()), close, review: Some(review), held: None };
+        let down = filter(vec![touch(TouchPhase::Start), pointer(true)], false);
+        assert_eq!(before.gesture(&down, BlockAction::Review, true), (false, true));
+        let held = BlockButtons { held: Some(BlockAction::Review), ..before };
+
+        publish(Action::PrepareForSleep);
+        assert!(Input::output_blocked(&ctx));
+        let cancelled = filter(vec![], true);
+        assert_eq!(held.gesture(&cancelled, BlockAction::Review, false), (false, false));
+        publish(Action::Resume);
+        Input::output_cleanup(&ctx, input.stamp());
+        assert!(Input::output_blocked(&ctx));
+        Input::output_witness(&ctx, input.stamp(), true, false);
+        assert!(!Input::output_blocked(&ctx));
+        let after = BlockButtons { frame: 11, wake: Some(input.stamp()), held: None, ..before };
+        assert!(!held.follows(after), "review lease must be retired even with identical geometry");
+        let release = filter(vec![touch(TouchPhase::End), pointer(false)], true);
+        assert!(release.up.is_none(), "raw wake filter must remove the old pointer projection");
+        assert_eq!(held.gesture(&release, BlockAction::Review, false), (false, false));
+        assert_eq!(after.gesture(&release, BlockAction::Review, false), (false, false));
+
+        // The replacement visit is not permanently disabled: a wholly new
+        // contact on the same real review row may be independently accepted.
+        let fresh = filter(vec![touch(TouchPhase::Start), pointer(true)], false);
+        assert_eq!(after.gesture(&fresh, BlockAction::Review, true), (false, true));
+        let bound = BlockButtons { held: Some(BlockAction::Review), ..after };
+        let up = filter(vec![touch(TouchPhase::End), pointer(false)], true);
+        assert_eq!(bound.gesture(&up, BlockAction::Review, false), (true, false));
+        assert_eq!(bound.gesture(&up, BlockAction::Close, false), (false, false));
+    }
+
+    #[test]
     fn w52_block_sheet_keeps_wrapped_body_separate_from_close_at_ui_scales() {
         for (width, height, s) in [(320.0, 200.0, 1.5), (768.0, 432.0, 1.0), (1353.0, 761.0, 1.42)] {
             let view = Rect::from_min_size(pos2(5.0, 22.0), vec2(width, height));
