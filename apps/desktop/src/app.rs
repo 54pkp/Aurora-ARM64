@@ -733,7 +733,7 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
         | Event::BackupProgress { .. } | Event::BackupFinished { .. } | Event::RestoreProgress { .. }
         | Event::RestoreFinished { .. } => C::Download,
         Event::GameLaunching { .. } | Event::GameStarted { .. } | Event::GameStopped { .. }
-        | Event::NativeLauncherExit { .. }
+        | Event::NativeLauncherExit { .. } | Event::RequestedGameExit { .. }
         | Event::GameAttached { .. } | Event::GameOverlay { .. } | Event::GameTextInputOpen { .. }
         | Event::GameTextInputDismiss { .. } | Event::GameAchievementsUnlocked { .. } | Event::LaunchMode { .. }
         | Event::AntiCheatWarning { .. } | Event::SteamHandoffRequested { .. } | Event::RelaunchForSteamDrm { .. }
@@ -822,6 +822,7 @@ mod w38a_client_wake_tests {
             assert_eq!(client_wake_tier(&Event::NativeLauncherExit {
                 owner: 8, epoch: 2, app_id: 7, reason: client::NativeLauncherReason::Code(137),
             }, passive), Immediate(C::Game));
+            assert_eq!(client_wake_tier(&Event::RequestedGameExit { owner: 8, app_id: 7 }, passive), Immediate(C::Game));
             assert_eq!(client_wake_tier(&Event::NotificationsArrived(vec![]), passive), Immediate(C::Notif));
             assert_eq!(client_wake_tier(&Event::NotificationPopupRetired, passive), Immediate(C::Notif));
         }
@@ -5057,6 +5058,12 @@ impl SteamHandoffTracker {
         Some((h.app_id, kind))
     }
 
+    fn on_requested_exit(&mut self, owner: model::SteamId, app_id: model::AppId) {
+        if self.active.as_ref().is_some_and(|h| h.owner == owner && h.app_id == app_id) {
+            self.active = None;
+        }
+    }
+
     fn on_stopped(&mut self, owner: model::SteamId, app_id: model::AppId, now: f64) -> Option<client::HandoffFailureKind> {
         if !self.active.as_ref().is_some_and(|h| h.app_id == app_id) {
             return None;
@@ -8220,6 +8227,11 @@ impl SteamApp {
                         if let Some(p) = self.launch_popup.as_mut().filter(|p| p.app_id == *app_id) {
                             p.stage = crate::launch_popup::Stage::Running(now);
                         }
+                    }
+                }
+                Event::RequestedGameExit { owner, app_id } => {
+                    if self.state.steam_id == *owner {
+                        self.steam_handoff_tracker.on_requested_exit(*owner, *app_id);
                     }
                 }
                 Event::GameStopped { app_id } => {
@@ -13534,6 +13546,21 @@ mod steam_handoff_fallback_tests {
         assert!(title.contains("官方 Steam 启动失败"));
         assert!(body.contains("已清除本次单次授权"));
         assert!(body.contains("恢复 Aurora 默认独立运行边界"));
+    }
+
+    #[test]
+    fn w52_m26s_handoff_requested_fast_exit_does_not_report_crash() {
+        let mut tracker = SteamHandoffTracker::default();
+        tracker.grant(41, 477160);
+        tracker.on_started(41, 477160, 100.0);
+        tracker.on_requested_exit(42, 477160);
+        tracker.on_requested_exit(41, 477161);
+        assert!(tracker.active.is_some());
+        tracker.on_requested_exit(41, 477160);
+        assert_eq!(tracker.on_stopped(41, 477160, 102.0), None);
+        tracker.grant(41, 477160);
+        tracker.on_started(41, 477160, 103.0);
+        assert_eq!(tracker.on_stopped(41, 477160, 104.0), Some(client::HandoffFailureKind::ImmediateCrash));
     }
 
     #[test]
