@@ -3073,6 +3073,7 @@ mod tests {
 
     fn p08_draw_entry(
         ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
         panel: &mut super::super::Panel,
         focus: &mut crate::bigpicture::focus::Focus,
         raw_confirm: bool,
@@ -3083,7 +3084,7 @@ mod tests {
         use crate::bigpicture::focus::Place;
         let clip = Rect::from_min_size(pos2(0., 0.), vec2(500., 300.));
         let mut open = false;
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
             focus.begin_drawer(ui, None, raw_confirm, |_| false, false);
             let mut rows = DrawerRows {
                 ui, theme: &Theme::default(), focus, clip, span: clip.x_range().shrink(16.),
@@ -3091,6 +3092,7 @@ mod tests {
             };
             open = panel.tech_review.as_mut().unwrap().paint_entry(&mut rows);
         });
+        textures.finish(&mut out);
         open
     }
 
@@ -3098,25 +3100,26 @@ mod tests {
     fn w42g_p08_first_focus_is_native_a_enter_only_open_and_back_restores() {
         use crate::bigpicture::{focus::Focus, input::key_map};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let (mut panel, _events, mut actions) = p08_test_panel(&ctx);
         let mut focus = Focus::default();
         let id = qa_id("p08-open");
         // A used for Allow this view cannot activate its newly rendered successor.
-        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, true, true, 20., vec![]));
+        assert!(!p08_draw_entry(&ctx, &mut textures, &mut panel, &mut focus, true, true, 20., vec![]));
         assert_eq!(focus.current, Some(id));
         assert!(panel.collection_entry_focused());
         let enter = key_map(false).into_iter().find(|(key, _)| *key == egui::Key::Enter).unwrap().1;
         for p in [Press::A, enter] {
             assert!(panel.input_with_collection_surface(p, focus.current, || true));
-            assert!(p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+            assert!(p08_draw_entry(&ctx, &mut textures, &mut panel, &mut focus, false, true, 20., vec![]));
             assert!(panel.tech_review.as_ref().unwrap().open);
-            assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+            assert!(!p08_draw_entry(&ctx, &mut textures, &mut panel, &mut focus, false, true, 20., vec![]));
             // B closes the just-opened native review; a following A before
             // the return is painted cannot re-open it or click the page.
             focus.current = Some(qa_id("decky-back"));
             assert!(panel.input_with_collection_surface(Press::B, focus.current, || true));
             assert!(panel.input_with_collection_surface(Press::A, focus.current, || true));
-            assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+            assert!(!p08_draw_entry(&ctx, &mut textures, &mut panel, &mut focus, false, true, 20., vec![]));
             assert_eq!(focus.current, Some(id));
         }
         // The entry changes only native review visibility; neither a Web
@@ -3127,6 +3130,7 @@ mod tests {
     #[test]
     fn w42g_p08_down_does_not_pass_through_and_up_is_reserved_only_at_web_edge() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let (mut panel, _events, mut actions) = p08_test_panel(&ctx);
         let mut focus = crate::bigpicture::focus::Focus::default();
         let down = Press::Move(Dir::Down);
@@ -3134,17 +3138,17 @@ mod tests {
         let dir = |panel: &mut super::super::Panel, focus: &crate::bigpicture::focus::Focus, p| {
             panel.input_with_collection_surface(p, focus.current, || true)
         };
-        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+        assert!(!p08_draw_entry(&ctx, &mut textures, &mut panel, &mut focus, false, true, 20., vec![]));
         assert!(dir(&mut panel, &focus, down));
         assert!(dir(&mut panel, &focus, Press::A)); // even from a separate input call
         assert!(actions.try_recv().is_err());
-        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+        assert!(!p08_draw_entry(&ctx, &mut textures, &mut panel, &mut focus, false, true, 20., vec![]));
         assert_eq!(focus.current, None);
         assert!(dir(&mut panel, &focus, up));
-        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+        assert!(!p08_draw_entry(&ctx, &mut textures, &mut panel, &mut focus, false, true, 20., vec![]));
         assert_eq!(focus.current, Some(qa_id("p08-open")));
         assert!(dir(&mut panel, &focus, down));
-        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+        assert!(!p08_draw_entry(&ctx, &mut textures, &mut panel, &mut focus, false, true, 20., vec![]));
         assert!(dir(&mut panel, &focus, down));
         assert!(dir(&mut panel, &focus, up));
         for expected in ["down", "up"] {
@@ -3159,14 +3163,15 @@ mod tests {
     fn w42g_p08_hidden_locked_revoked_or_modal_does_not_activate_the_entry() {
         use super::super::native_modal::{NativeModalKind, NativeModalOutcome};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let (mut panel, events, mut actions) = p08_test_panel(&ctx);
         let mut focus = crate::bigpicture::focus::Focus::default();
         let id = Some(qa_id("p08-open"));
-        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+        assert!(!p08_draw_entry(&ctx, &mut textures, &mut panel, &mut focus, false, true, 20., vec![]));
         assert!(panel.input_with_collection_surface(Press::A, id, || true));
-        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 500., vec![]));
+        assert!(!p08_draw_entry(&ctx, &mut textures, &mut panel, &mut focus, false, true, 500., vec![]));
         assert!(!panel.collection_entry_focused());
-        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+        assert!(!p08_draw_entry(&ctx, &mut textures, &mut panel, &mut focus, false, true, 20., vec![]));
         let mut modal = panel.native_modals.request(1, NativeModalKind::CollectionSync {
             plugin_name: "fixture".into(), name: "example".into(), appid_count: 0,
         }).unwrap();
@@ -3174,7 +3179,7 @@ mod tests {
         assert!(panel.input_with_collection_surface(Press::B, id, || true));
         assert_eq!(modal.try_recv().unwrap(), NativeModalOutcome::Cancelled);
         assert!(panel.input_with_collection_surface(Press::A, id, || true));
-        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+        assert!(!p08_draw_entry(&ctx, &mut textures, &mut panel, &mut focus, false, true, 20., vec![]));
 
         assert!(events.try_send(Notice::Ask(Review {
             id: 2, method: "fixture".into(), args: "[]".into(), until: Instant::now() + Duration::from_secs(30),
@@ -3195,7 +3200,7 @@ mod tests {
 
         for withdraw in [false, true] {
             let (mut panel, _events, mut actions) = p08_test_panel(&ctx);
-            assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
+            assert!(!p08_draw_entry(&ctx, &mut textures, &mut panel, &mut focus, false, true, 20., vec![]));
             if withdraw { panel.tech_review.as_ref().unwrap().source.revoke(); }
             else { panel.set_lock_screen_active(true); }
             assert!(panel.input_with_collection_surface(Press::A, id, || true));
@@ -3226,15 +3231,16 @@ mod tests {
     #[test]
     fn w42g_p08_egui_pointer_release_activates_only_the_native_row() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let (mut panel, _events, mut actions) = p08_test_panel(&ctx);
         let mut focus = crate::bigpicture::focus::Focus::default();
         let pos = pos2(180., 44.);
         let mouse = |pressed| egui::Event::PointerButton {
             pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
         };
-        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![]));
-        assert!(!p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![egui::Event::PointerMoved(pos), mouse(true)]));
-        assert!(p08_draw_entry(&ctx, &mut panel, &mut focus, false, true, 20., vec![mouse(false)]));
+        assert!(!p08_draw_entry(&ctx, &mut textures, &mut panel, &mut focus, false, true, 20., vec![]));
+        assert!(!p08_draw_entry(&ctx, &mut textures, &mut panel, &mut focus, false, true, 20., vec![egui::Event::PointerMoved(pos), mouse(true)]));
+        assert!(p08_draw_entry(&ctx, &mut textures, &mut panel, &mut focus, false, true, 20., vec![mouse(false)]));
         assert!(actions.try_recv().is_err());
     }
 
@@ -5433,6 +5439,7 @@ mod tests {
             crate::builtin::with_language(lang, || {
                 let (mut host, _events, _input) = harness();
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ctx.data_mut(|d| {
                     d.insert_temp(
                         egui::Id::unique("aurora_active_skin"),
@@ -5447,7 +5454,7 @@ mod tests {
                 crate::bigpicture::qa_state::begin_explicit_labels(true);
                 paint::qa_begin_frame(true);
                 let mut back_rect = None;
-                let _ = ctx.run_ui(
+                let mut out = ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(viewport),
                         ..Default::default()
@@ -5471,6 +5478,7 @@ mod tests {
                         back_rect = ui.ctx().read_response(qa_id("decky-back")).map(|r| r.interact_rect);
                     },
                 );
+                textures.finish(&mut out);
                 let rect = back_rect.expect("decky-back rect");
                 let label = crate::bigpicture::qa_state::lookup_explicit_label(Some(qa_id("decky-back")), rect);
                 assert_eq!(label.as_deref(), Some(expected), "decky-back label ({lang:?})");

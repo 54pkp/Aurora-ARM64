@@ -195,8 +195,9 @@ fn w47_store_search_matches_unicode_and_update_filter_binds_exact_package() {
 #[test]
 fn w47_store_long_description_wraps_beyond_four_rows_without_eliding_text() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let text = format!("{} {}", "\u{8bf4}\u{660e}abc123".repeat(18), "tail");
-    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         for s in [1.0, 1.42, 1.5] {
             let job = store_description_layout(s, 112.0 * s, &text);
             assert_eq!(job.text, text);
@@ -207,6 +208,7 @@ fn w47_store_long_description_wraps_beyond_four_rows_without_eliding_text() {
             assert!(galley.size().x <= 113.0 * s);
         }
     });
+    textures.finish(&mut out);
 }
 
 #[test]
