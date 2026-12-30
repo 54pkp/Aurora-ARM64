@@ -1625,6 +1625,32 @@ pub fn play_with_policy(cue: Cue, policy: PlaybackPolicy) -> bool {
     submit_cue(cue, None)
 }
 
+/// The local controller-low-battery producer has its own event authority,
+/// independent of whichever viewport owns navigation. Reuse the worker's
+/// existing permit check both in the queue and just before backend playback.
+#[derive(Default)]
+pub(crate) struct ControllerNoticeSound(InputEpoch);
+
+impl ControllerNoticeSound {
+    pub(crate) fn revoke(&self) { self.0.revoke(); }
+
+    fn permit(&self, master_generation: u64) -> InputPermit {
+        self.0.permit(master_generation)
+    }
+
+    pub(crate) fn play(&self, policy: PlaybackPolicy) -> bool {
+        if !policy.allows_playback() {
+            self.revoke();
+            return false;
+        }
+        submit_cue(Cue::Confirm, Some(self.permit(observe_master_policy(policy))))
+    }
+}
+
+impl Drop for ControllerNoticeSound {
+    fn drop(&mut self) { self.revoke(); }
+}
+
 fn submit_cue(cue: Cue, owner: Option<InputPermit>) -> bool {
     submit_cue_at(cue, owner, Instant::now())
 }
@@ -2594,6 +2620,29 @@ use crate::test_textures::FrameTextures;
             });
             textures.finish(&mut out);
         }
+    }
+
+    #[test]
+    fn m30m_controller_notice_epoch_revokes_unplayed_audio_not_input() {
+        let mailbox = Mailbox::new();
+        let notification = ControllerNoticeSound::default();
+        let input = InputEpoch::default();
+        let now = Instant::now();
+        let first = notification.permit(mailbox.master_generation());
+        assert!(mailbox.try_enqueue_owned(Cue::Confirm, now, Some(first.clone())));
+        let taken = mailbox.pending.lock().unwrap().take().unwrap();
+        assert!(mailbox.try_enqueue_owned(Cue::Back, now, Some(input.permit(mailbox.master_generation()))));
+        notification.revoke();
+        let later = now + Duration::from_millis(1);
+        assert!(!mailbox.admit_playback(&taken, later), "even a worker-held but unplayed cue is revoked");
+        assert!(!mailbox.try_enqueue_owned(Cue::Confirm, later, Some(first)), "old permit cannot replay");
+        let back = mailbox.pending.lock().unwrap().take().unwrap();
+        assert_eq!(back.cue, Cue::Back);
+        assert!(mailbox.authorized(&back), "other input sound authority is unchanged");
+        let next = notification.permit(mailbox.master_generation());
+        assert!(mailbox.try_enqueue_owned(Cue::Confirm, later, Some(next)));
+        drop(notification);
+        assert!(!mailbox.authorized(mailbox.pending.lock().unwrap().as_ref().unwrap()));
     }
 
     #[test]
