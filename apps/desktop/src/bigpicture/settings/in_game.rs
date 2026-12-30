@@ -245,6 +245,35 @@ mod tests {
     }
 
     #[test]
+    fn m27a_recording_hotkeys_preserve_default_unbound_and_availability() {
+        use crate::bigpicture::input::menu_chords::{MenuChords, Which};
+        let owner = visit().owner;
+        let default_view = crate::app::MenuChordView {
+            pair: MenuChords::default(),
+            pending: false,
+            failed: false,
+        };
+        assert!(default_view.pair.get(Which::Manual).is_none());
+        assert!(default_view.pair.get(Which::Recent).is_none());
+        let Row::Info { label, value } = hotkeys::recording_binding_row(&default_view) else {
+            panic!("expected read-only recording bindings info row");
+        };
+        assert_eq!(label, t!("Hotkeys"));
+        assert_eq!(value.matches(t!("Not bound")).count(), 2);
+
+        let unbound = (t!("Not bound").to_owned(), true);
+        assert_eq!(EditAccess::resolve(Some(owner), false, false, false, false).card(unbound.clone()), unbound);
+        assert_eq!(EditAccess::resolve(Some(owner), false, false, true, false).card(unbound.clone()),
+            (t!("Busy").into(), false));
+        assert_eq!(EditAccess::resolve(Some(owner), false, false, false, true).card(unbound.clone()),
+            (t!("Busy").into(), false));
+        assert_eq!(EditAccess::resolve(Some(owner), true, false, false, false).card(unbound.clone()),
+            (t!("Unavailable").into(), false));
+        assert_eq!(EditAccess::resolve(None, false, false, false, false).card(unbound),
+            (t!("Unavailable").into(), false));
+    }
+
+    #[test]
     fn w50_shot_pref_root_same_owner_only_and_old_touch_retires() {
         let mut gate = Fence::default();
         let off = ScreenshotUiView::default();
