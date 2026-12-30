@@ -16,9 +16,7 @@ fn observed_at(state: &State, now: Instant, wall: SystemTime) -> Option<VoiceDup
         || call_device_change_pending(state, call, false)
         || !read.fresh_at(now, wall)
     { return None; }
-    if matches!(call.target, CallTarget::Friend(_)) && !activity_route_current(state, call, true) {
-        return None;
-    }
+    if !activity_route_current(state, call, true) { return None; }
     Some(read)
 }
 
@@ -107,6 +105,12 @@ fn pending_feedback(ui: &Ui, controls: &Controls, state: &State, read: Option<Vo
     (Some(label), waiting)
 }
 
+fn reference_current(state: &State, read: VoiceDuplexReadback) -> bool {
+    // A group does not get an implied presentation reference. Only the same
+    // admitted call's output proof is a witness, independent of capture.
+    call_playback_readout(state, read.scope.call) == Some(CallPlaybackReadout::Ready)
+}
+
 fn detail(read: VoiceDuplexReadback, echo: bool, reference_current: bool) -> Option<&'static str> {
     if !selected(read, echo) { return None; }
     if applied(read, echo) && (!echo || reference_current) { return Some(t!("Active")); }
@@ -127,13 +131,13 @@ pub(super) fn rows(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel,
         && controls.requests.device_ready(false) && !controls.block_panel && !panel.input_blocked
         && ui.is_enabled();
     let direct = direct_endpoint_scope(state, controls.view);
-    let reference_current = direct.is_none_or(|scope|
-        call_playback_readout(state, scope) == Some(CallPlaybackReadout::Ready));
+    let live = endpoint_scope(state, controls.view);
+    let reference_current = read.is_some_and(|read| reference_current(state, read));
     for (echo, title) in [(false, t!("Noise suppression")), (true, t!("Echo cancellation"))] {
-        let id = if let Some(scope) = direct {
+        let id = if let Some(scope) = live {
             voice_id((scope, controls.visit, "duplex", echo))
         } else {
-            voice_id((controls.session, "duplex", echo))
+            voice_id((controls.session, controls.visit, "duplex", echo))
         };
         let Some(read) = read else {
             // No recent proof: don't paint an invented Off or an enabled
@@ -224,6 +228,46 @@ mod tests {
         assert!(!allowed(&s, r.scope) && allowed(&s, newer));
         s.voice_session_scope = Some(VoiceSessionScope { epoch: 99, ..call.session });
         assert!(!allowed(&s, newer));
+    }
+
+    #[test]
+    fn m24k_room_duplex_echo_reference_is_independent_of_the_group_input() {
+        let sample=sample();
+        let call=VoiceCallScope{target:CallTarget::Room{group:11,room:12},..sample.scope.call};
+        let read=VoiceDuplexReadback{scope:VoiceDuplexScope{call,..sample.scope},echo_applied:true,..sample};
+        let mut state=State::default();
+        state.phase=client::state::Phase::LoggedIn;
+        state.link=client::Link::Online;
+        state.steam_id=call.session.account;
+        state.account="synthetic".into();
+        state.chat_groups.insert(11,model::ChatGroup{id:11,rooms:vec![model::ChatRoomChannel{
+            id:12,voice_allowed:true,..Default::default()}],..Default::default()});
+        state.voice_session_scope=Some(call.session);
+        state.voice_call_scope=Some(call);
+        state.voice.call=Some(Call{target:call.target,phase:CallPhase::InCall,muted:false,deaf:false,
+            people:vec![],mic_problem:None,speaker_problem:None});
+        state.voice_settings.input=Some("mic".into());
+        state.voice_settings.output_volume=1.0;
+        state.voice_settings.readback.session=Some(call.session);
+        state.voice_settings.readback.capture=Some((call,read.scope.capture));
+        state.voice_settings.readback.duplex_stream=read.scope.stream;
+        state.voice_settings.readback.duplex=Some(read);
+        state.voice_settings.readback.input_device.verified_route=Some((call,"mic".into()));
+        state.voice_settings.readback.output_device.verified_route=Some((call,"speaker".into()));
+        let seen=|s:&State|observed_at(s,read.sampled_at,read.sampled_wall);
+        assert!(seen(&state).is_some() && reference_current(&state,read));
+        assert_eq!(detail(read,true,reference_current(&state,read)),Some(t!("Active")));
+        state.voice.call.as_mut().unwrap().speaker_problem=Some("synthetic failure".into());
+        assert!(seen(&state).is_some(), "capture proof is independent of speaker failure");
+        assert!(!reference_current(&state,read));
+        assert_eq!(detail(read,false,false),Some(t!("Active")));
+        assert_eq!(detail(read,true,false),Some(t!("Waiting for echo processing")));
+        state.voice.call.as_mut().unwrap().speaker_problem=None;
+        state.voice_settings.input=Some("replacement".into());
+        assert!(seen(&state).is_none(),"group cannot use an old selected input's report");
+        state.voice_settings.input=Some("mic".into());
+        state.voice.call.as_mut().unwrap().mic_problem=Some("synthetic input failure".into());
+        assert!(seen(&state).is_none());
     }
 
     #[test]
