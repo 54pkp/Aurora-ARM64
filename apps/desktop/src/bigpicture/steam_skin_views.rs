@@ -55,7 +55,7 @@ pub(crate) const DOWNLOADS_ROW_HEIGHT_CSS: f32 = 83.0;
 pub(crate) const DOWNLOADS_ART_WIDTH_CSS: f32 = 136.0;
 pub(crate) const DOWNLOADS_ART_HEIGHT_CSS: f32 = 63.5;
 pub(crate) const DOWNLOADS_ACTION_BTN_CSS: f32 = 36.0;
-pub(crate) const DOWNLOADS_GRAPH_SAMPLES: usize = 120;
+pub(crate) const DOWNLOADS_GRAPH_SAMPLES: usize = crate::builtin::downloads::NATIVE_THROUGHPUT_SLOTS;
 pub(crate) const DOWNLOADS_ACTIVE_LEFT_RATIO: f32 = 0.55;
 pub(crate) const DOWNLOADS_FOCUS_ROW_BG: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
 pub(crate) const DOWNLOADS_SECTION_RULE_COLOR: Color32 =
@@ -268,83 +268,44 @@ fn paint_sharp_focus_frame(p: &Painter, rect: Rect, scale: f32) {
 // 1. Downloads Page (`sp.js` mod 29558 + mod 11698 unified 240 CSS TopSection)
 // ---------------------------------------------------------------------------
 
+/// Calculate the axis ceiling without allocating normalized copies. Each
+/// plotted series keeps its own scale; the test helper can compare two on
+/// a common scale using the same scalar math.
+fn throughput_ceiling(first: &[f64], second: &[f64]) -> f64 {
+    first.iter().chain(second).copied().map(sanitize_rate).fold(0.0_f64, f64::max) * 1.10
+}
+
+fn normalized_rate(value: f64, ceiling: f64) -> f32 {
+    if ceiling > 0.0 {
+        ((sanitize_rate(value) / ceiling) as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct NormalizedThroughput {
-    /// Ceiling used to normalize both network & disk series (includes headroom).
-    #[cfg(test)]
     pub scale_max_bps: f64,
-    /// Normalized network samples in `[0.0, 1.0]`.
     pub net_norm: Vec<f32>,
-    /// Normalized disk samples in `[0.0, 1.0]`.
     pub disk_norm: Vec<f32>,
     pub sample_count: usize,
 }
 
-/// Normalize dual-series (network bars + disk activity line) throughput samples into `[0.0, 1.0]`.
-///
-/// - Empty or all-zero series produce `scale_max_bps = 0.0` and zeroed normalized vectors.
-/// - Negative, NaN, and infinite values are sanitized to `0.0`.
-/// - When series lengths differ, the shorter series is left-padded with `0.0` so the newest
-///   samples align on the right edge.
-/// - A 10% headroom multiplier is applied to `raw_max` so spikes stay comfortably inside the plot.
+/// Comparison helper: align unequal series on their newest slot.
+#[cfg(test)]
 pub(crate) fn normalize_throughput(net_bps: &[f64], disk_bps: &[f64]) -> NormalizedThroughput {
     let sample_count = net_bps.len().max(disk_bps.len());
-    if sample_count == 0 {
-        return NormalizedThroughput {
-            #[cfg(test)]
-            scale_max_bps: 0.0,
-            net_norm: Vec::new(),
-            disk_norm: Vec::new(),
-            sample_count: 0,
-        };
-    }
-
-    let mut net_clean = vec![0.0f64; sample_count];
-    let mut disk_clean = vec![0.0f64; sample_count];
-    let net_offset = sample_count - net_bps.len();
-    let disk_offset = sample_count - disk_bps.len();
-
-    let mut raw_max = 0.0f64;
-    for (i, &v) in net_bps.iter().enumerate() {
-        let s = sanitize_rate(v);
-        net_clean[net_offset + i] = s;
-        if s > raw_max {
-            raw_max = s;
-        }
-    }
-    for (i, &v) in disk_bps.iter().enumerate() {
-        let s = sanitize_rate(v);
-        disk_clean[disk_offset + i] = s;
-        if s > raw_max {
-            raw_max = s;
-        }
-    }
-
-    if raw_max <= 0.0 {
-        return NormalizedThroughput {
-            #[cfg(test)]
-            scale_max_bps: 0.0,
-            net_norm: vec![0.0; sample_count],
-            disk_norm: vec![0.0; sample_count],
-            sample_count,
-        };
-    }
-
-    let scale_max_bps = raw_max * 1.10;
-    let net_norm = net_clean
-        .into_iter()
-        .map(|v| ((v / scale_max_bps) as f32).clamp(0.0, 1.0))
-        .collect();
-    let disk_norm = disk_clean
-        .into_iter()
-        .map(|v| ((v / scale_max_bps) as f32).clamp(0.0, 1.0))
-        .collect();
-
+    let scale_max_bps = throughput_ceiling(net_bps, disk_bps);
+    let align = |series: &[f64]| {
+        std::iter::repeat_n(0.0, sample_count - series.len())
+            .chain(series.iter().map(|&v| normalized_rate(v, scale_max_bps)))
+            .collect()
+    };
     NormalizedThroughput {
-        #[cfg(test)]
         scale_max_bps,
-        net_norm,
-        disk_norm,
+        net_norm: align(net_bps),
+        disk_norm: align(disk_bps),
         sample_count,
     }
 }
@@ -873,8 +834,8 @@ pub(crate) fn paint_downloads_active_graph<D: DownloadDiskPlot + ?Sized>(
     let disk_offset = disk_values.len().saturating_sub(slots);
     let disk_window = &disk_values[disk_offset..];
     let break_before = |i| disk_bps.break_before(disk_offset + i);
-    let net_norm = normalize_throughput(net_window, &[]);
-    let disk_norm = normalize_throughput(&[], disk_window);
+    let net_ceiling = throughput_ceiling(net_window, &[]);
+    let disk_ceiling = throughput_ceiling(disk_window, &[]);
     // SVG viewBox is 120.5 x 120, stretched to the plot; GraphBar is one
     // SVG unit wide, not a percentage of a CSS pixel or a rounded UI card.
     let unit_x = plot.width() / (slots as f32 + 0.5);
@@ -891,10 +852,11 @@ pub(crate) fn paint_downloads_active_graph<D: DownloadDiskPlot + ?Sized>(
     let p = p.with_clip_rect(plot.intersect(p.clip_rect()));
 
     let net_start_slot = slots - net_window.len();
-    for (i, &val) in net_norm.net_norm.iter().enumerate() {
+    for (i, &rate) in net_window.iter().enumerate() {
         // Missing observation occupies a timestamp slot, but it is not
         // a measured zero. Never paint a bar for that slot.
-        if !net_window[i].is_finite() || net_window[i] < 0.0 { continue; }
+        if !rate.is_finite() || rate < 0.0 { continue; }
+        let val = normalized_rate(rate, net_ceiling);
         let x = plot.left() + (net_start_slot + i) as f32 * unit_x;
         let fade = alpha_at(x + unit_x * 0.5);
         let bar_h = magnitude(val) * 100.0 * unit_y;
@@ -909,11 +871,11 @@ pub(crate) fn paint_downloads_active_graph<D: DownloadDiskPlot + ?Sized>(
     // DiskGraph occupies the lower 60% of the hero; its 2 CSS px stroke
     // is non-scaling with the SVG viewBox. Align it to the network samples.
     let disk_start_slot = slots - disk_window.len();
-    if disk_norm.disk_norm.iter().any(|&v| v > 0.0) {
+    if disk_ceiling.is_finite() && disk_ceiling > 0.0 {
         let observed = |i: usize| disk_window.get(i).is_some_and(|&v| v.is_finite() && v >= 0.0);
         let ink = |fade: f32| Color32::from_rgba_unmultiplied(89, 191, 64, (255.0 * fade).round() as u8);
         let mut prev: Option<Pos2> = None;
-        for (i, &val) in disk_norm.disk_norm.iter().enumerate() {
+        for (i, &rate) in disk_window.iter().enumerate() {
             // Missing values and consecutive Link segments never join.
             // A real sampled zero remains a valid baseline endpoint.
             if !observed(i) {
@@ -921,6 +883,7 @@ pub(crate) fn paint_downloads_active_graph<D: DownloadDiskPlot + ?Sized>(
                 continue;
             }
             if break_before(i) { prev = None; }
+            let val = normalized_rate(rate, disk_ceiling);
             let cx = plot.left() + (disk_start_slot as f32 + i as f32 + 0.5) * unit_x;
             let dist = ((magnitude(val) * 1000.0).round() * 0.1 - 1.0).max(0.0);
             let pt = pos2(cx, plot.bottom() - dist * unit_y);
@@ -3433,7 +3396,7 @@ mod tests {
             }
             (points, lines)
         };
-        let single = NativeDiskThroughput { values: vec![50.0], breaks: vec![true] };
+        let single = NativeDiskThroughput::from_slices(&[50.0], &[true]);
         let (points, lines) = paint(&single);
         assert!(lines.is_empty());
         assert_eq!(points.len(), 1);
@@ -3441,10 +3404,10 @@ mod tests {
 
         // Two neighboring measured buckets separated by a subsecond Link
         // break, then a real zero endpoint and an entirely missing second.
-        let mixed = NativeDiskThroughput {
-            values: vec![300.0, 40.0, 0.0, f64::NAN, 25.0],
-            breaks: vec![false, true, false, false, false],
-        };
+        let mixed = NativeDiskThroughput::from_slices(
+            &[300.0, 40.0, 0.0, f64::NAN, 25.0],
+            &[false, true, false, false, false],
+        );
         let (points, lines) = paint(&mixed);
         let x = |i: usize| plot.left() + (115.5 + i as f32) * svg_w;
         assert_eq!(points.len(), 2);
@@ -3452,7 +3415,7 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!((lines[0][0].x - x(1)).abs() < 0.02 && (lines[0][1].x - x(2)).abs() < 0.02);
         assert!((lines[0][1].y - plot.bottom()).abs() < 0.02);
-        let zero = NativeDiskThroughput { values: vec![0.0], breaks: vec![true] };
+        let zero = NativeDiskThroughput::from_slices(&[0.0], &[true]);
         let (points, lines) = paint(&zero);
         assert!(points.is_empty() && lines.is_empty());
     }
