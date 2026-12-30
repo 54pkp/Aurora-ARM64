@@ -565,7 +565,7 @@ struct FullNativeInput {
     frame: u64,
     active: bool,
     restricted: bool,
-    dir: Option<crate::bigpicture::Dir>,
+    dir: Option<crate::bigpicture::focus::Dir>,
     confirm: bool,
 }
 
@@ -603,11 +603,11 @@ fn full_empty(source_had_hits: bool, source_zero: bool, unknown: bool,
 }
 
 fn full_target_after_move(targets: &[FullTarget], focus: Option<FullTarget>,
-    dir: crate::bigpicture::Dir) -> Option<FullTarget> {
+    dir: crate::bigpicture::focus::Dir) -> Option<FullTarget> {
     let i = focus.and_then(|target| targets.iter().position(|row| *row == target));
     match dir {
-        crate::bigpicture::Dir::Up => i.map_or_else(|| targets.first().copied(), |i| targets.get(i.saturating_sub(1)).copied()),
-        crate::bigpicture::Dir::Down => i.map_or_else(|| targets.first().copied(), |i| targets.get((i+1).min(targets.len().saturating_sub(1))).copied()),
+        crate::bigpicture::focus::Dir::Up => i.map_or_else(|| targets.first().copied(), |i| targets.get(i.saturating_sub(1)).copied()),
+        crate::bigpicture::focus::Dir::Down => i.map_or_else(|| targets.first().copied(), |i| targets.get((i+1).min(targets.len().saturating_sub(1))).copied()),
         _ => focus,
     }
 }
@@ -3318,9 +3318,9 @@ impl Store {
     /// PIN and every other Store surface as before.
     pub(crate) fn route_native_full_search_input(ctx: &egui::Context, term: Option<&str>,
         child: Option<AppId>, owner: model::SteamId, login: u64, visit: u64, depth: usize,
-        active: bool, restricted: bool, presses: &mut Vec<(crate::bigpicture::Press, bool)>)
+        active: bool, restricted: bool, presses: &mut Vec<(crate::bigpicture::input::Press, bool)>)
     {
-        use crate::bigpicture::Press;
+        use crate::bigpicture::input::Press;
         let frame = ctx.cumulative_frame_nr();
         ctx.data_mut(|d| {
             if let Some(a) = d.get_temp::<FullReturnAnchor>(full_return_key()) {
@@ -5718,7 +5718,7 @@ mod tests {
     #[test]
     fn m26l_full_search_empty_and_app_focus_are_evidence_bound() {
         use super::{FullEmpty::*,FullTarget::*,full_empty,full_target_after_move,full_confirm_target};
-        use crate::bigpicture::Dir;
+        use crate::bigpicture::focus::Dir;
         assert_eq!(full_empty(false,true,false,false,false),Empty);
         assert_eq!(full_empty(true,false,false,false,true),Filtered);
         assert_eq!(full_empty(true,false,true,true,true),Loading);
@@ -5777,7 +5777,7 @@ mod tests {
     #[test]
     fn m26l_native_search_return_observes_exact_child_and_never_consumes_back() {
         use super::{FullReturnAnchor,FullNativeInput,full_return_key,full_native_key};
-        use crate::bigpicture::{Dir,Press};
+        use crate::bigpicture::{focus::Dir, input::Press};
         let (_rt,store)=offline_store();
         let ctx=egui::Context::default();
         let key=full_key_fixture(&store,"same");
