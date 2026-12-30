@@ -453,6 +453,7 @@ mod tests {
     const SOURCE: ambient_light::Source = ambient_light::Source {
         directory: (2, 3),
         attribute: (2, 4),
+        calibration: None,
     };
     const OUTPUT: u64 = 19;
 
@@ -854,6 +855,7 @@ mod tests {
         let replacement = ambient_light::Source {
             directory: (2, 3),
             attribute: (2, 5),
+            calibration: None,
         };
         sample(&mut s, next, replacement, 0.0, &panel);
         assert!(

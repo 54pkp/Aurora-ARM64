@@ -236,7 +236,7 @@ pub(super) struct Panel {
     picker_install: Option<PickerInstallScope>,
     picker_probe: Option<Receiver<Option<PickerInstallScope>>>,
     picker_checking_same_root: bool,
-    picker_refresh_focus: Option<Id>,
+    picker_refresh_focus: Option<PickerFocusAnchor>,
     aux: PanelAux,
     snapshot_rev: u64,
     overlap_key: Option<(Option<u32>, u64, client::perf_profile::PerformanceProfile, model::SteamId, bool)>,
@@ -379,6 +379,35 @@ fn named_plugin<'a>(inventory: &'a Inventory, name: &str) -> Option<&'a Plugin> 
     let mut matches = inventory.plugins.iter().filter(|p| p.name == name);
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
+}
+
+// A focus ID is a UI name hash, not manifest identity. Keep the exact
+// original visible row across refresh, or land on a non-plugin control.
+#[derive(Debug)]
+enum PickerFocusAnchor {
+    Manifest(PickerPluginIdentity),
+    Unverified,
+}
+
+impl PickerFocusAnchor {
+    fn capture(inventory: &Inventory, focus: Id, steam_picker: bool) -> Option<Self> {
+        let plugin = inventory.plugins.iter().find(|p| {
+            plugin_id(p) == focus && (!steam_picker || p.status != Status::Disabled)
+        })?;
+        Some(match named_plugin(inventory, &plugin.name) {
+            Some(unique) => Self::Manifest(unique.into()),
+            None => Self::Unverified,
+        })
+    }
+
+    fn target(&self, inventory: Option<&Inventory>, steam_picker: bool) -> Id {
+        match self {
+            Self::Manifest(identity) => inventory.and_then(|i| identity.resolve(i))
+                .filter(|p| !steam_picker || p.status != Status::Disabled)
+                .map(plugin_id),
+            Self::Unverified => None,
+        }.unwrap_or_else(|| qa_id("decky-refresh"))
+    }
 }
 
 fn picker_projection_key(p: &Plugin) -> (&str, Option<&str>, Option<u32>, bool, bool) {
@@ -960,10 +989,8 @@ impl Panel {
             self.bound_login_epoch = Some(login_epoch);
             return self.management.show(rows, f);
         }
-        let prior_plugin_focus = rows.focus.current.filter(|&id| {
-            self.snapshot.as_ref().is_some_and(|s| {
-                s.local.plugins.iter().any(|p| plugin_id(p) == id && (!steam_picker || p.status != Status::Disabled))
-            })
+        let prior_plugin_focus = self.snapshot.as_ref().and_then(|s| {
+            PickerFocusAnchor::capture(&s.local, rows.focus.current?, steam_picker)
         });
         let returning = self.management.sync_picker(&mut self.snapshot, &f.app.prefs.decky_plugin_order);
         if returning {
@@ -987,7 +1014,7 @@ impl Panel {
         if returning || projection_changed || refreshed {
             self.picker_input_fence = true;
             let remembered = self.picker_refresh_focus.take();
-            let prior_plugin_focus = prior_plugin_focus.or(remembered);
+            let prior_plugin_focus = prior_plugin_focus.as_ref().or(remembered.as_ref());
             if steam_picker && self.detail.is_none()
                 && let Some(id) = rows.focus.current
                 && let Some(snapshot) = &self.snapshot
@@ -996,12 +1023,8 @@ impl Panel {
                 rows.focus.current = Some(target);
                 rows.focus.by_pointer = false;
                 rows.focus.moved = true;
-            } else if self.detail.is_none() && let Some(id) = prior_plugin_focus {
-                let still_visible = self.snapshot.as_ref().is_some_and(|s| {
-                    !s.local.unavailable
-                        && s.local.plugins.iter().any(|p| plugin_id(p) == id && (!steam_picker || p.status != Status::Disabled))
-                });
-                rows.focus.current = Some(if still_visible { id } else { qa_id("decky-refresh") });
+            } else if self.detail.is_none() && let Some(anchor) = prior_plugin_focus {
+                rows.focus.current = Some(anchor.target(self.snapshot.as_ref().map(|s| &s.local), steam_picker));
                 rows.focus.by_pointer = false;
                 // Restore against the new row geometry, including a sticky header.
                 rows.focus.moved = true;
@@ -2324,6 +2347,7 @@ fn render_picker_body(
                     visible_count += 1;
                     if plugin_row(body, plugin, true, row_cache.entry(plugin_id(plugin)).or_default())
                         && runtime_ok && !returning
+                        && named_plugin(installed, &plugin.name).is_some()
                         && action == PickerAction::None
                     {
                         action = PickerAction::Open(plugin.into());
@@ -2473,7 +2497,8 @@ fn render_picker_body(
         return PickerAction::None;
     }
     for plugin in &installed.plugins {
-        if plugin_row(rows, plugin, false, row_cache.entry(plugin_id(plugin)).or_default()) && runtime_ok && !returning {
+        if plugin_row(rows, plugin, false, row_cache.entry(plugin_id(plugin)).or_default())
+            && runtime_ok && !returning && named_plugin(installed, &plugin.name).is_some() {
             return PickerAction::Open(plugin.into());
         }
     }
@@ -2616,10 +2641,23 @@ fn steam_plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, item: &mut RowMe
     use crate::bigpicture::steam_ui::modals::zoo;
 
     let s = rows.s;
-    let row_h = (STEAM_PLUGIN_ROW_HEIGHT * s).max(paint::MIN_HIT_TARGET_PX);
+    let width = rows.span.span().max(1.0);
+    let quarantined = *item.quarantined.get_or_insert_with(|| management::plugin_is_quarantined(&plugin.name));
+    let (chrome_scale, label_scale) = plugin_row_scales(width, s, quarantined);
+    let pad_x = 16.0 * chrome_scale;
+    let text_x_offset = pad_x + 32.0 * chrome_scale;
+    let right_offset = pad_x + 18.0 * chrome_scale + if quarantined { 16.0 * chrome_scale } else { 0.0 };
+    let text_width = (width - right_offset - text_x_offset).max(1.0);
+    // Measure both focus styles so a focus move cannot change row geometry.
+    // Ordinary names keep the compact official row; wrapping is used only
+    // when the actual name cannot fit at the current drawer width/scale.
+    let normal = rows.ui.painter().layout(plugin.name.clone(), w::font_medium(16.5 * label_scale), egui::Color32::PLACEHOLDER, text_width);
+    let focused = rows.ui.painter().layout(plugin.name.clone(), w::font_semibold(16.5 * label_scale), egui::Color32::PLACEHOLDER, text_width);
+    let row_h = (STEAM_PLUGIN_ROW_HEIGHT * s).max(paint::MIN_HIT_TARGET_PX)
+        .max(normal.size().y.max(focused.size().y) + 12.0 * s);
     let r = egui::Rect::from_min_size(
         egui::pos2(rows.span.min, rows.y),
-        vec2(rows.span.span().max(1.0), row_h),
+        vec2(width, row_h),
     );
     rows.y = r.bottom() + STEAM_PLUGIN_ROW_GAP * s;
 
@@ -2638,14 +2676,11 @@ fn steam_plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, item: &mut RowMe
         } else {
             p.rect_filled(r, egui::CornerRadius::ZERO, renderer::presentation::STEAM_SURFACE_BG);
         }
-        let quarantined = *item.quarantined.get_or_insert_with(|| management::plugin_is_quarantined(&plugin.name));
         let (ink, icon_ink, caret_ink) = if hit.focused {
             (zoo::CONTEXT_MENU_FOCUSED_INK, zoo::CONTEXT_MENU_FOCUSED_INK, SpPalette::GREYNEUTRAL_6)
         } else {
             (SpPalette::HIGH_EMPHASIS, SpPalette::GREYNEUTRAL_11, SpPalette::GREYNEUTRAL_11)
         };
-        let (chrome_scale, label_scale) = plugin_row_scales(r.width(), s, quarantined);
-        let pad_x = 16.0 * chrome_scale;
         let cy = r.center().y;
         p.text(
             egui::pos2(r.left() + pad_x + 10.0 * chrome_scale, cy),
@@ -2662,28 +2697,15 @@ fn steam_plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, item: &mut RowMe
             w::font(14.0 * chrome_scale),
             caret_ink,
         );
-        let mut text_right = chevron_x - 18.0 * chrome_scale;
         if quarantined {
             let dot_r = 4.0 * chrome_scale;
-            let dot_x = text_right - dot_r;
+            let dot_x = chevron_x - 18.0 * chrome_scale - dot_r;
             p.circle_filled(egui::pos2(dot_x, cy), dot_r, SpPalette::DESTRUCTIVE_RED);
-            text_right = dot_x - dot_r - 8.0 * chrome_scale;
         }
-        let text_x = r.left() + pad_x + 32.0 * chrome_scale;
-        let font = if hit.focused {
-            w::font_semibold(16.5 * label_scale)
-        } else {
-            w::font_medium(16.5 * label_scale)
-        };
-        paint::line(
-            p,
-            egui::pos2(text_x, cy),
-            Align2::LEFT_CENTER,
-            &plugin.name,
-            font,
-            ink,
-            (text_right - text_x).max(1.0),
-        );
+        let galley = if hit.focused { focused } else { normal };
+        let text_x = r.left() + text_x_offset;
+        let text_y = cy - galley.size().y * 0.5;
+        p.galley(egui::pos2(text_x, text_y), galley, ink);
     }
     // D-pad can register an offscreen row so the real drawer reveals it,
     // but a carried A may not open a body row hidden by the sticky header.
@@ -6174,6 +6196,42 @@ mod tests {
     }
 
     #[test]
+    fn w52_m27a_steam_picker_measures_complete_long_cjk_name_and_hit() {
+        use super::super::super::focus::{Focus, Place};
+        let name = "合成插件名称长中文文字示例第二段安全测试可达性";
+        let plugin = loaded_plugin(name);
+        for scale in [1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(230.0, 600.0));
+            let theme = ui::Theme::default();
+            let mut heights = Vec::new();
+            for selected in [false, true] {
+                let mut focus = Focus::default();
+                if selected { focus.current = Some(plugin_id(&plugin)); }
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.begin_drawer(ui, None, false, |_| false, true);
+                    let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus,
+                        clip: screen, span: screen.x_range(), y: 0.0, s: scale,
+                        active: true, place: Place::Page, open_style: true };
+                    assert!(!plugin_row(&mut rows, &plugin, true, &mut RowMetrics::default()));
+                });
+                out.textures_delta.clear();
+                let hit = ctx.read_response(plugin_id(&plugin)).unwrap().interact_rect;
+                heights.push(hit.height());
+                let label = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == name => Some(t),
+                    _ => None,
+                }).expect("full real manifest text");
+                assert!(!label.galley.elided && label.galley.rows.len() > 1);
+                assert!(hit.expand(0.01).contains_rect(label.galley.rect.translate(label.pos.to_vec2())));
+                assert!(screen.contains_rect(hit));
+            }
+            assert!((heights[0] - heights[1]).abs() < 0.01);
+        }
+    }
+
+    #[test]
     fn wave10_steam_picker_preserves_full_clash_name_and_version_at_normal_widths() {
         use super::super::super::focus::{Focus, Place};
         let name = "Decky Clash ARM64";
@@ -7100,7 +7158,7 @@ mod tests {
             }, Some(root.clone()));
             let (tx, rx) = mpsc::channel();
             panel.pending = Some((rx, tokio::spawn(async {})));
-            panel.picker_refresh_focus = Some(qa_id("fixture-old-focus"));
+            panel.picker_refresh_focus = Some(PickerFocusAnchor::Unverified);
             assert!(panel.sync_picker_principal(next));
             assert!(panel.snapshot.is_none() && panel.picker_install.is_none());
             assert!(panel.pending.is_none() && panel.picker_refresh_focus.is_none());
@@ -7151,6 +7209,79 @@ mod tests {
         panel.navigate(Navigation::Open(0), &mut section);
         panel.cancel();
         assert!(panel.detail.is_none());
+    }
+
+    #[test]
+    fn w52_m27a_picker_refresh_focus_rejects_same_name_replacement() {
+        let wanted = loaded_plugin("Synthetic package");
+        let other = loaded_plugin("Neighbor");
+        let focus = plugin_id(&wanted);
+        let original = Inventory { plugins: vec![wanted.clone(), other.clone()], ..Default::default() };
+        let saved = PickerFocusAnchor::capture(&original, focus, true).unwrap();
+        let mut fresh = Inventory { plugins: vec![other, wanted.clone()], ..Default::default() };
+        assert_eq!(saved.target(Some(&fresh), true), focus);
+        fresh.plugins[1].status = Status::Unknown; // retained refresh failure, no action authority
+        assert_eq!(saved.target(Some(&fresh), true), focus);
+        fresh.plugins[1].status = Status::Disabled;
+        assert_eq!(saved.target(Some(&fresh), true), qa_id("decky-refresh"));
+        assert_eq!(saved.target(Some(&fresh), false), focus);
+        fresh.plugins[1] = wanted.clone();
+        for replacement in [
+            Plugin { version: Some("other".into()), ..wanted.clone() },
+            Plugin { api_version: Some(99), ..wanted.clone() },
+            Plugin { root: !wanted.root, ..wanted.clone() },
+        ] {
+            assert_eq!(plugin_id(&replacement), focus); // old name-only ID aliases it
+            fresh.plugins[1] = replacement;
+            assert_eq!(saved.target(Some(&fresh), true), qa_id("decky-refresh"));
+        }
+        fresh.plugins[1] = wanted.clone();
+        fresh.plugins.push(wanted);
+        let ambiguous = PickerFocusAnchor::capture(&fresh, focus, true).unwrap();
+        assert_eq!(ambiguous.target(Some(&original), true), qa_id("decky-refresh"));
+        assert_eq!(saved.target(Some(&fresh), true), qa_id("decky-refresh"));
+        assert_eq!(saved.target(None, true), qa_id("decky-refresh"));
+        assert_eq!(saved.target(Some(&Inventory::default()), true), qa_id("decky-refresh"));
+    }
+
+    #[test]
+    fn w52_m27a_picker_replacement_retires_carried_confirm_in_actual_body() {
+        use super::super::super::focus::{Focus, Place};
+        let old = loaded_plugin("Synthetic Same Name");
+        let original = Inventory { plugins: vec![old.clone()], ..Default::default() };
+        let anchor = PickerFocusAnchor::capture(&original, plugin_id(&old), true).unwrap();
+        let current = Inventory {
+            plugins: vec![Plugin { api_version: Some(99), ..old }], ..Default::default()
+        };
+        let ctx = wave10_test_context();
+        let theme = ui::Theme::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 640.0));
+        let mut focus = Focus::default();
+        let mut cache = std::collections::HashMap::new();
+        let mut draw = |focus: &mut Focus, press: bool, returning: bool| {
+            let mut action = PickerAction::None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin_drawer(ui, None, press, |_| false, false);
+                let mut rows = DrawerRows { ui, theme: &theme, focus, clip: screen,
+                    span: screen.x_range(), y: 0.0, s: 1.0, active: true, place: Place::Page, open_style: true };
+                action = render_picker_body(&mut rows, &current, true, false, None,
+                    &[], &mut cache, true, true, false, true, returning, false);
+            });
+            out.textures_delta.clear();
+            action
+        };
+        focus.current = Some(anchor.target(Some(&current), true));
+        assert_eq!(focus.current, Some(qa_id("decky-refresh")));
+        assert_eq!(draw(&mut focus, true, true), PickerAction::None);
+        assert_eq!(draw(&mut focus, false, false), PickerAction::None);
+        assert_eq!(draw(&mut focus, true, false), PickerAction::Refresh);
+        focus.current = Some(qa_id("decky-manage"));
+        assert_eq!(draw(&mut focus, false, false), PickerAction::None);
+        assert_eq!(draw(&mut focus, true, false), PickerAction::Manage);
+        // Only a new deliberate selection of the new manifest may open it.
+        focus.current = Some(plugin_id(&current.plugins[0]));
+        assert_eq!(draw(&mut focus, false, false), PickerAction::None);
+        assert_eq!(draw(&mut focus, true, false), PickerAction::Open((&current.plugins[0]).into()));
     }
 
     #[test]
