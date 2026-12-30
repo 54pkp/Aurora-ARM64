@@ -2408,8 +2408,10 @@ impl Drawer {
                         && self.navigation.is_none() && self.keyboard_focus == Some(true)
                         && !self.sheet.is_lock_screen_active() && !self.sheet.pin_modal_open()
                     {
-                        for ticket in media {
-                            if super::soundtrack::dispatch_media_key(app, ticket) {
+                        for (wake, ticket) in media {
+                            if crate::odin_resume::Input::queued_native_edge_current(main, wake)
+                                && super::soundtrack::dispatch_media_key(app, ticket)
+                            {
                                 self.dirty = true;
                                 main.request_repaint();
                             }
@@ -2536,10 +2538,11 @@ impl Drawer {
                         self.dirty = true;
                     }
                 }
-                Ok(Message::MediaKey(epoch, ticket)) if self.input_epoch != 0 && epoch == self.input_epoch
+                Ok(Message::MediaKey(epoch, wake, ticket)) if self.input_epoch != 0 && epoch == self.input_epoch
                     && self.mapped && !self.closing && self.keyboard_focus == Some(true) && self.editor.is_none()
-                    && self.navigation.is_none() && app.soundtrack_media_unlocked() => {
-                    media.push(ticket);
+                    && self.navigation.is_none() && app.soundtrack_media_unlocked()
+                    && crate::odin_resume::Input::queued_native_edge_current(main, wake) => {
+                    media.push((wake, ticket));
                 }
                 Ok(Message::InputStamped(epoch, e)) if self.input_epoch != 0 && epoch == self.input_epoch => {
                     let battery_edge = matches!(&e, egui::Event::Key {

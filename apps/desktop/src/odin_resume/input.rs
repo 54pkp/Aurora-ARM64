@@ -303,6 +303,19 @@ impl Input {
         Self::current_stamp(ctx).zip(Self::output_gate(ctx)).is_some_and(|(stamp, gate)| !gate.permits(stamp))
     }
 
+    // Queued native edges must belong to the generation sampled before enqueue
+    // and cannot be carried over a blocked-output interval.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn queued_native_edge_current(ctx: &egui::Context, received: Option<InputStamp>) -> bool {
+        let input = ctx.data(|d| d.get_temp::<Self>(egui::Id::NULL));
+        match (input, received) {
+            (None, None) => true,
+            (Some(input), Some(stamp)) => Self::output_gate(ctx).is_some_and(|gate|
+                input.if_current(stamp, || gate.permits(stamp)) == Some(true)),
+            _ => false,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn test_pair() -> (Self, impl Fn(Action)) {
         let (tx, rx) = watch::channel(InputStamp::default());
@@ -536,4 +549,39 @@ mod tests {
         assert_eq!(reader.observe(stamp, true), Some(true));
     }
 
+}
+
+#[cfg(test)]
+#[test]
+fn w52_queued_native_media_cannot_cross_wake_or_output_witness() {
+    let ctx = egui::Context::default();
+    assert!(Input::queued_native_edge_current(&ctx, None));
+    let (input, publish) = Input::test_pair();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, input.clone()));
+    Input::install_output_gate(&ctx);
+    let allows = |stamp| Input::queued_native_edge_current(&ctx, stamp);
+    let old = Input::current_stamp(&ctx);
+    assert!(allows(old));
+    assert!(!allows(None));
+
+    publish(Action::PrepareForSleep);
+    assert!(!allows(old));
+    assert!(!allows(Input::current_stamp(&ctx)));
+    publish(Action::Resume);
+    let wake = input.stamp();
+    Input::output_cleanup(&ctx, wake);
+    assert!(!allows(Some(wake)), "no fresh output witness yet");
+    Input::output_witness(&ctx, wake, true, false);
+    assert!(allows(Some(wake)));
+    assert!(!allows(old), "the old media edge must not replay after wake");
+
+    publish(Action::MonitorLost);
+    publish(Action::Reconnected);
+    let next = input.stamp();
+    Input::output_cleanup(&ctx, next);
+    assert!(!allows(Some(wake)));
+    assert!(!allows(Some(next)));
+    Input::output_witness(&ctx, next, true, false);
+    assert!(allows(Some(next)));
+    assert!(!allows(Some(wake)), "reconnect must retire old edge tickets");
 }
