@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import struct
 import sys
+import tempfile
 import textwrap
 from types import SimpleNamespace as NS
 import unittest
@@ -68,6 +69,8 @@ def _extract_pacing_harness():
     snippet = f"""def synthetic(buf, boot):
     started = stopping = changed = drawing = scheduled = False
     visible = True
+    visibility_epoch = 0
+    snapshot_epoch = 0
     terminal = None
     prev_frame = None
     draw_start = 0.0
@@ -125,9 +128,21 @@ class BridgePacingAndPinTests(unittest.TestCase):
         raw = BRIDGE_PATH.read_bytes()
         self.assertNotIn(b"\r", raw, "bridge.py must use LF line endings only")
         check = _load_check_module()
-        expected = hashlib.sha256(raw).hexdigest()
-        self.assertEqual(check.PIN["bridge.py"], expected)
+        actual = hashlib.sha256(raw).hexdigest()
+        self.assertEqual(actual, check.PIN["bridge.py"])
         check.verify_runtime(DECKY_DIR)
+
+    def test_verify_runtime_rejects_tampered_bridge_copy(self):
+        check = _load_check_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Path(tmp)
+            for name in ("start-host", "bridge.py"):
+                (host / name).write_bytes((DECKY_DIR / name).read_bytes())
+            check.verify_runtime(host)
+            with (host / "bridge.py").open("ab") as copy:
+                copy.write(b"\n")
+            with self.assertRaisesRegex(check.Failure, r"^package-revision-bridge\.py$"):
+                check.verify_runtime(host)
 
     def test_png_rgba_uses_zlib_level_1_never_level_0(self):
         _, _, tree = _parse_bridge()
