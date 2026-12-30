@@ -2075,10 +2075,17 @@ fn paint_sparkline(p: &egui::Painter, plot_rect: Rect, history: &FrametimeRing, 
     if history.is_empty() {
         return;
     }
-    // Use one mapping for the reference and real samples. Clip the peak
-    // strokes/dots to the graph rather than letting them invade reading rows.
+    // The clip is a last line of defence, not our drawable centreline box.
+    // A fixed one-point inset clipped the first/last sample and the top
+    // of an over-ceiling marker. Reserve the largest ink radius and the
+    // physical raster fringe before mapping both samples and the guide.
     let p = p.with_clip_rect(plot_rect);
-    let plot = plot_rect.shrink(1.0);
+    let line_width = (1.5 * scale).clamp(1.0, 2.5);
+    let sample_radius = (2.0 * scale).clamp(1.5, 3.0);
+    let peak_radius = (1.8 * scale).clamp(1.5, 3.0);
+    let stroke_radius = if history.samples.len() == 1 { sample_radius } else { line_width * 0.5 };
+    let inset = (peak_radius.max(stroke_radius) + hud_raster_guard(p.pixels_per_point())).max(1.0);
+    let plot = plot_rect.shrink(inset);
     if !plot.is_positive() { return; }
     let bounds = history.sparkline_bounds();
     let span = (bounds.max_ms - bounds.min_ms).max(1.0);
@@ -2097,15 +2104,14 @@ fn paint_sparkline(p: &egui::Painter, plot_rect: Rect, history: &FrametimeRing, 
     let clipped_peaks: Vec<_> = history.samples.iter().zip(&pts)
         .filter_map(|(&ms, &point)| (ms > bounds.max_ms).then_some(point)).collect();
     if pts.len() >= 2 {
-        p.add(Shape::line(pts, Stroke::new((1.5 * scale).clamp(1.0, 2.5), line_color)));
+        p.add(Shape::line(pts, Stroke::new(line_width, line_color)));
     } else if let Some(&pt) = pts.first() {
-        p.circle_filled(pt, (2.0 * scale).clamp(1.5, 3.0), line_color);
+        p.circle_filled(pt, sample_radius, line_color);
     }
     // Mark true samples beyond the visible ceiling, without changing the
     // bounded axis (which preserves the ordinary frame detail) or raw stats.
     for point in clipped_peaks {
-        p.circle_filled(point, (1.8 * scale).clamp(1.5, 3.0),
-            Color32::from_rgb(255, 184, 104));
+        p.circle_filled(point, peak_radius, Color32::from_rgb(255, 184, 104));
     }
 }
 
@@ -4115,6 +4121,115 @@ mod tests {
                 assert!(text.contains(MISSING_METRIC));
             });
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn m26s_real_sparkline_endpoint_ink_fits_at_fractional_dpr() {
+        let ctx = egui::Context::default();
+        let peak = Color32::from_rgb(255, 184, 104);
+        let trace = Color32::from_rgb(104, 224, 146);
+        for ppp in [1.0_f32, 1.25, 1.42, 1.5] {
+            for scale in [0.65_f32, 1.0, 2.0] {
+                for samples in [vec![10_000.0], vec![10_000.0, 8.0, 9.0, 10_000.0]] {
+                    let plot = Rect::from_min_size(pos2(19.375, 24.625), vec2(82.0, 8.0));
+                    let mut history = FrametimeRing::default();
+                    for &ms in &samples { history.push(ms); }
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 120.0))),
+                        ..Default::default()
+                    };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                    let mut out = ctx.run_ui(raw, |ui| paint_sparkline(ui.painter(), plot, &history, scale));
+                    assert!((out.pixels_per_point - ppp).abs() < 0.001);
+                    let raster = 0.5 / ppp;
+                    let mut peaks = 0;
+                    let mut dots = 0;
+                    let mut traces = 0;
+                    for clipped in &out.shapes {
+                        match &clipped.shape {
+                            Shape::Circle(c) if c.fill == peak || c.fill == trace => {
+                                let ink = Rect::from_center_size(c.center, vec2(1.0, 1.0) * (2.0 * (c.radius + raster)));
+                                assert!(plot.expand(0.001).contains_rect(ink), "{ppp} {scale} {ink:?}");
+                                assert!(clipped.clip_rect.expand(0.001).contains_rect(ink));
+                                if c.fill == peak { peaks += 1; } else { dots += 1; }
+                            }
+                            Shape::Path(path) if path.points.len() == samples.len() => {
+                                let radius = path.stroke.width * 0.5 + raster;
+                                let inner = plot.shrink(radius).expand(0.001);
+                                assert!(path.points.iter().all(|point| inner.contains(*point)));
+                                assert_eq!(path.points.len(), samples.len());
+                                assert!(path.points.windows(2).all(|p| p[0].x < p[1].x));
+                                traces += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert_eq!((peaks, dots, traces),
+                        if samples.len() == 1 { (1, 1, 0) } else { (2, 0, 1) });
+                    assert_eq!(history.latest(), samples.last().copied());
+                    out.textures_delta.clear();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m26s_safe_frame_with_long_reading_low_battery_and_focused_menu() {
+        let ctx = egui::Context::default();
+        let focus = Id::new("m26s-menu-existing-focus");
+        let mut snap = sample_snapshot();
+        snap.native_fps = Some(240.0);
+        snap.generated_frames = Some(u64::MAX);
+        snap.battery_percent = Some(7.0);
+        snap.scanout_mode = Some("Unusually long process-name / ".repeat(40));
+        snap.push_frametime(10_000.0);
+        for (ppp, factor) in [(1.0, Some(1.0)), (1.25, Some(1.25)), (1.5, Some(1.5)), (1.42, None)] {
+            for level in PerfOverlayLevel::ALL.into_iter().filter(|l| l.is_visible()) {
+                let viewport = Rect::from_min_size(pos2(8.375, 13.625), vec2(1320.0, 900.0) / ppp);
+                let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                let mut actual = None;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let frame = ui.ctx().content_rect();
+                    let menu = Rect::from_min_size(frame.min, vec2(frame.width(), 42.5));
+                    if let Some(factor) = factor {
+                        super::super::level_hud::publish_native_passive_text_factor(ui.ctx(), factor);
+                    }
+                    ui.ctx().memory_mut(|m| m.request_focus(focus));
+                    let layout = paint_perf_hud_with_observation_and_menu(
+                        ui.ctx(), level, &snap, HudCorner::TopRight, HudLocale::En, None, false, [Some(menu), None],
+                    ).unwrap();
+                    assert_eq!(ui.ctx().memory(|m| m.focused()), Some(focus));
+                    assert_eq!(layout.text_factor, factor.unwrap_or(1.0));
+                    assert!(frame.expand(0.001).contains_rect(layout.panel_rect));
+                    assert!(!layout.panel_rect.intersect(menu).is_positive());
+                    assert_eq!(layout.sparkline_rect.is_some(), level != PerfOverlayLevel::FpsOnly);
+                    actual = Some(layout);
+                });
+                let layout = actual.unwrap();
+                let mut texts = Vec::new();
+                for clipped in &out.shapes {
+                    let Shape::Text(t) = &clipped.shape else { continue; };
+                    let origin = vec2((t.pos.x * ppp).round(), (t.pos.y * ppp).round()) / ppp;
+                    let ink = t.galley.mesh_bounds.translate(origin);
+                    if ink.is_positive() {
+                        assert!(clipped.clip_rect.expand(0.002).contains_rect(ink));
+                        assert!(layout.sparkline_rect.is_none_or(|plot| !ink.intersect(plot).is_positive()));
+                    }
+                    texts.push((t.galley.text(), t.galley.elided));
+                }
+                assert!(texts.contains(&("240", false)));
+                if level != PerfOverlayLevel::FpsOnly {
+                    assert!(texts.iter().any(|(text, elided)| text.starts_with("7% ") && !elided));
+                    assert!(texts.contains(&("10000.0 ms", false)));
+                }
+                if level == PerfOverlayLevel::FullVertical {
+                    assert!(texts.contains(&("18446744073709551615", false)));
+                    assert!(texts.iter().any(|(text, elided)| text.starts_with("Unusually long") && *elided));
+                }
+                out.textures_delta.clear();
+            }
         }
     }
 
