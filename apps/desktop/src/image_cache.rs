@@ -1106,12 +1106,75 @@ impl TextureLru {
     }
 }
 
+type TextureManager = egui::epaint::textures::TextureManager;
+
+struct ScrollTexture {
+    handle: egui::TextureHandle,
+    source_size: egui::Vec2,
+}
+
+struct RetiredScrollTexture {
+    bytes: usize,
+    released_on: Option<u64>,
+}
+
+#[derive(Default)]
+struct ScrollTextures {
+    live: HashMap<String, ScrollTexture>,
+    retired: HashMap<egui::TextureId, RetiredScrollTexture>,
+}
+
+impl ScrollTextures {
+    fn bytes(&self) -> usize {
+        self.live.values().map(|e| e.handle.byte_size()).sum()
+    }
+
+    fn retire(&mut self, uri: &str) {
+        if let Some(entry) = self.live.remove(uri) {
+            self.retire_handle(entry.handle);
+        }
+    }
+
+    fn retire_all(&mut self) {
+        for (_, entry) in std::mem::take(&mut self.live) {
+            self.retire_handle(entry.handle);
+        }
+    }
+
+    fn retire_handle(&mut self, handle: egui::TextureHandle) {
+        self.retired.insert(handle.id(), RetiredScrollTexture {
+            bytes: handle.byte_size(),
+            released_on: None,
+        });
+        // Other references may still hold the ID. Even after metadata is
+        // removed the renderer consumes the queued free at a frame boundary.
+        drop(handle);
+    }
+
+    fn retired_usage(&mut self, manager: &TextureManager, pass: u64) -> (usize, usize) {
+        self.retired.retain(|id, entry| {
+            if let Some(meta) = manager.meta(*id) {
+                entry.bytes = meta.bytes_used();
+                entry.released_on = None;
+                true
+            } else {
+                *entry.released_on.get_or_insert(pass) == pass
+            }
+        });
+        (self.retired.values().map(|entry| entry.bytes).sum(), self.retired.len())
+    }
+}
+
 /// The standard texture cache, plus bounded LRU unloading: textures unused for
 /// [`UNUSED_FOR`] or exceeding [`MAX_TEXTURE_BYTES`] / [`MAX_TEXTURE_ENTRIES`]
 /// are dropped cleanly without touching textures drawn in the current pass.
 #[derive(Default)]
 struct UnloadUnused {
     inner: egui::load::DefaultTextureLoader,
+    // Only linear sized portrait covers need pre-upload admission. Other
+    // textures keep egui's native handling (including SVG buckets).
+    scroll: Mutex<ScrollTextures>,
+    scroll_pressure: AtomicUsize,
     /// When and on which pass each loaded texture was last asked for.
     lru: Mutex<TextureLru>,
     last_sweep: Mutex<Option<std::time::Instant>>,
@@ -1188,7 +1251,7 @@ impl egui::load::TextureLoader for UnloadUnused {
             // both buckets still share one real GPU texture.
             if let Some(owner) = crate::sized_images::existing_scroll_raster(cover, uri)
                 && let Ok(egui::load::TexturePoll::Ready { texture }) =
-                    self.inner.load(ctx, &owner, texture_options, size_hint)
+                    self.load_scroll(ctx, &owner, size_hint)
             {
                 lock_unpoisoned(&self.lru).touch_ready(
                     &owner, std::time::Instant::now(), texture_options, texture.id,
@@ -1196,7 +1259,11 @@ impl egui::load::TextureLoader for UnloadUnused {
                 return Ok(egui::load::TexturePoll::Ready { texture });
             }
         }
-        let result = self.inner.load(ctx, uri, texture_options, size_hint);
+        let result = if cover.is_some() {
+            self.load_scroll(ctx, uri, size_hint)
+        } else {
+            self.inner.load(ctx, uri, texture_options, size_hint)
+        };
         if let Ok(egui::load::TexturePoll::Ready { texture }) = &result {
             lock_unpoisoned(&self.lru).touch_ready(uri, std::time::Instant::now(), texture_options, texture.id);
         } else if let Some(cover) = cover && matches!(result, Ok(egui::load::TexturePoll::Pending { .. })) {
@@ -1211,12 +1278,14 @@ impl egui::load::TextureLoader for UnloadUnused {
 
     fn forget(&self, uri: &str) {
         lock_unpoisoned(&self.lru).remove(uri);
-        self.inner.forget(uri);
+        self.forget_owned(uri);
     }
 
     fn forget_all(&self) {
         lock_unpoisoned(&self.lru).clear();
         *lock_unpoisoned(&self.last_sweep) = None;
+        self.scroll_pressure.store(0, Ordering::Relaxed);
+        lock_unpoisoned(&self.scroll).retire_all();
         self.inner.forget_all();
     }
 
@@ -1226,11 +1295,72 @@ impl egui::load::TextureLoader for UnloadUnused {
     }
 
     fn byte_size(&self) -> usize {
-        self.inner.byte_size()
+        self.inner.byte_size().saturating_add(lock_unpoisoned(&self.scroll).bytes())
     }
 }
 
 impl UnloadUnused {
+    fn forget_owned(&self, uri: &str) {
+        lock_unpoisoned(&self.scroll).retire(uri);
+        self.inner.forget(uri);
+    }
+
+    fn load_scroll(
+        &self, ctx: &egui::Context, uri: &str, hint: egui::SizeHint,
+    ) -> egui::load::TextureLoadResult {
+        use egui::load::{ImagePoll, SizedTexture, TexturePoll};
+
+        let cached = |scroll: &ScrollTextures| scroll.live.get(uri).map(|entry| {
+            TexturePoll::Ready { texture: SizedTexture::new(entry.handle.id(), entry.source_size) }
+        });
+        if let Some(texture) = cached(&lock_unpoisoned(&self.scroll)) {
+            return Ok(texture);
+        }
+        let image = match ctx.try_load_image(uri, hint)? {
+            ImagePoll::Pending { size } => return Ok(TexturePoll::Pending { size }),
+            ImagePoll::Ready { image } => image,
+        };
+        let source_size = image.source_size;
+        let bytes = image.pixels.len().saturating_mul(4);
+        let inner_bytes = self.inner.byte_size();
+        let (pass, entries) = {
+            let lru = lock_unpoisoned(&self.lru);
+            (lru.current_pass, lru.handle_count())
+        };
+        let mut scroll = lock_unpoisoned(&self.scroll);
+        if let Some(texture) = cached(&scroll) {
+            return Ok(texture);
+        }
+        let (retired_bytes, retired_entries) = scroll.retired_usage(&ctx.tex_manager().read(), pass);
+        let occupied = inner_bytes.saturating_add(scroll.bytes()).saturating_add(retired_bytes);
+        if occupied.saturating_add(bytes) > MAX_TEXTURE_BYTES
+            || entries.saturating_add(retired_entries) >= MAX_TEXTURE_ENTRIES
+        {
+            drop(scroll);
+            self.scroll_pressure.fetch_max(bytes.max(1), Ordering::Relaxed);
+            // Leave the decoded raster in SizedLoader. A deferred upload is
+            // Pending, so the visible old bucket can still serve this image.
+            ctx.request_repaint_after(LOAD_RETRY);
+            return Ok(TexturePoll::Pending { size: Some(source_size) });
+        }
+        let handle = ctx.load_texture(uri, image, egui::TextureOptions::LINEAR);
+        let texture = SizedTexture::new(handle.id(), source_size);
+        scroll.live.insert(uri.to_owned(), ScrollTexture { handle, source_size });
+        drop(scroll);
+
+        if ctx.options(|options| options.reduce_texture_memory) {
+            let loaders = ctx.loaders();
+            loaders.include.forget(uri);
+            for loader in loaders.bytes.lock().iter().rev() {
+                loader.forget(uri);
+            }
+            for loader in loaders.image.lock().iter().rev() {
+                loader.forget(uri);
+            }
+        }
+        Ok(TexturePoll::Ready { texture })
+    }
+
     fn borrow_scroll_cover(
         &self, ctx: &egui::Context, uri: &str, cover: crate::sized_images::ScrollCover<'_>,
         sufficient: bool,
@@ -1243,6 +1373,9 @@ impl UnloadUnused {
         let mut lru = lock_unpoisoned(&self.lru);
         if let Some(id) = lru.used.get(uri).and_then(|entry| entry.linear_id) {
             let meta = manager.meta(id)?;
+            if meta.name != uri {
+                return None;
+            }
             let size = egui::vec2(meta.size[0] as f32, meta.size[1] as f32);
             return lru.lend_linear(uri, id, std::time::Instant::now())
                 .then_some(egui::load::SizedTexture::new(id, size));
@@ -1270,8 +1403,16 @@ impl UnloadUnused {
         // Check GPU byte ceiling outside `self.lru` lock so spikes past
         // MAX_TEXTURE_BYTES trigger immediate eviction on the same frame
         // (never delayed up to 1s by the periodic sweep throttle).
-        let mut bytes = self.inner.byte_size();
-        let over_bytes = bytes > MAX_TEXTURE_BYTES;
+        let requested = self.scroll_pressure.swap(0, Ordering::Relaxed);
+        if let Some(manager) = self.manager.as_ref().and_then(Weak::upgrade) {
+            let mut scroll = lock_unpoisoned(&self.scroll);
+            if !scroll.retired.is_empty() {
+                scroll.retired_usage(&manager.read(), pass_index);
+            }
+        }
+        let mut bytes = self.byte_size();
+        let over_bytes = bytes > MAX_TEXTURE_BYTES || requested != 0;
+        let target_bytes = TARGET_TEXTURE_BYTES.min(MAX_TEXTURE_BYTES.saturating_sub(requested));
         let (active_pass, stale, over_entries) = {
             // The inner loader may have released stale size buckets in
             // end_pass. Prune with the real texture manager before counting.
@@ -1293,11 +1434,11 @@ impl UnloadUnused {
         };
         if !stale.is_empty() {
             for uri in stale {
-                self.inner.forget(&uri);
+                self.forget_owned(&uri);
             }
-            bytes = self.inner.byte_size();
+            bytes = self.byte_size();
         }
-        if over_entries || bytes > MAX_TEXTURE_BYTES {
+        if over_entries || bytes > MAX_TEXTURE_BYTES || requested != 0 {
             let (candidates, mut lru_len, mut accounted) = {
                 let manager = self.manager.as_ref().and_then(Weak::upgrade);
                 let manager = manager.as_ref().map(|m| m.read());
@@ -1316,9 +1457,9 @@ impl UnloadUnused {
             // measured eviction if the snapshot no longer agrees.
             for (uri, freed) in candidates {
                 if lru_len <= TARGET_TEXTURE_ENTRIES {
-                    if !accounted || bytes <= TARGET_TEXTURE_BYTES {
-                        bytes = self.inner.byte_size();
-                        if bytes <= TARGET_TEXTURE_BYTES {
+                    if !accounted || bytes <= target_bytes {
+                        bytes = self.byte_size();
+                        if bytes <= target_bytes {
                             break;
                         }
                         accounted = false;
@@ -1326,7 +1467,7 @@ impl UnloadUnused {
                 }
                 if let Some(count) = lock_unpoisoned(&self.lru).remove_if_unused(&uri, active_pass) {
                     lru_len = lru_len.saturating_sub(count);
-                    self.inner.forget(&uri);
+                    self.forget_owned(&uri);
                     if let Some(freed) = freed.filter(|_| accounted) {
                         bytes = bytes.saturating_sub(freed);
                     }
@@ -2636,6 +2777,112 @@ mod tests {
         ctx.forget_all_images();
         assert!(!retain_linear_still_for_pass(&ctx, &smaller, id));
         assert_eq!(cache.byte_size(), 0);
+    }
+
+    // Share one CPU raster across five synthetic texture references. egui
+    // still records the real per-handle texture cost; no GPU or I/O involved.
+    struct ScrollPressurePixels {
+        covers: Arc<AtomicUsize>,
+        full: Arc<egui::ColorImage>,
+        almost: Arc<egui::ColorImage>,
+    }
+
+    impl egui::load::ImageLoader for ScrollPressurePixels {
+        fn id(&self) -> &str { "m25a-scroll-pressure" }
+        fn load(&self, _: &egui::Context, uri: &str, _: egui::SizeHint) -> egui::load::ImageLoadResult {
+            let image = match uri.strip_prefix("fixture:thumb-pressure/") {
+                Some("almost") => self.almost.clone(),
+                Some(_) => self.full.clone(),
+                None => {
+                    let cover = crate::sized_images::scroll_cover(uri).ok_or(LoadError::NotSupported)?;
+                    if cover.source != SCROLL_ART {
+                        return Err(LoadError::NotSupported);
+                    }
+                    self.covers.fetch_add(1, Ordering::Relaxed);
+                    Arc::new(egui::ColorImage::filled(
+                        [cover.w as usize, cover.h as usize], egui::Color32::WHITE,
+                    ))
+                }
+            };
+            Ok(egui::load::ImagePoll::Ready { image })
+        }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    fn scroll_pressure_fixture() -> (egui::Context, Arc<UnloadUnused>, Arc<AtomicUsize>) {
+        let ctx = egui::Context::default();
+        let covers = Arc::new(AtomicUsize::default());
+        ctx.add_image_loader(Arc::new(ScrollPressurePixels {
+            covers: covers.clone(),
+            full: Arc::new(egui::ColorImage::filled([2048, 2048], egui::Color32::WHITE)),
+            almost: Arc::new(egui::ColorImage::filled([2048, 2024], egui::Color32::WHITE)),
+        }));
+        install_bounded_texture_loader(&ctx);
+        let cache = ctx.data(|d| d.get_temp::<Arc<UnloadUnused>>(bounded_texture_loader_key())).unwrap();
+        for n in 0..5 {
+            w28_fixture_texture(&ctx, &format!("fixture:thumb-pressure/{n}"), egui::TextureOptions::LINEAR);
+        }
+        w28_fixture_texture(&ctx, "fixture:thumb-pressure/almost", egui::TextureOptions::LINEAR);
+        assert_eq!(cache.byte_size(), MAX_TEXTURE_BYTES - 192 * 1024);
+        (ctx, cache, covers)
+    }
+
+    #[test]
+    fn m25a_scroll_reversal_bridges_budget_pressure_without_another_texture() {
+        let (ctx, cache, covers) = scroll_pressure_fixture();
+        let small = ui::widgets::sized_url(SCROLL_ART, egui::vec2(96.0, 160.0), true);
+        let big = ui::widgets::sized_url(SCROLL_ART, egui::vec2(176.0, 256.0), true);
+        let old = w28_fixture_texture(&ctx, &small, egui::TextureOptions::LINEAR);
+        let occupied = cache.byte_size();
+        let zoomed = w28_fixture_texture(&ctx, &big, egui::TextureOptions::LINEAR);
+        eprintln!("zoom_peak_bytes={} old_id_reused={}", cache.byte_size(), zoomed == old);
+        assert_eq!(zoomed, old);
+        assert_eq!(cache.byte_size(), occupied);
+        assert!(occupied <= MAX_TEXTURE_BYTES);
+        assert_eq!(covers.load(Ordering::Relaxed), 2, "once per size lookup, no alias decode");
+
+        let now = std::time::Instant::now();
+        cache.sweep(0, now);
+        assert_eq!(w28_fixture_texture(&ctx, &small, egui::TextureOptions::LINEAR), old);
+        eprintln!("cover_image_lookups_after_reversal={}", covers.load(Ordering::Relaxed));
+        assert_eq!(covers.load(Ordering::Relaxed), 2, "reversal hits retained cover");
+        assert_eq!(w28_fixture_texture(&ctx, &big, egui::TextureOptions::LINEAR), old);
+        cache.sweep(1, now + LOAD_RETRY); // inactive fillers yield to this visible URI
+        let replacement = w28_fixture_texture(&ctx, &big, egui::TextureOptions::LINEAR);
+        assert_ne!(old, replacement);
+        assert!(ctx.tex_manager().read().meta(old).is_some(), "current pass bridge was pinned");
+        assert!(cache.byte_size() <= MAX_TEXTURE_BYTES);
+    }
+
+    #[test]
+    fn m25a_retired_cover_keeps_charging_external_ref_and_pending_frame_free() {
+        let (ctx, cache, _) = scroll_pressure_fixture();
+        let small = ui::widgets::sized_url(SCROLL_ART, egui::vec2(96.0, 160.0), true);
+        let big = ui::widgets::sized_url(SCROLL_ART, egui::vec2(176.0, 256.0), true);
+        let old = w28_fixture_texture(&ctx, &small, egui::TextureOptions::LINEAR);
+        let manager = ctx.tex_manager();
+        manager.write().retain(old);
+        cache.forget(&small);
+        assert!(manager.read().meta(old).is_some());
+        let pending = || matches!(
+            cache.load(&ctx, &big, egui::TextureOptions::LINEAR, Default::default()).unwrap(),
+            egui::load::TexturePoll::Pending { .. }
+        );
+        assert!(pending(), "live external reference still pays despite owner eviction");
+        manager.write().free(old);
+        assert!(manager.read().meta(old).is_none());
+        assert!(pending(), "same-pass free still queued in TextureManager delta");
+
+        let now = std::time::Instant::now();
+        cache.sweep(0, now);
+        let mut delta = manager.write().take_delta();
+        assert!(delta.free.contains(&old));
+        delta.clear(); // the headless fixture intentionally consumes, not paints, this frame
+        let replacement = w28_fixture_texture(&ctx, &big, egui::TextureOptions::LINEAR);
+        assert_ne!(old, replacement);
+        assert!(cache.byte_size() <= MAX_TEXTURE_BYTES);
     }
 
     #[test]
