@@ -1223,6 +1223,15 @@ impl QuickSliderGeometry {
         ((x - self.travel_min) / (self.travel_max - self.travel_min)).clamp(0.0, 1.0)
     }
 
+    /// The one actual painted icon rectangle, independent of rail/knob.
+    /// A direction navigation hit may use this region, never the gain lane.
+    pub(super) fn icon_rect(self, row: Rect, span: Rangef) -> Option<Rect> {
+        let start = span.min.max(row.left());
+        let size = (self.ink_bounds.left() - start).min(row.height());
+        (size > 0.5).then(|| Rect::from_min_size(
+            pos2(start, row.center().y - size * 0.5), vec2(size, size)))
+    }
+
     fn resting_hit_band(self) -> Rect {
         Rect::from_center_size(self.track.center(), vec2(self.track.width(), 2.0 * self.thumb_r))
             .intersect(self.ink_bounds)
@@ -1334,22 +1343,16 @@ pub(super) fn paint_qam_slider_row_at_scale(
     if focused {
         row_paint.rect_filled(row_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
     }
-    let cy = row_rect.center().y;
     let icon_color = if focused { QamPalette::WHITE } else { QamPalette::SLIDER_ICON_INK };
     let icon_bg = if focused { QamPalette::FOCUS_ROW_BG } else { QamPalette::PANEL_BG };
     let track = geometry.track;
-    if icon != QamRowIcon::None {
-        let start = content_span_x.min.max(row_rect.left());
-        let size = (geometry.ink_bounds.left() - start).min(row_rect.height());
-        if size > 0.5 {
-            let icon_rect = Rect::from_min_size(pos2(start, cy - size * 0.5), vec2(size, size));
-            let icon_clip = clip.intersect(icon_rect);
-            if icon_clip.is_positive() {
-                paint_row_icon(
-                    &row_paint.with_clip_rect(icon_clip),
-                    icon_rect.center(), size, quick_slider_icon(icon, fraction), icon_color, icon_bg,
-                );
-            }
+    if icon != QamRowIcon::None && let Some(icon_rect) = geometry.icon_rect(row_rect, content_span_x) {
+        let icon_clip = clip.intersect(icon_rect);
+        if icon_clip.is_positive() {
+            paint_row_icon(
+                &row_paint.with_clip_rect(icon_clip),
+                icon_rect.center(), icon_rect.width(), quick_slider_icon(icon, fraction), icon_color, icon_bg,
+            );
         }
     }
     let rail_paint = row_paint.with_clip_rect(clip.intersect(geometry.ink_bounds));

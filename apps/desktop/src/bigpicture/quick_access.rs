@@ -11,7 +11,7 @@ use super::steam_skin::{SpMetrics, SpPalette};
 use super::steam_skin_panels::{self, SteamSkinPalette};
 pub(super) use super::steam_ui::qam::rail::LauncherQamFrame;
 use super::steam_ui::{primitives, qam::{self, Gap12, rail}};
-use super::steam_ui::qam::quick_settings::{self, BluetoothSettingsEntry, QuickSettingsNavigation};
+use super::steam_ui::qam::quick_settings::{self, AudioDirection, BluetoothSettingsEntry, QuickSettingsNavigation};
 use super::steam_ui::qam::performance::{DisabledSliderCaption, DisabledToggleRow, PerformanceReadout, ReadoutKind, draw_readout};
 use super::color_pass::{
     ColorPreset, DISPLAY_TEMP_STEPS_K, DISPLAY_VIBRANCY_STEPS,
@@ -3376,6 +3376,73 @@ fn w52_bluetooth_return_scope_never_crosses_login_or_launch() {
     assert!(!recall.same_identity(&state, 21, viewport, 1.0f32.to_bits()));
 }
 
+/// One direction/row, original scroll and exact visit identity. It carries
+/// no audio endpoint, gain, mute, or permission to edit a setting.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct AudioQamRecall {
+    pub(super) direction: AudioDirection,
+    pub(super) scope: quick_settings::QuickSettingsDragScope,
+    pub(super) scroll: f32,
+}
+
+impl AudioQamRecall {
+    pub(super) fn same_identity(self, state: &client::State, login: u64,
+        viewport: egui::ViewportId, ppp: u32) -> bool
+    {
+        login != 0 && self.scope.login == login && state.steam_id != 0
+            && self.scope.account == state.steam_id && self.scope.launch_epoch != 0
+            && self.scope.launch_epoch == state.launch_epoch
+            && self.scope.game == state.playing && state.launching.is_none()
+            && self.scope.launch_revision == state.playing_revision
+            && self.scope.viewport == viewport && self.scope.pixels_per_point == ppp
+            && self.scope.drawer != 0 && self.scope.visit != 0 && self.scope.page_visit != 0
+            && state.phase == client::state::Phase::LoggedIn
+            && self.scroll.is_finite() && self.scroll >= 0.0
+    }
+}
+
+pub(super) struct AudioQamVisit {
+    pub(super) parent: Page,
+    pub(super) depth: usize,
+    pub(super) child_visit: u64,
+    pub(super) recall: AudioQamRecall,
+    pub(super) focus_pending: bool,
+    pub(super) opened: f64,
+}
+
+#[test]
+fn w52_qam_audio_recall_keeps_direction_and_exact_identity() {
+    let viewport = egui::ViewportId::ROOT;
+    let scope = quick_settings::QuickSettingsDragScope {
+        account: 11, login: 21, launch_epoch: 31, game: None, launch_revision: 0,
+        drawer: 41, visit: 51, page_visit: 61, configure: None, viewport,
+        pixels_per_point: 1.5f32.to_bits(),
+        bounds: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440.0, 800.0)),
+    };
+    let mut state = client::State::default();
+    state.steam_id = 11;
+    state.launch_epoch = 31;
+    state.playing_revision = 0;
+    state.phase = client::state::Phase::LoggedIn;
+    for direction in [AudioDirection::Output, AudioDirection::Input] {
+        let recall = AudioQamRecall { direction, scope, scroll: 24. };
+        assert!(recall.same_identity(&state, 21, viewport, 1.5f32.to_bits()));
+        assert!(!recall.same_identity(&state, 22, viewport, 1.5f32.to_bits()));
+        assert!(!recall.same_identity(&state, 21, viewport, 1.0f32.to_bits()));
+        state.playing_revision = 9;
+        assert!(!recall.same_identity(&state, 21, viewport, 1.5f32.to_bits()));
+        state.playing_revision = 0;
+        state.playing = Some(44);
+        assert!(!recall.same_identity(&state, 21, viewport, 1.5f32.to_bits()));
+        state.playing = None;
+        let mut drawer = QuickAccess::new(1., Section::System);
+        drawer.arm_audio_recall(recall);
+        assert_eq!(drawer.audio_recall, Some(recall));
+        assert_eq!(drawer.sections[Section::System.index()].scroll.pos, 24.);
+        assert!(drawer.reopening_input);
+    }
+}
+
 pub struct QuickAccess {
     pub section: Section,
     tabs: &'static [Section],
@@ -3449,6 +3516,7 @@ pub struct QuickAccess {
     closing: Option<f64>,
     reopening_input: bool,
     bluetooth_recall: Option<BluetoothQamRecall>,
+    audio_recall: Option<AudioQamRecall>,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     native_recall: Option<NativeQamRecall>,
     pending: PendingInput,
@@ -3588,6 +3656,7 @@ impl QuickAccess {
             closing: None,
             reopening_input: false,
             bluetooth_recall: None,
+            audio_recall: None,
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
             native_recall: None,
             pending: PendingInput::default(),
@@ -3616,6 +3685,18 @@ impl QuickAccess {
         section.scroll.target = recall.scroll;
         self.reopening_input = true;
     }
+
+    pub(super) fn arm_audio_recall(&mut self, recall: AudioQamRecall) {
+        if self.section != Section::System || !recall.scroll.is_finite() || recall.scroll < 0.0 { return; }
+        self.audio_recall = Some(recall);
+        let section = &mut self.sections[Section::System.index()];
+        section.scroll.pos = recall.scroll;
+        section.scroll.target = recall.scroll;
+        self.reopening_input = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_audio_recall(&self) -> Option<AudioQamRecall> { self.audio_recall }
 
     #[cfg(test)]
     pub(super) fn pending_bluetooth_recall(&self) -> Option<BluetoothQamRecall> { self.bluetooth_recall }
@@ -6686,13 +6767,15 @@ fn show_with_geometry(
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let native_recalling = false;
     let bluetooth_recalling = drawer.bluetooth_recall.is_some();
+    let audio_recalling = drawer.audio_recall.is_some();
+    let settings_recalling = bluetooth_recalling || audio_recalling;
     let preset_owns_frame = drawer.preset_owns_input();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let native_web_body_shield = drawer_surface && drawer.native_web_body_shield;
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let native_web_body_shield = false;
     let reopening = drawer.fence_reopen_paint(ui.ctx());
-    if outside && !reopening && !native_recalling && !bluetooth_recalling && !preset_owns_frame && !native_web_body_shield
+    if outside && !reopening && !native_recalling && !settings_recalling && !preset_owns_frame && !native_web_body_shield
         && !drawer.pending.perf_battery_back && drawer.dismiss_outside(now, focused, editing)
     {
         if let Some(cue) = drawer.pending_sound.take() {
@@ -6768,6 +6851,18 @@ fn show_with_geometry(
         drawer.reopening_input = true;
         ui.ctx().request_repaint();
     }
+    if drawer.audio_recall.is_some_and(|recall| !steam_skin || help_active || voice_active
+        || active_section != Section::System || !bp.active || bp.in_game()
+        || !native_qam_uncovered(bp, ui.ctx()) || !super::handoff::focused(ui.ctx())
+        || f.app.demo || f.app.exiting || f.app.login.cancelling || f.app.login.signing_in.is_some()
+        || !recall.same_identity(&f.app.state, scope_login, ui.ctx().viewport_id(), ui.ctx().pixels_per_point().to_bits()))
+    {
+        drawer.audio_recall = None;
+        section.scroll = Scroller::default();
+        section.focus.current = None;
+        drawer.reopening_input = true;
+        ui.ctx().request_repaint();
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if drawer.native_recall.as_ref().is_some_and(|recall|
         !steam_skin || !drawer_surface || !bp.active || !native_qam_uncovered(bp, ui.ctx())
@@ -6783,10 +6878,10 @@ fn show_with_geometry(
     let active = active && !input.recording_back;
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     if input.recording_back { ui.ctx().request_repaint(); }
-    if body_input_blocked || !scoped_input_active || native_recalling || bluetooth_recalling {
+    if body_input_blocked || !scoped_input_active || native_recalling || settings_recalling {
         input.suppress_body_actions();
     }
-    input.block_activate |= native_recalling || bluetooth_recalling;
+    input.block_activate |= native_recalling || settings_recalling;
     // The Press tuple's bool identifies the keyboard source, not repeat.
     // Suppress repeated raw confirm keys without suppressing navigation.
     let (repeat_confirm, fresh_confirm) = ui.input(|i| {
@@ -6865,7 +6960,7 @@ fn show_with_geometry(
             active,
         },
     );
-    if native_recalling || bluetooth_recalling {
+    if native_recalling || settings_recalling {
         section.focus.retire_drawer_pointer_for_repaint();
     }
     let outer_clip = steam_layout.map_or(screen, |l| l.bounds);
@@ -7033,7 +7128,7 @@ fn show_with_geometry(
     let mut body_ui = clipped_child(ui, viewport, body_clip);
     let wheel_in_body = body_ui.rect_contains_pointer(viewport.intersect(body_ui.clip_rect()))
         && body_ui.input(|i| i.smooth_scroll_delta.y != 0.0);
-    let manual_scroll = !native_recalling && !bluetooth_recalling && (input.stick != 0.0 || wheel_in_body);
+    let manual_scroll = !native_recalling && !settings_recalling && (input.stick != 0.0 || wheel_in_body);
     let mut pending_row_reveal = None;
     let mut revealed_row_focused = false;
     let body_active = qam_body_input_active(&mut body_ui, active, body_input_blocked || !scoped_input_active);
@@ -7282,7 +7377,7 @@ fn show_with_geometry(
                         ready
                     };
                     quick_settings::begin_row_reveal_pass(rows.ui.ctx(), section.scroll.pos, manual_scroll);
-                    let mut system_action_admitted = bluetooth_recalling;
+                    let mut system_action_admitted = settings_recalling;
                     let navigate = steam_quick_settings_rows(
                         &mut rows,
                         bp,
@@ -7526,7 +7621,7 @@ fn show_with_geometry(
                     && active && rows.active && rows.ui.is_visible() && rows.ui.is_enabled()
                     && rows.ui.opacity()>=0.99 && !rows.ui.is_sizing_pass()
                     && !close && !animating && modal_clear && !body_input_blocked
-                    && !editing && !native_recalling && !bluetooth_recalling && drawer.stop.0.is_none()
+                    && !editing && !native_recalling && !settings_recalling && drawer.stop.0.is_none()
                     && !f.app.demo && !f.app.exiting && logged_in && lobby_resume_clear
                     && client::store::preview_root().is_none()
                     && std::env::var("AURORA_ISOLATED_PROBE").as_deref()!=Ok("1")
@@ -7774,7 +7869,25 @@ fn show_with_geometry(
         }
         ui.ctx().request_repaint();
     }
-    let did_reveal = steam_skin && body_active && !close && !manual_scroll && !native_recalling && !bluetooth_recalling && !ui.ctx().will_discard()
+    if audio_recalling && steam_skin && body_active && source_active && modal_clear
+        && !close && !animating && !editing && !ui.ctx().will_discard()
+        && drawer.tab_motion.slide.is_none() && let Some(recall) = drawer.audio_recall.take()
+    {
+        let neutral = ui.input(|i| !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released());
+        let id = recall.direction.row_id();
+        if neutral && viewport == recall.scope.bounds && section.focus.exists(id) {
+            section.focus.current = Some(id);
+            section.focus.by_pointer = false;
+            section.steam_manual_row = Some(id);
+        } else {
+            section.focus.current = None;
+            section.scroll = Scroller::default();
+            section.steam_manual_row = None;
+            drawer.reopening_input = true;
+        }
+        ui.ctx().request_repaint();
+    }
+    let did_reveal = steam_skin && body_active && !close && !manual_scroll && !native_recalling && !settings_recalling && !ui.ctx().will_discard()
         && pending_row_reveal.is_some_and(|(_id, row)| {
             let target = section.scroll.target;
             let accepted = section.reveal_pending_steam_row(viewport, height, s, row);
@@ -12972,8 +13085,18 @@ fn steam_quick_settings_rows(
         && login != 0 && f.app.state.launch_epoch != 0 && f.app.state.playing.is_none()
         && f.app.state.launching.is_none() && !f.app.login.cancelling && f.app.login.signing_in.is_none()
         && native_qam_uncovered(bp, &ctx);
+    // This is permission to express a navigation intent, not a Settings
+    // authorization. In a running game the existing output review stays
+    // available; the launcher-only picker route can answer truthfully.
+    let audio_navigation_available = cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        && accepts_quick_writes && !navigation_only && bp.active
+        && f.app.state.phase == client::state::Phase::LoggedIn && f.app.state.steam_id != 0
+        && login != 0 && f.app.state.launching.is_none()
+        && !f.app.login.cancelling && f.app.login.signing_in.is_none()
+        && native_qam_uncovered(bp, &ctx);
     let availability = QuickSettingsAvailability {
         airplane_disabled, wifi_disabled, bluetooth_disabled, bluetooth_navigation_available,
+        audio_navigation_available,
         brightness_disabled, microphone_disabled, microphone_placeholder,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         microphone_muted: mic_readback.and_then(|(_, _, gain, muted)| {
@@ -13047,7 +13170,18 @@ fn steam_quick_settings_rows(
     // The authoritative model above is the one actually painted. Require
     // that registration, not a reconstructed row or provider/plug-in text.
     if let Some(id) = rows.focus.current
-        && let Some(label) = reader_quick_settings_label(id, &model).or_else(||
+        && let Some(label) = [AudioDirection::Output, AudioDirection::Input].into_iter()
+            .find(|direction| audio_navigation_available && direction.row_id() == id)
+            .map(|direction| {
+                let readback = reader_quick_settings_label(id, &model).unwrap_or_else(||
+                    format!("{}, {}", direction.gain_label(), t!("Unknown")));
+                if bp.in_game() || bp.playback != super::Playback::Idle {
+                    format!("{readback} · {}", t!("Available in the launcher"))
+                } else {
+                    format!("{readback} · {} > {}", t!("Settings"), t!("Audio"))
+                }
+            })
+            .or_else(|| reader_quick_settings_label(id, &model)).or_else(||
             quick_settings::bluetooth_navigation_visible(&model, availability)
                 .then(|| BluetoothSettingsEntry::from_id(id).map(|entry| entry.label().to_owned())).flatten())
     {
@@ -13288,6 +13422,41 @@ fn steam_quick_settings_rows(
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             {
                 let _ = desired;
+            }
+        }
+        QuickSettingsSectionIntent::OpenAudioSettings(direction) => {
+            if audio_navigation_available && accepts_quick_writes && rows.active && input_clear
+                && !ctx.will_discard() && native_qam_uncovered(bp, &ctx)
+                && let Some(scope) = drag_scope
+                && scope.account == f.app.state.steam_id && scope.login == f.app.qam_identity_epochs().0
+                && scope.launch_epoch == f.app.state.launch_epoch && scope.page_visit == bp.page_focus_epoch
+                && scope.drawer == drawer_instance && scope.visit == drawer_visit
+                && rows.focus.current == Some(direction.row_id()) && rows.focus.exists(direction.row_id())
+                && let Some(scroll) = quick_settings::current_navigation_scroll(&ctx)
+            {
+                let recall = AudioQamRecall { direction, scope, scroll };
+                if !recall.same_identity(&f.app.state, login, ctx.viewport_id(), ctx.pixels_per_point().to_bits()) {
+                    return false;
+                }
+                if bp.in_game() || bp.playback != super::Playback::Idle || scope.game.is_some() {
+                    // A Drawer cannot acquire a launcher Settings visit or
+                    // capture authority just because its local gain is live.
+                    f.actions.push(Action::Toast(t!("Available in the launcher").into()));
+                } else if bp.open_audio_settings_from_qam(recall, f.now) {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        // Retire old QAM confirmation and producer leases
+                        // before the independently scoped Settings read.
+                        // A hardware request already issued retains its own
+                        // real reply, never migrates or retries here.
+                        controls.reset_app_volume();
+                        bp.system.publish_qam_audio_scope(None);
+                        qam_output.cancel_preview();
+                        *mic_gain_request = None;
+                    }
+                    play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
+                    return true;
+                }
             }
         }
         QuickSettingsSectionIntent::OpenBluetoothSettings(entry) => {
