@@ -447,8 +447,15 @@ fn accessibility_layout_label(row: &Row, saved: Option<ViewScalePreference>, eff
             if key == "gen-scale" && slider.kind == WideSliderKind::AccessibilityViewScale => {
             if slider.steps != super::super::account::SIZES.len() { return None; }
             let value_label = if view.is_auto() {
-                if value != t!("Automatic") || slider_fraction.is_some() || slider.enabled { return None; }
-                auto_view_scale_status(effective, view.manual_restore_value())
+                let restore = view.manual_restore_value();
+                let fraction = (*slider_fraction)?;
+                if value != t!("Automatic") || !slider.enabled || !(0.85..=1.5).contains(&restore)
+                    || !(0.0..=1.0).contains(&fraction)
+                    || (super::super::account::view_slider_fraction(restore) - fraction).abs() > 1e-5 {
+                    return None;
+                }
+                // The rail shows the manual target, not the effective Auto scale.
+                auto_view_scale_status(effective, restore)
             } else {
                 let input = view.effective_multiplier();
                 let fraction = (*slider_fraction)?;
@@ -461,11 +468,6 @@ fn accessibility_layout_label(row: &Row, saved: Option<ViewScalePreference>, eff
             };
             let baseline = (super::super::account::DEFAULT_BP_SCALE * 100.0).round() as u32;
             (key, format!("{} {}. {}: {baseline}%", accessibility_view_label(), value_label, t!("Recommended")))
-        }
-        Row::Toggle { key, .. } if key == "disp-auto-ui-scale" => {
-            let (_, shared) = display_scale_label(row, Some(view), 100, effective, preview)?;
-            // This shared helper already adds the pending-state suffix.
-            return Some((Id::unique(("bp-set-row", ACCESSIBILITY, key.as_str())), shared));
         }
         Row::Button { key, .. } if draft.is_some() && matches!(key.as_str(), "disp-scale-save" | "disp-scale-cancel") => {
             let (_, shared) = display_scale_label(row, Some(view), 100, effective, preview)?;
@@ -583,6 +585,8 @@ mod tests{
         assert!(known.contains("1.68") && known.contains("142%"));
         let (_, unknown) = accessibility_layout_label(&row, Some(auto), None, None).unwrap();
         assert!(!unknown.contains("1.68") && unknown.contains("142%"));
+        let absent = toggle("disp-auto-ui-scale", "private", "private", true, act(|_,_,_| {}));
+        assert!(accessibility_layout_label(&absent, Some(auto), Some(1.68), None).is_none());
         let mut wrong = row;
         if let Row::Choice { slider_fraction, .. } = &mut wrong { *slider_fraction = Some(0.2); }
         assert!(accessibility_layout_label(&wrong, Some(auto), None, None).is_none());

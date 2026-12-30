@@ -415,15 +415,20 @@ pub(super) fn view_scale_row(bp: &BigPicture, f: &Frame, scope: Option<&egui::Co
     if observed.is_none() || f.app.demo || f.app.exiting {
         return Row::Info { label: t!("Interface size").into(), value: t!("Unavailable").into() };
     }
+    let accessibility = paint.is_some() && bp.settings.section == ACCESSIBILITY;
     let run = move |bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, change: ChoiceChange| {
         let Some(expected) = observed else { return; };
         let Some(current) = shown else { return; };
-        let manual = match change {
-            ChoiceChange::Step(delta) => step_view_scale(bp_scale, is_auto, delta),
-            ChoiceChange::Pick(i) => SIZES.get(i).copied(),
+        let next = if accessibility {
+            accessibility_view_change(current, change)
+        } else {
+            let manual = match change {
+                ChoiceChange::Step(delta) => step_view_scale(bp_scale, is_auto, delta),
+                ChoiceChange::Pick(i) => SIZES.get(i).copied(),
+            };
+            manual.and_then(|v| current.request_manual(v))
         };
-        let Some(manual) = manual else { return; };
-        if let Some(next) = current.request_manual(manual) {
+        if let Some(next) = next {
             if let Some(paint) = paint {
                 display::stage_view_scale(bp, f, ctx, expected, next, paint);
             } else {
@@ -431,10 +436,9 @@ pub(super) fn view_scale_row(bp: &BigPicture, f: &Frame, scope: Option<&egui::Co
             }
         }
     };
-    // The native Accessibility control is the layout preference, not the
-    // independent text enhancement. Auto's remembered manual size is not
-    // its active multiplier; show the neutral responsive input instead.
-    if paint.is_some() && bp.settings.section == ACCESSIBILITY {
+    // Only this row lets a directed adjustment leave Auto. Display retains
+    // its separate Auto switch and disabled manual rail while Auto is on.
+    if accessibility {
         return accessibility_view_slider(shown.expect("observed read confirmed"), StepAct { menu: None, run: Box::new(run) });
     }
     if paint.is_some() && bp.settings.section == DISPLAY {
@@ -456,21 +460,28 @@ pub(super) fn view_scale_row(bp: &BigPicture, f: &Frame, scope: Option<&egui::Co
     )
 }
 
+fn accessibility_view_change(
+    view: crate::bigpicture::system::display_ergonomics::ViewScalePreference, change: ChoiceChange,
+) -> Option<crate::bigpicture::system::display_ergonomics::ViewScalePreference> {
+    let manual = match change {
+        ChoiceChange::Step(delta @ (-1 | 1)) => step_view_scale(view.manual_restore_value(), false, delta)?,
+        ChoiceChange::Pick(i) => *SIZES.get(i)?,
+        _ => return None,
+    };
+    view.request_manual(manual)
+}
+
 pub(super) fn accessibility_view_slider(view: crate::bigpicture::system::display_ergonomics::ViewScalePreference, step: StepAct) -> Row {
-    let mut row = display_view_slider(view.effective_multiplier(), view.is_auto(), step);
-    if let Row::Choice { label, value, slider_fraction, wide_slider: Some(slider),
-        at_start, at_end, .. } = &mut row
-    {
+    // Even while Auto is active this rail edits the confirmed manual target,
+    // not the responsive screen's current multiplier. No edit on paint or A.
+    let restore = view.manual_restore_value();
+    let mut row = display_view_slider(restore, false, step);
+    if let Row::Choice { label, note, value, wide_slider: Some(slider), .. } = &mut row {
         *label = display::accessibility_view_label();
         slider.kind = WideSliderKind::AccessibilityViewScale;
         if view.is_auto() {
-            // Auto's multiplier is an input to responsive layout, not a
-            // measured CSS scale or a selected manual detent. The separate
-            // Auto row displays its real effective layout readback.
             *value = t!("Automatic").into();
-            *slider_fraction = None;
-            *at_start = true;
-            *at_end = true;
+            *note = display::auto_view_scale_status(None, restore);
         }
     }
     row
@@ -543,11 +554,22 @@ fn w52_accessibility_view_manual_detents_default_and_auto_do_not_alias_text() {
             }
         }
         let auto = saved.request_auto(true).unwrap();
-        let Row::Choice { value, wide_slider: Some(locked), slider_fraction, at_start, at_end, .. } =
+        let Row::Choice { value, note, wide_slider: Some(editable), slider_fraction, at_start, at_end, .. } =
             accessibility_view_slider(auto, step_act(|_,_,_,_| {})) else { unreachable!() };
-        assert_eq!(value, t!("Automatic"));
-        assert!(slider_fraction.is_none() && !locked.enabled && at_start && at_end);
-        assert_eq!(settings_wide_slider_pick(locked, None, field, 1.0, field.center().x), None);
+        assert_eq!(value, t!("Automatic")); // never label the saved manual target as active
+        assert_eq!(note, display::auto_view_scale_status(None, manual));
+        assert!(editable.enabled);
+        assert_eq!(slider_fraction, Some(fraction));
+        assert_eq!((at_start, at_end), (i == 0, i + 1 == SIZES.len()));
+        for zoom in [1.0, 1.25, 1.5] {
+            let travel = primitives::compute_sp_slider_geometry(field, fraction, zoom).track;
+            for j in 0..SIZES.len() {
+                let x = travel.left() + travel.width() * j as f32 / 5.0;
+                let selected = settings_wide_slider_pick(editable, slider_fraction, field, zoom, x);
+                assert_eq!(selected.and_then(|j| accessibility_view_change(auto, ChoiceChange::Pick(j))),
+                    (j != i).then_some(View::Manual(SIZES[j])));
+            }
+        }
         assert_eq!(auto.request_auto(false), Some(saved));
     }
     assert!((view_slider_fraction(DEFAULT_BP_SCALE) - 0.2).abs() < 1e-5);
@@ -555,6 +577,26 @@ fn w52_accessibility_view_manual_detents_default_and_auto_do_not_alias_text() {
         accessibility_view_slider(View::Manual(1.42), step_act(|_,_,_,_| {})) else { unreachable!() };
     assert_eq!(value, "142%");
     assert!((0.8..1.0).contains(&fraction));
+}
+
+#[test]
+fn m27e_accessibility_auto_to_manual_preserves_exact_restore_and_neighbors() {
+    use crate::bigpicture::system::display_ergonomics::ViewScalePreference as View;
+
+    let saved = View::Manual(1.42);
+    let auto = saved.request_auto(true).unwrap();
+    // D-pad directions use the actual neighbors of a non-detent restore;
+    // pointer picks use actual detents. No confirm-only or invalid edit.
+    for (change, next) in [(ChoiceChange::Step(-1), 1.3), (ChoiceChange::Step(1), 1.5),
+        (ChoiceChange::Pick(1), 1.0), (ChoiceChange::Pick(3), 1.25)] {
+        let manual = accessibility_view_change(auto, change).unwrap();
+        assert_eq!(manual, View::Manual(next));
+        assert_eq!(manual.request_auto(true).unwrap().request_auto(false), Some(manual));
+        assert_eq!(auto.request_auto(false), Some(saved)); // cancelling does not consume the restore
+    }
+    assert_eq!(accessibility_view_change(auto, ChoiceChange::Step(0)), None);
+    assert_eq!(accessibility_view_change(auto, ChoiceChange::Step(2)), None);
+    assert_eq!(accessibility_view_change(auto, ChoiceChange::Pick(SIZES.len())), None);
 }
 
 /// Shared host rows: no new preference names, backend or duplicated mutation.
