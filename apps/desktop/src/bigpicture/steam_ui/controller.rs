@@ -640,23 +640,40 @@ pub(in crate::bigpicture) fn roster_device_labels(snapshot: &DetectionSnapshot) 
 }
 
 fn disambiguate_device_labels(names: &[String], keys: &[(&str, &str, Option<usize>)]) -> Vec<String> {
-    let mut groups = std::collections::BTreeMap::<&str, Vec<usize>>::new();
-    for (index, name) in names.iter().enumerate() {
-        groups.entry(name).or_default().push(index);
-    }
-    let mut labels = names.to_vec();
-    for indices in groups.values_mut().filter(|indices| indices.len() > 1) {
-        let slots: Option<std::collections::BTreeSet<_>> =
-            indices.iter().map(|&index| keys[index].2).collect();
-        let all_slots = slots.is_some_and(|slots| slots.len() == indices.len());
-        // Preserve visible player slots when known and distinct. Otherwise
-        // derive local ordinals from this same inventory, not list order.
-        indices.sort_by_key(|&index| keys[index]);
-        for (ordinal, &index) in indices.iter().enumerate() {
-            let number = if all_slots { keys[index].2.unwrap() + 1 } else { ordinal + 1 };
-            // Put the discriminator before the possibly very long name.
-            labels[index] = format!("#{number} {}", names[index]);
+    fn prefix_duplicates(
+        labels: &mut [String],
+        keys: &[(&str, &str, Option<usize>)],
+        bracketed: bool,
+    ) -> bool {
+        let mut groups = std::collections::BTreeMap::<String, Vec<usize>>::new();
+        for (index, label) in labels.iter().enumerate() {
+            groups.entry(label.clone()).or_default().push(index);
         }
+        let mut changed = false;
+        for indices in groups.values_mut().filter(|indices| indices.len() > 1) {
+            let slots: Option<std::collections::BTreeSet<_>> =
+                indices.iter().map(|&index| keys[index].2).collect();
+            let all_slots = slots.is_some_and(|slots| slots.len() == indices.len());
+            // Preserve visible player slots when known and distinct. Otherwise
+            // derive local ordinals from this same inventory, not list order.
+            indices.sort_by_key(|&index| keys[index]);
+            for (ordinal, &index) in indices.iter().enumerate() {
+                let number = if all_slots { keys[index].2.unwrap() + 1 } else { ordinal + 1 };
+                // Put the discriminator before the possibly very long name.
+                labels[index] = if bracketed {
+                    format!("[{number}] {}", labels[index])
+                } else {
+                    format!("#{number} {}", labels[index])
+                };
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    let mut labels = names.to_vec();
+    if prefix_duplicates(&mut labels, keys, false) {
+        while prefix_duplicates(&mut labels, keys, true) {}
     }
     labels
 }
@@ -688,12 +705,128 @@ fn w52_device_badges_use_slots_or_stable_private_key_order_without_showing_keys(
     assert!(labels.iter().all(|label| !label.contains("private") && !label.contains("SDL3")));
     let duplicate_slot = [ids[0], ("SDL3", "private-endpoint-a", Some(0)), ids[2]];
     assert_eq!(disambiguate_device_labels(&names, &duplicate_slot), labels);
+
+    // Three-name collision: A/B share "Twin", C is literally "#1 Twin".
+    let triple = vec!["Twin".to_owned(), "Twin".to_owned(), "#1 Twin".to_owned()];
+    let slotted = [
+        ("SDL3", "private-endpoint-a", Some(0)),
+        ("SDL3", "private-endpoint-b", Some(1)),
+        ("SDL3", "private-endpoint-c", Some(2)),
+    ];
+    let slotted_labels = disambiguate_device_labels(&triple, &slotted);
+    assert_eq!(slotted_labels, ["[1] #1 Twin", "#2 Twin", "[3] #1 Twin"]);
+    assert_eq!(slotted_labels.iter().collect::<std::collections::BTreeSet<_>>().len(), 3);
+    assert!(slotted_labels.iter().all(|label| !label.contains("private") && !label.contains("SDL3")));
+
+    // Slot swap moves the collision from A to B while keeping all three labels unique.
+    let swapped_slots = [
+        ("SDL3", "private-endpoint-a", Some(1)),
+        ("SDL3", "private-endpoint-b", Some(0)),
+        ("SDL3", "private-endpoint-c", Some(2)),
+    ];
+    assert_eq!(disambiguate_device_labels(&triple, &swapped_slots), ["#2 Twin", "[1] #1 Twin", "[3] #1 Twin"]);
+
+    // List-order permutation preserves each device's exact final label.
+    assert_eq!(
+        disambiguate_device_labels(
+            &[triple[2].clone(), triple[1].clone(), triple[0].clone()],
+            &[swapped_slots[2], swapped_slots[1], swapped_slots[0]],
+        ),
+        ["[3] #1 Twin", "[1] #1 Twin", "#2 Twin"]
+    );
+
+    // Unknown-slot fallback on three-name collision uses stable private-key order.
+    let triple_unknown = [
+        ("SDL3", "private-endpoint-b", None),
+        ("SDL3", "private-endpoint-a", None),
+        ("SDL3", "private-endpoint-c", None),
+    ];
+    let unknown_triple = disambiguate_device_labels(&triple, &triple_unknown);
+    assert_eq!(unknown_triple, ["#2 Twin", "[1] #1 Twin", "[2] #1 Twin"]);
+    assert_eq!(
+        disambiguate_device_labels(
+            &[triple[2].clone(), triple[0].clone(), triple[1].clone()],
+            &[triple_unknown[2], triple_unknown[0], triple_unknown[1]],
+        ),
+        ["[2] #1 Twin", "#2 Twin", "[1] #1 Twin"]
+    );
+    assert!(unknown_triple.iter().all(|label| !label.contains("private") && !label.contains("SDL3")));
+
+    // Duplicate-slot collision on final label falls back to private-key order.
+    let triple_dup_slot = [
+        ("SDL3", "private-endpoint-a", Some(0)),
+        ("SDL3", "private-endpoint-b", Some(1)),
+        ("SDL3", "private-endpoint-c", Some(0)),
+    ];
+    assert_eq!(disambiguate_device_labels(&triple, &triple_dup_slot), ["[1] #1 Twin", "#2 Twin", "[2] #1 Twin"]);
+
+    // Chained prefix collision: a fourth device literally matches "[1] #1 Twin".
+    let chained = vec![
+        "Twin".to_owned(),
+        "Twin".to_owned(),
+        "#1 Twin".to_owned(),
+        "[1] #1 Twin".to_owned(),
+    ];
+    let chained_slots = [
+        ("SDL3", "private-endpoint-a", Some(0)),
+        ("SDL3", "private-endpoint-b", Some(1)),
+        ("SDL3", "private-endpoint-c", Some(2)),
+        ("SDL3", "private-endpoint-d", Some(3)),
+    ];
+    let chained_labels = disambiguate_device_labels(&chained, &chained_slots);
+    assert_eq!(chained_labels, ["[1] [1] #1 Twin", "#2 Twin", "[3] #1 Twin", "[4] [1] #1 Twin"]);
+    assert_eq!(chained_labels.iter().collect::<std::collections::BTreeSet<_>>().len(), 4);
+    assert!(chained_labels.iter().all(|label| !label.contains("private") && !label.contains("SDL3")));
+    assert_eq!(
+        disambiguate_device_labels(
+            &[chained[3].clone(), chained[2].clone(), chained[1].clone(), chained[0].clone()],
+            &[chained_slots[3], chained_slots[2], chained_slots[1], chained_slots[0]],
+        ),
+        ["[4] [1] #1 Twin", "[3] #1 Twin", "#2 Twin", "[1] [1] #1 Twin"]
+    );
+
+    let chained_unknown = [
+        ("SDL3", "private-endpoint-a", None),
+        ("SDL3", "private-endpoint-b", None),
+        ("SDL3", "private-endpoint-c", None),
+        ("SDL3", "private-endpoint-d", None),
+    ];
+    let chained_unknown_labels = disambiguate_device_labels(&chained, &chained_unknown);
+    assert_eq!(chained_unknown_labels, ["[1] [1] #1 Twin", "#2 Twin", "[2] #1 Twin", "[2] [1] #1 Twin"]);
+    assert_eq!(chained_unknown_labels.iter().collect::<std::collections::BTreeSet<_>>().len(), 4);
+
+    // End-to-end roster_device_labels cleans bidi/control characters before disambiguation.
+    let make_pad = |id: &str, name: &str, slot: Option<usize>| DetectedController {
+        id: id.into(),
+        name: name.into(),
+        family: ControllerFamily::Xbox,
+        vendor_id: 0,
+        product_id: 0,
+        connection: client::ConnectionKind::Unknown,
+        slot,
+        battery_percent: None,
+        backend: "SDL3",
+        has_rumble: false,
+        has_gyro: false,
+        live: client::LiveInput::default(),
+    };
+    let dirty_snapshot = DetectionSnapshot {
+        backend: "SDL3",
+        controllers: vec![
+            make_pad("private-a", "Twin", Some(0)),
+            make_pad("private-b", "  Twin\t", Some(1)),
+            make_pad("private-c", "\u{202e}#1   Twin\n", Some(2)),
+        ],
+        note: None,
+    };
+    assert_eq!(roster_device_labels(&dirty_snapshot), ["[1] #1 Twin", "#2 Twin", "[3] #1 Twin"]);
 }
 
 #[cfg(test)]
 #[test]
 fn w52_device_long_labels_wrap_at_150_percent_without_losing_discriminator() {
     let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
     let mut textures = crate::test_textures::FrameTextures::default();
     let label = "#2 LangerContr\u{00f4}leurSansEspace\u{2013}mandat\u{00e9}\u{2013}\u{041a}\u{043e}\u{043d}\u{0442}\u{0440}\u{043e}\u{043b}\u{043b}\u{0435}\u{0440}UltraLongEdition";
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -707,6 +840,157 @@ fn w52_device_long_labels_wrap_at_150_percent_without_losing_discriminator() {
         assert!(galley.size().y + 14.0 * 1.5 > 64.0 * 1.5);
     });
     textures.finish(&mut out);
+
+    // Simplified Chinese and Russian colliding long names at 100% and 150% with real glyphs:
+    // verify discriminator prefixes stay visible at the start of wrapped rows, overview paints
+    // all three distinct labels without elision, and every focus action still carries its
+    // original endpoint.
+    let make_pad = |id: &str, name: String, slot: Option<usize>| DetectedController {
+        id: id.into(),
+        name,
+        family: ControllerFamily::Xbox,
+        vendor_id: 0,
+        product_id: 0,
+        connection: client::ConnectionKind::Unknown,
+        slot,
+        battery_percent: None,
+        backend: "SDL3",
+        has_rumble: false,
+        has_gyro: false,
+        live: client::LiveInput::default(),
+    };
+    let zh_base = "\u{84dd}\u{7259}\u{65e0}\u{7ebf}\u{6e38}\u{620f}\u{624b}\u{67c4}\u{4e13}\u{4e1a}\u{5b9a}\u{5236}\u{65d7}\u{8230}\u{8054}\u{673a}\u{7248}\u{63a7}\u{5236}\u{5668}\u{8d85}\u{957f}\u{540d}\u{79f0}\u{6d4b}\u{8bd5}\u{6a21}\u{578b}\u{7248}\u{672c}";
+    let ru_base = "\u{0411}\u{0435}\u{0441}\u{043f}\u{0440}\u{043e}\u{0432}\u{043e}\u{0434}\u{043d}\u{043e}\u{0439}\u{041a}\u{043e}\u{043d}\u{0442}\u{0440}\u{043e}\u{043b}\u{043b}\u{0435}\u{0440}\u{041f}\u{0440}\u{043e}\u{0444}\u{0435}\u{0441}\u{0441}\u{0438}\u{043e}\u{043d}\u{0430}\u{043b}\u{044c}\u{043d}\u{0430}\u{044f}\u{0412}\u{0435}\u{0440}\u{0441}\u{0438}\u{044f}\u{0414}\u{043b}\u{0438}\u{043d}\u{043d}\u{043e}\u{0435}\u{0418}\u{043c}\u{044f}";
+    let expected_prefixes = ["[1] #1 ", "#2 ", "[3] #1 "];
+
+    for (tag, base) in [("zh", zh_base), ("ru", ru_base)] {
+        let snapshot = DetectionSnapshot {
+            backend: "SDL3",
+            controllers: vec![
+                make_pad(&format!("{tag}-endpoint-a"), base.to_owned(), Some(0)),
+                make_pad(&format!("{tag}-endpoint-b"), base.to_owned(), Some(1)),
+                make_pad(&format!("{tag}-endpoint-c"), format!("#1 {base}"), Some(2)),
+            ],
+            note: None,
+        };
+        let labels = roster_device_labels(&snapshot);
+        assert_eq!(labels.len(), 3);
+        assert_eq!(labels.iter().collect::<std::collections::BTreeSet<_>>().len(), 3);
+        assert_eq!(
+            labels,
+            vec![
+                format!("[1] #1 {base}"),
+                format!("#2 {base}"),
+                format!("[3] #1 {base}"),
+            ]
+        );
+        assert!(labels.iter().all(|l| !l.contains("endpoint") && !l.contains("SDL3")));
+
+        for scale in [1.0_f32, 1.5_f32] {
+            let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0 * scale, 1200.0 * scale));
+            let row_w = 180.0 * scale;
+            let mut focus = Focus::default();
+
+            for target_index in 0..snapshot.controllers.len() {
+                let target_id = Id::new((tag, scale.to_bits(), snapshot.controllers[target_index].id.as_str()));
+                focus.current = Some(target_id);
+                let mut activated_endpoint: Option<(&'static str, String)> = None;
+                let mut row_rects = Vec::with_capacity(snapshot.controllers.len());
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                    focus.begin(ui, None, true);
+                    let mut y = 12.0 * scale;
+                    for (idx, (pad, label)) in snapshot.controllers.iter().zip(labels.iter()).enumerate() {
+                        let galley = device_title_galley(
+                            ui.painter(),
+                            label,
+                            w::font(16.0 * scale),
+                            egui::Color32::WHITE,
+                            row_w,
+                        );
+                        assert!(galley.rows.len() > 1, "{tag}@{scale} row {idx} should wrap");
+                        assert!(!galley.elided, "{tag}@{scale} row {idx} must not elide");
+                        assert_eq!(galley.text(), label.as_str());
+                        assert!(galley.size().x <= row_w + 1.0);
+                        assert!(
+                            galley.rows.iter().any(|r| !r.visuals.glyph_vertex_range.is_empty()),
+                            "{tag}@{scale} row {idx} must shape real glyphs"
+                        );
+                        let first_row: String =
+                            galley.rows[0].row.glyphs.iter().map(|g| g.chr).collect();
+                        assert!(
+                            first_row.starts_with(expected_prefixes[idx]),
+                            "{tag}@{scale} row {idx} first line {first_row:?} lost prefix {:?}",
+                            expected_prefixes[idx]
+                        );
+                        let row_h = (galley.size().y + 14.0 * scale).max(paint::MIN_HIT_TARGET_PX);
+                        let rect = Rect::from_min_size(pos2(12.0 * scale, y), vec2(row_w, row_h));
+                        let row_id = Id::new((tag, scale.to_bits(), pad.id.as_str()));
+                        let hit = focus.item(ui, row_id, rect, view, Place::Page);
+                        if hit.activated {
+                            activated_endpoint = Some((pad.backend, pad.id.clone()));
+                        }
+                        row_rects.push(rect);
+                        y = rect.bottom() + 6.0 * scale;
+                    }
+                });
+                textures.finish(&mut out);
+                assert_eq!(
+                    activated_endpoint,
+                    Some((
+                        snapshot.controllers[target_index].backend,
+                        snapshot.controllers[target_index].id.clone(),
+                    )),
+                    "{tag}@{scale} focus action {target_index} must carry its original endpoint"
+                );
+                for pair in row_rects.windows(2) {
+                    assert!(pair[0].bottom() <= pair[1].top(), "{tag}@{scale} wrapped rows overlapped");
+                }
+            }
+
+            // Overview production surface renders all three disambiguated labels without elision.
+            let overview_view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0 * scale, 1200.0 * scale));
+            let model = ControllerOverviewModel {
+                app_id: 42,
+                game_title: "Synthetic game",
+                steam_input_preference: ControllerInputPreference::Enabled,
+                virtual_target_label: None,
+                virtual_face_label: None,
+                virtual_target_hint: None,
+                device_preset_label: None,
+                observed: Some(&snapshot),
+                layout_name: "Fixture layout",
+                can_edit: false,
+                can_view: false,
+                can_open_input: false,
+                can_open_calibration: false,
+                rumble_enabled: false,
+                quick: None,
+            };
+            let mut overview_focus = Focus::default();
+            let mut overview_out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(overview_view), ..Default::default() },
+                |ui| {
+                    overview_focus.begin(ui, None, false);
+                    draw_controller_overview(ui, &mut overview_focus, overview_view, 0.0, scale, &model);
+                },
+            );
+            textures.finish(&mut overview_out);
+            let rendered: Vec<_> = overview_out
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.galley.elided)),
+                    _ => None,
+                })
+                .collect();
+            for expected in &labels {
+                assert!(
+                    rendered.iter().any(|(text, elided)| text == expected && !*elided),
+                    "{tag}@{scale} overview missing unelided label {expected:?}"
+                );
+            }
+        }
+    }
 }
 
 pub(crate) fn settings_id(app_id: AppId) -> Id {

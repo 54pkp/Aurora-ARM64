@@ -12,7 +12,8 @@ use model::AppId;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 use store::browse::BrowseInfo;
 use store::{Details, Item, Section, html::Block};
 use self::{platform_filter::{HomePlatformCache, PlatformCatalog, home_scope}, platforms::{LABELS as PLATFORM_LABELS, PlatformSelection}};
@@ -32,9 +33,18 @@ mod points;
 mod platform_filter;
 mod platforms;
 
+const WISHLIST_RETRY_QUOTE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WishItemsRetry { Queued, Started }
+
 struct WishItemsProgress {
     items: Vec<store::query::QueryItem>,
     by_id: HashSet<AppId>,
+    observed_at: HashMap<AppId, Instant>,
+    // Rows copied from the previous attempt keep their original expiry.
+    carried: HashSet<AppId>,
+    retry: Option<WishItemsRetry>,
     snapshot: Arc<[store::query::QueryItem]>,
     total_requested: usize,
     done: bool,
@@ -46,6 +56,9 @@ impl WishItemsProgress {
         Self {
             items: Vec::with_capacity(total_requested.min(256)),
             by_id: HashSet::with_capacity(total_requested.min(256)),
+            observed_at: HashMap::new(),
+            carried: HashSet::new(),
+            retry: None,
             snapshot: Arc::from(Vec::new()),
             total_requested,
             done: total_requested == 0,
@@ -55,8 +68,10 @@ impl WishItemsProgress {
 
     fn push_chunk(&mut self, chunk: Vec<store::query::QueryItem>) -> bool {
         let mut added = false;
+        let now = Instant::now();
         for item in chunk {
             if item.app_id != 0 && self.by_id.insert(item.app_id) {
+                self.observed_at.insert(item.app_id, now);
                 self.items.push(item);
                 added = true;
             }
@@ -65,6 +80,66 @@ impl WishItemsProgress {
             self.snapshot = Arc::from(self.items.as_slice());
         }
         added
+    }
+
+    fn quote_fresh(&self, item: &store::query::QueryItem, now: Instant) -> bool {
+        self.observed_at.get(&item.app_id).is_some_and(|seen|
+            now.saturating_duration_since(*seen) < WISHLIST_RETRY_QUOTE_TTL)
+            && native_query_offer(item).is_some()
+    }
+
+    fn queue_retry(&self, ids: &[AppId], now: Instant) -> Option<Self> {
+        if !self.done { return None; }
+        let mut next = Self::new(ids.len());
+        next.retry = Some(WishItemsRetry::Queued);
+        for item in &self.items {
+            let id = item.app_id;
+            if ids.binary_search(&id).is_ok() && self.quote_fresh(item, now) {
+                next.by_id.insert(id);
+                next.carried.insert(id);
+                next.observed_at.insert(id, self.observed_at[&id]);
+                next.items.push(item.clone());
+            }
+        }
+        if next.items.len() == ids.len() { return None; }
+        next.snapshot = Arc::from(next.items.as_slice());
+        Some(next)
+    }
+
+    // These immutable quotes were validated when copied. Only their original
+    // observation deadline or provider's timed discount can now expire them.
+    fn expire_carried(&mut self, now: Instant) -> Option<Duration> {
+        if self.carried.is_empty() { return None; }
+        let mut next_expiry: Option<Duration> = None;
+        let mut expired = HashSet::new();
+        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok();
+        for item in &self.items {
+            let id = item.app_id;
+            if !self.carried.contains(&id) { continue; }
+            let observation = WISHLIST_RETRY_QUOTE_TTL.saturating_sub(
+                now.saturating_duration_since(self.observed_at[&id]));
+            let remaining = if item.discount_ends == 0 {
+                observation
+            } else {
+                observation.min(wall.map_or(Duration::ZERO, |wall|
+                    Duration::from_secs(item.discount_ends).saturating_sub(wall)))
+            };
+            if remaining.is_zero() {
+                expired.insert(id);
+            } else {
+                next_expiry = Some(next_expiry.map_or(remaining, |expiry| expiry.min(remaining)));
+            }
+        }
+        if !expired.is_empty() {
+            self.items.retain(|item| !expired.contains(&item.app_id));
+            for id in expired {
+                self.carried.remove(&id);
+                self.by_id.remove(&id);
+                self.observed_at.remove(&id);
+            }
+            self.snapshot = Arc::from(self.items.as_slice());
+        }
+        next_expiry
     }
 
     fn finish(&mut self, result: store::Result<Vec<store::query::QueryItem>>) {
@@ -87,6 +162,44 @@ impl WishItemsProgress {
             total_requested: self.total_requested,
             done: self.done,
             error: self.error.clone(),
+        }
+    }
+}
+
+/// One weak, epoch-bound publication target for both initial fetches and retries.
+#[derive(Clone)]
+struct WishItemsRead {
+    slot: Weak<Mutex<WishItemsProgress>>,
+    epoch_ref: Arc<AtomicU64>,
+    epoch: u64,
+    egui: egui::Context,
+}
+
+impl WishItemsRead {
+    fn cancelled(&self) -> bool {
+        self.epoch_ref.load(Ordering::Acquire) != self.epoch || self.slot.strong_count() == 0
+    }
+
+    fn publish(&self, chunk: Vec<store::query::QueryItem>) {
+        if self.cancelled() { return; }
+        if let Some(slot) = self.slot.upgrade() {
+            let updated = {
+                let mut guard = slot.lock().unwrap();
+                !guard.done && guard.push_chunk(chunk)
+            };
+            if updated { self.egui.request_repaint(); }
+        }
+    }
+
+    fn finish(&self, result: store::Result<Vec<store::query::QueryItem>>) {
+        if self.cancelled() { return; }
+        if let Some(slot) = self.slot.upgrade() {
+            {
+                let mut guard = slot.lock().unwrap();
+                if guard.done { return; }
+                guard.finish(result);
+            }
+            self.egui.request_repaint();
         }
     }
 }
@@ -841,6 +954,8 @@ pub struct Store {
     hide_owned: bool,
     wish: more::WishView,
     wish_items: Option<(Vec<AppId>, Arc<Mutex<WishItemsProgress>>)>,
+    #[cfg(test)]
+    wish_test_reads: Option<Vec<(Vec<AppId>, WishItemsRead)>>,
     // Raw market identity also covers unsupported/unknown wallet codes for
     // which the narrower monetary-ceiling BrowsePriceScope is absent.
     wish_market: Option<(String, Option<i32>)>,
@@ -954,6 +1069,8 @@ impl Store {
             hide_owned: false,
             wish: Default::default(),
             wish_items: None,
+            #[cfg(test)]
+            wish_test_reads: None,
             wish_market: None,
             cart_names: None,
             cart_popup: None,
@@ -1480,7 +1597,10 @@ impl Store {
         if self.query.as_ref().is_some_and(|(_, _, s)| is_loading(s)) {
             self.query = None;
         }
-        if self.wish_items.as_ref().is_some_and(|(_, p)| !p.lock().unwrap().done) {
+        if self.wish_items.as_ref().is_some_and(|(_, p)| {
+            let p = p.lock().unwrap();
+            !p.done || p.retry.is_some()
+        }) {
             self.wish_items = None;
         }
         if self.cart_names.as_ref().is_some_and(|(_, s)| is_loading(s)) {
@@ -2376,57 +2496,52 @@ impl Store {
             }
             let rank_ids = normalize_wishlist_rank_ids(app_ids);
             let progress = Arc::new(Mutex::new(WishItemsProgress::new(rank_ids.len())));
-            let weak = Arc::downgrade(&progress);
-            let epoch_ref = self.fetch_epoch.clone();
-            let epoch = epoch_ref.load(Ordering::Acquire);
-            let api = self.api.clone();
-            let egui = self.egui.clone();
-            let weak_cancel = weak.clone();
-            let epoch_cancel = epoch_ref.clone();
-            let weak_chunk = weak.clone();
-            let epoch_chunk = epoch_ref.clone();
-            let egui_chunk = egui.clone();
-            self.rt.spawn(async move {
-                let result = api
-                    .items_progressive(
-                        &rank_ids,
-                        move || {
-                            epoch_cancel.load(Ordering::Acquire) != epoch
-                                || weak_cancel.strong_count() == 0
-                        },
-                        move |chunk| {
-                            if epoch_chunk.load(Ordering::Acquire) != epoch {
-                                return;
-                            }
-                            let Some(slot) = weak_chunk.upgrade() else {
-                                return;
-                            };
-                            let updated = {
-                                let mut guard = slot.lock().unwrap();
-                                guard.push_chunk(chunk)
-                            };
-                            if updated {
-                                egui_chunk.request_repaint();
-                            }
-                        },
-                    )
-                    .await;
-                if epoch_ref.load(Ordering::Acquire) != epoch {
-                    return;
-                }
-                let Some(slot) = weak.upgrade() else {
-                    return;
-                };
-                {
-                    let mut guard = slot.lock().unwrap();
-                    guard.finish(result);
-                }
-                egui.request_repaint();
-            });
+            self.start_wishlist_read(rank_ids, &progress);
             self.wish_items = Some((cache_key, progress));
         }
         let (_, progress) = self.wish_items.as_ref().expect("just set");
-        progress.lock().unwrap().batch()
+        let progress = Arc::clone(progress);
+        let (batch, retry_ids, next_expiry) = {
+            let mut guard = progress.lock().unwrap();
+            let next_expiry = guard.expire_carried(Instant::now());
+            let retry_ids = if guard.retry == Some(WishItemsRetry::Queued) {
+                guard.retry = Some(WishItemsRetry::Started);
+                Some(normalize_wishlist_rank_ids(app_ids).into_iter()
+                    .filter(|id| !guard.by_id.contains(id)).collect::<Vec<_>>())
+            } else {
+                None
+            };
+            (guard.batch(), retry_ids, next_expiry)
+        };
+        if let Some(ids) = retry_ids {
+            self.start_wishlist_read(ids, &progress);
+        }
+        if let Some(delay) = next_expiry {
+            self.egui.request_repaint_after(delay);
+        }
+        batch
+    }
+
+    fn start_wishlist_read(&mut self, ids: Vec<AppId>, progress: &Arc<Mutex<WishItemsProgress>>) {
+        let read = WishItemsRead {
+            slot: Arc::downgrade(progress),
+            epoch_ref: self.fetch_epoch.clone(),
+            epoch: self.fetch_epoch.load(Ordering::Acquire),
+            egui: self.egui.clone(),
+        };
+        #[cfg(test)]
+        if let Some(requests) = &mut self.wish_test_reads {
+            requests.push((ids, read));
+            return;
+        }
+        let api = self.api.clone();
+        let cancel = read.clone();
+        let chunks = read.clone();
+        self.rt.spawn(async move {
+            let result = api.items_progressive(&ids, move || cancel.cancelled(),
+                move |chunk| chunks.publish(chunk)).await;
+            read.finish(result);
+        });
     }
 
     /// Progressively hydrate wishlist items using `IStoreBrowseService/GetItems`
@@ -2443,14 +2558,15 @@ impl Store {
         Some(self.wishlist_items_progressive(app_ids))
     }
 
-    /// Clear cached batch wishlist hydration so Big Picture can retry after a failure.
+    /// Queue a single explicit retry without blanking usable same-scope rows.
     pub(crate) fn bp_retry_wishlist_items(&mut self) {
-        // A second activation must not drop the already-running replacement.
-        if self.wish_items.as_ref().is_some_and(|(_, p)| {
-            let p = p.lock().unwrap();
-            p.done
-        }) {
-            self.wish_items = None;
+        if !self.online { return; }
+        let Some((ids, progress)) = &mut self.wish_items else { return; };
+        let retry = progress.lock().unwrap().queue_retry(ids, Instant::now());
+        if let Some(retry) = retry {
+            // Retire the old weak publication target. The next paint revalidates
+            // the complete scope before any retry can reach the provider.
+            *progress = Arc::new(Mutex::new(retry));
         }
     }
 
@@ -2473,8 +2589,14 @@ impl Extension for Store {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        let was_online = self.online;
         self.online = ctx.state.online();
         self.sync_micro_scope(ctx.state);
+        if !was_online && self.online && matches!(event, client::Event::Link(client::Link::Online)) {
+            // An offline preview may use a completed initial snapshot, but
+            // it is never the seed of a retry on a new connection.
+            self.wish_items = None;
+        }
         if matches!(event,client::Event::Wallet{..}|client::Event::AccountInfo{..}) {
             // Observe market boundaries while a wishlist batch exists, not
             // only on its next paint. A -> B -> A cannot inherit that quote.
@@ -2644,8 +2766,12 @@ impl Extension for Store {
         self.tick_queue_read();
         self.frames += 1;
         // Big Picture and desktop share a worker, but only wishlist draws renew it.
+        // A completed retry also contains carry-over observations from this visit.
         if self.frames.saturating_sub(self.wishlist_drawn_frame) > 2
-            && self.wish_items.as_ref().is_some_and(|(_, p)| !p.lock().unwrap().done)
+            && self.wish_items.as_ref().is_some_and(|(_, p)| {
+                let p = p.lock().unwrap();
+                !p.done || p.retry.is_some()
+            })
         {
             self.wish_items = None;
         }
@@ -7343,16 +7469,8 @@ mod tests {
         assert_eq!(chunks, 7, "308 wishlisted apps must hydrate in <= ceil(N/50) batches");
     }
 
-    #[test]
-    fn wishlist_rank_ids_preserve_order_and_progressive_cache_handles_chunks_and_cancellation() {
-        let rank_ids = super::normalize_wishlist_rank_ids(&[0, 900, 42, 900, 0, 777, 42]);
-        assert_eq!(rank_ids, vec![900, 42, 777]);
-        assert_eq!(
-            super::normalize_wishlist_batch_ids(&[900, 42, 777]),
-            super::normalize_wishlist_batch_ids(&[777, 900, 42])
-        );
-
-        let fake_item = |app_id: super::AppId| store::query::QueryItem {
+    fn fake_wishlist_item(app_id: super::AppId) -> store::query::QueryItem {
+        store::query::QueryItem {
             app_id,
             name: format!("App {app_id}"),
             header: String::new(),
@@ -7374,7 +7492,19 @@ mod tests {
             is_free: false,
             demo: None,
             discount_ends: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn wishlist_rank_ids_preserve_order_and_progressive_cache_handles_chunks_and_cancellation() {
+        let rank_ids = super::normalize_wishlist_rank_ids(&[0, 900, 42, 900, 0, 777, 42]);
+        assert_eq!(rank_ids, vec![900, 42, 777]);
+        assert_eq!(
+            super::normalize_wishlist_batch_ids(&[900, 42, 777]),
+            super::normalize_wishlist_batch_ids(&[777, 900, 42])
+        );
+
+        let fake_item = fake_wishlist_item;
 
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let state = client::State::default();
@@ -7421,6 +7551,8 @@ mod tests {
             assert!(store.wish_items.is_none());
             assert_eq!(weak.strong_count(), 0);
 
+            // Retry is an online action; the earlier cancellation set online=false.
+            store.online = true;
             // Duplicate retry while hydrating must not cancel or re-enqueue.
             let progress2 = std::sync::Arc::new(std::sync::Mutex::new(super::WishItemsProgress::new(2)));
             let weak2 = std::sync::Arc::downgrade(&progress2);
@@ -7441,6 +7573,168 @@ mod tests {
             assert!(store.wish_items.is_some());
         });
     }
+
+    #[test]
+    fn m30a_wishlist_partial_retry_keeps_exact_observed_cards_and_retires_old_scope() {
+        use extensions::Extension;
+        use super::{Store, WishItemsRead, WishlistItemsBatch, native_query_offer};
+
+        fn take_read(store: &mut Store, ids: &[super::AppId]) -> WishItemsRead {
+            let reads = store.wish_test_reads.as_mut().expect("synthetic browse transport");
+            assert_eq!(reads.len(), 1, "one provider request per explicit attempt");
+            let (requested, read) = reads.pop().unwrap();
+            assert_eq!(requested, ids);
+            read
+        }
+
+        fn offer(batch: &WishlistItemsBatch, id: super::AppId) -> Option<(String, u8)> {
+            batch.items.iter().find(|item| item.app_id == id).and_then(native_query_offer)
+        }
+
+        let ids = [900, 42, 777];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = client::State::default();
+        state.country = "US".into();
+        let read_frame = |store: &mut Store, state: &client::State, ids: &[super::AppId]| {
+            let (batch, actions) = with_ctx_actions(state, &tx, |ctx| store.bp_wishlist_items(ctx, ids));
+            assert!(actions.is_empty());
+            batch.expect("market and language resolved")
+        };
+        let (_rt, mut store) = offline_store();
+        store.wish_test_reads = Some(Vec::new());
+        store.online = true;
+
+        // The native On sale filter only registers a card with a positive
+        // discount. Check its real quote projection and stable AppID each frame.
+        let mut sale = fake_wishlist_item(900);
+        sale.price.discount = 50;
+        let regular = fake_wishlist_item(42);
+        let mut unknown = fake_wishlist_item(777);
+        unknown.formatted_price = None;
+        let known_cards = |batch: &WishlistItemsBatch| {
+            assert_eq!(batch.total_requested, ids.len());
+            assert_eq!(offer(batch, 900), Some(("$9.99".into(), 50)));
+            assert_eq!(offer(batch, 42), Some(("$9.99".into(), 0)));
+            let sale_rows = batch.items.iter().filter_map(|it|
+                native_query_offer(it).filter(|(_, discount)| *discount > 0).map(|_| it.app_id))
+                .collect::<Vec<_>>();
+            assert_eq!(sale_rows.first(), Some(&900), "the focused sale card remains registered");
+        };
+
+        let before_locale = crate::builtin::with_language(i18n::Lang::English, || {
+            assert!(read_frame(&mut store, &state, &ids).items.is_empty());
+            let original = take_read(&mut store, &ids);
+            original.publish(vec![sale.clone(), regular.clone(), unknown.clone()]);
+            let first = read_frame(&mut store, &state, &ids);
+            known_cards(&first);
+            assert_eq!(offer(&first, 777), None);
+            original.finish(Err(store::Error::NotFound(777)));
+
+            store.bp_retry_wishlist_items();
+            store.bp_retry_wishlist_items();
+            let retry = read_frame(&mut store, &state, &[42, 900, 777, 900]);
+            known_cards(&retry);
+            assert!(!retry.done && retry.error.is_none() && offer(&retry, 777).is_none());
+            let failed = take_read(&mut store, &[777]);
+            assert!(original.cancelled(), "previous attempt cannot publish to the new slot");
+            original.publish(vec![fake_wishlist_item(777)]);
+            store.bp_retry_wishlist_items();
+            let delayed = read_frame(&mut store, &state, &ids);
+            assert!(std::sync::Arc::ptr_eq(&retry.items, &delayed.items));
+            assert!(store.wish_test_reads.as_ref().unwrap().is_empty());
+            failed.finish(Err(store::Error::NotFound(777)));
+            let still_partial = read_frame(&mut store, &state, &ids);
+            known_cards(&still_partial);
+            assert!(still_partial.done && still_partial.error.is_some());
+            assert_eq!(offer(&still_partial, 777), None);
+
+            store.bp_retry_wishlist_items();
+            known_cards(&read_frame(&mut store, &state, &ids));
+            let next = take_read(&mut store, &[777]);
+            let mut returned = fake_wishlist_item(777);
+            returned.price.discount = 20;
+            next.publish(vec![returned.clone()]);
+            let late = read_frame(&mut store, &state, &ids);
+            known_cards(&late);
+            assert_eq!(offer(&late, 777), Some(("$9.99".into(), 20)));
+            next.finish(Ok(vec![returned]));
+            let complete = read_frame(&mut store, &state, &ids);
+            known_cards(&complete);
+            assert!(complete.done && complete.error.is_none() && complete.items.len() == 3);
+            store.bp_retry_wishlist_items();
+            assert!(read_frame(&mut store, &state, &ids).done);
+            assert!(store.wish_test_reads.as_ref().unwrap().is_empty());
+
+            // Retained receipts can age out even without a new press. Simulate
+            // the exact TTL edge without sleeping or running a network runtime.
+            let (_, slot) = store.wish_items.as_ref().unwrap();
+            slot.lock().unwrap().observed_at.insert(
+                900, super::Instant::now() - super::WISHLIST_RETRY_QUOTE_TTL);
+            let expired = read_frame(&mut store, &state, &ids);
+            assert_eq!(offer(&expired, 900), None);
+            assert_eq!(offer(&expired, 42), Some(("$9.99".into(), 0)));
+
+            store.bp_retry_wishlist_items();
+            assert_eq!(offer(&read_frame(&mut store, &state, &ids), 900), None);
+            let before_leave = take_read(&mut store, &[900]);
+            for _ in 0..3 { with_ctx(&state, &tx, |ctx| store.tick(ctx)); }
+            assert!(before_leave.cancelled());
+            before_leave.publish(vec![sale.clone()]);
+            assert!(read_frame(&mut store, &state, &ids).items.is_empty());
+            let before_apps = take_read(&mut store, &ids);
+            before_apps.publish(vec![sale.clone(), regular.clone()]);
+            before_apps.finish(Err(store::Error::NotFound(777)));
+            store.bp_retry_wishlist_items();
+            assert!(read_frame(&mut store, &state, &[900, 42, 778]).items.is_empty());
+            let before_market = take_read(&mut store, &[900, 42, 778]);
+            assert!(before_apps.cancelled());
+
+            before_market.publish(vec![sale.clone(), regular.clone()]);
+            before_market.finish(Err(store::Error::NotFound(778)));
+            store.bp_retry_wishlist_items();
+            known_cards(&read_frame(&mut store, &state, &[900, 42, 778]));
+            let before_aba = take_read(&mut store, &[778]);
+            store.observe_wishlist_market("CN", None);
+            store.observe_wishlist_market("US", None);
+            before_aba.publish(vec![fake_wishlist_item(778)]);
+            before_aba.finish(Ok(Vec::new()));
+            assert!(before_aba.cancelled());
+            assert!(read_frame(&mut store, &state, &[900, 42, 778]).items.is_empty());
+            let before_disconnect = take_read(&mut store, &[900, 42, 778]);
+
+            store.cancel_transient_on_offline();
+            before_disconnect.publish(vec![sale.clone()]);
+            assert!(before_disconnect.cancelled());
+            let offline = read_frame(&mut store, &state, &ids);
+            assert!(offline.items.is_empty() && offline.done && offline.error.is_some());
+            store.online = true;
+            assert!(read_frame(&mut store, &state, &ids).items.is_empty());
+            let prior_owner = take_read(&mut store, &ids);
+            prior_owner.publish(vec![sale.clone()]);
+            state.steam_id = 76561197960265735;
+            state.launch_epoch = 11;
+            assert!(read_frame(&mut store, &state, &ids).items.is_empty());
+            assert!(prior_owner.cancelled());
+            let prior_locale = take_read(&mut store, &ids);
+            prior_locale.publish(vec![sale.clone(), regular.clone()]);
+            prior_locale
+        });
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            assert!(read_frame(&mut store, &state, &ids).items.is_empty());
+            assert!(before_locale.cancelled());
+            before_locale.finish(Ok(vec![sale.clone()]));
+            let chinese = take_read(&mut store, &ids);
+            chinese.publish(vec![sale, regular]);
+            chinese.finish(Err(store::Error::NotFound(777)));
+            store.bp_retry_wishlist_items();
+            let partial = read_frame(&mut store, &state, &ids);
+            known_cards(&partial);
+            assert_eq!(offer(&partial, 777), None);
+            take_read(&mut store, &[777]);
+        });
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+    }
+
 
     #[test]
     fn bp_discovery_ignore_and_follow_work_in_demo_and_online() {

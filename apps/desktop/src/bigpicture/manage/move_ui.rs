@@ -1081,6 +1081,27 @@ fn consume_reviewed_move(r: &mut StartMoveReview, g: &model::InstalledGame, visi
     }
 }
 
+fn finish_dispatched_move_focus(
+    bp: &mut BigPicture,
+    ctx: &egui::Context,
+    steam_skin: bool,
+    app_id: AppId,
+) {
+    let _ = take_move_return(ctx);
+    bp.manage.next_focus = None;
+    bp.preferred = None;
+    if steam_skin {
+        bp.focus.current = None;
+    } else {
+        let fav = Id::unique(("bp-manage-fav", app_id));
+        bp.preferred = Some(fav);
+        bp.focus.current = Some(fav);
+    }
+    bp.focus.take_press();
+    bp.focus.pause_frame();
+    ctx.request_repaint();
+}
+
 fn dispatch_reviewed_move(bp: &mut BigPicture, ctx: &egui::Context, f: &mut Frame,
     g: &model::InstalledGame, mut r: StartMoveReview, visit: Visit, input: Option<&Input>,
 ) {
@@ -1089,7 +1110,7 @@ fn dispatch_reviewed_move(bp: &mut BigPicture, ctx: &egui::Context, f: &mut Fram
         input, Selection::capture, |review| f.app.client.try_enqueue_reviewed_move(
             g.clone(), review.destination.clone(), review.selection.clone()),
     ) {
-        Ok(()) => bp.focus.current = Some(Id::unique(("bp-manage-fav", g.app_id))),
+        Ok(()) => finish_dispatched_move_focus(bp, ctx, f.is_steam_skin(), g.app_id),
         Err((short, reason)) => show_move_failure(bp, ctx, f, &r, visit, short, reason),
     }
 }
@@ -2227,6 +2248,46 @@ fn draw_move_target_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id,
     (hit, rect, compact)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn decorate_compact_move_target_row(
+    ui: &Ui,
+    steam_skin: bool,
+    dim_color: egui::Color32,
+    s: f32,
+    app_id: AppId,
+    hit: &mut super::super::focus::Hit,
+    row_rect: Rect,
+    dest: &Path,
+    status: &str,
+    selectable: bool,
+    left: f32,
+    width: f32,
+    y: &mut f32,
+) -> Option<Rect> {
+    let full = format!("{}\n{status}", t!("Move to {path}", path = dest.display()));
+    hit.response = hit.response.take().map(|response| {
+        // Same real row, no competing focus widget. An elided
+        // ordinal remains a full accessible destination/status.
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, selectable, full.as_str()));
+        response.on_hover_text(full.clone())
+    });
+    if hit.focused {
+        let c_dim = if steam_skin {
+            crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_12
+        } else {
+            dim_color
+        };
+        let galley = move_row_galley(ui.painter(), &full, w::font(17.0 * s), width);
+        let painted = paint::line_galley(ui.painter(), pos2(left, *y), Align2::LEFT_TOP,
+            &full, galley, c_dim);
+        *y = painted.bottom() + 8.0 * s;
+        super::record_action_margin(ui.ctx(), app_id, *y - row_rect.bottom());
+        Some(painted)
+    } else {
+        None
+    }
+}
+
 fn ready_key(ctx: &egui::Context) -> Id {
     Id::unique(("manage-move-ready", ctx.viewport_id()))
 }
@@ -2413,11 +2474,18 @@ fn missing_source_row(
     let labels = inventory_move_drive_labels(&f.app.local.libraries,root,&paths);
     let (h, gap) = move_row_metrics(f.is_steam_skin(), s);
     let row_clip = move_target_clip(ui.clip_rect(), f.view, ctx.content_rect());
+    let unavailable = t!("Original game library unavailable");
     for (index, (path, caption)) in paths.iter().zip(labels).enumerate() {
-        let (_, rect, _) = draw_move_target_row(bp, ui, f, Id::unique(("bp-manage-move", game, path)),
+        let (mut hit, rect, compact) = draw_move_target_row(bp, ui, f, Id::unique(("bp-manage-move", game, path)),
             left, *y, width, h, row_clip, index + 1, &t!("Move to {path}", path = caption),
-            t!("Original game library unavailable"));
+            unavailable);
         *y = rect.bottom() + gap;
+        if compact {
+            let _ = decorate_compact_move_target_row(
+                ui, f.is_steam_skin(), f.t.text_dim, s, game, &mut hit, rect, path,
+                unavailable, false, left, width, y,
+            );
+        }
     }
     // Readiness from before removal cannot authorize a row after remount.
     let key = ready_key(ctx);
@@ -3351,7 +3419,6 @@ pub(super) fn show(
         }
     }
     let mut focused_note: Option<String> = None;
-    let mut focused_target_path = None;
     let scope = TargetScope::new(bp, f, id, &g.library);
     let inventory = f.app.local_rev;
     let scan_key = rescan_key(ui.ctx());
@@ -3460,14 +3527,10 @@ pub(super) fn show(
             left, *y, width, move_h, row_clip, index + 1, &t!("Move to {path}", path = caption), &status);
         *y = row_rect.bottom() + move_gap;
         if compact {
-            let full = format!("{}\n{status}", t!("Move to {path}", path = dest.display()));
-            hit.response = hit.response.take().map(|response| {
-                // Same real row, no competing focus widget. An elided
-                // ordinal remains a full accessible destination/status.
-                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, selectable, full.as_str()));
-                response.on_hover_text(full.clone())
-            });
-            if hit.focused { focused_target_path = Some(full); }
+            let _ = decorate_compact_move_target_row(
+                ui, f.is_steam_skin(), f.t.text_dim, s, id, &mut hit, row_rect, &dest,
+                &status, selectable, left, width, y,
+            );
         }
         if hit.focused {
             focused_note = library_content_note(&f.app.state, &f.app.local.installations, &dest, root);
@@ -3587,12 +3650,6 @@ pub(super) fn show(
     }
     let inhibit_rescan = next.is_some() || had_review || bp.manage.review.is_some();
     draw_move_rescan(bp, ui, f, &scope, busy, inhibit_rescan, y, left, width);
-    if let Some(path) = focused_target_path {
-        let c_dim = crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_12;
-        let galley = move_row_galley(ui.painter(), &path, w::font(17.0 * s), width);
-        *y = paint::line_galley(ui.painter(), pos2(left, *y), Align2::LEFT_TOP,
-            &path, galley, c_dim).bottom() + 10.0 * s;
-    }
     if let Some(note) = focused_note {
         let c_dim = if f.is_steam_skin() {
             crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_12
@@ -5513,4 +5570,166 @@ fn w53_move_final_preflight_blocked_frame_keeps_cancel_live() {
         }
         assert_eq!(count.get(), 1);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_m30w_compact_move_target_reveals_inline_margin_and_missing_source_full_path() {
+    use super::super::focus::Place;
+    use crate::bigpicture::steam_ui::game_menus::general_reveal_margin;
+
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let app_id: AppId = 4201;
+    let missing_app_id: AppId = 4202;
+    let long_dest = PathBuf::from(format!(
+        "/run/media/deck/{}/SteamLibrary",
+        "long_synthetic_external_volume_label_".repeat(8)
+    ));
+    let other_dest = PathBuf::from("/run/media/deck/second_volume/SteamLibrary");
+
+    for scale in [1.0f32, 1.5f32] {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0 / scale, 720.0 / scale));
+        let mut bp = BigPicture::default();
+        let row_id = Id::unique(("bp-manage-move", app_id, &long_dest));
+        let next_row_id = Id::unique(("bp-manage-move", app_id, &other_dest));
+        let missing_row_id = Id::unique(("bp-manage-move", missing_app_id, &long_dest));
+        bp.focus.current = Some(row_id);
+
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let clip = Rect::from_min_size(pos2(16.0, 24.0), vec2(280.0, 180.0));
+            let left = clip.left();
+            let width = clip.width();
+            let (move_h, move_gap) = move_row_metrics(true, scale);
+            let status = t!("Ready");
+            let unavailable = t!("Original game library unavailable");
+
+            bp.focus.begin(ui, None, false);
+
+            // Focused compact target row: full path/status must paint immediately
+            // below the focused row (before the next row) and record an action margin
+            // covering its full height so the parent scroller reveals it at 1.5x.
+            let mut y = clip.top();
+            let row_rect = Rect::from_min_size(pos2(left, y), vec2(width, move_h));
+            let mut hit = bp.focus.item(ui, row_id, row_rect, clip, Place::Page);
+            assert!(hit.focused);
+            y = row_rect.bottom() + move_gap;
+            let painted = decorate_compact_move_target_row(
+                ui, true, egui::Color32::GRAY, scale, app_id, &mut hit, row_rect,
+                &long_dest, status, true, left, width, &mut y,
+            ).expect("focused compact row must paint full path adjacent to row");
+            assert!(hit.response.is_some());
+            assert!(painted.top() >= row_rect.bottom());
+            assert!(y > painted.bottom());
+
+            let next_rect = Rect::from_min_size(pos2(left, y), vec2(width, move_h));
+            let mut next_hit = bp.focus.item(ui, next_row_id, next_rect, clip, Place::Page);
+            assert!(!next_hit.focused);
+            assert!(next_rect.top() >= painted.bottom(), "full path must sit above subsequent rows");
+            let mut after_next = next_rect.bottom() + move_gap;
+            assert!(decorate_compact_move_target_row(
+                ui, true, egui::Color32::GRAY, scale, app_id, &mut next_hit, next_rect,
+                &other_dest, status, true, left, width, &mut after_next,
+            ).is_none());
+            assert!(next_hit.response.is_some());
+            assert_eq!(after_next, next_rect.bottom() + move_gap);
+
+            let margin = general_reveal_margin(ui.ctx(), &Page::GameManage(app_id))
+                .expect("focused compact row must publish installed-action-margin");
+            assert!(margin >= painted.bottom() - row_rect.bottom());
+
+            // Missing-source compact row: non-selectable, but still exposes full path,
+            // hover/WidgetInfo, and reveal margin when focused.
+            bp.focus.current = Some(missing_row_id);
+            let mut missing_y = next_rect.bottom() + move_gap;
+            let missing_rect = Rect::from_min_size(pos2(left, missing_y), vec2(width, move_h));
+            let mut missing_hit = bp.focus.item(ui, missing_row_id, missing_rect, clip, Place::Page);
+            assert!(missing_hit.focused);
+            missing_y = missing_rect.bottom() + move_gap;
+            let missing_painted = decorate_compact_move_target_row(
+                ui, true, egui::Color32::GRAY, scale, missing_app_id, &mut missing_hit,
+                missing_rect, &long_dest, unavailable, false, left, width, &mut missing_y,
+            ).expect("focused compact missing-source row must paint full path");
+            assert!(missing_hit.response.is_some());
+            assert!(missing_painted.height() > 0.0);
+            assert!(missing_y > missing_painted.bottom());
+            let missing_margin = general_reveal_margin(ui.ctx(), &Page::GameManage(missing_app_id))
+                .expect("focused compact missing-source row must publish installed-action-margin");
+            assert!(missing_margin >= missing_painted.bottom() - missing_rect.bottom());
+        });
+        textures.finish(&mut out);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_m30w_steam_dispatch_reviewed_move_clears_focus_return_key_and_pauses_press() {
+    use super::super::focus::Place;
+
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let app_id: AppId = 4203;
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+    let volume = |path: &str, mount: u64| -> LibraryId {
+        serde_json::from_value(serde_json::json!({
+            "root": path, "canonical": path, "boot": "fixture-boot",
+            "mount": mount, "unique_mount": mount, "mount_point": path,
+            "device": mount, "root_inode": 1, "apps_inode": 2, "apps_device": mount
+        })).unwrap()
+    };
+    let selection = Selection::selected(
+        volume("/fixture/source", 10), volume("/fixture/target", 20),
+    ).unwrap();
+    let visit = w39_example_visit();
+    let origin = move_origin(visit, &w39_example_copy(), Path::new("/fixture/target"));
+    let confirm_id = Id::unique(("bp-manage-move-confirm", app_id));
+    let trailing_id = Id::unique(("bp-manage-after-dispatch", app_id));
+
+    // SteamGameMode: must not jump to bp-manage-fav (absent on Installed Files),
+    // must clear move_return_key, consume residual press, pause frame, and repaint.
+    let key = move_return_key(&ctx);
+    ctx.data_mut(|d| d.insert_temp(key, MoveReturn {
+        origin, selection: selection.clone(), wake: visit.wake, inventory: 7,
+    }));
+    let mut bp = BigPicture::default();
+    bp.focus.current = Some(confirm_id);
+    bp.preferred = Some(confirm_id);
+    bp.manage.next_focus = Some(origin);
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        bp.focus.begin(ui, None, true);
+        finish_dispatched_move_focus(&mut bp, ui.ctx(), true, app_id);
+        assert_eq!(bp.focus.current, None, "SteamGameMode dispatch must not target bp-manage-fav");
+        assert_eq!(bp.preferred, None);
+        assert_eq!(bp.manage.next_focus, None);
+        assert!(take_move_return(ui.ctx()).is_none(), "move_return_key must be cleared");
+        assert!(!bp.focus.take_press(), "residual press must already be consumed");
+        let trailing = bp.focus.item(
+            ui, trailing_id, Rect::from_min_size(pos2(24.0, 120.0), vec2(320.0, 56.0)),
+            screen, Place::Page,
+        );
+        assert!(!trailing.activated, "residual press must not activate a trailing row");
+    });
+    assert_eq!(
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        std::time::Duration::ZERO,
+        "SteamGameMode dispatch must request immediate repaint"
+    );
+    textures.finish(&mut out);
+
+    // Aurora skin: retains bp-manage-fav focus while still clearing move_return_key and press.
+    let key = move_return_key(&ctx);
+    ctx.data_mut(|d| d.insert_temp(key, MoveReturn {
+        origin, selection, wake: visit.wake, inventory: 8,
+    }));
+    let mut aurora_bp = BigPicture::default();
+    aurora_bp.focus.current = Some(confirm_id);
+    aurora_bp.manage.next_focus = Some(origin);
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        aurora_bp.focus.begin(ui, None, true);
+        finish_dispatched_move_focus(&mut aurora_bp, ui.ctx(), false, app_id);
+        assert_eq!(aurora_bp.focus.current, Some(Id::unique(("bp-manage-fav", app_id))));
+        assert!(take_move_return(ui.ctx()).is_none());
+        assert!(!aurora_bp.focus.take_press());
+    });
+    textures.finish(&mut out);
 }

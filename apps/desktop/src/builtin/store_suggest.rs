@@ -1,7 +1,7 @@
 //! Store: search-as-you-type game suggestions for the Store search box,
 //! adapted from upstream work by `madonchik123` (PR #116 `918e2b2`).
 
-use super::{Load, Shared, Store, View};
+use super::{Load, Shared, Store, View, platform_filter::{PopupSearchPage, PopupWindow}};
 use egui::{CornerRadius, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::Ctx;
 use i18n::t;
@@ -22,7 +22,7 @@ pub(crate) struct Suggest {
     preedit: Option<String>,
     typed: String,
     since: f64,
-    slot: Option<Shared<Vec<Item>>>,
+    slot: Option<Shared<PopupSearchPage>>,
     shown: Vec<u32>,
     pressed: Option<usize>,
     rated: Vec<u32>,
@@ -104,34 +104,86 @@ impl Suggest {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PopupStatus {
+    Pending,
+    TransportFailed,
+    Window(PopupWindow),
+    ContentFiltered,
+    ContentUnknown,
+}
+
+impl PopupStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pending => t!("Searching…"),
+            Self::TransportFailed => t!("Search failed"),
+            Self::Window(PopupWindow::ExactZero) => t!("No games match."),
+            Self::Window(PopupWindow::EmptyWindow) => t!("No results on this page."),
+            Self::Window(PopupWindow::PlatformUnknown) | Self::ContentUnknown =>
+                t!("Some search results are unavailable"),
+            Self::ContentFiltered => t!("Matching games are hidden by your content preferences."),
+        }
+    }
+}
+
+fn popup_rows(page: &PopupSearchPage, mut allowed: impl FnMut(u32) -> Option<bool>) -> (Vec<Item>, PopupStatus) {
+    let mut shown = Vec::new();
+    let mut checked = 0;
+    let mut filtered = false;
+    let mut unresolved = false;
+    for item in &page.items {
+        let id = item.app_id;
+        if id == 0 {
+            continue;
+        }
+        match allowed(id) {
+            Some(false) => {
+                filtered = true;
+                continue;
+            }
+            Some(true) if !shown.iter().any(|row: &Item| row.app_id == id) => shown.push(item.clone()),
+            Some(true) => {}
+            None => unresolved = true,
+        }
+        checked += 1;
+        if checked == SHOWN {
+            break;
+        }
+    }
+    let status = if unresolved {
+        PopupStatus::ContentUnknown
+    } else if page.empty == PopupWindow::PlatformUnknown {
+        PopupStatus::Window(page.empty)
+    } else if filtered {
+        PopupStatus::ContentFiltered
+    } else {
+        PopupStatus::Window(page.empty)
+    };
+    (shown, status)
+}
+
 impl Store {
-    // None means pending. Errors stay terminal until the query changes.
-    fn suggestions_for(&mut self, q: &str, now: f64) -> Option<Result<(Vec<Item>, bool), ()>> {
+    // Failed reads remain terminal in this unshared query/platform slot.
+    fn suggestions_for(&mut self, q: &str, now: f64) -> (Vec<Item>, PopupStatus) {
         if self.suggest.prepare(q, now, true) {
             let (api, qq) = (self.api.clone(), q.to_owned());
-            self.suggest.slot = Some(self.fetch(async move { api.search(&qq).await }));
+            self.suggest.slot = Some(self.fetch(async move { api.popup_search(&qq).await }));
         }
         let Some(slot) = self.suggest.slot.clone() else {
             let delay = (PAUSE - (now - self.suggest.since)).clamp(0.0, PAUSE);
             self.egui.request_repaint_after(std::time::Duration::from_secs_f64(delay + 0.02));
-            return None;
+            return (Vec::new(), PopupStatus::Pending);
         };
         let result = slot.lock().unwrap();
-        let items = match &*result {
-            Load::Loading => return None,
-            Load::Failed(_) => return Some(Err(())),
-            Load::Ready(items) => items,
+        let page = match &*result {
+            Load::Loading => return (Vec::new(), PopupStatus::Pending),
+            Load::Failed(_) => return (Vec::new(), PopupStatus::TransportFailed),
+            Load::Ready(page) => page,
         };
-        let mut shown = Vec::new();
-        let mut checked = 0;
-        let mut filtered = false;
-        for item in items {
-            let id = item.app_id;
-            if id == 0 {
-                continue;
-            }
+        let (rows, status) = popup_rows(page, |id| {
             // Keep the existing descriptor budget. Never expose unknown art
-            // under a filter, or requeue the same missing rating every frame.
+            // under a filter or requeue the same missing rating every frame.
             let descriptor = if self.hidden.is_empty() {
                 Some(true)
             } else if self.suggest.rated.contains(&id) && !self.ratings.lock().unwrap().contains_key(&id) {
@@ -143,33 +195,19 @@ impl Store {
                 }
                 allowed
             };
-            let allowed = match (descriptor, self.recommendation_tag_visible(id)) {
+            match (descriptor, self.recommendation_tag_visible(id)) {
                 (Some(false), _) | (_, Some(false)) => Some(false),
                 (Some(true), Some(true)) => Some(true),
                 _ => None,
-            };
-            if allowed == Some(false) {
-                filtered = true;
-                continue;
             }
-            // Deduplicate after filtering without increasing the request budget.
-            if allowed == Some(true) && !shown.iter().any(|row: &Item| row.app_id == id) {
-                shown.push(item.clone());
-            }
-            checked += 1;
-            if checked == SHOWN {
-                break;
-            }
-        }
+        });
         // Store::page flushes pending ratings once after drawing.
-        if shown.is_empty() && checked > 0 {
-            return if !self.ratings_pending.is_empty() || *self.ratings_busy.lock().unwrap() {
-                None
-            } else {
-                Some(Err(()))
-            };
+        if rows.is_empty() && status == PopupStatus::ContentUnknown
+            && (!self.ratings_pending.is_empty() || *self.ratings_busy.lock().unwrap())
+        {
+            return (rows, PopupStatus::Pending);
         }
-        Some(Ok((shown, filtered)))
+        (rows, status)
     }
 
     pub(super) fn search_box(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, width: f32) {
@@ -239,12 +277,7 @@ impl Store {
             return;
         }
         self.prepare_recommendation_view(ctx);
-        let answer = self.suggestions_for(&q, now);
-        let (items, status) = match answer {
-            None => (Vec::new(), t!("Searching…")),
-            Some(Err(())) => (Vec::new(), t!("Search failed")),
-            Some(Ok((rows, filtered))) => (rows, if filtered { t!("Matching games are hidden by your content preferences.") } else { t!("No games match.") }),
-        };
+        let (items, status) = self.suggestions_for(&q, now);
         let drift = self.suggest.rows_changed(items.iter().map(|item| item.app_id));
         if !changed && !drift {
             if down {
@@ -261,7 +294,7 @@ impl Store {
         let pick = if enter {
             Some(self.suggest.sel.unwrap_or(items.len()))
         } else {
-            let (clicked, pressed) = suggestion_popup(ui.ctx(), t, r.rect, &q, &items, status, &mut self.suggest.sel,
+            let (clicked, pressed) = suggestion_popup(ui.ctx(), t, r.rect, &q, &items, status.label(), &mut self.suggest.sel,
                 down || up || drift);
             self.suggest
                 .pointer_pick(clicked, pressed, ui.input(|i| i.pointer.primary_pressed()), !drift && !changed)
@@ -365,13 +398,19 @@ fn suggestion_popup(ctx: &egui::Context, t: &Theme, anchor: Rect, query: &str, i
 /// Price display for a search suggestion row: `(label, original, discount)`.
 /// Returns `None` when Steam omitted a price (e.g. an unpriced/unreleased app).
 fn suggestion_price(price: &store::Price) -> Option<(String, Option<String>, u8)> {
-    price.final_.map(|_| {
-        (
-            crate::builtin::localized_price_label(&price.label()),
-            price.original_label(),
-            price.discount,
-        )
-    })
+    let amount = price.final_?;
+    let label = price.label();
+    if label.trim().is_empty() || amount > i64::MAX as u64 {
+        return None;
+    }
+    let original = price.initial.filter(|&n| n > amount && n <= i64::MAX as u64)
+        .and_then(|_| price.original_label());
+    let discount = if price.currency.trim().is_empty() || price.initial.is_some_and(|n| n > i64::MAX as u64) {
+        0
+    } else {
+        price.discount
+    };
+    Some((crate::builtin::localized_price_label(&label), original, discount))
 }
 
 /// One suggested game: small header capsule, truncated title, and price on the right.
@@ -470,6 +509,182 @@ mod tests {
 #[cfg(test)]
 mod input_tests {
     use super::*;
+    use super::super::{platform_filter::{popup_source_zero, project_search_window}, platforms::PlatformSelection};
+    use std::{collections::HashMap, sync::{Arc, Mutex}};
+    use store::query::{PlatformEvidence, SearchPage};
+
+    fn fixture(app_id: u32, price: store::Price) -> Item {
+        Item { app_id, name: format!("Fixture {app_id}"), header: String::new(),
+            large: None, price, windows: true }
+    }
+
+    fn frame(
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures, dpr: f32,
+        time: &mut f64, mut draw: impl FnMut(&mut Ui),
+    ) -> Vec<String> {
+        let mut labels = Vec::new();
+        fn collect(shape: &egui::Shape, labels: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => labels.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(children) => for child in children { collect(child, labels); },
+                _ => {}
+            }
+        }
+        // The first frame includes an Area sizing pass. Consume its texture
+        // deltas too, then inspect the actual visible frame.
+        for _ in 0..2 {
+            *time += 0.1;
+            let mut raw = egui::RawInput {
+                time: Some(*time),
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(345.0, 280.0))),
+                ..Default::default()
+            };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(dpr);
+            let mut out = ctx.run_ui(raw, |ui| draw(ui));
+            textures.finish(&mut out);
+            labels.clear();
+            for shape in &out.shapes {
+                collect(&shape.shape, &mut labels);
+            }
+        }
+        labels
+    }
+
+    #[test]
+    fn w53_store_suggestion_quote_checks_renderable_amount() {
+        for (lang, dpr, iso) in [
+            (i18n::Lang::SimplifiedChinese, 1.42, "CNY"),
+            (i18n::Lang::English, 1.5, "EUR"),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut time = 0.0;
+                let market = |initial, final_, discount| store::Price {
+                    initial, final_, discount, currency: iso.into(),
+                };
+                let quotes = [
+                    (store::Price::default(), None, None, None),
+                    (market(Some(1000), None, 0), None, None, None),
+                    (store::Price { initial: Some(1000), final_: Some(500), discount: 50,
+                        currency: String::new() }, None, None, None),
+                    (market(None, Some(500), 0), Some(store::Price::format(500, iso)), None, None),
+                    (market(None, Some(0), 0), Some(t!("Free").into()), None, None),
+                    (market(Some(1000), Some(500), 50), Some(store::Price::format(500, iso)),
+                        Some(store::Price::format(1000, iso)), Some("-50%")),
+                    (market(Some(1000), Some(0), 100), Some(t!("Free").into()),
+                        Some(store::Price::format(1000, iso)), Some("-100%")),
+                    // Replace the market quote in the same renderer and row.
+                    (store::Price { initial: None, final_: Some(800), discount: 0,
+                        currency: "GBP".into() }, Some("£8.00".into()), None, None),
+                ];
+                for (price, label, original, percent) in quotes {
+                    let item = fixture(17, price);
+                    let rendered = frame(&ctx, &mut textures, dpr, &mut time, |ui| {
+                        let _ = suggestion_row(ui, &Theme::default(), &item, false);
+                    });
+                    let expected: Vec<_> = label.iter().chain(original.iter()).map(String::as_str)
+                        .chain(percent).collect();
+                    assert!(rendered.iter().any(|line| line == "Fixture 17"));
+                    for text in &expected {
+                        assert!(rendered.iter().any(|line| line.as_str() == *text), "{text:?}: {rendered:?}");
+                    }
+                    assert!(rendered.iter().all(|line| line == "Fixture 17" || expected.contains(&line.as_str())),
+                        "unexpected price label: {rendered:?}");
+                }
+            });
+        }
+    }
+
+    fn popup_fixture(total: Option<u64>, ids: &[u32], flags: HashMap<u32, PlatformEvidence>,
+        platform: PlatformSelection) -> PopupSearchPage {
+        let raw = SearchPage { store_total: total,
+            items: ids.iter().map(|&id| fixture(id, store::Price::default())).collect(),
+            ..Default::default() };
+        let source_zero = popup_source_zero(&raw);
+        let (page, unknown) = project_search_window(raw, platform, &flags);
+        PopupSearchPage::from_projection(page, source_zero, unknown)
+    }
+
+    #[test]
+    fn w53_store_popup_keeps_platform_withheld_window_distinct_from_exact_zero() {
+        for (lang, dpr) in [(i18n::Lang::SimplifiedChinese, 1.42), (i18n::Lang::English, 1.5)] {
+            crate::builtin::with_language(lang, || {
+                use PopupStatus::{ContentFiltered, TransportFailed, Window};
+                use PopupWindow::{EmptyWindow, ExactZero, PlatformUnknown};
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut time = 0.0;
+                let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                let mut store = Store::new(rt.handle().clone(), ctx.clone());
+                store.hidden.clear();
+                let win = PlatformEvidence { windows: Some(true), linux: Some(false), ..Default::default() };
+                let linux = PlatformEvidence { linux: Some(true), ..Default::default() };
+                let os = PlatformSelection::from_mask(4);
+                store.set_platform_selection(os);
+                let windows: Vec<u32> = (101..151).collect();
+                let win_only = popup_fixture(Some(81), &windows, windows.iter().map(|id| (*id, win)).collect(), os);
+                let unknown = popup_fixture(Some(1), &[51], HashMap::new(), os);
+                let zero = popup_fixture(Some(0), &[], HashMap::new(), os);
+                let partial = popup_fixture(Some(4), &[51, 52, 53],
+                    HashMap::from([(52, linux), (53, win)]), os);
+                let hidden = popup_fixture(Some(1), &[57], HashMap::from([(57, linux)]), os);
+                let cases = [
+                    (Load::Ready(win_only), Window(EmptyWindow), vec![]),
+                    (Load::Ready(unknown), Window(PlatformUnknown), vec![]),
+                    (Load::Ready(zero), Window(ExactZero), vec![]),
+                    (Load::Failed("offline fixture".into()), TransportFailed, vec![]),
+                    (Load::Ready(partial), Window(PlatformUnknown), vec![52]),
+                    (Load::Ready(hidden), ContentFiltered, vec![]),
+                ];
+                // Both the platform selection and the committed query retire
+                // the slot. Drive the actual short-popup consumer, no workers.
+                store.suggest.prepare("ab", 1.0, true);
+                let old = Arc::new(Mutex::new(Load::Loading));
+                let weak = Arc::downgrade(&old);
+                store.suggest.slot = Some(old.clone());
+                store.set_platform_selection(PlatformSelection::from_mask(1));
+                store.set_platform_selection(os);
+                drop(old);
+                assert!(weak.upgrade().is_none());
+                assert!(store.suggest.slot.is_none());
+                store.suggest.prepare("ab", 2.0, true);
+                let old = Arc::new(Mutex::new(Load::Loading));
+                store.suggest.slot = Some(old.clone());
+                store.suggest.prepare("abc", 2.1, true);
+                store.suggest.prepare("ab", 2.2, true);
+                *old.lock().unwrap() = Load::Ready(popup_fixture(Some(0), &[], HashMap::new(), os));
+                assert!(store.suggest.slot.is_none());
+                assert_eq!(store.suggestions_for("ab", 2.25).1, PopupStatus::Pending);
+
+                for (reply, expected, ids) in cases {
+                    if expected == ContentFiltered {
+                        store.hidden.insert(3);
+                        store.ratings.lock().unwrap().insert(57, vec![3]);
+                    }
+                    store.suggest.slot = Some(Arc::new(Mutex::new(reply)));
+                    let (rows, status) = store.suggestions_for("ab", 3.0);
+                    assert_eq!(status, expected);
+                    assert_eq!(rows.iter().map(|row| row.app_id).collect::<Vec<_>>(), ids);
+                    let mut sel = None;
+                    let rendered = frame(&ctx, &mut textures, dpr, &mut time, |ui| {
+                        let anchor = Rect::from_min_size(pos2(8.0, 6.0), vec2(240.0, 24.0));
+                        let _ = suggestion_popup(ui.ctx(), &Theme::default(), anchor, "ab", &rows,
+                            status.label(), &mut sel, false);
+                    });
+                    if rows.is_empty() {
+                        assert!(rendered.iter().any(|text| text == expected.label()), "{rendered:?}");
+                    } else {
+                        assert!(rendered.iter().any(|text| text == "Fixture 52"));
+                    }
+                    assert!(rendered.iter().all(|text| !text.contains("Fixture 51") && !text.contains("Fixture 53")));
+                    let all = t!("See all results");
+                    let scoped = t!("See all results for “{q}”", q = "ab");
+                    assert!(rendered.iter().any(|text| text == all || text == &scoped), "{rendered:?}");
+                }
+            });
+        }
+    }
     #[test]
     fn small_window_keeps_the_suggestion_list_scrollable() {
         let (above, h) = suggestion_room(32.0, 280.0);
@@ -484,12 +699,12 @@ mod input_tests {
         assert!(!s.prepare("海风", 0.0, true));
         assert!(!s.prepare("海风", 0.29, true));
         assert!(s.prepare("海风", 0.31, true));
-        let old: Shared<Vec<Item>> = std::sync::Arc::new(std::sync::Mutex::new(Load::Loading));
+        let old: Shared<PopupSearchPage> = std::sync::Arc::new(std::sync::Mutex::new(Load::Loading));
         s.slot = Some(old.clone());
         assert!(!s.prepare("海风", 1.0, true));
         assert!(!s.prepare("海风岛", 1.1, true));
         assert!(!s.prepare("海风", 1.2, true));
-        *old.lock().unwrap() = Load::Ready(vec![]);
+        *old.lock().unwrap() = Load::Ready(PopupSearchPage { items: vec![], empty: PopupWindow::ExactZero });
         assert!(s.slot.is_none());
         assert!(s.prepare("海风", 1.51, true));
         assert!(!s.prepare("海", 1.52, true));

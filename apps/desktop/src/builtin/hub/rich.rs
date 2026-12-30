@@ -779,8 +779,43 @@ fn show_native_guide_image(ui: &mut Ui, t: &Theme, url: &str) {
     }
 }
 
+const MAX_QUOTE_CHROME_DEPTH: usize = 6;
+// A frame consumes 24pt. Stop indenting before the next frame would leave
+// less than 120pt to wrap the text at narrow reader widths.
+const MIN_WIDTH_FOR_QUOTE_CHROME: f32 = 144.0;
+
+fn layout_blocks(blocks: &[Block], flatten_quotes: bool) -> impl Iterator<Item = &Block> {
+    let mut next = blocks.iter();
+    let mut parents = Vec::new();
+    std::iter::from_fn(move || loop {
+        match next.next() {
+            Some(Block::Quote(inner)) if flatten_quotes => {
+                if !inner.is_empty() {
+                    let parent = std::mem::replace(&mut next, inner.iter());
+                    if parent.len() != 0 {
+                        parents.push(parent);
+                    }
+                }
+            }
+            Some(block) => return Some(block),
+            None => next = parents.pop()?,
+        }
+    })
+}
+
+pub(super) fn has_visible_body(doc: &Doc) -> bool {
+    layout_blocks(&doc.blocks, true).any(|block| match block {
+        Block::Para(spans) => spans.iter().any(|span| !span.text.trim().is_empty()),
+        Block::Code(code) => !code.trim().is_empty(),
+        Block::Image(_) => true,
+        Block::Video(id) => crate::links::valid_youtube_id(id).is_some(),
+        Block::Quote(_) | Block::Hr => false,
+    })
+}
+
 fn show_blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], links: &[String], size: f32, clicked: &mut Option<Click>, depth: usize, native_guide: bool) {
-    for (i, b) in blocks.iter().enumerate() {
+    let flatten_quotes = depth >= MAX_QUOTE_CHROME_DEPTH || ui.available_width() < MIN_WIDTH_FOR_QUOTE_CHROME;
+    for (i, b) in layout_blocks(blocks, flatten_quotes).enumerate() {
         if i > 0 {
             ui.add_space(size * 0.55);
         }
@@ -848,9 +883,7 @@ fn show_blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], links: &[String], size:
                 egui::Frame::new().fill(t.raised.gamma_multiply(0.7)).corner_radius(CornerRadius::same(4)).inner_margin(egui::Margin { left: 14, right: 10, top: 8, bottom: 8 }).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let top = ui.min_rect().top();
-                    if depth < 6 {
-                        show_blocks(ui, t, inner, links, size * 0.95, clicked, depth + 1, native_guide);
-                    }
+                    show_blocks(ui, t, inner, links, size * 0.95, clicked, depth + 1, native_guide);
                     let left = ui.min_rect().left() - 10.0;
                     ui.painter().vline(left, top..=ui.min_rect().bottom(), Stroke::new(3.0, t.border));
                 });
@@ -872,6 +905,96 @@ fn show_blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], links: &[String], size:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_hub_bounded_quote_chrome_keeps_deep_reply_text() {
+        use super::super::{Io, ReaderAdmission, ReaderVisit, reader_doc};
+
+        for html in [false, true] {
+            let (open, close, link) = if html {
+                ("<blockquote>", "</blockquote>", r#"<a href="https://example.invalid/reply">Linkmark</a>"#)
+            } else {
+                ("[quote]", "[/quote]", "[url=https://example.invalid/reply]Linkmark[/url]")
+            };
+            for depth in [5, 6, 7] {
+                let raw = format!("{}{link} Deepmark{close}Tailmark{}Nextmark",
+                    open.repeat(depth), close.repeat(depth - 1));
+                for width in [180.0_f32, 300.0] {
+                    for zoom in [1.0, 1.42, 1.5] {
+                        let ctx = egui::Context::default();
+                        ui::install_fonts(&ctx);
+                        ctx.set_zoom_factor(zoom);
+                        let state = client::State::default();
+                        let t = Theme::default();
+                        let mut witness = |_: &Ui, _: &egui::Response| ReaderAdmission::None;
+                        let visit = ReaderVisit { app: 42, generation: 5, token: 7 };
+                        let io = Io::new_witnessed_reader(&state, visit, &mut witness, 0.0);
+                        assert_eq!(parse(&raw).links.len(), 1);
+                        let doc = reader_doc(&io, &raw);
+                        assert!(doc.links.is_empty());
+                        let mut panel = egui::Rect::NOTHING;
+                        let mut frame = |events| {
+                            let mut out = ctx.run_ui(egui::RawInput {
+                                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(880.0, 850.0))),
+                                events,
+                                ..Default::default()
+                            }, |ui| {
+                                egui::CentralPanel::default().show(ui, |ui| {
+                                    ui.allocate_ui_with_layout(vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                        ui.set_width(width);
+                                        panel = egui::Rect::from_min_size(ui.min_rect().min, vec2(width, 700.0));
+                                        ui.set_clip_rect(ui.clip_rect().intersect(panel));
+                                        assert!(show(ui, &t, &doc, 14.0).is_none());
+                                    });
+                                });
+                            });
+                            crate::test_textures::finish_frame(&ctx, &mut out);
+                            (out, panel)
+                        };
+                        let (out, panel) = frame(Vec::new());
+                        let find = |word: &str| {
+                            let mut hits = out.shapes.iter().filter_map(|s| match &s.shape {
+                                egui::Shape::Text(text) if text.galley.text().contains(word) => Some((s.clip_rect, text)),
+                                _ => None,
+                            });
+                            let (clip, text) = hits.next().unwrap_or_else(|| panic!(
+                                "missing {word} (html={html}, depth={depth}, width={width}, zoom={zoom})"
+                            ));
+                            assert_eq!(text.galley.text().matches(word).count(), 1);
+                            assert!(hits.next().is_none());
+                            assert!(!text.galley.elided);
+                            let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                            assert!(clip.expand(1.0).contains_rect(rect), "{word} clipped: {clip:?} vs {rect:?}");
+                            assert!(panel.expand(1.0).contains_rect(rect));
+                            rect
+                        };
+                        let deep = find("Deepmark");
+                        let tail = find("Tailmark");
+                        let next = find("Nextmark");
+                        assert!(deep.bottom() <= tail.top() && tail.bottom() <= next.top());
+                        let quote_lines = out.shapes.iter().filter(|s| matches!(&s.shape,
+                            egui::Shape::LineSegment { points, stroke }
+                            if points[0].x == points[1].x && stroke.width == 3.0
+                        )).count();
+                        let limit = if width == 180.0 { 2 } else { 6 };
+                        assert_eq!(quote_lines, depth.min(limit));
+                        assert!(deep.left() - next.left() <= 14.0 * limit as f32 + 1.0);
+                        let link = find("Linkmark");
+                        let pos = link.min + vec2(4.0, 5.0);
+                        for pressed in [true, false] {
+                            let _ = frame(vec![
+                                egui::Event::PointerMoved(pos),
+                                egui::Event::PointerButton {
+                                    pos, button: egui::PointerButton::Primary, pressed,
+                                    modifiers: egui::Modifiers::NONE,
+                                },
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn w52_native_guide_inline_image_containment_keeps_the_next_section_stable() {
