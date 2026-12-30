@@ -7710,12 +7710,13 @@ mod tests {
             let old_id = news_card_id(Some(&live), &origin);
             let next_id = news_card_id(Some(&live), &model.news[1]);
             bp.focus.current = Some(old_id);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
                 begin_home_open_frame(&bp, ui, view, HomeTab::WhatsNew, Some((1, 1)), 1.0, false, false);
                 let rect = Rect::from_min_size(pos2(rail.left, 130.0), vec2(rail.card_w, rail.img_h + rail.meta_h));
                 news_menu::remember_article(ui, &live, &model, 0, rect, clip, rail.left, rail.card_w + rail.gap);
                 news_menu::seal_article(ui.ctx(), 21, origin.app_id, origin.post_index, &origin.gid);
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
             if removed {
                 model.news.remove(0);
             } else {
@@ -7723,11 +7724,13 @@ mod tests {
             }
             for (i, card) in model.news.iter_mut().enumerate() { card.post_index = i; }
             let live = w25_news_fixture(&mut model);
-            bp.page_focus_epoch = 22;
+            let returned_visit = if removed { 24 } else { 22 };
+            bp.page_focus_epoch = returned_visit;
+            bp.home_news_back = Some((21, returned_visit));
             bp.focus.current = Some(if removed { HomeTab::WhatsNew.id() } else { old_id });
             bp.scroller("page").pos = 40.0;
             bp.scroller("page").target = 40.0;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
                 begin_home_open_frame(&bp, ui, view, HomeTab::WhatsNew, Some((1, 1)), 1.0, false, false);
                 assert!(news_menu::restore_article(&mut bp, ui, Some(&live), &model, rail, 200.0, clip));
                 assert_eq!(bp.focus.current, Some(if removed { next_id } else { old_id }));
@@ -7736,7 +7739,8 @@ mod tests {
                 assert_eq!(bp.scroller("steam-home-news").pos, if removed { 0.0 } else { rail.card_w + rail.gap });
                 assert!(!news_menu::restore_article(&mut bp, ui, Some(&live), &model, rail, 200.0, clip),
                     "return is a single immediate Home visit, never a deferred replay");
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 
