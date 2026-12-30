@@ -2042,9 +2042,14 @@ pub(crate) struct BatteryUiSnapshot {
     pub(crate) display: HeaderBatteryDisplay,
     pub(crate) detail: String,
     pub(crate) phase: super::hardware_info::BatteryStatus,
+    pub(crate) worker_ticket: Option<(std::time::Instant, u64)>,
 }
 
 impl BatteryUiSnapshot {
+    pub(crate) fn sampled_at(&self) -> Option<std::time::Instant> {
+        self.worker_ticket.map(|(sampled_at, _)| sampled_at)
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn from_worker(
         battery: super::telemetry::Battery, pack: Option<super::telemetry::QamBatteryReadback>,
@@ -2060,6 +2065,7 @@ impl BatteryUiSnapshot {
                 detail: if kind == Absent { Battery::Absent } else { Battery::Unknown }
                     .ui_detail(None, None),
                 phase: Phase::Unknown,
+                worker_ticket: None,
             };
         };
         // The same selected internal pack owns all passive fields. A separate
@@ -2086,7 +2092,7 @@ impl BatteryUiSnapshot {
             _ => Charge::Unknown,
         };
         let detail = battery.ui_detail(Some(charge), Some(display.low_level()));
-        Self { display, detail, phase }
+        Self { display, detail, phase, worker_ticket: Some(pack.ticket) }
     }
 
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -2101,6 +2107,7 @@ impl BatteryUiSnapshot {
             },
             detail: percent.map(|pct| format!("{pct}%")).unwrap_or_default(),
             phase: super::hardware_info::BatteryStatus::Unknown,
+            worker_ticket: None,
         }
     }
 }
@@ -2160,6 +2167,7 @@ fn w52_m26a_battery_render_reads_once_per_frame_and_retires_on_wake() {
         display: HeaderBatteryDisplay::from_observation(Some(pct), Some(charging),
             false, false, Some(charging), false, false),
         detail: format!("{pct}%"), phase: super::hardware_info::BatteryStatus::Unknown,
+        worker_ticket: None,
     };
     let charging = make(18, true);
     let draining = make(18, false);

@@ -690,6 +690,12 @@ pub(super) fn list(
     let notices = evaluate_overlap_notices(catalog.entries(), &catalog.local.plugins, active_profile, overlap);
     super::super::super::perf_profile::render_conflict_banners(rows, &notices);
     super::mgmt_heading(rows, t!("Installed plugins"));
+    // A previously actionable row can become ambiguous between paints.
+    // Retire its old press before redirecting to a still available control.
+    if rows.focus.current.is_some_and(|id| catalog.ambiguous_plugin_focus(id)) {
+        rows.focus.take_press();
+        rows.focus.redirect_direction(catalog_search_id());
+    }
     let edited = search.show(rows, catalog_search_id());
     if edited {
         // The previous frame may still point at a result which no longer
@@ -733,15 +739,11 @@ fn plugin_list(rows: &mut DrawerRows<'_>, catalog: &Catalog, filter: &SearchTerm
             status(entry)
         };
         let id = selected_id(entry);
-        let unique = unique_row(catalog.entries(), id);
-        ambiguous |= !unique;
-        let was_active = rows.active;
-        rows.active &= unique;
-        let activated = summary(rows, if unique { id } else { id.with(("ambiguous-loader", index)) },
-            icon, &entry.name, row_status, &data.summary(), true);
-        rows.active = was_active;
-        if activated && unique {
-            return Some(Intent::Select(Selection::Loader(index)));
+        let selection = Selection::Loader(index);
+        let actionable = catalog.actionable_plugin_row(selection).is_some();
+        ambiguous |= !actionable;
+        if summary(rows, id, icon, &entry.name, row_status, &data.summary(), true, actionable) {
+            return Some(Intent::Select(selection));
         }
     }
     for (i, plugin) in catalog.local.plugins.iter().enumerate() {
@@ -755,22 +757,21 @@ fn plugin_list(rows: &mut DrawerRows<'_>, catalog: &Catalog, filter: &SearchTerm
         shown = true;
         let read_only = staging::is_npu_locked(&plugin.name);
         let id = local_id(plugin);
-        let unique = catalog.local.plugins.iter().filter(|p| local_id(p) == id).count() == 1;
-        ambiguous |= !unique;
-        let was_active = rows.active;
-        rows.active &= unique;
+        let selection = Selection::Local(i);
+        let actionable = catalog.actionable_plugin_row(selection).is_some();
+        ambiguous |= !actionable;
         let activated = summary(
             rows,
-            if unique { id } else { id.with(("ambiguous-local", i)) },
+            id,
             if read_only { icons::LOCK } else { icons::PUZZLE },
             &plugin.name,
             if read_only { t!("Read-only") } else { t!("Not listed by Loader") },
             &data.summary(),
             true,
+            actionable,
         );
-        rows.active = was_active;
-        if activated && unique {
-            return Some(Intent::Select(Selection::Local(i)));
+        if activated {
+            return Some(Intent::Select(selection));
         }
     }
     if !shown && !filter.is_empty() {
@@ -1033,6 +1034,7 @@ fn summary(
     state: &str,
     text: &str,
     record_label: bool,
+    actionable: bool,
 ) -> bool {
     let steam = super::mgmt_is_steam(rows);
     let label = if displayable(name) { name } else { t!("Unknown") };
@@ -1050,7 +1052,14 @@ fn summary(
         (pair, x, detail, detail_y, height)
     });
     let rect = rows.next_rect(measured.as_ref().map_or(82., |(_, _, _, _, h)| *h / rows.s));
-    let hit = if steam {
+    let hit = if !actionable {
+        // A diagnostic card retains its layout, but never registers a
+        // directional item or pointer target (even with an empty clip).
+        let idle = if rows.open_style { Color32::from_white_alpha(9) } else { rows.theme.surface };
+        let radius = if rows.open_style { 12.0 * rows.s } else { 10.0 * rows.s };
+        rows.ui.painter().rect_filled(rect, paint::radius(radius), idle);
+        crate::bigpicture::focus::Hit { focused: false, activated: false, glow: 0.0, response: None }
+    } else if steam {
         let clip = if rows.active { rows.clip } else { Rect::NOTHING };
         let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
         let radius = if rows.open_style { 12.0 * rows.s } else { 10.0 * rows.s };
@@ -1071,7 +1080,7 @@ fn summary(
     };
     let mut top = rect;
     top.max.y = rect.top() + 44. * rows.s;
-    if record_label {
+    if record_label && actionable {
         record_qa_focus_label(rows, id, rect, hit.focused, label);
     }
     let (ink, dim_ink) = if steam && hit.focused {
@@ -1384,22 +1393,45 @@ impl Catalog {
         rows.next().is_none().then_some(first)
     }
 
+    fn actionable_plugin_row(&self, selected: Selection) -> Option<Id> {
+        if !self.unique_plugin_name(selected) {
+            return None;
+        }
+        match selected {
+            Selection::Loader(i) => {
+                let id = selected_id(self.entries().get(i)?);
+                unique_row(self.entries(), id).then_some(id)
+            }
+            Selection::Local(i) => {
+                let plugin = self.local.plugins.get(i)?;
+                let id = local_id(plugin);
+                (!self.entries().iter().any(|entry| entry.name == plugin.name)
+                    && self.local.plugins.iter().filter(|p| local_id(p) == id).count() == 1)
+                    .then_some(id)
+            }
+        }
+    }
+
+    fn ambiguous_plugin_focus(&self, id: Id) -> bool {
+        (0..self.entries().len()).map(Selection::Loader)
+            .chain((0..self.local.plugins.len()).map(Selection::Local))
+            .any(|selected| selected.id(self) == Some(id) && self.actionable_plugin_row(selected).is_none())
+    }
+
     pub(super) fn visible_plugin_row(&self, selected: Selection, filter: &SearchTerms) -> Option<Id> {
+        let id = self.actionable_plugin_row(selected)?;
         match selected {
             Selection::Loader(i) => {
                 let entry = self.entries().get(i)?;
                 let data = self.facts(entry);
-                (unique_row(self.entries(), selected_id(entry))
-                    && filter.matches([entry.name.as_str()].into_iter().chain(entry.version.as_deref()).chain(data.author)))
-                    .then(|| selected_id(entry))
+                filter.matches([entry.name.as_str()].into_iter().chain(entry.version.as_deref()).chain(data.author))
+                    .then_some(id)
             }
             Selection::Local(i) => {
                 let plugin = self.local.plugins.get(i)?;
                 let data = self.local_facts(plugin);
-                (!self.entries().iter().any(|entry| entry.name == plugin.name)
-                    && self.local.plugins.iter().filter(|p| local_id(p) == local_id(plugin)).count() == 1
-                    && filter.matches([plugin.name.as_str()].into_iter().chain(plugin.version.as_deref()).chain(data.author)))
-                    .then(|| local_id(plugin))
+                filter.matches([plugin.name.as_str()].into_iter().chain(plugin.version.as_deref()).chain(data.author))
+                    .then_some(id)
             }
         }
     }
@@ -2071,7 +2103,7 @@ pub(super) fn grants_list(
             method = method,
             hash = hash
         );
-        if summary(rows, grant_id(&entry.id), icon, &entry.name, scope, &detail, false) {
+        if summary(rows, grant_id(&entry.id), icon, &entry.name, scope, &detail, false, true) {
             return Some(GrantIntent::Review(index));
         }
     }
@@ -2219,7 +2251,7 @@ mod tests {
                         let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen, span,
                             y: 80. - offset, s: scale, active: true, place: Place::Page, open_style: true };
                         let top = rows.y;
-                        assert!(!summary(&mut rows, plugin_id, icons::PUZZLE, name, status, detail, true));
+                        assert!(!summary(&mut rows, plugin_id, icons::PUZZLE, name, status, detail, true, true));
                         plugin_row = Rect::from_min_max(pos2(span.min, top), pos2(span.max, rows.y - 10.0 * scale));
                         if !focus_action { focused_row = rows.focus.focused().unwrap().0; }
                         let top = rows.y;

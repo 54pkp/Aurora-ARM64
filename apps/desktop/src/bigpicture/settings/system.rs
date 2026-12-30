@@ -758,9 +758,30 @@ pub(super) struct BluetoothProbeSnapshot {
 #[derive(Clone, Debug, Default)]
 pub(super) struct HardwareProbeSnapshot {
     pub(super) system: hardware_info::OdinSystemSummary,
-    pub(super) battery: hardware_info::BatteryHealthTelemetry,
+    battery: Option<BatteryHealthSample>,
+    wake: u64,
     pub(super) npu: hardware_info::ReadOnlyNpuSummary,
     pub(super) charge_limit: armada_power::ChargeLimitSupport,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BatteryHealthSample {
+    sampled_at: Instant,
+    wake: u64,
+    value: hardware_info::BatteryHealthTelemetry,
+}
+
+impl HardwareProbeSnapshot {
+    pub(super) fn battery_health_at(
+        &self,
+        wake: u64,
+        now: Instant,
+    ) -> Option<(Instant, hardware_info::BatteryHealthTelemetry)> {
+        let sample = self.battery?;
+        (sample.wake == wake
+            && super::power::battery_health_readback_current(sample.sampled_at, now))
+        .then_some((sample.sampled_at, sample.value))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2282,23 +2303,7 @@ fn display_diagnostic_value_for(
 
 pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool, _gap2_system: bool) -> Vec<Row> {
     let screen = ctx.content_rect().size();
-    if let Some(rx) = &bp.settings.hw_rx {
-        match rx.try_recv() {
-            Ok(snap) => {
-                bp.settings.hw_probe = Some((Instant::now(), snap));
-                bp.settings.hw_rx = None;
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                bp.settings.hw_rx = None;
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        }
-    }
-    if bp.settings.hw_rx.is_none()
-        && bp.settings.hw_probe.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(15))
-    {
-        bp.settings.hw_rx = Some(start_hardware_probe(f, ctx.clone()));
-    }
+    let (wake, now) = poll_hardware_probe(&mut bp.settings, f, ctx);
     if steam_skin && !bp.in_game() {
         let (pref, available) = steam_clock_for_settings();
         return steam_system_controls(pref, available && !f.app.demo,
@@ -2373,7 +2378,7 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     // Stage 2: Strictly read-only System Diagnostics / Battery / NPU telemetry (hardware_info.rs).
     // Redline: Odin3 NPU Power 0.1.1 is strictly read-only; never writes to /run/vela-npu/power/.
     let locale = hardware_info::DisplayLocale::current();
-    if let Some((at, hw)) = &bp.settings.hw_probe {
+    if let Some((_, hw)) = &bp.settings.hw_probe {
         out.push(Row::Info {
             label: t!("System diagnostics (read-only)").into(),
             value: hw.system.update_channel.label(locale).into(),
@@ -2383,16 +2388,18 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
                 out.push(Row::Info { label: lbl.into(), value: val });
             }
         }
-        if hw.battery.health_percent().is_some()
-            || hw.battery.watts().is_some()
-            || hw.battery.cycle_count.is_some()
-            || hw.battery.temperature_celsius().is_some()
+        if let Some(sample) = hw.battery
+            && (sample.value.health_percent().is_some()
+                || sample.value.watts().is_some()
+                || sample.value.cycle_count.is_some()
+                || sample.value.temperature_celsius().is_some())
         {
             out.push(Row::Info {
                 label: t!("Battery health").into(),
-                value: if super::power::battery_health_readback_current(*at, Instant::now()) {
-                    hw.battery.format_summary(locale)
-                } else { t!("Unknown").into() },
+                value: hw.battery_health_at(wake, now).map_or_else(
+                    || t!("Unknown").into(),
+                    |(_, battery)| battery.format_summary(locale),
+                ),
             });
         }
         debug_assert!(hw.npu.is_read_only());
@@ -9802,14 +9809,109 @@ mod system_battery_source_tests {
     }
 }
 
+fn receive_hardware_probe(settings: &mut SettingsState, now: Instant) {
+    if let Some(rx) = &settings.hw_rx {
+        match rx.try_recv() {
+            Ok(snap) => {
+                // Receipt time throttles the shared worker only. It is never
+                // evidence of when the battery was actually sampled.
+                settings.hw_probe = Some((now, snap));
+                settings.hw_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => settings.hw_rx = None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+}
+
+pub(super) fn poll_hardware_probe(
+    settings: &mut SettingsState,
+    f: &Frame,
+    ctx: &egui::Context,
+) -> (u64, Instant) {
+    let now = Instant::now();
+    let wake = current_wake_epoch();
+    receive_hardware_probe(settings, now);
+    let next = settings.hw_probe.as_ref().and_then(|(received, snap)| {
+        (snap.wake == wake).then_some(*received + Duration::from_secs(15))
+    });
+    if settings.hw_rx.is_none() {
+        if let Some(next) = next.filter(|next| *next > now) {
+            ctx.request_repaint_after(next - now);
+        } else {
+            settings.hw_rx = Some(start_hardware_probe(f, ctx.clone(), wake));
+        }
+    }
+    if let Some((sampled_at, _)) = settings
+        .hw_probe
+        .as_ref()
+        .and_then(|(_, snap)| snap.battery_health_at(wake, now))
+    {
+        ctx.request_repaint_after(
+            (sampled_at + super::power::BATTERY_HEALTH_MAX_AGE).saturating_duration_since(now),
+        );
+    }
+    (wake, now)
+}
+
+#[cfg(test)]
+#[test]
+fn w53_power_health_delayed_probe_and_resume_never_restart_original_ttl() {
+    let sampled_at = Instant::now();
+    let value = hardware_info::BatteryHealthTelemetry {
+        temperature_deci_c: Some(370),
+        power_now_uw: Some(8_000_000),
+        status: hardware_info::BatteryStatus::Charging,
+        ..Default::default()
+    };
+    let sample = BatteryHealthSample { sampled_at, wake: 7, value };
+    let mut settings = SettingsState::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    settings.hw_rx = Some(rx);
+    // The battery read happened, but the downstream NPU worker has not sent.
+    receive_hardware_probe(&mut settings, sampled_at + Duration::from_secs(20));
+    assert!(settings.hw_probe.is_none());
+    tx.send(HardwareProbeSnapshot { battery: Some(sample), wake: 7, ..Default::default() }).unwrap();
+    let last_fresh = sampled_at + Duration::from_millis(29_999);
+    receive_hardware_probe(&mut settings, last_fresh);
+    let (received_at, shared) = settings.hw_probe.as_ref().unwrap();
+    assert_eq!(*received_at, last_fresh);
+    // Power and System read the same sample; entering the second section
+    // cannot renew its age or revive a result from before a wake.
+    assert_eq!(shared.battery_health_at(7, last_fresh), Some((sampled_at, value)));
+    assert_eq!(shared.battery_health_at(7, sampled_at + Duration::from_secs(30)), None);
+    assert_eq!(shared.battery_health_at(8, last_fresh), None);
+    assert_eq!(shared.battery_health_at(7, sampled_at - Duration::from_millis(1)), None);
+    let (tx, rx) = std::sync::mpsc::channel();
+    settings.hw_rx = Some(rx);
+    tx.send(HardwareProbeSnapshot { battery: Some(sample), wake: 7, ..Default::default() }).unwrap();
+    let late = sampled_at + Duration::from_secs(45);
+    receive_hardware_probe(&mut settings, late);
+    assert_eq!(settings.hw_probe.as_ref().unwrap().1.battery_health_at(7, late), None);
+    assert_eq!(settings.hw_probe.as_ref().unwrap().1.battery_health_at(8, late), None);
+    let (tx, rx) = std::sync::mpsc::channel();
+    settings.hw_rx = Some(rx);
+    tx.send(HardwareProbeSnapshot { wake: 8, ..Default::default() }).unwrap();
+    receive_hardware_probe(&mut settings, late);
+    assert_eq!(settings.hw_probe.as_ref().unwrap().1.battery_health_at(8, late), None);
+    let (tx, rx) = std::sync::mpsc::channel();
+    settings.hw_rx = Some(rx);
+    let fresh = late + Duration::from_secs(1);
+    let next = BatteryHealthSample { sampled_at: fresh, wake: 8, ..sample };
+    tx.send(HardwareProbeSnapshot { battery: Some(next), wake: 8, ..Default::default() }).unwrap();
+    receive_hardware_probe(&mut settings, fresh);
+    assert_eq!(settings.hw_probe.as_ref().unwrap().1.battery_health_at(8, fresh), Some((fresh, value)));
+}
+
 /// Strictly read-only hardware/battery/NPU telemetry probe (NEVER writes to `/run/vela-npu/power/`).
-pub(super) fn start_hardware_probe(
+fn start_hardware_probe(
     f: &Frame,
     ctx: egui::Context,
+    wake: u64,
 ) -> std::sync::mpsc::Receiver<HardwareProbeSnapshot> {
     let (tx, rx) = std::sync::mpsc::channel();
     f.app._rt.spawn_blocking(move || {
-        let mut snap = HardwareProbeSnapshot::default();
+        let mut snap = HardwareProbeSnapshot { wake, ..Default::default() };
         snap.system.aurora_build = env!("CARGO_PKG_VERSION").to_owned();
         snap.system.update_channel = option_env!("AURORA_UPDATE_CHANNEL")
             .and_then(hardware_info::UpdateChannel::parse)
@@ -9851,6 +9953,9 @@ pub(super) fn start_hardware_probe(
             }
             // Keep the snapshot language-neutral; format the default when the row is rendered.
             snap.system.proton_default = client::proton_override().unwrap_or_default();
+            // Stamp before reading this independent battery inventory;
+            // neither the following NPU probe nor the UI can renew it.
+            let sampled_at = Instant::now();
             if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
                 let samples = entries.filter_map(|entry| {
                     let entry = entry.ok()?;
@@ -9858,7 +9963,11 @@ pub(super) fn start_hardware_probe(
                     let raw = std::fs::read_to_string(entry.path().join("uevent")).ok()?;
                     Some((name, raw))
                 });
-                snap.battery = select_system_battery(samples).unwrap_or_default();
+                snap.battery = select_system_battery(samples).map(|value| BatteryHealthSample {
+                    sampled_at,
+                    wake,
+                    value,
+                });
             }
             // Strictly read-only NPU telemetry inspection.
             let svc_state = std::process::Command::new("systemctl")

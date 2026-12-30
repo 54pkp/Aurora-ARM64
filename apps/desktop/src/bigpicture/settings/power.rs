@@ -450,11 +450,41 @@ struct ChargePowerStamp {
     source: Option<IdlePowerSource>,
 }
 
+/// A Settings-only fence. This history can suppress a pack, never supply
+/// its direction, phase, watts, ETA or charge-limit evidence.
+#[derive(Clone, Copy, Default)]
+struct BatterySourceFence {
+    last_known: Option<IdlePowerSource>,
+    changed_at: Option<Instant>,
+}
+
+impl BatterySourceFence {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn observe(mut self, source: Option<IdlePowerSource>, requested: Instant) -> Self {
+        if let Some(source) = source {
+            if self.last_known.is_some_and(|prior| prior != source) {
+                self.changed_at = Some(requested);
+            }
+            self.last_known = Some(source);
+        }
+        self
+    }
+
+    fn matches_source(self, passive_ac: Option<bool>) -> bool {
+        self.last_known.is_none_or(|source| passive_ac == Some(source == IdlePowerSource::Ac))
+    }
+
+    fn after_change(self, sampled_at: Option<Instant>) -> bool {
+        self.changed_at.is_none_or(|changed| sampled_at.is_some_and(|at| at >= changed))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ChargePowerObservation {
     boundary: ChargeScope,
     requested: Instant,
     stamp: ChargePowerStamp,
+    battery: BatterySourceFence,
 }
 
 impl ChargePowerObservation {
@@ -471,6 +501,9 @@ impl ChargePowerObservation {
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn observe(previous: Option<Self>, boundary: ChargeScope, requested: Instant, published: Instant,
         source: Option<IdlePowerSource>) -> Self {
+        let battery = previous
+            .filter(|p| p.boundary.wake == boundary.wake)
+            .map_or_else(BatterySourceFence::default, |p| p.battery);
         let previous = previous.filter(|p| p.boundary == boundary);
         let old = previous.map_or(ChargePowerStamp::default(), |p| p.stamp);
         // A delayed result must not re-open a revision that was already stale
@@ -479,7 +512,8 @@ impl ChargePowerObservation {
         let expired = previous.is_some_and(|p| old.source.is_some()
             && !idle_power_fresh(p.requested, published));
         let revision = if old.source != source || expired { old.revision.wrapping_add(1) } else { old.revision };
-        Self { boundary, requested, stamp: ChargePowerStamp { revision, source } }
+        let battery = battery.observe(source, requested);
+        Self { boundary, requested, stamp: ChargePowerStamp { revision, source }, battery }
     }
 }
 
@@ -1318,6 +1352,50 @@ fn poll_power_fans(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Ve
     rpms
 }
 
+fn settings_battery_snapshot(
+    source: BatterySourceFence,
+    battery: &native_power::BatteryUiSnapshot,
+) -> Option<&native_power::BatteryUiSnapshot> {
+    (source.matches_source(battery.display.power_source)
+        && source.after_change(battery.sampled_at()))
+    .then_some(battery)
+}
+
+fn settings_battery_summary(battery: Option<&native_power::BatteryUiSnapshot>) -> Row {
+    Row::Info {
+        label: t!("Battery").into(),
+        value: battery.map_or_else(|| t!("Unknown").into(), |pack| pack.detail.clone()),
+    }
+}
+
+fn settings_battery_health(
+    battery: Option<(Instant, hardware_info::BatteryHealthTelemetry)>,
+    source: BatterySourceFence,
+    source_consistent_pack: bool,
+    locale: hardware_info::DisplayLocale,
+) -> String {
+    battery.map_or_else(|| t!("Unknown").into(), |(sampled_at, mut sample)| {
+        use hardware_info::BatteryStatus;
+        #[cfg(any(test, target_os = "linux"))]
+        let incompatible = match source.last_known {
+            Some(IdlePowerSource::Battery) =>
+                matches!(sample.status, BatteryStatus::Charging),
+            // A net discharging pack is possible even with a measured AC
+            // connection. Don't infer phase from the cable bit on that side.
+            _ => false,
+        };
+        #[cfg(not(any(test, target_os = "linux")))]
+        let incompatible = false;
+        if incompatible || !source.after_change(Some(sampled_at))
+            || (source.last_known.is_some() && !source_consistent_pack)
+        {
+            sample.power_now_uw = None;
+            sample.status = BatteryStatus::Unknown;
+        }
+        sample.format_summary(locale)
+    })
+}
+
 pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     let visit = bp.page_focus_epoch;
     let mut charge_gate = ChargeGate::capture(ctx, visit);
@@ -1326,41 +1404,20 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     // Render the source readback and bind the pickers to the same observation.
     // A newly published AC reading must not leave an old review alive for a frame.
     let mut idle_readback_rows = Vec::new();
-    append_idle_policy_readback(&mut idle_readback_rows, prefs.sleep, f, ctx, &mut charge_gate);
+    let battery_source = append_idle_policy_readback(&mut idle_readback_rows, prefs.sleep, f, ctx, &mut charge_gate);
     let idle_scope = charge_gate.scope;
     let sleep_known = prefs.sleep.is_some();
     let sleep_enabled = sleep_known && !f.app.demo && !io_busy;
-    if let Some(rx) = &bp.settings.hw_rx {
-        match rx.try_recv() {
-            Ok(snap) => {
-                bp.settings.hw_probe = Some((Instant::now(), snap));
-                bp.settings.hw_rx = None;
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                bp.settings.hw_rx = None;
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        }
-    }
-    if bp.settings.hw_rx.is_none()
-        && bp.settings.hw_probe.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(15))
-    {
-        bp.settings.hw_rx = Some(start_hardware_probe(f, ctx.clone()));
-    }
+    let (battery_wake, battery_now) = system::poll_hardware_probe(&mut bp.settings, f, ctx);
     let locale = hardware_info::DisplayLocale::current();
     let mut out = Vec::new();
     let battery = native_power::frame_battery_snapshot(ctx, &bp.sys_status);
+    let battery = settings_battery_snapshot(battery_source, &battery);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    out.push(Row::Info {
-        label: t!("Battery").into(),
-        value: battery.detail.clone(),
-    });
+    out.push(settings_battery_summary(battery));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    if battery.display.percent.is_some() {
-        out.push(Row::Info {
-            label: t!("Battery").into(),
-            value: battery.detail.clone(),
-        });
+    if battery.is_some_and(|battery| battery.display.percent.is_some()) {
+        out.push(settings_battery_summary(battery));
     }
     let battery_text = native_power::cached_battery_percentage();
     out.push(toggle_enabled(
@@ -1536,7 +1593,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     // it does not stand in for the common passive display publication.
     let (actual, status) = charge.readback(scope_live, pending);
     let (display_actual, display_status, display_ac) = active_charge_display(
-        scope_live, pending, (actual, status), Some(&battery), charge_scope.power.source);
+        scope_live, pending, (actual, status), battery, charge_scope.power.source);
     // Check `actual` from the live Settings probe so passive-worker lag after
     // resume, replug or vendor rejection never hides a real configured/effective mismatch.
     let note = charge_control_note(pending, saved, actual, &charge, enabled);
@@ -1629,12 +1686,15 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         });
         out.push(Row::Info { label: t!("Cooling fans (RPM, read-only)").into(), value: fans });
     }
-    if let Some((at, hw)) = &bp.settings.hw_probe {
+    if let Some((_, hw)) = &bp.settings.hw_probe {
         out.push(Row::Info {
             label: t!("Battery health").into(),
-            value: if battery_health_readback_current(*at, Instant::now()) {
-                hw.battery.format_summary(locale)
-            } else { t!("Unknown").into() },
+            value: settings_battery_health(
+                hw.battery_health_at(battery_wake, battery_now),
+                battery_source,
+                battery.is_some(),
+                locale,
+            ),
         });
         debug_assert!(hw.npu.is_read_only());
         out.push(Row::Info {
@@ -1731,8 +1791,10 @@ fn order_power_rows(rows: &mut [Row]) {
 // The shared hardware snapshot refreshes every 15 seconds. Bound the
 // last-good sample too: an unavailable reader must not publish old battery
 // information indefinitely as a current observation.
+pub(super) const BATTERY_HEALTH_MAX_AGE: Duration = Duration::from_secs(30);
+
 pub(super) fn battery_health_readback_current(sample: Instant, now: Instant) -> bool {
-    now.checked_duration_since(sample).is_some_and(|age| age < Duration::from_secs(30))
+    now.checked_duration_since(sample).is_some_and(|age| age < BATTERY_HEALTH_MAX_AGE)
 }
 
 #[derive(Clone, Copy)]
@@ -1768,6 +1830,7 @@ type IdleLockReadback = Result<native_power::IdleLockScope, native_power::Failur
 struct IdlePolicyView {
     power: Option<ChargePowerStamp>,
     lock: Option<IdleLockReadback>,
+    battery: BatterySourceFence,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1782,6 +1845,11 @@ impl IdlePolicyView {
             power: power
                 .filter(|p| p.boundary == boundary && idle_power_fresh(p.requested, now))
                 .map(|p| p.stamp),
+            // Retain only a negative fence on re-entry (new visit, same
+            // wake). The old receipt still cannot authorize any action.
+            battery: power
+                .filter(|p| p.boundary.wake == boundary.wake)
+                .map_or_else(BatterySourceFence::default, |p| p.battery),
             lock: lock
                 .filter(|(scope, requested, _)| *scope == boundary && idle_power_fresh(*requested, now))
                 .map(|(_, _, lock)| lock),
@@ -1856,9 +1924,9 @@ fn idle_policy_readback(f: &Frame, ctx: &egui::Context, gate: &mut ChargeGate) -
     })
 }
 
-fn append_idle_policy_readback(out: &mut Vec<Row>, sp: Option<PowerSleepPolicy>, f: &Frame, ctx: &egui::Context, gate: &mut ChargeGate) {
+fn append_idle_policy_readback(out: &mut Vec<Row>, sp: Option<PowerSleepPolicy>, f: &Frame, ctx: &egui::Context, gate: &mut ChargeGate) -> BatterySourceFence {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let (source, lock) = {
+    let (source, lock, battery) = {
         use super::super::system::power::{Blocked, Failure};
         let observed = idle_policy_readback(f, ctx, gate);
         let source = match observed.power.map(|power| power.source) {
@@ -1889,18 +1957,20 @@ fn append_idle_policy_readback(out: &mut Vec<Row>, sp: Option<PowerSleepPolicy>,
             Some(Err(_)) => t!("Unknown: logind inhibitor readback failed"),
             None => t!("No fresh logind inhibitor reading"),
         };
-        (source, lock)
+        (source, lock, observed.battery)
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let (source, lock) = {
+    let (source, lock, battery) = {
         let _ = (sp, f, ctx, gate);
         (
             t!("Unavailable on this platform").to_string(),
             t!("Unavailable on this platform"),
+            BatterySourceFence::default(),
         )
     };
     out.push(Row::Info { label: t!("Power source").into(), value: source });
     out.push(Row::Info { label: t!("Sleep inhibition").into(), value: lock.into() });
+    battery
 }
 
 fn sleep_edit_current(bp: &BigPicture, ctx: &egui::Context, prefs: PowerPreferenceReadback, expected: PowerSleepPolicy) -> bool {
@@ -2373,7 +2443,7 @@ mod w16_charge_pref_tests{
         assert!(claim_power_edit_frame(&ctx));
         assert!(!claim_power_edit_frame(&ctx));
         let sample = Instant::now();
-        assert!(battery_health_readback_current(sample, sample + Duration::from_secs(29)));
+        assert!(battery_health_readback_current(sample, sample + Duration::from_millis(29_999)));
         assert!(!battery_health_readback_current(sample, sample + Duration::from_secs(30)));
     }
 
@@ -3360,6 +3430,100 @@ mod w16_charge_pref_tests{
             PowerPreferenceReadback { charge_revision: 4, ..readback },
         ] {
             assert!(!failure.is_current(scope, changed, true));
+        }
+    }
+
+    #[test]
+    fn w53_power_battery_rows_reject_stale_source_fields_across_reentry() {
+        use hardware_info::{BatteryHealthTelemetry, BatteryStatus::*, DisplayLocale};
+        use native_power::{BatteryUiSnapshot, HeaderBatteryDisplay};
+        use IdlePowerSource::{Ac, Battery};
+
+        let at = Instant::now();
+        let wake = 7;
+        let before = ChargeScope { visit: 3, wake, input: None, power: ChargePowerStamp::default() };
+        let reopened = ChargeScope { visit: 4, ..before };
+        let unplug_at = at + Duration::from_millis(100);
+        let replug_at = at + Duration::from_millis(200);
+        let ac = ChargePowerObservation::observe(None, before, at, at, Some(Ac));
+        let unplug = ChargePowerObservation::observe(Some(ac), before, unplug_at, unplug_at, Some(Battery));
+        let replug = ChargePowerObservation::observe(Some(unplug), reopened, replug_at, replug_at, Some(Ac));
+        let pack = |sampled_at, ac, phase, detail: &str| BatteryUiSnapshot {
+            display: HeaderBatteryDisplay::from_observation(
+                Some(70), Some(ac), false, false, Some(ac), false, false,
+            ),
+            detail: detail.into(),
+            phase,
+            worker_ticket: Some((sampled_at, wake)),
+        };
+        let old_ac = pack(at, true, Charging, "70% · Charging · 1h 25m · 8 W");
+        let new_battery = pack(unplug_at, false, Discharging, "70% · 3h 00m · 5 W");
+        let new_ac = pack(replug_at, true, Charging, &old_ac.detail);
+        let stable = IdlePolicyView::project(before, at, Some(ac), None);
+        let transition = IdlePolicyView::project(before, unplug_at, Some(unplug), None);
+        let after_b = IdlePolicyView::project(reopened, replug_at, Some(unplug), None);
+        let recovered_ac = IdlePolicyView::project(reopened, replug_at, Some(replug), None);
+        let health = BatteryHealthTelemetry {
+            status: Charging,
+            power_now_uw: Some(8_000_000),
+            temperature_deci_c: Some(370),
+            ..Default::default()
+        };
+        assert!(after_b.power.is_none(), "old visit may suppress but cannot authorize");
+        assert!(settings_battery_snapshot(stable.battery, &old_ac).is_some());
+        assert!(settings_battery_snapshot(transition.battery, &old_ac).is_none());
+        assert!(settings_battery_snapshot(after_b.battery, &old_ac).is_none());
+        assert!(settings_battery_snapshot(recovered_ac.battery, &old_ac).is_none(),
+            "the same AC and equal percent cannot revive the old pack after replug");
+        assert!(settings_battery_snapshot(transition.battery, &new_battery).is_some());
+        assert!(settings_battery_snapshot(recovered_ac.battery, &new_ac).is_some());
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let key = "power-show-battery-percentage";
+        let id = Id::unique(("bp-set-row", POWER, key));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(820.0, 680.0));
+        for locale in [DisplayLocale::En, DisplayLocale::ZhCn, DisplayLocale::Fr] {
+            for scale in [1.0, 1.5] {
+                let mut focus = Focus::default();
+                focus.current = Some(id);
+                let mut settings = SettingsState::default();
+                settings.last_focus = Some(id);
+                for (source, pack, sample, is_live) in [
+                    (stable.battery, &old_ac, (at, health), true),
+                    (transition.battery, &old_ac, (at, health), false),
+                    (after_b.battery, &old_ac, (at, health), false),
+                    (recovered_ac.battery, &old_ac, (at, health), false),
+                    (recovered_ac.battery, &new_ac, (replug_at, health), true),
+                ] {
+                    let battery = settings_battery_snapshot(source, pack);
+                    let row = settings_battery_summary(battery);
+                    let Row::Info { value, .. } = &row else { unreachable!() };
+                    assert_eq!(value.contains("1h 25m"), is_live);
+                    assert_eq!(value.contains("8 W"), is_live);
+                    let label = settings_battery_health(Some(sample), source, battery.is_some(), locale);
+                    assert_eq!(label.contains("8.0"), is_live);
+                    assert_eq!(label.contains(Charging.label(locale)), is_live);
+                    assert!(label.contains("37.0"));
+                    let mut rows = vec![row, toggle(key, t!("Show battery percentage"), "", false,
+                        act(|_, _, _| panic!("a readout cannot activate a write")))];
+                    order_power_rows(&mut rows);
+                    let mut output = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), focused: true, ..Default::default()
+                    }, |ui| {
+                        focus.begin(ui, None, false);
+                        restore_charge_focus(&mut focus, &mut settings, &rows);
+                        let rect = Rect::from_min_size(pos2(220.0, 90.0), vec2(420.0, 64.0 * scale));
+                        let hit = SettingsPageLayout::steam_settings_row_item(
+                            &mut focus, ui, ui.painter(), id, rect, screen, scale, false,
+                        );
+                        assert!(hit.focused);
+                        assert!(!hit.activated);
+                    });
+                    textures.finish(&mut output);
+                    assert_eq!(settings.last_focus, Some(id));
+                }
+            }
         }
     }
 

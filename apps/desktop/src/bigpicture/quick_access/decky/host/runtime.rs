@@ -448,8 +448,17 @@ fn lsfg_host_telemetry_from_receipt(
     // A configured multiplier belongs to profile state, not a measured rate
     // in a host snapshot with no two-receipt generation evidence.
     object.remove("multiplier");
-    if object.get("fg_active").and_then(Value::as_bool) != Some(true) {
+    let fg = object.get("fg_active").and_then(Value::as_bool) == Some(true);
+    if !fg {
         object.remove("output_fps");
+    }
+    // The native LayerReport keeps measured output FPS for an active layer,
+    // but not a retained generation counter in bypass. Legacy reports omit
+    // the passthrough flag; a present malformed flag cannot prove generation.
+    let generating = fg && matches!(object.get("passthrough_active").map(Value::as_bool),
+        None | Some(Some(false)));
+    if !generating || object.get("actual_gen_frames").and_then(Value::as_u64).is_none() {
+        object.remove("actual_gen_frames");
     }
     for key in ["native_fps", "output_fps"] {
         let rate = object.get(key).and_then(Value::as_f64)
@@ -8782,7 +8791,7 @@ mod tests {
         let since = UNIX_EPOCH + Duration::from_millis(100_500);
         let same_second = since + Duration::from_millis(200);
         let next = since + Duration::from_secs(1);
-        let valid = br#"{"app_id":"7","launch_revision":9,"native_fps":60,"output_fps":120,"fg_active":true,"multiplier":2}"#;
+        let valid = br#"{"app_id":"7","launch_revision":9,"native_fps":60,"output_fps":120,"fg_active":true,"multiplier":2,"actual_gen_frames":184}"#;
         let stale = next + Duration::from_millis(4001);
         assert!(lsfg_host_telemetry_from_receipt(7, since, same_second, next, valid).is_none());
         assert!(lsfg_host_telemetry_from_receipt(7, since, since - Duration::from_secs(1), next, valid).is_none());
@@ -8794,15 +8803,74 @@ mod tests {
         let live = lsfg_host_telemetry_from_receipt(7, since, next, next, valid).unwrap();
         assert_eq!(live["native_fps"].as_f64(), Some(60.0));
         assert_eq!(live["output_fps"].as_f64(), Some(120.0));
+        assert_eq!(live["actual_gen_frames"].as_u64(), Some(184));
         assert!(live.get("multiplier").is_none());
-        let no_fg = br#"{"app_id":"7","native_fps":60,"output_fps":120,"fg_active":false}"#;
+        let no_fg = br#"{"app_id":"7","native_fps":60,"output_fps":120,"fg_active":false,"actual_gen_frames":184}"#;
         let live = lsfg_host_telemetry_from_receipt(7, since, next, next, no_fg).unwrap();
         assert_eq!(live["native_fps"].as_f64(), Some(60.0));
         assert!(live.get("output_fps").is_none());
-        let out_of_range = br#"{"app_id":"7","native_fps":0.0004,"output_fps":10000,"fg_active":true}"#;
+        assert!(live.get("actual_gen_frames").is_none());
+        let out_of_range = br#"{"app_id":"7","native_fps":0.0004,"output_fps":10000,"fg_active":true,"actual_gen_frames":"19"}"#;
         let live = lsfg_host_telemetry_from_receipt(7, since, next, next, out_of_range).unwrap();
         assert_eq!(live["native_fps"].as_f64(), Some(0.001));
         assert!(live.get("output_fps").is_none());
+        assert!(live.get("actual_gen_frames").is_none());
+    }
+
+    #[test]
+    fn m29yz_lsfg_host_telemetry_strips_generated_frames_in_bypass_and_inactive() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let since = UNIX_EPOCH + Duration::from_millis(100_500);
+        let next = since + Duration::from_secs(1);
+        let cases = [
+            ("inactive", Some(json!(false)), Some(json!(false)), Some(json!(184)), None),
+            ("unknown activation", None, None, Some(json!(184)), None),
+            ("malformed activation", Some(json!("true")), None, Some(json!(184)), None),
+            ("bypass", Some(json!(true)), Some(json!(true)), Some(json!(184)), None),
+            ("malformed bypass", Some(json!(true)), Some(json!("false")), Some(json!(184)), None),
+            ("null bypass", Some(json!(true)), Some(Value::Null), Some(json!(184)), None),
+            ("explicit generating", Some(json!(true)), Some(json!(false)), Some(json!(184)), Some(184)),
+            ("legacy generating", Some(json!(true)), None, Some(json!(184)), Some(184)),
+            ("zero count", Some(json!(true)), Some(json!(false)), Some(json!(0)), Some(0)),
+            ("u64 maximum", Some(json!(true)), None, Some(json!(u64::MAX)), Some(u64::MAX)),
+            ("negative count", Some(json!(true)), Some(json!(false)), Some(json!(-1)), None),
+            ("string count", Some(json!(true)), Some(json!(false)), Some(json!("19")), None),
+            ("fractional count", Some(json!(true)), None, Some(json!(19.5)), None),
+            ("null count", Some(json!(true)), None, Some(Value::Null), None),
+            ("missing count", Some(json!(true)), None, None, None),
+        ];
+
+        for (label, fg, bypass, count, expected) in cases {
+            let active = fg.as_ref().and_then(Value::as_bool) == Some(true);
+            let mut receipt = json!({
+                "app_id": "7", "launch_revision": 9,
+                "native_fps": 60, "output_fps": 120, "multiplier": 2,
+            });
+            let object = receipt.as_object_mut().unwrap();
+            for (key, field) in [
+                ("fg_active", fg), ("passthrough_active", bypass), ("actual_gen_frames", count),
+            ] {
+                if let Some(value) = field {
+                    object.insert(key.into(), value);
+                }
+            }
+            let bytes = serde_json::to_vec(&receipt).unwrap();
+            let live = lsfg_host_telemetry_from_receipt(7, since, next, next, &bytes)
+                .expect("valid current receipt identity");
+            let expected_counter = expected.map(|count| json!(count));
+            assert_eq!(live.get("actual_gen_frames"), expected_counter.as_ref(), "{label}");
+            assert_eq!(live["native_fps"].as_f64(), Some(60.0), "{label}");
+            // Bypass invalidates generation evidence, not a measured output rate
+            // while the layer is active. Preserve this native parser distinction.
+            if active {
+                assert_eq!(live["output_fps"].as_f64(), Some(120.0), "{label}");
+            } else {
+                assert!(live.get("output_fps").is_none(), "{label}");
+            }
+            assert!(live.get("multiplier").is_none(), "{label}");
+            assert_eq!(live["app_id"], json!("7"), "{label}");
+            assert_eq!(live["launch_revision"], json!(9), "{label}");
+        }
     }
 
     #[test]
