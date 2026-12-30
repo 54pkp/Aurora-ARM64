@@ -554,6 +554,7 @@ fn decode_request(
     }
     DecodeOutcome::Image(decode_with(
         &request.bytes, request.cover, request.w, request.h, resizer,
+        crate::local_art::is_local_art_uri(&request.source),
     ).map(|mut image| {
         match request.blur {
             Blur::None => {}
@@ -743,7 +744,7 @@ fn box_blur_rgba(buf: &mut [u8], w: usize, h: usize, radius: usize) {
 #[cfg(test)]
 fn decode(bytes: &[u8], cover: bool, w: u32, h: u32) -> Result<ColorImage, String> {
     let mut resizer = fast_image_resize::Resizer::new();
-    decode_with(bytes, cover, w, h, &mut resizer)
+    decode_with(bytes, cover, w, h, &mut resizer, false)
 }
 
 fn decode_with(
@@ -752,6 +753,7 @@ fn decode_with(
     w: u32,
     h: u32,
     resizer: &mut fast_image_resize::Resizer,
+    orient_local_jpeg: bool,
 ) -> Result<ColorImage, String> {
     if is_animated_webp(bytes) {
         return Err(ui::widgets::USE_ORIGINAL_IMAGE.into());
@@ -759,8 +761,24 @@ fn decode_with(
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
-    reader.limits(image_limits());
-    let img = reader.decode().map_err(|e| e.to_string())?;
+    let mut limits = image_limits();
+    reader.limits(limits.clone());
+    let img = if orient_local_jpeg && reader.format() == Some(image::ImageFormat::Jpeg) {
+        use image::ImageDecoder as _;
+        let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+        // Retain ImageReader::decode's buffer accounting. The worker's existing
+        // per-pixel reservation also covers the JPEG orientation transform.
+        limits.reserve(decoder.total_bytes()).map_err(|e| e.to_string())?;
+        decoder.set_limits(limits).map_err(|e| e.to_string())?;
+        let orientation = decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut raster = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+        raster.apply_orientation(orientation);
+        raster
+    } else {
+        reader.decode().map_err(|e| e.to_string())?
+    };
     let (iw, ih) = (img.width().max(1), img.height().max(1));
     let (nw, nh) = ready_dimensions(iw, ih, w, h, cover);
     let rgba = img.into_rgba8();
@@ -1209,6 +1227,24 @@ mod tests {
         \x64\x00\x00\x00\x56\x50\x38\x4c\x0f\x00\x00\x00\x2f\x07\xc0\x01\
         \x00\x07\x10\x51\xee\xfe\x07\x22\xa2\xff\x01\x00";
         assert_eq!(decode(animated, false, 4, 4).unwrap_err(), ui::widgets::USE_ORIGINAL_IMAGE);
+    }
+
+    #[test]
+    fn w53_sized_stock_jpeg_does_not_apply_local_exif() {
+        let stock = crate::local_art::preview_test_art::quadrant_jpeg(6);
+        let meter = Arc::new(Mutex::new(LimitsUsed::default()));
+        let request = DecodeRequest {
+            reservation: Mutex::new(Reservation::acquire(&meter, stock.len()).unwrap()),
+            source: "https://fixture.invalid/w53-stock.jpg".to_owned(),
+            bytes: egui::load::Bytes::from(stock),
+            cover: false, blur: Blur::None, w: 64, h: 64,
+        };
+        let DecodeOutcome::Image(Ok(image)) =
+            decode_request(&request, &mut fast_image_resize::Resizer::new(), || true)
+        else { panic!("offline stock JPEG failed to decode"); };
+        assert_eq!(image.size, [64, 43], "stock decodes in original raw orientation");
+        let pixel = image.pixels[10 * 64 + 16];
+        assert!(pixel.r() > 160 && pixel.g() < 80 && pixel.b() < 80);
     }
 
     #[test]
