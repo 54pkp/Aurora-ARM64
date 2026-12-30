@@ -566,7 +566,11 @@ impl Library {
                 });
             });
         });
-        let (used, remaining) = cloud_usage_and_remaining(ctx.state, app, live, syncing, pending);
+        let local_check_unresolved = installed.is_some_and(|g|
+            self.props.as_ref().is_some_and(|p| p.browser.blocks_capacity(
+                ctx.state.steam_id, ctx.state.launch_epoch, app, &g.install_dir, ui.ctx().cumulative_frame_nr(),
+            )));
+        let (used, remaining) = cloud_usage_and_remaining(ctx.state, app, live, syncing, pending || local_check_unresolved);
         // The compatibility helper retains configured quota for its existing
         // callers/tests. A Properties readout may label only measured limits
         // as available, never a PICS fallback or a missing field.
@@ -642,7 +646,7 @@ impl Library {
 
     /// File management uses the native check, never a browser or a sync.
     fn cloud_file_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, dir: &std::path::Path) {
-        use super::cloud_browser::{Readback, Selection, file_size_label, with_file_row};
+        use super::cloud_browser::{Readback, RefreshScroll, Selection, date_order, file_size_label, with_file_row};
         let state = ctx.state;
         let report = Self::current_cloud_property_report(state, app, state.cloud.get(&app));
         let live = crate::offline_ui::cloud_live(state);
@@ -684,6 +688,7 @@ impl Library {
         if auto || refresh {
             self.cloud_checked.insert(app);
             if refresh { browser.refresh(now); } else { browser.request(now); }
+            ui.ctx().request_repaint();
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(12));
             ctx.send(Command::CloudSync { app_id: app, install_dir: dir.to_path_buf(), mode: client::cloud::Mode::Check, keep_local: vec![], keep_cloud: vec![], then_launch: None });
             return;
@@ -750,17 +755,24 @@ impl Library {
         });
         if !browser.open { return; }
         ui.label(w::text(t!("Individual file downloads are unavailable. Deleting a cloud file keeps the local copy."), 12.5, t.text_dim));
-        let restore_row = browser.take_refresh_row();
+        let restore = browser.take_refresh_scroll();
+        let now_unix = now_unix_secs();
+        let order = date_order(&r.files, now_unix);
         w::panel(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::ScrollArea::vertical().id_salt(scroll_scope).max_height(260.0).show(ui, |ui| {
+            let mut area = egui::ScrollArea::vertical().id_salt(scroll_scope).max_height(260.0);
+            if restore == Some(RefreshScroll::Start) {
+                area = area.vertical_scroll_offset(0.0);
+            }
+            area.show(ui, |ui| {
                 let mut first_visible = None;
-                for (index, f) in r.files.iter().enumerate() {
+                for index in order {
+                    let f = &r.files[index];
                     let row = with_file_row(ui, list_scope, f, |ui| {
                         let unambiguous = browser.displayed_row_selectable(f);
                         ui.horizontal(|ui| {
                             ui.label(w::text(icons::NOTE, 13.0, t.text_faint));
-                            let when = if Self::cloud_time_is_known(f.time, now_unix_secs()) { ui::ago(f.time) } else { "—".into() };
+                            let when = if Self::cloud_time_is_known(f.time, now_unix) { ui::ago(f.time) } else { "—".into() };
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.add_enabled_ui(can_delete && unambiguous, |ui| {
                                     let response = w::icon_button_sized(ui, t, icons::TRASH, &t!("Delete from Steam Cloud"), false, 0, 22.0);
@@ -788,7 +800,7 @@ impl Library {
                             ui.label(w::text(t!("Ambiguous cloud path"), 11.5, t.away));
                         }
                     }).response;
-                    if restore_row == Some(index) {
+                    if restore == Some(RefreshScroll::ReportRow(index)) {
                         // Navigation only; never focus a destructive control on refresh.
                         row.scroll_to_me(Some(Align::Min));
                     }
@@ -796,7 +808,7 @@ impl Library {
                         first_visible = Some(f);
                     }
                 }
-                if restore_row.is_none() && let Some(file) = first_visible {
+                if restore.is_none() && let Some(file) = first_visible {
                     browser.remember_visible_row(file);
                 }
             });
