@@ -77,10 +77,34 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         self.late_native.map.as_ref().is_some_and(|m| now < m.expires && m.remaining > 0)
     }
 
+    pub(super) fn late_native_supersedes(&self, view: View, scope: &str, now: Instant) -> bool {
+        self.late_native.map.as_ref().is_some_and(|m| {
+            now < m.expires
+                && m.remaining > 0
+                && m.view != view
+                && m.view.pid != view.pid
+                && m.owner.as_ref().is_none_or(|p| p.scope != scope)
+        })
+    }
+
+    fn is_previous_game_for_late(&self, view: View, m: &Mapping) -> bool {
+        view != m.view
+            && view != m.home
+            && view.pid != m.view.pid
+            && self.mapped.get(&view.id).is_some_and(|w| {
+                w.view == view
+                    && !w.process.console
+                    && m.owner.as_ref().is_none_or(|p| p.scope != w.process.scope)
+            })
+    }
+
     /// No rearming from snapshots, reconnect, or subsequent title/size events.
     /// A new event alone is not sufficient: keep the observed Home foreground
     /// and original PID birth, and fail closed if either is unavailable.
     pub(in super::super) fn reserve_late_native(&mut self, event: &Value, now: Instant) {
+        if self.late_native.map.as_ref().is_some_and(|m| now >= m.expires || m.remaining == 0) {
+            self.late_native.map = None;
+        }
         if event["change"] != "new" || self.late_native.map.is_some() || !self.launcher_focused {
             return;
         }
@@ -122,11 +146,44 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
     pub(in super::super) fn revoke_late_native_on_event(&mut self, event: &Value) -> bool {
         let node = &event["container"];
         let change = event["change"].as_str();
-        if change == Some("close") && let Some(v) = View::from(node) {
-            self.late_native.seen.remove(&v.id);
+        if change == Some("close") {
+            if let Some(id) = node["id"].as_u64().filter(|&id| id > 0) {
+                self.late_native.seen.remove(&id);
+            }
         }
         let Some(m) = &self.late_native.map else { return false };
-        let same = View::from(node) == Some(m.view);
+        let view = View::from(node);
+        let same = view == Some(m.view);
+        let same_home = view == Some(m.home);
+        // Popup/card/IME dismissal, redundant focus on the same fullscreen Home,
+        // or delayed close/focus from a withdrawn or previous game must not abort
+        // a newly witnessed native game birth; late_scene still verifies the exact
+        // two-window scene on both fresh GET_TREE snapshots before any command.
+        if !same && !same_home {
+            let non_primary = super::is_transient_or_placeholder_focus(node)
+                || view.is_some_and(|v| {
+                    self.mapped.get(&v.id).is_some_and(|w| w.view == v && w.process.console)
+                });
+            let withdrawn = view.is_some_and(|v| self.is_withdrawn(v));
+            let previous_game = view.is_some_and(|v| self.is_previous_game_for_late(v, m));
+            if (non_primary || withdrawn)
+                && matches!(change, Some("focus" | "close" | "floating" | "fullscreen_mode"))
+            {
+                return false;
+            }
+            if previous_game && matches!(change, Some("focus" | "close")) {
+                return false;
+            }
+        }
+        if same_home
+            && change == Some("focus")
+            && !super::is_transient_or_placeholder_focus(node)
+            && node["shell"].as_str().is_none_or(|s| s == "xdg_shell")
+            && node["app_id"].as_str().is_none_or(|id| id == self.launcher_app_id())
+            && (node["fullscreen_mode"].is_null() || node["fullscreen_mode"] == 1)
+        {
+            return false;
+        }
         let revoke = matches!(change, Some("focus" | "move" | "new" | "close"))
             || (!same && matches!(change, Some("floating" | "fullscreen_mode")))
             || (node["id"].as_u64() == Some(m.view.id) && (!same
@@ -147,11 +204,13 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         if m.workspace.is_some_and(|old| old != id) { return None; }
         let mut home_count = 0;
         let mut focused_count = 0;
+        let mut global_fullscreen = false;
         super::visit_scene(root, None, &mut |_, n| {
             if n["id"].as_u64() == Some(m.home.id) { home_count += 1; }
             if n["focused"] == true { focused_count += 1; }
+            global_fullscreen |= n["fullscreen_mode"] == 2;
         });
-        if home_count != 1 || focused_count != 1 { return None; }
+        if home_count != 1 || focused_count != 1 || global_fullscreen { return None; }
         let mut views = Vec::new();
         super::scene_all(ws, None, &mut views)?;
         if views.len() != 2 { return None; }

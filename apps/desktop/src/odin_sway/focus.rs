@@ -2,7 +2,7 @@
 //! geometry classify a proven surface; they cannot establish process ownership.
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -208,6 +208,11 @@ pub(super) struct Watch<F> {
     mapped: HashMap<u64, Mapped>,
     /// Per verified cgroup launch scope recency stack (most recently active at back).
     scope_stack: HashMap<String, Vec<View>>,
+    /// Most recently launched or foregrounded real non-console launch scope.
+    active_scope: Option<String>,
+    /// Recently closed containers so delayed focus/size packets from a withdrawn
+    /// surface cannot wipe Home focus, revoke a new birth, or resurrect it.
+    withdrawn: VecDeque<View>,
     last_focused: Option<View>,
     returning: Option<View>,
     launcher_focused: bool,
@@ -230,6 +235,8 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             identify,
             mapped: HashMap::new(),
             scope_stack: HashMap::new(),
+            active_scope: None,
+            withdrawn: VecDeque::new(),
             last_focused: None,
             returning: None,
             launcher_focused: false,
@@ -262,6 +269,47 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             if stack.is_empty() {
                 self.scope_stack.remove(scope);
             }
+        }
+    }
+
+    fn record_withdrawn(&mut self, view: View) {
+        self.withdrawn.retain(|v| v.id != view.id);
+        if self.withdrawn.len() >= MAX_WINDOWS {
+            self.withdrawn.pop_front();
+        }
+        self.withdrawn.push_back(view);
+    }
+
+    fn clear_withdrawn(&mut self, id: u64) {
+        self.withdrawn.retain(|v| v.id != id);
+    }
+
+    pub(super) fn is_withdrawn(&self, view: View) -> bool {
+        !self.mapped.contains_key(&view.id) && self.withdrawn.contains(&view)
+    }
+
+    fn is_superseded_scope(&self, scope: &str) -> bool {
+        self.active_scope
+            .as_deref()
+            .is_some_and(|active| active != scope && self.scope_has_real_windows(active))
+    }
+
+    fn revoke_other_scopes(&mut self, keep_scope: &str) {
+        if self.original_home.as_ref().is_some_and(|r| r.process.scope != keep_scope) {
+            self.original_home = None;
+        }
+        self.returning = None;
+        for w in self.mapped.values_mut().filter(|w| w.process.scope != keep_scope) {
+            w.native_probe_budget = 0;
+            w.native_probe_pending = false;
+            if w.self_unset_pending || w.focus_promote_pending {
+                w.self_unset_pending = false;
+                w.focus_promote_pending = false;
+                w.applied = Some(SurfaceRole::Main);
+            }
+            w.covered = None;
+            w.split_spent = true;
+            w.split_requested = None;
         }
     }
 
@@ -348,6 +396,8 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         self.original_home = None;
         let old = std::mem::take(&mut self.mapped);
         self.scope_stack.clear();
+        self.active_scope = None;
+        self.withdrawn.clear();
         self.last_focused = None;
         self.returning = None;
         self.launcher_focused = false;
@@ -404,6 +454,21 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 .map(|w| w.process.scope.clone())
         {
             self.touch_scope_stack(&scope, focused);
+            if self.mapped.get(&focused.id).is_some_and(|w| !w.placeholder) {
+                self.active_scope = Some(scope);
+            }
+        }
+        if self.active_scope.is_none() {
+            let mut fs_scopes = self
+                .mapped
+                .values()
+                .filter(|w| w.fullscreen && !w.process.console && !w.placeholder)
+                .map(|w| w.process.scope.as_str());
+            if let Some(first) = fs_scopes.next()
+                && fs_scopes.all(|s| s == first)
+            {
+                self.active_scope = Some(first.to_owned());
+            }
         }
     }
 
@@ -429,6 +494,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         let w=self.owned_parked_game(view)?;
         let app=launch_unit_id(w.process.scope.rsplit('/').next()?,self.launcher)?;
         if !w.fullscreen || Self::effective_role(w)!=Some(SurfaceRole::Main)
+            || self.is_superseded_scope(&w.process.scope)
             || steam_app_id(node).is_some_and(|id|id!=app)
         {return None;}
         Some(StackingDrop{view,started:w.process.started})
@@ -500,6 +566,12 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         }
         if view.pid == self.launcher {
             if change == "focus" {
+                if is_transient_or_placeholder_focus(window)
+                    || window["app_id"].as_str().is_some_and(|id| id != self.launcher_app_id())
+                    || window["shell"].as_str().is_some_and(|s| s != "xdg_shell")
+                {
+                    return None;
+                }
                 // A deliberate return to Home before the original game closes
                 // invalidates that deferred window-mode restoration.
                 if self.original_home.as_ref().is_some_and(|r| self.mapped.contains_key(&r.game.id)) {
@@ -532,6 +604,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         // toplevel, even while its replacement shares the same live process.
         let late_map = window["shell"] == "xwayland"
             && !self.mapped.contains_key(&view.id)
+            && !self.is_withdrawn(view)
             && matches!(change, "floating" | "title" | "fullscreen_mode" | "focus")
             && surface_role(window).is_some();
         // Sparse IPC events do not overwrite the last measured geometry. But a
@@ -550,6 +623,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         }
         match if late_map { "new" } else { change } {
             "new" => {
+                self.clear_withdrawn(view.id);
                 if let Some(prev) = self.mapped.remove(&view.id) {
                     self.remove_scope_stack(&prev.process.scope, prev.view.id);
                 }
@@ -635,6 +709,12 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 );
                 if !is_console {
                     self.push_scope_stack(&scope, view);
+                    if !placeholder && (role.is_some() || pending_size || is_fullscreen) {
+                        if self.active_scope.as_deref() != Some(scope.as_str()) {
+                            self.revoke_other_scopes(&scope);
+                            self.active_scope = Some(scope.clone());
+                        }
+                    }
                 }
                 if !is_fullscreen {
                     if let Some(role) = role {
@@ -650,15 +730,27 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             }
             "floating" | "title" => return self.sized_event(view, window),
             "focus" => {
-                let is_console = self
+                let is_console_or_placeholder = self
                     .mapped
                     .get(&view.id)
-                    .is_some_and(|w| w.view == view && w.process.console);
-                if is_console || is_transient_or_placeholder_focus(window) {
-                    // Preserve `launcher_focused` across transient/console/1x1
-                    // focus bounces so the real game window still restores
-                    // fullscreen when it receives focus right after.
+                    .is_some_and(|w| w.view == view && (w.process.console || w.placeholder));
+                if is_console_or_placeholder
+                    || is_transient_or_placeholder_focus(window)
+                    || self.is_withdrawn(view)
+                {
+                    // Preserve `launcher_focused` across transient/console/1x1/IME
+                    // bounces and withdrawn surfaces so the real foreground window
+                    // keeps its focus handoff state.
                     return None;
+                }
+                if let Some(w) = self.mapped.get(&view.id) {
+                    if w.view != view
+                        || self.still_owned(view).is_none()
+                        || self.is_superseded_scope(&w.process.scope)
+                        || self.late_native_supersedes(view, &w.process.scope, now)
+                    {
+                        return None;
+                    }
                 }
                 let prev_focused = self.last_focused.replace(view);
                 let from_launcher = std::mem::take(&mut self.launcher_focused);
@@ -698,6 +790,9 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                         (scope, pending, can_focus_promote)
                     })
                 {
+                    if self.active_scope.is_none() {
+                        self.active_scope = Some(scope.clone());
+                    }
                     self.touch_scope_stack(&scope, view);
                     promote_pending_size = pending;
                     should_promote_focus = can_focus_promote;
@@ -726,6 +821,11 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 return None;
             }
             "fullscreen_mode" => {
+                let superseded = self
+                    .mapped
+                    .get(&view.id)
+                    .filter(|w| w.view == view)
+                    .is_some_and(|w| self.is_superseded_scope(&w.process.scope));
                 let scope_if_fs = {
                     let previous = self.mapped.get_mut(&view.id).filter(|w| w.view == view)?;
                     if window["fullscreen_mode"] == 1 {
@@ -739,6 +839,9 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                         previous.ever_fullscreen = true;
                         previous.role = owned_role(window, &previous.process, self.launcher).or(previous.role);
                         previous.applied = previous.role;
+                        if superseded {
+                            return None;
+                        }
                         self.launcher_focused = false;
                         self.returning = None;
                         (!previous.process.console).then(|| previous.process.scope.clone())
@@ -753,6 +856,11 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                         }
                         if window["fullscreen_mode"] != 0 { return None; }
                         let was_fullscreen = std::mem::replace(&mut previous.fullscreen, false);
+                        if superseded {
+                            previous.self_unset_pending = false;
+                            previous.focus_promote_pending = false;
+                            return None;
+                        }
                         // A focused tiled client may drop its own fullscreen request well
                         // after startup. Spend a bounded attempt only on a real 1 -> 0 edge.
                         if allow_self_unset && was_fullscreen && previous.ever_fullscreen && !previous.process.console
@@ -771,6 +879,11 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     }
                 };
                 if let Some(scope) = scope_if_fs {
+                    if self.active_scope.is_none()
+                        && self.mapped.get(&view.id).is_some_and(|w| !w.placeholder)
+                    {
+                        self.active_scope = Some(scope.clone());
+                    }
                     self.touch_scope_stack(&scope, view);
                     // Once the interrupted game has recovered, closing its
                     // old companion must not undo a later user resize.
@@ -789,11 +902,25 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 }
             }
             "close" => {
-                if self.mapped.get(&view.id)?.view != view { return None; }
+                if self.mapped.get(&view.id).is_none_or(|w| w.view != view) {
+                    if window["shell"] == "xdg_shell" && !is_transient_or_placeholder_focus(window) {
+                        self.record_withdrawn(view);
+                    }
+                    return None;
+                }
                 let old = self.mapped.remove(&view.id)?;
+                self.record_withdrawn(old.view);
                 self.remove_scope_stack(&old.process.scope, old.view.id);
                 if self.last_focused == Some(view) {
                     self.last_focused = None;
+                }
+                if self.active_scope.as_deref() == Some(old.process.scope.as_str())
+                    && !self.scope_has_real_windows(&old.process.scope)
+                {
+                    self.active_scope = None;
+                }
+                if self.is_superseded_scope(&old.process.scope) {
+                    return None;
                 }
                 if Self::effective_role(&old).is_some() {
                     if let Some((role, next, _, _)) = self.next_real_window_in_scope(&old.process.scope) {
@@ -840,6 +967,11 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
     }
 
     fn sized_event(&mut self, view: View, node: &Value) -> Option<Reason> {
+        let superseded = self
+            .mapped
+            .get(&view.id)
+            .filter(|w| w.view == view)
+            .is_some_and(|w| self.is_superseded_scope(&w.process.scope));
         let w = self.mapped.get_mut(&view.id).filter(|w| w.view == view)?;
         if node["shell"].is_string() {
             w.xwayland = node["shell"] == "xwayland";
@@ -850,6 +982,9 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 w.pending_size = false;
             }
             w.role = owned_role(node, &w.process, self.launcher);
+        }
+        if superseded {
+            return None;
         }
         let role = w.role?;
         if w.self_unset_pending && role == SurfaceRole::Main { return None; }
@@ -995,6 +1130,9 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
     /// game window that was tiled half-screen alongside the launcher.
     fn select_refocus_game(&self, root: &Value, game: View) -> Option<View> {
         let main = self.owned_parked_game(game)?;
+        if self.is_superseded_scope(&main.process.scope) {
+            return None;
+        }
         let workspace = unique_game_workspace(root, game)?;
         if !std::ptr::eq(focus_search_root(root)?, workspace) { return None; }
         let output = workspace["output"].as_str()?;
@@ -1169,9 +1307,11 @@ fn is_secondary_surface(v: &Value) -> bool {
     let p = &v["window_properties"];
     let secondary = |value: &Value| value.as_str().is_some_and(|s| matches!(
         s.to_ascii_lowercase().as_str(),
-        "dialog" | "splash" | "utility" | "notification" | "popup" | "pop-up" | "popup_menu" | "tooltip" | "menu" | "xdg_popup"
+        "dialog" | "splash" | "utility" | "notification" | "popup" | "pop-up" | "popup_menu"
+            | "tooltip" | "menu" | "xdg_popup" | "input_panel" | "input_method" | "ime"
+            | "candidate" | "dropdown_menu" | "combo"
     ));
-    v["dialog"] == true || v["popup"] == true
+    v["dialog"] == true || v["popup"] == true || v["input_method"] == true || v["ime"] == true
         || [v, p].into_iter().any(|props| {
             // A compositor may explicitly expose an X11 override-redirect
             // companion. It is outside the normal toplevel focus policy.
@@ -1509,6 +1649,9 @@ fn focus_search_root(root: &Value) -> Option<&Value> {
     let mut sole = None;
     let mut count = 0;
     while let Some((node, parent)) = nodes.pop() {
+        if node["type"] == "output" && node["active"] == false {
+            continue;
+        }
         let workspace = if node["type"] == "workspace" {
             // The i3 scratchpad is not a user workspace or a focus target.
             if node["name"] == "__i3_scratch" { continue; }
@@ -1629,7 +1772,13 @@ pub(super) fn managed_menu_scene(
     tree: &Value, launcher: u32, known: Option<&MenuFullscreen>, phase: MenuPhase,
     identify: impl Fn(u32) -> Option<Process>,
 ) -> Option<MenuFullscreen> {
-    menu_scene_on(tree, super::ipc::active_workspace_one(tree)?, launcher, known, phase, identify)
+    let scene = menu_scene_on(tree, super::ipc::active_workspace_one(tree)?, launcher, known, phase, identify)?;
+    // Opening or holding an exclusive QAM/menu immediately retires any older
+    // focus-return token so an earlier card/QAM teardown cannot steal focus.
+    if matches!(phase, MenuPhase::Before | MenuPhase::Exclusive) {
+        FOCUS_RETURN_GATE.revoke();
+    }
+    Some(scene)
 }
 
 pub(super) fn navigation_scene(
@@ -1685,10 +1834,18 @@ fn menu_scene_on(
         return None;
     }
     // Bind the inactive focus path rather than assuming that a visible tile
-    // is the remembered seat target. Reject missing/branched child IDs.
+    // is the remembered seat target. Reject missing/branched child IDs and any
+    // nested split container inside the stacked workspace.
     let mut parent = tree;
     let mut path = Vec::new();
+    let mut inside_ws = false;
+    let mut stacked_path = ws["layout"] == "stacked";
     while View::from(parent) != Some(v) {
+        if std::ptr::eq(parent, ws) {
+            inside_ws = true;
+        } else if inside_ws {
+            stacked_path &= parent["layout"] == "stacked";
+        }
         let id = parent["focus"].as_array()?.first()?.as_u64()?;
         let mut children = parent["nodes"].as_array()?.iter()
             .chain(parent["floating_nodes"].as_array().into_iter().flatten())
@@ -1700,6 +1857,9 @@ fn menu_scene_on(
     }
     let same_rect = ["x", "y", "width", "height"].into_iter()
         .all(|k| n["rect"][k].as_i64().is_some() && n["rect"][k] == ws["rect"][k]);
+    let titleless_full = same_rect
+        && n["border"] == "none"
+        && n["deco_rect"]["height"].as_u64() == Some(0);
     let top_gap = n["rect"]["x"] == ws["rect"]["x"]
         && n["rect"]["width"] == ws["rect"]["width"]
         && n["rect"]["y"].as_i64().zip(ws["rect"]["y"].as_i64())
@@ -1711,10 +1871,10 @@ fn menu_scene_on(
     match phase {
         MenuPhase::Before if n["fullscreen_mode"] == 1 && same_rect
             && focused.as_slice() == [Some(v)] => {}
-        MenuPhase::Exclusive if n["fullscreen_mode"] == 0 && top_gap
-            && ws["layout"] == "stacked" && focused.is_empty() && n["focused"] == false => {}
-        MenuPhase::Returned if n["fullscreen_mode"] == 0 && top_gap
-            && ws["layout"] == "stacked" && focused.as_slice() == [Some(v)] => {}
+        MenuPhase::Exclusive if n["fullscreen_mode"] == 0 && (top_gap || titleless_full)
+            && stacked_path && focused.is_empty() && n["focused"] == false => {}
+        MenuPhase::Returned if n["fullscreen_mode"] == 0 && (top_gap || titleless_full)
+            && stacked_path && focused.as_slice() == [Some(v)] => {}
         _ => return None,
     }
     let result = MenuFullscreen { game: v, process, home, workspace, xid, path };
@@ -1730,11 +1890,12 @@ pub(super) struct NativeTreeView<'a> {
 }
 
 pub(super) fn exact_native_view(tree: &Value, view: View) -> Option<NativeTreeView<'_>> {
-    let mut pending = vec![(tree, None)];
+    let mut pending = vec![(tree, None::<&Value>, None::<&Value>)];
     let mut found = None;
     let mut workspace_ids = std::collections::HashSet::new();
     let mut ambiguous_workspaces = std::collections::HashSet::new();
-    while let Some((node, parent)) = pending.pop() {
+    while let Some((node, output, parent)) = pending.pop() {
+        let output = if node["type"] == "output" { Some(node) } else { output };
         let workspace = if node["type"] == "workspace" {
             if let Some(id) = node["id"].as_u64()
                 && !workspace_ids.insert(id) { ambiguous_workspaces.insert(id); }
@@ -1746,11 +1907,20 @@ pub(super) fn exact_native_view(tree: &Value, view: View) -> Option<NativeTreeVi
                 || node["shell"] != "xdg_shell" || node["sticky"] == true
                 || node["scratchpad_state"].as_str().is_some_and(|s| s != "none")
                 || is_transient_or_placeholder_focus(node)
+                || output.is_some_and(|out| {
+                    out["active"] == false || out["power"] == false || out["name"] == "__i3"
+                })
             {
                 return None;
             }
             let workspace = match workspace {
-                Some(ws) if ws["name"] != "__i3_scratch" && ws["visible"] != false =>
+                Some(ws) if ws["name"] != "__i3_scratch" && ws["visible"] != false
+                    && output.is_none_or(|out| {
+                        out["current_workspace"]
+                            .as_str()
+                            .zip(ws["name"].as_str())
+                            .is_none_or(|(cur, name)| cur == name)
+                    }) =>
                     Some(ws["id"].as_u64().filter(|&id| id != 0)?),
                 Some(_) => return None,
                 None => None,
@@ -1758,7 +1928,13 @@ pub(super) fn exact_native_view(tree: &Value, view: View) -> Option<NativeTreeVi
             found = Some(NativeTreeView { node, workspace });
         }
         for key in ["nodes", "floating_nodes"] {
-            pending.extend(node[key].as_array().into_iter().flatten().map(|child| (child, workspace)));
+            pending.extend(
+                node[key]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|child| (child, output, workspace)),
+            );
         }
     }
     found.filter(|scene| scene.workspace.is_none_or(|id| !ambiguous_workspaces.contains(&id)))
@@ -1767,7 +1943,11 @@ pub(super) fn exact_native_view(tree: &Value, view: View) -> Option<NativeTreeVi
 pub(super) fn focused_native_view(tree: &Value) -> Option<(View, NativeTreeView<'_>)> {
     let mut pending = vec![tree];
     let mut selected = None;
+    let mut workspace_focused = false;
     while let Some(node) = pending.pop() {
+        if node["type"] == "workspace" && node["focused"] == true {
+            workspace_focused = true;
+        }
         if node["focused"] == true && node["type"] != "workspace"
             && (matches!(node["type"].as_str(), Some("con" | "floating_con"))
                 || node["shell"].is_string() || node["pid"].is_number() || node["window"].is_number())
@@ -1777,6 +1957,9 @@ pub(super) fn focused_native_view(tree: &Value) -> Option<(View, NativeTreeView<
         for key in ["nodes", "floating_nodes"] {
             pending.extend(node[key].as_array().into_iter().flatten());
         }
+    }
+    if workspace_focused {
+        return None;
     }
     let node = selected?;
     let view = View::from(node)?;
@@ -1941,16 +2124,126 @@ fn find_game_focus_view(
 
 const FOCUS_RUN_COMMAND: u32 = 0;
 const FOCUS_GET_TREE: u32 = 4;
+const FOCUS_GET_SEATS: u32 = 101;
 
-fn restore_game_focus(
+/// Monotonic single-use focus-return token fence. Issuing a newer token or
+/// reopening QAM/menu immediately invalidates all older tokens so overlapping
+/// dismissals can only hand focus back once to the current live window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FocusToken(u64);
+
+pub(super) struct FocusTokenGate {
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl FocusTokenGate {
+    pub(super) const fn new() -> Self {
+        Self {
+            generation: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn issue(&self) -> FocusToken {
+        use std::sync::atomic::Ordering;
+        let next = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let next = if next == 0 {
+            self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+        } else {
+            next
+        };
+        FocusToken(next)
+    }
+
+    pub(super) fn revoke(&self) {
+        let _ = self.issue();
+    }
+
+    pub(super) fn is_current(&self, token: FocusToken) -> bool {
+        use std::sync::atomic::Ordering;
+        token.0 != 0 && self.generation.load(Ordering::Acquire) == token.0
+    }
+
+    pub(super) fn consume(&self, token: FocusToken) -> bool {
+        use std::sync::atomic::Ordering;
+        if token.0 == 0 {
+            return false;
+        }
+        let next = token.0.wrapping_add(1);
+        let next = if next == 0 { 1 } else { next };
+        self.generation
+            .compare_exchange(token.0, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+static FOCUS_RETURN_GATE: FocusTokenGate = FocusTokenGate::new();
+
+fn single_seat_focus(seats: &Value) -> Option<(&str, u64)> {
+    let [seat] = seats.as_array()?.as_slice() else { return None };
+    let name = seat["name"].as_str().filter(|s| !s.is_empty())?;
+    let focus = seat["focus"].as_u64()?;
+    Some((name, focus))
+}
+
+fn has_focused_foreign_or_secondary(
+    root: &Value,
+    launcher_pid: u32,
+    target: View,
+    scope: &str,
+    identify: &mut impl FnMut(u32) -> Option<Process>,
+) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node["focused"] == true && node["type"] != "workspace" {
+            if is_secondary_surface(node) {
+                return true;
+            }
+            if let Some(v) = View::from(node) {
+                let is_home = v.pid == launcher_pid
+                    && node["shell"] == "xdg_shell"
+                    && node["app_id"] == "SteamInRust";
+                let is_same_scope = v == target
+                    || identify(v.pid).is_some_and(|p| p.scope == scope);
+                if !is_home && !is_same_scope {
+                    return true;
+                }
+            }
+        }
+        for key in ["nodes", "floating_nodes"] {
+            stack.extend(node[key].as_array().into_iter().flatten());
+        }
+    }
+    false
+}
+
+fn restore_game_focus_with_token(
+    gate: &FocusTokenGate,
+    token: FocusToken,
     launcher_pid: u32,
     app_id: Option<u32>,
+    check_seat: bool,
     mut identify: impl FnMut(u32) -> Option<Process>,
     mut request: impl FnMut(u32, &[u8]) -> Option<Value>,
 ) -> bool {
+    if !gate.is_current(token) {
+        return false;
+    }
+    let initial_seat = if check_seat {
+        let Some(seats) = request(FOCUS_GET_SEATS, &[]) else { return false };
+        let Some((name, focus)) = single_seat_focus(&seats) else { return false };
+        Some((name.to_owned(), focus))
+    } else {
+        None
+    };
+    if !gate.is_current(token) {
+        return false;
+    }
     let Some(tree) = request(FOCUS_GET_TREE, &[]) else {
         return false;
     };
+    if !gate.is_current(token) {
+        return false;
+    }
     let Some((view, node, process, owned_windows)) =
         find_game_focus_candidate(&tree, launcher_pid, app_id, &mut identify)
     else { return false; };
@@ -1961,10 +2254,24 @@ fn restore_game_focus(
         // is exactly one owned Main. Never pick an alternate after a popup
         // disappears or a same-title sibling is selected.
         if process.started == 0 { return false; }
-        if focused_native_view(&tree).is_some_and(|(active, _)| active == view) { return true; }
+        if focused_native_view(&tree).is_some_and(|(active, _)| active == view) {
+            if initial_seat.as_ref().is_some_and(|(_, focus)| *focus != view.id) {
+                return false;
+            }
+            return gate.consume(token);
+        }
         if owned_windows != 1 { return false; }
         let Some(anchor) = native_return_from_home(&tree, view, launcher_pid) else { return false; };
+        if initial_seat.as_ref().is_some_and(|(_, focus)| *focus != anchor.0.id) {
+            return false;
+        }
+        if !gate.is_current(token) {
+            return false;
+        }
         let Some(next) = request(FOCUS_GET_TREE, &[]) else { return false; };
+        if !gate.is_current(token) {
+            return false;
+        }
         let Some((current, current_node, current_process, count)) =
             find_game_focus_candidate(&next, launcher_pid, app_id, &mut identify)
         else { return false; };
@@ -1972,11 +2279,40 @@ fn restore_game_focus(
             return false;
         }
         if focused_native_view(&next).is_some_and(|(active, scene)| active == view && scene.workspace == Some(anchor.1)) {
-            return true;
+            if check_seat {
+                let Some(seats) = request(FOCUS_GET_SEATS, &[]) else { return false };
+                let Some((name, focus)) = single_seat_focus(&seats) else { return false };
+                if initial_seat.as_ref().is_some_and(|(orig, _)| orig.as_str() != name) || focus != view.id {
+                    return false;
+                }
+            }
+            return gate.consume(token);
         }
         if count != 1 || native_return_from_home(&next, view, launcher_pid) != Some(anchor) {
             return false;
         }
+        if check_seat {
+            let Some(seats) = request(FOCUS_GET_SEATS, &[]) else { return false };
+            let Some((name, focus)) = single_seat_focus(&seats) else { return false };
+            if initial_seat.as_ref().is_some_and(|(orig, _)| orig.as_str() != name) || focus != anchor.0.id {
+                return false;
+            }
+        }
+    } else if check_seat {
+        if has_focused_foreign_or_secondary(&tree, launcher_pid, view, &process.scope, &mut identify) {
+            return false;
+        }
+        if let Some((_, focus)) = initial_seat.as_ref() {
+            if *focus == 0 {
+                return false;
+            }
+            if *focus == view.id && node["focused"] == true && node["visible"] != false {
+                return gate.consume(token);
+            }
+        }
+    }
+    if !gate.consume(token) {
+        return false;
     }
     let command = format!("[con_id={} pid={}] focus", view.id, view.pid);
     request(FOCUS_RUN_COMMAND, command.as_bytes()).is_some_and(|reply| {
@@ -1988,12 +2324,26 @@ fn restore_game_focus(
     })
 }
 
+#[cfg(test)]
+fn restore_game_focus(
+    launcher_pid: u32,
+    app_id: Option<u32>,
+    identify: impl FnMut(u32) -> Option<Process>,
+    request: impl FnMut(u32, &[u8]) -> Option<Value>,
+) -> bool {
+    let gate = FocusTokenGate::new();
+    let token = gate.issue();
+    restore_game_focus_with_token(&gate, token, launcher_pid, app_id, false, identify, request)
+}
+
 /// Restore the unique Sway game view using its numeric container and PID.
 /// An unverified or ambiguous scene must not issue a focus command.
 #[cfg(target_os = "linux")]
 pub(crate) fn restore_game_focus_via_sway(app_id: Option<u32>) -> bool {
-    // Focus restoration is not a gyro grant. Retire the old target before leaving the menu.
+    // Focus restoration is not a gyro grant. Retire the old target and any
+    // older focus-return token before leaving the menu.
     super::game_input::revoke();
+    let token = FOCUS_RETURN_GATE.issue();
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
 
@@ -2037,7 +2387,15 @@ pub(crate) fn restore_game_focus_via_sway(app_id: Option<u32>) -> bool {
     };
 
     let launcher = std::process::id();
-    restore_game_focus(launcher, app_id, |pid| process(pid, launcher), request)
+    restore_game_focus_with_token(
+        &FOCUS_RETURN_GATE,
+        token,
+        launcher,
+        app_id,
+        true,
+        |pid| process(pid, launcher),
+        request,
+    )
 }
 
 #[cfg(test)]
