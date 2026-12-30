@@ -563,8 +563,49 @@ fn overall(line: &str) -> Option<(u32, u32)> {
     let (prefix, rest) = line.trim_start().split_once("Overall ")?;
     if !prefix.is_empty() && !prefix.ends_with(char::is_whitespace) { return None; }
     let (done, total) = rest.split_once('/')?;
-    let (done, total) = (done.trim().parse().ok()?, total.trim().parse().ok()?);
+    // Newer helpers append a percentage or other detail after the total.
+    // Start at the count; never scan ahead for a number in an unrelated suffix.
+    let total = total.trim_start();
+    let digits = total.bytes().take_while(u8::is_ascii_digit).count();
+    let (done, total) = (done.trim().parse().ok()?, total[..digits].parse().ok()?);
     (total > 0 && done <= total).then_some((done, total))
+}
+
+// Fossilize redraws its status on CR and uses LF for normal log lines.
+const MAX_PROGRESS_RECORD: usize = 4096;
+
+fn read_fossilize_progress(mut reader: impl BufRead, mut emit: impl FnMut((u32, u32))) -> io::Result<()> {
+    let mut record = Vec::with_capacity(MAX_PROGRESS_RECORD);
+    let mut oversized = false;
+    loop {
+        let bytes = match reader.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        let eof = bytes.is_empty();
+        let n = bytes.iter().position(|&b| b == b'\r' || b == b'\n').unwrap_or(bytes.len());
+        let terminated = n < bytes.len();
+        if !oversized {
+            if n > MAX_PROGRESS_RECORD - record.len() {
+                // Drop the entire record, not just its prefix. A fragment of
+                // an oversized diagnostic must never become a progress report.
+                oversized = true;
+            } else {
+                record.extend_from_slice(&bytes[..n]);
+            }
+        }
+        if terminated || eof {
+            if !oversized && !record.is_empty() {
+                if let Some(sample) = std::str::from_utf8(&record).ok().and_then(overall) {
+                    emit(sample);
+                }
+            }
+            record.clear();
+            oversized = false;
+        }
+        if eof { return Ok(()); }
+        reader.consume(n + usize::from(terminated));
+    }
 }
 
 // A replay worker owns one fresh sample stream. "Overall" is accounting
@@ -972,9 +1013,8 @@ fn compile_inner(
             return stopped(&mut worker, &mut event, true, Err("shader progress pipe unavailable".into())).map(Observed::Terminal);
         };
         if let Err(e) = std::thread::Builder::new().name("shader-progress".into()).spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if let Some(o) = overall(&line) { let _ = tx.try_send(o); }
-            }
+            // Advisory only: a broken progress pipe cannot authorize completion.
+            let _ = read_fossilize_progress(BufReader::new(stderr), |sample| { let _ = tx.try_send(sample); });
         }) {
             return stopped(&mut worker, &mut event, true, Err(format!("shader progress reader unavailable: {e}"))).map(Observed::Terminal);
         }
@@ -1198,6 +1238,10 @@ mod tests {
     fn reads_fossilize_progress() {
         assert_eq!(overall("Fossilize INFO:    Overall 120 / 4096"), Some((120, 4096)));
         assert_eq!(overall("Fossilize INFO:    Compile graphics 186 / 207, skipped 21"), None);
+        assert_eq!(overall("Fossilize INFO:    Overall 120 / 4096 (2.9%)"), Some((120, 4096)));
+        assert_eq!(overall("Overall 120 / -4096 (2.9%)"), None);
+        assert_eq!(overall("Overall 120 / ? (4096)"), None);
+        assert_eq!(overall("Overall 1 / 4294967296 (0%)"), None);
     }
 
     #[test]
@@ -1217,6 +1261,49 @@ mod tests {
         assert_eq!(first.observe(12, 20), Some((12, 20)));
         assert_eq!(first.observe(u32::MAX - 1, u32::MAX), Some((0, 0)));
         assert_eq!(other.observe(2, 4), Some((2, 4)));
+
+        let mut state = ReplayProgress::default();
+        let mut visible = Vec::new();
+        let stream = b"NotOverall 1 / 8\rOverall 1 / 0 (0%)\rOverall 9 / 8 (112%)\r\
+                       Overall 4 / 8 (50%)\rOverall 3 / 8 (37%)\rOverall 8 / 8 (100%)\n";
+        read_fossilize_progress(&stream[..], |(done, total)| {
+            visible.extend(state.observe(done, total));
+        }).unwrap();
+        assert_eq!(visible, [(4, 8), (0, 0)]);
+    }
+
+    #[test]
+    fn w53_shader_progress_stream_emits_cr_before_next_read_and_accepts_suffix() {
+        use std::cell::Cell;
+        use std::io::Read;
+        struct Tail<'a>(&'a Cell<bool>, &'a [u8]);
+        impl Read for Tail<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                assert!(self.0.get(), "CR report must be visible while the helper is still live");
+                self.1.read(dst)
+            }
+        }
+        let seen = Cell::new(false);
+        let first = &b"Overall 120 / 4096 (2.9%)\r"[..];
+        let tail = Tail(&seen, b"\nOverall 122 / 4096\rOverall 123 / 4096\nOverall 124 / 4096");
+        let mut values = Vec::new();
+        read_fossilize_progress(BufReader::with_capacity(3, first.chain(tail)), |sample| {
+            seen.set(true);
+            values.push(sample);
+        }).unwrap();
+        assert_eq!(values, [(120, 4096), (122, 4096), (123, 4096), (124, 4096)]);
+    }
+
+    #[test]
+    fn w53_shader_progress_skips_whole_oversized_or_invalid_record_and_recovers() {
+        let mut data = b"Overall 1 / 8".to_vec();
+        data.resize(MAX_PROGRESS_RECORD, b' '); // the exact limit is valid
+        data.extend_from_slice(b"\nOverall 2 / 8 ");
+        data.extend(std::iter::repeat(b' ').take(MAX_PROGRESS_RECORD));
+        data.extend_from_slice(b"Overall 3 / 8\rOverall 4 / 8 \xff\r\nOverall 5 / 8");
+        let mut values = Vec::new();
+        read_fossilize_progress(BufReader::with_capacity(17, data.as_slice()), |s| values.push(s)).unwrap();
+        assert_eq!(values, [(1, 8), (5, 8)]);
     }
 
     #[test]
