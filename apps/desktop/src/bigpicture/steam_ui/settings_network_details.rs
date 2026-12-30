@@ -156,6 +156,13 @@ fn ipv4(value: &str, allow_prefix: bool) -> Option<&str> {
     (!ip.is_unspecified()).then_some(value)
 }
 
+fn wifi_ipv4(value: &str, allow_prefix: bool) -> Option<&str> {
+    let value = known_text(value)?;
+    if !allow_prefix && value.contains('/') { return None; }
+    super::super::system::net_diag::ipv4_host_rank(value)?;
+    Some(value)
+}
+
 fn readout(key: &'static str, label: impl Into<Cow<'static, str>>, value: Option<&str>) -> Readout {
     Readout {
         key,
@@ -281,6 +288,37 @@ fn current_connected_status(label:&str,ssid:Option<&str>,receipt:bool)->bool{
     })
 }
 
+// A scoped network label is not independent authority. Preserve its
+// reachability vocabulary, but not stale positive evidence or a claim of
+// Internet connectivity without an admitted same-group usable address.
+fn connected_reachability<'a>(
+    input: &CachedNetwork<'_>, label: &'a str, ipv6: Option<CachedIpv6<'_>>,
+) -> Cow<'a, str> {
+    if input.link != Link::Connected || input.cache_unsettled
+        || input.status_label.and_then(split_reachability_status).is_none() {
+        return Cow::Borrowed(label);
+    }
+    let (base, reported) = split_reachability_status(label).unwrap_or((label, t!("Unknown")));
+    let routes = current_routes(input);
+    let v4 = routes.and_then(|r| wifi_ipv4(r.ipv4, true))
+        .and_then(super::super::system::net_diag::ipv4_host_rank);
+    let v6 = routes.and(ipv6).and_then(|sample| {
+        let (ip, _) = sample.address?;
+        ipv6_cidr(sample.address, sample.device)?;
+        Some(if ip.segments()[0] & 0xe000 == 0x2000 { 2 }
+            else if ip.is_unicast_link_local() { 0 } else { 1 })
+    });
+    let full = reported == t!("Connected");
+    let local = reported == t!("Captive portal") || reported == t!("Limited Internet access");
+    let reach = if routes.is_none() || (full && v4 != Some(1) && v6 != Some(2))
+        || (local && v4.is_none() && v6.is_none()) { t!("Unknown") } else { reported };
+    if split_reachability_status(label).is_some() && reach == reported {
+        Cow::Borrowed(label)
+    } else {
+        Cow::Owned(format!("{base} · {} · {}: {reach}", t!("Wi-Fi"), t!("Internet")))
+    }
+}
+
 fn project_ipv6(input: &CachedNetwork<'_>, sample: CachedIpv6<'_>) -> [Readout; 2] {
     let admitted = current_routes(input).is_some();
     let address = admitted.then(|| ipv6_cidr(sample.address, sample.device)).flatten();
@@ -294,7 +332,14 @@ fn project_ipv6(input: &CachedNetwork<'_>, sample: CachedIpv6<'_>) -> [Readout; 
 #[cfg(test)]
 fn project(input: &CachedNetwork<'_>) -> [Readout; 6] { project_with_device(input, None) }
 
+#[cfg(test)]
 fn project_with_device(input: &CachedNetwork<'_>, device: Option<&str>) -> [Readout; 6] {
+    project_with_family(input, device, None)
+}
+
+fn project_with_family(
+    input: &CachedNetwork<'_>, device: Option<&str>, ipv6: Option<CachedIpv6<'_>>,
+) -> [Readout; 6] {
     let status = match input.link {
         Link::Connected => t!("Connected"),
         #[cfg(test)]
@@ -335,12 +380,13 @@ fn project_with_device(input: &CachedNetwork<'_>, device: Option<&str>) -> [Read
             &&[t!("Disconnected"),t!("Connecting…"),t!("Off"),t!("Adapter unavailable"),
                 t!("Unknown"),t!("Wi-Fi operation pending")].contains(value)).unwrap_or(status)
     };
+    let label = connected_reachability(input, label, ipv6);
     let dns = routes.and_then(|routes| wifi_dns_text(routes.dns, device));
     [
-        readout("status", t!("Wi-Fi status"), Some(label)),
+        readout("status", t!("Wi-Fi status"), Some(label.as_ref())),
         readout("ssid", "SSID", ssid),
-        route_readout(t!("Wi-Fi"), "ipv4", "IPv4", routes.and_then(|r| ipv4(r.ipv4, true))),
-        route_readout(t!("Wi-Fi"), "gw", "GW", routes.and_then(|r| ipv4(r.gateway, false))),
+        route_readout(t!("Wi-Fi"), "ipv4", "IPv4", routes.and_then(|r| wifi_ipv4(r.ipv4, true))),
+        route_readout(t!("Wi-Fi"), "gw", "GW", routes.and_then(|r| wifi_ipv4(r.gateway, false))),
         route_readout(t!("Wi-Fi"), "dns", "DNS", dns.as_deref()),
         readout(
             "clock",
@@ -794,7 +840,7 @@ pub(super) fn draw_with_default_route_interfaces(
     let action = back.then_some(DetailsAction::Back);
     let mut y = first.bottom();
     let mut focused_readout = None;
-    let [status, ssid, ipv4, gateway, dns, clock] = project_with_device(snapshot, ipv6.and_then(|sample| sample.device));
+    let [status, ssid, ipv4, gateway, dns, clock] = project_with_family(snapshot, ipv6.and_then(|sample| sample.device), ipv6);
     let extended = ipv6.map(|sample| project_ipv6(snapshot, sample));
     for readout in [status, ssid, ipv4, gateway].into_iter()
         .chain(extended.into_iter().flatten())
@@ -1131,7 +1177,8 @@ mod tests {
         assert_eq!(project_with_device(&wifi, None)[4].value, "2001:db8::53");
         assert!(project_ipv6(&wifi, CachedIpv6 { device: None, ..v6 }).iter().all(|r| r.value == t!("Unknown")));
         wifi.address_receipt_current = false;
-        assert_eq!(project_with_device(&wifi, Some("wlan-fixture"))[0].value, t!("Connected"));
+        assert_eq!(project_with_device(&wifi, Some("wlan-fixture"))[0].value,
+            format!("{} · {} · {}: {}", t!("Connected"), t!("Wi-Fi"), t!("Internet"), t!("Unknown")));
         assert_eq!(project_with_device(&wifi, Some("wlan-fixture"))[4].value, t!("Unknown"));
         assert!(project_ipv6(&wifi, v6).iter().all(|r| r.value == t!("Unknown")));
         wifi.address_receipt_current = true;
@@ -1139,6 +1186,40 @@ mod tests {
         assert!(project_ipv6(&wifi, v6).iter().all(|r| r.value == t!("Unknown")));
         wifi.cache_unsettled = true;
         assert_eq!(project_with_device(&wifi, Some("wlan-fixture"))[0].value, t!("Unknown"));
+    }
+
+    #[test]
+    fn w52_wifi_readout_preserves_connected_link_and_independent_family_recovery() {
+        let mut wifi = fixture(&[]);
+        let status = |reach: &str| format!("{} · {} · {}: {reach}", t!("Connected"), t!("Wi-Fi"), t!("Internet"));
+        let reported_full = status(t!("Connected"));
+        let reported_limited = status(t!("Limited Internet access"));
+        let reported_none = status(t!("No Internet access"));
+        let unknown = status(t!("Unknown"));
+        wifi.status_label = Some(&reported_full);
+        for invalid in ["", "0.0.0.0/24", "127.0.0.1/8", "224.0.0.1/24", "192.0.2.255/24"] {
+            wifi.addresses.as_mut().unwrap().ipv4 = invalid;
+            let fields = project(&wifi);
+            assert_eq!(fields[0].value, unknown);
+            assert_eq!(fields[2].value, t!("Unknown"));
+        }
+        wifi.status_label = Some(&reported_none);
+        assert_eq!(project(&wifi)[0].value, reported_none);
+        wifi.status_label = Some(&reported_limited);
+        wifi.addresses.as_mut().unwrap().ipv4 = "169.254.10.2/16";
+        assert_eq!(project(&wifi)[0].value, reported_limited);
+        wifi.status_label = Some(&reported_full);
+        assert_eq!(project(&wifi)[0].value, unknown);
+        wifi.addresses.as_mut().unwrap().ipv4 = "";
+        let v6 = CachedIpv6 { address: Some(("2001:db8::17".parse().unwrap(),64)),
+            gateway: None, device: Some("wlan-fixture") };
+        assert_eq!(project_with_family(&wifi, v6.device, Some(v6))[0].value, reported_full);
+        wifi.address_receipt_current = false;
+        assert_eq!(project_with_family(&wifi, v6.device, Some(v6))[0].value, unknown);
+        assert_eq!(project_ipv6(&wifi, v6)[0].value, t!("Unknown"));
+        wifi.address_receipt_current = true;
+        wifi.addresses.as_mut().unwrap().ipv4 = "192.0.2.27/24";
+        assert_eq!(project(&wifi)[0].value, reported_full);
     }
 
     #[test]
