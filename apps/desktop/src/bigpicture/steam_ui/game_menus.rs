@@ -5973,7 +5973,7 @@ fn w53_background_download_question_survives_narrow_and_wide_readouts() {
                     focus.current = Some(row);
                     let frame = |focus: &mut Focus, press, events| {
                         let mut result = (false, 0.0);
-                        let out = ctx.run_ui(egui::RawInput {
+                        let mut out = ctx.run_ui(egui::RawInput {
                             screen_rect: Some(screen), events, ..Default::default()
                         }, |ui| {
                             focus.begin(ui, None, press);
@@ -5982,6 +5982,7 @@ fn w53_background_download_question_survives_narrow_and_wide_readouts() {
                                 value, source, blocked, WideBody { top: 20.0, unit: scale },
                             );
                         });
+                        crate::test_textures::finish_frame(&ctx, &mut out);
                         (out, result)
                     };
                     let (out, (activated, bottom)) = frame(&mut focus, false, vec![]);
@@ -6004,7 +6005,6 @@ fn w53_background_download_question_survives_narrow_and_wide_readouts() {
                         assert!(value_rect.bottom() <= text_rect(subtitle).top() + 0.5);
                     }
                     let hit = ctx.read_response(row).map(|r| r.interact_rect);
-                    out.drop_without_applying_deltas();
 
                     if locked {
                         assert!(hit.is_none(), "locked readout registered a pointer action");
@@ -17358,13 +17358,14 @@ mod tests {
             }));
             let mut bottom = row.bottom();
             let mut shown = String::new();
-            let output = ctx.run_ui(egui::RawInput {
+            let mut output = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), ..Default::default()
             }, |ui| {
                 let error = display_apply_notice(ui.ctx(), key, &old_value).expect("current failure");
                 shown = format!("Current saved value: 1280x720\n{error}");
                 bottom = general_fold::resolution_note(ui, screen, row, Some(&shown), None, scale);
             });
+            crate::test_textures::finish_frame(&ctx, &mut output);
             assert!(bottom > row.bottom() + 30.0 * scale);
             assert!(output.shapes.iter().any(|shape| match &shape.shape {
                 egui::Shape::Text(ink) if ink.galley.job.text == shown =>
@@ -17402,7 +17403,7 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }], ..Default::default()
         };
-        ctx.run_ui(raw(true), |ui| {
+        let mut out = ctx.run_ui(raw(true), |ui| {
             bp.focus.begin(ui, None, false);
             let _ = general_fold::launch(ui, &mut bp.focus, row_id, row, screen, "saved value", true, 1.5);
             bp.manage.launch = Some(manage::LaunchEdit::new(42, 7, "saved value".into()));
@@ -17411,9 +17412,10 @@ mod tests {
             ui.ctx().data_mut(|d| d.insert_temp(key, ticket));
             // Save rejection leaves the live edit intact and does not escape to the parent.
             assert_eq!(properties_launch_return_opener(&bp, ui.ctx(), Some(scope), 3), None);
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
         bp.manage.launch = None;
-        ctx.run_ui(raw(false), |ui| {
+        let mut out = ctx.run_ui(raw(false), |ui| {
             bp.focus.begin(ui, Some(Dir::Down), true);
             let target = properties_launch_return_opener(&bp, ui.ctx(), Some(scope), 3);
             assert_eq!(target, Some(row_id));
@@ -17423,7 +17425,8 @@ mod tests {
             assert_eq!(bp.focus.last_dir, None);
             bp.focus.end(&[GamePropertiesTab::General.id()], GamePropertiesTab::General.id());
             assert_eq!(bp.focus.current, Some(row_id));
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert_eq!(properties_launch_return_opener(&bp, &ctx, Some(scope), 4), None);
     }
 
