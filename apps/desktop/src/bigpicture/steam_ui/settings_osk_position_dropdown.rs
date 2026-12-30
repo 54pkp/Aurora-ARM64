@@ -91,6 +91,7 @@ impl PickerValue for OskPositionMode {
 }
 
 impl PickerValue for OskThemePreset {
+    const CHECK_KEYBOARD_VISIT: bool = true;
     const OPTIONS: &'static [Self] = &Self::ALL;
     const CHECK_LEAF_FOCUS: bool = true;
     fn title() -> &'static str {

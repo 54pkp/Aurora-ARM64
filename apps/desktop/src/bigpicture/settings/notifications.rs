@@ -367,17 +367,26 @@ pub(super) fn publish_osk_prefs(ctx: &egui::Context, prefs: &OskPreferences) {
 }
 
 pub(super) fn set_osk_theme(
-    settings: &mut SettingsState, ctx: &egui::Context, target: OskThemePreset,
-    save: impl FnOnce(&OskPreferences),
-) {
-    // Preserve the old Theme choice transaction; tests replace only the save callback.
-    settings.osk_prefs.theme = target;
-    settings.osk_prefs.sanitize();
-    save(&settings.osk_prefs);
+    settings: &mut SettingsState, ctx: &egui::Context, reviewed: OskThemePreset, target: OskThemePreset,
+    save: impl FnOnce(&OskPreferences, &OskPreferences) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let before = &settings.osk_prefs;
+    if before.theme != reviewed || reviewed == target { return Ok(()); }
+    let mut next = before.clone();
+    next.theme = target;
+    save(before, &next)?;
+    settings.osk_prefs = next;
     publish_osk_prefs(ctx, &settings.osk_prefs);
+    Ok(())
 }
 
-pub(super) fn osk_theme_row(prefs: &OskPreferences, lang: i18n::Lang) -> Row {
+pub(super) fn osk_theme_save_warning(error: std::io::Error) -> Action {
+    tracing::warn!(kind = ?error.kind(), "could not confirm on-screen keyboard theme save");
+    Action::Toast(t!("Keyboard setting save could not be confirmed.").into())
+}
+
+pub(super) fn osk_theme_row(prefs: &OskPreferences, lang: i18n::Lang, visit: osk_position_dropdown::KeyboardPrefsVisit) -> Row {
+    let reviewed = prefs.theme;
     let theme_idx = OskThemePreset::ALL.iter().position(|&p| p == prefs.theme).unwrap_or(0);
     choice(
         osk_position_dropdown::THEME_ROW_KEY,
@@ -386,11 +395,17 @@ pub(super) fn osk_theme_row(prefs: &OskPreferences, lang: i18n::Lang) -> Row {
         prefs.theme.display_name(lang).to_string(),
         theme_idx == 0,
         theme_idx + 1 >= OskThemePreset::ALL.len(),
-        step_act(|bp, f, ctx, delta| {
-            let target = step_osk_theme(bp.settings.osk_prefs.theme, delta);
-            set_osk_theme(&mut bp.settings, ctx, target, |prefs| {
-                persist_osk_prefs_or_toast(prefs, |a| f.actions.push(a));
-            });
+        step_act(move |bp, f, ctx, delta| {
+            if delta == 0 || !keyboard_settings_root(bp) || !bp.settings.osk_prefs_loaded
+                || settings_dropdown_open(bp) || !crate::bigpicture::handoff::focused(ctx)
+                || ctx.will_discard() || ctx.current_pass_index() != 0 || ctx.viewport_id() != egui::ViewportId::ROOT
+                || osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx) != visit
+                || f.app.demo || f.app.exiting
+            { return; }
+            let target = step_osk_theme(reviewed, delta);
+            if let Err(error) = set_osk_theme(&mut bp.settings, ctx, reviewed, target, OskPreferences::save_theme_confirmed) {
+                f.actions.push(osk_theme_save_warning(error));
+            }
         }),
     )
 }
@@ -2967,7 +2982,7 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
     let visit = osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx);
     visit.publish(ctx);
 
-    let mut out = vec![osk_theme_row(&prefs, lang)];
+    let mut out = vec![osk_theme_row(&prefs, lang, visit)];
     if bp.is_steam_skin() && !bp.in_game() {
         append_theme_points_rows(&mut out, ThemePointsKind::Keyboard, bp, f, ctx);
     }
