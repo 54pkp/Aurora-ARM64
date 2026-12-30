@@ -64,6 +64,7 @@ pub mod discovery;
 pub mod store_recs;
 pub mod rich_presence;
 pub mod wishlist;
+pub mod wishlist_categories;
 pub mod collections;
 pub mod regions;
 pub mod a2s;
@@ -139,6 +140,12 @@ impl State {
     }
 }
 pub use session::beta_access::{AppBetaReceipt, AppBetaRequest, AppBetaResult};
+#[doc(hidden)]
+pub use wishlist_categories::WishlistCategoryRequest;
+pub use wishlist_categories::{
+    WishlistCategory, WishlistCategoryEdit, WishlistCategoryError, WishlistCategoryReadout,
+    WishlistCategoryResult, WishlistCategorySnapshot, WishlistCategoryWatch,
+};
 #[doc(hidden)]
 pub use session::notifications::NotificationPreferencesRequest;
 pub use session::notifications::{
@@ -1488,6 +1495,8 @@ pub enum Command {
     #[doc(hidden)]
     NotificationPreferences(NotificationPreferencesRequest),
     #[doc(hidden)]
+    WishlistCategoryNotifications(WishlistCategoryRequest),
+    #[doc(hidden)]
     PrivateApps(PrivateAppRequest),
     #[doc(hidden)]
     ReadChatPolicy(chat_policy::ChatPolicyRequest),
@@ -1984,6 +1993,7 @@ impl std::fmt::Debug for Command {
             Command::LoadCardSet { steam_id, app_id, foil } => f.debug_struct("LoadCardSet").field("steam_id", steam_id).field("app_id", app_id).field("foil", foil).finish(),
             Command::LoadNotifications => f.write_str("LoadNotifications"),
             Command::NotificationPreferences(_) => f.write_str("NotificationPreferences"),
+            Command::WishlistCategoryNotifications(_) => f.write_str("WishlistCategoryNotifications(<private>)"),
             Command::PrivateApps(_) => f.write_str("PrivateApps(<redacted>)"),
             Command::ReadChatPolicy(_) => f.write_str("ReadChatPolicy(<scoped read>)"),
             Command::ReadBigPictureGroup(_) => f.write_str("ReadBigPictureGroup(<scoped read>)"),
@@ -4728,6 +4738,29 @@ impl Client {
         Some(rx)
     }
 
+    /// Explicitly read the current owner's wishlist category notification
+    /// preferences. Keep the non-Clone watch only for the active UI visit;
+    /// never pass category names to logs, reader/QA or other account surfaces.
+    pub fn try_watch_wishlist_categories(&self, state:&State)->Option<WishlistCategoryWatch> {
+        let ClientTx::Engine(tx,inbox)=&self.tx else{return None;};
+        let (request,view)=WishlistCategoryRequest::watch(state)?;
+        tx.send(session::Queued::new(Command::WishlistCategoryNotifications(request),inbox)).ok()?;
+        Some(view)
+    }
+
+    /// Explicit user gesture only. Flip one observed real ID, or disable all
+    /// currently opted-in categories. This API never touches general promotion
+    /// delivery preferences; receive actual readback, not a queued "Saved".
+    /// Keep the exact watch alive until the receipt; do not retry an ambiguous write.
+    pub fn try_set_wishlist_category_notifications(&self,state:&State,view:&WishlistCategoryWatch,
+        snapshot:&WishlistCategorySnapshot,edit:WishlistCategoryEdit)
+        ->Option<tokio::sync::oneshot::Receiver<WishlistCategoryResult>> {
+        let ClientTx::Engine(tx,inbox)=&self.tx else{return None;};
+        let (request,reply)=WishlistCategoryRequest::set(state,view,snapshot,edit)?;
+        tx.send(session::Queued::new(Command::WishlistCategoryNotifications(request),inbox)).ok()?;
+        Some(reply)
+    }
+
     /// Explicitly inspect the current personally owned game and its proved DLC.
     /// Keep the handle only while this exact properties view is open. The
     /// readback is unknown until the native actor returns a matching Get.
@@ -4860,7 +4893,7 @@ impl Client {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(&cmd, Command::ManualDownloadScoped(_)) { return; } // engine-owned manual API
         if matches!(&cmd, Command::DecideFriendRequest(_)) { return; }
-        if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_) | Command::NotificationPreferences(_) | Command::PrivateApps(_) | Command::ReadChatPolicy(_) | Command::ReadBigPictureGroup(_)) { return; } // use deliberate scoped APIs above
+        if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_) | Command::NotificationPreferences(_) | Command::WishlistCategoryNotifications(_) | Command::PrivateApps(_) | Command::ReadChatPolicy(_) | Command::ReadBigPictureGroup(_)) { return; } // use deliberate scoped APIs above
         if matches!(&cmd, Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
             | Command::LoginPassword { .. } | Command::StartOffline { .. })
             || !cfg!(all(target_os = "linux", target_arch = "aarch64")) && matches!(&cmd, Command::GoOffline)
