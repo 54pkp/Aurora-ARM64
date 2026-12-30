@@ -6881,77 +6881,8 @@ mod tests {
         assert_eq!(stale_writes, 0);
     }
 
-    /// Real headless egui texture consumer for multi-frame tests (M28LM
-    /// `crate::test_textures::FrameTextures` is not yet in this base commit).
-    /// Applies every `set` delta before inspecting textures and applies `free`
-    /// only after frame inspection; never discards deltas with `clear()`.
-    #[derive(Default)]
-    struct TestFrameTextures {
-        images: BTreeMap<egui::TextureId, egui::ColorImage>,
-    }
-
-    impl TestFrameTextures {
-        fn apply_set<I>(&mut self, set: I)
-        where
-            I: IntoIterator<Item = (egui::TextureId, Vec<egui::epaint::ImageDelta>)>,
-        {
-            for (id, deltas) in set {
-                for image_delta in deltas {
-                    let egui::ImageData::Color(patch) = image_delta.image;
-                    if let Some([x0, y0]) = image_delta.pos {
-                        let base = self.images.get_mut(&id)
-                            .expect("partial texture update must target an uploaded texture");
-                        assert!(
-                            x0 + patch.size[0] <= base.size[0]
-                                && y0 + patch.size[1] <= base.size[1],
-                            "partial texture patch must stay within allocated bounds"
-                        );
-                        for y in 0..patch.size[1] {
-                            let dst = (y0 + y) * base.size[0] + x0;
-                            let src = y * patch.size[0];
-                            base.pixels[dst..dst + patch.size[0]]
-                                .copy_from_slice(&patch.pixels[src..src + patch.size[0]]);
-                        }
-                    } else {
-                        self.images.insert(id, patch.as_ref().clone());
-                    }
-                }
-            }
-        }
-
-        fn apply_free<I>(&mut self, free: I)
-        where
-            I: IntoIterator<Item = egui::TextureId>,
-        {
-            for id in free {
-                self.images.remove(&id);
-            }
-        }
-
-        fn image(&self, id: egui::TextureId) -> Option<&egui::ColorImage> {
-            self.images.get(&id)
-        }
-
-        fn finish(&mut self, out: &mut egui::FullOutput) {
-            let set = std::mem::take(&mut out.textures_delta.set);
-            let free = std::mem::take(&mut out.textures_delta.free);
-            self.apply_set(set);
-            self.apply_free(free);
-        }
-
-        fn with_frame<R>(
-            &mut self,
-            out: &mut egui::FullOutput,
-            f: impl FnOnce(&Self, &egui::FullOutput) -> R,
-        ) -> R {
-            let set = std::mem::take(&mut out.textures_delta.set);
-            let free = std::mem::take(&mut out.textures_delta.free);
-            self.apply_set(set);
-            let result = f(self, out);
-            self.apply_free(free);
-            result
-        }
-    }
+    // Share the renderer-faithful atlas across frames of each egui context.
+    use crate::test_textures::FrameTextures;
 
     fn w53_collect_texts(shape: &egui::Shape, clip: Rect, out: &mut Vec<String>) {
         match shape {
@@ -7022,7 +6953,7 @@ mod tests {
                 for scale in [1.42_f32, 1.5_f32] {
                     for kind in [MixerTerminalKind::TimedOut, MixerTerminalKind::Unconfirmed] {
                         let ctx = w53_steam_ctx();
-                        let mut textures = TestFrameTextures::default();
+                        let mut textures = FrameTextures::default();
                         let theme = Theme::default();
                         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 960.0));
                         let pane = Rect::from_min_size(egui::pos2(360.0, 40.0), vec2(520.0, 760.0));
@@ -7151,7 +7082,7 @@ mod tests {
             crate::builtin::with_language(lang, || {
                 for scale in [1.42_f32, 1.5_f32] {
                     let ctx = w53_steam_ctx();
-                    let mut textures = TestFrameTextures::default();
+                    let mut textures = FrameTextures::default();
                     let theme = Theme::default();
                     let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 1200.0));
                     let pane = Rect::from_min_size(egui::pos2(360.0, 20.0), vec2(520.0, 1080.0));
@@ -7316,7 +7247,7 @@ mod tests {
                 assert_ne!(mixer_empty_roster_note(), super::super::t!("Unavailable"));
                 for scale in [1.42_f32, 1.5_f32] {
                     let ctx = w53_steam_ctx();
-                    let mut textures = TestFrameTextures::default();
+                    let mut textures = FrameTextures::default();
                     let theme = Theme::default();
                     let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 960.0));
                     let pane = Rect::from_min_size(egui::pos2(360.0, 40.0), vec2(520.0, 760.0));
@@ -7393,7 +7324,7 @@ mod tests {
             crate::builtin::with_language(lang, || {
                 for scale in [1.42_f32, 1.5_f32] {
                     let ctx = w53_steam_ctx();
-                    let mut textures = TestFrameTextures::default();
+                    let mut textures = FrameTextures::default();
                     let theme = Theme::default();
                     let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 900.0));
                     let pane = Rect::from_min_size(egui::pos2(380.0, 60.0), vec2(440.0, 460.0));
@@ -7569,7 +7500,7 @@ mod tests {
             crate::builtin::with_language(lang, || {
                 for scale in [1.42_f32, 1.5_f32] {
                     let ctx = w53_steam_ctx();
-                    let mut textures = TestFrameTextures::default();
+                    let mut textures = FrameTextures::default();
                     let theme = Theme::default();
                     let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 900.0));
                     let pane = Rect::from_min_size(egui::pos2(360.0, 40.0), vec2(520.0, 420.0));

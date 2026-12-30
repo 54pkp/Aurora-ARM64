@@ -3709,7 +3709,8 @@ fn w53_m29l_decky_filter_clipped_150_scale_reveals_only_and_blocks_same_frame_a_
     focus.current = Some(search_id);
     let mut search = controls::PluginSearch::fixture("Alpha");
 
-    let run_list = |ctx: &egui::Context,
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let mut run_list = |ctx: &egui::Context,
                     focus: &mut Focus,
                     search: &mut controls::PluginSearch,
                     clip: egui::Rect,
@@ -3747,7 +3748,7 @@ fn w53_m29l_decky_filter_clipped_150_scale_reveals_only_and_blocks_same_frame_a_
                 row_rect = rows.focus.focused().map(|(rect, _)| rect);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         (intent, row_rect.expect("search row must be registered"))
     };
 
@@ -3870,7 +3871,8 @@ fn w53_m29l_decky_filter_inactive_cover_revokes_focus_and_preserves_catalog_and_
     let mut catalog_search = controls::PluginSearch::fixture("Armada");
     let mut store_search = controls::PluginSearch::fixture("Vela");
 
-    let run_search = |ctx: &egui::Context,
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let mut run_search = |ctx: &egui::Context,
                       focus: &mut Focus,
                       search: &mut controls::PluginSearch,
                       id: egui::Id,
@@ -3897,7 +3899,7 @@ fn w53_m29l_decky_filter_inactive_cover_revokes_focus_and_preserves_catalog_and_
                 edited = search.show(&mut rows, id);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         edited
     };
 

@@ -18377,6 +18377,7 @@ mod w53_m29s_osk_language_anchored_tests {
 
     fn run_overlay_frame(
         ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
         state: &mut OskState,
         screen: Rect,
         scale: f32,
@@ -18401,7 +18402,7 @@ mod w53_m29s_osk_language_anchored_tests {
                 reserved = painted_keyboard_rect(ui.ctx());
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         (actions, reserved)
     }
 
@@ -18416,6 +18417,7 @@ mod w53_m29s_osk_language_anchored_tests {
         for steam in [false, true] {
             // Case 1: Single Pinyin layout -> no fake ToggleLang cap, Pinyin draft + Shift survive, same-frame edit works.
             let ctx = if steam { m5_steam_context() } else { aurora_context() };
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut state = w41_steam_fixture();
             state.allow_pinyin(true);
             state.apply_preferences(OskPreferences {
@@ -18428,8 +18430,8 @@ mod w53_m29s_osk_language_anchored_tests {
             assert_eq!(state.next_layout(), None);
             assert_eq!(state.next_layout_short_label(), None);
 
-            run_overlay_frame(&ctx, &mut state, screen, 1.0, 1.0, OskInput::default(), None);
-            run_overlay_frame(&ctx, &mut state, screen, 1.0, 1.3, OskInput::default(), None);
+            run_overlay_frame(&ctx, &mut textures, &mut state, screen, 1.0, 1.0, OskInput::default(), None);
+            run_overlay_frame(&ctx, &mut textures, &mut state, screen, 1.0, 1.3, OskInput::default(), None);
             assert!(!state.last_caps.iter().any(|&(id, _)| id == lang_id), "single Pinyin must not publish ToggleLang");
             assert!(state.last_caps.iter().any(|&(id, _)| id == space_id));
 
@@ -18442,7 +18444,7 @@ mod w53_m29s_osk_language_anchored_tests {
 
             state.focus.current = Some(key_h);
             let (actions, _) = run_overlay_frame(
-                &ctx, &mut state, screen, 1.0, 1.5,
+                &ctx, &mut textures, &mut state, screen, 1.0, 1.5,
                 OskInput { confirm: true, ..Default::default() }, None,
             );
             assert!(actions.is_empty());
@@ -18450,6 +18452,7 @@ mod w53_m29s_osk_language_anchored_tests {
 
             // Case 2: Sensitive field filters [Zh, En] down to [En] -> no fake ToggleLang, Shift + edit preserved.
             let ctx = if steam { m5_steam_context() } else { aurora_context() };
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut sensitive = w41_steam_fixture();
             sensitive.allow_pinyin(false);
             sensitive.apply_preferences(OskPreferences {
@@ -18462,8 +18465,8 @@ mod w53_m29s_osk_language_anchored_tests {
             assert_eq!(sensitive.next_layout(), None);
             assert_eq!(sensitive.next_layout_short_label(), None);
 
-            run_overlay_frame(&ctx, &mut sensitive, screen, 1.0, 1.0, OskInput::default(), None);
-            run_overlay_frame(&ctx, &mut sensitive, screen, 1.0, 1.3, OskInput::default(), None);
+            run_overlay_frame(&ctx, &mut textures, &mut sensitive, screen, 1.0, 1.0, OskInput::default(), None);
+            run_overlay_frame(&ctx, &mut textures, &mut sensitive, screen, 1.0, 1.3, OskInput::default(), None);
             assert!(!sensitive.last_caps.iter().any(|&(id, _)| id == lang_id), "sensitive single layout must not publish ToggleLang");
 
             sensitive.shift = true;
@@ -18472,7 +18475,7 @@ mod w53_m29s_osk_language_anchored_tests {
 
             sensitive.focus.current = Some(key_h);
             let (actions, _) = run_overlay_frame(
-                &ctx, &mut sensitive, screen, 1.0, 1.5,
+                &ctx, &mut textures, &mut sensitive, screen, 1.0, 1.5,
                 OskInput { confirm: true, ..Default::default() }, None,
             );
             assert_eq!(actions, vec![OverlayAction::Char('H')]);
@@ -18487,6 +18490,7 @@ mod w53_m29s_osk_language_anchored_tests {
 
         for steam in [false, true] {
             let ctx = if steam { m5_steam_context() } else { aurora_context() };
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut state = w41_steam_fixture();
             state.allow_pinyin(true);
             state.apply_preferences(OskPreferences {
@@ -18498,15 +18502,15 @@ mod w53_m29s_osk_language_anchored_tests {
             assert_eq!(state.current_language(), Zh);
             assert_eq!(state.next_layout(), Some(En));
 
-            run_overlay_frame(&ctx, &mut state, screen, 1.0, 1.0, OskInput::default(), None);
-            run_overlay_frame(&ctx, &mut state, screen, 1.0, 1.3, OskInput::default(), None);
+            run_overlay_frame(&ctx, &mut textures, &mut state, screen, 1.0, 1.0, OskInput::default(), None);
+            run_overlay_frame(&ctx, &mut textures, &mut state, screen, 1.0, 1.3, OskInput::default(), None);
             assert!(state.last_caps.iter().any(|&(id, _)| id == lang_id));
 
             preedit(&mut state, "ni");
             assert!(state.composing());
             state.focus.current = Some(lang_id);
             let (actions, _) = run_overlay_frame(
-                &ctx, &mut state, screen, 1.0, 1.5,
+                &ctx, &mut textures, &mut state, screen, 1.0, 1.5,
                 OskInput { confirm: true, ..Default::default() }, None,
             );
             assert!(actions.is_empty());
@@ -18516,7 +18520,7 @@ mod w53_m29s_osk_language_anchored_tests {
             state.shift = true;
             state.focus.current = Some(lang_id);
             let (actions, _) = run_overlay_frame(
-                &ctx, &mut state, screen, 1.0, 1.7,
+                &ctx, &mut textures, &mut state, screen, 1.0, 1.7,
                 OskInput { confirm: true, ..Default::default() }, None,
             );
             assert!(actions.is_empty());
@@ -18535,6 +18539,7 @@ mod w53_m29s_osk_language_anchored_tests {
             for position in [DockBottom, DockTop] {
                 for scale in [1.0_f32, 1.5_f32] {
                     let ctx = if steam { m5_steam_context() } else { aurora_context() };
+                    let mut textures = crate::test_textures::FrameTextures::default();
                     let mut state = w41_steam_fixture();
                     state.apply_preferences(OskPreferences {
                         position,
@@ -18544,13 +18549,13 @@ mod w53_m29s_osk_language_anchored_tests {
                     });
                     state.sync_target(Id::unique(("m29s-accent-notice", steam, position == DockTop, scale.to_bits())), "");
 
-                    run_overlay_frame(&ctx, &mut state, screen, scale, 1.0, OskInput::default(), None);
-                    let (_, panel_rect) = run_overlay_frame(&ctx, &mut state, screen, scale, 1.3, OskInput::default(), None);
+                    run_overlay_frame(&ctx, &mut textures, &mut state, screen, scale, 1.0, OskInput::default(), None);
+                    let (_, panel_rect) = run_overlay_frame(&ctx, &mut textures, &mut state, screen, scale, 1.3, OskInput::default(), None);
                     let panel_rect = panel_rect.expect("live panel must reserve keyboard rect");
                     let anchor_rect = w41_cap_rect(&state, top_row_key);
 
                     assert!(state.open_extended_popup(top_row_key, anchor_rect, 'e'));
-                    let (_, with_popup) = run_overlay_frame(&ctx, &mut state, screen, scale, 1.5, OskInput::default(), None);
+                    let (_, with_popup) = run_overlay_frame(&ctx, &mut textures, &mut state, screen, scale, 1.5, OskInput::default(), None);
                     let with_popup = with_popup.expect("panel with open accent popup must reserve keyboard rect");
 
                     if !steam {
@@ -18574,14 +18579,14 @@ mod w53_m29s_osk_language_anchored_tests {
 
                     // Clipped to panel_rect: protruding portion outside clip must not be reserved.
                     let (_, clipped) = run_overlay_frame(
-                        &ctx, &mut state, screen, scale, 1.7, OskInput::default(), Some(panel_rect),
+                        &ctx, &mut textures, &mut state, screen, scale, 1.7, OskInput::default(), Some(panel_rect),
                     );
                     let clipped = clipped.expect("clipped panel must still reserve its visible region");
                     assert!(clipped.top() >= panel_rect.top() - 0.01 && clipped.bottom() <= panel_rect.bottom() + 0.01);
 
                     // Dismiss popup: next pass leaves no stale popup reservation.
                     assert!(state.extended_popup_cancel());
-                    let (_, after_dismiss) = run_overlay_frame(&ctx, &mut state, screen, scale, 1.9, OskInput::default(), None);
+                    let (_, after_dismiss) = run_overlay_frame(&ctx, &mut textures, &mut state, screen, scale, 1.9, OskInput::default(), None);
                     assert_eq!(after_dismiss, Some(panel_rect));
                 }
             }

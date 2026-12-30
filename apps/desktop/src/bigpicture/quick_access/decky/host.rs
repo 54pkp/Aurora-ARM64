@@ -4611,11 +4611,12 @@ mod tests {
         let modal_kind=|| NativeModalKind::DeckyBackendCall{
             plugin_name:"Fixture".into(),route:"fixture/test".into(),args_preview:String::new(),
         };
-        let step_panel=|panel:&mut Panel,plugin:&Plugin,sink:&mut MemoryNavSink|->HostPrelude{
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut step_panel=|panel:&mut Panel,plugin:&Plugin,sink:&mut MemoryNavSink|->HostPrelude{
             let mut focus=Focus::default();
             let mut prelude=HostPrelude::Return(None);
             let mut once=true;
-            ctx.run_ui(egui::RawInput{screen_rect:Some(viewport),focused:true,..Default::default()},|ui|{
+            let mut out = ctx.run_ui(egui::RawInput{screen_rect:Some(viewport),focused:true,..Default::default()},|ui|{
                 if !std::mem::take(&mut once){return;}
                 let mut rows=DrawerRows{
                     ui,theme:&Theme::default(),focus:&mut focus,clip:viewport,
@@ -4625,7 +4626,8 @@ mod tests {
                 prelude=panel.prepare_host_frame_for_test(
                     &mut rows,plugin,false,false,sink,|h,sink|{let _=h.drain_queued_ui_actions(sink);},
                 );
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             prelude
         };
 
