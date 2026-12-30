@@ -538,27 +538,28 @@ impl Canvas<'_> {
         }
     }
 
-    fn side_readings(&self, cx: f32, left: bool, readings: Side, guides: Option<PadCalibration>) {
+    fn side_readings(&self, cx: f32, left: bool, readings: Side, global: Option<PadCalibration>) {
         let t = self.t;
         let (label, trigger) = if left { (t!("Left stick"), "LT") } else { (t!("Right stick"), "RT") };
-        let deadzone = guides.map(|c| sanitize_calibration_fraction(if left { c.left_deadzone } else { c.right_deadzone }));
+        let deadzone = global.map(|c| sanitize_calibration_fraction(if left { c.left_deadzone } else { c.right_deadzone }));
         let [rz, cal] = readings.trigger;
         self.label_box(self.box_at(cx - 68.0, 156., 162., 46.), Align2::LEFT_CENTER, label, t.text, 23.);
         if let Some(deadzone) = deadzone {
             self.label_box(
                 self.box_at(cx + 82.0, 156., 134., 46.),
                 Align2::RIGHT_CENTER,
-                &t!("Deadzone {pct}%", pct = (deadzone * 100.).round() as u32),
+                &format!("{}\n{}", t!("Global settings"),
+                    t!("Deadzone {pct}%", pct = (deadzone * 100.).round() as u32)),
                 t.text_dim,
-                17.,
+                15.,
             );
         }
         let radius = 99. * self.s;
         let center = self.point(cx, 292.);
         self.p.circle_filled(center, radius, t.bg);
-        if let Some(deadzone) = deadzone.filter(|v| *v > 0.0) {
-            self.p.circle_filled(center, radius * deadzone, w::mix(t.bg, t.away, 0.32));
-        }
+        // A per-backend effective profile can differ from these global
+        // defaults. LiveInput carries samples, not the thresholds applied to
+        // them. Do not paint a ring as if it were this device's readback.
         self.p.circle_stroke(center, radius, Stroke::new(1.6 * self.s, t.border));
         for unit in [vec2(1., 0.), vec2(0., 1.)] {
             self.p.line_segment(
@@ -606,26 +607,18 @@ impl Canvas<'_> {
                 t.accent,
             );
         }
-        if let Some(c) = guides {
+        if let Some(c) = global {
             let threshold = sanitize_calibration_fraction(c.trigger_threshold);
-            let line = track.left() + threshold * track.width();
-            self.p.vline(
-                line,
-                track.top() - 4. * self.s..=track.bottom() + 4. * self.s,
-                Stroke::new(2.5 * self.s, t.away),
-            );
-            self.center(
-                cx,
-                575.,
-                306.,
-                &t!("Threshold {pct}%", pct = (threshold * 100.).round() as u32),
-                t.text_dim,
-                17.,
-            );
+            self.label_box(self.box_at(cx, 575., 306., 42.), Align2::CENTER_CENTER,
+                &format!("{} · {}", t!("Global settings"),
+                    t!("Threshold {pct}%", pct = (threshold * 100.).round() as u32)),
+                t.text_dim, 15.);
         }
     }
 
     fn buttons(&self, view: &View) {
+        self.label_box(self.box_at(640., 132., 396., 25.), Align2::CENTER_CENTER,
+            &format!("{} · {}", t!("Buttons"), t!("Raw")), self.text_dim_color(), 16.);
         for (i, (label, bit)) in [("LB", 0x0100), ("L3", 0x0040), ("R3", 0x0080), ("RB", 0x0200)]
             .iter()
             .enumerate()
@@ -652,6 +645,10 @@ impl Canvas<'_> {
         }
         self.key(732., 454., 60., "…", Buttons::MISC, view);
         self.key(799., 454., 60., "TP", Buttons::TOUCH, view);
+        if let Some(change) = view.live.as_ref().and_then(face_button_change) {
+            self.label_box(self.box_at(640., 489., 396., 24.), Align2::CENTER_CENTER,
+                &format!("{}: {change}", t!("Button layout")), self.text_dim_color(), 15.);
+        }
     }
     fn motion(&self, pad: &Device, l: &LiveInput, reason: &MotionReason, c: PadCalibration) {
         let t = self.t;
@@ -703,6 +700,21 @@ impl Canvas<'_> {
             self.center(640., 543., 378., label, t.text_dim, 18.);
         }
     }
+}
+
+// Project only a difference this input report actually supplies. The raw
+// test history and physical Back/Confirm continue to use their existing mask.
+fn face_button_change(live: &LiveInput) -> Option<String> {
+    const FACE: u16 = 0xf000;
+    let raw = live.raw_buttons & FACE;
+    let mapped = live.buttons & FACE;
+    if raw == 0 || mapped == 0 || raw == mapped {
+        return None;
+    }
+    let labels = |mask: u16| [(0x1000, "A"), (0x2000, "B"), (0x4000, "X"), (0x8000, "Y")]
+        .into_iter().filter_map(|(bit, label)| (mask & bit != 0).then_some(label))
+        .collect::<Vec<_>>().join("+");
+    Some(format!("{} → {}", labels(raw), labels(mapped)))
 }
 
 fn detail_number(value: Option<f32>, digits: usize) -> String {
@@ -958,12 +970,11 @@ fn draw(
         } else {
             // The rounded button/motion snapshot cannot prove an analog zero.
             let [left, right] = view.analog.unwrap_or_default();
-            // The producer already calibrates these samples for the bound
-            // controller. The UI's global defaults are not a readback of that
-            // connection's applied profile, so don't draw them as its limits.
-            let guides = (!view.host.is_some_and(super::TestOrigin::pins_instance)).then_some(c);
-            d.side_readings(222., true, left, guides);
-            d.side_readings(1058., false, right, guides);
+            // Global defaults are optional reference text, not the applied
+            // calibration of the selected input report.
+            let global = (!view.host.is_some_and(super::TestOrigin::pins_instance)).then_some(c);
+            d.side_readings(222., true, left, global);
+            d.side_readings(1058., false, right, global);
             d.buttons(view);
             d.motion(pad, live, &view.motion_reason, c);
         }
@@ -1438,7 +1449,7 @@ mod tests {
         let initial = Device { id: "old-fixture".into(), name: "Twin".into(), backend: "SDL3",
             vendor: 1, product: 2, has_gyro: false };
         let bound = Device { id: "observed-fixture".into(), product: 3, ..initial.clone() };
-        let live = LiveInput { raw_buttons: 0x1000, ..Default::default() };
+        let live = LiveInput { raw_buttons: 0x1000, buttons: 0x2000, ..Default::default() };
         let mut tracking = super::super::details::Tracking::default();
         let now = std::time::Instant::now();
         tracking.ingest(&live, None, now, false);
@@ -1461,6 +1472,13 @@ mod tests {
             let text = |expected| out.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Text(t) if t.galley.job.text == expected));
             assert!(text("SDL3  ·  0001:0003") && !text("SDL3  ·  0001:0002"));
+            let mapping = format!("{}: A → B", t!("Button layout"));
+            assert!(text(&mapping));
+            assert!(text(&format!("{} · {}", t!("Buttons"), t!("Raw"))));
+            let close = ctx.read_response(Id::unique("close-controller-test")).unwrap().rect;
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                if t.galley.job.text == mapping && !t.galley.elided
+                    && !shape.clip_rect.intersects(close))));
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Rect(r) if r.rect == caps.0 && r.fill == steam_skin_settings::COLOR_ACCENT)));
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
@@ -1475,6 +1493,39 @@ mod tests {
                 egui::Shape::Text(t) if t.galley.job.text == "SDL3  ·  0001:0002")));
             assert!(!lost.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Rect(r) if r.rect == caps.0 && r.fill == steam_skin_settings::COLOR_ACCENT)));
+            assert!(!lost.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.job.text == mapping)));
+            let next_live = LiveInput { raw_buttons: 0x4000, buttons: 0x8000, ..Default::default() };
+            let next_device = Device { id: "next-fixture".into(), ..initial.clone() };
+            let next = View { bound: Some(std::sync::Arc::new(next_device)),
+                live: Some(next_live.clone()), ..Default::default() };
+            let mut next_tracking = super::super::details::Tracking::default();
+            let next_at = now + std::time::Duration::from_millis(600);
+            next_tracking.ingest(&next_live, None, next_at, false);
+            let next_sample = next_tracking.sample(next_at).map(|(sample, _)| sample);
+            let next_out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                draw_read_only(ui, &Theme::default(), zoom, &initial, &next,
+                    PadCalibration::default(), false, false, Section::General, next_sample, false, true);
+            });
+            let next_mapping = format!("{}: X → Y", t!("Button layout"));
+            assert!(next_out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.job.text == next_mapping)));
+            assert!(!next_out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.job.text == mapping)));
+        }
+    }
+
+    #[test]
+    fn m28e_face_remapping_shows_only_observed_changed_face_bits() {
+        for (raw, mapped, expected) in [
+            (0x1000, 0x2000, Some("A → B")),
+            (0x5200, 0xa100, Some("A+X → B+Y")),
+            (0x4200, 0x4100, None),
+            (0x1000, 0x0000, None),
+            (0x0000, 0x1000, None),
+        ] {
+            let live = LiveInput { raw_buttons: raw, buttons: mapped, ..Default::default() };
+            assert_eq!(face_button_change(&live).as_deref(), expected);
         }
     }
 
@@ -1581,12 +1632,12 @@ mod tests {
             ..Default::default()
         };
         let unbound_guides = [
-            t!("Deadzone {pct}%", pct = 41_u32),
-            t!("Deadzone {pct}%", pct = 42_u32),
-            t!("Threshold {pct}%", pct = 43_u32),
+            format!("{}\n{}", t!("Global settings"), t!("Deadzone {pct}%", pct = 41_u32)),
+            format!("{}\n{}", t!("Global settings"), t!("Deadzone {pct}%", pct = 42_u32)),
+            format!("{} · {}", t!("Global settings"), t!("Threshold {pct}%", pct = 43_u32)),
         ];
-        // Positive control: the existing non-wizard renderer still presents
-        // its global guides. The same fixtures show neither on a wizard visit.
+        // Positive control: the non-wizard renderer still presents explicit
+        // global reference values. A pinned wizard visit presents neither.
         let ctx = test_context();
         let root_view = View { host: None, ..active.clone() };
         let output = ctx.run_ui(RawInput {
@@ -1597,6 +1648,9 @@ mod tests {
         });
         assert!(unbound_guides.iter().all(|expected| output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(t) if &t.galley.job.text == expected))));
+        let unqualified = [t!("Deadzone {pct}%", pct = 41_u32), t!("Threshold {pct}%", pct = 43_u32)];
+        assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if unqualified.iter().any(|value| t.galley.job.text == *value))));
         let active_axes = format_stick_axes([0.81, -0.42]);
         let active_calibrated = format_stick_axes([0.64, -0.28]);
         let back = t!("Hold {button} to return", button = "B");
