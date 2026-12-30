@@ -2107,6 +2107,7 @@ impl BigPicture {
         self.pointer_hint = None;
         self.handoff_tap = None;
         self.osk.cancel_confirm();
+        self.osk.update_touchpads(Default::default(), false);
         self.pin_input_boundary = true;
     }
 
@@ -2129,6 +2130,8 @@ impl BigPicture {
         self.pointer_hint = None;
         self.handoff_tap = None;
         self.osk.cancel_confirm();
+        self.osk.update_touchpads(Default::default(), false);
+        observe_quick_chat_confirm_down(ctx, false);
         ctx.stop_dragging();
         ctx.request_repaint();
     }
@@ -2835,6 +2838,8 @@ impl BigPicture {
         self.pointer_hint = None;
         self.handoff_tap = None;
         self.osk.cancel_confirm();
+        self.osk.update_touchpads(Default::default(), false);
+        observe_quick_chat_confirm_down(ctx, false);
         self.wheel = 0.0;
         ctx.stop_dragging();
         // Discard the transition's own confirm/back/open edges, not text.
@@ -5410,27 +5415,12 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     let drawer_handoff = false;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if drawer_handoff || (focus_changed && !focused) {
-        bp.queued.clear();
-        bp.handoff_tap = None;
-        bp.osk.cancel_confirm();
-        bp.osk.update_touchpads(Default::default(), false);
         // A blur and regain may share one frame. Re-evaluate final focus
         // once even when the now-hidden reader has no fresh press to send.
         ctx.request_repaint();
     }
     if !focused || drawer_handoff {
-        bp.force_quit = None;
-        // A hidden launcher may not paint a frame during this focus change.
-        if let Some(menu) = &mut bp.menu {
-            if !menu.revoke_force_quit() { menu.blur(); }
-        }
-        // A footer click is deferred even on pages without a menu.
-        bp.modal_keys.clear();
-        bp.pointer_hint = None;
-        bp.queued.clear();
-        bp.support_pending = None;
-        bp.support_local_detail_back = None;
-        bp.store_handoff = None;
+        bp.clear_unfocused_root_input(ctx);
     }
     bp.chat_input_blocked = !focused;
     let target = Playback::resolve(app.state.playing, &shortcuts);
@@ -5618,7 +5608,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
             _ if show_window => continue,
             PadEvent::Touchpads(pads) => {
                 let open = if signed_in { bp.osk_open() } else { app.login.bp_osk_open };
-                bp.osk.update_touchpads(pads, focused && bp.active && open);
+                bp.osk.update_touchpads(if focused { pads } else { Default::default() }, focused && bp.active && open);
             }
             PadEvent::CancelTouchpads => bp.osk.update_touchpads(Default::default(), false),
             PadEvent::CancelOskXHold => bp.osk.set_launcher_osk_x_down(false),
@@ -5626,31 +5616,12 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 if focused && bp.active && signed_in && !app.exiting && !playing
                     && screen_saver::consume_pad_confirm_wake(ctx, down || tap.is_some())
                 {
-                    settings::quick_chat_host::observe_confirm_down(ctx, false);
+                    observe_quick_chat_confirm_down(ctx, false);
                     bp.handoff_tap = None;
                     bp.osk.cancel_confirm();
                     continue;
                 }
-                settings::quick_chat_host::observe_confirm_down(ctx,down);
-                if settings::quick_chat_host::fenced(ctx) && bp.active && !playing {
-                    bp.handoff_tap=None;
-                    bp.osk.cancel_confirm();
-                    continue;
-                }
-                if !down && let Some(menu) = &mut bp.menu
-                    && menu.release_pad(tap.map(|start| start.elapsed())) && focused && bp.active
-                {
-                    bp.queued.push(Press::A);
-                }
-                if !focused || (!down && tap.is_none()) {
-                    // A producer cancellation is not a short tap on the OSK.
-                    bp.queued.retain(|p| *p != Press::A);
-                    bp.handoff_tap = None;
-                    bp.osk.cancel_confirm();
-                } else {
-                    bp.handoff_tap = if down { None } else { tap };
-                    bp.osk.set_confirm_down(down);
-                }
+                bp.handle_confirm_down_event(ctx, focused, playing, down, tap);
             }
             PadEvent::Press(Press::Screenshot) if playing => {
                 // Preserve both source-edge and private-surface fences. On
@@ -5773,6 +5744,223 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DrawerPadRoute { Root, Press(Press), Edge(bool, Option<std::time::Instant>, std::time::Instant), Discard }
+
+pub(in crate::bigpicture) fn observe_quick_chat_confirm_down(ctx: &egui::Context, down: bool) {
+    settings::quick_chat_host::observe_confirm_down(ctx, down);
+    #[cfg(test)]
+    {
+        let key = Id::unique(("m29l-quick-chat-confirm-down", ctx.viewport_id()));
+        ctx.data_mut(|d| d.insert_temp(key, down));
+    }
+}
+
+#[cfg(test)]
+fn quick_chat_confirm_down_observed(ctx: &egui::Context) -> Option<bool> {
+    let key = Id::unique(("m29l-quick-chat-confirm-down", ctx.viewport_id()));
+    ctx.data(|d| d.get_temp::<bool>(key))
+}
+
+impl BigPicture {
+    /// Clear transient ROOT pad/OSK/quick-chat confirm and touch state when
+    /// focus leaves ROOT or hands off to a native drawer.
+    fn clear_unfocused_root_input(&mut self, ctx: &egui::Context) {
+        self.force_quit = None;
+        // A hidden launcher may not paint a frame during this focus change.
+        if let Some(menu) = &mut self.menu {
+            if !menu.revoke_force_quit() { menu.blur(); }
+        }
+        // A footer click is deferred even on pages without a menu.
+        self.modal_keys.clear();
+        self.pointer_hint = None;
+        self.queued.clear();
+        self.handoff_tap = None;
+        self.osk.cancel_confirm();
+        self.osk.update_touchpads(Default::default(), false);
+        observe_quick_chat_confirm_down(ctx, false);
+        self.support_pending = None;
+        self.support_local_detail_back = None;
+        self.store_handoff = None;
+    }
+
+    fn handle_confirm_down_event(
+        &mut self,
+        ctx: &egui::Context,
+        focused: bool,
+        playing: bool,
+        down: bool,
+        tap: Option<Instant>,
+    ) {
+        observe_quick_chat_confirm_down(ctx, focused && down);
+        if settings::quick_chat_host::fenced(ctx) && self.active && !playing {
+            self.handoff_tap = None;
+            self.osk.cancel_confirm();
+            return;
+        }
+        if !down && let Some(menu) = &mut self.menu
+            && menu.release_pad(tap.map(|start| start.elapsed())) && focused && self.active
+        {
+            self.queued.push(Press::A);
+        }
+        if !focused || (!down && tap.is_none()) {
+            // A producer cancellation is not a short tap on the OSK.
+            self.queued.retain(|p| *p != Press::A);
+            self.handoff_tap = None;
+            self.osk.cancel_confirm();
+        } else {
+            self.handoff_tap = if down { None } else { tap };
+            self.osk.set_confirm_down(down);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m29h_focus_loss_and_sleep_clear_quick_chat_confirm_fence() {
+    let ctx = egui::Context::default();
+    steam_skin_switch::publish_active_skin(&ctx, steam_skin_switch::ActiveSkin::SteamGameMode);
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+    let theme = Theme::default();
+    let finger = client::TouchpadFinger { down: true, click: true, x: 0.5, y: 0.5 };
+    let released_finger = client::TouchpadFinger { down: true, click: false, x: 0.5, y: 0.5 };
+    let letter_e = Id::unique(("bp-osk-k", 1usize, 3usize));
+    let mut bp = BigPicture { active: true, ..Default::default() };
+    bp.osk.apply_preferences(osk_prefs::OskPreferences {
+        enabled_languages: vec![osk_prefs::OskInputLanguage::EnUsQwerty],
+        ..Default::default()
+    });
+    bp.osk.allow_pinyin(false);
+    bp.osk.instant_menus = true;
+    bp.osk.nav_sounds = false;
+    bp.osk.sync_target(Id::unique("m29l-focus-cancel-osk-field"), "sample");
+
+    let mut draw_osk = |bp: &mut BigPicture, now: f64, press: Option<Press>| {
+        let mut nav = osk::OskInput::default();
+        if let Some(p) = press { nav.handle_press(p, false); }
+        let mut pending = Some(nav);
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() },
+            |ui| {
+                if let Some(nav) = pending.take() {
+                    actions = osk::draw_overlay(&mut bp.osk, ui, &theme, 1.0, screen, now, "Done", nav);
+                }
+            },
+        );
+        out.textures_delta.clear();
+        actions
+    };
+
+    // Settle initial OSK layout and verify positive control: an uncancelled hold
+    // on 'e' opens its extended-character popup once past the hold threshold.
+    assert!(draw_osk(&mut bp, 1.0, None).is_empty());
+    bp.osk.focus.current = Some(letter_e);
+    bp.handle_confirm_down_event(&ctx, true, false, true, Some(Instant::now()));
+    assert!(draw_osk(&mut bp, 1.1, Some(Press::A)).is_empty());
+    assert!(draw_osk(&mut bp, 1.7, None).is_empty());
+    assert!(bp.osk.extended_popup().is_some(), "fixture must genuinely arm OSK confirm_hold");
+    assert!(bp.osk.extended_popup_cancel());
+    bp.osk.cancel_confirm();
+    assert!(draw_osk(&mut bp, 1.8, None).is_empty());
+
+    let arm = |bp: &mut BigPicture,
+               draw_osk: &mut dyn FnMut(&mut BigPicture, f64, Option<Press>) -> Vec<osk::OverlayAction>,
+               t: f64| {
+        let now = Instant::now();
+        bp.osk.focus.current = Some(letter_e);
+        bp.handle_confirm_down_event(&ctx, true, false, true, Some(now));
+        bp.handoff_tap = Some(now);
+        bp.queued.push(Press::A);
+        let actions = draw_osk(bp, t, Some(Press::A));
+        assert!(actions.is_empty(), "held confirm arms confirm_hold rather than committing immediately");
+        bp.osk.update_touchpads([finger, Default::default()], true);
+        assert_eq!(quick_chat_confirm_down_observed(&ctx), Some(true));
+    };
+
+    let assert_cleared = |bp: &mut BigPicture,
+                          draw_osk: &mut dyn FnMut(&mut BigPicture, f64, Option<Press>) -> Vec<osk::OverlayAction>,
+                          t: f64| {
+        assert_eq!(quick_chat_confirm_down_observed(&ctx), Some(false));
+        assert!(bp.handoff_tap.is_none());
+        // Releasing touchpad contact and advancing past long-press threshold
+        // must produce zero actions and no extended popup.
+        bp.osk.update_touchpads([released_finger, Default::default()], true);
+        let actions = draw_osk(bp, t, None);
+        assert!(actions.is_empty(), "cancelled confirm/touchpad must not fire on later frame: {actions:?}");
+        assert!(bp.osk.extended_popup().is_none(), "cancelled confirm hold must not open extended popup");
+        bp.osk.update_touchpads(Default::default(), false);
+    };
+
+    // 1. Focus loss / drawer handoff clears quick-chat confirm fence & OSK hold/touch.
+    arm(&mut bp, &mut draw_osk, 2.0);
+    bp.clear_unfocused_root_input(&ctx);
+    assert!(bp.queued.is_empty());
+    assert_cleared(&mut bp, &mut draw_osk, 3.2);
+
+    // Stale pre-blur ConfirmDown(true) drained while unfocused must not re-latch confirm_down.
+    bp.handle_confirm_down_event(&ctx, false, false, true, Some(Instant::now()));
+    assert_eq!(quick_chat_confirm_down_observed(&ctx), Some(false));
+    assert!(bp.handoff_tap.is_none());
+
+    // Producer cancellation ConfirmDown(false, None) + CancelTouchpads clears
+    // quick-chat confirm fence, queued A, and OSK hold/touchpad state.
+    arm(&mut bp, &mut draw_osk, 4.0);
+    bp.handle_confirm_down_event(&ctx, true, false, false, None);
+    bp.osk.update_touchpads(Default::default(), false);
+    assert!(!bp.queued.contains(&Press::A));
+    assert_cleared(&mut bp, &mut draw_osk, 5.2);
+
+    // 2. PIN input fence (retire_pin_input + apply_pin_input_boundary) drains stale pad
+    //    events and synchronously clears quick-chat confirm_down and OSK touch/confirm.
+    arm(&mut bp, &mut draw_osk, 6.0);
+    let (tx, rx) = mpsc::channel();
+    tx.send(PadEvent::ConfirmDown(true, Some(Instant::now()), Instant::now())).unwrap();
+    tx.send(PadEvent::Connected(2)).unwrap();
+    bp.pad = Some(rx);
+    bp.retire_pin_input();
+    let mut pin_out = ctx.run_ui(
+        egui::RawInput { screen_rect: Some(screen), time: Some(6.1), ..Default::default() },
+        |ui| { bp.apply_pin_input_boundary(ui.ctx()); },
+    );
+    pin_out.textures_delta.clear();
+    assert_eq!(bp.pads, 2);
+    assert!(bp.queued.is_empty());
+    assert_cleared(&mut bp, &mut draw_osk, 7.2);
+
+    // 3. Launch menu fence clears quick-chat confirm_down and OSK touch/confirm.
+    arm(&mut bp, &mut draw_osk, 8.0);
+    let (tx, rx) = mpsc::channel();
+    tx.send(PadEvent::ConfirmDown(true, Some(Instant::now()), Instant::now())).unwrap();
+    tx.send(PadEvent::Connected(1)).unwrap();
+    bp.pad = Some(rx);
+    let mut fence_out = ctx.run_ui(
+        egui::RawInput { screen_rect: Some(screen), time: Some(8.1), ..Default::default() },
+        |ui| { bp.fence_launch_menu_input(ui.ctx()); },
+    );
+    fence_out.textures_delta.clear();
+    assert_eq!(bp.pads, 1);
+    assert!(bp.queued.is_empty());
+    assert_cleared(&mut bp, &mut draw_osk, 9.3);
+
+    // 4. QuickTest consumer boundary clears quick-chat confirm_down and OSK touch/confirm.
+    arm(&mut bp, &mut draw_osk, 10.0);
+    let mut qt_out = ctx.run_ui(
+        egui::RawInput { screen_rect: Some(screen), time: Some(10.1), ..Default::default() },
+        |ui| { input::clear_quicktest_frame_input(&mut bp, ui.ctx()); },
+    );
+    qt_out.textures_delta.clear();
+    assert!(bp.queued.is_empty());
+    assert_cleared(&mut bp, &mut draw_osk, 11.3);
+
+    // 5. Sleep / resume invalidation (invalidate_input -> discard_root_input) clears
+    //    quick-chat confirm_down and OSK touch/confirm even when the channel rotates.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        arm(&mut bp, &mut draw_osk, 12.0);
+        bp.invalidate_input(&ctx, true);
+        assert!(bp.queued.is_empty());
+        assert_cleared(&mut bp, &mut draw_osk, 13.2);
+    }
+}
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn sync_drawer_pad_focus(previous: &mut Option<u64>, owner: Option<u64>, focused: bool,
