@@ -28117,15 +28117,26 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     } else {
         None
     };
+    // Capture the same editor's committed caret/anchor before the Quick Chat
+    // button moves logical focus off the field and its selection paint retires.
+    let candidate = quick_set.as_ref().and_then(|_| bp.osk.activity_cursor(
+        Id::unique(("bp-osk-chat", target)), &bp.drafts.text));
     let first_pass = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+    let entry_focused = bp.focus.current == Some(quick_chat::button_id(target));
+    let near_entry = entry_focused || bp.focus.current == Some(chat_input_id());
+    let quick_cursor = if first_pass {
+        bp.drafts.observe_quick_entry_cursor(ui.ctx(), &f.app.state, target, candidate,
+            near_entry && quick_set.is_some(), entry_focused)
+    } else {
+        candidate
+    };
     if quick_was_open && first_pass {
         if !bp.chat_emoticon_picker || quick_set.as_ref().is_none_or(|set|
             !bp.drafts.observe_quick_chat(ui.ctx(), &f.app.state, target, set))
         {
-            bp.drafts.close_quick_chat(ui.ctx());
+            bp.drafts.cancel_quick_chat(ui.ctx(), &f.app.state, target, &mut bp.osk);
             bp.chat_emoticon_picker = false;
-            let _ = bp.focus.take_press();
-            bp.focus.redirect_direction(chat_input_id());
+            chat_emoticons::return_to_composer(bp);
             bp.osk.cancel_confirm();
         }
     }
@@ -28272,7 +28283,12 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         }
     }
     let text_painter = p.with_clip_rect(inner);
-    let selection = if steam_skin && chat_interactive && hit.focused && !bp.chat_keys
+    let retained_quick_cursor = first_pass && bp.drafts.retain_quick_chat_cursor(ui.ctx(),
+        &f.app.state, target, &mut bp.osk, steam_skin && !bp.chat_keys
+            && bp.focus.current == Some(chat_input_id()) && ui.is_visible());
+    let selection = if retained_quick_cursor {
+        bp.osk.chat_selection_range(&bp.drafts.text)
+    } else if steam_skin && chat_interactive && hit.focused && !bp.chat_keys
         && ui.is_visible()
         && bp.page() == Page::Chat(target) && super::handoff::focused(ui.ctx())
         && bp.drafts.accepts_editor_input_for(&f.app.state, target)
@@ -28282,7 +28298,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         }
         bp.osk.chat_selection_range(&bp.drafts.text)
     } else {
-        if first_pass {
+        if first_pass && !quick_was_open {
             bp.osk.clear_chat_selection_surface();
         }
         None
@@ -28360,6 +28376,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         let quick_visible = quick_rect.width() >= paint::MIN_HIT_TARGET_PX
             && quick_rect.height() >= paint::MIN_HIT_TARGET_PX && quick_rect.intersect(send_clip) == quick_rect;
         let quick_ready = chat_interactive && quick_interactive && quick_set.is_some()
+            && quick_cursor.is_some()
             && quick_visible && !bp.chat_keys && !BigPicture::chat_back_frame(ui.ctx());
         let qid = quick_chat::button_id(target);
         let qhit = if quick_ready {
@@ -28385,9 +28402,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             Hit { activated: false, focused: false, glow: 0.0, response: None }
         };
         if qhit.activated && first_pass {
-            if let Some(set) = quick_set.as_ref() {
+            if let (Some(set), Some(cursor)) = (quick_set.as_ref(), quick_cursor) {
                 if bp.drafts.begin_quick_chat(ui.ctx(), &f.app.state, target, set.clone(),
-                    bp.osk.caret, bp.osk.selected_all)
+                    cursor, bp.osk.composing())
                 {
                     bp.drafts.emoticon_search = Default::default();
                     bp.chat_emoticon_picker = true;
@@ -28568,10 +28585,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         if let Some(height) = tray_h {
             stack_bottom -= height;
         } else if first_pass {
-            bp.drafts.close_quick_chat(ui.ctx());
+            bp.drafts.cancel_quick_chat(ui.ctx(), &f.app.state, target, &mut bp.osk);
             bp.chat_emoticon_picker = false;
-            let _ = bp.focus.take_press();
-            bp.focus.redirect_direction(chat_input_id());
+            chat_emoticons::return_to_composer(bp);
             bp.osk.cancel_confirm();
         }
     } else if bp.chat_emoticon_picker && !quick_was_open {
