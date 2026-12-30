@@ -1,14 +1,25 @@
-//! Exact Player.GetCommunityPreferences#1 read-only CM request.
-//! Decode just two explicit protobuf fields. No words or content descriptors,
-//! no generic dynamic method, no writes, no retained raw body/error.
-use crate::chat_policy::{Admission, ChatFilterSetting, ChatPolicyField, ChatPolicyFailure,
-    ChatPolicyRequest, ChatPolicyStatus, ChatPolicyValues, Clock, Lane};
+//! Exact authenticated Get/SetCommunityPreferences scoped CM requests.
+//! Decode just two user-facing fields. Keep other nested wire fields opaque
+//! for one explicit edit; never load words/descriptors, log or persist payloads.
+use crate::chat_policy::{Admission, ChatFilterSetting, ChatPolicyEdit, ChatPolicyField, ChatPolicyFailure,
+    ChatPolicyRequest, ChatPolicyStatus, ChatPolicyValues, Clock, ConfirmedEdit, Lane};
 use model::SteamId;
 use net::{Connection, Packet, emsg, eresult};
 use prost::encoding::{self, WireType, DecodeContext};
 use std::time::Duration;
+use sha1::{Sha1,Digest};
 
 const READ: &str = "Player.GetCommunityPreferences#1";
+const WRITE: &str = "Player.SetCommunityPreferences#1";
+
+// Proto2 CPlayer_SetCommunityPreferences_Request tag1 is precisely this
+// length-delimited CPlayer_CommunityPreferences message. Preserve the fresh
+// nested bytes instead of reconstructing known defaults / losing unknowns.
+#[derive(Clone, PartialEq, prost::Message)]
+struct SetPreferencesWire {
+    #[prost(bytes="vec", tag="1")]
+    preferences: Vec<u8>,
+}
 const MAX_BODY: usize = 64 * 1024;
 
 fn invalid() -> ChatPolicyStatus { ChatPolicyStatus::Failed(ChatPolicyFailure::InvalidReply) }
@@ -24,7 +35,7 @@ fn take_message<'a>(rest: &mut &'a [u8], ty: WireType) -> Result<&'a [u8], ChatP
     Ok(body)
 }
 
-fn decode_preferences(mut body: &[u8]) -> Result<ChatPolicyStatus, ChatPolicyStatus> {
+fn preferences_body(mut body: &[u8]) -> Result<Option<&[u8]>, ChatPolicyStatus> {
     if body.len() > MAX_BODY { return Err(invalid()); }
     // Response tag1 preferences, tag2 descriptors intentionally skipped.
     let mut preferences = None;
@@ -37,7 +48,15 @@ fn decode_preferences(mut body: &[u8]) -> Result<ChatPolicyStatus, ChatPolicySta
             encoding::skip_field(ty, tag, &mut body, DecodeContext::default()).map_err(|_| invalid())?;
         }
     }
-    let Some(mut body) = preferences else { return Ok(ChatPolicyStatus::MissingPreferences); };
+    Ok(preferences)
+}
+
+fn decode_preferences(body: &[u8]) -> Result<ChatPolicyStatus, ChatPolicyStatus> {
+    let Some(body) = preferences_body(body)? else { return Ok(ChatPolicyStatus::MissingPreferences); };
+    decode_fields(body).map(ChatPolicyStatus::Reported)
+}
+
+fn decode_fields(mut body: &[u8]) -> Result<ChatPolicyValues, ChatPolicyStatus> {
     let mut mode = ChatPolicyField::Missing;
     let mut ignore = ChatPolicyField::Missing;
     let mut seen_mode = false;
@@ -71,7 +90,86 @@ fn decode_preferences(mut body: &[u8]) -> Result<ChatPolicyStatus, ChatPolicySta
             encoding::skip_field(ty, tag, &mut body, DecodeContext::default()).map_err(|_| invalid())?;
         }
     }
-    Ok(ChatPolicyStatus::Reported(ChatPolicyValues { text_filter_setting: mode, ignore_friends: ignore }))
+    Ok(ChatPolicyValues { text_filter_setting: mode, ignore_friends: ignore })
+}
+
+fn changed() -> ChatPolicyStatus { ChatPolicyStatus::Failed(ChatPolicyFailure::Changed) }
+fn unconfirmed() -> ChatPolicyStatus { ChatPolicyStatus::Failed(ChatPolicyFailure::Unconfirmed) }
+
+fn edit_tag(edit: ChatPolicyEdit) -> (u32,u8) {
+    match edit {
+        ChatPolicyEdit::Mode(mode) => (5,match mode {
+            ChatFilterSetting::SteamLabOptedOut => 0, ChatFilterSetting::Enabled => 1,
+            ChatFilterSetting::EnabledAllowProfanity => 2, ChatFilterSetting::Disabled => 3,
+        }),
+        ChatPolicyEdit::ExcludeFriends(value) => (6,u8::from(value)),
+    }
+}
+
+/// Validate scalar presence/ambiguity and keep exact wire spans. Unknown
+/// fields stay opaque; do not reconstruct defaults or copy descriptor tag2
+/// from the enclosing Get response. Known nonedited metadata is never edited.
+fn spans(mut body: &[u8]) -> Result<Vec<(u32,&[u8])>, ChatPolicyStatus> {
+    let mut out = Vec::new();
+    let mut known = [false;5];
+    while !body.is_empty() {
+        let prior = body;
+        let (tag, ty) = encoding::decode_key(&mut body).map_err(|_| invalid())?;
+        if (3..=7).contains(&tag) {
+            let seen = &mut known[(tag-3) as usize];
+            if *seen || ty != WireType::Varint { return Err(invalid()); }
+            *seen = true;
+            let n = encoding::decode_varint(&mut body).map_err(|_| invalid())?;
+            if n > u64::from(u32::MAX) || (matches!(tag,4|6) && n>1) { return Err(invalid()); }
+        } else {
+            encoding::skip_field(ty,tag,&mut body,DecodeContext::default()).map_err(|_| invalid())?;
+        }
+        // Only bounded fresh response bytes; no raw data retained in actor/UI.
+        out.push((tag,&prior[..prior.len()-body.len()]));
+    }
+    Ok(out)
+}
+
+// Private ephemeral equality witness, not an authentication credential.
+// Raw preference wire bytes are not retained beyond the actor GET/SET/GET.
+fn wire_witness(body:&[u8])->Option<[u8;20]> {
+    spans(body).ok()?;
+    let values=decode_fields(body).ok()?;
+    if !matches!(values.text_filter_setting,ChatPolicyField::Value(_))
+        || !matches!(values.ignore_friends,ChatPolicyField::Value(_)){return None;}
+    Some(Sha1::digest(body).into())
+}
+fn edit_message(body:&[u8], prior:ChatPolicyValues, edit:ChatPolicyEdit)
+    -> Result<Vec<u8>,ChatPolicyStatus> {
+    if decode_fields(body)? != prior || edit.desired(prior).is_none() { return Err(changed()); }
+    let (selected,value)=edit_tag(edit);
+    let mut result=Vec::with_capacity(body.len());
+    let mut found=false;
+    for (tag,raw) in spans(body)? {
+        if tag==selected {
+            if found { return Err(invalid()); }
+            found=true;
+            result.extend([(tag as u8)<<3,value]);
+        } else { result.extend_from_slice(raw); }
+    }
+    if !found { return Err(changed()); }
+    Ok(result)
+}
+
+/// A true post-Set GET must confirm the intended value and retain every
+/// untouched field. Server-managed timestamp_updated (tag3) may advance;
+/// a concurrent changeset, unfamiliar reserialization or other ambiguity
+/// requires explicit refresh, not a second Set.
+fn matches_readback(before:&[u8], after:&[u8], prior:ChatPolicyValues, edit:ChatPolicyEdit)
+    -> bool {
+    let Some(expected)=edit.desired(prior) else { return false; };
+    let (selected,_)=edit_tag(edit);
+    if decode_fields(after)!=Ok(expected) {return false;}
+    let (Ok(mut a),Ok(mut b))=(spans(before),spans(after)) else{return false;};
+    a.retain(|(tag,_)|*tag!=selected && *tag!=3);
+    b.retain(|(tag,_)|*tag!=selected && *tag!=3);
+    a.sort_unstable();b.sort_unstable();
+    a==b
 }
 
 fn live(conn: &Connection, owner: SteamId) -> bool {
@@ -102,6 +200,55 @@ fn reply_status(packet: &Packet, owner: SteamId) -> ChatPolicyStatus {
     if code != eresult::OK { return classify_code(code); }
     decode_preferences(&packet.body).unwrap_or_else(|status| status)
 }
+fn set_reply(packet:&Packet,owner:SteamId)->Result<(),ChatPolicyStatus>{
+    if packet.header.steamid.is_some_and(|id|id!=0&&id!=owner) { return Err(ChatPolicyStatus::SessionChanged); }
+    if packet.emsg!=emsg::SERVICE_METHOD_RESPONSE {return Err(unconfirmed());}
+    match packet.header.eresult {
+        Some(code) if code==eresult::OK && packet.body.is_empty()=>Ok(()),
+        Some(code) if code!=eresult::OK=>Err(classify_code(code)),
+        _=>Err(unconfirmed()),
+    }
+}
+async fn get_packet(conn:&Connection,owner:SteamId)->Result<Packet,ChatPolicyStatus>{
+    let header=proto::CMsgProtoBufHeader{target_job_name:Some(READ.into()),steamid:Some(owner),..Default::default()};
+    conn.request_with(emsg::SERVICE_METHOD_CALL_FROM_CLIENT,header,&proto::CPlayerGetCommunityPreferencesRequest::default())
+        .await.map_err(classify_transport)
+}
+async fn perform_edit(conn:&Connection,owner:SteamId,request:&ChatPolicyRequest,
+    admission:&Admission,reply:&crate::chat_policy::Tx,confirmed:&ConfirmedEdit,started:&mut bool)
+    -> Result<(ChatPolicyStatus,[u8;20]),ChatPolicyStatus> {
+    let authority=||current(request,admission,conn)&&!reply.is_closed();
+    if !authority() || !Clock::now().fresh(confirmed.observed,crate::chat_policy::READBACK_TTL) {
+        return Err(changed());
+    }
+    let before=get_packet(conn,owner).await?;
+    let ChatPolicyStatus::Reported(actual)=reply_status(&before,owner) else {
+        return Err(reply_status(&before,owner));
+    };
+    if actual!=confirmed.prior || !authority() ||
+        !Clock::now().fresh(confirmed.observed,crate::chat_policy::READBACK_TTL) {return Err(changed());}
+    let nested=preferences_body(&before.body)?.ok_or_else(changed)?;
+    let Some(observed_wire)=wire_witness(nested) else{return Err(changed());};
+    if !confirmed.admission.same_wire(observed_wire){return Err(changed());}
+    let payload=edit_message(nested,confirmed.prior,confirmed.edit)?;
+    // No CAS contract exists on the remote service. This fresh compare and
+    // original actor authority fence narrows the external-write window;
+    // never retry, never imply an atomic cross-device update.
+    if !authority() {return Err(changed());}
+    let header=proto::CMsgProtoBufHeader{target_job_name:Some(WRITE.into()),steamid:Some(owner),..Default::default()};
+    *started=true;
+    let result=conn.request_with(emsg::SERVICE_METHOD_CALL_FROM_CLIENT,header,&SetPreferencesWire{preferences:payload})
+        .await.map_err(|e|match e {net::Error::EResult(code,_)=>classify_code(code),_=>unconfirmed()})?;
+    set_reply(&result,owner)?;
+    if !authority() {return Err(unconfirmed());}
+    let after=get_packet(conn,owner).await.map_err(|_|unconfirmed())?;
+    if !authority(){return Err(unconfirmed());}
+    let status=reply_status(&after,owner);
+    let Some(new)=preferences_body(&after.body).ok().flatten() else{return Err(unconfirmed());};
+    if !matches!(status,ChatPolicyStatus::Reported(_)) ||
+        !matches_readback(nested,new,confirmed.prior,confirmed.edit){return Err(unconfirmed());}
+    Ok((status,wire_witness(new).ok_or_else(unconfirmed)?))
+}
 fn current(request: &ChatPolicyRequest, admission: &Admission, conn: &Connection) -> bool {
     request.current(Clock::now()) && admission.current() && live(conn, request.ticket.scope.owner)
 }
@@ -117,38 +264,55 @@ pub(super) fn submit(conn: Connection, lane: &Lane, request: ChatPolicyRequest,
     else if !request.current(Clock::now()) || reply.is_closed() { Some(ChatPolicyStatus::Expired) }
     else { None };
     if let Some(status) = rejection { request.finish(reply, status, None); return; }
-    let Some(permit) = lane.admit(&request.wake) else {
-        request.finish(reply, ChatPolicyStatus::Busy, None);
+    let permit = if let Some(confirmed)=request.edit.as_ref() {
+        if !Clock::now().fresh(confirmed.observed,crate::chat_policy::READBACK_TTL) {
+            request.finish(reply,changed(),None); return;
+        }
+        lane.admit_edit(&confirmed.admission,&request.wake)
+    } else {lane.admit(&request.wake)};
+    let Some(permit) = permit else {
+        request.finish(reply, if request.edit.is_some(){changed()}else{ChatPolicyStatus::Busy}, None);
         return;
     };
     tokio::spawn(async move {
-        let admission = permit.admission.clone();
+        let mut admission = permit.admission.clone();
+        let mut wire=None;
         let remaining = Clock::now().remaining(request.started, crate::chat_policy::REQUEST_TTL);
         let status = if !current(&request, &admission, &conn) || reply.is_closed() || remaining.is_none() {
             ChatPolicyStatus::Expired
         } else {
             // Include time queued before the worker starts in the finite request lifetime.
             let budget = remaining.unwrap().min(Duration::from_secs(12));
-            let result = tokio::time::timeout(budget, async {
-                // Authenticated CM only; no Connection::call fallback,
-                // never requests GetTextFilterWords or a mutation.
-                let header = proto::CMsgProtoBufHeader {
-                    target_job_name: Some(READ.into()), steamid: Some(owner), ..Default::default()
-                };
-                conn.request_with(emsg::SERVICE_METHOD_CALL_FROM_CLIENT, header,
-                    &proto::CPlayerGetCommunityPreferencesRequest::default()).await
-            }).await;
-            if !current(&request, &admission, &conn) || reply.is_closed() { ChatPolicyStatus::Expired }
-            else { match result {
-                Ok(Ok(packet)) => reply_status(&packet, owner),
-                Ok(Err(error)) => classify_transport(error),
-                Err(_) => ChatPolicyStatus::Failed(ChatPolicyFailure::Timeout),
-            }}
+            if let Some(confirmed)=request.edit.as_ref() {
+                let mut started=false;
+                let result=tokio::time::timeout(budget,perform_edit(&conn,owner,&request,&admission,&reply,confirmed,&mut started)).await;
+                match result {
+                    Ok(Ok((status,fresh_wire)))=>{wire=Some(fresh_wire);status},
+                    Ok(Err(status))=>status,
+                    Err(_) if started=>unconfirmed(),
+                    Err(_)=>ChatPolicyStatus::Failed(ChatPolicyFailure::Timeout),
+                }
+            }else{
+                let result=tokio::time::timeout(budget,get_packet(&conn,owner)).await;
+                if !current(&request,&admission,&conn)||reply.is_closed(){ChatPolicyStatus::Expired}
+                else{match result {
+                    Ok(Ok(packet))=>{
+                        let status=reply_status(&packet,owner);
+                        if matches!(status,ChatPolicyStatus::Reported(_)){
+                            wire=preferences_body(&packet.body).ok().flatten().and_then(wire_witness);
+                        }
+                        status
+                    },
+                    Ok(Err(status))=>status,
+                    Err(_)=>ChatPolicyStatus::Failed(ChatPolicyFailure::Timeout),
+                }}
+            }
         };
         // Even an invalidated result may never be adopted by the view;
         // the admission travels with it until the exact visit drops it.
         // Release flight ownership before waking the view. If another
         // observation or notification wins now, its generation fences this result.
+        admission.set_readback(request.connection,wire);
         drop(permit);
         request.finish(reply, status, Some(admission));
     });
@@ -225,4 +389,50 @@ mod tests {
         p.header.target_job_name = Some("PlayerClient.NotifyCommunityPreferencesChanged#2".into());
         assert!(!changed_hint(&p, 7));
     }
+    #[test]
+    fn w52_chat_policy_edit_preserves_every_unselected_wire_field_and_requires_fresh_readback(){
+        use prost::Message;
+        // timestamp=7, nicknames=true, mode=1, friends=false, revision=12,
+        // unknown bounded length-delimited field8. Synthetic only.
+        let before=[0x18,7,0x20,1,0x28,1,0x30,0,0x38,12,0x42,2,0xab,0xcd];
+        let prior=decode_fields(&before).unwrap();
+        let edit=ChatPolicyEdit::Mode(ChatFilterSetting::EnabledAllowProfanity);
+        let changed=edit_message(&before,prior,edit).unwrap();
+        let mut expected=before;expected[5]=2;
+        assert_eq!(changed,expected);
+        let encoded=SetPreferencesWire{preferences:changed.clone()}.encode_to_vec();
+        assert_eq!(&encoded[..2],&[0x0a,expected.len() as u8]);
+        assert_eq!(&encoded[2..],&expected);
+        assert!(matches_readback(&before,&changed,prior,edit));
+        expected[1]=9;assert!(matches_readback(&before,&expected,prior,edit),"server timestamp can advance");
+        expected[3]=0;assert!(!matches_readback(&before,&expected,prior,edit),"other client preference changed");
+        expected[3]=1;expected[9]=13;assert!(!matches_readback(&before,&expected,prior,edit),"revision changed");
+        expected[9]=12;expected[13]=0;assert!(!matches_readback(&before,&expected,prior,edit),"unknown wire changed");
+        expected[13]=0xcd;expected[5]=1;assert!(!matches_readback(&before,&expected,prior,edit),"old selected readback");
+        let exclude=edit_message(&before,prior,ChatPolicyEdit::ExcludeFriends(true)).unwrap();
+        let mut exact=before;exact[7]=1;assert_eq!(exclude,exact);
+        assert!(matches_readback(&before,&exclude,prior,ChatPolicyEdit::ExcludeFriends(true)));
+        assert_ne!(wire_witness(&before),wire_witness(&expected));
+        assert!(wire_witness(&[0x28,1,0x30,0,0x20,0,0x20,1]).is_none());
+        assert!(edit_message(&[0x28,1],prior,edit).is_err());
+        assert!(edit_message(&[0x28,1,0x30,1],prior,edit).is_err());
+        assert!(edit_message(&[0x28,1,0x30,0,0x38,1,0x38,2],prior,edit).is_err());
+        assert!(edit_message(&[0x28,1,0x30,0,0x42,5,0xab],prior,edit).is_err());
+        assert!(edit_message(&before,prior,ChatPolicyEdit::Mode(ChatFilterSetting::SteamLabOptedOut)).is_err());
+    }
+
+    #[test]
+    fn w52_chat_policy_set_ack_never_claims_new_values_or_fakes_success(){
+        let mut p=Packet{emsg:emsg::SERVICE_METHOD_RESPONSE,header:proto::CMsgProtoBufHeader{
+            steamid:Some(7),eresult:Some(eresult::OK),..Default::default()},body:vec![]};
+        assert_eq!(set_reply(&p,7),Ok(()));
+        p.body=vec![0x28,1];assert_eq!(set_reply(&p,7),Err(unconfirmed()));
+        p.body.clear();p.header.eresult=None;assert_eq!(set_reply(&p,7),Err(unconfirmed()));
+        p.header.eresult=Some(eresult::ACCESS_DENIED);assert_eq!(set_reply(&p,7),Err(ChatPolicyStatus::Restricted));
+        p.header.eresult=Some(eresult::OK);p.header.steamid=Some(8);
+        assert_eq!(set_reply(&p,7),Err(ChatPolicyStatus::SessionChanged));
+        p.header.steamid=Some(7);p.emsg=emsg::SERVICE_METHOD;
+        assert_eq!(set_reply(&p,7),Err(unconfirmed()));
+    }
+
 }

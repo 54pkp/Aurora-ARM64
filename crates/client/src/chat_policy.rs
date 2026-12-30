@@ -1,5 +1,5 @@
-//! Explicit current-session read-only chat filtering preference. No word list,
-//! moderation action, write method, raw diagnostic, or startup load.
+//! Explicit current-session chat filtering preference review. No word list,
+//! moderation action, raw diagnostic, startup load, or unreviewed write.
 use crate::{State, state::Phase};
 use model::SteamId;
 use std::{sync::{Arc, Mutex, Weak, atomic::{AtomicBool, AtomicU64, Ordering}},
@@ -39,7 +39,7 @@ pub struct ChatPolicyValues {
     pub ignore_friends: ChatPolicyField<bool>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ChatPolicyFailure { Timeout, Transport, InvalidReply, ServerRejected, RateLimited }
+pub enum ChatPolicyFailure { Timeout, Transport, InvalidReply, ServerRejected, RateLimited, Changed, Unconfirmed }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChatPolicyStatus {
     NotRequested, Pending,
@@ -50,6 +50,39 @@ pub enum ChatPolicyStatus {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Ticket { pub scope: ChatPolicyScope, pub sequence: u64 }
+
+/// Only these two independently selected fields have an editable contract.
+/// The historical Steam Labs opted-out value remains a readback, not a
+/// manufactured fourth official editing option.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChatPolicyEdit { Mode(ChatFilterSetting), ExcludeFriends(bool) }
+impl ChatPolicyEdit {
+    pub fn desired(self, prior: ChatPolicyValues) -> Option<ChatPolicyValues> {
+        let ChatPolicyField::Value(mode) = prior.text_filter_setting else { return None; };
+        let ChatPolicyField::Value(friends) = prior.ignore_friends else { return None; };
+        match self {
+            Self::Mode(new) if new != mode && new != ChatFilterSetting::SteamLabOptedOut =>
+                Some(ChatPolicyValues { text_filter_setting: ChatPolicyField::Value(new), ..prior }),
+            Self::ExcludeFriends(new) if new != friends =>
+                Some(ChatPolicyValues { ignore_friends: ChatPolicyField::Value(new), ..prior }),
+            _ => None,
+        }
+    }
+}
+
+/// An opaque review of one admitted readback; same values from another read,
+/// session, connection or visit do not carry its one-use edit authority.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct ChatPolicyReview { ticket: Ticket, connection: u64, values: ChatPolicyValues }
+impl std::fmt::Debug for ChatPolicyReview {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.write_str("ChatPolicyReview(<scoped>)")
+    }
+}
+impl ChatPolicyReview {
+    pub fn values(self) -> ChatPolicyValues { self.values }
+}
+
 
 #[derive(Clone, Copy)]
 pub(crate) struct Clock { monotonic: Instant, wall: SystemTime }
@@ -82,8 +115,15 @@ impl Default for Lane {
     }
 }
 #[derive(Clone)]
-pub(crate) struct Admission { lane: Lane, generation: u64 }
+pub(crate) struct Admission { lane: Lane, generation: u64, readback: Option<(u64,[u8;20])> }
 impl Admission {
+    pub(crate) fn set_readback(&mut self,connection:Option<u64>,wire:Option<[u8;20]>) {
+        self.readback=connection.filter(|c|*c!=0).zip(wire);
+    }
+    pub(crate) fn same_wire(&self,wire:[u8;20])->bool{
+        self.readback.is_some_and(|(_,digest)|digest==wire)
+    }
+    fn review_connection(&self)->Option<u64>{self.readback.map(|(connection,_)|connection)}
     pub(crate) fn current(&self) -> bool {
         self.generation != 0 && self.lane.0.generation.load(Ordering::Acquire) == self.generation
     }
@@ -107,6 +147,22 @@ impl Lane {
         self.notify();
         *self = Self::default();
     }
+    pub(crate) fn admit_edit(&self, prior: &Admission, wake: &Arc<Wake>) -> Option<Permit> {
+        if !Arc::ptr_eq(&self.0, &prior.lane.0) || prior.generation == 0 ||
+            self.0.active.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return None;
+        }
+        let Some(next) = prior.generation.checked_add(1) else {
+            self.0.active.store(false, Ordering::Release); return None;
+        };
+        // Atomic predecessor-to-successor admission: a changed hint, another
+        // read, lost session or replacement lane cannot authorize an old edit.
+        if self.0.generation.compare_exchange(prior.generation,next,Ordering::AcqRel,Ordering::Acquire).is_err() {
+            self.0.active.store(false, Ordering::Release); return None;
+        }
+        if let Ok(mut slot) = self.0.wake.lock() { *slot = Some(Arc::downgrade(wake)); }
+        Some(Permit { lane: self.clone(), admission: Admission { lane: self.clone(), generation: next, readback:None } })
+    }
     pub(crate) fn admit(&self, wake: &Arc<Wake>) -> Option<Permit> {
         if self.0.active.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return None;
@@ -120,7 +176,7 @@ impl Lane {
             return None;
         }
         if let Ok(mut slot) = self.0.wake.lock() { *slot = Some(Arc::downgrade(wake)); }
-        Some(Permit { lane: self.clone(), admission: Admission { lane: self.clone(), generation } })
+        Some(Permit { lane: self.clone(), admission: Admission { lane: self.clone(), generation, readback:None } })
     }
 }
 pub(crate) struct Completion {
@@ -131,19 +187,29 @@ pub(crate) struct Completion {
 }
 pub(crate) type Tx = oneshot::Sender<Completion>;
 
+#[derive(Clone)]
+pub(crate) struct ConfirmedEdit {
+    pub(crate) prior: ChatPolicyValues,
+    pub(crate) edit: ChatPolicyEdit,
+    pub(crate) admission: Admission,
+    pub(crate) observed: Clock,
+}
+
 /// Constructed solely by the explicit visit API below. Cloned commands can
 /// claim only one reply and the weak lifetime is retired on leaving the page.
 #[derive(Clone)]
 pub struct ChatPolicyRequest {
     pub(crate) ticket: Ticket,
     pub(crate) started: Clock,
+    pub(crate) connection: Option<u64>,
+    pub(crate) edit: Option<ConfirmedEdit>,
     owner: Weak<()>,
     reply: Arc<Mutex<Option<Tx>>>,
     pub(crate) wake: Arc<Wake>,
 }
 impl std::fmt::Debug for ChatPolicyRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ChatPolicyRequest(<scoped read>)")
+        f.write_str("ChatPolicyRequest(<scoped preference>)")
     }
 }
 impl ChatPolicyRequest {
@@ -162,7 +228,7 @@ impl ChatPolicyRequest {
     }
 }
 
-struct Pending { ticket: Ticket, started: Clock, _owner: Arc<()>, rx: oneshot::Receiver<Completion> }
+struct Pending { ticket: Ticket, started: Clock, is_edit:bool, _owner: Arc<()>, rx: oneshot::Receiver<Completion> }
 
 /// Own exactly one native policy page visit. Dropping it cancels admission and
 /// destroys the cached projection. Creation and polling NEVER send a request.
@@ -198,7 +264,8 @@ impl ChatPolicyVisit {
         }
         if let Some(pending) = self.pending.as_mut() {
             if !clock().fresh(pending.started, REQUEST_TTL) {
-                self.pending = None; self.last = ChatPolicyStatus::Failed(ChatPolicyFailure::Timeout);
+                let cause=if pending.is_edit {ChatPolicyFailure::Unconfirmed}else{ChatPolicyFailure::Timeout};
+                self.pending = None; self.last = ChatPolicyStatus::Failed(cause);
             } else {
                 match pending.rx.try_recv() {
                     Ok(reply) => {
@@ -209,13 +276,19 @@ impl ChatPolicyVisit {
                     }
                     Err(oneshot::error::TryRecvError::Empty) => return ChatPolicyStatus::Pending,
                     Err(oneshot::error::TryRecvError::Closed) => {
-                        self.pending = None; self.last = ChatPolicyStatus::Failed(ChatPolicyFailure::Transport);
+                        let cause=if pending.is_edit {ChatPolicyFailure::Unconfirmed}else{ChatPolicyFailure::Transport};
+                        self.pending = None; self.last = ChatPolicyStatus::Failed(cause);
                     }
                 }
             }
         }
         if let Some(reply) = self.cached.as_ref() {
             let current_ticket = reply.ticket == (Ticket { scope: self.scope, sequence: self.sequence });
+            // Lack of proof can never turn an ambiguous acknowledged write
+            // into success, nor hide its explicit refresh-required outcome.
+            if current_ticket && reply.status==ChatPolicyStatus::Failed(ChatPolicyFailure::Unconfirmed){
+                return reply.status;
+            }
             let requires_proof = matches!(reply.status, ChatPolicyStatus::Reported(_) | ChatPolicyStatus::MissingPreferences);
             let proof = reply.admission.as_ref().is_some_and(Admission::current);
             if !current_ticket || (reply.admission.is_some() && !proof)
@@ -241,6 +314,32 @@ impl ChatPolicyVisit {
                     now.remaining(reply.observed, READBACK_TTL).unwrap_or_default()
                 } else { Duration::ZERO })
     }
+    /// Keeps the published readback private to this exact native visit.
+    pub fn review(&mut self, state: &State) -> Option<ChatPolicyReview> {
+        let ChatPolicyStatus::Reported(values) = self.status(state) else { return None; };
+        if !matches!(values.text_filter_setting, ChatPolicyField::Value(_))
+            || !matches!(values.ignore_friends, ChatPolicyField::Value(_)) { return None; }
+        let reply = self.cached.as_ref()?;
+        let ticket=reply.ticket;
+        let connection=reply.admission.as_ref()?.review_connection()?;
+        if state.connection_attempt!=Some(connection) {
+            self.revoke();return None;
+        }
+        Some(ChatPolicyReview { ticket, connection, values })
+    }
+    /// Only a distinct explicit confirmation may consume the current review.
+    /// Neither creating an offer nor editing a local draft queues a mutation.
+    pub(crate) fn begin_edit(&mut self, state: &State, review: ChatPolicyReview,
+        edit: ChatPolicyEdit, wake: Arc<Wake>) -> Option<ChatPolicyRequest> {
+        if self.review(state) != Some(review) { return None; }
+        edit.desired(review.values)?;
+        let reply = self.cached.as_ref()?;
+        let confirmed = ConfirmedEdit { prior: review.values, edit,
+            admission: reply.admission.clone()?, observed: reply.observed };
+        let now = Clock::now();
+        if !confirmed.admission.current() || !now.fresh(confirmed.observed, READBACK_TTL) { return None; }
+        self.begin_request(state,wake,now,ChatPolicyStatus::Reported(review.values),Some(confirmed))
+    }
     pub(crate) fn begin(&mut self, state: &State, wake: Arc<Wake>) -> Option<ChatPolicyRequest> {
         let status = self.status(state);
         self.begin_checked(state, wake, Clock::now(), status)
@@ -251,16 +350,21 @@ impl ChatPolicyVisit {
         self.begin_checked(state, wake, now, status)
     }
     fn begin_checked(&mut self, state: &State, wake: Arc<Wake>, now: Clock, status: ChatPolicyStatus) -> Option<ChatPolicyRequest> {
+        self.begin_request(state,wake,now,status,None)
+    }
+    fn begin_request(&mut self, state: &State, wake: Arc<Wake>, now: Clock,
+        status: ChatPolicyStatus, edit: Option<ConfirmedEdit>) -> Option<ChatPolicyRequest> {
         if self.retired || self.scope.admission(state).is_err() || status == ChatPolicyStatus::Pending { return None; }
         let sequence = self.sequence.checked_add(1)?;
         self.sequence = sequence;
         let ticket = Ticket { scope: self.scope, sequence };
         let (tx, rx) = oneshot::channel();
         let owner = Arc::new(());
-        let request = ChatPolicyRequest { ticket, started: now, owner: Arc::downgrade(&owner),
+        let is_edit=edit.is_some();
+        let request = ChatPolicyRequest { ticket, started: now, connection:state.connection_attempt, edit, owner: Arc::downgrade(&owner),
             reply: Arc::new(Mutex::new(Some(tx))), wake: wake.clone() };
         self.cached = None; self.last = ChatPolicyStatus::Pending; self.wake = Some(wake);
-        self.pending = Some(Pending { ticket, started: now, _owner: owner, rx });
+        self.pending = Some(Pending { ticket, started: now, is_edit, _owner: owner, rx });
         Some(request)
     }
 }
@@ -275,6 +379,7 @@ mod tests {
         s.steam_id = scope.owner;
         s.account = "fixture".into();
         s.launch_epoch = scope.login_epoch;
+        s.connection_attempt=Some(13);
         s
     }
     fn tick(at: Clock, secs: u64) -> Clock {
@@ -383,4 +488,85 @@ mod tests {
         visit.revoke();
         assert_eq!(visit.status(&state), ChatPolicyStatus::SessionChanged);
     }
+    fn ready_review(scope:ChatPolicyScope)->(ChatPolicyVisit,State,Lane,ChatPolicyReview){
+        let mut visit=ChatPolicyVisit::new(scope).unwrap();
+        let state=state(scope);
+        let lane=Lane::default();
+        let request=visit.begin(&state,Arc::new(||{})).unwrap();
+        let permit=lane.admit(&request.wake).unwrap();
+        let mut admission=permit.admission.clone();
+        admission.set_readback(state.connection_attempt,Some([7;20]));
+        let tx=request.claim().unwrap();drop(permit);
+        request.finish(tx,observed(),Some(admission));
+        let review=visit.review(&state).unwrap();
+        (visit,state,lane,review)
+    }
+
+    #[test]
+    fn w52_chat_policy_edit_is_one_review_exact_connection_and_lane(){
+        let scope=ChatPolicyScope::new(7,9,11).unwrap();
+        let (mut visit,mut state,_lane,review)=ready_review(scope);
+        let edit=ChatPolicyEdit::ExcludeFriends(true);
+        assert!(edit.desired(review.values()).is_some());
+        assert!(ChatPolicyEdit::Mode(ChatFilterSetting::Enabled).desired(review.values()).is_none());
+        assert!(ChatPolicyEdit::Mode(ChatFilterSetting::SteamLabOptedOut).desired(review.values()).is_none());
+        state.connection_attempt=Some(14);
+        assert!(visit.review(&state).is_none());
+        assert!(visit.begin_edit(&state,review,edit,Arc::new(||{})).is_none());
+        state.connection_attempt=Some(13);
+        assert!(visit.review(&state).is_none(),"observed replacement retires rather than reviving old proof");
+        let (mut visit,state,lane,review)=ready_review(ChatPolicyScope::new(7,9,14).unwrap());
+        let request=visit.begin_edit(&state,review,edit,Arc::new(||{})).unwrap();
+        assert!(visit.begin_edit(&state,review,edit,Arc::new(||{})).is_none());
+        let confirmed=request.edit.as_ref().unwrap();
+        assert!(confirmed.admission.same_wire([7;20]));
+        assert!(!confirmed.admission.same_wire([8;20]));
+        assert!(Lane::default().admit_edit(&confirmed.admission,&request.wake).is_none());
+        let permit=lane.admit_edit(&confirmed.admission,&request.wake).unwrap();
+        assert!(!confirmed.admission.current());
+        let tx=request.claim().unwrap();
+        assert!(request.clone().claim().is_none());
+        visit.revoke();assert!(!request.current(Clock::now()));assert!(tx.is_closed());
+        drop(permit);
+        assert!(lane.admit_edit(&confirmed.admission,&request.wake).is_none());
+    }
+
+    #[test]
+    fn w52_chat_policy_edit_rejects_changed_hint_offline_and_untrusted_custom_sender(){
+        let scope=ChatPolicyScope::new(7,9,12).unwrap();
+        let (mut visit,mut state,lane,review)=ready_review(scope);
+        let edit=ChatPolicyEdit::Mode(ChatFilterSetting::EnabledAllowProfanity);
+        let request=visit.begin_edit(&state,review,edit,Arc::new(||{})).unwrap();
+        lane.changed();
+        assert!(lane.admit_edit(&request.edit.as_ref().unwrap().admission,&request.wake).is_none());
+        request.reject(ChatPolicyStatus::Failed(ChatPolicyFailure::Changed));
+        assert_eq!(visit.status(&state),ChatPolicyStatus::Failed(ChatPolicyFailure::Changed));
+        assert!(visit.review(&state).is_none());
+
+        let (mut visit,_,_,review)=ready_review(scope);
+        state.link=crate::Link::Offline;
+        assert!(visit.begin_edit(&state,review,edit,Arc::new(||{})).is_none());
+        assert_eq!(visit.status(&state),ChatPolicyStatus::Offline);
+
+        let (mut visit,state,_,review)=ready_review(scope);
+        let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel();
+        let client=crate::Client::from_sender(tx);
+        assert!(!client.try_edit_chat_policy(&state,&mut visit,review,edit,||{}));
+        assert_eq!(visit.status(&state),ChatPolicyStatus::Restricted);
+        assert!(rx.try_recv().is_err(),"custom output cannot issue any edit");
+    }
+
+    #[test]
+    fn w52_chat_policy_edit_timeout_is_unconfirmed_and_cannot_replay(){
+        let scope=ChatPolicyScope::new(7,9,13).unwrap();
+        let (mut visit,state,lane,review)=ready_review(scope);
+        let request=visit.begin_edit(&state,review,ChatPolicyEdit::ExcludeFriends(true),Arc::new(||{})).unwrap();
+        let permit=lane.admit_edit(&request.edit.as_ref().unwrap().admission,&request.wake).unwrap();
+        let tx=request.claim().unwrap();
+        assert_eq!(visit.status_at(&state,tick(request.started,15)),ChatPolicyStatus::Failed(ChatPolicyFailure::Unconfirmed));
+        assert!(!request.current(tick(request.started,15)));assert!(tx.is_closed());
+        assert!(visit.begin_edit(&state,review,ChatPolicyEdit::ExcludeFriends(true),Arc::new(||{})).is_none());
+        drop(permit);
+    }
+
 }
