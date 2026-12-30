@@ -312,8 +312,10 @@ fn worker(shared: Arc<Shared>) {
                     if !s.current(revision) { break; }
                     if Instant::now() >= deadline {
                         active.retire_restore();
-                        s.suspend_receipt(revision);
+                        // Fence per-app samples before withdrawing the old
+                        // output receipt, not in the later teardown pass.
                         mixer_route_begin(&shared);
+                        s.suspend_receipt(revision);
                         failure = Some(MonoFailure::Readback);
                         break;
                     }
@@ -328,8 +330,9 @@ fn worker(shared: Arc<Shared>) {
                 if readback == Readback::Unavailable && fresh() {
                     {
                         let Ok(mut s) = shared.state.lock() else { break };
-                        if !s.suspend_receipt(revision) { break; }
+                        if !s.current(revision) { break; }
                         mixer_route_begin(&shared);
+                        if !s.suspend_receipt(revision) { break; }
                     }
                     // A torn/unavailable sample warrants at most one read-only
                     // resample inside the original receipt's lifetime. Never
@@ -348,13 +351,18 @@ fn worker(shared: Arc<Shared>) {
                 if readback == Readback::Unavailable || observed_at >= deadline {
                     active.retire_restore();
                 }
+                // A coherent external switch/replacement is a cutover
+                // now, not just when the cleanup reaches its release probe.
+                // The independent per-app mixer may otherwise admit a
+                // sample across exactly this withdrawn route receipt.
+                mixer_route_begin(&shared);
                 failure = current().then_some(MonoFailure::Readback);
                 if let Ok(mut s) = shared.state.lock() { s.suspend_receipt(revision); }
                 break;
             }
             // Don't continue painting an enabled receipt while its owner's
             // teardown is underway, including an explicit Off generation.
-            if let Ok(mut s) = shared.state.lock() { s.retire_receipt(revision); mixer_route_begin(&shared); }
+            if let Ok(mut s) = shared.state.lock() { mixer_route_begin(&shared); s.retire_receipt(revision); }
             if !active.release() { failure = Some(MonoFailure::Cleanup); }
         }
         let Ok(mut s) = shared.state.lock() else { return };
