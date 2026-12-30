@@ -1737,8 +1737,12 @@ impl From<&DetectedController> for ProbeAddress {
 
 impl ProbeAddress {
     fn matches(&self, p: &DetectedController) -> bool {
+        self.matches_generation(p, reader_generation(&p.id))
+    }
+
+    fn matches_generation(&self, p: &DetectedController, generation: Option<u32>) -> bool {
         self.pad.matches(p) && self.pad.has_gyro == p.has_gyro && self.transport == p.connection
-            && self.generation == reader_generation(&p.id)
+            && self.generation == generation
     }
 
     fn selected<'a>(&self, pads: &'a [DetectedController]) -> Option<&'a DetectedController> {
@@ -1858,6 +1862,64 @@ fn probe_label(label: String, count: u32, interval_ms: Option<u128>) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum BackRelease {
+    Pending,
+    Observed(Instant),
+    Disconnected,
+}
+
+impl BackRelease {
+    fn is_current(self, now: Instant) -> bool {
+        match self {
+            Self::Pending => false,
+            Self::Observed(at) => now.checked_duration_since(at)
+                .is_some_and(|age| age < details::MAX_SAMPLE_AGE),
+            Self::Disconnected => true,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct ButtonExitSource {
+    address: Arc<ProbeAddress>,
+    back: u16,
+    release: BackRelease,
+}
+
+impl ButtonExitSource {
+    fn observe(&mut self, pads: &[DetectedController], now: Instant,
+               generation: &impl Fn(&str) -> Option<u32>) -> bool {
+        if self.release == BackRelease::Disconnected { return false; }
+        let mut routes = pads.iter().filter(|pad| !is_sysfs(pad.backend)
+            && pad.id.trim() == self.address.pad.id.trim());
+        let next = match (routes.next(), routes.next()) {
+            (None, _) => BackRelease::Disconnected,
+            (Some(_), Some(_)) => BackRelease::Pending,
+            (Some(pad), None) => {
+                let current = generation(&pad.id);
+                let previous = self.address.generation;
+                if !self.address.matches_generation(pad, previous)
+                    || current.zip(previous).is_some_and(|(a, b)| a != b)
+                {
+                    BackRelease::Disconnected
+                } else if current == previous && addressable(pads, pad)
+                    && pad.live.raw_buttons & self.back == 0
+                {
+                    BackRelease::Observed(now)
+                } else {
+                    // A missing identity witness or a chord is not a release.
+                    BackRelease::Pending
+                }
+            }
+        };
+        let changed = next != self.release
+            && !(matches!(next, BackRelease::Observed(_)) && self.release.is_current(now));
+        self.release = next;
+        changed
+    }
+}
+
 #[derive(Clone, Default, PartialEq)]
 struct View {
     live: Option<LiveInput>,
@@ -1895,6 +1957,8 @@ struct View {
     button_input_revision: u64,
     button_visit: u64,
     button_exit_explicit: bool,
+    button_exit_source: Option<ButtonExitSource>,
+    selected_back_held: bool,
     held: Option<(String, Instant)>,
     exit: bool,
     opening: Option<Buttons>,
@@ -2005,8 +2069,18 @@ impl View {
         self.probe_key_edge = false;
     }
 
+    // A second pad can time a long return without owning the selected
+    // controller's probe, capture, or touch controls before that threshold.
+    fn back_blocks_selected(&self) -> bool {
+        if self.button_test_root() || self.host == Some(TestOrigin::WizardGyro) {
+            self.selected_back_held
+        } else {
+            self.held.is_some()
+        }
+    }
+
     fn can_consume_probe(&self, presented: &View) -> bool {
-        !self.retired && !self.exit && self.held.is_none() && !self.motion_back
+        !self.retired && !self.exit && !self.back_blocks_selected() && !self.motion_back
             && self.has_rumble && self.live.is_some() && same_gyro_controller(presented, self)
     }
 
@@ -2138,6 +2212,18 @@ impl View {
 
     fn ingest_pads_with_generation(&mut self, chosen: &Device, pads: &[DetectedController],
         swap: bool, now: Instant, generation: impl Fn(&str) -> Option<u32>,
+    ) -> bool {
+        self.ingest_observation(chosen, pads, swap, now, generation, true)
+    }
+
+    fn retire_selected_observation(&mut self, chosen: &Device, swap: bool, now: Instant) -> bool {
+        // A rejected selected-device frame is not an empty inventory: it
+        // cannot establish that a different exit source was unplugged.
+        self.ingest_observation(chosen, &[], swap, now, reader_generation, false)
+    }
+
+    fn ingest_observation(&mut self, chosen: &Device, pads: &[DetectedController],
+        swap: bool, now: Instant, generation: impl Fn(&str) -> Option<u32>, inventory: bool,
     ) -> bool {
         if self.retired { return false; }
         let mut previous = self.clone();
@@ -2307,18 +2393,26 @@ impl View {
             }
             self.motion_reason = MotionReason::HardwareUnavailable;
         }
+        self.selected_back_held = self.live.as_ref()
+            .is_some_and(|live| live.raw_buttons & (back | 0x0400) == back);
         // Only a release on this connection authorizes its next Back hold.
         // Forget missing, ambiguous and chorded sources independently.
         let unique = |p: &DetectedController| addressable(pads, p);
         self.armed.retain(|device| {
             pads.iter().any(|p| {
-                device.matches(p) && unique(p) && p.live.raw_buttons & (back | 0x0400) != (back | 0x0400)
+                device.matches_generation(p, generation(&p.id)) && unique(p)
+                    && p.live.raw_buttons & (back | 0x0400) != (back | 0x0400)
             })
         });
         if self.live.is_some() || self.disconnected {
             for p in pads.iter().filter(|p| !self.selected_back_only || self.bound.as_ref().is_some_and(|d| d.matches(p))) {
-                if p.live.raw_buttons & back == 0 && unique(p) && !self.armed.iter().any(|d| d.matches(p)) {
-                    self.armed.push(Arc::new(ProbeAddress::from(p)));
+                let current_generation = generation(&p.id);
+                if p.live.raw_buttons & back == 0 && unique(p)
+                    && !self.armed.iter().any(|d| d.matches_generation(p, current_generation))
+                {
+                    self.armed.push(Arc::new(ProbeAddress {
+                        pad: Device::from(p), transport: p.connection, generation: current_generation,
+                    }));
                 }
             }
         }
@@ -2327,10 +2421,12 @@ impl View {
             .iter()
             // Guide + A/B is a chord, not a long press of back.
             .filter(|pad| pad.live.raw_buttons & (back | 0x0400) == back)
-            .filter(|p| self.armed.iter().any(|d| d.matches(p)))
-            .min_by_key(|pad| Some(pad.id.as_str()) != old);
+            .filter_map(|p| self.armed.iter()
+                .find(|d| d.matches_generation(p, generation(&p.id)))
+                .map(|address| (p, address.clone())))
+            .min_by_key(|(pad, _)| Some(pad.id.as_str()) != old);
         match down {
-            Some(pad) => {
+            Some((pad, address)) => {
                 if old != Some(pad.id.as_str()) {
                     self.held = Some((pad.id.clone(), now));
                 }
@@ -2339,21 +2435,30 @@ impl View {
                     .as_ref()
                     .is_some_and(|(_, at)| now.saturating_duration_since(*at) >= HOLD)
                 {
+                    if button_test && !self.exit {
+                        self.button_exit_source = Some(ButtonExitSource {
+                            address, back, release: BackRelease::Pending,
+                        });
+                    }
                     self.exit = true;
                 }
             }
             _ => self.held = None,
         }
-        // The exclusive gyro tester also accepts a long Back from another
-        // controller. A release followed by a new hold cannot inherit a
-        // previous quiet interval, even if both occur between draws.
-        if button_test && (self.held != previous.held || self.exit != previous.exit) {
+        let release_changed = inventory && self.button_exit_source.as_mut()
+            .is_some_and(|source| source.observe(pads, now, &generation));
+        // Only the selected Back or the accepted exit can fence selected
+        // controls. A press/release on that source between paints must
+        // still restart the quiet interval.
+        let selected_back_changed = self.selected_back_held != previous.selected_back_held;
+        if button_test && (selected_back_changed || self.exit != previous.exit || release_changed) {
             self.button_input_revision = self.button_input_revision.wrapping_add(1);
         }
-        if self.host == Some(TestOrigin::WizardGyro) && self.held != previous.held {
+        if self.host == Some(TestOrigin::WizardGyro) && (selected_back_changed
+            || self.exit != previous.exit || (self.exit && self.held != previous.held)) {
             self.wizard_input_revision = self.wizard_input_revision.wrapping_add(1);
         }
-        if self.held.is_some() || self.exit || self.motion_back {
+        if self.back_blocks_selected() || self.exit || self.motion_back {
             self.retire_probe();
         }
         if (self.held != previous.held || self.exit != previous.exit)
@@ -2373,6 +2478,9 @@ impl View {
         // Refresh the expiry deadline without repainting unchanged axes on
         // every input publication.
         previous.wizard_input_observed_at = self.wizard_input_observed_at;
+        if !release_changed {
+            previous.button_exit_source.clone_from(&self.button_exit_source);
+        }
         let button_input_resumed = button_test && self.button_input_remaining(now).is_some()
             && previous.button_input_remaining(now).is_none();
         previous.button_input_observed_at = self.button_input_observed_at;
@@ -2453,7 +2561,7 @@ impl Test {
             let changed = {
                 let mut view = data.lock().unwrap_or_else(|e| e.into_inner());
                 if fallback.is_some() && observed.is_none() {
-                    view.ingest_pads(&watch, &[], swap, Instant::now())
+                    view.retire_selected_observation(&watch, swap, Instant::now())
                 } else {
                     view.ingest(&watch, next, swap, Instant::now())
                 }
@@ -2545,8 +2653,8 @@ impl Test {
         }
         let fresh = latest.button_input_remaining(now).is_some();
         let lost = latest.disconnected || latest.bound.is_none() || !fresh;
-        let released = latest.button_exit_explicit || latest.disconnected
-            || !latest.exit || (fresh && latest.held.is_none());
+        let released = latest.button_exit_explicit || !latest.exit
+            || latest.button_exit_source.as_ref().is_some_and(|source| source.release.is_current(now));
         let ready = self.quiet(now, input_clear && released);
         if ready { latest.retire_calibration(); }
         (ready, lost, now)
@@ -3348,7 +3456,7 @@ fn input_test_at_with_clock(
         if fallback.is_some() { ui.ctx().request_repaint_after(Duration::from_millis(100)); }
         let mut reader = test.shared.lock().unwrap_or_else(|e| e.into_inner());
         if !fallback_current && reader.fallback == fallback {
-            reader.ingest_pads(&test.pad, &[], swap, observation_clock());
+            reader.retire_selected_observation(&test.pad, swap, observation_clock());
         }
         // A publication may arrive after the frame's action clock. Sample its
         // clock inside this acquisition and do not draw an expired generation
@@ -3361,7 +3469,7 @@ fn input_test_at_with_clock(
         if !reader.disconnected && (generation_lost || reader.detail_visit.as_ref().is_some_and(|visit| {
             !visit.matches_generation(&test.pad.id, client::ActionSetSummary::input_action_device_generation)
         })) {
-            reader.ingest_pads(&test.pad, &[], swap, observed_at);
+            reader.retire_selected_observation(&test.pad, swap, observed_at);
         }
         let edge = std::mem::take(&mut reader.probe_key_edge);
         let back = std::mem::take(&mut reader.motion_back);
@@ -3439,7 +3547,7 @@ fn input_test_at_with_clock(
         failure = Some(gyro_interruption(&view.motion_capture, observation_now, replaced));
     }
     let can_calibrate = !test.read_only && !test.leaving && !pad_back && !view.disconnected
-        && view.held.is_none() && test.gyro_scope.is_some()
+        && !view.back_blocks_selected() && test.gyro_scope.is_some()
         && view.gyro_report.is_some_and(|stamp| stamp.is_fresh_at(observation_now));
     let gyro_ui = (!test.read_only).then(||
         gyro_test_receipt(&test.gyro_calibrator, actual_bias, can_calibrate, failure));
@@ -3450,7 +3558,7 @@ fn input_test_at_with_clock(
     let endpoint = !view.disconnected && view.has_rumble && view.live.is_some()
         && view.transport.is_some() && test._subscription.is_some()
         && view.bound.as_ref().is_some_and(|p| owned_target(p).is_none_or(profile_allows_probe));
-    if !enabled || !endpoint || test.leaving || pad_back || view.held.is_some() {
+    if !enabled || !endpoint || test.leaving || pad_back || view.back_blocks_selected() {
         test.shared.lock().unwrap_or_else(|e| e.into_inner()).retire_probe();
         view.retire_probe();
     }
@@ -3470,7 +3578,7 @@ fn input_test_at_with_clock(
         ui.ctx().request_repaint_after(delay);
     }
     let pending = feedback == Some(client::pads::haptics::PulseFeedback::Requested);
-    let can_probe = !pending && probe_ready(test.read_only, test.leaving || view.held.is_some(),
+    let can_probe = !pending && probe_ready(test.read_only, test.leaving || view.back_blocks_selected(),
         endpoint, enabled, view.last_probe, observation_now);
 
     let actions = display::TestControls {
@@ -3533,7 +3641,7 @@ fn input_test_at_with_clock(
         let generation_current = reader.bound.as_ref().is_some_and(|b| reader.generation == reader_generation(&b.id));
         let current = test.gyro_scope.is_some() && reader.gyro_scope == test.gyro_scope
             && wizard_gyro_selection_current(&view,&reader)
-            && generation_current && !reader.disconnected && reader.held.is_none() && !reader.exit
+            && generation_current && !reader.disconnected && !reader.back_blocks_selected() && !reader.exit
             && report.is_some_and(|stamp| stamp.is_fresh_at(now));
         let cancel = test.leaving || pad_back || reader.motion_back || !current;
         if cancel {
@@ -3625,9 +3733,9 @@ fn input_test_at_with_clock(
             visit.restore_focus(bp, ui.ctx(), lost);
         } else if lost {
             focus_refresh(bp);
-            if view.host.is_some_and(TestOrigin::pins_instance) {
-                // Restore the current wizard's Refresh row, never a
-                // replacement's recycled visual focus or queued press.
+            if view.button_test_root() || view.host.is_some_and(TestOrigin::pins_instance) {
+                // Restore Refresh, never a replacement's recycled visual
+                // focus, old scroll position, or queued press.
                 bp.focus.take_press();
                 bp.focus.by_pointer=false;
                 bp.scroller("rows").pos=0.0;
@@ -4607,7 +4715,13 @@ mod selection_tests {
         let view = View {
             host: Some(TestOrigin::ExistingRoot), generation: Some(7),
             bound: Some(Arc::new(chosen.clone())), live: Some(LiveInput::default()),
-            button_input_observed_at: Some(now), exit: true, ..View::default()
+            button_input_observed_at: Some(now), exit: true,
+            button_exit_source: Some(ButtonExitSource {
+                address: Arc::new(ProbeAddress { pad: chosen.clone(), transport: pad.connection,
+                    generation: Some(7) }),
+                back: 0x2000, release: BackRelease::Observed(now),
+            }),
+            ..View::default()
         };
         let mut test = Test {
             pad: chosen, shared: Arc::new(Mutex::new(view)), _subscription: None,
