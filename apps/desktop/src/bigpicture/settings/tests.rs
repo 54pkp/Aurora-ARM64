@@ -5833,6 +5833,7 @@ fn w52_keyboard_preview_dpad_root_modal_return_and_touch() {
             client::Event::LoggedIn { steam_id: 17, account: "keyboard-fixture".into() },
             client::Event::LaunchEpoch { owner: 17, epoch: 3 },
             client::Event::Link(client::Link::Online)] { app.state.apply(&event); }
+        assert_eq!(crate::builtin::store::Store::native_theme_points_session(&app.state), Some((17,3,9)));
         for (scale, density) in [(1.0_f32, 1.0_f32), (1.42, 1.5)] {
             let ctx = egui::Context::default();
             ui::install_fonts(&ctx);
@@ -5888,6 +5889,9 @@ fn w52_keyboard_preview_dpad_root_modal_return_and_touch() {
             };
             neutral(&mut bp, &mut paint);
             neutral(&mut bp, &mut paint);
+            assert!(bp.settings.root_rendered && bp.settings.root_row_ids.windows(3)
+                .any(|group| group==[theme,preview,shop]),
+                "the real rendered and permitted theme/preview/shop rows must be adjacent");
             assert_eq!(paint(&mut bp, Some(Dir::Right), false, false, vec![], density), (Some(theme), false));
             neutral(&mut bp, &mut paint);
             assert_eq!(paint(&mut bp, Some(Dir::Down), false, false, vec![], density), (Some(shop), false));

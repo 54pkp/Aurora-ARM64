@@ -744,9 +744,53 @@ fn paint_button_text_with_colors(
 // Measure complete bounded plugin text before the drawer allocates its
 // focus/reveal row. A wide row keeps the native one-line label/value;
 // narrow rows move the value beneath the title instead of obscuring it.
+struct MeasuredDeckyText {
+    galley: std::sync::Arc<egui::Galley>,
+    bounds: Rect,
+}
+
+impl MeasuredDeckyText {
+    fn new(galley: std::sync::Arc<egui::Galley>) -> Self {
+        let ink = galley.mesh_bounds;
+        let bounds = if ink.is_positive() && ink.min.is_finite() && ink.max.is_finite() {
+            galley.rect.union(ink)
+        } else {
+            galley.rect
+        };
+        Self { galley, bounds }
+    }
+
+    fn size(&self) -> egui::Vec2 { self.bounds.size() }
+
+    fn wrapped(p: &egui::Painter, text: &str, font: egui::FontId, width: f32) -> Self {
+        let width = width.max(1.0);
+        let mut result = Self::new(decky_wrap(p, text, font, width));
+        // Wrapping uses advances; the actual rounded glyph ink can exceed
+        // its logical allocation. Reflow complete text within the same
+        // content cell, allowing glyph breaks, rather than clip or elide it.
+        // Retain a bounded loop for widths narrower than one glyph.
+        for _ in 0..4 {
+            let overflow = result.size().x - width;
+            if overflow <= 0.0 { break; }
+            let mut job = (*result.galley.job).clone();
+            let next_width = (job.wrap.max_width - overflow.max(1.0) - 1.0).max(1.0);
+            if job.wrap.break_anywhere && next_width >= job.wrap.max_width { break; }
+            job.wrap.break_anywhere = true;
+            job.wrap.max_width = next_width;
+            result = Self::new(p.layout_job(job));
+        }
+        result
+    }
+
+    fn paint(&self, p: &egui::Painter, pos: egui::Pos2, ink: Color32) {
+        // Anchor the union of logical bounds and real ink, not just advance.
+        p.galley(pos - self.bounds.min.to_vec2(), self.galley.clone(), ink);
+    }
+}
+
 struct MeasuredDeckyPair {
-    label: std::sync::Arc<egui::Galley>,
-    value: std::sync::Arc<egui::Galley>,
+    label: MeasuredDeckyText,
+    value: MeasuredDeckyText,
     stacked: bool,
     pad: f32,
     left: f32,
@@ -772,20 +816,21 @@ impl MeasuredDeckyPair {
         let avail = (width - left - pad).max(1.0);
         let label_font = w::font_semibold(20.5 * s);
         let value_font = w::font_medium(18.0 * s);
-        let l = p.layout_no_wrap(label.to_owned(), label_font.clone(), Color32::PLACEHOLDER);
-        let v = p.layout_no_wrap(value.to_owned(), value_font.clone(), Color32::PLACEHOLDER);
+        let l = MeasuredDeckyText::new(p.layout_no_wrap(label.to_owned(), label_font.clone(), Color32::PLACEHOLDER));
+        let v = MeasuredDeckyText::new(p.layout_no_wrap(value.to_owned(), value_font.clone(), Color32::PLACEHOLDER));
         let gap = if value.is_empty() { 0.0 } else { 12.0 * s };
         let stacked = label.contains('\n') || value.contains('\n')
             || l.size().x + v.size().x + gap > avail;
         let (label, value) = if stacked {
-            (decky_wrap(p, label, label_font, avail), decky_wrap(p, value, value_font, avail))
+            (MeasuredDeckyText::wrapped(p, label, label_font, avail),
+             MeasuredDeckyText::wrapped(p, value, value_font, avail))
         } else { (l, v) };
         let value_y = 6.0 * s + label.size().y + 4.0 * s;
         let content_h = if stacked {
-            if value.text().is_empty() { 12.0 * s + label.size().y }
+            if value.galley.text().is_empty() { 12.0 * s + label.size().y }
             else { value_y + value.size().y + 6.0 * s }
         } else { label.size().y.max(value.size().y) + 12.0 * s };
-        Self { label, value, stacked, pad, left, height: (minimum_css*s).max(content_h), value_y }
+        Self { label, value, stacked, pad, left, height: (minimum_css*s).max(content_h).ceil(), value_y }
     }
 
     fn paint(&self, p: &egui::Painter, row: Rect, icon: &str, s: f32, ink: Color32, dim: Color32) {
@@ -799,11 +844,11 @@ impl MeasuredDeckyPair {
             icon, w::font((23.0 * s).min(icon_span * 0.8)), ink);
         let x = row.left() + self.left;
         let label_y = if self.stacked { top } else { row.center().y - self.label.size().y * 0.5 };
-        p.galley(pos2(x, label_y), self.label.clone(), ink);
-        if !self.value.text().is_empty() {
+        self.label.paint(&p, pos2(x, label_y), ink);
+        if !self.value.galley.text().is_empty() {
             let (vx, vy) = if self.stacked { (x, row.top() + self.value_y) }
                 else { (row.right() - self.pad - self.value.size().x, row.center().y - self.value.size().y * 0.5) };
-            p.galley(pos2(vx, vy), self.value.clone(), dim);
+            self.value.paint(&p, pos2(vx, vy), dim);
         }
     }
 }
@@ -880,10 +925,10 @@ fn summary(
         let pair = MeasuredDeckyPair::measure(rows.ui.painter(), rows.span.span(), rows.s,
             rows.open_style, label, state, 44.);
         let x = (54.0 * rows.s).min(rows.span.span() * 0.39);
-        let detail = decky_wrap(rows.ui.painter(), text, w::font_medium(16.0 * rows.s),
+        let detail = MeasuredDeckyText::wrapped(rows.ui.painter(), text, w::font_medium(16.0 * rows.s),
             (rows.span.span() - x - 16.0 * rows.s).max(1.0));
         let detail_y = (pair.height + 6.0 * rows.s).max(49.0 * rows.s);
-        let height = (82.0 * rows.s).max(detail_y + detail.size().y + 8.0 * rows.s);
+        let height = (82.0 * rows.s).max(detail_y + detail.size().y + 8.0 * rows.s).ceil();
         (pair, x, detail, detail_y, height)
     });
     let rect = rows.next_rect(measured.as_ref().map_or(82., |(_, _, _, _, h)| *h / rows.s));
@@ -920,7 +965,7 @@ fn summary(
         top.max.y = rect.top() + pair.height;
         let p = rows.ui.painter().with_clip_rect(rect.intersect(rows.clip));
         pair.paint(&p, top, icon, rows.s, ink, dim_ink);
-        p.galley(pos2(rect.left() + x, rect.top() + detail_y), detail, dim_ink);
+        detail.paint(&p, pos2(rect.left() + x, rect.top() + detail_y), dim_ink);
     } else {
         paint_button_text_with_colors(rows, top, icon, label, state, ink, dim_ink);
         paint::line(
@@ -2027,45 +2072,87 @@ mod tests {
                                     (1.5, 240.0), (1.5, 240.0 * 1.5)] {
             // Zoom can increase while the real drawer stays the same width.
             let span = egui::Rangef::new(80.0, 80.0 + body_width);
+            let mut plugin_content_bottom = None;
             for focus_action in [false, true] {
-                let mut focus = Focus::default();
                 let plugin_id = qa_id("fixture-plugin");
                 let action_id = qa_id("fixture-action");
-                focus.current = Some(if focus_action { action_id } else { plugin_id });
-                let mut plugin_row = Rect::NOTHING;
-                let mut action_row = Rect::NOTHING;
-                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                    focus.begin_drawer(ui, None, false, |_| false, false);
-                    let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen, span,
-                        y: 80., s: scale, active: true, place: Place::Page, open_style: true };
-                    assert!(!summary(&mut rows, plugin_id, icons::PUZZLE, name, status, detail, true));
-                    if !focus_action { plugin_row = rows.focus.focused().unwrap().0; }
-                    assert!(!action_button(&mut rows, action_id, icons::RESTORE, action, value, false));
-                    if focus_action { action_row = rows.focus.focused().unwrap().0; }
-                });
+                let target = if focus_action { action_id } else { plugin_id };
+                let paint_rows = |offset: f32| {
+                    let mut focus = Focus::default();
+                    focus.current = Some(target);
+                    let mut focused_row = Rect::NOTHING;
+                    let mut plugin_row = Rect::NOTHING;
+                    let mut action_row = Rect::NOTHING;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        focus.begin_drawer(ui, None, false, |_| false, false);
+                        let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen, span,
+                            y: 80. - offset, s: scale, active: true, place: Place::Page, open_style: true };
+                        let top = rows.y;
+                        assert!(!summary(&mut rows, plugin_id, icons::PUZZLE, name, status, detail, true));
+                        plugin_row = Rect::from_min_max(pos2(span.min, top), pos2(span.max, rows.y - 10.0 * scale));
+                        if !focus_action { focused_row = rows.focus.focused().unwrap().0; }
+                        let top = rows.y;
+                        assert!(!action_button(&mut rows, action_id, icons::RESTORE, action, value, false));
+                        action_row = Rect::from_min_max(pos2(span.min, top), pos2(span.max, rows.y - 10.0 * scale));
+                        if focus_action { focused_row = rows.focus.focused().map_or(Rect::NOTHING, |row| row.0); }
+                    });
+                    // No texture is rendered by this synthetic geometry test.
+                    // Clear before assertions so a failure retains its real cause.
+                    out.textures_delta.clear();
+                    (out, focused_row, plugin_row, action_row)
+                };
+                let (_, measured_focus, measured_plugin, measured_action) = paint_rows(0.0);
+                assert!(measured_plugin.bottom() < measured_action.top());
+                let measured = if focus_action { measured_action } else { measured_plugin };
+                assert!(measured_focus.expand(0.01).contains_rect(measured)
+                    && measured.expand(0.01).contains_rect(measured_focus), "measure the real focus row");
+                assert!(measured_focus.height() < screen.height(), "the complete selected row must fit in the actual viewport");
+                // A 150% narrow drawer can have both tall rows exceed one
+                // viewport. Do not demand text beyond the visible scroll clip.
+                // Instead reveal this exact measured row, then verify every
+                // character and actual focus geometry without widening the drawer.
+                let offset = (measured_focus.bottom() - screen.bottom() + 1.0).max(0.0);
+                let (out, focused_row, plugin_row, action_row) = paint_rows(offset);
+                let expected_row = if focus_action { action_row } else { plugin_row };
+                assert!(screen.contains_rect(expected_row));
+                assert!(focused_row.expand(0.01).contains_rect(expected_row)
+                    && expected_row.expand(0.01).contains_rect(focused_row), "actual measured focus row");
                 let bounds = |expected: &str| {
                     out.shapes.iter().find_map(|shape| match &shape.shape {
                         egui::Shape::Text(t) if t.galley.job.text == expected => {
-                            let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                            let logical = t.galley.rect.translate(t.pos.to_vec2());
+                            let mesh = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                            let bounds = if mesh.is_positive() { logical.union(mesh) } else { logical };
                             assert!(!t.galley.elided, "complete actual manifest/operation text");
-                            assert!(shape.clip_rect.expand(0.01).contains_rect(bounds));
+                            assert!(shape.clip_rect.expand(0.01).contains_rect(bounds),
+                                "scale={scale} width={body_width} text={expected:?} clip={:?} bounds={bounds:?}", shape.clip_rect);
                             Some(bounds)
                         }
                         _ => None,
                     }).expect("complete drawn text")
                 };
-                let (a,b,c,d,e) = (bounds(name), bounds(status), bounds(detail), bounds(action), bounds(value));
-                assert!(a.bottom() <= b.top() && b.bottom() <= c.top());
-                assert!(d.bottom() <= e.top() && c.bottom() < d.top());
                 if focus_action {
-                    assert!(action_row.height() > 56.0 * scale);
-                    assert!(action_row.expand(0.01).contains_rect(d) && action_row.expand(0.01).contains_rect(e));
+                    let (d,e) = (bounds(action), bounds(value));
+                    assert!(d.bottom() <= e.top());
+                    assert!(plugin_content_bottom.unwrap() < d.top() + offset);
+                    assert!(focused_row.height() > 56.0 * scale);
+                    assert!(focused_row.expand(0.01).contains_rect(d) && focused_row.expand(0.01).contains_rect(e));
                 } else {
-                    assert!(plugin_row.height() > 82.0 * scale);
-                    assert!(plugin_row.expand(0.01).contains_rect(a) && plugin_row.expand(0.01).contains_rect(b)
-                        && plugin_row.expand(0.01).contains_rect(c));
+                    let (a,b,c) = (bounds(name), bounds(status), bounds(detail));
+                    assert!(a.bottom() <= b.top() && b.bottom() <= c.top());
+                    assert!(focused_row.height() > 82.0 * scale);
+                    assert!(focused_row.expand(0.01).contains_rect(a) && focused_row.expand(0.01).contains_rect(b)
+                        && focused_row.expand(0.01).contains_rect(c));
+                    plugin_content_bottom = Some(c.bottom() + offset);
+                    if screen.contains_rect(measured_action) && offset == 0.0 {
+                        // When both rows do fit, retain the original same-frame
+                        // complete text and cross-row separation contract too.
+                        let (d,e) = (bounds(action), bounds(value));
+                        assert!(c.bottom() < d.top() && d.bottom() <= e.top());
+                        assert!(measured_action.expand(0.01).contains_rect(d)
+                            && measured_action.expand(0.01).contains_rect(e));
+                    }
                 }
-                out.textures_delta.clear();
             }
         }
     }

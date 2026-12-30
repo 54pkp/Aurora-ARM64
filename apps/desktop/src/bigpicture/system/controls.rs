@@ -6858,11 +6858,16 @@ fn w14_combo_uses_reachable_raw_step_without_reinterpreting_absolute_touch() {
 mod w52_mixer_sampling_tests {
     use super::*;
 
+    // Two exact inventories before and two after the write, then an independent
+    // publication that confirms positive ownership against its second list.
+    const CONFIRMATION_FIRST_LIST: usize = 5;
+    const CONFIRMATION_LAST_LIST: usize = CONFIRMATION_FIRST_LIST + 1;
+
     #[derive(Default)]
     struct Pulse {
         lists: usize,
         writes: usize,
-        probes: usize,
+        birth_probes: [usize; CONFIRMATION_LAST_LIST],
         recycle: bool,
         muted: bool,
         raised: bool,
@@ -6876,21 +6881,25 @@ mod w52_mixer_sampling_tests {
                 ("pactl", ["list", "sink-inputs"]) => {
                     self.lists += 1;
                     let mut raw = String::new();
-                    // Two before and two after inventories plus the final
-                    // full read. Only that last read moves the selected node.
-                    if self.lists == 5 {
+                    // Put sixteen unrelated rows ahead of the selected one in
+                    // both publication lists, beyond the ordinary probe budget.
+                    if matches!(self.lists, CONFIRMATION_FIRST_LIST | CONFIRMATION_LAST_LIST) {
                         for id in 100..116 {
                             raw.push_str(&format!("Sink Input #{id}\nSink: 9\nMute: no\nProperties:\n\tapplication.name = \"Other\"\n\tapplication.process.id = \"{id}\"\n\tobject.serial = \"{id}\"\n"));
                         }
                     }
-                    let mute = if self.muted { "yes" } else { "no" };
-                    let gain = if self.raised { "32768 / 50%" } else { "16384 / 25%" };
+                    // A positive identity does not authorize publishing levels
+                    // from the first list. Give the second list the fresh values.
+                    let publish_fresh = self.lists != CONFIRMATION_FIRST_LIST;
+                    let mute = if self.muted && publish_fresh { "yes" } else { "no" };
+                    let gain = if self.raised && publish_fresh { "32768 / 50%" } else { "16384 / 25%" };
                     raw.push_str(&format!("Sink Input #41\nSink: 9\nMute: {mute}\nVolume: mono: {gain} / -1 dB\nProperties:\n\tapplication.name = \"Mixer\"\n\tapplication.process.id = \"19\"\n\tpipewire.sec.pid = \"19\"\n\tobject.serial = \"74\"\n"));
                     Some(raw)
                 }
                 ("/usr/bin/cat", [path]) if path.starts_with("/proc/") && path.ends_with("/stat") => {
-                    self.probes += 1;
-                    let ticks = if self.recycle && self.lists == 5 { 901 } else { 732 };
+                    let inventory = self.lists.checked_sub(1).expect("birth probe needs an inventory");
+                    self.birth_probes[inventory] += 1;
+                    let ticks = if self.recycle && self.lists == CONFIRMATION_FIRST_LIST { 901 } else { 732 };
                     (*path == "/proc/19/stat").then(|| format!("19 (synthetic) S {}{ticks}\n", "0 ".repeat(18)))
                 }
                 ("pactl", ["set-sink-input-volume", "41", "32768"]) => {
@@ -6935,15 +6944,25 @@ mod w52_mixer_sampling_tests {
                 ).accepted_request_id().is_some());
                 let job = state.next_fast();
                 let report = execute(&mut backend, &job, || true);
-                assert_eq!((backend.exec.writes, backend.exec.lists, backend.exec.probes), (1, 5, 4 + 16));
-                assert_eq!(report.mixer.as_ref().unwrap().streams.len(), 17);
+                assert_eq!((backend.exec.writes, backend.exec.lists), (1, CONFIRMATION_LAST_LIST));
+                // Selected birth before/after each explicit verification; then
+                // one bounded publication probe sweep and no extra birth probes.
+                assert_eq!(backend.exec.birth_probes, [1, 1, 1, 1, 16, 0]);
+                let sample = report.mixer.as_ref().unwrap();
+                assert_eq!(sample.streams.len(), 17);
+                let selected = sample.streams.iter().find(|row| row.stream_id == "41").unwrap();
+                let levels = if change == TrackChange::Volume(50) {
+                    (Some(50), Some(false))
+                } else {
+                    (Some(25), Some(true))
+                };
+                assert_eq!((selected.observed_pulse_volume(), selected.observed_pulse_mute()), levels);
                 state.complete_fast(report);
                 let receipt = state.qam_mixer_receipt.unwrap();
                 if recycle {
                     assert!(receipt.is_rejected_stale());
+                    assert_eq!(receipt.confirmed_levels(), None);
                 } else {
-                    let levels = if change == TrackChange::Volume(50) { (Some(50), Some(false)) }
-                        else { (Some(25), Some(true)) };
                     assert_eq!(receipt.confirmed_levels(), Some(levels));
                 }
             }

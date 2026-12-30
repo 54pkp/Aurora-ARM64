@@ -5755,9 +5755,24 @@ mod tests {
             bp.skin.set_skin(super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
             bp.tab = super::super::Tab::Library;
             bp.steam_library_tab = super::super::steam_ui::library::LibraryTab::Collections;
-            let visit = PreviewVisit::new(41, ACCOUNT_HIDDEN_DETAIL, parent, PREVIEW_LOGIN).unwrap();
-            if parent == PreviewParent::Manager { bp.open(visit.parent_page(), 1.0); }
-            assert!(open_bound_preview(&mut bp, visit, 2.0));
+            let mut requested = PreviewVisit::new(41, ACCOUNT_HIDDEN_DETAIL, parent, PREVIEW_LOGIN).unwrap();
+            if parent == PreviewParent::Manager { bp.open(requested.parent_page(), 1.0); }
+            bp.scroller("page").pos = 437.5;
+            if parent == PreviewParent::LibraryRoot {
+                // Match open_library_preview, which captures the Library scroll before opening.
+                requested.parent_scroll = Some(437.5f32.to_bits());
+            }
+            assert!(open_bound_preview(&mut bp, requested, 2.0));
+            // open_bound_preview captures Manager scroll and installs the visit
+            // after arrive(). The real painter binds that installed scope, not
+            // the pre-open request (which has no Manager scroll witness).
+            let visit = bp.local_groups.preview_visit.expect("bound hidden visit");
+            assert_eq!(visit.owner, requested.owner);
+            assert_eq!(visit.kind, requested.kind);
+            assert_eq!(visit.parent, requested.parent);
+            assert_eq!(visit.login, requested.login);
+            assert_eq!(visit.parent_scroll, Some(437.5f32.to_bits()));
+            assert!(preview_has_login_parent(&bp, visit.owner, visit.kind, visit.login));
             let scope = hidden_preview::Scope::new(visit, bp.page_focus_epoch);
             bp.local_groups.hidden_preview.open_fixture(scope, 7);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5766,9 +5781,42 @@ mod tests {
             assert!(close_hidden_readonly_detail(&mut bp));
             assert_eq!(bp.page(), visit.child_page());
             assert!(!bp.local_groups.hidden_preview.detail_open());
+            assert_eq!(bp.local_groups.preview_visit, Some(visit));
+            assert_eq!(scope, hidden_preview::Scope::new(visit, bp.page_focus_epoch));
             bp.back(3.0);
             assert_eq!(bp.page(), visit.parent_page());
             assert_eq!(bp.focus.current, Some(visit.opener()));
+            assert_eq!(bp.local_groups.preview_return, Some(PreviewReturn::from_visit(visit)));
+            assert_eq!(take_preview_return(&mut bp, visit.owner, parent, visit.login), Some(visit.opener()));
+            assert_eq!(take_preview_return(&mut bp, visit.owner, parent, visit.login), None);
+        }
+    }
+
+    #[test]
+    fn w52_hidden_readonly_detail_rejects_stale_scope_and_returns_safely() {
+        for parent in [PreviewParent::Manager, PreviewParent::LibraryRoot] {
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
+            bp.tab = super::super::Tab::Library;
+            bp.steam_library_tab = super::super::steam_ui::library::LibraryTab::Collections;
+            let requested = PreviewVisit::new(41, ACCOUNT_HIDDEN_DETAIL, parent, PREVIEW_LOGIN).unwrap();
+            if parent == PreviewParent::Manager { bp.open(requested.parent_page(), 1.0); }
+            assert!(open_bound_preview(&mut bp, requested, 2.0));
+            let visit = bp.local_groups.preview_visit.unwrap();
+            let stale_login = PreviewLogin { ui: visit.login.ui + 1, ..visit.login };
+            let stale = PreviewVisit { login: stale_login, ..visit };
+            bp.local_groups.hidden_preview.open_fixture(hidden_preview::Scope::new(stale, bp.page_focus_epoch), 7);
+            assert!(!close_hidden_readonly_detail(&mut bp), "old login cannot swallow current Back");
+
+            // Lose the exact opener as well. The stale detail should not
+            // consume Back, and the returned parent must resolve to its safe
+            // root control rather than borrowing an unrelated card.
+            bp.memory.insert(visit.parent_page().key(), Id::unique("unrelated-hidden-return"));
+            bp.back(3.0);
+            assert_eq!(bp.page(), visit.parent_page());
+            let marker = PreviewReturn::from_visit(visit);
+            assert_eq!(take_preview_return(&mut bp, visit.owner, parent, visit.login), Some(marker.fallback()));
+            assert_eq!(take_preview_return(&mut bp, visit.owner, parent, visit.login), None);
         }
     }
 

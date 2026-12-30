@@ -2,7 +2,7 @@
 //! the real authenticated owner/app and current visible visit are authority.
 
 use super::*;
-use super::super::chrome::launcher_caret::{osk_cluster, osk_snap_caret};
+use super::super::chrome::launcher_caret::{osk_cluster, osk_cluster_spans, osk_snap_caret};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -243,6 +243,39 @@ struct SortNameNativeIme {
     preview_active: Range<usize>,
 }
 
+// The native commit and the nonmutating preview share the same scalar
+// budget for a replacement (select-all) versus insertion into a draft.
+fn sort_name_candidate_room(committed: usize, selected_all: bool) -> usize {
+    MAX_CHARS.saturating_sub(if selected_all { 0 } else { committed })
+}
+
+/// The first cluster crossing the capacity is excluded entirely. The
+/// input is bounded by the preedit filter's one-scalar lookahead.
+fn sort_name_whole_preview_prefix(text: &str, limit: usize) -> usize {
+    let count = text.chars().count();
+    if count <= limit { count }
+    else { osk_cluster(text, limit, false).map_or(limit, |(start, _)| start) }
+}
+
+// Match the OSK's literal-prefix boundary rule while leaving its shared
+// mutation path untouched: an RI/ZWJ/mark can change the first cluster when
+// it follows a committed cluster. Both literal and contextual boundaries
+// must admit the clipped prefix; committed text is never discarded.
+fn sort_name_insert_preview_prefix(text: &str, caret: usize, selected_all: bool,
+    candidate: &str, room: usize) -> usize {
+    let shown = sort_name_whole_preview_prefix(candidate, room);
+    if selected_all || shown == 0 || shown == candidate.chars().count() { return shown; }
+    let Some((prior, _)) = osk_cluster(text, caret, true).filter(|&(_, end)| end == caret)
+        else { return shown; };
+    let preceding = &text[osk::char_to_byte(text, prior)..osk::char_to_byte(text, caret)];
+    let contextual = format!("{preceding}{candidate}");
+    let spans = osk_cluster_spans(&contextual);
+    osk_cluster_spans(candidate).into_iter().map(|(_, end)| end)
+        .take_while(|&end| end <= shown)
+        .filter(|&end| spans.binary_search_by_key(&(caret - prior + end), |&(_, end)| end).is_ok())
+        .last().unwrap_or(0)
+}
+
 // egui gives scalar offsets in the unfiltered preedit. Retain its active
 // segment through filtering, and use one scalar of lookahead to avoid
 // cutting a joined emoji or combining sequence at the display limit.
@@ -260,7 +293,7 @@ fn sort_preedit_preview(text: &str, active: Option<&Range<usize>>) -> (String, R
         count += 1;
     }
     if count > MAX_CHARS {
-        count = osk_cluster(&shown, MAX_CHARS, false).map_or(MAX_CHARS, |(start, _)| start);
+        count = sort_name_whole_preview_prefix(&shown, MAX_CHARS);
         shown.truncate(osk::char_to_byte(&shown, count));
     }
     let start = range.start.min(count);
@@ -455,10 +488,10 @@ impl Editor {
         if text.is_empty() {
             return;
         }
-        let used = if self.keyboard.selected_all { 0 } else { self.draft.chars().count() };
+        let room = sort_name_candidate_room(self.draft.chars().count(), self.keyboard.selected_all);
         // Accept the whole word, combining sequence or emoji, or none of it.
         if text.chars().any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
-            || text.chars().count() > MAX_CHARS.saturating_sub(used)
+            || text.chars().count() > room
         {
             self.invalid = true;
         } else if osk::insert_text_at_caret(&mut self.keyboard, &mut self.draft, text, Some(MAX_CHARS), false) {
@@ -474,15 +507,28 @@ impl Editor {
         }
         let start = if self.keyboard.selected_all { 0 } else { osk_snap_caret(&self.draft, self.keyboard.caret) };
         let end = if self.keyboard.selected_all { count } else { start };
+        // A bounded platform candidate is not necessarily bounded once
+        // inserted among committed text. Never clip the pre-existing suffix,
+        // and never show half of a candidate grapheme to fill the remaining
+        // scalar budget. This limits visual preview only; Commit remains atomic.
+        let room = sort_name_candidate_room(count, self.keyboard.selected_all);
+        let shown = sort_name_insert_preview_prefix(&self.draft, start, self.keyboard.selected_all,
+            &self.native_ime.preview, room);
+        if shown == 0 {
+            return (std::borrow::Cow::Borrowed(&self.draft), start, None);
+        }
+        let candidate = &self.native_ime.preview[..osk::char_to_byte(&self.native_ime.preview, shown)];
         let mut text = self.draft.clone();
         text.replace_range(osk::char_to_byte(&self.draft, start)..osk::char_to_byte(&self.draft, end),
-            &self.native_ime.preview);
+            candidate);
         // Snap within the final displayed string: a mark/ZWJ can join
-        // text already present on either side of the inserted preview.
-        let active = &self.native_ime.preview_active;
-        let end = osk_snap_caret(&text, start + active.end);
-        let selection = (!active.is_empty()).then(|| {
-            let pos = start + active.start;
+        // text already present on either side of the inserted preview. The
+        // platform's active segment may extend beyond the displayed prefix.
+        let active_start = self.native_ime.preview_active.start.min(shown);
+        let active_end = self.native_ime.preview_active.end.clamp(active_start, shown);
+        let end = osk_snap_caret(&text, start + active_end);
+        let selection = (active_start < active_end).then(|| {
+            let pos = start + active_start;
             osk_cluster(&text, pos, false).map_or(pos, |(lo, _)| lo)..end
         });
         (std::borrow::Cow::Owned(text), end, selection)
@@ -1455,8 +1501,12 @@ mod tests {
         use egui::{Event, ImeEvent};
         let ctx = egui::Context::default();
         let mut ed = ime_editor((7, 3, 42, 1, 0), "既有标题");
-        ed.keyboard.selected_all = true;
+        // The opening layout policy legitimately retires a pre-setup
+        // selection. Select after the first settled/armed editor frame, as
+        // a real user would; do not undo that lifecycle reset in production.
         sort_ime_frame(&ctx, &mut ed, vec![]);
+        ed.keyboard.selected_all = true;
+        assert!(ed.keyboard.selected_all);
         let prefix = "界".repeat(MAX_CHARS - 1);
         for suffix in ["👩‍💻", "e\u{301}", "🇨🇳"] {
             let word = format!("{prefix}{suffix}尾");
@@ -1465,6 +1515,7 @@ mod tests {
             });
             sort_ime_frame(&ctx, &mut ed, vec![pre]);
             let (visible, caret, selected) = ed.preview();
+            assert!(ed.keyboard.selected_all);
             assert_eq!(visible.as_ref(), prefix.as_str());
             assert_eq!((caret, selected), (MAX_CHARS - 1, None));
             sort_ime_frame(&ctx, &mut ed, vec![Event::Ime(ImeEvent::Commit(word))]);
@@ -1472,6 +1523,66 @@ mod tests {
             assert!(ed.invalid);
             assert!(ed.keyboard.selected_all);
         }
+    }
+
+    #[test]
+    fn m22u_sort_name_preview_uses_remaining_room_without_clipping_committed_suffix() {
+        use egui::{Event, ImeEvent};
+        let ctx = egui::Context::default();
+        let committed = "界".repeat(MAX_CHARS - 2);
+        let mut ed = ime_editor((7, 3, 42, 1, 0), &committed);
+        sort_ime_frame(&ctx, &mut ed, vec![]);
+        ed.keyboard.caret = 64;
+        for suffix in ["e\u{301}", "\u{1f469}\u{200d}\u{1f4bb}", "\u{1f1ef}\u{1f1f5}"] {
+            let candidate = format!("A{suffix}");
+            sort_ime_frame(&ctx, &mut ed, vec![Event::Ime(ImeEvent::Preedit {
+                text: candidate.clone(), active_range_chars: Some(1..usize::MAX),
+            })]);
+            let (visible, caret, selected) = ed.preview();
+            let expected = format!("{}A{}", "界".repeat(64), "界".repeat(MAX_CHARS - 2 - 64));
+            assert_eq!(visible.as_ref(), expected);
+            assert_eq!(visible.chars().count(), MAX_CHARS - 1);
+            assert_eq!((caret, selected), (65, None));
+            assert_eq!(ed.draft, committed);
+            sort_ime_frame(&ctx, &mut ed, vec![Event::Ime(ImeEvent::Commit(candidate))]);
+            assert!(ed.invalid);
+            assert_eq!(ed.draft, committed);
+            assert_eq!(ed.keyboard.caret, 64);
+        }
+        // A preceding, unpaired RI changes regional pairing: the candidate
+        // literal's first two RIs fit two scalars but their joint context
+        // would split the second flag. Refuse the preview prefix completely.
+        let ri_draft = format!("{}\u{1f1ef}", "界".repeat(MAX_CHARS - 3));
+        let mut ri = ime_editor((7, 3, 44, 1, 0), &ri_draft);
+        let ri_ctx = egui::Context::default();
+        sort_ime_frame(&ri_ctx, &mut ri, vec![]);
+        let flags = "\u{1f1f5}\u{1f1fa}\u{1f1f8}";
+        sort_ime_frame(&ri_ctx, &mut ri, vec![sort_preedit(flags)]);
+        assert_eq!(ri.preview(), (std::borrow::Cow::Borrowed(ri_draft.as_str()), MAX_CHARS - 2, None));
+        sort_ime_frame(&ri_ctx, &mut ri, vec![Event::Ime(ImeEvent::Commit(flags.into()))]);
+        assert!(ri.invalid);
+        assert_eq!(ri.draft, ri_draft);
+        // Full existing text remains untouched; a zero-room IME candidate
+        // cannot paint an extra scalar or erase its original cursor.
+        let full = "界".repeat(MAX_CHARS);
+        let mut ed = ime_editor((7, 3, 43, 1, 0), &full);
+        let ctx = egui::Context::default();
+        sort_ime_frame(&ctx, &mut ed, vec![]);
+        ed.keyboard.caret = 64;
+        sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("字")]);
+        assert_eq!(ed.preview(), (std::borrow::Cow::Borrowed(full.as_str()), 64, None));
+        sort_ime_frame(&ctx, &mut ed, vec![Event::Ime(ImeEvent::Commit("字".into()))]);
+        assert!(ed.invalid);
+        assert_eq!(ed.draft, full);
+        // A current explicit select-all still has the entire replacement
+        // budget; preview is independent of saved data until confirmation.
+        ed.keyboard.selected_all = true;
+        sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("字")]);
+        assert_eq!(ed.preview().0.as_ref(), "字");
+        assert_eq!(ed.draft, full);
+        sort_ime_frame(&ctx, &mut ed, vec![Event::Ime(ImeEvent::Commit("字".into()))]);
+        assert!(!ed.invalid);
+        assert_eq!(ed.draft, "字");
     }
 
     #[test]

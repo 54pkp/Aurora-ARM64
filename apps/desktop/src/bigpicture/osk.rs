@@ -2469,6 +2469,18 @@ impl OskState {
     pub(super) fn bind_activity_cursor(&mut self, target: Id, text: &str, saved: Option<ActivityCursor>) {
         let changed = self.active_target != Some(target);
         self.sync_target(target, text);
+        // Activity's visit-local reply uses the same private-field policy as
+        // edit_template_search_physical. Establish it before restoring any
+        // committed selection or observing this visit's painted surface.
+        // Its first real transition calls reset_edit_state (intentionally
+        // retires IME/preedit and prior owner), so doing that on the first
+        // physical edit would discard a fresh/restored selection witness.
+        // The shared launcher status editor already establishes its own
+        // policy; never change that or another owner here.
+        if changed && self.local_draft {
+            self.configure_private_field_pinyin(true,
+                i18n::language() == i18n::Lang::SimplifiedChinese);
+        }
         if changed && let Some(saved) = saved { self.restore_activity_cursor(text, saved); }
     }
 
@@ -2556,6 +2568,10 @@ mod w52_activity_edit_restore_tests {
     fn input(events: Vec<egui::Event>) -> egui::RawInput {
         egui::RawInput {focused:true,events,..Default::default()}
     }
+    // These synthetic frames deliberately have no renderer. Clear every
+    // returned texture update before dropping FullOutput. Snapshot assertions
+    // at their original in-pass points, then check all passes after clearing,
+    // so a failed assertion cannot be replaced by a texture-drop assertion.
     fn shift_right() -> egui::Event {
         egui::Event::Key {key:egui::Key::ArrowRight,physical_key:None,pressed:true,
             repeat:false,modifiers:egui::Modifiers::SHIFT}
@@ -2570,37 +2586,115 @@ mod w52_activity_edit_restore_tests {
         let mut k=OskState::local_draft();
         let mut other=String::from("B");
         k.bind_activity_cursor(a,&text,None); k.caret=pos;
-        let _=ctx.run_ui(input(vec![]),|_| k.observe_activity_selection(&ctx,a));
-        let _=ctx.run_ui(input(vec![shift_right()]),|_| {
+        assert!(k.chinese_layout, "visit policy must be installed before its first paint");
+        let mut out=ctx.run_ui(input(vec![]),|_| k.observe_activity_selection(&ctx,a));
+        out.textures_delta.clear();
+        let mut selections=Vec::new();
+        let mut out=ctx.run_ui(input(vec![shift_right()]),|_| {
             k.route_activity_ime(&ctx,a);
             edit_template_search_physical(&mut k,&mut text,&ctx,false);
-            assert_eq!(k.chat_selection_range(&text),Some(pos..pos+3));
+            selections.push(k.chat_selection_range(&text));
             k.observe_activity_selection(&ctx,a);
         });
+        out.textures_delta.clear();
+        assert!(!selections.is_empty());
+        for selection in selections { assert_eq!(selection,Some(pos..pos+3)); }
         let saved=k.activity_cursor(a,&text).unwrap();
         k.bind_activity_cursor(b,&other,Some(saved));
         assert_eq!(k.caret,1); assert!(k.chat_selection_range(&other).is_none());
-        let _=ctx.run_ui(input(vec![egui::Event::Ime(egui::ImeEvent::Commit("旧".into()))]),|_| {
+        let mut late_values=Vec::new();
+        let mut out=ctx.run_ui(input(vec![egui::Event::Ime(egui::ImeEvent::Commit("旧".into()))]),|_| {
             k.route_activity_ime(&ctx,b); edit_template_search_physical(&mut k,&mut other,&ctx,false);
-            assert_eq!(other,"B");
+            late_values.push(other.clone());
         });
+        out.textures_delta.clear();
+        assert!(!late_values.is_empty());
+        for value in late_values { assert_eq!(value,"B"); }
         k.bind_activity_cursor(a,&text,Some(saved));
         assert_eq!(k.caret,pos+3);
-        let _=ctx.run_ui(input(vec![]),|_| k.observe_activity_selection(&ctx,a));
-        let _=ctx.run_ui(input(vec![
+        let mut out=ctx.run_ui(input(vec![]),|_| k.observe_activity_selection(&ctx,a));
+        out.textures_delta.clear();
+        let mut committed=Vec::new();
+        let mut out=ctx.run_ui(input(vec![
             egui::Event::Ime(egui::ImeEvent::Preedit{text:"han".into(),active_range_chars:None}),
             egui::Event::Ime(egui::ImeEvent::Commit("汉".into())),egui::Event::Text("汉".into()),
         ]),|_| {
             k.route_activity_ime(&ctx,a);
             edit_template_search_physical(&mut k,&mut text,&ctx,false);
-            assert_eq!(text,format!("{prefix}汉末")); assert_eq!(k.caret,pos+1);
-            assert!(k.chat_selection_range(&text).is_none()); assert!(k.physical_draft_frame(&ctx));
+            committed.push((text.clone(),k.caret,k.chat_selection_range(&text),k.physical_draft_frame(&ctx)));
         });
+        out.textures_delta.clear();
+        assert!(!committed.is_empty());
+        for (actual,caret,selection,physical) in committed {
+            assert_eq!(actual,format!("{prefix}汉末")); assert_eq!(caret,pos+1);
+            assert!(selection.is_none()); assert!(physical);
+        }
         let reversed=ActivityCursor::capture(&text,pos,Some(pos+1),false);
         k.bind_activity_cursor(b,&other,None);
         k.bind_activity_cursor(a,&text,Some(reversed));
         assert_eq!(k.caret,pos); assert_eq!(k.chat_selection_range(&text),Some(pos..pos+1));
         assert!(delete_after_caret(&mut k,&mut text)); assert_eq!(text,format!("{prefix}末"));
+    }
+
+    #[test]
+    fn w52_activity_new_local_keyboard_retains_reversed_cursor_before_first_physical_edit() {
+        let ctx=egui::Context::default();
+        let target=Id::new("synthetic-new-activity-visit");
+        let mut text=String::from("abc");
+        let saved=ActivityCursor::capture(&text,1,Some(2),false);
+        // The real thread detail creates a new local keyboard on reopen.
+        let mut k=OskState::local_draft();
+        assert!(!k.chinese_layout);
+        k.bind_activity_cursor(target,&text,Some(saved));
+        assert!(k.chinese_layout);
+        assert_eq!(k.caret,1);
+        assert_eq!(k.chat_selection_range(&text),Some(1..2));
+        let mut out=ctx.run_ui(input(vec![]),|_| k.observe_activity_selection(&ctx,target));
+        out.textures_delta.clear();
+        let mut preedit=Vec::new();
+        let mut out=ctx.run_ui(input(vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit{text:"fixture".into(),active_range_chars:None})
+        ]),|_| {
+            k.route_activity_ime(&ctx,target);
+            edit_template_search_physical(&mut k,&mut text,&ctx,false);
+            preedit.push((k.activity_ime_armed,k.activity_ime_composing,text.clone(),k.chat_selection_range(&text)));
+            k.observe_activity_selection(&ctx,target);
+        });
+        out.textures_delta.clear();
+        assert!(!preedit.is_empty());
+        for (armed,composing,value,selection) in preedit {
+            assert!(armed && composing);
+            assert_eq!(value,"abc");
+            assert_eq!(selection,Some(1..2));
+        }
+        let mut committed=Vec::new();
+        let mut out=ctx.run_ui(input(vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("X".into())),egui::Event::Text("X".into())
+        ]),|_| {
+            k.route_activity_ime(&ctx,target);
+            edit_template_search_physical(&mut k,&mut text,&ctx,false);
+            committed.push((text.clone(),k.caret,k.chat_selection_range(&text),k.activity_ime_armed,k.activity_ime_composing));
+            k.observe_activity_selection(&ctx,target);
+        });
+        out.textures_delta.clear();
+        assert!(!committed.is_empty());
+        for (value,caret,selection,armed,composing) in committed {
+            assert_eq!(value,"aXc");
+            assert_eq!(caret,2);
+            assert!(selection.is_none());
+            assert!(!armed && !composing);
+        }
+        let mut late_values=Vec::new();
+        let mut out=ctx.run_ui(input(vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("late".into()))
+        ]),|_| {
+            k.route_activity_ime(&ctx,target);
+            edit_template_search_physical(&mut k,&mut text,&ctx,false);
+            late_values.push(text.clone());
+        });
+        out.textures_delta.clear();
+        assert!(!late_values.is_empty());
+        for value in late_values { assert_eq!(value,"aXc"); }
     }
 
     #[test]

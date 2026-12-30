@@ -7422,6 +7422,17 @@ fn paint_general_cloud_switch(
     scope: Option<Id>,
 ) -> bool {
     let enabled = general_cloud_switch_ready(ui, id, rect, clip, scope);
+    // A still-eligible switch may reflow or scroll out of the viewport while
+    // its exact-geometry activation lease is being renewed. Keep its logical
+    // row in controller traversal so Down cannot skip to Launch Options.
+    // This registration has no pointer response and must not consume an
+    // activation as a write; a genuinely locked switch has no row at all.
+    if !enabled && scope.is_some() && ui.is_enabled() && ui.is_visible()
+        && rect.is_finite() && rect.is_positive()
+    {
+        if focus.current == Some(id) { focus.take_press(); }
+        let _ = focus.item(ui, id, rect, Rect::NOTHING, Place::Page);
+    }
     match layout {
         GeneralCloudSwitchLayout::Compact => {
             if enabled { general_fold::toggle(ui, focus, id, rect, clip, label, on, s) }
@@ -9609,10 +9620,13 @@ fn draw_properties_inner(
     let mut expanded = ui.ctx().data(|d| d.get_temp::<bool>(expansion_key)).unwrap_or(false);
     let overlay_id = Id::unique(("bp-manage-overlay", id));
     let cloud_id = Id::unique(("bp-manage-cloud-toggle", id));
-    // Keep the inline language and switches in the first fold. Down from its
-    // Cloud row reveals the omitted cloud actions. Titles without a language
-    // row keep their existing overlay-to-expanded-form shortcut.
-    let unfold_from = if show_language { cloud_id } else { overlay_id };
+    // A retryable metadata row belongs to this visit, not to the file tools.
+    // Do not intercept Down from the switch before the D-pad can reveal Retry.
+    // Once past the last metadata control, keep the normal disclosure shortcut.
+    let unfold_from = if f.app.state.properties_quota_read_status(id, quota_visit)
+        .is_some_and(|status| status.can_retry()) {
+        quota_key.with("retry")
+    } else if show_language { cloud_id } else { overlay_id };
     let unfold_on_down = calibrated && !expanded && bp.manage.launch.is_none()
         && bp.focus.last_dir == Some(Dir::Down)
         && bp.focus.direction_source() == Some((unfold_from, Place::Page));
@@ -12388,7 +12402,7 @@ mod tests {
             let general = GamePropertiesTab::General;
             let compat = GamePropertiesTab::Compatibility;
             bp.focus.current = Some(general.id());
-            let mut scene = PropertiesFrames { ctx: &ctx, app: &mut app, bp, id, scroll: Scroller::default(), last_labels: Vec::new() };
+            let mut scene = PropertiesFrames { ctx: &ctx, app: &mut app, bp, id, scroll: Scroller::default(), last_labels: Vec::new(), visible_labels: Vec::new() };
 
             if cloud_only && client::STANDALONE_ARM {
                 // Home's direct Properties entry is deliberately passive.
@@ -12894,6 +12908,7 @@ mod tests {
         id: AppId,
         scroll: Scroller,
         last_labels: Vec<String>,
+        visible_labels: Vec<String>,
     }
 
     impl PropertiesFrames<'_> {
@@ -12934,6 +12949,22 @@ mod tests {
                 assert!(actions.is_empty(), "navigation must not submit any action");
             });
             self.last_labels = collect_text_strings(&out.shapes);
+            self.visible_labels.clear();
+            fn visible(shape: &egui::Shape, clip: Rect, labels: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(text) if !text.galley.elided
+                        && clip.contains_rect(text.galley.rect.translate(text.pos.to_vec2())) => {
+                        labels.push(text.galley.job.text.clone());
+                    }
+                    egui::Shape::Vec(children) => {
+                        for child in children { visible(child, clip, labels); }
+                    }
+                    _ => {}
+                }
+            }
+            for shape in &out.shapes {
+                visible(&shape.shape, shape.clip_rect.intersect(view), &mut self.visible_labels);
+            }
             out.textures_delta.clear();
             compact
         }
@@ -13216,6 +13247,26 @@ mod tests {
             }
         }
 
+        // Walk the real registered General rows; a clipped Retry still has a
+        // logical rect so the production reveal can bring the whole row on-screen.
+        fn w44_reveal_from_general_rail(&mut self, target: Id) {
+            self.at(GamePropertiesTab::General, Place::Bar);
+            self.frame(Some(Dir::Right), false, 0);
+            for _ in 0..20 {
+                self.at(GamePropertiesTab::General, Place::Page);
+                if self.bp.focus.current == Some(target) {
+                    self.frame(None, false, 0); // paint again at the settled scroll target
+                    let (row, _) = self.bp.focus.focused().expect("registered quota-area control");
+                    assert!(row.top() >= 76.0 && row.bottom() <= 1008.0, "control still clipped: {row:?}");
+                    return;
+                }
+                let previous = self.bp.focus.current;
+                self.frame(Some(Dir::Down), false, 0);
+                assert_ne!(previous, self.bp.focus.current, "D-pad stalled before the quota area");
+            }
+            panic!("quota-area control not reachable from General");
+        }
+
         fn w44_quota_on_a_cold_properties_frame(&mut self, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) {
             fn request(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) -> Option<client::cloud::PropertiesQuotaTicket> {
                 let mut ticket = None;
@@ -13255,18 +13306,27 @@ mod tests {
             self.frame(None, false, 0);
             assert!(request(rx).is_none());
             use client::cloud::{PropertiesQuotaOutcome as Quota, PropertiesQuotaReadout as Readout};
+            use client::cloud::PropertiesQuotaReadStatus::{Finished, Pending};
+            let visit = (self.bp.page_focus_epoch, self.bp.page_since.to_bits());
+            assert_eq!(self.app.state.properties_quota_read_status(id, visit), Some(Pending));
             self.app.state.apply(&client::Event::PropertiesQuotaTypedResult {
                 ticket: first.clone(), outcome: Quota::TimedOut,
             });
-            self.frame(None, false, 0);
-            assert!(self.last_labels.iter().any(|text| text == t!("request timed out")));
-            let visit = (self.bp.page_focus_epoch, self.bp.page_since.to_bits());
+            assert_eq!(self.app.state.properties_quota_read_status(id, visit), Some(Finished(Quota::TimedOut)));
+            self.frame(None, false, 0); // register the new row, not a press on the preceding layout
             let key = Id::unique(("game-properties-quota", self.app.state.steam_id, self.app.state.launch_epoch, id, visit));
             let retry = key.with("retry");
-            self.bp.focus.current = Some(retry);
-            self.frame(None, false, 0); self.frame(None, true, 0);
+            assert!(self.bp.focus.exists(retry), "same-visit retry not registered");
+            self.w44_reveal_from_general_rail(retry);
+            assert!(self.visible_labels.iter().any(|text| text == t!("request timed out")),
+                "complete timeout reason must actually paint in the viewport");
+            assert!(self.visible_labels.iter().any(|text| text == t!("Retry")));
+            self.frame(None, true, 0);
             assert!(request(rx).is_none(), "Retry alone only opens confirmation");
-            self.frame(None, false, 0); self.frame(None, false, 0); self.frame(None, true, 0);
+            self.frame(None, false, 0); self.frame(None, false, 0);
+            assert_eq!(self.bp.focus.current, Some(retry));
+            assert!(self.visible_labels.iter().any(|text| text == t!("Confirm")));
+            self.frame(None, true, 0);
             let next = request(rx).expect("one explicitly confirmed retry");
             let zero = client::cloud::PropertiesQuota { used: Some(0), limit: Some(0) };
             let typed_zero = Quota::Complete(Readout { bytes: zero, existing_files: None, max_files: None });
@@ -13277,7 +13337,8 @@ mod tests {
             let used = t!("Used: {size}", size = ui::bytes(0));
             let available = t!("Available: {size}", size = ui::bytes(0));
             let label = format!("{used} / {available}");
-            assert!(self.last_labels.iter().any(|text| text == &label));
+            assert_eq!(self.app.state.properties_quota_read_status(id, visit), Some(Finished(typed_zero)));
+            assert!(self.visible_labels.iter().any(|text| text == &label));
             assert!(request(rx).is_none());
             self.app.state.apply(&client::Event::Link(client::Link::Offline));
             self.frame(None, false, 0);
@@ -13290,6 +13351,11 @@ mod tests {
             let (owner,epoch)=(self.app.state.steam_id,self.app.state.launch_epoch+1);
             self.app.state.apply(&client::Event::LaunchEpoch { owner,epoch });
             self.app.prefs.cloud=false;
+            // Also drive the manual-scale layout with the same long title.
+            let previous_accessibility = self.bp.settings.ensure_accessibility_loaded().clone();
+            let mut manual_accessibility = previous_accessibility.clone();
+            manual_accessibility.ui_view_scale = Some(ViewScalePreference::Manual(1.25));
+            self.bp.settings.set_accessibility_for_test(manual_accessibility);
             with_library(self.app, &mut Vec::new(), |lib,cx| {
                 lib.set_game_cloud(cx,id,false);
                 assert!(lib.game_manage_snapshot(id).cloud_off);
@@ -13312,7 +13378,8 @@ mod tests {
             let used=t!("Used: {size}",size=ui::bytes(17));
             let available=t!("Available: {size}",size=ui::bytes(78));
             let off_label=format!("{used} / {available}");
-            assert!(self.last_labels.iter().any(|text| text==&off_label));
+            self.w44_reveal_from_general_rail(Id::unique(("bp-manage-cloud-toggle", id)));
+            assert!(self.visible_labels.iter().any(|text| text==&off_label));
             self.app.state.apply(&client::Event::Link(client::Link::Offline));
             // A later old reply after revocation cannot restore those values.
             self.app.state.apply(&client::Event::PropertiesQuotaResult {ticket:off,result:Some(value)});
@@ -13320,6 +13387,8 @@ mod tests {
             assert!(self.app.state.properties_quota_status(id,off_visit).is_none());
             assert!(!self.last_labels.iter().any(|text| text==&off_label));
             assert!(request(rx).is_none());
+            self.bp.settings.set_accessibility_for_test(previous_accessibility.clone());
+            assert_eq!(self.bp.settings.ensure_accessibility_loaded(), &previous_accessibility);
             self.app.state.apps.as_mut().unwrap().get_mut(&id).unwrap().name = previous_title;
         }
 
@@ -13658,7 +13727,6 @@ mod tests {
                 ui::install_fonts(&ctx);
                 paint::set_reduced_motion_ctx(&ctx, true);
                 let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0) / ppp);
-                let drawer = Rect::from_min_max(screen.min, screen.max - vec2(0.0, 42.0 * frame));
                 let mut bp = BigPicture::default();
                 bp.settings.set_accessibility_for_test(AccessibilityConfig::default());
                 let mut model = sample_game_gear_model(false, true);
@@ -13672,10 +13740,23 @@ mod tests {
                     let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() };
                     raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
                     let mut manage_hit = None;
+                    let mut painted = None;
                     let mut out = ctx.run_ui(raw, |ui| {
-                        let s = launcher_detail_panel_scale(drawer, frame, ppp, true, mode);
+                        // The shell derives its drawer from the actual ROOT Ui
+                        // after egui has applied DPI/point rounding, not from
+                        // the pre-frame requested screen rectangle.
+                        let viewport = ui.max_rect();
+                        let actual_ppp = ui.ctx().pixels_per_point();
+                        assert!((actual_ppp - ppp).abs() < 0.001);
+                        assert!((viewport.width() * actual_ppp - 1920.0).abs() <= 1.0
+                            && (viewport.height() * actual_ppp - 1080.0).abs() <= 1.0,
+                            "unexpected physical ROOT {viewport:?} at {actual_ppp}");
+                        let drawer = Rect::from_min_max(viewport.min,
+                            viewport.max - vec2(0.0, 42.0 * frame));
+                        painted = Some((viewport, drawer));
+                        let s = launcher_detail_panel_scale(drawer, frame, actual_ppp, true, mode);
                         // A mixed/stale Auto stamp cannot reinterpret a committed Manual frame.
-                        super::super::chrome::publish_root_launcher_geometry(ui.ctx(), screen,
+                        super::super::chrome::publish_root_launcher_geometry(ui.ctx(), viewport,
                             Some(ViewScalePreference::Auto { restore: 1.3 }), frame);
                         paint_launcher_detail_gear_header_if_eligible(&mut bp, ui, drawer, s, now, state, true, mode);
                         assert_eq!(draw_gear_menu(state, ui, drawer, s, now, 0.0, &model), (None, false));
@@ -13683,12 +13764,15 @@ mod tests {
                         assert!(take_qa84_detail_gear_backdrop_scoped(ui, drawer, model.app_id).is_none());
                     });
                     out.textures_delta.clear();
+                    let (viewport, drawer) = painted.expect("actual ROOT and drawer");
                     assert_eq!(out.shapes.iter().filter(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
-                        if r.rect == screen && r.fill == Color32::from_black_alpha(217))).count(), 1);
-                    manage_hit
+                        if r.rect == viewport && r.fill == Color32::from_black_alpha(217))).count(), 1,
+                        "exactly one full ROOT D01 veil at DPR {ppp} Manual {factor}: {viewport:?}");
+                    (manage_hit, drawer)
                 };
                 let _ = render(&mut state, vec![]);
-                let row = render(&mut state, vec![]).expect("visible Manage hit target");
+                let (row, drawer) = render(&mut state, vec![]);
+                let row = row.expect("visible Manage hit target");
                 assert_eq!(state.input_guard.observed.iter().find(|w| w.id == manage).map(|w| w.rect), Some(row));
                 assert!((row.width() - 280.0 * frame).abs() < 0.5);
                 assert!((row.height() - (48.0 * frame).max(paint::MIN_HIT_TARGET_PX)).abs() < 0.5);
@@ -17899,6 +17983,53 @@ mod tests {
                 out.textures_delta.clear();
             }
             assert_eq!(writes, 1);
+        }
+    }
+
+    #[test]
+    fn w52_cloud_reflow_keeps_navigation_without_arming_old_confirm() {
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
+        let first = Id::unique("w52-cloud-reflow-first");
+        let row = Id::unique("w52-cloud-reflow-switch");
+        let tail = Id::unique("w52-cloud-reflow-tail");
+        let scope = Some(row.with("same-copy"));
+        for layout in [GeneralCloudSwitchLayout::Compact, GeneralCloudSwitchLayout::Odin,
+            GeneralCloudSwitchLayout::Classic]
+        {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut focus = Focus::default();
+            focus.current = Some(first);
+            let mut time = 0.0;
+            let upper = Rect::from_min_size(pos2(90.0, 90.0), vec2(680.0, 62.0));
+            let offscreen = Rect::from_min_size(pos2(90.0, 650.0), upper.size());
+            let visible = Rect::from_min_size(pos2(90.0, 220.0), upper.size());
+            let shifted = visible.translate(vec2(0.0, 12.0));
+            let mut render = |rect: Rect, direction, confirm, lease, expected, registered| {
+                time += 0.1;
+                let mut wrote = false;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(clip), time: Some(time), ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, direction, confirm);
+                    let _ = focus.item(ui, first, upper, clip, Place::Page);
+                    wrote = paint_general_cloud_switch(ui, &mut focus, row, rect, clip,
+                        "Fixture Cloud", None, true, layout, 1.0, lease);
+                    let _ = focus.item(ui, tail, rect.translate(vec2(0.0, 90.0)), clip, Place::Page);
+                    focus.end(&[first], first);
+                    assert_eq!(focus.current, Some(expected));
+                    assert_eq!(focus.exists(row), registered);
+                });
+                out.textures_delta.clear();
+                wrote
+            };
+            // The offscreen logical row is reachable, even before any write
+            // lease exists. Reflow/scroll then retains its exact navigation ID.
+            assert!(!render(offscreen, None, false, scope, first, true));
+            assert!(!render(visible, Some(Dir::Down), false, scope, row, true));
+            assert!(!render(shifted, None, true, scope, row, true));
+            assert!(!render(shifted, None, false, scope, row, true));
+            assert!(render(shifted, None, true, scope, row, true));
         }
     }
 

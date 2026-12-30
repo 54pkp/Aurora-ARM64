@@ -170,9 +170,18 @@ pub(super) fn neighbor(rows: &[Id], source: Option<Id>, dir: Option<Dir>) -> Opt
     let theme = osk_position_dropdown::theme_root_focus_id();
     let preview = osk_position_dropdown::theme_preview_focus_id();
     if !rows.contains(&theme) || !rows.contains(&preview) { return None; }
+    let shop = Id::unique(("bp-set-row", KEYBOARD, "osk-points-shop"));
+    // The preview is the theme row's independent horizontal action even when
+    // long font ink forces it below the selector. Do not let geometric Down
+    // change the reading order at a different font, density, or width.
+    // An unavailable Points Shop paints only a passive Info card, so it
+    // cannot supply this three-row witness. No stale/generated target.
+    let adjacent_shop = rows.windows(3).any(|group| group == [theme, preview, shop]);
     match (source, dir) {
         (Some(id), Some(Dir::Right)) if id == theme => Some(preview),
         (Some(id), Some(Dir::Left)) if id == preview => Some(theme),
+        (Some(id), Some(Dir::Down)) if adjacent_shop && (id == theme || id == preview) => Some(shop),
+        (Some(id), Some(Dir::Up)) if adjacent_shop && id == shop => Some(theme),
         _ => None,
     }
 }
@@ -595,6 +604,18 @@ mod tests {
         assert_eq!(neighbor(&[theme,preview],Some(theme),Some(Dir::Right)),Some(preview));
         assert_eq!(neighbor(&[theme,preview],Some(preview),Some(Dir::Left)),Some(theme));
         assert_eq!(neighbor(&[theme],Some(theme),Some(Dir::Right)),None);
+        let shop=Id::unique(("bp-set-row",KEYBOARD,"osk-points-shop"));
+        let other=Id::new("synthetic-following-keyboard-row");
+        let rows=[theme,preview,shop,other];
+        for source in [theme,preview] {
+            assert_eq!(neighbor(&rows,Some(source),Some(Dir::Down)),Some(shop));
+            assert_eq!(neighbor(&[theme,preview,other],Some(source),Some(Dir::Down)),None);
+            assert_eq!(neighbor(&[theme,preview,other,shop],Some(source),Some(Dir::Down)),None);
+        }
+        assert_eq!(neighbor(&rows,Some(shop),Some(Dir::Up)),Some(theme));
+        assert_eq!(neighbor(&[theme,shop],Some(shop),Some(Dir::Up)),None);
+        assert_eq!(neighbor(&rows,Some(shop),Some(Dir::Down)),None);
+        assert_eq!(neighbor(&rows,Some(other),Some(Dir::Up)),None);
         for s in [1.,1.25,1.42,1.5] {
             let row=Rect::from_min_size(pos2(15.,20.),vec2(320.,80.*s));
             let base=settings_dropdown_layout(row.width(),s,steam_skin_settings::SETTINGS_SELECTOR_WIDTH);
