@@ -11293,12 +11293,19 @@ impl BigPicture {
         let movie_safe=self.startup_movie_surface_safe(app,ui,screen);
         let preview_visit=(self.page()==Page::Settings && self.settings.is_section(settings::APPEARANCE))
             .then_some(self.page_focus_epoch);
+        let mut movie_guide = None;
         if self.startup_movie.prepare(app,&ctx,movie_safe,preview_visit) {
             dispatch_accessibility_reader(focus::reader::revoke_frame(&ctx));
             settings::quick_chat_host::retire_for_cover(self,&ctx);
             let mut cancel=false;
+            let mut cover_guide = None;
             if ctx.current_pass_index()==0 && !ctx.will_discard() {
+                let native_guide = self.queued.contains(&Press::Guide);
+                let fresh_home = ctx.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::Key {
+                    key: egui::Key::Home, pressed: true, repeat: false, modifiers, ..
+                } if *modifiers == egui::Modifiers::NONE)));
                 let presses=self.drain_pad_and_keys(&ctx,false);
+                cover_guide = self.startup_movie.guide_handoff(&presses, native_guide, fresh_home);
                 cancel=startup_movie::route_cover_presses(&presses, |press| {
                     self.apply_level_press(press, &ctx, now, false);
                 });
@@ -11319,6 +11326,7 @@ impl BigPicture {
                     });
                     self.queued.clear();self.pointer_hint=None;
                     self.focus.take_press();
+                    if result == startup_movie::FrameResult::Completed { movie_guide = cover_guide; }
                     if result==startup_movie::FrameResult::RestartIntro {self.entered_at=now;}
                     if result==startup_movie::FrameResult::PreviewFailed {
                         actions.push(Action::Toast(t!("Could not play startup movie.").to_owned()));
@@ -11632,6 +11640,9 @@ impl BigPicture {
         // chord on the focus-loss frame; it can never dispatch on that frame.
         let menu_route = menu_surface.filter(|_| !menu_fenced && !ctx.egui_wants_keyboard_input())
             .map(|owner| (owner, app.prefs.menu_chord_view(Some(owner))));
+        let movie_guide_safe = menu_route.is_some() && !root_return_replay && !self.launch_modal_owns_input();
+        let movie_guide = movie_guide.filter(|_| movie_guide_safe);
+        self.startup_movie.route_handed_off_home(app, &ctx, movie_guide_safe, movie_guide == Some(true));
         let menu_shortcut = menu_keys::take_scoped_press(&ctx,
             menu_route.as_ref().map(|(owner, view)| (*owner, &view.pair)))
             .filter(|_|self.queued.is_empty() && self.pointer_hint.is_none());
@@ -11703,6 +11714,15 @@ impl BigPicture {
             presses.insert(0,(shortcut,true));
             self.device=Device::Keyboard;
             self.flash=Some((shortcut,now));
+        }
+        if let Some(keyboard) = movie_guide {
+            // Same live ROOT frame only. The cover already retired the entire
+            // raw batch; pass just the qualified Guide to ordinary routing.
+            presses.retain(|(press, _)| *press != Press::Guide);
+            presses.insert(0, (Press::Guide, keyboard));
+            if !keyboard { self.gap6_keyboard_active = false; }
+            self.device = if keyboard { Device::Keyboard } else { Device::Pad };
+            self.flash = Some((Press::Guide, now));
         }
         if root_return_replay {
             // The previous pass of this frame already spent the navigation
