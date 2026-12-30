@@ -434,6 +434,54 @@ mod tests {
     }
 
     #[test]
+    fn w52_m26s_endpoint_return_requires_new_enable_and_post_settlement_gain_witness() {
+        let start = Instant::now();
+        let mut state = State::default();
+        let mut mixer = MixerRouteFence::default();
+        assert!(state.request(true));
+        let headset = state.revision;
+        assert!(state.confirm(headset, start));
+        let previous = state.snapshot(start);
+
+        // Headset disconnect revokes the old route and UI receipt.
+        let unplugged = start + Duration::from_millis(1);
+        mixer.begin(1, unplugged);
+        assert!(state.suspend_receipt(headset));
+        assert!(!state.snapshot(unplugged).enabled && state.snapshot(unplugged).pending);
+        state.finish_release(headset, Some(MonoFailure::Readback));
+        let failed = state.snapshot(unplugged);
+        assert!(!failed.enabled && !failed.pending && failed.failure == Some(MonoFailure::Readback));
+        assert!(!state.confirm(headset, unplugged));
+        assert!(!state.request_if_current(previous, false, unplugged));
+        let speaker_ready = unplugged + Duration::from_millis(1);
+        mixer.settle(1, speaker_ready);
+        assert!(!mixer.current(start));
+
+        // Selection can be retried on the speaker, then a separate cutover
+        // back to the old headset still cannot resurrect the first request.
+        assert!(state.request_if_current(state.snapshot(speaker_ready), true, speaker_ready));
+        let speaker = state.revision;
+        assert_ne!(speaker, headset);
+        assert!(state.confirm(speaker, speaker_ready));
+        let speaker_display = state.snapshot(speaker_ready);
+        let returning = speaker_ready + Duration::from_millis(1);
+        mixer.begin(2, returning);
+        state.finish_release(speaker, Some(MonoFailure::Readback));
+        let returned = returning + Duration::from_millis(1);
+        mixer.settle(2, returned);
+        assert!(!mixer.current(speaker_ready));
+        assert!(mixer.current(returned));
+        assert!(!state.confirm(headset, returned));
+        assert!(!state.confirm(speaker, returned));
+        assert!(!state.request_if_current(speaker_display, false, returned));
+        assert!(state.request_if_current(state.snapshot(returned), true, returned));
+        let fresh = state.revision;
+        assert!(state.confirm(fresh, returned));
+        state.finish_release(speaker, Some(MonoFailure::Cleanup));
+        assert!(state.snapshot(returned).enabled);
+    }
+
+    #[test]
     fn w52_mono_readback_recovery_is_pending_without_old_receipt_or_new_request() {
         let mut s = State::default();
         let t = Instant::now();
