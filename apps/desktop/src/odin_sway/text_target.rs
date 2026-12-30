@@ -782,7 +782,14 @@ pub(crate) struct Guard {
 }
 
 impl Guard {
-    pub(crate) fn connect(owner: Owner) -> Result<(Option<Self>, Connection)> {
+    pub(crate) fn connect(owner: Owner, ticket: u64) -> Result<(Option<Self>, Connection)> {
+        // The host reserves before spawning this worker. A slow predecessor
+        // can no longer obtain a new ticket after a replacement was opened.
+        if let Owner::Game(app) = owner {
+            if !pending_focus(RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner()).as_ref(), ticket, app) {
+                return Err("retired keyboard request".into());
+            }
+        } else if ticket != 0 { return Err("invalid keyboard request".into()); }
         let session = Session::current(owner)?;
         let name = env::var("WAYLAND_DISPLAY")?;
         if !name.starts_with("wayland-") || name.contains('/') {
@@ -801,10 +808,12 @@ impl Guard {
         })??;
         socket.set_nonblocking(false)?;
         let conn = Connection::from_socket(socket)?;
-        let ticket = match owner {
-            Owner::Game(app) => remember_focus(app, session.compositor, initial),
-            _ => 0,
-        };
+        if let Owner::Game(app) = owner
+            && !bind_focus(&mut RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner()),
+                ticket, app, session.compositor, initial)
+        {
+            return Err("retired keyboard request".into());
+        }
         eprintln!("aurora-osk: target={}", match initial.map(|w| w.view.shell) {
             Some(TargetShell::Wayland) => "wayland", Some(TargetShell::XWayland) => "xwayland", None => "unverified",
         });
@@ -812,9 +821,8 @@ impl Guard {
     }
 
     fn owns_ticket(&self) -> bool {
-        self.ticket == 0 || RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner())
-            .as_ref().is_some_and(|r| r.ticket == self.ticket && r.retired.is_none()
-                && r.original == Some(self.initial))
+        self.ticket == 0 || ticket_can_deliver(
+            RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner()).as_ref(), self.ticket, self.initial)
     }
 
     fn observe_target(&self, stable: bool) -> bool {
@@ -823,6 +831,7 @@ impl Guard {
             if let Some(r) = RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
                 && r.ticket == self.ticket {
                 r.original = None;
+                r.revoked = true;
             }
         }
         live
@@ -1004,30 +1013,63 @@ impl ManagedMenuFullscreen {
 #[derive(Clone, Copy)]
 struct ReturnFocus {
     ticket: u64, app: u32, compositor: i32, original: Option<OwnedWindow>,
-    retired: Option<std::time::Instant>,
+    revoked: bool, retired: Option<std::time::Instant>,
+}
+impl ReturnFocus {
+    fn pending(ticket: u64, app: u32) -> Self {
+        Self { ticket, app, compositor: 0, original: None, revoked: false, retired: None }
+    }
+}
+fn pending_focus(record: Option<&ReturnFocus>, ticket: u64, app: u32) -> bool {
+    ticket != 0 && record.is_some_and(|r| r.ticket == ticket && r.app == app
+        && r.compositor == 0 && !r.revoked && r.retired.is_none())
+}
+fn bind_focus(slot: &mut Option<ReturnFocus>, ticket: u64, app: u32,
+    compositor: i32, original: Option<OwnedWindow>) -> bool {
+    if compositor <= 1 || !pending_focus(slot.as_ref(), ticket, app) { return false; }
+    let r = slot.as_mut().expect("exact reservation checked");
+    r.compositor = compositor;
+    r.original = original;
+    r.revoked = original.is_none();
+    true
+}
+fn revoke_record(slot: &mut Option<ReturnFocus>, ticket: u64, retired: Option<std::time::Instant>) {
+    if let Some(r) = slot.as_mut().filter(|r| ticket != 0 && r.ticket == ticket) {
+        r.revoked = true;
+        if let Some(at) = retired { r.retired.get_or_insert(at); }
+    }
 }
 fn ticket_can_deliver(record: Option<&ReturnFocus>, ticket: u64, window: OwnedWindow) -> bool {
-    record.is_some_and(|r| r.ticket == ticket && r.retired.is_none() && r.original == Some(window))
+    record.is_some_and(|r| r.ticket == ticket && r.compositor > 1 && !r.revoked
+        && r.retired.is_none() && r.original == Some(window))
 }
 
 static RETURN_FOCUS: std::sync::Mutex<Option<ReturnFocus>> = std::sync::Mutex::new(None);
 
-fn remember_focus(app: u32, compositor: i32, original: Option<OwnedWindow>) -> u64 {
+// Synchronous Host creation order, not asynchronous worker connect order.
+pub(crate) fn reserve_focus_ticket(owner: Owner) -> u64 {
+    let Owner::Game(app) = owner else { return 0; };
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut slot = RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner());
     let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
-    *RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(ReturnFocus {
-        ticket, app, compositor, original,
-        retired: original.is_none().then(std::time::Instant::now),
-    });
+    *slot = Some(ReturnFocus::pending(ticket, app));
     ticket
+}
+
+// Close/cancel revokes delivery immediately, independently of worker teardown.
+pub(crate) fn revoke_focus_ticket(ticket: u64) {
+    if ticket != 0 { revoke_record(&mut RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner()), ticket, None); }
+}
+pub(crate) fn retire_focus_ticket(ticket: u64) {
+    if ticket != 0 { revoke_record(&mut RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner()), ticket, Some(std::time::Instant::now())); }
 }
 
 #[cfg(test)]
 #[test]
 fn w36a_new_target_generation_or_ticket_rejects_queued_input() {
     let w = OwnedWindow { view: View { con: 2, pid: 3, shell: TargetShell::XWayland, xid: Some(4) }, started: 5, native_workspace: None };
-    let mut r = ReturnFocus { ticket: 8, app: 1, compositor: 7, original: Some(w), retired: None };
+    let mut r = ReturnFocus { ticket: 8, app: 1, compositor: 7, original: Some(w), revoked: false, retired: None };
     assert!(ticket_can_deliver(Some(&r), 8, w));
     assert!(!ticket_can_deliver(Some(&r), 9, w));
     assert!(!ticket_can_deliver(Some(&r), 8, OwnedWindow { started: 6, ..w }));
@@ -1048,10 +1090,7 @@ fn w33_observed_focus_loss_cannot_revive_old_input_lease() {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        if let Some(r) = RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-            && self.ticket != 0 && r.ticket == self.ticket {
-            r.retired = Some(std::time::Instant::now());
-        }
+        retire_focus_ticket(self.ticket);
     }
 }
 
@@ -1079,8 +1118,8 @@ fn may_return_from_home(tree: &Value, original: View, app: u32, launcher: u32) -
     matches!((active.as_slice(), targets.as_slice()), ([Some(a)], [Some(t)]) if a == t)
 }
 
-async fn focus_exact(socket: &mut UnixStream, view: View) -> Result<bool> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+async fn focus_exact(socket: &mut UnixStream, view: View, ticket: u64) -> Result<bool> {
+    use tokio::io::AsyncReadExt;
     // A focus-only I3 RunCommand. The existing presentation operation also
     // changes borders, and is not appropriate when merely closing an IME.
     let cmd = format!("[con_id={} pid={}] focus", view.con, view.pid);
@@ -1088,7 +1127,16 @@ async fn focus_exact(socket: &mut UnixStream, view: View) -> Result<bool> {
     msg.extend_from_slice(&(cmd.len() as u32).to_ne_bytes());
     msg.extend_from_slice(&0u32.to_ne_bytes());
     msg.extend_from_slice(cmd.as_bytes());
-    socket.write_all(&msg).await?;
+    // Wait for socket readiness without holding the generation lock, then
+    // enqueue the exact small focus-only command under that same lock. A
+    // partial/non-ready send is abandoned, never retried into a newer visit.
+    socket.writable().await?;
+    let sent = {
+        let record = RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner());
+        return_ticket_current(record.as_ref(), ticket, std::time::Instant::now())
+            && socket.try_write(&msg).is_ok_and(|n| n == msg.len())
+    };
+    if !sent { return Ok(false); }
     let mut header = [0u8; 14];
     socket.read_exact(&mut header).await?;
     if &header[..6] != b"i3-ipc" || header[10..] != [0u8; 4] { return Ok(false); }
@@ -1107,36 +1155,52 @@ enum FocusReturn {
 }
 
 fn take_focus_return(
-    slot: &mut Option<ReturnFocus>, app_id: Option<u32>, now: std::time::Instant,
+    slot: &mut Option<ReturnFocus>, app_id: Option<u32>, expected: Option<u64>, now: std::time::Instant,
 ) -> FocusReturn {
-    let Some(r) = *slot else { return FocusReturn::NotKeyboard; };
-    let legacy = r.original.is_some_and(|w| w.view.shell == TargetShell::XWayland);
+    let Some(r) = *slot else {
+        return if expected.is_some() { FocusReturn::LeaveUnchanged } else { FocusReturn::NotKeyboard };
+    };
+    // An exact old drawer may never consume, clear, or fall back through a
+    // different ticket, even for the same app. Unscoped menu returns must
+    // also leave a recent keyboard visit alone rather than stealing it.
+    if expected.is_some_and(|ticket| ticket != r.ticket || Some(r.app) != app_id) {
+        return FocusReturn::LeaveUnchanged;
+    }
     let expired = r.retired.is_some_and(|t| now.saturating_duration_since(t) > Duration::from_secs(3));
-    if Some(r.app) != app_id {
-        return if !legacy && !expired { FocusReturn::LeaveUnchanged } else { FocusReturn::NotKeyboard };
-    }
-    if legacy || expired {
-        // Keep the established XWayland return path.
+    if expired {
         *slot = None;
-        if expired { return FocusReturn::LeaveUnchanged; }
-    } else {
-        // An old dismissal must not consume the current live keyboard's
-        // ticket. After a retired ticket is used, remember the consumed
-        // state for the return window instead of falling back to an AppID.
-        if r.retired.is_none() { return FocusReturn::LeaveUnchanged; }
-        *slot = Some(ReturnFocus { original: None, ..r });
+        return if expected.is_some() { FocusReturn::LeaveUnchanged } else { FocusReturn::NotKeyboard };
     }
+    if expected.is_none() { return FocusReturn::LeaveUnchanged; }
+    let legacy = r.original.is_some_and(|w| w.view.shell == TargetShell::XWayland);
+    // Native return requires real teardown; keep the established XWayland
+    // early return only after this exact host has synchronously revoked.
+    if !r.revoked || (r.retired.is_none() && !legacy) { return FocusReturn::LeaveUnchanged; }
+    *slot = Some(ReturnFocus { original: None, ..r });
     match r.original {
         Some(original) => FocusReturn::Exact { ticket: r.ticket, app: r.app, compositor: r.compositor, original },
         None => FocusReturn::LeaveUnchanged,
     }
 }
 
+fn return_ticket_current(record: Option<&ReturnFocus>, ticket: u64, now: std::time::Instant) -> bool {
+    record.is_some_and(|r| r.ticket == ticket && r.revoked && r.original.is_none()
+        && r.retired.is_none_or(|at| now.saturating_duration_since(at) <= Duration::from_secs(3)))
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn restore_game_focus_via_sway(app_id: Option<u32>) -> bool {
+    restore_game_focus(app_id, None)
+}
+#[cfg(target_os = "linux")]
+pub(crate) fn restore_keyboard_focus_via_sway(app_id: Option<u32>, ticket: u64) -> bool {
+    restore_game_focus(app_id, Some(ticket))
+}
+#[cfg(target_os = "linux")]
+fn restore_game_focus(app_id: Option<u32>, expected: Option<u64>) -> bool {
     let plan = {
         let mut slot = RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner());
-        take_focus_return(&mut slot, app_id, std::time::Instant::now())
+        take_focus_return(&mut slot, app_id, expected, std::time::Instant::now())
     };
     let (ticket, app, compositor, original) = match plan {
         FocusReturn::NotKeyboard => return focus::restore_game_focus_via_sway(app_id),
@@ -1144,9 +1208,8 @@ pub(crate) fn restore_game_focus_via_sway(app_id: Option<u32>) -> bool {
         FocusReturn::Exact { ticket, app, compositor, original } => (ticket, app, compositor, original),
     };
     let native = original.view.shell == TargetShell::Wayland;
-    let still_current = move || !native || RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner())
-        .as_ref().is_some_and(|r| r.ticket == ticket && r.original.is_none()
-            && r.retired.is_some_and(|t| t.elapsed() <= Duration::from_secs(3)));
+    let still_current = move || return_ticket_current(
+        RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner()).as_ref(), ticket, std::time::Instant::now());
     // The host may call from its Tokio context. The bounded worker does not
     // nest block_on, emit keystrokes, promote windows or claim keyboard focus.
     let restored = std::thread::spawn(move || {
@@ -1182,7 +1245,7 @@ pub(crate) fn restore_game_focus_via_sway(app_id: Option<u32>) -> bool {
                         return Ok(false);
                     }
                 }
-                if !still_current() || !focus_exact(&mut s, original.view).await? { return Ok(false); }
+                if !still_current() || !focus_exact(&mut s, original.view, ticket).await? { return Ok(false); }
                 Ok::<_, Box<dyn std::error::Error>>(session.view().await.is_ok_and(|now| now == original) && still_current())
             }).await.is_ok_and(|r| r.unwrap_or(false))
         })
@@ -1510,17 +1573,56 @@ mod tests {
         let now = std::time::Instant::now();
         let w = OwnedWindow { view: View { con: 2, pid: 3, shell: TargetShell::Wayland, xid: None },
             started: 5, native_workspace: Some(10) };
-        let mut slot = Some(ReturnFocus { ticket: 8, app: 1, compositor: 7, original: Some(w), retired: None });
-        assert!(matches!(take_focus_return(&mut slot, Some(2), now), FocusReturn::LeaveUnchanged));
-        assert!(matches!(take_focus_return(&mut slot, Some(1), now), FocusReturn::LeaveUnchanged));
+        let mut slot = Some(ReturnFocus { ticket: 8, app: 1, compositor: 7, original: Some(w), revoked: false, retired: None });
+        assert!(matches!(take_focus_return(&mut slot, Some(2), Some(8), now), FocusReturn::LeaveUnchanged));
+        assert!(matches!(take_focus_return(&mut slot, Some(1), Some(8), now), FocusReturn::LeaveUnchanged));
         assert!(ticket_can_deliver(slot.as_ref(), 8, w));
-        slot.as_mut().unwrap().retired = Some(now);
-        assert!(matches!(take_focus_return(&mut slot, Some(1), now),
+        revoke_record(&mut slot, 8, Some(now));
+        assert!(matches!(take_focus_return(&mut slot, Some(1), Some(8), now),
             FocusReturn::Exact { ticket: 8, original, .. } if original == w));
         assert!(!ticket_can_deliver(slot.as_ref(), 8, w));
-        assert!(matches!(take_focus_return(&mut slot, Some(1), now), FocusReturn::LeaveUnchanged));
-        assert!(matches!(take_focus_return(&mut slot, Some(1), now + Duration::from_secs(4)), FocusReturn::LeaveUnchanged));
+        assert!(matches!(take_focus_return(&mut slot, Some(1), Some(8), now), FocusReturn::LeaveUnchanged));
+        assert!(matches!(take_focus_return(&mut slot, Some(1), Some(8), now + Duration::from_secs(4)), FocusReturn::LeaveUnchanged));
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn w53_m29d_same_game_reservation_rejects_late_worker_bind_cancel_and_focus_return() {
+        let now = std::time::Instant::now();
+        let window = OwnedWindow {
+            view: View { con: 2, pid: 3, shell: TargetShell::Wayland, xid: None },
+            started: 5, native_workspace: Some(10),
+        };
+        // Old worker starts, then same-app replacement reserves before either
+        // connects. Late old connect/cancel cannot make the new owner stale.
+        let mut slot = Some(ReturnFocus::pending(8, 1));
+        assert!(pending_focus(slot.as_ref(), 8, 1));
+        slot = Some(ReturnFocus::pending(9, 1));
+        assert!(!bind_focus(&mut slot, 8, 1, 7, Some(window)));
+        revoke_record(&mut slot, 8, Some(now));
+        assert!(pending_focus(slot.as_ref(), 9, 1));
+        assert!(matches!(take_focus_return(&mut slot, Some(1), Some(8), now), FocusReturn::LeaveUnchanged));
+        assert!(bind_focus(&mut slot, 9, 1, 7, Some(window)));
+        assert!(!bind_focus(&mut slot, 9, 1, 7, Some(window)));
+        assert!(!ticket_can_deliver(slot.as_ref(), 8, window));
+        assert!(ticket_can_deliver(slot.as_ref(), 9, window));
+        revoke_record(&mut slot, 8, None);
+        assert!(ticket_can_deliver(slot.as_ref(), 9, window));
+        // Actual close revokes immediately, before asynchronous teardown.
+        revoke_record(&mut slot, 9, None);
+        assert!(!ticket_can_deliver(slot.as_ref(), 9, window));
+        assert!(matches!(take_focus_return(&mut slot, Some(1), Some(9), now), FocusReturn::LeaveUnchanged));
+        revoke_record(&mut slot, 9, Some(now));
+        assert!(matches!(take_focus_return(&mut slot, Some(1), Some(8), now), FocusReturn::LeaveUnchanged));
+        assert!(matches!(take_focus_return(&mut slot, Some(1), None, now), FocusReturn::LeaveUnchanged));
+        assert!(matches!(take_focus_return(&mut slot, Some(1), Some(9), now), FocusReturn::Exact { ticket: 9, .. }));
+        assert!(return_ticket_current(slot.as_ref(), 9, now));
+        // A same-window replacement invalidates an already prepared return.
+        slot = Some(ReturnFocus::pending(10, 1));
+        assert!(!return_ticket_current(slot.as_ref(), 9, now));
+        revoke_record(&mut slot, 10, None);
+        assert!(!bind_focus(&mut slot, 10, 1, 7, Some(window)));
+        assert!(!ticket_can_deliver(slot.as_ref(), 10, window));
     }
 
     #[test]
@@ -1556,14 +1658,15 @@ mod tests {
         }
         let now = std::time::Instant::now();
         let own = OwnedWindow { view: original, started: 111, native_workspace: None };
-        let ticket = ReturnFocus { ticket: 17, app: 7, compositor: 112, original: Some(own), retired: Some(now) };
+        let ticket = ReturnFocus { ticket: 17, app: 7, compositor: 112, original: Some(own), revoked: true, retired: Some(now) };
         let mut slot = Some(ticket);
-        assert!(matches!(take_focus_return(&mut slot, Some(8), now), FocusReturn::NotKeyboard));
-        assert!(matches!(take_focus_return(&mut slot, Some(7), now),
+        assert!(matches!(take_focus_return(&mut slot, Some(8), Some(17), now), FocusReturn::LeaveUnchanged));
+        assert!(matches!(take_focus_return(&mut slot, Some(7), None, now), FocusReturn::LeaveUnchanged));
+        assert!(matches!(take_focus_return(&mut slot, Some(7), Some(17), now),
             FocusReturn::Exact { original, .. } if original == own));
-        assert!(slot.is_none());
+        assert!(return_ticket_current(slot.as_ref(), 17, now));
         slot = Some(ticket);
-        assert!(matches!(take_focus_return(&mut slot, Some(7), now + Duration::from_secs(4)),
+        assert!(matches!(take_focus_return(&mut slot, Some(7), Some(17), now + Duration::from_secs(4)),
             FocusReturn::LeaveUnchanged));
         assert!(slot.is_none());
     }
