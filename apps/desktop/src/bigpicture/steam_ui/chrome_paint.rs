@@ -1401,8 +1401,10 @@ fn paint_top_bar_with_radio_and_full(
         paint_download_capsule_with_text(&p.with_clip_rect(dl_rect), dl_rect, progress, state.download_focused, s, text_unit);
     }
 
-    // 4. The unread marker stays within the same cell as its bell and hit.
-    if state.unread_notifications > 0 && layout.bell_rect.is_positive() {
+    // 4. Native layout reserves the current account's inbox entry even at
+    // zero unread. The dot alone reflects the observed unread count. Keep
+    // the legacy fixture layout's historical zero-unread behavior.
+    if layout.bell_rect.is_positive() && (layout.live.is_some() || state.unread_notifications > 0) {
         paint_bell_cell(&p.with_clip_rect(layout.bell_rect), layout.bell_rect,
             state.unread_notifications, state.bell_focused, native_unit);
     }
