@@ -2298,7 +2298,7 @@ mod tests {
             // idle drawer use that snapshot, not Home's page scale or a
             // symmetric fallback grid with a hard-coded footer.
             for press in [false, true] {
-                let output = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
                     chrome::publish_root_launcher_geometry(ui.ctx(), full, Some(mode), picture);
                     let s = chrome::root_launcher_geometry_scale(ui.ctx()).expect("live ROOT scale");
                     let body = Rect::from_min_max(
@@ -2315,6 +2315,9 @@ mod tests {
                     );
                     assert_eq!(target, press.then_some(MainMenuTarget::Tab(Tab::Home)));
                 });
+                // This shape-only fixture has no texture painter; retire each frame's
+                // texture delta before inspecting the still-intact output shapes.
+                output.textures_delta.clear();
                 assert_eq!(focus.current, Some(home));
                 let (r, _) = focus.focused().expect("Home focus rectangle");
                 assert!((r.width() - width).abs() < 0.1, "{mode:?}: {r:?}");
