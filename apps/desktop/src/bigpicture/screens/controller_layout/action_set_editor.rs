@@ -507,62 +507,11 @@ mod tests{
         assert!(text.1.contains_rect(text.0.galley.rect.translate(text.0.pos.to_vec2())));
     }
 
-    // Temporary local FrameTextures consumer for M29R headless tests on base
-    // 1a3c3db9f (pre-M28LM). Replace with `crate::test_textures::FrameTextures`
-    // once M28LM merges into this branch.
-    #[derive(Default)]
-    struct LocalFrameTextures {
-        images: std::collections::HashMap<egui::TextureId, egui::ColorImage>,
-    }
-
-    impl LocalFrameTextures {
-        fn image(&self, id: egui::TextureId) -> Option<&egui::ColorImage> {
-            self.images.get(&id)
-        }
-
-        fn finish(&mut self, out: &mut egui::FullOutput) {
-            self.with_frame(out, |_, _| ());
-        }
-
-        fn with_frame<R>(
-            &mut self,
-            out: &mut egui::FullOutput,
-            inspect: impl FnOnce(&Self, &egui::FullOutput) -> R,
-        ) -> R {
-            let sets = std::mem::take(&mut out.textures_delta.set);
-            let frees = std::mem::take(&mut out.textures_delta.free);
-            for (id, deltas) in sets {
-                for delta in deltas {
-                    let egui::ImageData::Color(image) = delta.image;
-                    if let Some([ox, oy]) = delta.pos {
-                        let dst = self.images.get_mut(&id).expect("partial update target texture");
-                        let [dw, dh] = dst.size;
-                        let [sw, sh] = image.size;
-                        assert!(ox + sw <= dw && oy + sh <= dh, "partial texture delta within bounds");
-                        for y in 0..sh {
-                            for x in 0..sw {
-                                dst.pixels[(oy + y) * dw + (ox + x)] = image.pixels[y * sw + x];
-                            }
-                        }
-                    } else {
-                        self.images.insert(id, image.as_ref().clone());
-                    }
-                }
-            }
-            let result = inspect(self, out);
-            for id in frees {
-                self.images.remove(&id);
-            }
-            result
-        }
-    }
-
     #[test]
     fn m29r_private_set_edit_escape_rejects_first_frame_repeat_and_discarded_pass() {
         use egui::{Context, Event, Key, Modifiers, RawInput};
 
         let ctx = Context::default();
-        let mut textures = LocalFrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
         let esc = |pressed, repeat| Event::Key {
             key: Key::Escape,
@@ -592,7 +541,7 @@ mod tests{
                 let cancelled = escape_cancel_pressed(ui, can);
                 passes.push((ui.ctx().current_pass_index(), can, cancelled));
             });
-            textures.finish(&mut out);
+            crate::test_textures::finish_frame(&ctx, &mut out);
             passes
         };
 
@@ -600,6 +549,9 @@ mod tests{
         let _ = run(vec![], false, true, false, false);
         // Entry/first frame (confirm_after == frame): fresh Escape must not cancel.
         assert_eq!(run(vec![esc(true, false)], true, true, false, false), vec![(0, false, false)]);
+        // egui derives repeat from keys_down: only a release makes the next
+        // physical press a fresh edge. Keep the same Context across all frames.
+        assert_eq!(run(vec![esc(false, false)], false, false, false, false), vec![(0, false, false)]);
         // Unready frame: fresh Escape must not cancel.
         assert_eq!(run(vec![esc(true, false)], false, false, false, false), vec![(0, false, false)]);
         // Armed frame with held/repeating Escape (repeat: true): must not cancel.
@@ -609,8 +561,13 @@ mod tests{
         // Discarded pass 0 and follow-up pass 1: neither pass may cancel.
         let discarded = run(vec![esc(true, false)], true, false, true, false);
         assert!(discarded.len() >= 2 && discarded.iter().all(|&(_, can, cancelled)| !can && !cancelled));
+        assert_eq!(run(vec![esc(false, false)], true, false, false, false), vec![(0, true, false)]);
         // Disabled UI with fresh Escape: must not cancel.
         assert_eq!(run(vec![esc(true, false)], true, false, false, true), vec![(0, true, false)]);
+        // Re-enabling the surface while Escape is still down cannot cancel it,
+        // even if the input adapter marked the subsequent press as non-repeating.
+        assert_eq!(run(vec![esc(true, false)], true, false, false, false), vec![(0, true, false)]);
+        assert_eq!(run(vec![esc(false, false)], true, false, false, false), vec![(0, true, false)]);
         // Armed, enabled, non-discarded first pass with fresh Escape (repeat: false): cancels.
         assert_eq!(run(vec![esc(true, false)], true, false, false, false), vec![(0, true, true)]);
     }
@@ -645,15 +602,21 @@ mod tests{
         let (_, enabled_caption, is_enabled) = copy_row(&ctx_data, &cfg).unwrap();
         assert!(is_enabled && enabled_caption.contains("Drive"));
 
-        // Adding a conflicting history scope disables CopyBase and surfaces the reason.
+        // The newest matching history entry, not the legacy scope, selects
+        // the row. The other same-document selection still blocks copying.
         cfg.action_set_history.push(ctx_data.identity(0).unwrap());
+        let (walk, _, walk_enabled) = copy_row(&ctx_data, &cfg).unwrap();
+        assert_eq!(walk, Operation::CopyBase { parent: "Walk".into() });
+        assert!(!walk_enabled);
+        cfg.action_set_history.push(ctx_data.identity(1).unwrap());
+        assert_eq!(ctx_data.selected(&cfg), Some(1));
         let (op, disabled_caption, is_enabled) = copy_row(&ctx_data, &cfg).unwrap();
         assert!(!is_enabled && op == Operation::CopyBase { parent: "Drive".into() });
         assert!(disabled_caption.contains(copy_disabled_reason(i18n::language())));
 
         let egui_ctx = egui::Context::default();
         ui::install_fonts(&egui_ctx);
-        let mut textures = LocalFrameTextures::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         for scale in [1.0_f32, 1.25, 1.5] {
             for lang in i18n::Lang::ALL {
                 // Render the production row, not a reconstructed English caption.
@@ -692,14 +655,22 @@ mod tests{
                     );
                 });
                 textures.with_frame(&mut out, |frame, output| {
-                    assert!(frame.image(egui::TextureId::Managed(0)).is_some());
-                    let text = output.shapes.iter().find_map(|clipped| match &clipped.shape {
-                        egui::Shape::Text(text) if text.galley.job.text == caption => {
-                            Some((text, clipped.clip_rect))
-                        }
-                        _ => None,
-                    }).expect("painted disabled copy_row caption");
-                    assert!(text.1.contains_rect(text.0.galley.rect.translate(text.0.pos.to_vec2())));
+                    let clipped = output.shapes.iter().find(|clipped| matches!(&clipped.shape,
+                        egui::Shape::Text(text) if text.galley.job.text == caption))
+                        .expect("painted disabled copy_row caption");
+                    let egui::Shape::Text(text) = &clipped.shape else { unreachable!() };
+                    assert!(clipped.clip_rect.contains_rect(text.galley.rect.translate(text.pos.to_vec2())));
+                    let atlas_id = egui::TextureId::Managed(0);
+                    let atlas = frame.image(atlas_id).expect("resident font atlas");
+                    assert!(text.galley.rows.iter().flat_map(|row| &row.glyphs).any(|glyph| {
+                        let uv = &glyph.uv_rect;
+                        (uv.min[1]..uv.max[1]).any(|y| (uv.min[0]..uv.max[0]).any(|x|
+                            atlas[(usize::from(x), usize::from(y))].a() != 0))
+                    }), "caption glyphs have no uploaded ink: {lang:?}, {scale}");
+                    let meshes = egui_ctx.tessellate(vec![clipped.clone()], output.pixels_per_point);
+                    assert!(meshes.iter().any(|p| matches!(&p.primitive,
+                        egui::epaint::Primitive::Mesh(m) if m.texture_id == atlas_id && !m.indices.is_empty())),
+                        "no visible caption mesh: {lang:?}, {scale}");
                 });
             }
         }
