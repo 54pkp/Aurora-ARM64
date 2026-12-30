@@ -191,6 +191,9 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     feed_thread::retire_elsewhere(bp, ui.ctx());
     let retired_detail_scroll = super::steam_ui::detail::retire_status_reader_elsewhere(bp, ui, f);
+    let pos=if retired_detail_scroll.is_none(){
+        super::steam_ui::detail::prepare_detail_tab_resume(bp,ui,f,pos)
+    } else { pos };
     let top = f.view.top() - retired_detail_scroll.unwrap_or(pos);
     if !matches!(bp.page(), Page::Game(..)) {
         clear_game_notes(ui.ctx());
@@ -12530,17 +12533,15 @@ pub(crate) fn build_game_detail_model(
     };
     let store_online = f.app.state.online();
     let store_details = if !f.app.demo && (store_online || bp.steam_detail_tab == super::steam_ui::detail::DetailTab::GameInfo) {
-        with_store(f.app, f.actions, |store, _| {
-            if store_online {
-                store.details_result(id).and_then(Result::ok)
-            } else {
-                store.cached_details(id)
-            }
-        })
-        .flatten()
-    } else {
-        None
-    };
+        // The native Store methods revalidate the account/locale and retire
+        // old weak workers; offline additionally requires a cached visibility receipt.
+        with_store(f.app, f.actions, |store, ctx| {
+            if store.big_picture_access(ctx, id) != Some(Ok(true)) { return None; }
+            store.big_picture_details(ctx, id).and_then(Result::ok)
+        }).flatten()
+    } else { None };
+    let game_info_summary = store_details.as_deref()
+        .and_then(|details| project_game_info_summary(id, details));
     let developer_publisher = store_details
         .as_deref()
         .map(format_developer_publisher)
@@ -12576,7 +12577,104 @@ pub(crate) fn build_game_detail_model(
         has_community_news_page,
         controller_summary,
         developer_publisher,
+        game_info_summary,
     }
+}
+
+/// This projection receives only the already-admitted current Store details.
+/// Treat the description as plain text (not links or HTML), cap untrusted
+/// lengths, and use the existing cache-only portrait capability for the same AppID.
+fn project_game_info_summary(id: AppId, details: &store::Details) -> Option<super::steam_ui::detail::DetailGameInfoSummary> {
+    if id == 0 || details.app_id != id { return None; }
+    let description = details.short_description.split_whitespace().flat_map(|word| word.chars().chain(std::iter::once(' ')))
+        .take(1025).collect::<String>();
+    let mut description = description.trim().to_owned();
+    if description.chars().count() > 1024 {
+        description = description.chars().take(1023).chain(std::iter::once('…')).collect();
+    }
+    let cover = format!("{}{}", crate::image_cache::CACHED_ART_PREFIX,
+        model::art::capsule_for_locale(id, i18n::language().steam_name(), false));
+    Some(super::steam_ui::detail::DetailGameInfoSummary { description, cover })
+}
+
+/// Community is a real actor read, not general page visibility. Expose
+/// connection loss separately from absent authentication, without making a ticket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum DetailCommunityEntry {
+    PlatformUnavailable,
+    Unavailable,
+    SignedOut,
+    Offline,
+    Reconnecting,
+    Awaiting,
+    Ready { owner: model::SteamId, generation: u64 },
+}
+impl DetailCommunityEntry {
+    pub(in crate::bigpicture) fn reason(self) -> Option<&'static str> {
+        Some(match self {
+            Self::PlatformUnavailable | Self::Unavailable => t!("Unavailable"),
+            Self::SignedOut => t!("Sign in to Steam to read community content. Go back and reopen this page."),
+            Self::Offline => t!("Steam is offline"),
+            Self::Reconnecting => t!("Reconnecting…"),
+            Self::Awaiting => t!("This page needs a connection to Steam."),
+            Self::Ready { .. } => return None,
+        })
+    }
+}
+
+fn classify_detail_community_entry(platform:bool, valid:bool, owner:Option<model::SteamId>, link:client::Link,
+    ticket:Option<(model::SteamId,u64)>)->DetailCommunityEntry {
+    use DetailCommunityEntry::*;
+    if !platform {return PlatformUnavailable;}
+    if !valid {return Unavailable;}
+    let Some(owner)=owner else{return SignedOut;};
+    match link {
+        client::Link::Offline=>Offline,
+        client::Link::Reconnecting{..}=>Reconnecting,
+        client::Link::Online=>ticket.filter(|(current,generation)|*current==owner&&*generation!=0)
+            .map_or(Awaiting, |(owner,generation)| Ready{owner,generation}),
+    }
+}
+
+pub(in crate::bigpicture) fn detail_community_reader_entry(state:&client::State,demo:bool,id:AppId,
+    soundtrack:bool)->DetailCommunityEntry{
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let ticket=crate::builtin::hub::native_reader_owner(state);
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    let ticket=None;
+    classify_detail_community_entry(cfg!(all(target_os="linux",target_arch="aarch64")),
+        !demo&&id!=0&&!soundtrack,crate::offline_ui::session_owner(state),state.link,ticket)
+}
+
+#[test]
+fn m29v_community_reader_entry_distinguishes_link_from_login(){
+    use DetailCommunityEntry::*;
+    let ready=Some((7,8));
+    for (platform,owner,link,ticket,expected) in [
+        (true,None,client::Link::Offline,None,SignedOut),
+        (true,Some(7),client::Link::Offline,ready,Offline),
+        (true,Some(7),client::Link::Reconnecting{attempt:1,retry_in:5},ready,Reconnecting),
+        (true,Some(7),client::Link::Online,None,Awaiting),
+        (true,Some(9),client::Link::Online,ready,Awaiting),
+        (true,Some(7),client::Link::Online,Some((7,0)),Awaiting),
+        (true,Some(7),client::Link::Online,ready,Ready{owner:7,generation:8}),
+        (false,Some(7),client::Link::Online,ready,PlatformUnavailable),
+    ]{assert_eq!(classify_detail_community_entry(platform,true,owner,link,ticket),expected);}
+    assert_eq!(classify_detail_community_entry(true,false,Some(7),client::Link::Online,ready),Unavailable);
+}
+
+#[test]
+fn m29v_game_info_projects_current_cached_description_and_cover(){
+    let mut details=store::Details {app_id:7,short_description:"  Fixture
+ description ".into(),..Default::default()};
+    let got=project_game_info_summary(7,&details).unwrap();
+    assert_eq!(got.description,"Fixture description");
+    assert_eq!(got.cover,format!("{}{}",crate::image_cache::CACHED_ART_PREFIX,
+        model::art::capsule_for_locale(7,i18n::language().steam_name(),false)));
+    assert!(project_game_info_summary(8,&details).is_none());
+    assert!(project_game_info_summary(0,&details).is_none());
+    details.short_description="測".repeat(4000);
+    assert!(project_game_info_summary(7,&details).unwrap().description.chars().count()<=1024);
 }
 
 /// Losing a pinned installation is not the same as visiting a never-installed app.
@@ -13179,6 +13277,7 @@ fn dispatch_game_detail_action(
         }
         GameDetailAction::SelectTab(tab) => {
             if bp.steam_detail_tab != tab {
+                super::steam_ui::detail::save_detail_tab_switch(bp,ui,f,id,tab);
                 bp.steam_detail_tab = tab;
                 super::nav_sound::play_with_policy(
                     super::nav_sound::Cue::TabSwitch,
@@ -13258,24 +13357,25 @@ fn dispatch_game_detail_action(
         GameDetailAction::OpenNewsPost(idx) => {
             open_news_from_intent(bp, ui, f, id, idx, detail_news_intent_id());
         }
-        GameDetailAction::OpenCommunityHub => {
+        route @ (GameDetailAction::OpenCommunityHub | GameDetailAction::OpenGuides | GameDetailAction::OpenDiscussions) => {
+            let entry=detail_community_reader_entry(&f.app.state,f.app.demo,id,soundtrack);
+            if let Some(reason)=entry.reason(){
+                f.actions.push(Action::Toast(reason.into()));
+                return;
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !soundtrack && id != 0 { hub_reader::open(bp, f, id, hub_reader::Target::Hub); }
+            {
+                let target=match route {
+                    GameDetailAction::OpenCommunityHub=>hub_reader::Target::Hub,
+                    GameDetailAction::OpenGuides=>hub_reader::Target::Guides,
+                    _=>hub_reader::Target::Discussions,
+                };
+                hub_reader::open(bp,f,id,target);
+            }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            if id != 0 { f.actions.push(Action::Toast(t!("Unavailable").into())); }
+            let _=route;
         }
-        GameDetailAction::OpenGuides => {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !soundtrack && id != 0 { hub_reader::open(bp, f, id, hub_reader::Target::Guides); }
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            if id != 0 { f.actions.push(Action::Toast(t!("Unavailable").into())); }
-        }
-        GameDetailAction::OpenDiscussions => {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !soundtrack && id != 0 { hub_reader::open(bp, f, id, hub_reader::Target::Discussions); }
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            if id != 0 { f.actions.push(Action::Toast(t!("Unavailable").into())); }
-        }
+
     }
     ui.ctx().request_repaint();
 }
