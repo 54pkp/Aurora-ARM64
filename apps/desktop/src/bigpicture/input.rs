@@ -1838,10 +1838,10 @@ struct HeldDirections {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     blocked_magnifier: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    blocked_quick: bool,
+    blocked_quick: QuickAlias,
     // One physical Quick Access gesture may migrate between Misc and
     // Guide+South reports. Keep ownership until their joint neutral.
-    quick_latched: bool,
+    quick_latched: QuickAlias,
     pending_west: Option<Instant>,
     prev_buttons: u16,
     prev_misc: bool,
@@ -1887,6 +1887,26 @@ struct HeldDirections {
 fn quick_partner_mask(swap: bool) -> u16 {
     let confirm = if swap { BTN_B } else { BTN_A };
     confirm | if cfg!(all(target_os = "linux", target_arch = "aarch64")) { BTN_A } else { 0 }
+}
+
+/// A physical alias owns its original partner even if A/B exchange changes.
+/// Observe all representations until Guide, Misc and every owned partner are
+/// jointly neutral on this same pad. A new mapping is not a release.
+#[derive(Default, Clone, Copy)]
+struct QuickAlias {
+    partners: u16,
+}
+impl QuickAlias {
+    fn active(&self) -> bool { self.partners != 0 }
+    fn mask(&self, current: u16) -> u16 { self.partners | current }
+    fn claim(&mut self, current: u16) { self.partners = self.mask(current); }
+    fn retain_until_neutral(&mut self, current: u16, buttons: u16, misc: bool) {
+        if !self.active() { return; }
+        self.claim(current);
+        if !misc && buttons & (BTN_GUIDE | self.partners) == 0 {
+            self.partners = 0;
+        }
+    }
 }
 
 const CHORD_SHEET_HOLD_DELAY: Duration = Duration::from_millis(550);
@@ -2023,8 +2043,10 @@ impl HeldDirections {
         let mut fps_raw = QamFpsRawPad::default();
         fps_raw.observe(&sample, &mut 0, false, None);
         let quick = quick_partner_mask(swapped_ab());
-        let blocked_quick = sample.misc || sample.buttons & BTN_GUIDE != 0
-            && sample.buttons & quick != 0;
+        let mut blocked_quick = QuickAlias::default();
+        if sample.misc || sample.buttons & BTN_GUIDE != 0 && sample.buttons & quick != 0 {
+            blocked_quick.claim(quick);
+        }
         Self { last_raw: sample, blocked: sample, fps_raw, blocked_quick, ..Default::default() }
     }
 
@@ -2032,10 +2054,12 @@ impl HeldDirections {
     // epoch change. Its raw tail alone may no longer expose a complete chord.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn rebaseline(&mut self, sample: client::LauncherPadSample) {
-        let retired_quick = self.quick_latched || self.blocked_quick;
+        let retired_quick = self.quick_latched.partners | self.blocked_quick.partners;
         *self = Self::baseline(sample);
-        self.blocked_quick |= retired_quick && (sample.misc
-            || sample.buttons & (BTN_GUIDE | quick_partner_mask(swapped_ab())) != 0);
+        if retired_quick != 0 {
+            self.blocked_quick.claim(retired_quick);
+            self.blocked_quick.retain_until_neutral(quick_partner_mask(swapped_ab()), sample.buttons, sample.misc);
+        }
     }
 
     // A held button at wake is not a new press. Release each control
@@ -2052,14 +2076,14 @@ impl HeldDirections {
         // single-button reports need a joint release on this pad.
         const MAGNIFIER: u16 = BTN_GUIDE | BTN_LB;
         let quick = quick_partner_mask(swapped_ab());
-        if self.blocked_quick {
-            blocked.buttons |= sample.buttons & (BTN_GUIDE | quick);
+        if self.blocked_quick.active() {
+            blocked.buttons |= sample.buttons & (BTN_GUIDE | self.blocked_quick.mask(quick));
             blocked.misc |= sample.misc;
-            self.blocked_quick = sample.misc || sample.buttons & (BTN_GUIDE | quick) != 0;
+            self.blocked_quick.retain_until_neutral(quick, sample.buttons, sample.misc);
         } else if (blocked.misc || blocked.buttons & BTN_GUIDE != 0)
             && (sample.misc || sample.buttons & BTN_GUIDE != 0 && sample.buttons & quick != 0)
         {
-            self.blocked_quick = true;
+            self.blocked_quick.claim(quick);
         }
         if self.blocked_magnifier {
             blocked.buttons |= sample.buttons & MAGNIFIER;
@@ -2191,12 +2215,12 @@ impl HeldDirections {
         // without joint neutral. Do not touch earlier presses from other pads.
         let chord_quick = out[start..].contains(&Press::QuickAccess);
         let misc_edge = sample.misc && !self.prev_misc;
-        if self.quick_latched {
+        if self.quick_latched.active() {
             if let Some(at) = out[start..].iter().position(|p| *p == Press::QuickAccess) {
                 out.remove(start + at);
             }
         } else if chord_quick {
-            self.quick_latched = true;
+            self.quick_latched.claim(quick);
         } else if misc_edge {
             // A still-live other Guide chord owns the hold; otherwise Misc
             // supersedes a bare Guide release in this same ambiguous sample.
@@ -2206,16 +2230,14 @@ impl HeldDirections {
                 }
                 out.push(Press::QuickAccess);
             }
-            self.quick_latched = true;
+            self.quick_latched.claim(quick);
         }
-        if self.quick_latched && self.guide_down {
+        if self.quick_latched.active() && self.guide_down {
             self.guide_chorded = true;
             self.guide_sheet_deadline = None;
             self.guide_sheet_shown = false;
         }
-        if !sample.misc && sample.buttons & (BTN_GUIDE | quick) == 0 {
-            self.quick_latched = false;
-        }
+        self.quick_latched.retain_until_neutral(quick, sample.buttons, sample.misc);
         self.prev_misc = sample.misc;
 
         // D-pad.
@@ -2371,17 +2393,17 @@ impl HeldDirections {
                 self.guide_down = true;
                 // Only an overlapping X still in the chord window can be consumed.
                 let follows_held_x = self.prev_buttons & buttons & BTN_X != 0;
-                self.guide_chorded = follows_held_x || self.quick_latched;
+                self.guide_chorded = follows_held_x || self.quick_latched.active();
                 self.guide_sheet_deadline = (!self.guide_chorded).then_some(now + CHORD_SHEET_HOLD_DELAY);
                 self.guide_sheet_shown = false;
                 self.guide_b_deadline = None;
                 self.guide_b_bit = None;
                 self.guide_b_touched = false;
-                return (follows_held_x && self.pending_west.take().is_some() && !self.quick_latched)
+                return (follows_held_x && self.pending_west.take().is_some() && !self.quick_latched.active())
                     .then_some(Press::ToggleOsk);
             }
             let emit_guide = self.guide_down && !self.guide_chorded
-                && !self.guide_b_touched && !self.guide_sheet_shown && !self.quick_latched;
+                && !self.guide_b_touched && !self.guide_sheet_shown && !self.quick_latched.active();
             self.guide_down = false;
             self.guide_chorded = false;
             self.guide_sheet_deadline = None;
@@ -2393,7 +2415,8 @@ impl HeldDirections {
             self.release_guide_ls(now_ms);
             return emit_guide.then_some(Press::Guide);
         }
-        if !self.guide_down && (self.quick_latched || misc) && bit & quick_partner_mask(swap) != 0 {
+        if !self.guide_down && (self.quick_latched.active() || misc)
+            && bit & self.quick_latched.mask(quick_partner_mask(swap)) != 0 {
             return None;
         }
         if bit == BTN_X && !pressed {
@@ -4558,6 +4581,58 @@ mod tests {
             assert_eq!(run(swap,&[(confirm,true),(confirm,false),(0,false),
                 (confirm,false),(0,false)]),[Press::QuickAccess,Press::A]);
         }
+    }
+
+    #[test]
+    fn m26g_exchanged_quick_partner_stays_owned_until_joint_neutral() {
+        for old_swap in [false, true] {
+            let old_partner = if old_swap { BTN_B } else { BTN_A };
+            let new_swap = !old_swap;
+            let mut pad = HeldDirections::default();
+            let mut peer = HeldDirections::default();
+            let mut out = Vec::new();
+            let raw = |id, buttons, misc| client::LauncherPadSample { id, buttons, misc, ..Default::default() };
+            pad.update_sample_with_swap(&raw(1, BTN_GUIDE | old_partner, false), &mut out, old_swap);
+            assert_eq!(out, [Press::QuickAccess]);
+            // Guide was released, but the physical partner stays down during
+            // exchange. It can roll back into Guide+partner / Misc without
+            // opening a second standalone menu on Guide release.
+            for (buttons, misc) in [(old_partner,false),(old_partner|BTN_GUIDE,false),
+                (old_partner,false),(old_partner,true),(old_partner,false)] {
+                pad.update_sample_with_swap(&raw(1,buttons,misc), &mut out, new_swap);
+                assert_eq!(out, [Press::QuickAccess]);
+                assert!(pad.quick_latched.active());
+            }
+            // Another physical pad's independently released Guide is valid.
+            peer.update_sample_with_swap(&raw(2,BTN_GUIDE,false),&mut out,new_swap);
+            peer.update_sample_with_swap(&raw(2,0,false),&mut out,new_swap);
+            assert_eq!(out,[Press::QuickAccess,Press::Guide]);
+            pad.update_sample_with_swap(&raw(1,0,false),&mut out,new_swap);
+            assert!(!pad.quick_latched.active());
+            pad.update_sample_with_swap(&raw(1,BTN_GUIDE,false),&mut out,new_swap);
+            pad.update_sample_with_swap(&raw(1,0,false),&mut out,new_swap);
+            assert_eq!(out,[Press::QuickAccess,Press::Guide,Press::Guide]);
+        }
+    }
+
+    #[test]
+    fn m26g_quick_alias_policy_retains_old_partner_across_exchange_and_rebaseline() {
+        let mut alias = QuickAlias::default();
+        alias.claim(BTN_B);
+        alias.retain_until_neutral(BTN_A, BTN_B, false);
+        assert!(alias.active());
+        assert_eq!(alias.mask(BTN_A), BTN_A | BTN_B);
+        // Simulate a scope retirement carrying exactly the owned old mask.
+        let mut blocked = QuickAlias::default();
+        blocked.claim(alias.partners);
+        blocked.retain_until_neutral(BTN_A, BTN_B | BTN_GUIDE, false);
+        blocked.retain_until_neutral(BTN_A, BTN_B, false);
+        assert!(blocked.active());
+        blocked.retain_until_neutral(BTN_A, 0, true);
+        assert!(blocked.active());
+        blocked.retain_until_neutral(BTN_A, 0, false);
+        assert!(!blocked.active());
+        assert_eq!(blocked.mask(BTN_A), BTN_A);
     }
 
     #[test]
