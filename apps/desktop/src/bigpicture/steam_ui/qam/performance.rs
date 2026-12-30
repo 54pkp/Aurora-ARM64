@@ -2031,7 +2031,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024., 640.));
         let mut menu = PresetPreview::default();
         menu.open(1);
-        let frame = |menu: &mut PresetPreview, input: Option<Press>| {
+        let mut frame = |menu: &mut PresetPreview, input: Option<Press>| {
             if let Some(input) = input {
                 menu.input(input);
             }
@@ -2060,7 +2060,7 @@ mod tests {
         assert!(preset_dropdown_scale(screen, 3.0).is_some_and(|s| s < 3.0));
         let mut menu = PresetPreview::default();
         menu.open(1);
-        let frame = |menu: &mut PresetPreview, screen, input| {
+        let mut frame = |menu: &mut PresetPreview, screen, input| {
             if let Some(input) = input {
                 menu.input(input);
             }
