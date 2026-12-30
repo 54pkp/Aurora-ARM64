@@ -1128,7 +1128,18 @@ impl Default for DualStageTriggerState {
     }
 }
 
+/// Two percentage points of normalized physical travel. Use a lower threshold
+/// only while held so small ADC oscillations do not create fresh digital edges.
+pub(super) const TRIGGER_STAGE_RELEASE_BAND: f32 = 0.02;
+
 impl DualStageTriggerState {
+    fn threshold_down(value: f32, threshold: f32, was_down: bool) -> bool {
+        if was_down {
+            value > (threshold - TRIGGER_STAGE_RELEASE_BAND).max(0.0)
+        } else {
+            value >= threshold
+        }
+    }
     pub fn new(config: DualStageTriggerConfig) -> Self {
         Self {
             config: config.clamped(),
@@ -1177,8 +1188,8 @@ impl DualStageTriggerState {
 
         match cfg.mode {
             TriggerResponseMode::SimpleThreshold => {
-                self.soft_active = a >= cfg.soft_pull_threshold;
-                self.full_active = a >= cfg.full_pull_threshold;
+                self.soft_active = Self::threshold_down(a, cfg.soft_pull_threshold, self.soft_active);
+                self.full_active = Self::threshold_down(a, cfg.full_pull_threshold, self.full_active);
             }
             TriggerResponseMode::HairTrigger => {
                 self.eval_hair_trigger(a, cfg);
@@ -1258,7 +1269,11 @@ impl DualStageTriggerState {
     }
 
     fn eval_hip_fire(&mut self, a: f32, cfg: DualStageTriggerConfig, exclusive: bool) {
-        if a < cfg.soft_pull_threshold {
+        // A tiny dip below the soft press point is not the end of the
+        // gesture: retain the original direct-full versus soft-first choice.
+        if !Self::threshold_down(
+            a, cfg.soft_pull_threshold, self.hip_lock != HipFireLock::None,
+        ) {
             self.hip_lock = HipFireLock::None;
             self.soft_active = false;
             self.full_active = false;
@@ -1269,7 +1284,7 @@ impl DualStageTriggerState {
             HipFireLock::None => {
                 if a >= cfg.full_pull_threshold {
                     // Direct jump from below soft threshold straight to full pull:
-                    // skip soft pull until the trigger returns below soft_pull_threshold.
+                    // skip soft pull until the trigger leaves the soft release band.
                     self.hip_lock = HipFireLock::FullSkippedSoft;
                     self.soft_active = false;
                     self.full_active = true;
@@ -1282,14 +1297,14 @@ impl DualStageTriggerState {
             }
             HipFireLock::FullSkippedSoft => {
                 self.soft_active = false;
-                self.full_active = a >= cfg.full_pull_threshold;
+                self.full_active = Self::threshold_down(a, cfg.full_pull_threshold, self.full_active);
             }
             HipFireLock::SoftOnly => {
                 self.soft_active = true;
                 self.full_active = if exclusive {
                     false
                 } else {
-                    a >= cfg.full_pull_threshold
+                    Self::threshold_down(a, cfg.full_pull_threshold, self.full_active)
                 };
             }
         }
