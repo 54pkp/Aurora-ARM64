@@ -175,7 +175,7 @@ pub(super) type PulseStamp = u64;
 /// The actual opened motor, not the UI route or hardware model, owns the last
 /// successful write. Legacy identify and game/UI writers are never test leases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MotorSource { Diagnostic(PulseStamp), Other }
+pub(super) enum MotorSource { Diagnostic(PulseStamp), Game { origin: u32, ticket: u64 }, Other }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MotorTransport { Sdl, Evdev, Hidraw }
@@ -196,6 +196,7 @@ struct MotorLease {
     source: MotorSource,
     transport: MotorTransport,
     deadline: Instant,
+    motors: (u16, u16),
     revoked: bool,
     sdl_stop_attempts: u8,
     sdl_last_stop: Option<Instant>,
@@ -203,6 +204,9 @@ struct MotorLease {
 
 #[derive(Default)]
 pub(super) struct AcceptedMotor {
+    // Keep the last writer's notification beyond natural expiry so a later
+    // UI/diagnostic writer can fence that retired game's scheduled repeats.
+    game_signal: Option<(MotorSource,std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     lease: Option<MotorLease>,
     serial: u64,
     route_generation: u64,
@@ -225,9 +229,10 @@ impl AcceptedMotor {
         let Some(serial) = self.serial.checked_add(1) else { return MotorWrite::Blocked; };
         // No receipt/ownership mutation from a failed driver submission.
         let Some(accepted_at) = deliver() else { return MotorWrite::Rejected; };
+        if self.game_signal.as_ref().is_some_and(|(old,_)| *old != source) { self.fence_game(); }
         self.serial = serial;
         self.lease = if ms != 0 && motors != (0, 0) {
-            Some(MotorLease { serial, source, transport, revoked: false,
+            Some(MotorLease { serial, source, transport, motors, revoked: false,
                 deadline: accepted_at + Duration::from_millis(u64::from(ms)),
                 sdl_stop_attempts: 0, sdl_last_stop: None })
         } else { None };
@@ -261,7 +266,58 @@ impl AcceptedMotor {
         if stop_exact() { self.lease = None; }
     }
 
-    pub(super) fn retire(&mut self) { self.retired = true; }
+    pub(super) fn bind_game(&mut self, source:MotorSource, signal:std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        if self.lease.is_some_and(|l| l.source == source && matches!(source,MotorSource::Game {..})) {
+            self.game_signal = Some((source,signal));
+        }
+    }
+
+    fn fence_game(&mut self) {
+        if let Some((_,signal)) = self.game_signal.take() { signal.store(false,std::sync::atomic::Ordering::Release); }
+    }
+
+    pub(super) fn cursor(&self) -> (u64, u64) { (self.route_generation, self.serial) }
+
+    // A periodic refresh can renew only the original accepted writer. A new
+    // physical handle, later UI write, expired lease or revoked route cannot inherit it.
+    pub(super) fn can_refresh_game(&self, source: MotorSource, now: Instant) -> bool {
+        !self.retired && matches!(source, MotorSource::Game { .. }) && self.lease.is_some_and(|l|
+            l.source == source && !l.revoked && now < l.deadline)
+    }
+
+    // Called by the Linux reader on the *accepted handle*, never by resolving a
+    // stale zero against the current pair. Keep the original deadline when scaling.
+    pub(super) fn reconcile_game(&mut self, now: Instant,
+        policy: impl FnOnce(u32, u64) -> Option<(u16, u16)>,
+        mut write_exact: impl FnMut((u16,u16), u32) -> bool) {
+        self.expire(now);
+        let Some(l) = &mut self.lease else { return };
+        let MotorSource::Game { origin, ticket } = l.source else { return };
+        let next = (!self.retired && !l.revoked).then(|| policy(origin,ticket)).flatten()
+            .filter(|v| *v != (0,0));
+        if let Some(motors) = next {
+            if l.motors == motors { return; }
+            if l.transport == MotorTransport::Evdev {
+                // The worker updates only this serial's already uploaded effect.
+                l.motors = motors;
+                return;
+            }
+            let left = l.deadline.saturating_duration_since(now).as_millis().min(u128::from(u32::MAX)) as u32;
+            if left > 0 && write_exact(motors, left) { l.motors = motors; return; }
+        }
+        l.revoked = true;
+        if l.transport != MotorTransport::Sdl || l.sdl_stop_attempts >= SDL_STOP_ATTEMPTS
+            || l.sdl_last_stop.is_some_and(|last| now.saturating_duration_since(last) < SDL_STOP_RETRY) { return; }
+        l.sdl_stop_attempts += 1;
+        l.sdl_last_stop = Some(now);
+        if write_exact((0,0), 0) { self.lease = None; }
+    }
+
+    pub(super) fn evdev_motors(&self, serial: u64, now: Instant) -> Option<(u16,u16)> {
+        self.lease.filter(|_| self.owns_evdev(serial, now)).map(|l| l.motors)
+    }
+
+    pub(super) fn retire(&mut self) { self.fence_game(); self.retired = true; }
 
     pub(super) fn route_generation(&self) -> u64 { self.route_generation }
 
@@ -274,10 +330,11 @@ impl AcceptedMotor {
     // SDL stops only on the original reader; Evdev erases the original FD's
     // exact effect. Neither path takes ownership from a non-test writer.
     pub(super) fn invalidate_route(&mut self) {
+        self.fence_game();
         if let Some(next) = self.route_generation.checked_add(1) { self.route_generation = next; }
         else { self.retire(); }
         if let Some(lease) = self.lease.as_mut()
-            && matches!(lease.source, MotorSource::Diagnostic(_))
+            && !matches!(lease.source, MotorSource::Other)
         {
             lease.revoked = true;
         }
@@ -341,6 +398,39 @@ struct DiagnosticGainPermit {
 
 static DIAGNOSTIC_GAIN_REVISION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
+
+// Record Off boundaries at the configuration writers, even if Off/On
+// both happen between samples. A device calibration revokes only that key.
+static GAME_GLOBAL_OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GAME_DEFAULT_OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GAME_PAD_OFF: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<String,u64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(super) fn game_rumble_off() { advance_gain_revision(&GAME_GLOBAL_OFF); }
+
+pub(super) fn game_calibration_changed(old: &super::ControllerSettings, new: &super::ControllerSettings) {
+    if old.calibration.rumble_enabled && !new.calibration.rumble_enabled { advance_gain_revision(&GAME_DEFAULT_OFF); }
+    let mut epochs = GAME_PAD_OFF.lock().unwrap_or_else(|e| e.into_inner());
+    for key in old.device_calibrations.keys().chain(new.device_calibrations.keys()).collect::<std::collections::BTreeSet<_>>() {
+        if old.calibration_for(key).rumble_enabled && !new.calibration_for(key).rumble_enabled {
+            let entry = epochs.entry(key.clone()).or_default();
+            *entry = entry.saturating_add(1);
+        }
+    }
+}
+
+pub(super) fn game_policy(key: &str) -> ((u64,u64,u64), RumbleConfig, bool) {
+    // Consistent snapshot with both writers; neither takes the other config lock.
+    let cfg = super::settings_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let ergo = super::ergonomics_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let global = GAME_GLOBAL_OFF.load(std::sync::atomic::Ordering::Acquire);
+    let local = GAME_PAD_OFF.lock().unwrap_or_else(|e| e.into_inner()).get(key).copied().unwrap_or_default();
+    let default = if cfg.device_calibrations.contains_key(key) { 0 } else {
+        GAME_DEFAULT_OFF.load(std::sync::atomic::Ordering::Acquire)
+    };
+    ((global,local,default), ergo.rumble, [global,local,default].into_iter().all(|v| v != u64::MAX)
+        && cfg.calibration_for(key).rumble_enabled)
+}
 
 fn advance_gain_revision(revision: &std::sync::atomic::AtomicU64) {
     use std::sync::atomic::Ordering;
@@ -654,6 +744,128 @@ impl InstancePulses {
         let entry = self.entries.get(id)?;
         entry.state.observed(entry.age(now)?)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_active_game_rumble_reconciles_policy_without_raw_feedback_edge() {
+    use crate::vpad::LinkRecovery;
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let raw = (1000,2000);
+    let scaled = |gain| move |(a,b)| {
+        let config = RumbleConfig { intensity_pct:gain, ..Default::default() };
+        super::scale_rumble_motors(config,true,a,b)
+    };
+    let mut origin = LinkRecovery::default();
+    let mut old = AcceptedMotor::default();
+    let mut replacement = AcceptedMotor::default();
+    origin.game_scope(42,Some((1,7)));
+    let (ticket,motors,edge) = origin.observe_game(Some((raw,true)), (0,0,0), scaled(70)).unwrap();
+    let game = MotorSource::Game { origin:11,ticket };
+    assert!(edge);
+    assert_eq!(motors,(700,1400));
+    assert!(old.write(game,MotorTransport::Sdl,motors,30_000,t,||Some(t)).accepted());
+    assert!(origin.observe_game(None,(0,0,0),scaled(30)).is_none());
+    let mut writes = Vec::new();
+    for ms in [100,100,101] {
+        old.reconcile_game(at(ms),|id,k| (id==11).then(||origin.game_motors(k)).flatten(),
+            |m,d| {writes.push((m,d)); true});
+    }
+    assert_eq!(writes,[((300,600),29_900)]);
+    assert!(!replacement.can_refresh_game(game,at(101)));
+    // Off -> On occurred under the writer lock without a reader sample or FF edge.
+    assert!(origin.observe_game(None,(1,0,0),scaled(70)).is_none());
+    assert!(origin.observe_game(Some((raw,false)),(1,0,0),scaled(70)).is_none());
+    for ms in [102,102,117,118,134,150,166] {
+        old.reconcile_game(at(ms),|_,k|origin.game_motors(k), |m,d| {writes.push((m,d));false});
+        replacement.reconcile_game(at(ms),|_,_|None,|_,_| panic!("never stop a replacement motor"));
+    }
+    assert_eq!(&writes[1..], [((0,0),0);3]);
+    assert!(!old.can_refresh_game(game,at(200)));
+    let (later,motors,_) = origin.observe_game(Some((raw,true)),(1,0,0),scaled(30)).unwrap();
+    let new = MotorSource::Game { origin:11,ticket:later };
+    assert_ne!(new,game);
+    assert!(old.write(new,MotorTransport::Sdl,motors,30_000,at(200),||Some(at(200))).accepted());
+    // The old companion remains connected; rebind retires *its* accepted write.
+    old.invalidate_route();
+    origin.game_scope(42,Some((1,8)));
+    old.reconcile_game(at(210), |_,_|Some(raw), |m,d| {writes.push((m,d));true});
+    assert_eq!(writes.last(),Some(&((0,0),0)));
+    assert!(origin.observe_game(Some((raw,false)),(1,0,0),scaled(70)).is_none());
+    let (latest,motors,_) = origin.observe_game(Some((raw,true)),(1,0,0),scaled(70)).unwrap();
+    let last = MotorSource::Game { origin:11,ticket:latest };
+    assert!(replacement.write(last,MotorTransport::Sdl,motors,30_000,at(220),||Some(at(220))).accepted());
+    replacement.bind_game(last,origin.owner_signal().unwrap());
+    assert!(replacement.write(MotorSource::Other,MotorTransport::Sdl,(8,9),50,at(221),||Some(at(221))).accepted());
+    assert!(origin.prepare_game_poll((1,0,0),true));
+    assert_eq!(origin.game_motors(latest),None);
+    assert!(!replacement.can_refresh_game(last,at(222)));
+    replacement.reconcile_game(at(222),|_,_|None,|_,_|panic!("must not stop the later UI writer"));
+    assert!(replacement.write(MotorSource::Diagnostic(77),MotorTransport::Sdl,(2,3),120,at(300),||Some(at(300))).accepted());
+    replacement.reconcile_game(at(301),|_,_|None,|_,_|panic!("must not stop a diagnostic"));
+}
+
+#[cfg(all(test,target_os="linux"))]
+#[test]
+fn w53_linux_reader_ff_recording_drives_fake_sdl_and_evdev_at_original_deadline() {
+    use crate::vpad::{LinkRecovery,recorded_feedback};
+    for transport in [MotorTransport::Sdl,MotorTransport::Evdev] {
+        let mut ff = recorded_feedback((1000,2000));
+        let mut source = LinkRecovery::default();
+        let mut motor = AcceptedMotor::default();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut writes = Vec::new();
+        let mut id = 0;
+        for (ms,play,epoch,gain) in [(0,true,0,70),(100,false,0,30),(101,false,0,30),
+            (110,false,1,70),(111,false,1,70),(20_110,false,1,70),(20_112,true,1,70)] {
+            let enabled = true;
+            let boundary = source.prepare_game_poll((epoch,0,0),enabled);
+            let sample = ff(at(ms),play,boundary);
+            let config = RumbleConfig { enabled,intensity_pct:gain, ..Default::default() };
+            if let Some((ticket,m,fresh)) = source.observe_game(sample,(epoch,0,0),
+                |(a,b)|super::scale_rumble_motors(config,enabled,a,b)) {
+                let s = MotorSource::Game{origin:1,ticket};
+                assert!(fresh || motor.can_refresh_game(s,at(ms)));
+                let length = if transport == MotorTransport::Evdev {120} else {30_000};
+                let MotorWrite::Accepted(Some(serial)) = motor.write(s,transport,m,length,at(ms),
+                    || {writes.push((ms,m));Some(at(ms))}) else {panic!()};
+                id = serial;
+                motor.bind_game(s,source.owner_signal().unwrap());
+            }
+            motor.reconcile_game(at(ms),|_,k|source.game_motors(k),
+                |m,left| {if m != (0,0) {assert_eq!(left,29_900);} writes.push((ms,m));true});
+            if transport == MotorTransport::Evdev && ms == 100 {assert_eq!(motor.evdev_motors(id,at(ms)),Some((300,600)));}
+            if transport == MotorTransport::Evdev && ms == 110 {assert_eq!(motor.evdev_motors(id,at(ms)),None);}
+        }
+        if transport == MotorTransport::Sdl {
+            assert_eq!(writes,[(0,(700,1400)),(100,(300,600)),(110,(0,0)),(20_112,(700,1400))]);
+        } else {
+            assert_eq!(writes,[(0,(700,1400)),(20_112,(700,1400))]); // same effect rescaled, no re-play
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_game_evdev_rescales_and_erases_only_the_original_accepted_effect() {
+    let t = Instant::now();
+    let mut motor = AcceptedMotor::default();
+    let game = MotorSource::Game { origin:7,ticket:3 };
+    let MotorWrite::Accepted(Some(id)) = motor.write(game,MotorTransport::Evdev,(700,350),120,t,||Some(t)) else {panic!()};
+    let now = t + Duration::from_millis(100);
+    motor.reconcile_game(now, |_,_|Some((300,150)), |_,_|panic!("no SDL write for evdev"));
+    assert_eq!(motor.evdev_motors(id,now),Some((300,150)));
+    assert_eq!(motor.evdev_motors(id,t + Duration::from_millis(120)),None);
+    let prior = motor.cursor();
+    motor.invalidate_route();
+    assert_ne!(motor.cursor(),prior);
+    assert_eq!(motor.evdev_motors(id,now),None);
+    assert!(motor.write(MotorSource::Other,MotorTransport::Sdl,(3,2),120,now,||Some(now)).accepted());
+    motor.finish_evdev(id);
+    assert_eq!(motor.write(MotorSource::Diagnostic(51),MotorTransport::Sdl,(1,1),120,now,
+        ||panic!("later UI remains live")),MotorWrite::Blocked);
 }
 
 #[cfg(test)]
