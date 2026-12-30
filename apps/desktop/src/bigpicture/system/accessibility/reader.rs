@@ -881,6 +881,7 @@ mod linux {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_textures::FrameTextures;
     use super::*;
 
     fn on() -> ReaderSettings {
@@ -1305,10 +1306,10 @@ mod tests {
     }
 
     fn retained_focus(
-        ctx: &egui::Context, state: &mut Mailbox, now: Instant,
+        ctx: &egui::Context, textures: &mut FrameTextures, state: &mut Mailbox, now: Instant,
         focus: Option<(focus::Scope, &'static str, &'static str)>,
     ) {
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             focus::begin(ctx, true);
             let scope = focus.map(|(scope, _, _)| scope);
@@ -1328,7 +1329,8 @@ mod tests {
                 }
                 focus::Effect::None => {}
             }
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     fn ready(state: &mut Mailbox, at: Instant, live: i18n::Lang) -> Utterance {
@@ -1434,6 +1436,7 @@ mod tests {
     fn w52_m24g_nested_cover_and_reflow_announces_only_retained_public_parent() {
         use crate::bigpicture::focus_arbitrator::{FocusArbitratorState,FocusEvent,ForegroundLayer};
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut state=Mailbox::default();
         let mut sink=FakeOutput::default();
         let mut stack=FocusArbitratorState::new();
@@ -1443,24 +1446,24 @@ mod tests {
         accept_probe(&mut state,now,en);
         let parent=focus::Scope{owner:1,login:2,visit:3,layer:focus::Layer::Menu};
         stack.apply_event(FocusEvent::OpenLeftMenu);
-        retained_focus(&ctx,&mut state,now,Some((parent,"safe-parent","Public parent")));
+        retained_focus(&ctx, &mut textures, &mut state,now,Some((parent,"safe-parent","Public parent")));
         let speaking=ready(&mut state,now,en);
         assert!(sink.handoff(&state,&speaking,en));
         // Same static semantic row after scale/time repaint must not enqueue.
-        retained_focus(&ctx,&mut state,now+Duration::from_millis(20),Some((parent,"safe-parent","Public parent")));
+        retained_focus(&ctx, &mut textures, &mut state,now+Duration::from_millis(20),Some((parent,"safe-parent","Public parent")));
         assert!(state.pending.is_none());
         stack.apply_event(FocusEvent::OpenModal);
-        retained_focus(&ctx,&mut state,now,None);
+        retained_focus(&ctx, &mut textures, &mut state,now,None);
         stack.apply_event(FocusEvent::OpenOsk);
-        retained_focus(&ctx,&mut state,now,None);
+        retained_focus(&ctx, &mut textures, &mut state,now,None);
         assert!(!state.can_output(speaking.generation,en));
         assert!(state.pending.is_none());
         state.finish_output(speaking.generation,en,Some(false));
         assert_eq!(stack.apply_event(FocusEvent::CloseTopOverlay).active_layer,ForegroundLayer::ModalDialog);
-        retained_focus(&ctx,&mut state,now,None);
+        retained_focus(&ctx, &mut textures, &mut state,now,None);
         assert!(matches!(state.next_work(now+FOCUS_SETTLE,en),Work::Idle));
         assert_eq!(stack.apply_event(FocusEvent::CloseTopOverlay).active_layer,ForegroundLayer::LeftSteamMenu);
-        retained_focus(&ctx,&mut state,now,Some((parent,"safe-parent","Public parent")));
+        retained_focus(&ctx, &mut textures, &mut state,now,Some((parent,"safe-parent","Public parent")));
         let returned=ready(&mut state,now,en);
         assert!(sink.handoff(&state,&returned,en));
         state.finish_output(returned.generation,en,Some(true));
@@ -1468,8 +1471,8 @@ mod tests {
         // Another account/lock loss while the returned focus is queued must
         // retire it and never replay a private or old-session label.
         let other=focus::Scope{owner:8,login:9,..parent};
-        retained_focus(&ctx,&mut state,now,Some((other,"safe-parent","Public parent")));
-        retained_focus(&ctx,&mut state,now,None);
+        retained_focus(&ctx, &mut textures, &mut state,now,Some((other,"safe-parent","Public parent")));
+        retained_focus(&ctx, &mut textures, &mut state,now,None);
         assert!(matches!(state.next_work(now+FOCUS_SETTLE,en),Work::Idle));
         assert_eq!(sink.0.len(),2);
     }
@@ -1477,6 +1480,7 @@ mod tests {
     #[test]
     fn w52_reader_same_page_reflow_recovers_only_a_not_yet_delivered_focus() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut box_ = Mailbox::default();
         let en = i18n::Lang::English;
         let page = focus::Scope { owner: 1, login: 2, visit: 3, layer: focus::Layer::Page };
@@ -1485,9 +1489,9 @@ mod tests {
         let start = Instant::now();
         box_.configure(on(), en);
         accept_probe(&mut box_, start, en);
-        let frame = |box_: &mut Mailbox, tick, visible: bool, covered: bool| {
+        let frame = |textures: &mut FrameTextures, box_: &mut Mailbox, tick, visible: bool, covered: bool| {
             let at = start + Duration::from_millis(tick);
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let ctx = ui.ctx();
                 focus::begin(ctx, true);
                 let scope = (!covered).then_some(page);
@@ -1502,23 +1506,24 @@ mod tests {
                     focus::Effect::RecoverClipped(label) => { box_.recover_clipped(&label, at, en); }
                     focus::Effect::None => {}
                 }
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         };
-        frame(&mut box_, 0, true, false);
-        frame(&mut box_, 16, false, false);
+        frame(&mut textures, &mut box_, 0, true, false);
+        frame(&mut textures, &mut box_, 16, false, false);
         assert!(box_.pending.is_none());
-        frame(&mut box_, 32, true, false);
-        frame(&mut box_, 48, true, false);
+        frame(&mut textures, &mut box_, 32, true, false);
+        frame(&mut textures, &mut box_, 48, true, false);
         let at = start + Duration::from_millis(48);
         let job = ready(&mut box_, at, en);
         let mut sink = FakeOutput::default();
         assert!(sink.handoff(&box_, &job, en));
         box_.mark_handoff(job.generation);
-        frame(&mut box_, 64, false, false);
-        frame(&mut box_, 80, true, false);
+        frame(&mut textures, &mut box_, 64, false, false);
+        frame(&mut textures, &mut box_, 80, true, false);
         assert!(box_.pending.is_none());
         box_.finish_drained(job.generation, en, None, true);
-        frame(&mut box_, 96, false, true);
+        frame(&mut textures, &mut box_, 96, false, true);
         assert!(box_.clipped_offer.is_none() && box_.pending.is_none());
         assert_eq!(sink.0, [(public.to_owned(), en)]);
     }
@@ -1628,6 +1633,7 @@ mod tests {
     #[test]
     fn w52_reader_latest_focus_preempts_active_output_and_coalesces_replacements() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut state = Mailbox::default();
         let mut output = FakeOutput::default();
         let page = focus::Scope { owner: 1, login: 2, visit: 3, layer: focus::Layer::Page };
@@ -1636,7 +1642,7 @@ mod tests {
         let en = i18n::Lang::English;
         state.configure(on(), en);
         accept_probe(&mut state, start, en);
-        retained_focus(&ctx, &mut state, start, Some((page, "first", "Public first")));
+        retained_focus(&ctx, &mut textures, &mut state, start, Some((page, "first", "Public first")));
         let old = ready(&mut state, start, en);
         assert!(output.handoff(&state, &old, en));
 
@@ -1645,7 +1651,7 @@ mod tests {
             (10, menu, "first-menu", "Public menu intermediate"),
             (15, menu, "last-menu", "Public menu current"),
         ] {
-            retained_focus(&ctx, &mut state, start + Duration::from_millis(ms), Some((scope, id, text)));
+            retained_focus(&ctx, &mut textures, &mut state, start + Duration::from_millis(ms), Some((scope, id, text)));
             assert!(!state.can_output(old.generation, en));
         }
         let newest_ready = start + Duration::from_millis(15) + FOCUS_SETTLE;
@@ -1666,6 +1672,7 @@ mod tests {
     #[test]
     fn m27e_reader_rapid_focus_after_short_output_drain_coalesces_until_quiet() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut state = Mailbox::default();
         let mut sink = FakeOutput::default();
         let en = i18n::Lang::English;
@@ -1676,7 +1683,7 @@ mod tests {
         accept_probe(&mut state, at(0), en);
 
         let one = (page, "volume", "Public volume");
-        retained_focus(&ctx, &mut state, at(0), Some(one));
+        retained_focus(&ctx, &mut textures, &mut state, at(0), Some(one));
         let first = ready(&mut state, at(0), en);
         assert!(sink.handoff(&state, &first, en));
         state.mark_handoff_at(first.generation, at(0));
@@ -1686,12 +1693,12 @@ mod tests {
         assert!(state.active.is_none() && state.pending.is_none());
 
         // A repaint does not renew the original timing or duplicate speech.
-        retained_focus(&ctx, &mut state, at(10), Some(one));
+        retained_focus(&ctx, &mut textures, &mut state, at(10), Some(one));
         assert!(state.pending.is_none());
-        retained_focus(&ctx, &mut state, at(20), Some((page, "rate", "Public rate")));
+        retained_focus(&ctx, &mut textures, &mut state, at(20), Some((page, "rate", "Public rate")));
         assert!(matches!(state.next_work(at(20), en), Work::WaitUntil(until)
             if until == at(20) + FOCUS_SETTLE));
-        retained_focus(&ctx, &mut state, at(40), Some((page, "pitch", "Public pitch")));
+        retained_focus(&ctx, &mut textures, &mut state, at(40), Some((page, "pitch", "Public pitch")));
         assert!(matches!(state.next_work(at(114), en), Work::WaitUntil(until) if until == at(115)));
         let last = ready(&mut state, at(115), en);
         assert!(sink.handoff(&state, &last, en));
@@ -1708,19 +1715,20 @@ mod tests {
         let new_owner = focus::Scope { owner: 4, login: 5, visit: 6, ..page };
         for boundary in 0..3 {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut state = Mailbox::default();
             let mut sink = FakeOutput::default();
             state.configure_at(on(), en, at(0));
             accept_probe(&mut state, at(0), en);
-            retained_focus(&ctx, &mut state, at(0), Some((page, "before", "Previous public row")));
+            retained_focus(&ctx, &mut textures, &mut state, at(0), Some((page, "before", "Previous public row")));
             let first = ready(&mut state, at(0), en);
             state.mark_handoff_at(first.generation, at(0));
             state.finish_drained(first.generation, en, Some(true), true);
-            retained_focus(&ctx, &mut state, at(10), Some((page, "pending", "Queued old row")));
+            retained_focus(&ctx, &mut textures, &mut state, at(10), Some((page, "pending", "Queued old row")));
 
             // No private input is offered: e.g. owner switched, Settings
             // closed or a password/keyboard layer acquired the surface.
-            retained_focus(&ctx, &mut state, at(15), None);
+            retained_focus(&ctx, &mut textures, &mut state, at(15), None);
             let lang = match boundary {
                 1 => {
                     state.configure_at(ReaderSettings::default(), en, at(15));
@@ -1745,7 +1753,7 @@ mod tests {
             assert!(sink.handoff(&state, &fresh, lang));
             assert_eq!(sink.0, [("Current public action".to_owned(), lang)]);
             // The next owner's genuine retained row is independently eligible.
-            retained_focus(&ctx, &mut state, at(30), Some((new_owner, "same-name", "Public return")));
+            retained_focus(&ctx, &mut textures, &mut state, at(30), Some((new_owner, "same-name", "Public return")));
             assert_eq!(state.pending.as_ref().map(|job| job.text.as_str()), Some("Public return"));
         }
     }
@@ -1758,11 +1766,12 @@ mod tests {
         let next = focus::Scope { owner: 9, login: 10, visit: 11, ..page };
         for cover in [false, true] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut state = Mailbox::default();
             let mut sink = FakeOutput::default();
             state.configure_at(on(), en, start);
             accept_probe(&mut state, start, en);
-            retained_focus(&ctx, &mut state, start, Some((page, "old", "Public old row")));
+            retained_focus(&ctx, &mut textures, &mut state, start, Some((page, "old", "Public old row")));
             let old = ready(&mut state, start, en);
             assert!(sink.handoff(&state, &old, en));
             state.mark_handoff_at(old.generation, start);
@@ -1771,7 +1780,7 @@ mod tests {
 
             let at = if cover {
                 // The queue is empty, but a real owner loss must still clear the timing witness.
-                retained_focus(&ctx, &mut state, start + Duration::from_millis(5), None);
+                retained_focus(&ctx, &mut textures, &mut state, start + Duration::from_millis(5), None);
                 assert!(state.recent_handoff.is_none());
                 start + Duration::from_millis(10)
             } else {
@@ -1780,7 +1789,7 @@ mod tests {
             };
             state.mark_handoff_at(old.generation, at); // drained ticket cannot renew timing
             let scope = if cover { next } else { page };
-            retained_focus(&ctx, &mut state, at, Some((scope, "fresh", "Public current row")));
+            retained_focus(&ctx, &mut textures, &mut state, at, Some((scope, "fresh", "Public current row")));
             let fresh = ready(&mut state, at, en);
             assert!(sink.handoff(&state, &fresh, en));
             assert_eq!(sink.0, [("Public old row".to_owned(), en), ("Public current row".to_owned(), en)]);
@@ -1791,6 +1800,7 @@ mod tests {
     #[test]
     fn w52_reader_cover_locale_and_disable_fence_handoff_and_backend_receipts() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut state = Mailbox::default();
         let mut output = FakeOutput::default();
         let page = focus::Scope { owner: 1, login: 2, visit: 3, layer: focus::Layer::Page };
@@ -1803,16 +1813,16 @@ mod tests {
         state.configure(manual, en);
         accept_probe(&mut state, start, en);
 
-        retained_focus(&ctx, &mut state, start, Some((page, "old", "Public prior session")));
+        retained_focus(&ctx, &mut textures, &mut state, start, Some((page, "old", "Public prior session")));
         let preparing = ready(&mut state, start, en);
-        retained_focus(&ctx, &mut state, start, Some((page, "pending", "Public queued")));
-        retained_focus(&ctx, &mut state, start, None); // sensitive cover or owner left
+        retained_focus(&ctx, &mut textures, &mut state, start, Some((page, "pending", "Public queued")));
+        retained_focus(&ctx, &mut textures, &mut state, start, None); // sensitive cover or owner left
         assert!(!output.handoff(&state, &preparing, en));
         state.finish_output(preparing.generation, en, Some(false));
         assert!(!state.failed);
         assert!(matches!(state.next_work(start + FOCUS_SETTLE, en), Work::Idle));
 
-        retained_focus(&ctx, &mut state, start, Some((new_session, "anchor", "Public action")));
+        retained_focus(&ctx, &mut textures, &mut state, start, Some((new_session, "anchor", "Public action")));
         let old_ui = ready(&mut state, start, en);
         assert_eq!(old_ui.language, es);
         // The interface switch may be seen before settings are republished,
@@ -1826,16 +1836,16 @@ mod tests {
 
         state.configure(manual, fr);
         accept_probe(&mut state, start, fr);
-        retained_focus(&ctx, &mut state, start, Some((new_session, "fresh", "Action publique")));
+        retained_focus(&ctx, &mut textures, &mut state, start, Some((new_session, "fresh", "Action publique")));
         let denied = ready(&mut state, start, fr);
         state.finish_output(denied.generation, fr, Some(false)); // fake permission error
         assert!(state.failed);
-        retained_focus(&ctx, &mut state, start, Some((new_session, "allow", "Contrat public")));
+        retained_focus(&ctx, &mut textures, &mut state, start, Some((new_session, "allow", "Contrat public")));
         let fresh = ready(&mut state, start, fr);
         assert!(output.handoff(&state, &fresh, fr));
         state.finish_output(fresh.generation, fr, Some(true));
         assert!(!state.failed);
-        retained_focus(&ctx, &mut state, start, Some((new_session, "last", "Dernier controle")));
+        retained_focus(&ctx, &mut textures, &mut state, start, Some((new_session, "last", "Dernier controle")));
         let disabled = ready(&mut state, start, fr);
         state.configure(ReaderSettings::default(), fr);
         assert!(!output.handoff(&state, &disabled, fr));
@@ -1883,6 +1893,7 @@ mod tests {
     fn w52_voice_feedback_retained_public_focus_wins_and_cover_falls_back_once() {
         use crate::bigpicture::nav_sound::{self, Cue, PlaybackPolicy};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut state = Mailbox::default();
         let mut output = FakeOutput::default();
         let en = i18n::Lang::English;
@@ -1893,9 +1904,9 @@ mod tests {
         let qam = focus::Scope { layer: focus::Layer::Qam, ..page };
         let policy = PlaybackPolicy { ui_nav_sounds: true, do_not_disturb: false,
             system_muted: false, volume_percent: Some(60) };
-        let draw = |state: &mut Mailbox, at, lang, enabled, scope, id: &'static str, label: &'static str, cue| {
+        let draw = |textures: &mut FrameTextures, state: &mut Mailbox, at, lang, enabled, scope, id: &'static str, label: &'static str, cue| {
             let mut admission = (false, true);
-            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 nav_sound::begin_reader_feedback(ctx);
                 focus::begin(ctx, enabled);
@@ -1919,39 +1930,40 @@ mod tests {
                 };
                 nav_sound::finish_reader_feedback(ctx, true, speech);
                 nav_sound::finish_reader_feedback(ctx, true, speech);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             assert_eq!(admission, (true, false));
         };
 
         state.configure(on(), en);
         accept_probe(&mut state, start, en);
         let (_, cues) = nav_sound::record_test_cues(|| {
-            draw(&mut state, start, en, true, Some(page), "voice", "Public microphone", Cue::Confirm);
+            draw(&mut textures, &mut state, start, en, true, Some(page), "voice", "Public microphone", Cue::Confirm);
             let first = ready(&mut state, start, en);
             assert!(output.handoff(&state, &first, en));
-            draw(&mut state, start + Duration::from_millis(2), en, true,
+            draw(&mut textures, &mut state, start + Duration::from_millis(2), en, true,
                 Some(page), "voice", "Public microphone muted", Cue::Confirm);
             assert!(!state.can_output(first.generation, en));
             for (ms, scope) in [(5, menu), (10, qam)] {
-                draw(&mut state, start + Duration::from_millis(ms), en, true,
+                draw(&mut textures, &mut state, start + Duration::from_millis(ms), en, true,
                     Some(scope), "other", "Public output", Cue::FocusMove);
             }
             assert!(!state.can_output(first.generation, en));
             // A modal/PIN/private-notice fixture offers no admitted public row.
             // It must not speak, leak previous pending text, or duplicate Back.
-            draw(&mut state, start + Duration::from_millis(15), en, true,
+            draw(&mut textures, &mut state, start + Duration::from_millis(15), en, true,
                 None, "covered", "Synthetic inadmissible fixture", Cue::Back);
             state.finish_output(first.generation, en, Some(false));
             assert!(matches!(state.next_work(start + FOCUS_SETTLE, en), Work::Idle));
             state.configure(on(), fr);
             accept_probe(&mut state, start + FOCUS_SETTLE, fr);
-            draw(&mut state, start + FOCUS_SETTLE, fr, true,
+            draw(&mut textures, &mut state, start + FOCUS_SETTLE, fr, true,
                 Some(page), "voice", "Microphone muet", Cue::Confirm);
             let fresh = ready(&mut state, start + FOCUS_SETTLE, fr);
             assert!(output.handoff(&state, &fresh, fr));
             state.finish_output(fresh.generation, fr, Some(true));
             state.configure(ReaderSettings::default(), fr);
-            draw(&mut state, start + FOCUS_SETTLE, fr, false,
+            draw(&mut textures, &mut state, start + FOCUS_SETTLE, fr, false,
                 Some(page), "voice", "Microphone muet", Cue::Confirm);
             assert!(state.pending.is_none());
         });
