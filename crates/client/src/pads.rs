@@ -832,6 +832,9 @@ pub fn set_settings(mut next: ControllerSettings) {
         let mut settings_guard = settings_lock().lock().unwrap_or_else(|e| e.into_inner());
         let mut app_guard = app_controllers_lock().lock().unwrap_or_else(|e| e.into_inner());
         *app_guard = next.app_overrides.clone();
+        if haptics::diagnostic_calibration_policy_changed(&settings_guard, &next) {
+            haptics::diagnostic_gain_changed();
+        }
         *settings_guard = Arc::new(next);
         SETTINGS_REV.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
@@ -1525,7 +1528,12 @@ pub fn ergonomics() -> haptics::ControllerErgonomicsProfile {
 
 /// Push an updated ergonomics profile into the live controller runtime immediately.
 pub fn reload_ergonomics(profile: haptics::ControllerErgonomicsProfile) {
-    *ergonomics_lock().lock().unwrap_or_else(|e| e.into_inner()) = profile.clamped();
+    let next = profile.clamped();
+    let mut current = ergonomics_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if current.rumble.test_motors(true) != next.rumble.test_motors(true) {
+        haptics::diagnostic_gain_changed();
+    }
+    *current = next;
 }
 
 /// Whether global UI haptics (OSK hover/click/long-press pulses) are currently enabled.
@@ -4462,11 +4470,11 @@ fn pulse_source_for(id: &str, stamp: PulseStamp) -> Option<haptics::MotorSource>
         .source_for(id, stamp, std::time::Instant::now())
 }
 
-fn pulse_source(stamp: Option<PulseStamp>) -> Option<haptics::MotorSource> {
+fn pulse_source(stamp: Option<PulseStamp>, motors: (u16, u16)) -> Option<haptics::MotorSource> {
     match stamp {
         None => Some(haptics::MotorSource::Other),
         Some(stamp) => TEST_PULSES.lock().unwrap_or_else(|e| e.into_inner())
-            .source(stamp, std::time::Instant::now()),
+            .source_with_motors(stamp, std::time::Instant::now(), motors),
     }
 }
 
@@ -4489,7 +4497,7 @@ fn write_sdl_motor(owner: &haptics::MotorOwner, sdl: &sdl_dyn::Sdl, gp: sdl_dyn:
     let mut motor = owner.lock().unwrap_or_else(|e| e.into_inner());
     motor.write(source, haptics::MotorTransport::Sdl, (low, high), ms, std::time::Instant::now(), || {
         let current = match source {
-            haptics::MotorSource::Diagnostic(stamp) => pulse_source(Some(stamp)) == Some(source),
+            haptics::MotorSource::Diagnostic(stamp) => pulse_source(Some(stamp), (low, high)) == Some(source),
             haptics::MotorSource::Other => true,
         };
         (current && unsafe { (sdl.connected)(gp) } && unsafe { (sdl.rumble)(gp, low, high, ms) })
@@ -7715,7 +7723,8 @@ mod platform {
     fn bounded_evdev_pulse(ev_path: PathBuf, kernel: PathBuf, strong_magnitude: u16, weak_magnitude: u16,
         stamp: Option<super::PulseStamp>, vpad_feedback: Option<std::sync::Weak<()>>, owner: Option<super::haptics::MotorOwner>) {
         if strong_magnitude == 0 && weak_magnitude == 0 { super::record_pulse(stamp, false); return; }
-        let Some(source) = super::pulse_source(stamp) else { return; };
+        let Some(source) = super::pulse_source(stamp, (strong_magnitude, weak_magnitude))
+        else { super::record_pulse(stamp, false); return; };
         let owner = owner.unwrap_or_default();
         let generation = owner.lock().unwrap_or_else(|e| e.into_inner()).route_generation();
         // The queued pathname alone does not identify an opened event node.
@@ -7741,7 +7750,7 @@ mod platform {
                 }
             }
             let _guard = ClearGuard(kernel.clone(), stamp);
-            let current = || super::pulse_source(stamp) == Some(source)
+            let current = || super::pulse_source(stamp, (strong_magnitude, weak_magnitude)) == Some(source)
                 && vpad_feedback.as_ref().is_none_or(|lease|lease.strong_count()!=0);
             if !current() || !owner.lock().unwrap_or_else(|e| e.into_inner()).route_is_current(generation) { return; }
             use std::io::Write;
