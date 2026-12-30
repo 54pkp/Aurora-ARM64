@@ -467,8 +467,7 @@ impl BodyPaint {
                 list.all_entries()
                     .skip(self.first.0)
                     .take(end.0.saturating_sub(self.first.0))
-                    .any(|c| !matches!(&c.shape, Shape::Noop)
-                        && c.clip_rect.intersect(clip).is_positive())
+                    .any(|c| visible_shape_ink(&c.shape, c.clip_rect.intersect(clip)))
             })
         });
         // A mounted body can emit no ink (hidden, clipped or deferred).
@@ -611,6 +610,21 @@ fn visible_body_clip(ui: &Ui, body: Rect) -> Rect {
         clip
     } else {
         Rect::NOTHING
+    }
+}
+
+// Clip existence alone is not a paint witness. A virtualized child may
+// register a shape far outside that clip, or submit an empty/transparent
+// layer. Do not retain an outgoing snapshot or its wake on these passes.
+fn visible_shape_ink(shape: &Shape, clip: Rect) -> bool {
+    if !clip.is_finite() || !clip.is_positive() { return false; }
+    match shape {
+        Shape::Vec(items) => items.iter().any(|item| visible_shape_ink(item, clip)),
+        Shape::Mesh(mesh) if mesh.vertices.iter().all(|v| v.color == egui::Color32::TRANSPARENT) => false,
+        _ => {
+            let ink = shape.visual_bounding_rect().intersect(clip);
+            ink.is_finite() && ink.is_positive()
+        }
     }
 }
 
@@ -965,7 +979,7 @@ mod tests {
     #[test]
     fn m26c_tab_lease_retires_on_partial_clip_or_no_live_ink() {
         for hz in [60.0, 120.0] {
-            for edge in 0..4 {
+            for edge in 0..6 {
                 let ctx = Context::default();
                 let key = Id::new("m26c-live-tab-ink");
                 let scope = Some(Id::new("same-visit"));
@@ -998,6 +1012,16 @@ mod tests {
                             3 => { child.painter().with_clip_rect(Rect::from_min_max(
                                 egui::pos2(0.0, 610.0), egui::pos2(50.0, 650.0),
                             )).rect_filled(view, 0.0, egui::Color32::BLUE); }
+                            // Positive shared clip, but no actual painted
+                            // geometry/ink in it from a virtualized row.
+                            5 => { child.painter().add(Shape::rect_filled(
+                                Rect::from_min_size(egui::pos2(40.0, 700.0), vec2(40.0, 40.0)),
+                                0.0, egui::Color32::RED,
+                            )); }
+                            6 => { child.painter().add(Shape::rect_filled(
+                                Rect::from_min_size(egui::pos2(40.0, 300.0), vec2(40.0, 40.0)),
+                                0.0, egui::Color32::TRANSPARENT,
+                            )); }
                             _ => {}
                         }
                         if let Some(motion) = motion { motion.finish(&child, false); }
@@ -1014,7 +1038,8 @@ mod tests {
                 };
                 assert_eq!(paint(1.0, view, 0, Some((1, 1.0)), 0), (true, false, true));
                 let current = 1.0 + 1.0 / hz;
-                let (clip, kind) = [(narrow, 1), (view, 2), (view, 3), (view, 4)][edge];
+                let (clip, kind) = [(narrow, 1), (view, 2), (view, 3), (view, 4),
+                    (view, 5), (view, 6)][edge];
                 assert_eq!(paint(current, clip, 1, None, kind), (false, edge == 0, false));
                 assert_eq!(paint(current + 1.0 / hz, view, 1, None, 1), (false, true, false));
             }

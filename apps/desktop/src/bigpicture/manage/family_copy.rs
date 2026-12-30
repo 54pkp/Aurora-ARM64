@@ -752,6 +752,7 @@ impl ManageState {
             | Event::Connecting
             | Event::ConnectionError { .. }
             | Event::LoginCancelled => {
+                self.family_block_sheet = None;
                 self.family_details = None;
                 *panel = Panel::default();
             }
@@ -761,6 +762,7 @@ impl ManageState {
                     // Same numeric user is not the same live grant. Do not
                     // carry old review/input or success into the replacement.
                     panel.retire_pending();
+                    self.family_block_sheet = None;
                     self.family_details = None;
                     *panel = Panel {
                         connection: Some(next),
@@ -1544,7 +1546,11 @@ fn redirect_chooser_focus(bp: &mut BigPicture, id: Id) {
 }
 
 pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mut f32, left: f32, width: f32) {
-    if bp.manage.family_block_sheet.is_some() { return; } // Opening press cannot reach the inline chooser.
+    if bp.manage.family_block_sheet.as_ref().is_some_and(|sheet| sheet.key == key) {
+        return; // Opening press cannot reach the inline chooser.
+    }
+    // Switching to another app cancels any stale occupancy block sheet.
+    bp.manage.family_block_sheet = None;
     let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
     let wake = input.as_ref().map(Input::stamp);
     let frame = ui.ctx().cumulative_frame_nr();
@@ -1675,9 +1681,15 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     }
     let occupancy_top = *y;
     if let Some(pool) = &book.occupancy {
+        let total = book.copies.len();
+        let used = pool.in_use_by_others();
         note(ui, f, y, left, width, &t!(
             "{used} of {total} copies in use by other family members",
-            used = pool.in_use_by_others(), total = book.copies.len()
+            used = used, total = total
+        ));
+        note(ui, f, y, left, width, &t!(
+            "Copies not in use by other family members: {available} of {total}",
+            available = total.saturating_sub(used), total = total
         ));
     }
     if let Some(remedy) = book.occupancy_remedy() {
@@ -4187,5 +4199,71 @@ mod tests {
         assert_eq!(restored.copy_use(7), CopyUse::NotInUseByOther);
         assert_eq!(restored.occupancy_remedy(), None);
         assert_eq!(family_launch_block(&state, key.1), None);
+    }
+
+    #[test]
+    fn w53_m28y_app_switch_and_offline_cancel_stale_occupancy_and_block_sheet() {
+        use crate::builtin::library::{family_launch_block, FamilyLaunchBlock};
+        let app_a = (7, 91);
+        let app_b = (7, 92);
+        let (mut state, mut family) = w47_copy_fixture(&[8, 9]);
+        for steam_id in [10, 11] {
+            family.members.push(model::FamilyMember {
+                steam_id, role: model::FamilyRole::Adult, ..Default::default()
+            });
+        }
+        family.shared.push(model::SharedApp { app_id: app_b.1, owners: vec![8, 9], ..Default::default() });
+        family.preferred = vec![(app_a.1, 8), (app_b.1, 8)];
+        w47_copy_catalogue(&mut state, &family);
+        state.personas.insert(10, model::Persona { steam_id: 10, name: "HolderTen".into(), ..Default::default() });
+        state.personas.insert(11, model::Persona { steam_id: 11, name: "HolderEleven".into(), ..Default::default() });
+
+        let hold_8 = model::FamilyPlayingMember { member: 10, owner: 8 };
+        let hold_9 = model::FamilyPlayingMember { member: 11, owner: 9 };
+        w47_copy_running(&mut state, app_a.1, vec![hold_8, hold_9]);
+        w47_copy_running(&mut state, app_b.1, vec![hold_8]);
+
+        // Occupied App A opens BlockSheet with exact holders and 0 of 2 available.
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.stack.push(Page::GameManage(app_a.1));
+        bp.set_family_copy_panel(&ctx, &state, app_a, true);
+        let (title_a, lines_a, review_a) = bp.manage.family_block_sheet.as_ref().unwrap().presentation(&state);
+        assert_eq!(title_a, t!("All family copies in use"));
+        assert!(!review_a);
+        assert!(lines_a.iter().any(|l| l == &t!(
+            "Copies not in use by other family members: {available} of {total}",
+            available = 0, total = 2
+        )));
+        assert!(lines_a.iter().any(|l| l.contains("HolderTen")));
+        assert!(lines_a.iter().any(|l| l.contains("HolderEleven")));
+
+        // Switching to App B cancels App A's stale block sheet and exposes App B's 1 of 2 remaining copy.
+        bp.stack.push(Page::GameManage(app_b.1));
+        bp.set_family_copy_panel(&ctx, &state, app_b, true);
+        assert!(bp.manage.family_block_sheet.is_none(), "App B has a spare copy, so App A's block sheet is cancelled");
+        assert_eq!(bp.manage.family_details, Some(app_b));
+        let book_b = Catalog::read(&state, app_b).unwrap();
+        assert_eq!(book_b.occupancy.as_ref().unwrap().in_use_by_others(), 1);
+        assert_eq!(book_b.copies.len().saturating_sub(book_b.occupancy.as_ref().unwrap().in_use_by_others()), 1);
+        assert!(copy_use_detail(&state, &book_b, 8).contains("HolderTen"));
+        assert_eq!(book_b.occupancy_remedy(), Some(OccupancyRemedy::ReviewUnusedCopy));
+        assert_eq!(family_launch_block(&state, app_a.1), Some(FamilyLaunchBlock::AllCopiesInUse));
+        assert_eq!(family_launch_block(&state, app_b.1), Some(FamilyLaunchBlock::PreferredLenderBusy));
+
+        // Offline while BlockSheet is open immediately retires family_block_sheet,
+        // so controller B (cancel_family_review) does not swallow input on a dead sheet.
+        bp.stack.pop();
+        bp.set_family_copy_panel(&ctx, &state, app_a, true);
+        assert!(bp.manage.family_block_sheet.is_some());
+        let offline = Event::Link(client::Link::Offline);
+        state.apply(&offline);
+        bp.manage.family_event(&offline, app_a.0);
+        assert!(bp.manage.family_block_sheet.is_none());
+        assert!(bp.manage.family_details.is_none());
+        assert!(!bp.cancel_family_review());
+        assert!(Catalog::read(&state, app_a).is_none());
+        let offline_summary = bp.manage.family_copy.summary(&state, app_a.1);
+        assert!(!offline_summary.contains("HolderTen") && !offline_summary.contains("HolderEleven"));
     }
 }

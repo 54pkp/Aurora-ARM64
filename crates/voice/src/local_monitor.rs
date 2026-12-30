@@ -42,6 +42,9 @@ struct Data {
 impl Data {
     fn current(&self, now: PcmTime) -> bool {
         !now.exceeds(self.began, MAX_TEST) && !now.exceeds(self.heartbeat, VIEW_LEASE)
+            // Once input was measured, PCM continuity is part of this exact
+            // gesture, even when no UI read occurred during a capture gap.
+            && self.level.is_none_or(|(at, _)| !now.exceeds(at, SAMPLE_AGE))
     }
 }
 
@@ -87,13 +90,23 @@ impl Gate {
         // First seal future callbacks/open admission. The short memory lock
         // contains no device work; exact-stream handles retire outside it.
         if self.cancelled.swap(true, Ordering::AcqRel) { return; }
-        let (input, output) = {
-            let mut data = self.data.lock().unwrap_or_else(|p| p.into_inner());
-            data.phase = phase;
-            data.frame = None;
-            data.level = None;
-            (data.input.take(), data.output.take())
-        };
+        self.finish_stop(self.data.lock().unwrap_or_else(|p| p.into_inner()), phase);
+    }
+
+    fn stop_locked(&self, data: std::sync::MutexGuard<'_, Data>, phase: Phase) {
+        // A callback already holding the short try_lock must not wait for
+        // itself, the worker or a page repaint. Only the winner retires.
+        if !self.cancelled.swap(true, Ordering::AcqRel) {
+            self.finish_stop(data, phase);
+        }
+    }
+
+    fn finish_stop(&self, mut data: std::sync::MutexGuard<'_, Data>, phase: Phase) {
+        data.phase = phase;
+        data.frame = None;
+        data.level = None;
+        let (input, output) = (data.input.take(), data.output.take());
+        drop(data);
         // Seal output first so an already-pulled sidetone frame cannot
         // enter another write while the capture handle is retiring.
         if let Some(output) = output { output.retire(); }
@@ -160,13 +173,16 @@ impl Gate {
     fn capture_at(&self, samples: &[f32], now: PcmTime) {
         if self.cancelled.load(Ordering::Acquire) { return; }
         let Ok(mut data) = self.data.try_lock() else { return; };
-        if data.phase != Phase::Running || !data.current(now)
-            || self.cancelled.load(Ordering::Acquire) {
+        if data.phase != Phase::Running || self.cancelled.load(Ordering::Acquire) { return; }
+        if !data.current(now) {
+            self.stop_locked(data, Phase::Stopped);
             return;
         }
+        // A delayed timestamp cannot overwrite a newer measurement or move
+        // its expiry backwards. A malformed startup sample grants nothing.
+        if data.level.is_some_and(|(at, _)| now.monotonic < at.monotonic) { return; }
         if samples.len() != SAMPLES || samples.iter().any(|v| !v.is_finite()) {
-            data.frame = None;
-            data.level = None;
+            if data.level.is_some() { self.stop_locked(data, Phase::Stopped); }
             return;
         }
         let peak = samples.iter().fold(0.0f32, |peak, &v| peak.max(v.abs().min(1.0)));
@@ -187,11 +203,13 @@ impl Gate {
         let Ok(mut data) = self.data.try_lock() else { return; };
         // Never replay a previously consumed or aged frame, including after a
         // clock discontinuity. Startup and retirement always stay silent.
-        let frame = data.frame.take();
-        if data.phase != Phase::Running || !data.current(now)
-            || self.cancelled.load(Ordering::Acquire) || output.len() != SAMPLES {
+        if data.phase != Phase::Running || self.cancelled.load(Ordering::Acquire) { return; }
+        if !data.current(now) {
+            self.stop_locked(data, Phase::Stopped);
             return;
         }
+        let frame = data.frame.take();
+        if output.len() != SAMPLES { return; }
         if let Some(frame) = frame.filter(|p| now.monotonic >= p.stamp.monotonic
             && !now.exceeds(p.stamp, SAMPLE_AGE)) {
             output.copy_from_slice(&frame.samples);
@@ -199,26 +217,40 @@ impl Gate {
         if self.cancelled.load(Ordering::Acquire) { output.fill(0.0); }
     }
 
-    fn readback(&self, now: PcmTime) -> Readback {
-        self.check_at(now);
-        self.data.lock().map_or(Readback {
-            phase: Phase::Unavailable, level: None, monitoring: false,
-            released: self.released(),
-        }, |data| {
-            let cancelled = self.cancelled.load(Ordering::Acquire);
-            Readback {
-                phase: if cancelled && matches!(data.phase, Phase::Starting | Phase::Running) {
-                    Phase::Stopped
-                } else { data.phase },
-                level: if cancelled || data.phase != Phase::Running { None } else {
-                    data.level.filter(|(at, _)| now.monotonic >= at.monotonic
-                        && !now.exceeds(*at, SAMPLE_AGE)).map(|(_, value)| value)
-                },
-                monitoring: !cancelled && data.phase == Phase::Running && self.monitoring,
-                released: self.released(),
+    fn readback_with(&self, clock: impl FnOnce() -> PcmTime) -> Readback {
+        let terminal = |phase| Readback {
+            phase, level: None, monitoring: false, released: self.released(),
+        };
+        let data = match self.data.lock() {
+            Ok(data) => data,
+            Err(poison) => {
+                self.stop_locked(poison.into_inner(), Phase::Unavailable);
+                return terminal(Phase::Unavailable);
             }
-        })
+        };
+        // Sample inside the same snapshot. Sampling before locking could
+        // make a newly arrived frame look future-dated and falsely report a
+        // gap, causing the client to retire a perfectly continuous capture.
+        let now = clock();
+        if !self.cancelled.load(Ordering::Acquire) && !data.current(now) {
+            self.stop_locked(data, Phase::Stopped);
+            return terminal(Phase::Stopped);
+        }
+        let cancelled = self.cancelled.load(Ordering::Acquire);
+        Readback {
+            phase: if cancelled && matches!(data.phase, Phase::Starting | Phase::Running) {
+                Phase::Stopped
+            } else { data.phase },
+            level: if cancelled || data.phase != Phase::Running { None } else {
+                data.level.filter(|(at, _)| now.monotonic >= at.monotonic).map(|(_, level)| level)
+            },
+            monitoring: !cancelled && data.phase == Phase::Running && self.monitoring,
+            released: self.released(),
+        }
     }
+
+    #[cfg(test)]
+    fn readback(&self, now: PcmTime) -> Readback { self.readback_with(|| now) }
 }
 
 fn exact(route: &DeviceRoute, device: &str) -> bool {
@@ -346,7 +378,7 @@ impl Monitor {
     }
 
     pub fn keep_visible(&self) -> bool { self.gate.keep_at(PcmTime::now()) }
-    pub fn readback(&self) -> Readback { self.gate.readback(PcmTime::now()) }
+    pub fn readback(&self) -> Readback { self.gate.readback_with(PcmTime::now) }
     /// True only when cancellation retirement and exact worker teardown have
     /// both completed. No heartbeat, device access or consent is granted.
     pub fn released(&self) -> bool { self.gate.released() }
@@ -605,6 +637,78 @@ mod tests {
         PcmTime { monotonic: at.monotonic + delta, wall: at.wall + delta }
     }
     #[test]
+    fn m28w_local_mic_gap_cannot_rearm_between_two_page_observations() {
+        let born = PcmTime::now();
+        for playback in [false, true] {
+            for wall_only in [false, true] {
+                let fake = Fake::default();
+                let gate = Arc::new(Gate::fixture(playback, born));
+                let _pair = open_pair(&fake, gate.clone(), "fixture-mic", playback.then_some("fixture-out")).unwrap();
+                gate.capture_at(&[0.4; SAMPLES], born);
+                assert_eq!(gate.readback(born).level, Some(40));
+                // Silence is still current input just before the cutoff.
+                let quiet = after(born, SAMPLE_AGE - Duration::from_millis(1));
+                gate.capture_at(&[0.0; SAMPLES], quiet);
+                assert_eq!(gate.readback(quiet).level, Some(0));
+                let gap = if wall_only {
+                    PcmTime { monotonic: quiet.monotonic, wall: quiet.wall + SAMPLE_AGE }
+                } else { after(quiet, SAMPLE_AGE) };
+
+                // No UI read, heartbeat or watchdog between these callbacks.
+                // The late input must retire the old test before publishing.
+                gate.capture_at(&[0.9; SAMPLES], gap);
+                assert!(fake.input_retired.load(Ordering::Acquire));
+                assert_eq!(fake.output_retired.load(Ordering::Acquire), playback);
+                let mut out = [1.0; SAMPLES];
+                gate.pull_at(&mut out, gap);
+                assert_eq!(out, [0.0; SAMPLES]);
+                gate.capture_at(&[0.6; SAMPLES], after(gap, TICK));
+                assert_eq!(gate.readback(after(gap, TICK)), Readback {
+                    phase: Phase::Stopped, level: None, monitoring: false, released: false,
+                });
+                assert!(!gate.keep_at(after(gap, TICK)));
+            }
+        }
+    }
+
+    #[test]
+    fn m28w_local_mic_readback_times_the_locked_frame_not_an_earlier_draw() {
+        let now = PcmTime::now();
+        let fake = Fake::default();
+        let gate = Arc::new(Gate::fixture(false, now));
+        let _pair = open_pair(&fake, gate.clone(), "fixture-mic", None).unwrap();
+        let next = after(now, TICK);
+        gate.capture_at(&[0.2; SAMPLES], next);
+        let read = gate.readback_with(|| {
+            // A capture cannot replace the frame after the query samples its
+            // time but before it takes the corresponding level snapshot.
+            assert!(matches!(gate.data.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+            next
+        });
+        assert_eq!((read.phase, read.level, read.monitoring), (Phase::Running, Some(20), false));
+        assert!(!fake.input_retired.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn m28w_local_mic_invalid_input_cannot_hide_a_gap_or_replay_sidetone() {
+        let born = PcmTime::now();
+        for invalid in [&[f32::NAN; SAMPLES][..], &[0.5; SAMPLES - 1][..]] {
+            let fake = Fake::default();
+            let gate = Arc::new(Gate::fixture(true, born));
+            let _pair = open_pair(&fake, gate.clone(), "fixture-mic", Some("fixture-out")).unwrap();
+            fake.emit(invalid); // unavailable startup measurement grants nothing
+            assert!(gate.readback(born).level.is_none());
+            fake.emit(&[0.5; SAMPLES]);
+            fake.emit(invalid);
+            fake.emit(&[0.9; SAMPLES]); // before the UI sees either event
+            assert!(fake.input_retired.load(Ordering::Acquire));
+            assert!(fake.output_retired.load(Ordering::Acquire));
+            assert_eq!(fake.play(), [0.0; SAMPLES]);
+            let read = gate.readback(born);
+            assert_eq!((read.phase, read.level, read.monitoring), (Phase::Stopped, None, false));
+        }
+    }
+    #[test]
     fn w52_local_mic_expiry_suspend_and_stale_frame_are_fail_closed() {
         let fake = Fake::default();
         let born = PcmTime::now();
@@ -614,6 +718,16 @@ mod tests {
         let mut out = [1.0; SAMPLES];
         gate.pull_at(&mut out, after(born, SAMPLE_AGE));
         assert!(out.iter().all(|&v| v == 0.0));
+        assert!(!gate.keep_at(after(born, Duration::from_millis(200))));
+        assert!(fake.input_retired.load(Ordering::Acquire));
+        assert!(fake.output_retired.load(Ordering::Acquire));
+        drop(pair);
+
+        // A separate, newly authorized attempt can be warming up with no
+        // sample yet. Its independent two-clock view lease still applies.
+        let fake = Fake::default();
+        let gate = Arc::new(Gate::fixture(true, born));
+        let pair = open_pair(&fake, gate.clone(), "fixture-mic", Some("fixture-out")).unwrap();
         assert!(gate.keep_at(after(born, Duration::from_millis(200))));
         let wake = PcmTime { monotonic: after(born, Duration::from_millis(201)).monotonic,
             wall: born.wall + Duration::from_secs(60) };
