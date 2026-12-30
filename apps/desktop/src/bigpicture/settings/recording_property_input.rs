@@ -1153,6 +1153,7 @@ mod tests {
             steam_ui::game_menus::begin_complete_property_row};
         use super::{PropertyDiscardReview as Review, recording_property_input_pass};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0,540.0));
         let rect = egui::Rect::from_min_size(egui::pos2(300.0,220.0),egui::vec2(260.0,60.0));
         let at = rect.center();
@@ -1182,7 +1183,7 @@ mod tests {
                 result=Review::confirm(&mut slot,Some(key),frame,now,geom,deliberate);
                 focus.end(&[row],row);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             result
         };
         // The new row did not own the contact when it began; its release
@@ -1202,6 +1203,7 @@ mod tests {
     fn w52_property_discard_review_warning_and_two_complete_targets_at_zoom() {
         use super::property_discard_layout as layout;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for scale in [1.0, 1.25, 1.42, 1.5] {
                 for warning in [
@@ -1228,7 +1230,7 @@ mod tests {
                 }
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -1280,6 +1282,7 @@ mod tests {
         use super::recording_property_card_cue as cue;
         use super::super::property_input::recording_wrapped_galley as wrap;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let label = "Synthetic saved recording preference".repeat(8);
             let text = cue("This game will not be recorded.", Some((&label,"Manual recording")));
@@ -1291,7 +1294,7 @@ mod tests {
                 assert!(galley.rows.len() > 2);
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -1750,8 +1753,9 @@ mod tests {
     fn w50_recording_recent_clip_instruction_remains_readable_at_100_to_150_percent() {
         use super::recording_property_info_layout as layout;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let long = "Return to the game and press Guide + Select to save a clip. ".repeat(3);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let painter = ui.painter();
             for scale in [1.0, 1.25, 1.5] {
                 let label_font = egui::FontId::proportional(16.0 * scale);
@@ -1779,16 +1783,18 @@ mod tests {
                     assert!(info.value.size().x <= width - 2.0 * info.pad + 1.0);
                 }
             }
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut output);
     }
 
     #[test]
     fn w52_recording_properties_reject_discarded_and_replayed_input_passes() {
         use super::recording_property_input_pass as accepts;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut passes = 0;
         let mut accepted = 0;
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             if ctx.current_pass_index() == 0 {
                 assert!(accepts(ctx));
@@ -1799,12 +1805,14 @@ mod tests {
                 accepted += 1;
             }
             passes += 1;
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut output);
         assert_eq!((passes, accepted), (2, 0));
 
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(accepts(ui.ctx()), "new frame can accept fresh input");
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -1822,6 +1830,7 @@ mod tests {
     fn w51_recording_long_action_rows_have_measured_complete_review_geometry() {
         use super::{recording_property_action_layout as layout, recording_property_review_visible as visible};
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let long="Review and confirm the exact recording authorization for this game";
         let value="Include game audio only after the explicit reviewed choice";
         let mut output=ctx.run_ui(egui::RawInput::default(),|ui|{
@@ -1847,7 +1856,7 @@ mod tests {
                 assert!(!visible(0.0,top,280.0,&heights,gap,complete,clipped));
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -1952,14 +1961,16 @@ mod tests {
 
         // 5. Multi-scale wrapping check (100% / 125% / 150%) for Default/Custom cue.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let cue = recording_property_card_cue(i18n::t!("Capture settings"), Some((i18n::t!("Recording mode"), &inherit_bg)));
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for scale in [1.0f32, 1.25, 1.5] {
                 let galley = super::super::property_input::recording_wrapped_galley(
                     ui.painter(), &cue, egui::FontId::proportional(14.0 * scale), 200.0,
                 );
                 assert!(!galley.elided && galley.size().x <= 201.0 && galley.size().y > 0.0);
             }
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut output);
     }
 }

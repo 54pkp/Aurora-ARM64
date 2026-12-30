@@ -1306,6 +1306,7 @@ mod screenshot_scope_tests {
     fn w52_desktop_late_thumb_replies_never_replace_the_current_texture() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut gallery = Screenshots::new(rt.handle().clone(), ctx.clone());
         let old = fixture_shot();
         let mut new = old.clone();
@@ -1318,9 +1319,15 @@ mod screenshot_scope_tests {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             gallery.drain_decoded(ui.ctx(), std::slice::from_ref(&new), |key| key == &new);
         });
-        let id = gallery.use_thumb(&new).unwrap().as_ref().unwrap().id();
-        assert!(out.textures_delta.set.iter().any(|(updated, _)| *updated == id));
-        out.textures_delta.clear();
+        let id = textures.with_frame(&mut out, |frame, output| {
+            let id = gallery.use_thumb(&new).unwrap().as_ref().unwrap().id();
+            assert!(output.textures_delta.set.iter().any(|(updated, _)| *updated == id));
+            assert_eq!(
+                frame.image(id).expect("fresh thumbnail must be resident").pixels.as_slice(),
+                &[Color32::BLUE; 4],
+            );
+            id
+        });
 
         for late in [Err("synthetic late failure".to_owned()),
             Ok(egui::ColorImage::filled([2, 2], Color32::RED))]
@@ -1329,10 +1336,15 @@ mod screenshot_scope_tests {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 gallery.drain_decoded(ui.ctx(), std::slice::from_ref(&new), |_| panic!("stale source probed"));
             });
-            assert_eq!(gallery.use_thumb(&new).unwrap().as_ref().unwrap().id(), id);
-            assert!(!out.textures_delta.set.iter().any(|(updated, _)| *updated == id));
-            assert!(!out.textures_delta.free.contains(&id));
-            out.textures_delta.clear();
+            textures.with_frame(&mut out, |frame, output| {
+                assert_eq!(gallery.use_thumb(&new).unwrap().as_ref().unwrap().id(), id);
+                assert!(!output.textures_delta.set.iter().any(|(updated, _)| *updated == id));
+                assert!(!output.textures_delta.free.contains(&id));
+                assert_eq!(
+                    frame.image(id).expect("current thumbnail must stay resident").pixels.as_slice(),
+                    &[Color32::BLUE; 4],
+                );
+            });
         }
     }
 
