@@ -17254,11 +17254,13 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
     }
     y += 72.0 * s + 44.0 * s;
-    let shelf_scope = if online && !f.app.demo && !f.app.exiting {
-        with_store(f.app,f.actions,|st,cx|st.native_shelf_scope(cx)).flatten()
-    }else{None};
+    let allow_native_shelf = online && !f.app.demo && !f.app.exiting;
+    let (shelf_scope, front) = with_store(f.app, f.actions, |st, cx| {
+        if online { st.prepare_recommendation_view(cx); }
+        let scope = allow_native_shelf.then(|| st.native_shelf_scope(cx)).flatten();
+        (scope, st.front_for(cx))
+    }).unwrap_or_default();
     let mut shown_shelves=std::collections::HashSet::new();
-    let front = with_store(f.app, f.actions, |st, cx| st.front_for(cx)).flatten();
     match front {
         None if !online => {
             store_shelf::recover_home(bp,ui,f,shelf_scope.as_ref(),None,true);
@@ -17283,8 +17285,7 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let (featured, sections) = &*front;
             let ids: Vec<AppId> = featured.iter().chain(sections.iter().flat_map(|s| s.items.iter())).map(|i| i.app_id).collect();
             let (shown, presentation_revision): (std::collections::HashMap<AppId, Option<bool>>, Option<u64>) =
-                with_store(f.app, f.actions, |st, cx| {
-                    if online { st.prepare_recommendation_view(cx); }
+                with_store(f.app, f.actions, |st, _| {
                     let shown = ids.iter().map(|id| (*id, if online { st.recommendation_shown(*id) }
                         else { st.big_picture_cached_visibility(*id) })).collect();
                     (shown, Some(st.bp_platform_revision()))
@@ -17293,19 +17294,7 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             // A removed focus ID must not activate the new item occupying
             // the old ordinal. Keep stable surviving AppIDs, otherwise return
             // to the first current card or the persistent search opener.
-            let mut visible_focus = Vec::new();
-            let mut seen_focus = std::collections::HashSet::new();
-            for i in featured.iter().filter(|i| ok(&i.app_id)) {
-                let focus = store_shelf::home_featured_id(i.app_id);
-                if seen_focus.insert(focus) { visible_focus.push(focus); }
-            }
-            for sec in sections.iter().filter(|s| !s.items.is_empty()
-                || crate::builtin::store::NativeShelf::from_key(&s.id).is_some()).take(6) {
-                for i in sec.items.iter().filter(|i| ok(&i.app_id)) {
-                    let focus = store_shelf::home_section_id(&sec.id, i.app_id);
-                    if seen_focus.insert(focus) { visible_focus.push(focus); }
-                }
-            }
+            let visible_focus = store_shelf::home_visible_cards(featured, sections, &shown);
             let focus_key = Id::new(("bp-store-pref-visible-focus", bp.page_focus_epoch));
             let (previous, old_revision) = ui.ctx().data_mut(|data| {
                 let prior = data.get_temp::<(Vec<Id>, Option<u64>)>(focus_key).unwrap_or_default();
@@ -17317,15 +17306,16 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 Id::new(("bp-store-pref-activation-revision", bp.page_focus_epoch)),
                 if changed { None } else { presentation_revision },
             ));
+            // Resolve the exact returning product before a generic ordinal
+            // fallback or its input fence can mask deliberate navigation.
+            store_shelf::recover_home(bp,ui,f,shelf_scope.as_ref(),Some((featured,sections,&shown)),false);
             if changed && bp.focus.current.is_some_and(|id| previous.contains(&id)) {
                 bp.focus.take_press();
+                bp.focus.retire_drawer_pointer_for_repaint();
             }
             if let Some(target) = store_filtered_focus(bp.focus.current, &previous, &visible_focus, search_id) {
-                bp.focus.take_press();
-                bp.focus.redirect_direction(target);
-                bp.preferred = Some(target);
+                store_editions::reveal_browse_focus(bp, ui, target);
             }
-            store_shelf::recover_home(bp,ui,f,shelf_scope.as_ref(),Some((featured,sections,&shown)),false);
             if !shown.values().any(|&visibility| visibility == Some(true)) {
                 if online && shown.values().any(Option::is_none) {
                     store_status_readout(ui, f, y, icons::STORE, t!("Loading…"), "");
