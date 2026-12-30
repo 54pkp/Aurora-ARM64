@@ -1,5 +1,7 @@
 //! Browse-only package comparison for the already authorized native StoreApp.
 //! No action, query, cache of quote data, or checkout authority originates here.
+mod card;
+
 use super::{BigPicture, Frame, Place, heading};
 use crate::bigpicture::steam_skin_store_extra as skin;
 use egui::{Id, Rect, Ui, pos2};
@@ -268,35 +270,33 @@ fn recover_edition(bp:&mut BigPicture,ui:&Ui,scope:Option<&Scope>,choices:&[(u32
     next
 }
 
-type EditionRow<'a> = (Id, skin::EditionRowLayout, &'a str, bool);
+type EditionRow<'a> = (Id, u32, card::Layout, &'a str, bool);
 
 fn layout_rows<'a>(p: &egui::Painter, comparison: &Comparison<'a>, selected: Option<Id>,
-    left: f32, width: f32, s: f32, y: &mut f32) -> (Vec<EditionRow<'a>>, Option<Id>)
+    left: f32, width: f32, s: f32, text_factor: f32, y: &mut f32) -> (Vec<EditionRow<'a>>, Option<Id>)
 {
     let mut rows = Vec::new();
     let mut shown = None;
+    let text_scale = s * text_factor;
     let context = format!("{} · {}", comparison.scope.market, comparison.scope.currency);
-    *y += skin::paint_edition_caption(p, pos2(left, *y), width, s, &context, false) + 5.0 * s;
-    *y += skin::paint_edition_caption(p, pos2(left, *y), width, s, quote_note(), false) + 10.0 * s;
+    *y += skin::paint_edition_caption(p, pos2(left, *y), width, text_scale, &context, false) + 5.0 * s;
+    *y += skin::paint_edition_caption(p, pos2(left, *y), width, text_scale, quote_note(), false) + 10.0 * s;
     for group in comparison.groups {
         // A missing group title is not an inferred default edition.
         if let Some(title) = group.title.as_deref().filter(|x| !x.trim().is_empty()) {
-            *y += skin::paint_edition_caption(p, pos2(left, *y), width, s, title, true) + 5.0 * s;
+            *y += skin::paint_edition_caption(p, pos2(left, *y), width, text_scale, title, true) + 5.0 * s;
         }
         for package in &group.packages {
             let name = package.name.as_deref().filter(|x| !x.trim().is_empty())
                 .unwrap_or_else(|| t!("Unknown"));
             let quote = row_price(package, &comparison.scope.currency);
             let amount = format!("{}: {}", t!("Price"), quote.as_deref().unwrap_or_else(|| t!("Unknown")));
-            if let Some(row) = skin::layout_edition_row(p, pos2(left, *y), width, s, name, &amount) {
-                let id = comparison.scope.row_id(package.package_id);
+            let id = comparison.scope.row_id(package.package_id);
+            if let Some(row) = card::layout(p, pos2(left, *y), width, s, text_factor,
+                name, &amount, selected == Some(id)) {
                 *y = row.rect.bottom() + 5.0 * s;
-                if selected == Some(id) && row.name_elided() {
-                    // Only on request, below the unchanged compact hit and its quote.
-                    *y += skin::paint_edition_caption(p, pos2(left, *y), width, s, name, false) + 5.0 * s;
-                    shown = Some(id);
-                }
-                rows.push((id, row, name, quote.is_some()));
+                if row.is_disclosed() { shown = Some(id); }
+                rows.push((id, package.package_id, row, name, quote.is_some()));
             }
         }
         *y += 10.0 * s;
@@ -330,7 +330,9 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32,
         details.and_then(|details|Scope::current(&f.app.state,details,app,f.app.demo,
             f.app.qam_identity_epochs().0,bp.page_focus_epoch,i18n::language().steam_name()))).flatten());
 
-    let s = f.s;
+    let s = card::view_scale(f.s);
+    let text_factor = bp.settings.ensure_accessibility_loaded().ui_text_scale_factor();
+    let text_scale = s * text_factor;
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).max(1.0);
     let previous = ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key()));
@@ -355,36 +357,40 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32,
     heading(ui, f, y, &format!("{} · {}", t!("VERSIONS"), t!("Read-only")));
     let p = ui.painter().with_clip_rect(clip);
     if let Some(comparison) = comparison.as_ref() {
-        (rows, shown) = layout_rows(&p, comparison, selected, left, width, s, y);
+        (rows, shown) = layout_rows(&p, comparison, selected, left, width, s, text_factor, y);
     } else {
         let unavailable = format!("{}: {}", t!("Price"), t!("Unknown"));
-        *y += skin::paint_edition_caption(&p, pos2(left, *y), width, s, &unavailable, false) + 8.0 * s;
-        *y += skin::paint_edition_caption(&p, pos2(left, *y), width, s, quote_note(), false) + 12.0 * s;
+        *y += skin::paint_edition_caption(&p, pos2(left, *y), width, text_scale, &unavailable, false) + 8.0 * s;
+        *y += skin::paint_edition_caption(&p, pos2(left, *y), width, text_scale, quote_note(), false) + 12.0 * s;
     }
     *y += 12.0 * s;
-    let choices:Vec<_>=comparison.as_ref().into_iter().flat_map(|c|c.groups.iter().flat_map(|g|&g.packages)
-        .map(move |pkg|(pkg.package_id,c.scope.row_id(pkg.package_id))))
-        .filter(|(_,id)|rows.iter().any(|(painted,_,_,_)|painted==id)).collect();
+    // Use the identity of the measured rows, not their index or a second
+    // catalogue traversal. Focus, return and the painted projection agree.
+    let choices: Vec<_> = rows.iter().map(|(id, package, _, _, _)| (*package, *id)).collect();
     let mut anchor=None;
     if input_owner {
         anchor=recover_edition(bp,ui,scope.as_ref(),&choices);
-        let ids = rows.iter().map(|(id, _, _, _)| *id).collect();
-        let rects = rows.iter().map(|(_, row, _, _)| row.rect).collect();
+        let ids = rows.iter().map(|(id, _, _, _, _)| *id).collect();
+        let rects = rows.iter().map(|(_, _, row, _, _)| row.rect).collect();
         remember_layout(bp, ui, previous.as_ref(), ids, rects, clip, app, *y - start, fallback);
     }
     let mut toggled = None;
-    for (id, row, name, known) in rows {
+    for (id, _, row, name, known) in rows {
         let hit = bp.focus.item(ui, id, row.rect, clip, Place::Page);
         if hit.focused {
             bp.focus.hide_ring();
         }
         if row.name_elided() {
-            if input_owner && hit.activated { toggled = Some(id); }
+            // Offscreen controller activation may reveal the row, but must
+            // not expand a card that was not actually visible on this pass.
+            if input_owner && hit.activated && row.rect.intersect(clip).is_positive() {
+                toggled = Some(id);
+            }
             if let Some(response) = hit.response { response.on_hover_text(name); }
         }
         // No package selection or checkout. The same measured rectangle
         // supplies the sole focus target and the painted comparison.
-        skin::paint_edition_row(&p, &row, hit.focused, known, s);
+        card::paint(&p, &row, hit.focused, known, s);
     }
     if input_owner&&!anchor.is_some_and(|a|a.waiting)
         && let Some(scope)=scope.as_ref()
@@ -451,15 +457,15 @@ mod tests {
             let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let p = ui.painter().with_clip_rect(clip);
                 let mut y = 24.0;
-                let (rows,shown) = layout_rows(&p,&comparison,selected,24.0,300.0,1.0,&mut y);
+                let (rows,shown) = layout_rows(&p,&comparison,selected,24.0,300.0,1.0,1.0,&mut y);
                 assert_eq!(rows.len(),3);
                 assert_eq!(rows[0].0,id);
-                assert!(rows[0].1.name_elided());
+                assert!(rows[0].2.name_elided());
                 assert_eq!(shown,selected);
-                assert!(rows.windows(2).all(|pair| pair[0].1.rect.bottom() < pair[1].1.rect.top()));
-                assert_eq!(rows.iter().map(|r| r.3).collect::<Vec<_>>(),[true,true,false]);
-                for (row_id,row,_,known) in rows {
-                    skin::paint_edition_row(&p,&row,row_id==id,known,1.0);
+                assert!(rows.windows(2).all(|pair| pair[0].2.rect.bottom() < pair[1].2.rect.top()));
+                assert_eq!(rows.iter().map(|r| r.4).collect::<Vec<_>>(),[true,true,false]);
+                for (row_id,_,row,_,known) in rows {
+                    card::paint(&p,&row,row_id==id,known,1.0);
                 }
             });
             let texts: Vec<_> = output.shapes.iter().filter_map(|shape| {
@@ -472,6 +478,64 @@ mod tests {
             }
             assert_eq!(texts.iter().any(|(c,t)| clip.contains_rect(*c)
                 && t.galley.job.text == name && !t.galley.elided), selected.is_some());
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn m24p_edition_card_draw_and_return_follow_package_at_independent_scales() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 2000.0));
+        let clip = Rect::from_min_max(pos2(20.0, 28.0), pos2(930.0, 1900.0));
+        let caption = "Deluxe bundle with the expansion, soundtrack DLC and very long localized edition name covering all preserved chapters and extras";
+        let state = state();
+        let details = details(42, "USD");
+        let scope = Scope::current(&state, &details, 42, false, 9, 1, "english").unwrap();
+        let before = [EditionGroup { key: None, title: Some("Synthetic offers".into()), packages: vec![
+            package(1, Some("Standard"), Some((3000, "USD"))),
+            package(2, Some(caption), Some((1299, "USD"))),
+            package(3, Some("Provider says unavailable"), None),
+        ] }];
+        let after = [EditionGroup { key: None, title: before[0].title.clone(), packages: vec![
+            before[0].packages[2].clone(),
+            before[0].packages[0].clone(),
+            before[0].packages[1].clone(),
+        ] }];
+        let wanted = scope.row_id(2);
+        let anchor = EditionReturn { domain: scope.return_domain(), package: 2, row: wanted,
+            visit: scope.visit, waiting: false };
+        for (view, text_factor, groups) in [(1.0, 1.0, &before), (1.0, 1.5, &after), (1.5, 1.5, &after)] {
+            let comparison = Comparison::from_scoped_reader(scope.clone(), |_, _, _|
+                Some(groups.as_slice())).unwrap();
+            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(clip);
+                let mut y = 35.0;
+                let (rows, shown) = layout_rows(&p, &comparison, Some(wanted), 24.0, 310.0, view, text_factor, &mut y);
+                let choices: Vec<_> = rows.iter().map(|r| (r.1, r.0)).collect();
+                let (next, moved) = resolve_edition_return(anchor, scope.return_domain(), scope.visit,
+                    Some(wanted), false, &choices);
+                assert_eq!(next, Some(anchor));
+                assert_eq!(moved, None);
+                assert_eq!(rows.iter().find(|row| row.1 == 2).unwrap().0, wanted);
+                assert_eq!(rows.iter().map(|row| row.1).collect::<Vec<_>>(),
+                    groups[0].packages.iter().map(|pkg| pkg.package_id).collect::<Vec<_>>());
+                assert_eq!(shown, Some(wanted));
+                assert!(rows.windows(2).all(|pair| pair[0].2.rect.bottom() < pair[1].2.rect.top()));
+                assert!(!rows.iter().find(|row| row.1 == 3).unwrap().4);
+                for (id, _, row, _, known) in rows {
+                    card::paint(&p, &row, id == wanted, known, view);
+                }
+            });
+            let texts: Vec<_> = output.shapes.iter().filter_map(|shape| {
+                if let egui::Shape::Text(t) = &shape.shape { Some((shape.clip_rect, t)) } else { None }
+            }).collect();
+            let (name_clip, name) = texts.iter().find(|(_, t)| t.galley.job.text == caption && !t.galley.elided).unwrap();
+            let (price_clip, price) = texts.iter().find(|(_, t)| t.galley.job.text.contains("12.99 USD")).unwrap();
+            assert_eq!(name_clip, price_clip);
+            assert!(clip.contains_rect(*price_clip) && !price.galley.elided);
+            assert!(price.pos.y < name.pos.y, "complete caption must not displace the quote");
+            assert_eq!(price.galley.job.sections[0].format.font_id.size, 19.0 * view * text_factor);
             output.drop_without_applying_deltas();
         }
     }
