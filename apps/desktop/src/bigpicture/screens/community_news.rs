@@ -67,6 +67,7 @@ impl View {
             if *opened_login == login && *opened_scope == news_scope && opened.as_ref() == language)
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn locale_retry_target(
         &self, app: &crate::app::SteamApp, owner: SteamId, visit: u64, viewport: egui::ViewportId,
     ) -> Option<Id> {
