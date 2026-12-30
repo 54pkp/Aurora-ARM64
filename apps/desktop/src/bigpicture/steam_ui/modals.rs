@@ -6484,12 +6484,17 @@ mod tests {
                 drawn.unwrap()
             };
             assert!(!run(1.0, 0.0, true, false, vec![]).0.0.cancel_activated);
-            let ((shown, live), rect, _) = run(1.55, 0.0, false, false, vec![]);
+            let ((shown, live), unarmed, _) = run(1.55, 0.0, false, false, vec![]);
             assert!(live && !shown.cancel_activated);
+            assert!(unarmed.is_none(), "visible disclosure is not yet an input target");
+            let ((armed, live), rect, _) = run(1.57, 0.0, false, true, vec![]);
+            assert!(live && !armed.cancel_activated);
             let rect = rect.expect("the only fixed action");
             assert!(screen.contains_rect(rect));
-            let (_, scrolled_rect, offset) = run(1.60, 80_000.0, true, true, vec![]);
-            assert!(offset > 0.0);
+            let ((reading, _), _, offset) = run(1.60, 80_000.0, true, true, vec![]);
+            assert!(offset > 0.0 && !reading.cancel_activated, "scroll cannot spend A");
+            let ((settled, live), scrolled_rect, _) = run(1.62, 0.0, false, true, vec![]);
+            assert!(live && !settled.cancel_activated);
             assert_eq!(scrolled_rect, Some(rect));
             assert!(!run(1.63, 0.0, true, false, vec![]).0.0.cancel_activated);
             assert!(run(1.68, 0.0, true, true, vec![]).0.0.cancel_activated);
