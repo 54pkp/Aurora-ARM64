@@ -342,6 +342,17 @@
                 && !viewport.contains_rect(target)
         }
 
+        fn keep_installed_verify_status_focus(ui: &Ui, focus: &mut Focus, row: Id, target: Rect, clip: Rect) {
+            // Register only logical focus for the existing focused row, with
+            // neither a pointer hit nor an actionable controller edge.
+            focus.take_press();
+            let passive = ui.new_child(egui::UiBuilder::new().max_rect(target).disabled());
+            let _ = focus.item(&passive, row, target, Rect::NOTHING, Place::Page);
+            if target.intersect(clip).is_positive() {
+                focus.ring_around_clipped(target, 0.0, clip);
+            }
+        }
+
         fn installed_root_retired(row: Id, availability: [(Id, bool); 4]) -> bool {
             availability.into_iter().any(|(id, available)| id == row && !available)
         }
@@ -694,6 +705,11 @@
                 || f.app.state.integrity_verifies.get(&id).is_some_and(|snap|
                     snap.ticket.matches_context(f.app.state.steam_id, f.app.state.launch_epoch) && snap.phase.active()));
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let scoped_other_copy_active = scoped_blocking
+                && scoped.as_ref().is_none_or(|row| !row.has_job)
+                && installed.as_ref().is_some_and(|g|
+                    manage::install::properties_integrity_other_copy_active(bp, f, g));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let scoped_review = (transfer_state == manage::PropertiesTransferState::Idle)
                 .then(|| installed.as_ref().and_then(|g|
                     manage::install::properties_integrity_review(&f.app.state, g, scoped.as_ref())))
@@ -718,6 +734,13 @@
                         if fill.is_positive() { p.rect_filled(fill, paint::radius(2.0*s), SpPalette::PLAY_GREEN); }
                         *y = track.bottom()+12.0*s;
                     }
+                } else if let Some(status) = crate::builtin::downloads::installed_verify_other_copy_label(
+                    scoped_other_copy_active, scoped.as_ref().is_some_and(|row| row.has_job), i18n::language())
+                {
+                    let p = ui.painter().with_clip_rect(clip);
+                    let galley = installed_verify_status_galley(&p, status, width, s);
+                    *y = paint::line_galley(&p, pos2(left, *y + 4.0*s), Align2::LEFT_TOP,
+                        status, galley, SpPalette::HIGH_EMPHASIS).bottom() + 8.0*s;
                 }
             };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1475,6 +1498,16 @@
                     ui.ctx().request_repaint();
                 }
             };
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let verify_pending = scoped.as_ref().and_then(|row| crate::builtin::downloads::installed_verify_pending_label(row.activity, i18n::language()));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let verify_available = base_enabled && copy_live && has_manage_snapshot && !bp.pin_modal_open()
+                && !bp.is_lock_screen_active() && !bp.cloud_conflict.is_open()
+                && bp.shortcut_picker.is_none() && !bp.guide_chord_sheet;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let verify_hold = !qa_legacy && verify_available && verify_pending.is_some();
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let verify_hold = false;
             let draw_action_styled = |ui: &Ui, focus: &mut Focus, y: &mut f32, row: Id,
                                title: &str, caption: &str, disabled: Option<&str>, danger: bool| {
                 let clip = clip.intersect(ui.clip_rect());
@@ -1506,8 +1539,20 @@
                         return (false, target);
                     }
                     if let Some(reason) = disabled {
-                        paint_locked_property_button(ui, focus, row, rect, clip,
-                            title, caption, reason, odin_body, s);
+                        if verify_hold && row == verify_id && focus.current == Some(row) {
+                            let shown = rect.intersect(clip);
+                            keep_installed_verify_status_focus(ui, focus, row, rect, clip);
+                            if shown.is_positive() {
+                                let response = ui.interact(shown, row, egui::Sense::hover());
+                                response.widget_info(|| egui::WidgetInfo::labeled(
+                                    egui::Role::Button, false, caption));
+                                paint_properties_action_face(ui, rect, clip, title, Some(reason), caption,
+                                    false, false, false, odin_body, s);
+                            }
+                        } else {
+                            paint_locked_property_button(ui, focus, row, rect, clip,
+                                title, caption, reason, odin_body, s);
+                        }
                         return (false, target);
                     }
                     reveal_root_action(ui, focus, row, target);
@@ -1569,8 +1614,12 @@
                     (hit.focused, pressed && installed_action_visible(target, clip))
                 } else {
                     if focus.current == Some(row) {
-                        focus.take_press();
-                        focus.current = None;
+                        if verify_hold && row == verify_id {
+                            keep_installed_verify_status_focus(ui, focus, row, target, clip);
+                        } else {
+                            focus.take_press();
+                            focus.current = None;
+                        }
                     }
                     let shown_button = target.intersect(clip);
                     if shown_button.is_positive() {
@@ -1646,11 +1695,8 @@
             let legacy_verify_ready=has_manage_snapshot&&!busy&&!running&&copy_live&&base_enabled;
             #[cfg(all(target_os="linux",target_arch="aarch64"))]
             let verify_ready=if qa_legacy{legacy_verify_ready}else{
-                let available=base_enabled&&copy_live&&has_manage_snapshot&&!bp.pin_modal_open()
-                    &&!bp.is_lock_screen_active()&&!bp.cloud_conflict.is_open()
-                    &&bp.shortcut_picker.is_none()&&!bp.guide_chord_sheet;
                 scoped.as_ref().and_then(|row|manage::install::properties_integrity_intent(row,
-                    available&&!busy&&!running&&!op_busy,available)).is_some()
+                    verify_available&&!busy&&!running&&!op_busy,verify_available)).is_some()
             };
             #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
             let verify_ready=legacy_verify_ready;
@@ -1661,7 +1707,7 @@
             let return_to=|opener:Option<Id>|installed_return_target(opener,move_id,verify_id,manage_id,
                 move_block.is_none(),verify_ready,manage_ready,can_rescan.then_some(scan_id));
             let stale_root=if panel.is_none(){
-                let availability = [(move_id, move_block.is_none()), (verify_id, verify_ready),
+                let availability = [(move_id, move_block.is_none()), (verify_id, verify_ready || verify_hold),
                     (manage_id, manage_ready), (scan_id, can_rescan)];
                 [pending_focus,bp.focus.current].into_iter().flatten()
                     .find(|row| installed_root_retired(*row, availability))
@@ -1733,9 +1779,7 @@
                 if verify_ready{
                     manage::apply_uninstall_focus(&mut pending_focus,verify_id,&mut bp.preferred,&mut bp.focus.current);
                 }
-                let available = base_enabled && copy_live && has_manage_snapshot && !bp.pin_modal_open()
-                    && !bp.is_lock_screen_active() && !bp.cloud_conflict.is_open()
-                    && bp.shortcut_picker.is_none() && !bp.guide_chord_sheet;
+                let available = verify_available;
                 let ctx = ui.ctx();
                 let state = &f.app.state;
                 let presentation = installed_verify_presentation(
@@ -1746,12 +1790,15 @@
                 let intent = scoped.as_ref().and_then(|row| manage::install::properties_integrity_intent(row,
                     available && !busy && !running && !op_busy, available));
                 let cancelling = matches!(intent.as_ref(), Some(PropertiesIntegrityIntent::Cancel(..)));
-                let caption = if cancelling { t!("Cancel verification") } else { t!("Verify integrity of game files") };
+                let caption = verify_pending.unwrap_or_else(|| if cancelling { t!("Cancel verification") }
+                    else { t!("Verify integrity of game files") });
                 let controller_before = bp.focus.controller_press_on(verify_id);
                 let reason = intent.is_none().then(|| {
                     if !copy_live { disk_reason.unwrap_or_else(||t!("Unknown")) }
                     else if scan_pending { t!("Scan requested") }
                     else if running { t!("Available when no game is running") }
+                    else if let Some(status) = verify_pending { status }
+                    else if scoped_other_copy_active { t!("Another installation copy is being verified.") }
                     else if scoped_blocking || op_busy || conflicting_work { work_reason.unwrap_or_else(|| t!("Busy")) }
                     else if !signed_in { t!("Sign in") }
                     else { t!("Unavailable") }
