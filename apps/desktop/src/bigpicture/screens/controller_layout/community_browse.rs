@@ -82,6 +82,35 @@ impl super::CatalogOpener {
     }
 }
 
+/// If a restored card moved outside the visible clip (e.g. after a catalog
+/// re-sort, refresh, or viewport reflow), compute the content-space interval
+/// needed to reveal that exact card without losing focus or jumping to row 0.
+pub(super) fn restored_card_reveal_span(scroll_pos: f32, rect: Rect, clip: Rect) -> Option<(f32, f32)> {
+    if !scroll_pos.is_finite() || !rect.is_positive() || !clip.is_positive() || clip.contains_rect(rect) {
+        return None;
+    }
+    let start = rect.top() - clip.top() + scroll_pos;
+    let end = start + rect.height();
+    (start.is_finite() && end.is_finite()).then_some((start, end))
+}
+
+/// Combine broker snapshot status with any immediate local dispatch failure so
+/// a failed "Load more" is never masked by a previously Ready page and Retry
+/// always replays the exact failed direction (`first = true` vs `false`).
+pub(super) fn live_query_state(
+    remote_page: Option<&NativeCommunityPage>,
+    failed_request: Option<bool>,
+) -> (crate::builtin::settings::NativeCommunityStatus, bool) {
+    use crate::builtin::settings::NativeCommunityStatus as Status;
+    if let Some(retry_first) = failed_request {
+        return (Status::Failed, retry_first);
+    }
+    match remote_page {
+        Some(page) => (page.status, page.status != Status::Failed || page.retry_first),
+        None => (Status::Idle, true),
+    }
+}
+
 /// Index zero is the document's real legacy mapping projection. Higher
 /// indexes identify only parsed sets/layers, never a neighboring document.
 pub(super) fn next_review_set(selected: usize, set_count: usize, lb: bool, rb: bool, clicked: bool) -> Option<usize> {
@@ -173,24 +202,52 @@ impl super::Picker {
         self.return_template = None;
         self.return_template_opener = None;
         self.return_personal_catalog = None;
-        let Some(opener) = self.catalog_opener.take() else { return };
-        if !matches!(self.view, View::Loading | View::Preview | View::Confirm
-            | View::Verified | View::CachedCommunity | View::Failed) { return; }
-        self.choose_tab = opener.tab;
-        self.document = None;
-        self.selection.preview = None;
-        self.return_choice = None;
-        self.notice = None;
-        self.summary_set = 0;
-        self.catalog_refresh_pending = true;
-        self.switch(View::Templates); // drops the old request receiver before poll
+        if let Some(opener) = self.catalog_opener.take() {
+            if !matches!(self.view, View::Loading | View::Preview | View::Confirm
+                | View::Verified | View::CachedCommunity | View::Failed) { return; }
+            self.choose_tab = opener.tab;
+            self.document = None;
+            self.selection.preview = None;
+            self.return_choice = None;
+            self.notice = None;
+            self.summary_set = 0;
+            self.catalog_refresh_pending = true;
+            self.switch(View::Templates); // drops the old request receiver before poll
+            return;
+        }
+        if self.view == View::CachedCommunity {
+            self.choose_tab = 3;
+            self.document = None;
+            self.selection.preview = None;
+            self.return_choice = None;
+            self.notice = None;
+            self.summary_set = 0;
+            self.catalog_refresh_pending = true;
+            self.switch(View::Templates);
+            return;
+        }
+        // When a real controller roster changed while previewing or confirming
+        // a Browse-opened layout, retire the old template so the replacement
+        // controller cannot confirm it. Keep the pads=1->0 touch fallback intact
+        // when no roster was tracked (`input_roster` is None).
+        if self.input_roster.is_some()
+            && (matches!(self.view, View::Preview | View::Confirm | View::Verified)
+                || (self.view == View::Loading && (self.verifying || self.selection.preview.is_some())))
+        {
+            self.document = None;
+            self.selection.preview = None;
+            self.return_choice = None;
+            self.notice = None;
+            self.summary_set = 0;
+            self.switch(View::Browse);
+        }
     }
 }
 
 pub(super) struct LiveBrowse {
     scope: NativeCommunityScope,
     token: Arc<()>,
-    pub(super) failed: bool,
+    pub(super) failed_request: Option<bool>,
 }
 impl LiveBrowse {
     fn current_scope(f: &Frame, visit: Visit) -> NativeCommunityScope {
@@ -202,7 +259,7 @@ impl LiveBrowse {
             && f.app.state.phase == client::state::Phase::LoggedIn
     }
     pub(super) fn new(f: &Frame, visit: Visit) -> Self {
-        Self { scope: Self::current_scope(f, visit), token: Arc::new(()), failed: false }
+        Self { scope: Self::current_scope(f, visit), token: Arc::new(()), failed_request: None }
     }
     fn via<R>(&self, f: &mut Frame, visit: Visit,
         op: impl FnOnce(&mut Settings, &mut extensions::Ctx<'_>) -> R) -> Option<R> {
@@ -221,7 +278,7 @@ impl LiveBrowse {
     pub(super) fn request(&mut self, f: &mut Frame, visit: Visit, first: bool) -> bool {
         let accepted = self.via(f, visit, |settings, ctx| settings.native_community_request(ctx, self.scope, &self.token, first))
             .unwrap_or(false);
-        self.failed = !accepted;
+        self.failed_request = (!accepted).then_some(first);
         accepted
     }
 }
@@ -354,7 +411,7 @@ mod tests {
             vendor: 1, product: 2, slot: Some(0), transport: client::ConnectionKind::Unknown, key: "fixture".into() };
         let mut picker = Picker { view: View::CachedCommunity, choose_tab: 3,
             pads: Some(1), input_roster: Some(Some(vec![(device.clone(), Some(7))])),
-            live_community: Some(LiveBrowse { scope, token, failed: false }),
+            live_community: Some(LiveBrowse { scope, token, failed_request: None }),
             catalog_opener: Some(CatalogOpener { item: item.clone(), visit, login: (3, 4), tab: 3, scroll: 120.0 }),
             ..Default::default() };
         assert!(picker.back() && picker.catalog_refresh_pending);
@@ -407,5 +464,75 @@ mod tests {
         assert_ne!(choice_key(&custom), choice_key(&installed));
         assert_eq!(catalog_tab(&BindingChoice::Community(40)), 3);
         assert_ne!(choice_key(&BindingChoice::Community(40)), choice_key(&BindingChoice::Community(41)));
+    }
+
+    #[test]
+    fn m27z_live_query_retry_preserves_failed_page_direction_over_ready_snapshot() {
+        use crate::builtin::settings::{NativeCommunityPage, NativeCommunityStatus as Status};
+        let ready_more = NativeCommunityPage {
+            rows: Arc::new(Vec::new()),
+            status: Status::Ready,
+            more: true,
+            retry_first: true,
+        };
+        let broker_failed_next = NativeCommunityPage {
+            rows: Arc::new(Vec::new()),
+            status: Status::Failed,
+            more: true,
+            retry_first: false,
+        };
+        assert_eq!(live_query_state(None, None), (Status::Idle, true));
+        assert_eq!(live_query_state(None, Some(true)), (Status::Failed, true));
+        assert_eq!(live_query_state(Some(&ready_more), Some(false)), (Status::Failed, false));
+        assert_eq!(live_query_state(Some(&ready_more), Some(true)), (Status::Failed, true));
+        assert_eq!(live_query_state(Some(&broker_failed_next), None), (Status::Failed, false));
+        assert_eq!(live_query_state(Some(&ready_more), None), (Status::Ready, true));
+    }
+
+    #[test]
+    fn m27z_restored_card_reveal_span_tracks_resorted_offscreen_card_only() {
+        let clip = Rect::from_min_max(pos2(0.0, 100.0), pos2(800.0, 600.0));
+        let visible = Rect::from_min_size(pos2(20.0, 220.0), vec2(600.0, 64.0));
+        assert_eq!(restored_card_reveal_span(300.0, visible, clip), None);
+        let moved_above = Rect::from_min_size(pos2(20.0, -40.0), vec2(600.0, 64.0));
+        assert_eq!(restored_card_reveal_span(300.0, moved_above, clip), Some((160.0, 224.0)));
+        let moved_below = Rect::from_min_size(pos2(20.0, 650.0), vec2(600.0, 64.0));
+        assert_eq!(restored_card_reveal_span(300.0, moved_below, clip), Some((850.0, 914.0)));
+        assert_eq!(restored_card_reveal_span(f32::NAN, moved_above, clip), None);
+        assert_eq!(restored_card_reveal_span(300.0, Rect::NOTHING, clip), None);
+    }
+
+    #[test]
+    fn m27z_browse_preview_and_cached_community_retire_on_controller_swap_without_catalog_opener() {
+        use super::super::{CalDevice, Item, LayoutDocument, Picker, Preview, Reply, View};
+        let device = CalDevice { id: "fixture".into(), name: "Offline".into(), backend: "SDL3",
+            vendor: 1, product: 2, slot: Some(0), transport: client::ConnectionKind::Unknown, key: "fixture".into() };
+        let old = vec![(device.clone(), Some(10))];
+        let replacement = vec![(device, Some(11))];
+        let item = Item { choice: BindingChoice::Template(client::TemplateChoice::BuiltIn(
+            client::BuiltInTemplate::Gamepad)), title: "Gamepad".into(), kind: "pad".into() };
+        let visit = Visit { owner: 1, game: 9, opened: 2 };
+        for view in [View::Loading, View::Preview, View::Confirm, View::Verified] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut picker = Picker { view, pads: Some(1), input_roster: Some(Some(old.clone())),
+                pending: Some(rx), summary_set: 1, ..Default::default() };
+            picker.selection.bind(visit, &BindingChoice::Auto);
+            picker.selection.items = vec![item.clone()];
+            assert!(picker.selection.select(0));
+            if view != View::Loading { picker.document = Some(Preview::new(LayoutDocument::automatic())); }
+            assert!(tx.send(Reply::Document(Some(Preview::new(LayoutDocument::automatic())))).is_ok());
+            assert!(picker.sync_device_roster(1, Some(replacement.clone())));
+            picker.poll();
+            assert!(picker.view == View::Browse);
+            assert!(picker.document.is_none() && picker.selection.preview.is_none() && picker.pending.is_none());
+            assert_eq!(picker.summary_set, 0);
+            assert!(tx.send(Reply::Checked(true)).is_err());
+        }
+        let mut cached = Picker { view: View::CachedCommunity, pads: Some(1),
+            input_roster: Some(Some(old)), document: Some(Preview::new(LayoutDocument::automatic())),
+            summary_set: 2, ..Default::default() };
+        assert!(cached.sync_device_roster(1, Some(replacement)));
+        assert!(cached.view == View::Templates && cached.choose_tab == 3 && cached.catalog_refresh_pending);
+        assert!(cached.document.is_none() && cached.summary_set == 0);
     }
 }
