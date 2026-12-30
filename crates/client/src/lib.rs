@@ -4923,6 +4923,15 @@ impl Client {
         Some(view)
     }
 
+    /// Explicit owner-only wishlist group read, bound to the current wishlist
+    /// membership ticket. This watch never authorizes a notification write.
+    pub fn try_watch_wishlist_category_membership(&self, state:&State)->Option<WishlistCategoryWatch> {
+        let ClientTx::Engine(tx,inbox)=&self.tx else{return None;};
+        let (request,view)=WishlistCategoryRequest::watch_membership(state)?;
+        tx.send(session::Queued::new(Command::WishlistCategoryNotifications(request),inbox)).ok()?;
+        Some(view)
+    }
+
     /// Explicit user gesture only. Flip one observed real ID, or disable all
     /// currently opted-in categories. This API never touches general promotion
     /// delivery preferences; receive actual readback, not a queued "Saved".
