@@ -33,6 +33,38 @@ fn dated_unlock_age(unlock_time: u64, received_unix: u64) -> Duration {
     }
 }
 
+// Logical authenticated launch, independent of whether it is foreground.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HookAchievementScope {
+    pub(super) owner: u64,
+    pub(super) login: u64,
+    pub(super) app: AppId,
+    pub(super) launch: u64,
+}
+
+// Exact live compositor observation; app id or renderer liveness is not a
+// visibility grant. A same-launch reconnect cannot inherit a prior offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HookAchievementOutput {
+    pub(super) connection: u64,
+    pub(super) output: u32,
+    pub(super) resource: u32,
+    pub(super) peer: u32,
+    pub(super) birth: u64,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct NativeHookAchievements {
+    pub(super) scope: Option<HookAchievementScope>,
+    pub(super) output: Option<HookAchievementOutput>,
+}
+
+impl NativeHookAchievements {
+    fn visible(self) -> bool {
+        self.scope.is_some() && self.output.is_some()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Notifications {
     session: Option<(AppId, u64)>,
@@ -46,6 +78,7 @@ pub(super) struct Notifications {
     queue: VecDeque<PendingAchievement>,
     waiting: VecDeque<PendingAchievement>,
     active: VecDeque<ActiveAchievement>,
+    native_hook: NativeHookAchievements,
     // Paint identity, not an achievement ID (which is scoped to a game).
     next_presentation_id: u64,
     // Independent game/fallback viewports can start or finish a card after
@@ -434,6 +467,7 @@ impl Notifications {
     }
 
     fn clear_presentation(&mut self) {
+        self.native_hook = NativeHookAchievements::default();
         self.retire_active();
         self.queue.clear();
         self.waiting.clear();
@@ -658,8 +692,41 @@ impl Notifications {
     }
 
     pub(super) fn update(&mut self, visible: bool, ctx: &egui::Context) {
+        self.update_at(visible, ctx, Instant::now());
+    }
+
+    pub(super) fn sync_native_hook(
+        &mut self, observation: NativeHookAchievements, ctx: &egui::Context, now: Instant,
+    ) {
+        if self.native_hook.scope.is_some() && self.native_hook.scope != observation.scope {
+            // Login/app/launch changes are stronger than a covered view.
+            self.clear_presentation();
+        } else if self.native_hook.output.is_some() && self.native_hook != observation {
+            // Loss or replacement of the visible output retires only painted
+            // cards. The unpainted offers keep FIFO and their admission TTL.
+            self.advance(now, false);
+        }
+        self.native_hook = observation;
+        self.update_at(observation.visible(), ctx, now);
+    }
+
+    pub(super) fn native_hook_ready(
+        &mut self, observation: NativeHookAchievements, now: Instant,
+    ) -> bool {
+        if observation.visible() && self.native_hook == observation {
+            return true;
+        }
+        if self.native_hook.scope.is_some() && self.native_hook.scope != observation.scope {
+            self.clear_presentation();
+        } else if self.native_hook.output.take().is_some() {
+            self.advance(now, false);
+        }
+        // Paint can only revoke. A new grant belongs to the next ROOT tick.
+        false
+    }
+
+    fn update_at(&mut self, visible: bool, ctx: &egui::Context, now: Instant) {
         self.root_ctx = Some(ctx.clone());
-        let now = Instant::now();
         let before = self.visible_signature_at(now);
         let until = self.advance(now, visible);
         if before != self.visible_signature_at(now) {
@@ -735,6 +802,16 @@ impl Notifications {
         &self, ctx: &egui::Context, theme: &Theme, placement: ToastPlacement, reduced_motion: bool,
     ) -> StackFootprint {
         self.show_stack_at_time(ctx, theme, placement, reduced_motion, Instant::now())
+    }
+
+    pub(super) fn show_native_hook_stack(
+        &mut self, ctx: &egui::Context, theme: &Theme, placement: ToastPlacement,
+        reduced_motion: bool, observation: NativeHookAchievements, now: Instant,
+    ) -> StackFootprint {
+        if !self.native_hook_ready(observation, now) {
+            return StackFootprint::default();
+        }
+        self.show_stack_at_time(ctx, theme, placement, reduced_motion, now)
     }
 
     #[cfg(test)]
@@ -1292,6 +1369,121 @@ mod tests {
         notices.active.front().unwrap().visible_until.set(Some(Instant::now()));
         notices.update(true, &ctx);
         assert!(!notices.visible());
+    }
+
+    #[test]
+    fn w53_hook_achievement_starts_clock_only_when_visible() {
+        use egui::{FontDefinitions, FontFamily, Shape, ViewportId};
+
+        let t0 = Instant::now();
+        let t6 = t0 + Duration::from_secs(6);
+        let t7 = t0 + Duration::from_secs(7);
+        let t8 = t0 + Duration::from_secs(8);
+        let t9 = t0 + Duration::from_secs(9);
+        let t21 = t0 + Duration::from_secs(21);
+        let scope = HookAchievementScope { owner: 10, login: 20, app: 440, launch: 30 };
+        let output = HookAchievementOutput { connection: 40, output: 50, resource: 60, peer: 70, birth: 80 };
+        let foreground = NativeHookAchievements { scope: Some(scope), output: Some(output) };
+        let hidden = NativeHookAchievements { output: None, ..foreground };
+        let returned = NativeHookAchievements {
+            output: Some(HookAchievementOutput { connection: 41, ..output }), ..foreground
+        };
+        let other_game = NativeHookAchievements {
+            scope: Some(HookAchievementScope { app: 441, launch: 31, ..scope }),
+            output: Some(HookAchievementOutput { connection: 42, ..output }),
+        };
+        let other_owner = NativeHookAchievements {
+            scope: Some(HookAchievementScope { owner: 11, login: 21, ..scope }),
+            output: Some(HookAchievementOutput { connection: 43, ..output }),
+        };
+
+        for (scale, title, next) in [(1.0, "First unlock", "Second unlock"), (1.5, "首次解锁", "再次解锁")] {
+            for reduced_motion in [false, true] {
+                let root = egui::Context::default();
+                let game = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut fonts = FontDefinitions::default();
+                let fallback = fonts.families[&FontFamily::Proportional].clone();
+                for family in ["semibold", "bold"] {
+                    fonts.families.insert(FontFamily::Name(family.into()), fallback.clone());
+                }
+                game.set_fonts(fonts);
+                super::super::sync_overlay_active_skin_ctx(&game, true);
+                let screen = Rect::from_min_size(egui::pos2(13.0, 17.0), vec2(850.0, 540.0));
+                let placement = ToastPlacement::new(screen, Align2::LEFT_TOP, false);
+                let theme = Theme::aurora();
+                let mut frame = |n: &mut Notifications, observation, now: Instant| {
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(now.saturating_duration_since(t0).as_secs_f64()),
+                        ..Default::default()
+                    };
+                    input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                    let mut count = 0;
+                    let mut out = game.run_ui(input, |ui| {
+                        count = n.show_native_hook_stack(
+                            ui.ctx(), &theme, placement, reduced_motion, observation, now,
+                        ).count;
+                    });
+                    textures.finish(&mut out);
+                    let labels: Vec<_> = out.shapes.iter().filter_map(|clip| match &clip.shape {
+                        Shape::Text(shape) => Some(shape.galley.job.text.clone()),
+                        _ => None,
+                    }).collect();
+                    (count, labels)
+                };
+                let unlock = |name: &str| Achievement {
+                    name: name.into(), unlocked: true, ..Default::default()
+                };
+                let mut n = Notifications::default();
+                n.start_at(scope.app, 100);
+                n.enqueue_stored_at(scope.app, &[unlock(title)], t0, 100);
+                n.sync_native_hook(hidden, &root, t0);
+                assert_eq!(frame(&mut n, hidden, t0).0, 0);
+                assert_eq!(n.queue.front().unwrap().admitted, t0);
+                // A hook render without a current ROOT admission is not a grant.
+                assert_eq!(frame(&mut n, foreground, t6).0, 0);
+                n.sync_native_hook(foreground, &root, t6);
+                assert_eq!(n.active.front().unwrap().visible_until.get(), None);
+                assert_eq!(frame(&mut n, foreground, t6).0, 1);
+                assert_eq!(n.active.front().unwrap().visible_until.get(), Some(t6 + TOAST_DURATION));
+                let settled = frame(&mut n, foreground, t6 + Duration::from_millis(400));
+                assert!(settled.1.iter().any(|label| label.contains(title)));
+                assert_eq!(n.active.front().unwrap().visible_until.get(), Some(t6 + TOAST_DURATION));
+
+                // Actual paint can detect loss before the next ROOT tick.
+                n.enqueue_stored_at(scope.app, &[unlock(next)], t7, 107);
+                assert_eq!(frame(&mut n, hidden, t7).0, 0);
+                assert!(n.active.is_empty());
+                assert_eq!(n.queue.len(), 1);
+                n.sync_native_hook(returned, &root, t8);
+                assert_eq!(frame(&mut n, foreground, t8).0, 0, "stale same-launch output");
+                assert_eq!(n.queue.front().unwrap().admitted, t7);
+                n.sync_native_hook(returned, &root, t8);
+                let resumed = frame(&mut n, returned, t8 + Duration::from_millis(400));
+                assert!(resumed.1.iter().all(|label| !label.contains(title)));
+                assert_eq!(resumed.0, 1);
+                assert_eq!(frame(&mut n, other_game, t9).0, 0, "another app cannot borrow A's frame");
+                assert!(n.active.is_empty());
+                n.sync_native_hook(returned, &root, t9);
+                assert_eq!(frame(&mut n, returned, t9).0, 0, "A cannot replay on return");
+
+                n.enqueue_stored_at(scope.app, &[unlock("Owner-bound pending award")], t9, 109);
+                n.sync_native_hook(returned, &root, t9);
+                assert_eq!(frame(&mut n, other_owner, t9).0, 0, "old owner's pending card is retired");
+                assert!(n.active.is_empty() && n.queue.is_empty());
+                n.sync_native_hook(returned, &root, t9);
+                assert_eq!(frame(&mut n, returned, t9).0, 0);
+
+                let mut expired = Notifications::default();
+                expired.start_at(scope.app, 100);
+                expired.enqueue_stored_at(scope.app, &[unlock(title)], t0, 100);
+                expired.sync_native_hook(hidden, &root, t0);
+                expired.sync_native_hook(returned, &root, t21);
+                assert_eq!(frame(&mut expired, returned, t21).0, 0, "admission expiry does not reset");
+                assert!(expired.queue.is_empty());
+            }
+        }
     }
 
     #[test]
