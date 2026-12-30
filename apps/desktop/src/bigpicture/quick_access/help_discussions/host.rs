@@ -184,7 +184,8 @@ impl NotificationDiscussion {
         let mut matching = items.iter().enumerate().filter(|(_, notice)| notice.id == self.id);
         let (index, row) = matching.next()?;
         (matching.next().is_none()
-            && index < super::super::super::steam_ui::qam::activity::MAX_NOTIFICATIONS
+            && super::super::super::steam_ui::qam::activity::matching_visible_notice(
+                true, items, self.id, index).is_some()
             && Self::classify(row) == Some(Some(self))).then_some(index)
     }
 
@@ -408,6 +409,13 @@ mod tests {
         assert_eq!(key.index(&[neighbor.clone(), topic.clone()]), Some(1));
         assert_eq!(key.index(&[neighbor.clone()]), None);
         assert_eq!(key.index(&[neighbor.clone(), topic.clone(), topic.clone()]), None);
+        let mut long: Vec<_> = (0..514_u64).map(|i| make(1000+i, 1, &format!("{ROOT_URL}77/"))).collect();
+        long.push(topic.clone());
+        assert_eq!(key.index(&long), Some(514));
+        for item in &mut long[..514] { item.time = 200; }
+        assert_eq!(key.index(&long), None);
+        long[0] = topic.clone();
+        assert_eq!(key.index(&long), None);
         assert_eq!(key.index(&[make(7, 121, &format!("{ROOT_URL}42/"))]), None);
         assert_eq!(key.index(&[make(7, 120, &format!("{ROOT_URL}77/"))]), None);
         assert_eq!(NotificationDiscussion::classify(&make(7, 120, &format!("{ROOT_URL}42/extra"))), Some(None));
