@@ -3575,4 +3575,281 @@ mod wave8_pair_tests {
         session.daemon_cancel();
         assert_eq!(rx.try_recv(), Ok(BtPairDecision::Cancel)); assert!(!session.active());
     }
+
+    fn unpaired_witness(owner: &str, mac: &str, path: &str, address_type: &str) -> BtDeviceWitness {
+        BtDeviceWitness {
+            owner: owner.into(),
+            adapter: "hci0".into(),
+            adapter_address: "02:00:00:00:00:01".into(),
+            path: path.into(),
+            mac: mac.into(),
+            address_type: address_type.into(),
+            paired: false,
+            connected: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn m27r_daemon_restart_reused_path_retires_old_prompt_and_recovers_on_new_owner() {
+        use std::{cell::Cell, future::ready};
+        let mac = "02:00:00:00:00:02";
+        let path = "/org/bluez/hci0/dev_02_00_00_00_00_02";
+        let old_witness = unpaired_witness(":1.42", mac, path, "public");
+        let old_binding = PairBinding { owner: old_witness.owner.clone(), device: old_witness.path.clone() };
+        let session1 = BtPairSession::new(mac.into(), "Odin Gamepad".into());
+        let mut dispatch = PairDispatch::default();
+        dispatch.begin();
+        let mut rx1 = old_binding.request(Some(":1.42"), path, &session1, BtPairPromptKind::ConfirmPasskey(424_242)).unwrap();
+        let prompt1 = session1.visible_prompt().unwrap();
+
+        // BlueZ restarts and reuses the exact same Device1 path under a new unique owner.
+        assert!(ends_bt_device_scope(&old_witness, "/org/bluez/hci0",
+            BtDeviceScopeEvent::OwnerChanged { service: "org.bluez", current: "" }));
+        let restarted = unpaired_witness(":1.43", mac, path, "public");
+        let scope_lost = while_bt_device_scope(async {
+            assert!(ends_bt_device_scope(&old_witness, "/org/bluez/hci0",
+                BtDeviceScopeEvent::OwnerChanged { service: "org.bluez", current: ":1.43" }));
+        }, ready(restarted.clone())).await;
+        assert!(scope_lost.is_none());
+        session1.retire_target();
+
+        assert!(session1.target_retired());
+        assert!(!session1.active());
+        assert_eq!(session1.failure(), Some(BtNativeFailure::TargetChanged));
+        assert_eq!(rx1.try_recv(), Ok(BtPairDecision::Cancel));
+        assert!(session1.visible_prompt().is_none());
+        assert!(!session1.answer(prompt1.id, BtPairDecision::Confirm));
+        assert!(old_binding.request(Some(":1.43"), path, &session1, BtPairPromptKind::ConfirmPasskey(424_242)).is_none());
+        assert!(!dispatch.claim_cancel(&old_witness, Some(&restarted)));
+        let probes = Cell::new(0);
+        assert_eq!(confirm_bound_device_state(&old_witness, BtDeviceReadback::Pair, || {
+            probes.set(probes.get() + 1);
+            let mut paired = restarted.clone();
+            paired.paired = true;
+            ready(Ok(paired))
+        }).await, Err(BtNativeFailure::TargetChanged));
+        assert_eq!(probes.get(), 1);
+
+        // Recovery: fresh observation on :1.43 opens a new session on the reused path.
+        let new_binding = PairBinding { owner: restarted.owner.clone(), device: restarted.path.clone() };
+        let session2 = BtPairSession::new(mac.into(), "Odin Gamepad".into());
+        let mut rx2 = new_binding.request(Some(":1.43"), path, &session2, BtPairPromptKind::ConfirmPasskey(515_151)).unwrap();
+        let prompt2 = session2.visible_prompt().unwrap();
+        assert_ne!(prompt1.id, prompt2.id);
+        assert!(!session2.answer(prompt1.id, BtPairDecision::Confirm));
+        assert!(session2.answer(prompt2.id, BtPairDecision::Confirm));
+        assert_eq!(rx2.try_recv(), Ok(BtPairDecision::Confirm));
+        assert!(session2.finish_pair());
+        let mut paired = restarted.clone();
+        paired.paired = true;
+        assert_eq!(confirm_bound_device_state(&restarted, BtDeviceReadback::Pair, || ready(Ok(paired.clone()))).await, Ok(paired));
+        assert!(!session2.target_retired());
+        assert_eq!(session2.failure(), None);
+    }
+
+    #[tokio::test]
+    async fn m27r_same_name_replacement_isolates_prompt_cancel_and_readback() {
+        use std::{cell::Cell, future::ready};
+        let dev_a = unpaired_witness(":1.42", "02:00:00:00:00:02", "/org/bluez/hci0/dev_02_00_00_00_00_02", "public");
+        let dev_b = unpaired_witness(":1.42", "02:00:00:00:00:03", "/org/bluez/hci0/dev_02_00_00_00_00_03", "public");
+        let random_a = unpaired_witness(":1.42", "02:00:00:00:00:02", "/org/bluez/hci0/dev_02_00_00_00_00_02", "random");
+        let binding_a = PairBinding { owner: dev_a.owner.clone(), device: dev_a.path.clone() };
+        let session_a = BtPairSession::new(dev_a.mac.clone(), "Odin Gamepad".into());
+
+        // Neighbor with the same display name cannot interrupt or inject into A's pairing.
+        assert!(!ends_bt_device_scope(&dev_a, "/org/bluez/hci0",
+            BtDeviceScopeEvent::Removed { path: &dev_b.path, adapter: false, device: true }));
+        assert!(binding_a.request(Some(":1.42"), &dev_b.path, &session_a, BtPairPromptKind::AuthorizeJustWorks).is_none());
+        let mut rx_a = binding_a.request(Some(":1.42"), &dev_a.path, &session_a, BtPairPromptKind::AuthorizeJustWorks).unwrap();
+        let prompt_a = session_a.visible_prompt().unwrap();
+
+        // Device A is removed and replaced by same-name Device B (or random-address twin).
+        assert!(ends_bt_device_scope(&dev_a, "/org/bluez/hci0",
+            BtDeviceScopeEvent::Removed { path: &dev_a.path, adapter: false, device: true }));
+        session_a.retire_target();
+        assert_eq!(rx_a.try_recv(), Ok(BtPairDecision::Cancel));
+        assert!(session_a.target_retired());
+        assert!(dev_a.select_current(vec![dev_b.clone()], false).is_none());
+        assert!(dev_a.select_current(vec![random_a.clone()], false).is_none());
+
+        for replacement in [&dev_b, &random_a] {
+            let mut dispatch = PairDispatch::default();
+            dispatch.begin();
+            assert!(!dispatch.claim_cancel(&dev_a, Some(replacement)));
+            let probes = Cell::new(0);
+            let mut paired = replacement.clone();
+            paired.paired = true;
+            assert_eq!(confirm_bound_device_state(&dev_a, BtDeviceReadback::Pair, || {
+                probes.set(probes.get() + 1);
+                ready(Ok(paired.clone()))
+            }).await, Err(BtNativeFailure::TargetChanged));
+            assert_eq!(probes.get(), 1);
+        }
+
+        // Selecting the same-name replacement B starts an isolated session.
+        let binding_b = PairBinding { owner: dev_b.owner.clone(), device: dev_b.path.clone() };
+        let session_b = BtPairSession::new(dev_b.mac.clone(), "Odin Gamepad".into());
+        let mut rx_b = binding_b.request(Some(":1.42"), &dev_b.path, &session_b, BtPairPromptKind::AuthorizeJustWorks).unwrap();
+        let prompt_b = session_b.visible_prompt().unwrap();
+        assert!(!session_b.answer(prompt_a.id, BtPairDecision::Confirm));
+        assert!(session_b.answer(prompt_b.id, BtPairDecision::Confirm));
+        assert_eq!(rx_b.try_recv(), Ok(BtPairDecision::Confirm));
+        assert!(session_b.finish_pair());
+        assert!(!session_b.target_retired());
+    }
+
+    #[tokio::test]
+    async fn m27r_mid_pair_disappearance_reports_temporary_error_and_recovers() {
+        use std::future::ready;
+        let mac = "02:00:00:00:00:04";
+        let path = "/org/bluez/hci0/dev_02_00_00_00_00_04";
+        let expected = unpaired_witness(":1.42", mac, path, "public");
+        let binding = PairBinding { owner: expected.owner.clone(), device: expected.path.clone() };
+        let session1 = BtPairSession::new(mac.into(), "Pocket Keyboard".into());
+        let mut dispatch = PairDispatch::default();
+        dispatch.begin();
+
+        let mut rx1 = binding.request(Some(":1.42"), path, &session1, BtPairPromptKind::RequestPasskey).unwrap();
+        let prompt1 = session1.visible_prompt().unwrap();
+        let mut draft1 = session1.take_entry(prompt1.id).unwrap();
+        draft1.text.push_str("654321");
+
+        // Device disappears mid-pairing: temporary TargetChanged error, no CancelPairing, no revival.
+        let reason = classify_bt_error_name("org.freedesktop.DBus.Error.UnknownObject");
+        assert_eq!(reason, BtNativeFailure::TargetChanged);
+        assert_eq!(classify_bt_error_name("org.bluez.Error.DoesNotExist"), BtNativeFailure::TargetChanged);
+        session1.retire_target_with(reason);
+        assert_eq!(rx1.try_recv(), Ok(BtPairDecision::Cancel));
+        assert!(session1.target_retired());
+        assert!(!session1.active());
+        assert_eq!(session1.failure(), Some(BtNativeFailure::TargetChanged));
+        assert!(!session1.return_entry(prompt1.id, draft1));
+        assert!(!dispatch.claim_cancel(&expected, None));
+        assert!(!session1.finish_pair());
+        assert_eq!(session1.accept_live_sample(Some(true), Instant::now()), Err(BtNativeFailure::TargetChanged));
+
+        // Reappearance clears stale inventory flags and allows a clean recovery session.
+        let inventory = parse_bluetoothctl_devices(concat!(
+            "Device 02:00:00:00:00:04 Pocket Keyboard\n",
+            "[CHG] Device 02:00:00:00:00:04 Paired: yes\n",
+            "[DEL] Device 02:00:00:00:00:04 Pocket Keyboard\n",
+            "[CHG] Device 02:00:00:00:00:04 Connected: yes\n",
+            "[NEW] Device 02:00:00:00:00:04 Pocket Keyboard\n",
+        ));
+        assert_eq!(inventory.len(), 1);
+        assert!(!inventory[0].paired && !inventory[0].connected);
+
+        let session2 = BtPairSession::new(mac.into(), "Pocket Keyboard".into());
+        assert!(session2.active() && !session2.target_retired() && session2.failure().is_none());
+        let mut rx2 = binding.request(Some(":1.42"), path, &session2, BtPairPromptKind::RequestPasskey).unwrap();
+        let prompt2 = session2.visible_prompt().unwrap();
+        let mut draft2 = session2.take_entry(prompt2.id).unwrap();
+        assert!(draft2.text.is_empty());
+        draft2.text.push_str("123456");
+        assert!(session2.return_entry(prompt2.id, draft2));
+        assert!(session2.answer(prompt2.id, BtPairDecision::SubmitPasskey(123_456)));
+        assert_eq!(rx2.try_recv(), Ok(BtPairDecision::SubmitPasskey(123_456)));
+        assert!(session2.finish_pair());
+        let mut paired = expected.clone();
+        paired.paired = true;
+        assert_eq!(confirm_bound_device_state(&expected, BtDeviceReadback::Pair, || ready(Ok(paired.clone()))).await, Ok(paired));
+        assert_eq!(session2.accept_live_sample(Some(false), Instant::now()), Ok(()));
+        assert!(!session2.target_retired());
+    }
+
+    #[test]
+    fn m27r_cancelled_authorization_never_replays_and_returns_to_current_device() {
+        let expected = unpaired_witness(":1.42", "AA:BB:CC:DD:EE:FF", "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF", "public");
+        for kind in [BtPairPromptKind::AuthorizeJustWorks, BtPairPromptKind::ConfirmPasskey(135_790)] {
+            // User-cancelled authorization does not retire the current device row and cannot replay.
+            let (binding, session) = selected_fixture();
+            let mut dispatch = PairDispatch::default();
+            dispatch.begin();
+            let mut rx = binding.request(Some(":1.42"), &binding.device, &session, kind).unwrap();
+            let id = session.visible_prompt().unwrap().id;
+            assert!(session.answer_cancelled(id));
+            assert_eq!(rx.try_recv(), Ok(BtPairDecision::Reject));
+            assert!(!session.active());
+            assert!(!session.target_retired());
+            assert_eq!(session.failure(), Some(BtNativeFailure::Cancelled));
+            assert!(!session.answer(id, BtPairDecision::Confirm));
+            assert!(binding.request(Some(":1.42"), &binding.device, &session, kind).is_none());
+            assert!(!session.finish_pair());
+            assert_eq!(session.accept_live_sample(Some(true), Instant::now()), Err(BtNativeFailure::Cancelled));
+            assert!(dispatch.claim_cancel(&expected, Some(&expected)));
+            assert!(!dispatch.claim_cancel(&expected, Some(&expected)));
+
+            // Pre-prompt cancel also blocks any late authorization request while keeping current device.
+            let (binding, pre_cancelled) = selected_fixture();
+            pre_cancelled.cancel();
+            assert!(!pre_cancelled.target_retired());
+            assert_eq!(pre_cancelled.failure(), Some(BtNativeFailure::Cancelled));
+            assert!(binding.request(Some(":1.42"), &binding.device, &pre_cancelled, kind).is_none());
+
+            // Confirming keeps the session on the current device (not retired).
+            let (binding, confirmed) = selected_fixture();
+            let mut rx = binding.request(Some(":1.42"), &binding.device, &confirmed, kind).unwrap();
+            let id = confirmed.visible_prompt().unwrap().id;
+            assert!(confirmed.answer(id, BtPairDecision::Confirm));
+            assert_eq!(rx.try_recv(), Ok(BtPairDecision::Confirm));
+            assert!(confirmed.visible_prompt().is_none());
+            assert!(confirmed.active() && !confirmed.target_retired() && confirmed.failure().is_none());
+            assert!(confirmed.finish_pair());
+        }
+    }
+
+    #[test]
+    fn m27r_replaced_display_code_and_prompt_never_reuse_old_input() {
+        use BtPairPromptKind::{DisplayPasskey, RequestPasskey, RequestPinCode};
+        // Active DisplayPasskey cannot be replaced in-place or answered as text input.
+        let (binding, display_old) = selected_fixture();
+        assert!(binding.display(Some(":1.42"), &binding.device, &display_old, 111_111, 0));
+        assert!(binding.display(Some(":1.42"), &binding.device, &display_old, 111_111, 4));
+        let old_display_id = display_old.visible_prompt().unwrap().id;
+        assert!(!binding.display(Some(":1.42"), &binding.device, &display_old, 222_222, 0));
+        assert!(display_old.take_entry(old_display_id).is_none());
+        assert!(!display_old.answer(old_display_id, BtPairDecision::SubmitPasskey(111_111)));
+        assert!(!display_old.answer(old_display_id, BtPairDecision::Confirm));
+        assert!(display_old.answer_cancelled(old_display_id));
+        assert!(!display_old.target_retired());
+
+        // Replacement DisplayPasskey session starts at 0 entered digits and ignores old prompt ID.
+        let (binding, display_new) = selected_fixture();
+        assert!(binding.display(Some(":1.42"), &binding.device, &display_new, 222_222, 0));
+        let new_display = display_new.visible_prompt().unwrap();
+        assert_ne!(new_display.id, old_display_id);
+        assert_eq!(new_display.kind, DisplayPasskey { passkey: 222_222, entered: 0 });
+        assert!(!display_new.answer_cancelled(old_display_id));
+        assert!(display_new.active());
+
+        // Replaced input prompts never carry over an old draft or accept the previous prompt ID.
+        for kind in [RequestPasskey, RequestPinCode] {
+            let (binding, first) = selected_fixture();
+            let mut rx1 = binding.request(Some(":1.42"), &binding.device, &first, kind).unwrap();
+            let id1 = first.visible_prompt().unwrap().id;
+            let mut old_draft = first.take_entry(id1).unwrap();
+            old_draft.text.push_str("111111");
+            old_draft.editing = true;
+            assert!(first.answer_cancelled(id1));
+            assert_eq!(rx1.try_recv(), Ok(BtPairDecision::Reject));
+            assert!(!first.return_entry(id1, old_draft));
+
+            let (binding, second) = selected_fixture();
+            let mut rx2 = binding.request(Some(":1.42"), &binding.device, &second, kind).unwrap();
+            let id2 = second.visible_prompt().unwrap().id;
+            assert_ne!(id1, id2);
+            let mut stale = PairEntry { text: "111111".into(), editing: true };
+            assert!(!second.return_entry(id1, stale));
+            stale = PairEntry { text: "111111".into(), editing: true };
+            assert!(!second.return_entry(id2, stale));
+            let fresh_draft = second.take_entry(id2).unwrap();
+            assert!(fresh_draft.text.is_empty() && !fresh_draft.editing);
+            assert!(second.return_entry(id2, fresh_draft));
+            let payload = kind.submit("222222".into()).unwrap();
+            assert!(!second.answer(id1, payload.clone()));
+            assert!(second.answer(id2, payload.clone()));
+            assert_eq!(rx2.try_recv(), Ok(payload));
+            assert!(!second.target_retired());
+        }
+    }
 }
