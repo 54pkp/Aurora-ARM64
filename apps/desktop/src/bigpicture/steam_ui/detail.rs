@@ -792,7 +792,7 @@ fn local_activity_time(unix:u64)->u64 {
     local_activity_time_checked(unix).unwrap_or(unix)
 }
 
-fn local_activity_time_checked(unix:u64)->Option<u64> {
+pub(crate) fn local_activity_time_checked(unix:u64)->Option<u64> {
     #[cfg(target_os="linux")]
     {
         let clock=libc::time_t::try_from(unix).ok()?;
@@ -1491,8 +1491,16 @@ pub(crate) fn draw(
     let notes = game_notes::observe_game_notes(ui, note_scope);
     game_notes::begin_game_note_back_paint(ui.ctx());
     let notes_interact = detail_retry_input(bp, ui, f);
+    let recent_playtime = if !model.is_soundtrack && model.full_game.is_none()
+        && !f.app.demo && !f.app.exiting && bp.page() == Page::Game(model.app_id)
+        && model.active_tab == DetailTab::YourStuff
+    {
+        super::super::screens::with_library(f.app, f.actions, |library, ctx|
+            library.recent_playtime_label(ui.ctx(), ctx.state, model.app_id)).flatten()
+    } else { None };
     let navigation = DetailNavView {
         family_review_binding,
+        recent_playtime: recent_playtime.as_deref(),
         family_availability_retry,
         tab_scope: secondary_scope.is_some().then(|| detail_tab_view_scope(bp, f, model)),
         scope: detail_nav_scope(bp, f, model),
@@ -1800,7 +1808,8 @@ struct DetailNavIntent {
 }
 
 #[derive(Clone, Copy, Default)]
-struct DetailNavView {
+struct DetailNavView<'a> {
+    recent_playtime: Option<&'a str>,
     scope: Option<DetailNavScope>,
     tab_scope: Option<Id>,
     interactive: bool,
@@ -6713,6 +6722,13 @@ fn draw_your_stuff_tab(
 
     if let Some(height) = draw_soundtrack_detail_notice(ui, area, clip, model, navigation, s) {
         return (height, None, None);
+    }
+
+    if let Some(recent) = navigation.recent_playtime {
+        let row = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+        let painter = ui.painter().with_clip_rect(clip.intersect(row));
+        primitives::sp_row_info(&painter, row, t!("Play time"), recent, s);
+        y += row_h + header_gap;
     }
 
     // Achievements progress & shelf (tb1d1.detail.tabs.yourstuff: 18px medium white heading).

@@ -1988,7 +1988,7 @@ enum Sort {
 struct ListHistory<'a> {
     state: &'a client::State,
     owns_local: bool,
-    games: HashMap<AppId, &'a model::PlayerGame>,
+    games: HashMap<AppId, Option<&'a model::PlayerGame>>,
 }
 
 impl<'a> ListHistory<'a> {
@@ -1999,7 +1999,7 @@ impl<'a> ListHistory<'a> {
         {
             games.reserve(rows.len());
             for row in rows {
-                games.entry(row.app_id).or_insert(row);
+                games.entry(row.app_id).and_modify(|entry| *entry = None).or_insert(Some(row));
             }
         }
         Self { state, owns_local: crate::offline_ui::owns_local_history(state, accounts), games }
@@ -2008,7 +2008,7 @@ impl<'a> ListHistory<'a> {
     fn get(&self, entry: &Entry<'_>) -> crate::offline_ui::PlayHistory {
         crate::offline_ui::indexed_play_history(
             self.state, entry.app_id, entry.installed.filter(|_| self.owns_local),
-            self.games.get(&entry.app_id).copied(),
+            self.games.get(&entry.app_id).copied().flatten(),
         )
     }
 
@@ -3498,6 +3498,7 @@ fn observed_build_needs_update(state:&client::State,g:&InstalledGame,build:u64,b
 
 #[derive(Default)]
 pub struct Library {
+    recent_history_read: Option<RecentHistoryRead>,
     pending_dlc: BTreeMap<u64,FrozenDlcReview>,
     // Keep the legacy values separate from the current account's projection,
     // so neither the old eframe snapshot nor a new account inherits the latter.
@@ -3729,6 +3730,20 @@ impl Extension for Library {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
+            | client::Event::LaunchEpoch { .. } | client::Event::Link(_)
+            | client::Event::Connecting | client::Event::ConnectingScoped { .. }
+            | client::Event::ConnectionError { .. } | client::Event::ConnectionErrorScoped { .. }
+            | client::Event::LoginCancelled | client::Event::LoginFailed(_))
+        {
+            self.recent_history_read = None;
+        }
+        if let client::Event::PlayerGames { steam_id, result } = event
+            && crate::offline_ui::session_owner(ctx.state) == Some(*steam_id)
+        {
+            self.recent_history_read = result.as_ref().ok()
+                .and_then(|_| RecentHistoryRead::observe(ctx.state));
+        }
         if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
             | client::Event::LaunchEpoch { .. } | client::Event::Link(_)
             | client::Event::Connecting | client::Event::ConnectionError { .. }
@@ -5656,7 +5671,8 @@ impl Library {
         use_collections: bool,
     ) -> Vec<SidebarGroup<'a>> {
         let history = if group_by == themes::LibraryGrouping::LastPlayed {
-            Some(themed_recent_games(ctx).into_iter().map(|g| (g.0, g.2)).collect())
+            let indexed = ListHistory::new(ctx.state, &ctx.local.accounts, true);
+            Some(items.iter().map(|e| (e.app_id, indexed.get(e))).collect())
         } else {
             None
         };
@@ -5666,7 +5682,7 @@ impl Library {
     fn sidebar_groups_with_history<'a>(
         &self,
         items: &'a [Entry<'a>],
-        history: Option<&BTreeMap<AppId, u64>>,
+        history: Option<&BTreeMap<AppId, crate::offline_ui::PlayHistory>>,
         group_by: themes::LibraryGrouping,
         rest_label: &str,
         use_collections: bool,
@@ -5702,15 +5718,16 @@ impl Library {
             });
         }
         if group_by == themes::LibraryGrouping::LastPlayed {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let year = ui::calendar_date(now).0;
+            let now = playtime_unix_now();
+            let year = now.and_then(local_playtime_timestamp).map(|local| ui::calendar_date(local).0);
             let mut dated: BTreeMap<PlayedGroup, Vec<&Entry>> = BTreeMap::new();
             for e in items.iter().filter(|e| !self.favorites.contains(&e.app_id)) {
-                let played = history.and_then(|h| h.get(&e.app_id).copied());
-                dated.entry(played_group(played, now)).or_default().push(e);
+                let played = history.and_then(|h| h.get(&e.app_id));
+                dated.entry(played_group(played.and_then(|h| h.last), played.is_some_and(|h| h.never),
+                    now, local_playtime_timestamp)).or_default().push(e);
             }
             for (group, mut games) in dated {
-                games.sort_by_key(|e| (std::cmp::Reverse(history.and_then(|h| h.get(&e.app_id).copied()).unwrap_or(0)), e.name));
+                games.sort_by_key(|e| (std::cmp::Reverse(history.and_then(|h| h.get(&e.app_id)).and_then(|h| h.last)), e.name));
                 let label = group.label(year);
                 groups.push(SidebarGroup { key: format!("played:{label}"), label, collection: None, games });
             }
@@ -7984,15 +8001,18 @@ impl Library {
     }
 
     fn home(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        let now = playtime_unix_now();
         let mut recent: Vec<_> = crate::offline_ui::personal_games(ctx.state, ctx.local)
             .iter()
-            .filter(|g| g.last_played.is_some_and(|t| t > 0))
+            .filter(|g| valid_playtime_date(g.last_played, now).is_some())
             .collect();
-        recent.sort_by_key(|g| (std::cmp::Reverse(g.last_played.filter(|&t| t > 0)), g.app_id));
-        // Recent games across the whole account (installed or not), like Steam.
-        let mut account_recent: Vec<(AppId, &str, u64)> = match ctx.state.player_games.get(&ctx.state.steam_id) {
-            Some(Ok(list)) if !list.is_empty() => list.iter().filter_map(|g| Some((g.app_id, g.name.as_str(), g.last_played.filter(|&t| t > 0)?))).collect(),
-            _ => recent.iter().filter_map(|g| Some((g.app_id, g.name.as_str(), g.last_played.filter(|&t| t > 0)?))).collect(),
+        recent.sort_by_key(|g| (std::cmp::Reverse(g.last_played), g.app_id));
+        // Recent games across the whole authenticated account (installed or not).
+        let mut account_recent: Vec<(AppId, &str, u64)> = match personal_recent_rows(ctx.state) {
+            Some(list) if !list.is_empty() => list.iter().filter_map(|g| Some((g.app_id, g.name.as_str(),
+                valid_playtime_date(g.last_played, now)?))).collect(),
+            _ => recent.iter().filter_map(|g| Some((g.app_id, g.name.as_str(),
+                valid_playtime_date(g.last_played, now)?))).collect(),
         };
         account_recent.sort_by_key(|g| (std::cmp::Reverse(g.2), g.0));
 
@@ -8291,6 +8311,12 @@ impl Library {
                             w::stat(ui, t, t!("Last played"), &history.last_label());
                             ui.add_space(20.0);
                             crate::offline_ui::playtime_stat(ui, t, ctx.state, id, &history);
+                            ui.add_space(20.0);
+                        }
+                        if !soundtrack
+                            && let Some(recent) = self.recent_playtime_label(ui.ctx(), ctx.state, id)
+                        {
+                            w::stat(ui, t, t!("Play time"), &recent);
                             ui.add_space(20.0);
                         }
                         if let Some(g) = &installed {
@@ -11168,13 +11194,111 @@ fn merge_recent_games(
     sort::select_recently_played(account, local, None)
 }
 
+fn playtime_unix_now() -> Option<u64> {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
+}
+
+fn valid_playtime_date(played: Option<u64>, now: Option<u64>) -> Option<u64> {
+    let now = now?;
+    played.filter(|&played| played > 0 && played <= now)
+}
+
+fn personal_recent_rows(state: &client::State) -> Option<&[model::PlayerGame]> {
+    let owner = crate::offline_ui::session_owner(state)?;
+    state.player_games.get(&owner)?.as_ref().ok().map(Vec::as_slice)
+}
+
+use crate::bigpicture::steam_ui::detail::local_activity_time_checked as local_playtime_timestamp;
+
 fn themed_recent_games(ctx: &Ctx) -> Vec<(AppId, String, u64)> {
-    let account = ctx.state.player_games.get(&ctx.state.steam_id)
-        .and_then(|r| r.as_ref().ok()).into_iter().flatten()
-        .filter_map(|g| Some((g.app_id, g.name.clone(), g.last_played?)));
+    let now = playtime_unix_now();
+    let account = personal_recent_rows(ctx.state).into_iter().flatten()
+        .filter_map(|g| Some((g.app_id, g.name.clone(), valid_playtime_date(g.last_played, now)?)));
     let local = crate::offline_ui::personal_games(ctx.state, ctx.local).iter()
-        .filter_map(|g| Some((g.app_id, g.name.clone(), g.last_played?)));
+        .filter_map(|g| Some((g.app_id, g.name.clone(), valid_playtime_date(g.last_played, now)?)));
     merge_recent_games(account, local)
+}
+
+const PLAYTIME_TWO_WEEKS: u64 = 14 * 86_400;
+// The account cache retains successful historical rows offline but carries no freshness.
+const RECENT_HISTORY_MAX_AGE: u64 = 30 * 60;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RecentHistoryScope {
+    owner: SteamId,
+    login: u64,
+    attempt: Option<u64>,
+    floor: u64,
+}
+
+impl RecentHistoryScope {
+    fn current(state: &client::State) -> Option<Self> {
+        let owner = crate::offline_ui::session_owner(state)?;
+        state.online().then_some(Self {
+            owner, login: state.launch_epoch, attempt: state.connection_attempt,
+            floor: state.connection_attempt_floor,
+        })
+    }
+}
+
+struct RecentHistoryRead {
+    scope: RecentHistoryScope,
+    observed_at: std::time::Instant,
+    observed_unix: u64,
+}
+
+impl RecentHistoryRead {
+    fn observe(state: &client::State) -> Option<Self> {
+        Some(Self {
+            scope: RecentHistoryScope::current(state)?,
+            observed_at: std::time::Instant::now(),
+            observed_unix: playtime_unix_now()?,
+        })
+    }
+
+    fn window(&self, state: &client::State, id: AppId) -> Option<(u64, u64)> {
+        if RecentHistoryScope::current(state) != Some(self.scope) { return None; }
+        recent_playtime_window_at(personal_recent_rows(state)?, id,
+            self.observed_unix, playtime_unix_now()?,
+            std::time::Instant::now().checked_duration_since(self.observed_at)?.as_secs())
+    }
+}
+
+fn recent_playtime_window_at(rows: &[model::PlayerGame], id: AppId, observed: u64,
+    now: u64, elapsed: u64) -> Option<(u64, u64)> {
+    let age = now.checked_sub(observed)?;
+    if id == 0 || age >= RECENT_HISTORY_MAX_AGE || elapsed >= RECENT_HISTORY_MAX_AGE
+        || age.abs_diff(elapsed) > 2
+    {
+        return None;
+    }
+    let row = crate::offline_ui::unique_player_game(rows, id)?;
+    if row.playtime_2weeks == 0 { return None; }
+    // A positive aggregate can be supplied without a last-played stamp. If
+    // there is a stamp, an impossible/stale one cannot corroborate the row.
+    if let Some(last) = row.last_played
+        && (valid_playtime_date(Some(last), Some(observed)).is_none()
+            || now - last >= PLAYTIME_TWO_WEEKS)
+    {
+        return None;
+    }
+    let receipt_remaining = RECENT_HISTORY_MAX_AGE - age.max(elapsed);
+    let interval_remaining = row.last_played.map_or(receipt_remaining, |last| PLAYTIME_TWO_WEEKS - (now - last));
+    Some((row.playtime_2weeks, receipt_remaining.min(interval_remaining)))
+}
+
+impl Library {
+    pub(crate) fn recent_playtime_label(&self, ui: &egui::Context, state: &client::State, id: AppId) -> Option<String> {
+        let (minutes, remaining) = self.recent_history_read.as_ref()?.window(state, id)?;
+        // Expire even if the currently visible UI would otherwise remain idle.
+        ui.request_repaint_after(std::time::Duration::from_millis(remaining.saturating_mul(1000).saturating_sub(950).max(50)));
+        Some(t!("{time} past 2 weeks", time = ui::playtime(minutes)).to_string())
+    }
+}
+
+fn local_playtime_days_ago(played: u64, now: u64, local: impl Fn(u64) -> Option<u64>) -> Option<u64> {
+    valid_playtime_date(Some(played), Some(now))?;
+    (local(now)? / 86_400).checked_sub(local(played)? / 86_400)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -11182,28 +11306,32 @@ enum PlayedGroup {
     Recent,
     Month(std::cmp::Reverse<(i64, u32)>),
     Never,
+    Unknown,
 }
 
-fn played_group(time: Option<u64>, now: u64) -> PlayedGroup {
-    match time.filter(|t| *t > 0) {
-        None => PlayedGroup::Never,
-        Some(time) if now.saturating_sub(time) < 14 * 86_400 => PlayedGroup::Recent,
+fn played_group(time: Option<u64>, never: bool, now: Option<u64>,
+    local: impl Fn(u64) -> Option<u64>) -> PlayedGroup {
+    match valid_playtime_date(time, now) {
+        None if never && time.is_none() => PlayedGroup::Never,
+        None => PlayedGroup::Unknown,
+        Some(time) if now.is_some_and(|now| now - time < PLAYTIME_TWO_WEEKS) => PlayedGroup::Recent,
         Some(time) => {
-            let (year, month, _) = ui::calendar_date(time);
+            let (year, month, _) = ui::calendar_date(local(time).unwrap_or(time));
             PlayedGroup::Month(std::cmp::Reverse((year, month)))
         }
     }
 }
 
 impl PlayedGroup {
-    fn label(self, current_year: i64) -> String {
+    fn label(self, current_year: Option<i64>) -> String {
         match self {
             Self::Recent => t!("Recent").to_string(),
             Self::Never => t!("Never played").to_string(),
+            Self::Unknown => t!("Unknown").to_string(),
             Self::Month(std::cmp::Reverse((year, month))) => {
                 let months = [t!("January"), t!("February"), t!("March"), t!("April"), t!("May"), t!("June"), t!("July"), t!("August"), t!("September"), t!("October"), t!("November"), t!("December")];
                 let name = months[(month - 1) as usize];
-                if year == current_year { name.to_string() } else { format!("{name} {year}") }
+                if Some(year) == current_year { name.to_string() } else { format!("{name} {year}") }
             }
         }
     }
@@ -12060,13 +12188,12 @@ impl crate::theme_renderer::LibraryHost for Library {
             return;
         }
         let scroll_delta = title.map(|hdr| themed_shelf_header(ui, t, hdr, true, None)).unwrap_or(0.0);
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let age = now.saturating_sub(account_recent[0].2) / 86_400;
-        let when = match age {
-            0 => t!("Today").to_string(),
-            1 => t!("Yesterday").to_string(),
-            2..=6 => t!("This week").to_string(),
-            _ => ui::date(account_recent[0].2),
+        let played = account_recent[0].2;
+        let when = match playtime_unix_now().and_then(|now| local_playtime_days_ago(played, now, local_playtime_timestamp)) {
+            Some(0) => t!("Today").to_string(),
+            Some(1) => t!("Yesterday").to_string(),
+            Some(2..=6) => t!("This week").to_string(),
+            _ => ui::date(played),
         };
         ui.label(w::text(when, 11.5, t.text_faint));
         ui.add_space(4.0);
@@ -12173,9 +12300,7 @@ impl crate::theme_renderer::LibraryHost for Library {
                 let played_str = if history.never { t!("Never").to_string() } else {
                     history.minutes.map(ui::playtime).unwrap_or_else(|| "—".into())
                 };
-                let recent = ctx.state.player_games.get(&ctx.state.steam_id).and_then(|r| r.as_ref().ok())
-                    .and_then(|games| games.iter().find(|g| g.app_id == *fid)).filter(|g| g.playtime_2weeks > 0)
-                    .map(|g| format!("Last two weeks: {}", ui::playtime(g.playtime_2weeks)));
+                let recent = self.recent_playtime_label(ui.ctx(), ctx.state, *fid);
                 paint_featured_playtime(ui, t, bar_rect, btn_rect, &played_str, recent.as_deref());
 
                 self.game_menu(t, ctx, &resp, *fid, finstalled.is_some(), fplaying);
@@ -14291,15 +14416,53 @@ mod themed_library_tests {
     fn sidebar_date_groups_cover_recent_months_years_and_missing_history() {
         // 20 November 2026, UTC.
         let now = 1_795_132_800;
-        assert_eq!(played_group(Some(now - 1), now), PlayedGroup::Recent);
-        assert_eq!(played_group(Some(now - 14 * 86_400), now), PlayedGroup::Month(std::cmp::Reverse((2026, 11))));
-        assert_eq!(played_group(Some(1_791_504_000), now), PlayedGroup::Month(std::cmp::Reverse((2026, 10))));
-        assert_eq!(played_group(Some(1_767_139_200), now), PlayedGroup::Month(std::cmp::Reverse((2025, 12))));
-        assert_eq!(played_group(None, now), PlayedGroup::Never);
-        assert_eq!(played_group(Some(0), now), PlayedGroup::Never);
-        let mut groups = vec![PlayedGroup::Never, played_group(Some(1_767_139_200), now), PlayedGroup::Recent, played_group(Some(1_791_504_000), now)];
+        let group = |played| played_group(played, false, Some(now), Some);
+        assert_eq!(group(Some(now - 1)), PlayedGroup::Recent);
+        assert_eq!(group(Some(now - PLAYTIME_TWO_WEEKS)), PlayedGroup::Month(std::cmp::Reverse((2026, 11))));
+        assert_eq!(group(Some(1_791_504_000)), PlayedGroup::Month(std::cmp::Reverse((2026, 10))));
+        assert_eq!(group(Some(1_767_139_200)), PlayedGroup::Month(std::cmp::Reverse((2025, 12))));
+        assert_eq!(played_group(None, true, Some(now), Some), PlayedGroup::Never);
+        assert_eq!(group(None), PlayedGroup::Unknown);
+        assert_eq!(group(Some(0)), PlayedGroup::Unknown);
+        assert_eq!(group(Some(now + 1)), PlayedGroup::Unknown);
+        assert_eq!(played_group(Some(now - 1), false, None, Some), PlayedGroup::Unknown);
+        let mut groups = vec![PlayedGroup::Unknown, PlayedGroup::Never, group(Some(1_767_139_200)),
+            PlayedGroup::Recent, group(Some(1_791_504_000))];
         groups.sort();
-        assert_eq!(groups, vec![PlayedGroup::Recent, PlayedGroup::Month(std::cmp::Reverse((2026, 10))), PlayedGroup::Month(std::cmp::Reverse((2025, 12))), PlayedGroup::Never]);
+        assert_eq!(groups, vec![PlayedGroup::Recent, PlayedGroup::Month(std::cmp::Reverse((2026, 10))),
+            PlayedGroup::Month(std::cmp::Reverse((2025, 12))), PlayedGroup::Never, PlayedGroup::Unknown]);
+    }
+
+    #[test]
+    fn shelf_relative_day_uses_each_instant_local_date() {
+        let midnight = 21 * 86_400;
+        assert_eq!(local_playtime_days_ago(midnight - 60, midnight + 60, Some), Some(1));
+        assert_eq!(local_playtime_days_ago(midnight - 60, midnight + 60, |t| t.checked_sub(5 * 3600)), Some(0));
+        let dst = |t: u64| t.checked_add(if t < midnight { 3600 } else { 7200 });
+        assert_eq!(local_playtime_days_ago(midnight - 4000, midnight + 60, dst), Some(1));
+        assert_eq!(local_playtime_days_ago(midnight + 1, midnight, Some), None);
+        assert_eq!(local_playtime_days_ago(midnight - 1, midnight, |_| None), None);
+    }
+
+    #[test]
+    fn featured_two_weeks_needs_a_current_unique_window_not_a_zero_sentinel() {
+        let now = 1_795_132_800;
+        let game = |app_id, playtime_2weeks, last_played| model::PlayerGame {
+            app_id, playtime_2weeks, last_played, ..Default::default()
+        };
+        let good = game(17, 123, Some(now - 30));
+        let recent_playtime_minutes_at = |rows: &[model::PlayerGame], id, observed, now, elapsed|
+            recent_playtime_window_at(rows, id, observed, now, elapsed).map(|(minutes, _)| minutes);
+        assert_eq!(recent_playtime_window_at(&[game(17, 90, Some(now - PLAYTIME_TWO_WEEKS + 1))], 17, now, now, 0), Some((90, 1)));
+        assert_eq!(recent_playtime_minutes_at(&[good.clone(), game(18, 999, None)], 17, now, now + 5, 5), Some(123));
+        assert_eq!(recent_playtime_minutes_at(&[good.clone()], 18, now, now, 0), None);
+        assert_eq!(recent_playtime_minutes_at(&[good.clone(), good.clone()], 17, now, now, 0), None);
+        assert_eq!(recent_playtime_minutes_at(&[game(17, 0, None)], 17, now, now, 0), None);
+        assert_eq!(recent_playtime_minutes_at(&[game(17, 90, Some(now + 1))], 17, now, now, 0), None);
+        assert_eq!(recent_playtime_minutes_at(&[game(17, 90, Some(now - PLAYTIME_TWO_WEEKS))], 17, now, now, 0), None);
+        assert_eq!(recent_playtime_minutes_at(&[good.clone()], 17, now, now + RECENT_HISTORY_MAX_AGE, RECENT_HISTORY_MAX_AGE), None);
+        assert_eq!(recent_playtime_minutes_at(&[good.clone()], 17, now, now - 1, 1), None);
+        assert_eq!(recent_playtime_minutes_at(&[good], 17, now, now + 20, 1), None);
     }
 
     #[test]
