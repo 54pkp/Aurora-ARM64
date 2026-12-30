@@ -159,6 +159,7 @@ impl Draft {
     }
     pub(super) fn revision(&self)->u64 {self.revision}
     pub(super) fn changed(&self)->bool {self.edit!=self.original}
+    pub(super) fn awaiting_paint(&self)->bool {self.before_first_paint}
     pub(super) fn retire_input(&mut self) {
         if !self.before_first_paint || self.armed {
             self.revision=self.revision.saturating_add(1);
@@ -1044,5 +1045,62 @@ mod tests {
             assert_eq!(saved.commands.len(), 2);
             assert_eq!(saved.commands[1].subcommands, vec![NativeTarget::B]);
         }
+    }
+
+    #[test]
+    fn m29e_command_draft_awaiting_paint_and_subcommand_return_position_across_back() {
+        use NativeTarget as T;
+        use Row::*;
+
+        let saved = NativeCommandProgram { commands: vec![
+            NativeCommand {
+                id: 3, target: T::X,
+                activator: NativeActivator::LongPress { hold_ms: 500 },
+                subcommands: vec![T::A, T::B, T::Y],
+            },
+        ] };
+        let mut draft = Draft::new(None, Some(&saved)).unwrap();
+        let selected = |d: &Draft| { let (_, rows, i) = d.options(); rows[i].0 };
+        assert!(draft.awaiting_paint());
+        // Discarded / non-real pass must not clear awaiting_paint.
+        assert!(!draft.allow_pass(false, true, InputPass::Live));
+        assert!(draft.awaiting_paint());
+        // First real neutral paint clears awaiting_paint and arms the page.
+        assert!(!draft.allow_pass(true, true, InputPass::Live));
+        assert!(!draft.awaiting_paint());
+        assert!(draft.allow_pass(true, false, InputPass::Live));
+        // Losing window focus retires input and requires a fresh paint again.
+        draft.retire_input();
+        assert!(draft.awaiting_paint());
+        assert!(!draft.allow_pass(true, true, InputPass::Live));
+        assert!(!draft.awaiting_paint());
+
+        // Enter subcommand 2 (Y), move it up to slot 1, edit its target to Rb,
+        // and verify Back restores exact positions at every level and guards Discard.
+        assert_eq!(draft.choose(Main(3)), Decision::Continue);
+        assert!(draft.awaiting_paint());
+        assert_eq!(draft.choose(OpenSub(3, 2)), Decision::Continue);
+        assert!(draft.awaiting_paint());
+        assert_eq!(draft.choose(MoveSub(3, 2, false)), Decision::Continue);
+        assert_eq!(selected(&draft), MoveSub(3, 1, false));
+        assert_eq!(draft.choose(EditTarget(Slot::Sub(3, 1))), Decision::Continue);
+        assert!(draft.awaiting_paint());
+        assert_eq!(draft.choose(ChooseTarget(T::Rb)), Decision::Continue);
+        assert_eq!(selected(&draft), EditTarget(Slot::Sub(3, 1)));
+        assert!(draft.awaiting_paint());
+        assert!(draft.back());
+        assert_eq!(selected(&draft), OpenSub(3, 1));
+        assert!(draft.awaiting_paint());
+        assert!(draft.back());
+        assert_eq!(selected(&draft), Main(3));
+        assert!(draft.awaiting_paint());
+        assert!(draft.changed());
+        assert!(draft.back());
+        assert_eq!(draft.options().0, t!("Discard unsaved changes?"));
+        assert_eq!(selected(&draft), Back);
+        assert!(draft.awaiting_paint());
+        assert!(draft.back());
+        assert_eq!(selected(&draft), Save);
+        assert!(draft.awaiting_paint());
     }
 }

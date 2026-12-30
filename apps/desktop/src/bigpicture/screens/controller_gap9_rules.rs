@@ -139,4 +139,34 @@ mod tests {
         );
         assert!(!RestoreSimple.enabled(true, false) && !ClearMain.enabled(false, true));
     }
+    #[test]
+    fn m29e_gap9_menu_slots_and_high_scale_bounds_stay_consistent() {
+        use Command::*;
+        assert_eq!(MENU[0], Press);
+        assert_eq!(MENU[1], Main);
+        assert_eq!(MENU[5], Sub);
+        assert_eq!(MENU[6], Timing);
+        assert_eq!(MENU[7], Cancel);
+        for (main_bound, has_override) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert!(Press.enabled(main_bound, has_override));
+            assert!(Main.enabled(main_bound, has_override));
+            assert!(Sub.enabled(main_bound, has_override));
+            assert!(Timing.enabled(main_bound, has_override));
+            assert!(Cancel.enabled(main_bound, has_override));
+            assert!(!RenameUnavailable.enabled(main_bound, has_override));
+        }
+        for u in [1.0_f32, 1.25, 1.42, 1.5] {
+            let w = 1353.5 * u;
+            let h = 761.5 * u;
+            // At 1:1 viewport height < 776*u, sheet declines cleanly rather than cropping rows.
+            assert!(sheet(w, h, u).is_none());
+            let fit_h = 800.0 * u;
+            let s = sheet(w, fit_h, u).expect("tall viewport fits all eight rows");
+            for i in 0..MENU.len() {
+                let r = s.row(i, u);
+                assert!(r.x >= 0.0 && r.x + r.w <= w);
+                assert!(r.y >= 0.0 && r.y + r.h <= fit_h);
+            }
+        }
+    }
 }

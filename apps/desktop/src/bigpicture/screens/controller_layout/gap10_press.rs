@@ -418,9 +418,13 @@ pub(super) fn draw(
     // active includes the W49 enabled gate as well as full visibility,
     // finite complete geometry and current input focus. Neither the later
     // pass nor a discarded frame can return Back or pick a mode.
+    let escape = ui.input(|i| i.events.iter().any(|event| matches!(
+        event,
+        egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }
+    )));
     if !ready || !active || !first_pass || ui.ctx().will_discard() {
         None
-    } else if (!moved && back_hit.activated) || dismissed || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    } else if (!moved && back_hit.activated) || dismissed || escape {
         Some(Intent::Back)
     } else {
         pick.unique()
@@ -796,5 +800,51 @@ mod tests {
             (None, Some(base.with("back")))
         );
         assert_eq!(frame(false, true, None, true).0, Some(Intent::Back));
+    }
+
+    #[test]
+    fn m29e_gap10_repeated_escape_and_scale_refit_keep_bounds_and_drain_input() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let p = R5Program { press: R5Press::Double, ..Default::default() };
+        let base = Id::unique("m29e-press-scale");
+        let mut focus = Focus::default();
+        let mut input = SheetInput::default();
+        let esc = |pressed, repeat| egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed, repeat,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut run = |frame_nr: u64, screen: Rect, visible: Rect, u: f32, events: Vec<egui::Event>, press: bool| {
+            let sheet = Sheet::fit(screen, visible, u).expect("sheet fits");
+            let (generation, stable) = input.observe(frame_nr, sheet);
+            let mut out = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), events, focused: true, ..Default::default() },
+                |ui| {
+                    focus.begin(ui, None, press);
+                    out = draw(ui, &mut focus, sheet, visible, base.with(generation), p, !stable, stable, true);
+                },
+            );
+            output.textures_delta.clear();
+            (sheet, stable, out)
+        };
+        let s1 = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let (_, stable, out) = run(1, s1, s1, 1.0, vec![esc(true, false)], true);
+        assert!(!stable && out.is_none());
+        // Held Escape OS repeat cannot close the press flyout.
+        let (_, stable, out) = run(2, s1, s1, 1.0, vec![esc(true, true)], false);
+        assert!(stable && out.is_none());
+        // Scale refit (1.0 -> 1.42 -> 1.5) rekeys and drains the refit frame.
+        for (idx, u) in [1.42_f32, 1.5].into_iter().enumerate() {
+            let f0 = 3 + (idx as u64) * 2;
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0 * u, 1080.0 * u));
+            let visible = Rect::from_min_max(pos2(0.0, 40.0 * u), pos2(screen.right(), screen.bottom() - 42.0 * u));
+            let (sheet, stable, out) = run(f0, screen, visible, u, vec![esc(false, false), esc(true, false)], true);
+            assert!(!stable && out.is_none());
+            assert!(visible.contains_rect(sheet.parent.union(sheet.choices)));
+            assert!(sheet.parent.right() == sheet.choices.left());
+            let (_, stable, out) = run(f0 + 1, screen, visible, u, vec![esc(false, false), esc(true, false)], false);
+            assert!(stable && out == Some(Intent::Back));
+        }
     }
 }
