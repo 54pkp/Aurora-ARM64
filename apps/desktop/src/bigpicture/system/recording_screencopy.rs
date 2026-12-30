@@ -295,21 +295,54 @@ impl Spec {
     }
     fn geometry(self,other:Self)->bool{(self.format,self.width,self.height)==(other.format,other.width,other.height)}
 }
+// Scratch belongs to a single admitted frame layout. Keep no retired
+// allocation on resize, failed/partial reads, or stale frame rejection.
 #[derive(Default)]
-struct FrameOrder(Option<(u64,u64,u64,u64)>);
+struct FrameScratch(Vec<u8>);
+impl FrameScratch {
+    fn retire(&mut self) { self.0 = Vec::new(); }
+    fn read(&mut self, bytes: usize, read: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<()> {
+        if bytes == 0 || bytes > MAX_FRAME {
+            self.retire();
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if self.0.len() != bytes {
+            self.retire();
+            self.0.resize(bytes, 0);
+        }
+        let result = read(&mut self.0);
+        if result.is_err() { self.retire(); }
+        result
+    }
+    fn pixels(&self) -> &[u8] { &self.0 }
+}
+
+#[derive(Default)]
+struct FrameOrder {
+    last: Option<(u64,u64,u64,u64)>,
+    retired: bool,
+}
 impl FrameOrder {
     fn accept(&mut self, epoch:u64,seq:u64,commit:u64,pts:u64)->bool{
-        if epoch==0||seq==0||commit==0||pts==0||self.0.is_some_and(|(e,s,c,p)|
+        if self.retired||epoch==0||seq==0||commit==0||pts==0||self.last.is_some_and(|(e,s,c,p)|
             epoch!=e||seq<=s||commit<=c||pts<=p){return false;}
-        self.0=Some((epoch,seq,commit,pts));true
+        self.last=Some((epoch,seq,commit,pts));true
     }
     fn admitted_size(&mut self, baseline: Option<Spec>, spec: Spec, id: (u64, u64, u64, u64)) -> Result<usize> {
-        if !self.accept(id.0, id.1, id.2, id.3) { return Err(io::Error::other("game stream identity changed")); }
-        let size = spec.size()?;
-        if baseline.is_some_and(|initial| !initial.geometry(spec)) {
-            return Err(io::Error::other("approved game changed layout"));
-        }
-        Ok(size)
+        let result = (|| {
+            let size = spec.size()?;
+            if baseline.is_some_and(|initial| !initial.geometry(spec)) {
+                return Err(io::Error::other("approved game changed layout"));
+            }
+            if !self.accept(id.0, id.1, id.2, id.3) {
+                return Err(io::Error::other("game stream identity changed"));
+            }
+            Ok(size)
+        })();
+        // A malformed descriptor is terminal for this encoder generation.
+        // A later matching layout or epoch must use a new observation/grant.
+        if result.is_err() { self.retired = true; }
+        result
     }
 }
 fn now_monotonic_ns()->Result<u64>{
@@ -332,6 +365,12 @@ impl GameStream {
         match self.0.lock() {
             Ok(game) => game.close(),
             Err(error) => { error.into_inner().close(); StreamStatus::Lost }
+        }
+    }
+    fn lose_source(&self) {
+        match self.0.lock() {
+            Ok(game) => game.lose_source(),
+            Err(error) => error.into_inner().lose_source(),
         }
     }
     fn next_frame(&self)->Result<Option<GameFrame>>{
@@ -1597,9 +1636,21 @@ fn clean_capture_stop(result: &Result<()>, requested: bool) -> bool {
 // previously observed source/write failure cannot become success on a Stop.
 fn latch_capture_fault(ledger: Option<&ReplayLedger>, ready: &AtomicBool, fault: bool, why: &'static str) {
     if fault {
-        if let Some(ledger) = ledger { ledger.fail(why); }
         ready.store(false, Ordering::Release);
+        if let Some(ledger) = ledger { ledger.fail(why); }
     }
+}
+
+// Concrete source metadata/read/payload faults are not grant cancellation or
+// ordinary cover. Invalidate ready and any admitted replay readers before
+// unwinding a held descriptor or waiting for the transport and mux children.
+fn retire_surface_fault<T>(result: Result<T>, ledger: Option<&ReplayLedger>, ready: &AtomicBool,
+    retire: impl FnOnce()) -> Result<T> {
+    if result.is_err() {
+        latch_capture_fault(ledger, ready, true, "Replay capture ended unsuccessfully");
+        retire();
+    }
+    result
 }
 
 // A known failed stage writes only a fixed category to the same ring's
@@ -1660,7 +1711,8 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
     let result=(||{
         // Release the (up to MAX_FRAME) source scratch before joining audio
         // or waiting for encoder flush, on both loss and ordinary stop.
-        let mut pixels=Vec::new();
+        let mut pixels=FrameScratch::default();
+        let ledger=target.replay().map(Arc::as_ref);
         while !stop.load(Ordering::Acquire)&&grant.valid()&&game.is_live(){
             wake.ensure_current()?;
             if target.replay().is_some_and(|l|!l.healthy()){return Err(io::Error::other("replay close receipt timeline invalid"));}
@@ -1703,10 +1755,15 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
             // before the compositor processes a wake. Do not read that frame.
             wake.ensure_current()?;
             let spec = Spec::of(&frame);
-            let size = order.admitted_size(admitted, spec, (frame.epoch, frame.seq, frame.commit, frame.pts_ns))?;
+            let layout = order.admitted_size(admitted, spec, (frame.epoch, frame.seq, frame.commit, frame.pts_ns));
+            if layout.is_err() { pixels.retire(); }
+            let size = retire_surface_fault(layout, ledger, ready, || game.lose_source())?;
             match input_current(&game,grant,&stop,frame.pts_ns) {
                 Ok(())=>{},
-                Err(e) if e.kind()==io::ErrorKind::TimedOut => { frame.recycle(grant, || game.can_recycle(&stop, wake)); continue; }
+                Err(e) if e.kind()==io::ErrorKind::TimedOut => {
+                    pixels.retire();
+                    frame.recycle(grant, || game.can_recycle(&stop, wake)); continue;
+                }
                 Err(e)=>return Err(e),
             }
             if codec.is_none(){
@@ -1756,17 +1813,24 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
                         &target, grant, &stop, wake, "Game audio recording failed")?);
                 }
             }
-            pixels.resize(size,0);
             match input_current(&game,grant,&stop,frame.pts_ns){
-                Err(e) if e.kind()==io::ErrorKind::TimedOut => { frame.recycle(grant, || game.can_recycle(&stop, wake)); continue; }
+                Err(e) if e.kind()==io::ErrorKind::TimedOut => {
+                    pixels.retire();
+                    frame.recycle(grant, || game.can_recycle(&stop, wake)); continue;
+                }
                 result=>result?,
             }
             wake.ensure_current()?;
-            read_continuous_surface(clock.completed(), frame.pts_ns, ||
-                frame.file().read_exact_at(&mut pixels,0))?; // exact immutable read-only snapshot
+            let read = read_continuous_surface(clock.completed(), frame.pts_ns, ||
+                pixels.read(size, |bytes| frame.file().read_exact_at(bytes, 0)));
+            if read.is_err() { pixels.retire(); }
+            retire_surface_fault(read, ledger, ready, || game.lose_source())?;
             wake.ensure_current()?;
             match input_current(&game,grant,&stop,frame.pts_ns){
-                Err(e) if e.kind()==io::ErrorKind::TimedOut => { frame.recycle(grant, || game.can_recycle(&stop, wake)); continue; }
+                Err(e) if e.kind()==io::ErrorKind::TimedOut => {
+                    pixels.retire();
+                    frame.recycle(grant, || game.can_recycle(&stop, wake)); continue;
+                }
                 result=>result?,
             }
             let captured_at=Instant::now();
@@ -1775,7 +1839,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
             let header=if frames==0{packet_header(Some(spec))?}else{Vec::new()};
             let row=spec.row()?;
             let prefix=packet_prefix(ms,row.checked_mul(spec.height as usize).ok_or(io::ErrorKind::InvalidData)?);
-            let payload=spec.payload(&pixels)?;
+            let payload=retire_surface_fault(spec.payload(pixels.pixels()), ledger, ready, || game.lose_source())?;
             // Only the initial candidate opens a bounded one-block PCM
             // priming window. Later video watermarks advance after full writes.
             if frames==0 { clock.publish(start,frame.pts_ns,||{}); }
@@ -1962,6 +2026,63 @@ mod tests{
             assert!(padded.payload(wrong).is_err());
         }
         assert!(order.admitted_size(Some(first), first, (7, 1, 1, 1)).is_err());
+    }
+
+    #[test]
+    fn w52_m27e_damaged_or_resized_surface_retires_before_manual_or_replay_finalization() -> Result<()> {
+        use std::cell::Cell;
+        let layout = Spec { format: XR24, width: 2, height: 2, stride: 8 };
+        let padded = Spec { stride: 12, ..layout };
+        let rotated = Spec { width: 1, height: 4, stride: 4, ..layout };
+        for replay in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let ledger = ReplayLedger::new(directory.path().to_owned(), "ring_1700000010_".into());
+            let ledger = replay.then_some(&ledger);
+            let ready = AtomicBool::new(true);
+            let retired = Cell::new(false);
+            let mut order = FrameOrder::default();
+            let mut scratch = FrameScratch::default();
+
+            let size = order.admitted_size(None, layout, (7, 1, 1, 1))?;
+            scratch.read(size, |bytes| { bytes.fill(4); Ok(()) })?;
+            let size = order.admitted_size(Some(layout), padded, (7, 2, 2, 2))?;
+            scratch.read(size, |bytes| {
+                assert!(bytes.iter().all(|&b| b == 0)); // new stride, not old storage
+                bytes[..8].fill(1);
+                bytes[12..20].fill(2);
+                Ok(())
+            })?;
+            assert_eq!(padded.payload(scratch.pixels())?.flatten().copied().collect::<Vec<_>>(),
+                [1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2]);
+            let damaged = scratch.read(size, |bytes| {
+                bytes[..3].fill(9); // short/damaged input, never reuse untouched previous rows
+                Err(io::ErrorKind::UnexpectedEof.into())
+            });
+            assert!(scratch.pixels().is_empty());
+            assert_eq!(scratch.0.capacity(), 0);
+            let failed = retire_surface_fault(damaged, ledger, &ready, || {
+                assert!(!ready.load(Ordering::Acquire));
+                if let Some(ledger) = ledger {
+                    assert_eq!(ledger.failure_reason(), Some("Replay capture ended unsuccessfully"));
+                }
+                retired.set(true);
+            });
+            assert!(retired.get());
+            assert!(!clean_capture_stop(&failed, true));
+            assert!(capture_end(failed, true, false, true).is_err());
+
+            // Same number of bytes is not the same source; reject the
+            // resize and the late old-geometry callback even with higher IDs.
+            let mut order = FrameOrder::default();
+            order.admitted_size(None, layout, (7, 1, 1, 1))?;
+            assert_eq!(rotated.size()?, layout.size()?);
+            assert!(order.admitted_size(Some(layout), rotated, (7, 2, 2, 2)).is_err());
+            assert!(order.admitted_size(Some(layout), layout, (7, 3, 3, 3)).is_err());
+            // Only a newly admitted source has its own geometry+ordering state.
+            let mut replacement = FrameOrder::default();
+            assert_eq!(replacement.admitted_size(None, rotated, (8, 1, 1, 4))?, rotated.size()?);
+        }
+        Ok(())
     }
 
     #[test]
@@ -2216,7 +2337,7 @@ mod tests{
         assert_eq!(rotated.size()?,surface.len());
         let mut reads=0;
         for (spec,pts) in [(rotated,end+PCM_PRIME_NS),(layout,end+FRESH_NS+1)] {
-            let mut branch=FrameOrder(order.0); // independent terminal outcomes from the same good tail
+            let mut branch=FrameOrder {last:order.last,retired:order.retired}; // independent terminal outcomes from the same good tail
             let result=branch.admitted_size(Some(layout),spec,(7,2257,2257,pts)).and_then(|_|
                 read_continuous_surface(clock.completed(),pts,||{reads+=1; Ok(())}));
             assert!(result.is_err());

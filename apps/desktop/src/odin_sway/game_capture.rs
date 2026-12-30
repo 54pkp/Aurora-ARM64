@@ -450,6 +450,10 @@ impl GameFrames {
     }
     pub(crate) fn is_live(&self) -> bool { self.status() == StreamStatus::Live }
     pub(crate) fn cancel(&self) { self.retire(StreamStatus::Closed); }
+    /// Consumer discovered a concrete malformed layout or unreadable frame.
+    /// Retire only its original binding; unlike a normal close, never classify
+    /// known source failure as successful manual or replay finalization.
+    pub(crate) fn lose_source(&self) { self.retire(StreamStatus::Lost); }
     pub(crate) fn close(&self) -> StreamStatus {
         // Revalidate first, then atomically close and read the terminal state:
         // a source fault won just before close must prevent finalization.
@@ -1420,6 +1424,24 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(new.status(), StreamStatus::Lost);
         assert!(new.delivered.is_none());
+    }
+
+    #[test]
+    fn w52_m27e_consumer_surface_fault_drops_queued_descriptor_without_releasing_old_epoch() {
+        let (mut worker, scope) = fixture_worker();
+        let (commands, incoming) = mpsc::channel();
+        worker.commands = commands;
+        let mut stream = worker.open(&scope).unwrap();
+        let Command::Start { frames, .. } = incoming.try_recv().unwrap() else { panic!("one start"); };
+        let mut old = fixture_frame(&stream.binding);
+        old.commands = worker.commands.clone();
+        frames.send(old).unwrap();
+        stream.lose_source();
+        assert_eq!(stream.close(), StreamStatus::Lost);
+        assert_eq!(stream.next_frame(Duration::ZERO).err().unwrap().kind(), io::ErrorKind::UnexpectedEof);
+        assert!(stream.frames.receiver.lock().unwrap().is_none());
+        assert!(worker.scope().is_none());
+        assert!(incoming.try_recv().is_err());
     }
 
     #[test]
