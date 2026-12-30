@@ -168,6 +168,27 @@ fn matches_reader(generation: u64, key: Key) -> bool {
         && crate::input_config::active_game_app_id() == key.2
 }
 
+fn managed_output_capability(reader_current: bool, policy_enabled: bool) -> pads::GyroOutputCapability {
+    // The sole managed HID reader has a target-relative compositor sink.
+    // InputPlumber owns the native Deck pad. vpad_active is a launch-wide
+    // forwarding count, NOT a writer for this reader's exact generation.
+    // No SDL/vpad roster, product name or model match can extend this route.
+    if reader_current && policy_enabled { pads::GyroOutputCapability::RelativeOnly }
+    else { pads::GyroOutputCapability::Unavailable }
+}
+
+/// Read the actual same-generation managed editor route without enabling
+/// sampling, granting foreground or claiming a game write. NativePad would
+/// require a verified writer for this exact InputPlumber-owned pad (including
+/// physical-axis composition and revocation); the existing route is relative.
+pub fn odin_gyro_game_output_capability(generation: u64, key: Key) -> pads::GyroOutputCapability {
+    let ready=odin_gyro_game_available(generation,key);
+    // Repeat the read-only generation/launch observation after the policy
+    // lock was released; a replaced reader cannot inherit the old result.
+    // This is an editor readback, not a new lock on the hot sampler path.
+    managed_output_capability(ready && matches_reader(generation,key),ready)
+}
+
 /// Whether the already verified, sole managed motion source can be chosen.
 /// This is not foreground authorization.
 pub fn odin_gyro_game_available(generation: u64, key: Key) -> bool {
@@ -175,6 +196,28 @@ pub fn odin_gyro_game_available(generation: u64, key: Key) -> bool {
         && pads::settings_lock()
             .lock()
             .is_ok_and(|s| s.families.generic && s.calibration.gyro_enabled)
+}
+
+#[cfg(test)]
+#[test]
+fn w52_odin_managed_output_capability_never_borrows_a_native_pad() {
+    use pads::{GyroOutputCapability as Cap, ScopedGyroMode as Mode};
+    for (reader,policy,expected) in [(true,true,Cap::RelativeOnly),(false,true,Cap::Unavailable),
+        (true,false,Cap::Unavailable),(false,false,Cap::Unavailable)] {
+        let cap=managed_output_capability(reader,policy);
+        assert_eq!(cap,expected);
+        assert_eq!(cap.allows(Mode::AsMouse),reader&&policy);
+        assert!(!cap.allows(Mode::AsRightStick));
+    }
+    let cfg=GyroConfig{behavior:GyroBehavior::AsMouse,activation:GyroActivation::AlwaysOn,..Default::default()};
+    let mut packet=[0u8;64];
+    packet[..4].copy_from_slice(&[1,0,9,64]);
+    assert!(gate(cfg,&packet).is_some());
+    for behavior in [GyroBehavior::Off,GyroBehavior::AsRightStick,GyroBehavior::AsLeftStick,GyroBehavior::AsDpad] {
+        let unsupported=GyroConfig{behavior,..cfg};
+        assert!(!supported(unsupported));
+        assert!(gate(unsupported,&packet).is_none());
+    }
 }
 
 fn supported(c: GyroConfig) -> bool {
@@ -339,8 +382,8 @@ pub fn odin_gyro_game_enable(generation: u64, key: Key, config: GyroConfig) -> b
 pub fn odin_gyro_game_enabled(generation: u64, key: Key) -> Option<GyroConfig> {
     let arm = ARMED.lock().ok()?;
     let s = arm.as_ref()?.selection;
-    (s.key == key && s.generation == generation && odin_gyro_game_available(generation, key))
-        .then_some(s.config)
+    (s.key == key && s.generation == generation && supported(s.config)
+        && odin_gyro_game_available(generation, key)).then_some(s.config)
 }
 
 /// Explicit session-only game bias, independent of the activity-test meter.
@@ -415,7 +458,7 @@ pub fn odin_gyro_game_disable() {
 pub fn odin_gyro_game_endpoint(key: Key) -> Option<pads::GyroInputEndpoint> {
     let mut arm = ARMED.lock().ok()?;
     let s = arm.as_ref()?.selection;
-    if s.key != key || !odin_gyro_game_available(s.generation, key) {
+    if s.key != key || !supported(s.config) || !odin_gyro_game_available(s.generation, key) {
         retire(&mut arm);
         return None;
     }
@@ -453,6 +496,7 @@ pub fn authorize_odin_gyro_game(
     if key != s.key
         || s.generation != u64::from(device.device_generation)
         || device.app != key.2
+        || !supported(s.config)
         || !odin_gyro_game_available(s.generation, key)
         || !live()
     {
@@ -534,6 +578,15 @@ pub(super) mod motion {
             trigger: Option<GyroTriggerState>,
             sample: Option<super::super::OdinGyroSample>,
         ) {
+            // A non-relative mode cannot use this lease even if a caller
+            // hands us a trigger or valid sample. Retire the exact old
+            // relative ACK/request before touching the motion integrator.
+            if !supported(s.config) {
+                out.clear();
+                out.endpoint = None;
+                *self = Self::default();
+                return;
+            }
             let Some(t) = trigger.filter(|_| sample.is_none_or(|v| v.generation == s.generation))
             else {
                 out.cancel_pending_relative();
@@ -639,6 +692,7 @@ pub(super) mod motion {
             let s = arm.selection;
             let valid = || current()
                 && !pads::inspection::active()
+                && supported(s.config)
                 && odin_gyro_game_available(generation, s.key);
             let source_live = valid();
             let epoch = if source_live { live_target_epoch(arm, &out, Instant::now()) } else { None };
@@ -810,6 +864,30 @@ pub(super) mod motion {
             lane.changed = Some(Instant::now());
             assert!(lane.apply_bias(s, &mut out, Default::default()));
             assert!(lane.scope.is_none() && lane.changed.is_none(), "clear retires old motion anchor");
+        }
+
+        #[test]
+        fn w52_managed_right_stick_cannot_consume_or_retain_a_relative_lease() {
+            let now=Instant::now();
+            let config=GyroConfig{behavior:GyroBehavior::AsRightStick,..config()};
+            let s=Selection{config,generation:7,key:(1,2,3,4)};
+            let mut lane=Lane::default();
+            let mut out=pads::GyroOutputState::default();
+            out.observe(3,7,"same-reader-fixture",true);
+            out.target=Some(pads::GyroOutputTarget{epoch:1,session:4,app:3,device:7,
+                id:"same-reader-fixture".into(),expires:now+Duration::from_secs(1),
+                relative:Some(Arc::new(|_,_|panic!("no relative fallback for a stick request")))});
+            let gate=Arc::new(AtomicBool::new(true));
+            let (_ack,proof)=mpsc::sync_channel(1);
+            out.pending_relative=Some(pads::GyroRelativePending::new(now+Duration::from_secs(1),proof,gate.clone()));
+            lane.epoch=Some(1);
+            lane.scope=Some((1,4,MotionClock::OdinHost(7)));
+            lane.consume(s,&mut out,now,Some(GyroTriggerState::default()),Some(OdinGyroSample{
+                generation:7,received_at:now,host_event_ns:10,degrees_per_second:[0.,-105.,0.]}));
+            assert!(out.target.is_none() && out.endpoint.is_none() && out.pending_relative.is_none());
+            assert!(!gate.load(Ordering::Acquire));
+            assert_eq!(out.receipt,pads::GyroOutputReceipt::Unavailable);
+            assert!(lane.epoch.is_none() && lane.scope.is_none());
         }
 
         pub(in crate::pads::odin_gyro) fn check_relative() {
