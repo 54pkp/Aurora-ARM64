@@ -3331,6 +3331,7 @@ struct NativeSourceGate {
     previous:Option<crate::vpad::VirtualPadState>,
     reset_receipts:bool,
     last_sample: Option<ActionDeviceInstant>,
+    programs: NativeCommandBank,
     clocks: [native_commands::SourceClock; NativeSource::COUNT],
     contributions: [native_commands::Targets; NativeSource::COUNT],
 }
@@ -3445,14 +3446,31 @@ impl NativeSourceGate {
             self.lease=Some(lease);
             self.scopes=scopes.map(|(current,legacy)|(current.clone(),legacy.cloned()));
             self.clocks=Default::default();
+            self.programs.clear();
             self.held_at_change=held;
         }
         self.last_sample=Some(now);
+        // Same-scope/same-lease program edits (reordering commands or changing
+        // activator parameters within <=250ms) reset only that source's clock
+        // and require physical release before re-arming if currently held.
+        let mut changed_programs=0;
+        for source in NativeSource::all() {
+            let next=commands.get(&source);
+            if self.programs.get(&source)!=next {
+                changed_programs|=source.bit();
+                self.clocks[source as usize]=Default::default();
+                match next {
+                    Some(program)=>{self.programs.insert(source,program.clone());}
+                    None=>{self.programs.remove(&source);}
+                }
+            }
+        }
         // Per-source admission can disappear even while the same endpoint's
         // other mappings survive. A re-admitted held source is not a new
         // edge. Preserve the old simple masked-menu behavior, but program
         // clocks require real physical release across a reservation.
         self.held_at_change |= (mapped & !self.admitted_sources) & held;
+        self.held_at_change |= changed_programs & held;
         self.held_at_change |= physical & reserved & command_bits;
         self.held_at_change &= held;
         self.admitted_sources=mapped;
@@ -12942,6 +12960,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn m29r_native_source_gate_resets_clock_and_rearms_on_same_scope_program_reorder_and_double_window_edit() {
+        use NativeSource as S;
+        use NativeTarget as T;
+        let start = ActionDeviceInstant::now();
+        let at = |ms| start + ActionDeviceDuration::from_millis(ms);
+        let cmd = |id, target, activator| NativeCommand { id, target, activator, subcommands: vec![] };
+        let entries = std::collections::BTreeMap::new();
+        let scope = serde_json::json!({"device": "one", "set": "Default"});
+        let lease = (1, 2, 3, 4);
+
+        let c1 = cmd(1, T::A, NativeActivator::DoublePress { window_ms: 300 });
+        let c2 = cmd(2, T::B, NativeActivator::DoublePress { window_ms: 100 });
+        let right_hold = NativeCommandProgram {
+            commands: vec![cmd(10, T::X, NativeActivator::LongPress { hold_ms: 200 })],
+        };
+        let bank_12 = NativeCommandBank::from([
+            (S::LtSoft, NativeCommandProgram { commands: vec![c1.clone(), c2.clone()] }),
+            (S::RtSoft, right_hold.clone()),
+        ]);
+        let bank_21 = NativeCommandBank::from([
+            (S::LtSoft, NativeCommandProgram { commands: vec![c2, c1] }),
+            (S::RtSoft, right_hold),
+        ]);
+        let bank_wide = NativeCommandBank::from([(
+            S::LtSoft,
+            NativeCommandProgram { commands: vec![cmd(1, T::A, NativeActivator::DoublePress { window_ms: 500 })] },
+        )]);
+        let bank_narrow = NativeCommandBank::from([(
+            S::LtSoft,
+            NativeCommandProgram { commands: vec![cmd(1, T::A, NativeActivator::DoublePress { window_ms: 100 })] },
+        )]);
+        let r_12 = Some((lease, Some(7), Some((&scope, None)), &entries, &bank_12));
+        let r_21 = Some((lease, Some(7), Some((&scope, None)), &entries, &bank_21));
+        let r_wide = Some((lease, Some(7), Some((&scope, None)), &entries, &bank_wide));
+        let r_narrow = Some((lease, Some(7), Some((&scope, None)), &entries, &bank_narrow));
+
+        let left = S::LtSoft.bit();
+        let right = S::RtSoft.bit();
+        let mut gate = NativeSourceGate::default();
+
+        // 1. Same lease/scope command reorder [1,2] -> [2,1] within <=250ms:
+        //    LtSoft resets and requires physical release to re-arm; untouched RtSoft continues uninterrupted.
+        assert_eq!(gate.project_programs(r_12, 0, 0, at(0)).buttons, 0);
+        assert_eq!(gate.project_programs(r_12, left | right, 0, at(10)).buttons, 0);
+        assert_eq!(gate.project_programs(r_12, right, 0, at(160)).buttons, 0);
+        assert_eq!(gate.project_programs(r_21, left | right, 0, at(210)).buttons, T::X.mask());
+        assert_eq!(gate.project_programs(r_21, right, 0, at(230)).buttons, T::X.mask());
+        assert_eq!(gate.project_programs(r_21, left | right, 0, at(240)).buttons, T::X.mask());
+        assert_eq!(gate.project_programs(r_21, right, 0, at(270)).buttons, T::X.mask());
+        assert_eq!(
+            gate.project_programs(r_21, left | right, 0, at(320)).buttons,
+            T::A.mask() | T::B.mask() | T::X.mask(),
+        );
+
+        // 2. Same lease/scope DoublePress window edit (500ms -> 100ms) within <=250ms while released:
+        //    prior 200ms click cannot false-trigger under the new 100ms window.
+        assert_eq!(gate.project_programs(r_wide, 0, 0, at(330)).buttons, 0);
+        assert_eq!(gate.project_programs(r_wide, left, 0, at(340)).buttons, 0);
+        assert_eq!(gate.project_programs(r_wide, 0, 0, at(540)).buttons, 0);
+        assert_eq!(gate.project_programs(r_narrow, 0, 0, at(560)).buttons, 0);
+        assert_eq!(gate.project_programs(r_narrow, left, 0, at(590)).buttons, 0);
+        assert_eq!(gate.project_programs(r_narrow, 0, 0, at(620)).buttons, 0);
+        assert_eq!(gate.project_programs(r_narrow, left, 0, at(680)).buttons, T::A.mask());
+
+        // 3. Same lease/scope DoublePress window edit while still physically held (<=250ms):
+        //    immediately drops neutral, requires physical release, and release does not seed tap 1.
+        assert_eq!(gate.project_programs(r_wide, left, 0, at(700)).buttons, 0);
+        assert_eq!(gate.project_programs(r_wide, left, 0, at(750)).buttons, 0);
+        assert_eq!(gate.project_programs(r_wide, 0, 0, at(770)).buttons, 0);
+        assert_eq!(gate.project_programs(r_wide, left, 0, at(800)).buttons, 0);
+        assert_eq!(gate.project_programs(r_wide, 0, 0, at(830)).buttons, 0);
+        assert_eq!(gate.project_programs(r_wide, left, 0, at(900)).buttons, T::A.mask());
     }
 }
 
