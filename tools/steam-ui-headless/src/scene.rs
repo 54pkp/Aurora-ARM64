@@ -840,6 +840,10 @@ fn install_chrome_footer_test_fonts(ctx: &egui::Context) {
 }
 
 include!("../../../apps/desktop/src/bigpicture/steam_ui/chrome_paint.rs");
+// Mirror model::{AppId, SteamId} used by the production Home include.
+// Keep the paint-only harness independent of the application/model crates.
+type AppId = u32;
+type SteamId = u64;
 include!("../../../apps/desktop/src/bigpicture/steam_ui/home_recents_paint.rs");
 include!("../../../apps/desktop/src/bigpicture/steam_ui/capsule_fallback_paint.rs");
 
