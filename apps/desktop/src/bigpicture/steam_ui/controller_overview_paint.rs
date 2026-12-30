@@ -273,14 +273,40 @@ pub(super) const QUICK_CARD_INK: Color32 = Color32::from_rgb(220, 222, 223);
 pub(super) struct ExtendedCardLayout {
     pub card: Rect,
     pub label: Rect,
+    pub note: Option<Rect>,
     pub track: Rect,
+}
+
+struct OverviewTextBlock {
+    title_h: f32,
+    note: Option<(f32, f32)>,
+}
+
+impl OverviewTextBlock {
+    fn measure(p: &Painter, width: f32, s: f32, title: &str, note: Option<&str>) -> Self {
+        let height = |text, size| controller_label_galley(p, text, w::font(size * s),
+            QUICK_CARD_INK, width.max(1.0), Align2::LEFT_CENTER).size().y;
+        Self { title_h: height(title, 16.0), note: note.map(|text| (2.0 * s, height(text, 13.0))) }
+    }
+
+    fn height(&self) -> f32 {
+        self.title_h + self.note.map_or(0.0, |(gap, height)| gap + height)
+    }
+
+    fn rects(&self, lane: Rect) -> (Rect, Option<Rect>) {
+        let top = lane.center().y - self.height() / 2.0;
+        let title = Rect::from_min_size(pos2(lane.left(), top), vec2(lane.width(), self.title_h));
+        let note = self.note.map(|(gap, height)|
+            Rect::from_min_size(pos2(lane.left(), title.bottom() + gap), vec2(lane.width(), height)));
+        (title, note)
+    }
 }
 
 /// Both the content extent and actual paint/hit path use this geometry:
 /// 46-css card, 38x22 switch, 12/16 insets. Narrow labels wrap, and at
 /// extreme widths the switch gets its own line instead of overlapping.
 pub(super) fn extended_card_layout(
-    p: &Painter, left:f32, y:f32, width:f32, s:f32, title:&str,
+    p: &Painter, left:f32, y:f32, width:f32, s:f32, title:&str, note:Option<&str>,
 ) -> ExtendedCardLayout {
     let l=(12.0*s).min(width*0.12);
     let r=(16.0*s).min(width*0.16);
@@ -289,24 +315,24 @@ pub(super) fn extended_card_layout(
     let track_h=SpMetrics::TOGGLE_HEIGHT*s;
     let stacked=inner-track_w-12.0*s<40.0*s;
     let label_w=if stacked{inner}else{(inner-track_w-12.0*s).max(0.0)};
-    let g=controller_label_galley(p,title,w::font(16.0*s),QUICK_CARD_INK,
-        label_w.max(1.0),Align2::LEFT_CENTER);
-    let text_h=g.size().y+8.0*s;
+    let text=OverviewTextBlock::measure(p,label_w,s,title,note);
+    let text_h=text.height()+8.0*s;
     let base=(46.0*s).max(paint::MIN_HIT_TARGET_PX);
     let h=if stacked{base.max(text_h+track_h+12.0*s)}else{base.max(text_h)};
     let card=Rect::from_min_size(pos2(left,y),vec2(width,h));
     let center_y=if stacked{card.bottom()-6.0*s-track_h/2.0}else{card.center().y};
     let track=Rect::from_center_size(pos2(card.right()-r-track_w/2.0,center_y),vec2(track_w,track_h));
-    let label=Rect::from_min_size(pos2(left+l,y),vec2(label_w,
+    let lane=Rect::from_min_size(pos2(left+l,y),vec2(label_w,
         if stacked{(track.top()-y-4.0*s).max(0.0)}else{h}));
-    ExtendedCardLayout{card,label,track}
+    let (label,note)=text.rects(lane);
+    ExtendedCardLayout{card,label,note,track}
 }
 
 /// Same shared production toggle motion sample (thumb/rail independently
 /// eased by ToggleMotion), rendered on the controller's full card rather
 /// than the unrelated flat properties-list row. Passive host stays settled.
 pub(super) fn paint_extended_card(
-    p:&Painter, layout:&ExtendedCardLayout, title:&str, enabled:bool,
+    p:&Painter, layout:&ExtendedCardLayout, title:&str, note:Option<&str>, enabled:bool,
     actionable:bool, focused:bool, glow:f32, high_contrast:bool,
     thumb:f32, rail:f32, s:f32,
 ) {
@@ -324,6 +350,9 @@ pub(super) fn paint_extended_card(
     let ink=if !actionable{SpPalette::GREYNEUTRAL_11}
         else if focused{SpPalette::HIGH_EMPHASIS}else{QUICK_CARD_INK};
     paint_controller_label(&p,layout.label,title,w::font(16.0*s),ink,Align2::LEFT_CENTER);
+    if let Some((rect,note))=layout.note.zip(note){
+        paint_controller_label(&p,rect,note,w::font(13.0*s),SpPalette::GREYNEUTRAL_11,Align2::LEFT_CENTER);
+    }
     let track=layout.track;
     if !track.is_positive(){return;}
     let settled=if enabled{1.0}else{0.0};
@@ -357,6 +386,7 @@ pub(super) fn paint_extended_card(
 pub(super) struct OverviewGyroLayout {
     pub card: Rect,
     pub label: Rect,
+    pub note: Option<Rect>,
     pub choice: Rect,
     pub value: Rect,
     pub caret: Rect,
@@ -364,7 +394,7 @@ pub(super) struct OverviewGyroLayout {
 
 pub(super) fn overview_gyro_layout(
     p: &Painter, left: f32, y: f32, width: f32, s: f32,
-    card_h: f32, title: &str, mode: &str,
+    card_h: f32, title: &str, note: Option<&str>, mode: &str, has_caret: bool,
 ) -> OverviewGyroLayout {
     let inset = (12.0 * s).min(width * 0.10);
     let inner = (width - 2.0 * inset).max(1.0);
@@ -374,27 +404,31 @@ pub(super) fn overview_gyro_layout(
     let choice_w = if stacked { inner } else { inline_w };
     let label_w = if stacked { inner } else { (inner - choice_w - inset).max(1.0) };
     let pad = (16.0 * s).min(choice_w * 0.12);
-    let caret_w = (16.0 * s).min(choice_w * 0.24);
+    let caret_w = if has_caret && choice_w >= paint::MIN_HIT_TARGET_PX {
+        (16.0 * s).min(choice_w * 0.24)
+    } else { 0.0 };
     let value_w = (choice_w - 2.0 * pad - caret_w).max(1.0);
     let measure = |text: &str, width: f32| {
         controller_label_galley(p, text, w::font(16.0 * s), Color32::WHITE,
             width, Align2::LEFT_CENTER).size().y
     };
-    let label_h = measure(title, label_w) + 8.0 * s;
+    let text = OverviewTextBlock::measure(p, label_w, s, title, note);
+    let label_h = text.height() + 8.0 * s;
     let choice_h = (40.0 * s).max(paint::MIN_HIT_TARGET_PX)
         .max(measure(mode, value_w) + 8.0 * s);
     let h = card_h.max(if stacked { label_h + choice_h + 2.0 * inset }
         else { label_h.max(choice_h) + 2.0 * inset });
     let card = Rect::from_min_size(pos2(left,y),vec2(width,h));
-    let label = Rect::from_min_size(pos2(left+inset,y+inset),
+    let title_lane = Rect::from_min_size(pos2(left+inset,y+inset),
         vec2(label_w,if stacked {label_h}else{h-2.0*inset}));
+    let (label, note) = text.rects(title_lane);
     let choice = Rect::from_min_size(pos2(card.right()-inset-choice_w,
-        if stacked { label.bottom() } else {card.center().y-choice_h/2.0}),
+        if stacked { title_lane.bottom() } else {card.center().y-choice_h/2.0}),
         vec2(choice_w,choice_h));
     let value = Rect::from_min_size(pos2(choice.left()+pad,choice.top()),vec2(value_w,choice_h));
     let caret = Rect::from_center_size(pos2(choice.right()-pad-caret_w/2.0,choice.center().y),
         vec2(caret_w,(12.0*s).min(choice_h)));
-    OverviewGyroLayout { card, label, choice, value, caret }
+    OverviewGyroLayout { card, label, note, choice, value, caret }
 }
 
 pub(super) fn community_hint_rect(layout: &OverviewLayout, s: f32) -> Rect {
@@ -845,23 +879,23 @@ mod tests {
             for scale in [1.0,1.25,1.42,1.5] {
                 let wide=overview_layout(view,0.0,scale);
                 assert!((wide.width-800.0*scale).abs()<0.01);
-                let full=extended_card_layout(p,wide.left+10.0*scale,120.0,780.0*scale,scale,"Enable Extended Buttons");
+                let full=extended_card_layout(p,wide.left+10.0*scale,120.0,780.0*scale,scale,"Enable Extended Buttons",None);
                 assert!((full.card.height()-46.0*scale).abs()<0.05);
                 assert!((full.track.width()-38.0*scale).abs()<0.05);
                 assert!((full.track.height()-22.0*scale).abs()<0.05);
                 assert!(full.card.contains_rect(full.track)&&full.card.contains_rect(full.label));
                 assert!(!full.label.intersect(full.track).is_positive());
                 let narrow=extended_card_layout(p,0.0,220.0,110.0*scale,scale,
-                    "Activer les boutons additionnels du contrôleur");
+                    "Activer les boutons additionnels du contrôleur",None);
                 assert!(narrow.card.height()>full.card.height());
                 assert!(narrow.card.contains_rect(narrow.track)&&narrow.card.contains_rect(narrow.label));
                 assert!(!narrow.label.intersect(narrow.track).is_positive());
                 for (i,enabled) in [false,true].into_iter().enumerate(){
-                    let mut row=extended_card_layout(p,400.0,320.0+i as f32*100.0,500.0,scale,"Enable Extended Buttons");
+                    let mut row=extended_card_layout(p,400.0,320.0+i as f32*100.0,500.0,scale,"Enable Extended Buttons",None);
                     row.card=row.card.translate(vec2((scale-1.0)*200.0,0.0));
                     row.label=row.label.translate(vec2((scale-1.0)*200.0,0.0));
                     row.track=row.track.translate(vec2((scale-1.0)*200.0,0.0));
-                    paint_extended_card(p,&row,"Enable Extended Buttons",enabled,i==0,false,0.0,false,
+                    paint_extended_card(p,&row,"Enable Extended Buttons",None,enabled,i==0,false,0.0,false,
                         if enabled{1.0}else{0.0},if enabled{1.0}else{0.0},scale);
                 }
                 let rect=Rect::from_min_size(pos2(100.0+200.0*scale,600.0),vec2(40.0*scale,40.0*scale));
@@ -879,6 +913,27 @@ mod tests {
         assert!(!output.shapes.iter().any(|c|matches!(&c.shape,
             egui::Shape::LineSegment{stroke,..} if stroke.color==SpPalette::FIELD_SEPARATOR)));
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn m27i_extended_title_note_and_switch_keep_distinct_ink_even_when_stacked() {
+        let title="Enable the extra controller buttons for a long configuration title";
+        let note="Not saved. A long separate permission and activation status.";
+        for s in [1.0,1.42,1.5] {
+            let ctx=egui::Context::default();
+            ctx.run_ui(egui::RawInput::default(),|ui|{
+                for width in [90.0*s,240.0*s,780.0*s] {
+                    let layout=extended_card_layout(ui.painter(),0.0,0.0,width,s,title,Some(note));
+                    let note=layout.note.expect("separate status lane");
+                    assert!(layout.card.contains_rect(layout.label));
+                    assert!(layout.card.contains_rect(note));
+                    assert!(layout.card.contains_rect(layout.track));
+                    assert!(!layout.label.intersect(note).is_positive());
+                    assert!(!layout.label.intersect(layout.track).is_positive());
+                    assert!(!note.intersect(layout.track).is_positive());
+                }
+            });
+        }
     }
 
     #[test]

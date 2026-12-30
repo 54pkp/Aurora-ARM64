@@ -9249,13 +9249,41 @@ fn rear_overview_labels(record: &Result<Option<GameControllerConfig>, ()>, id:Ap
         (O::SavedUnverified | O::EndpointProven,Ok(Some(cfg)))=>{
             let rear=cfg.rear_display(id,identity);
             RearKey::UI.map(|key| if key.program_supported(&rear) {
-                preset_action_label(key.mapping(&rear)).to_owned()
+                let value = key.mapping(&rear).trim();
+                (if value.eq_ignore_ascii_case("Unbound") {t!("Not set")} else {preset_action_label(value)}).to_owned()
             } else {t!("Unsupported").to_owned()})
         },
-        (O::Initial,_)=>RearKey::UI.map(|_|t!("Not saved").to_owned()),
+        (O::Initial,_)=>RearKey::UI.map(|_|t!("Not set").to_owned()),
         (O::ReadUnavailable,_)=>RearKey::UI.map(|_|t!("Readback unavailable").to_owned()),
         _=>RearKey::UI.map(|_|t!("Unavailable").to_owned()),
     }
+}
+
+// Read the parser's own action names, for an exact selection or one
+// unambiguous base. A source preview never confers a local edit or claims
+// that these actions are installed, active, or currently being emitted.
+fn rear_overview_preview(sets: &[client::ActionSetSummary], selected: Option<usize>) -> Option<[String; 4]> {
+    let set = if let Some(index) = selected {
+        sets.get(index)?
+    } else {
+        let mut bases = sets.iter().filter(|set| !set.is_layer);
+        let only = bases.next()?;
+        if bases.next().is_some() { return None; }
+        only
+    };
+    if set.is_layer || set.name.trim().is_empty() || sets.iter().filter(|row| row.name == set.name).count() != 1 {
+        return None;
+    }
+    Some([client::Control::L4, client::Control::R4, client::Control::L5, client::Control::R5]
+        .map(|control| {
+            let (source, input) = control.steam();
+            let mut bindings = set.bindings.iter().filter(|(group, key, _)|
+                group.eq_ignore_ascii_case(source) && key.eq_ignore_ascii_case(input)).peekable();
+            if bindings.peek().is_none() { return t!("Not set").to_owned(); }
+            let labels = bindings.flat_map(|(_, _, actions)| actions.iter().map(|name| summary_caption(name)))
+                .filter(|name| !name.trim().is_empty()).collect();
+            summary_commands(labels)
+        }))
 }
 
 fn overview_summary(record: &Result<Option<GameControllerConfig>, ()>)
@@ -9266,7 +9294,8 @@ fn overview_summary(record: &Result<Option<GameControllerConfig>, ()>)
     let rear_bindings=rear_overview_labels(record,0,rear_origin,None);
     ControllerQuickSummary {
         extended_buttons_enabled: cfg.extended_buttons_enabled, rear_origin, rear_scope_proof:None,
-        rear_bindings, gyro_mode: if client::STANDALONE_ARM{t!("Input unavailable")}else{cfg.gyro_behavior.label()},gyro_proof:None, odin_test:None, odin_overview:None,
+        rear_bindings, gyro_mode: (if client::STANDALONE_ARM{t!("Input unavailable")}else{cfg.gyro_behavior.label()}).to_owned(),
+        gyro_note:None, gyro_proof:None, odin_test:None, odin_overview:None,
         action_sets: Vec::new(), active_action_set: None, saved_layout: None,
         r5_subcommand: None, r5_sub_proof: None, action_set_reason: Some(t!("Unavailable")),
         axes:client::STANDALONE_ARM.then(||ControllerQuickAxes::blocked(t!("Unavailable"))),
@@ -9294,7 +9323,7 @@ fn w52_rear_binding_origin_distinguishes_missing_equal_saved_action_only_and_fai
         (origin,rear_overview_labels(&record,id,origin,None))
     };
     let seed=GameControllerConfig::default();
-    assert_eq!(classify(&store,42,true,true),(O::Initial,RearKey::UI.map(|_|t!("Not saved").to_owned())));
+    assert_eq!(classify(&store,42,true,true),(O::Initial,RearKey::UI.map(|_|t!("Not set").to_owned())));
     assert!(store.games.is_empty());
     assert!(local_r5_source(&DisplayState::Missing,&BindingChoice::Auto,&seed));
     store.games.insert(42,GameControllerConfig{action_set_only:true,..seed.clone()});
@@ -9302,12 +9331,18 @@ fn w52_rear_binding_origin_distinguishes_missing_equal_saved_action_only_and_fai
     store.games.insert(42,seed.clone());
     assert_eq!(classify(&store,42,true,false).0,O::SavedUnverified);
     assert_eq!(classify(&store,42,true,true).0,O::EndpointProven);
-    assert_eq!(classify(&store,42,true,true).1,RearKey::UI.map(|key|preset_action_label(key.mapping(&seed)).to_owned()));
+    assert_eq!(classify(&store,42,true,true).1,RearKey::UI.map(|key| {
+        let raw=key.mapping(&seed);
+        (if raw.eq_ignore_ascii_case("Unbound"){t!("Not set")}else{preset_action_label(raw)}).to_owned()
+    }));
     assert_eq!(classify(&store,42,false,true).0,O::ScopeUnavailable);
     assert_eq!(classify(&store,43,true,true).0,O::Initial);
     let cfg=store.games.get_mut(&42).unwrap();
     cfg.back_paddles.r4="unsupported-fixture".into();
-    assert_eq!(classify(&store,42,true,false).1[1],t!("Unsupported"));
+    cfg.back_paddles.l5="Unbound".into();
+    let (_, labels) = classify(&store,42,true,false);
+    assert_eq!(labels[1],t!("Unsupported"));
+    assert_eq!(labels[2],t!("Not set"));
     // The actual CAS failure sets this flag while retaining games. Never
     // resurrect the old same-value record merely because it still exists.
     store.readback_failed=true;
@@ -9320,6 +9355,37 @@ fn w52_rear_binding_origin_distinguishes_missing_equal_saved_action_only_and_fai
     assert!(lock.try_lock().is_err());
     drop(held);
     assert!(saved_record_from(&lock.try_lock().unwrap(),42).is_err());
+}
+
+#[test]
+fn m27i_rear_overview_preview_requires_unambiguous_real_base_and_reads_exact_inputs() {
+    let row = |control: client::Control, values: &[&str]| {
+        let (group, input) = control.steam();
+        (group.to_owned(), input.to_owned(), values.iter().map(|value| (*value).to_owned()).collect())
+    };
+    let walking = client::ActionSetSummary {
+        name:"walking".to_owned(), title:"Walking".to_owned(),
+        bindings: vec![
+            row(client::Control::L4, &["Key F12"]),
+            row(client::Control::R4, &["Key Q", "Key E"]),
+            row(client::Control::R5, &[]),
+            row(client::Control::A, &["Not a rear button"]),
+        ], ..Default::default()
+    };
+    let vehicle = client::ActionSetSummary {
+        name:"vehicle".to_owned(), title:"Vehicle".to_owned(),
+        bindings: vec![row(client::Control::L5, &["Turn"])], ..Default::default()
+    };
+    let layer = client::ActionSetSummary { name:"layer".to_owned(), is_layer:true,
+        bindings:vec![row(client::Control::L5, &["Never promote a layer"])], ..Default::default() };
+    let single = rear_overview_preview(&[walking.clone(), layer.clone()], None).unwrap();
+    assert_eq!(single, ["Key F12".to_owned(), summary_commands(vec!["Key Q".into(),"Key E".into()]),
+        t!("Not set").to_owned(), t!("Unknown").to_owned()]);
+    let multiple = [walking.clone(), vehicle, layer];
+    assert!(rear_overview_preview(&multiple,None).is_none());
+    assert!(rear_overview_preview(&multiple,Some(2)).is_none());
+    assert_eq!(rear_overview_preview(&multiple,Some(1)).unwrap()[2],"Turn");
+    assert!(rear_overview_preview(&[walking.clone(),walking],Some(0)).is_none());
 }
 
 #[test]
@@ -9399,16 +9465,37 @@ pub(super) fn overview_summary_scoped(
         let bank_reviewable = rear_identity.is_some() || known_legacy;
         let endpoint=observed.and_then(|snap| selected_endpoint(snap,bp.settings.layout.native_endpoint.as_ref()));
         out.rear_origin=rear_overview_origin(&record,bank_reviewable,endpoint.is_some());
-        out.rear_scope_proof=Some(Id::unique(("rear-overview-origin",scope.owner,scope.game,scope.opened,
-            catalog_login(f),client::preferences_revision(),client::ActionSetSummary::selection_revision(id),
-            format!("{saved:?}"),format!("{endpoint:?}"),out.rear_origin)));
         // A default-equivalent explicitly saved row is still real. A missing
         // row is never promoted by equality with the seed or a ready endpoint.
         out.rear_bindings=rear_overview_labels(&record,id,out.rear_origin,rear_identity.as_ref());
-        // Preserve the original first-edit opener and real Add command
-        // witness: an initial seed is editable but not a saved mapping.
-        if bank_reviewable && record.is_ok() {
+        use super::super::steam_ui::controller::RearBindingOrigin as Rear;
+        if matches!(out.rear_origin, Rear::Initial | Rear::ScopeUnavailable)
+            && let Some(ctx) = display.ready()
+        {
+            let selected = ctx.selected(&cfg);
+            // A lost saved selection does not become another automatic base.
+            if (selected.is_some() || (cfg.action_set_scope.is_none() && cfg.action_set_history.is_empty()))
+                && let Some(labels) = rear_overview_preview(&ctx.sets, selected)
+            {
+                out.rear_origin = Rear::SourcePreview;
+                out.rear_bindings = labels;
+            }
+        }
+        // Initial unscoped Auto is still editable after the positive Missing
+        // read admits the local bank. Checking, another bank, and previews
+        // do not mint an edit witness simply because the user can edit layouts.
+        if bank_reviewable && record.is_ok() && out.rear_origin != Rear::SourcePreview {
+            out.rear_scope_proof=Some(Id::unique(("rear-overview-origin",scope.owner,scope.game,scope.opened,
+                catalog_login(f),client::preferences_revision(),client::ActionSetSummary::selection_revision(id),
+                format!("{saved:?}"),format!("{endpoint:?}"),out.rear_origin)));
             let rear_cfg = cfg.rear_display(id, rear_identity.as_ref());
+            if matches!(out.rear_origin, Rear::SavedUnverified | Rear::EndpointProven)
+                && RearKey::R5.program_supported(&rear_cfg)
+            {
+                let sub = RearKey::R5.effective(&rear_cfg).sub;
+                out.r5_subcommand = Some((if sub == R5Button::Unbound { t!("Not set") }
+                    else { preset_action_label(sub.label()) }).to_owned());
+            }
             if (local_r5 || display.ready().is_some_and(|ctx| !ctx.browse_default))
                 && overview_interactive(bp,ui,f,id)
                 && RearKey::R5.program_supported(&rear_cfg) {
@@ -9421,8 +9508,8 @@ pub(super) fn overview_summary_scoped(
                     let program = RearKey::R5.effective(&rear_cfg);
                     out.r5_sub_proof = overview_rear_proof(&editor, program);
                     if out.r5_sub_proof.is_some() {
-                        out.r5_subcommand = Some(if program.sub == R5Button::Unbound { t!("Add command") }
-                            else { preset_action_label(program.sub.label()) }.to_owned());
+                        out.r5_subcommand = Some((if program.sub == R5Button::Unbound { t!("Not set") }
+                            else { preset_action_label(program.sub.label()) }).to_owned());
                     }
                 }
             }
@@ -9463,7 +9550,8 @@ pub(super) fn overview_summary_scoped(
     }
     if client::STANDALONE_ARM {
         out.odin_overview=managed_motion_overview(bp,ui,f,id,observed);
-        (out.gyro_mode,out.gyro_proof)=gyro_overview_presentation(bp,ui,f,id,observed,out.odin_overview.is_some());
+        (out.gyro_mode,out.gyro_proof,out.gyro_note)=gyro_overview_presentation(
+            bp,ui,f,id,observed,out.odin_overview.map(|motion| motion.status));
         if out.gyro_proof.is_none() && let Some(snapshot) = observed {
             out.odin_test = odin_motion_ticket(bp, ui, f, id, snapshot).map(|(proof, _)| proof);
         }
@@ -9808,17 +9896,22 @@ fn gyro_chooser_identity(status:&client::pads::GyroOverview,mut candidates:Vec<S
 // The state and its qualification are produced together. A Ready endpoint
 // denotes edit authorization only, never live motion/calibration evidence.
 fn gyro_overview_presentation(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
-    observed:Option<&client::DetectionSnapshot>,managed:bool)->(&'static str,Option<Id>){
+    observed:Option<&client::DetectionSnapshot>,managed:Option<&'static str>)
+    ->(String,Option<Id>,Option<&'static str>){
     use client::pads::GyroOverview as G;
+    let passive=|label:&str,note:Option<&'static str>| (label.to_owned(),None,note);
     // This caller is the authenticated non-demo overview. The host supplies
     // None while its bounded detection burst has not settled, not a read error.
-    let Some(snapshot)=observed else{return (t!("Checking…"),None);};
+    let Some(snapshot)=observed else{return passive(t!("Checking…"),None);};
     let selected=bp.settings.layout.gyro_native_endpoint.as_ref();
     let status=client::pads::gyro_overview(snapshot,selected);
     let label=gyro_overview_state_label(&status,snapshot.controllers.is_empty());
-    let Some(scope)=visit(bp,f,id)else{return (label,None);};
-    if managed {return (t!("Gyroscope inspection only"),None);}
-    if !overview_interactive(bp,ui,f,id)||overview_busy(f,id){return (t!("Read only"),None);}
+    if let Some(current)=managed {return passive(current,Some(t!("Gyroscope inspection only")));}
+    let Some(scope)=visit(bp,f,id)else{return passive(label,None);};
+    if !overview_interactive(bp,ui,f,id)||overview_busy(f,id){
+        let value=if matches!(status,G::Ready(_)){t!("Controller connected")}else{label};
+        return passive(value,Some(t!("Read only")));
+    }
     let login=catalog_login(f);
     let wake=ui.ctx().data(|d|d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
     let saved=client::app_binding(id);
@@ -9832,32 +9925,33 @@ fn gyro_overview_presentation(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
     let (label,identity)=match &status{
         G::Ready(endpoint)=>{
             let display=display_context(bp,ui,f,scope,&saved,bp.settings.layout.native_endpoint.as_ref());
-            let Some(ctx)=display.ready()else{return (display.caption(),None);};
-            if ctx.browse_default { return (t!("Read only"),None); }
-            let Some(install)=ctx.install.as_ref()else{return (label,None);};
+            let Some(ctx)=display.ready()else{return passive(display.caption(),None);};
+            if ctx.browse_default {return passive(t!("Controller connected"),Some(t!("Read only")));}
+            let Some(install)=ctx.install.as_ref()else{return passive(label,None);};
             let Some(identity)=client::pads::scoped_gyro_editor_scope(scope.owner,ctx.actor_login,id,&saved,&ctx.digest,&install.path,endpoint)
-                else{return (label,None);};
-            let cfg=controller_config(id);
-            let Some(identity)=gyro_scope::scope_for_document(identity,&ctx.document,&cfg)else{return (label,None);};
-            let Some(mode)=scoped_gyro_saved(&cfg,id,Some(&identity))else{return (label,None);};
-            (if client::pads::gyro_source_review_pending(&cfg.native_axes,&identity){t!("Unavailable")}else{mode.label()},
-                serde_json::to_string(&identity).ok())
+                else{return passive(label,None);};
+            let Ok(record)=overview_config_readback(id)else{return passive(t!("Readback unavailable"),None);};
+            let cfg=record.unwrap_or_default();
+            let Some(identity)=gyro_scope::scope_for_document(identity,&ctx.document,&cfg)else{return passive(label,None);};
+            let Some(mode)=scoped_gyro_saved(&cfg,id,Some(&identity))else{return passive(label,None);};
+            (gyro_scope::overview_saved_label(mode,&identity,&cfg,id),serde_json::to_string(&identity).ok())
         }
         G::SelectDevice | G::Stale=>{
             // Qualify only navigation to the real chooser. A stale selection
             // remains stale until a new explicit choice; no write or fallback.
             let candidates=selectable_gyro_endpoints(snapshot).into_iter()
                 .map(|(endpoint,_)|format!("{endpoint:?}")).collect::<Vec<_>>();
-            (label,gyro_chooser_identity(&status,candidates))
+            (label.to_owned(),gyro_chooser_identity(&status,candidates))
         },
-        _=>return (label,None),
+        _=>return passive(label,None),
     };
-    let Some(identity)=identity else{return (label,None);};
+    let Some(identity)=identity else{return (label,None,None);};
     if stamp!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
         client::ActionSetSummary::selection_revision(id)) || login!=catalog_login(f)
-        || visit(bp,f,id)!=Some(scope)||client::app_binding(id)!=saved{return (t!("Input unavailable"),None);}
-    (label,Some(Id::unique(("w50-gyro-overview",(scope.owner,scope.game,scope.opened),login,format!("{wake:?}"),stamp,
-        format!("{status:?}"),format!("{selected:?}"),roster,identity,label))))
+        || visit(bp,f,id)!=Some(scope)||client::app_binding(id)!=saved{return passive(t!("Input unavailable"),None);}
+    let proof=Id::unique(("w50-gyro-overview",(scope.owner,scope.game,scope.opened),login,format!("{wake:?}"),stamp,
+        format!("{status:?}"),format!("{selected:?}"),roster,identity,label.as_str()));
+    (label,Some(proof),None)
 }
 
 /// The selection preference / inspected view / runtime publication can all
@@ -10198,7 +10292,7 @@ pub(super) fn overview_control(
         // generation, account, visit, saved binding and explicit-selection
         // route the renderer qualified. Contention or change is not success.
         let fresh=client::poll_controllers();
-        if gyro_overview_presentation(bp,ui,f,id,Some(&fresh),false).1!=Some(proof){
+        if gyro_overview_presentation(bp,ui,f,id,Some(&fresh),None).1!=Some(proof){
             f.actions.push(extensions::Action::Toast(t!("Input unavailable").into()));return;
         }
         // The existing picker preserves same-scope explicit selections and
@@ -10244,7 +10338,8 @@ pub(super) fn overview_control(
             let bank = displayed_rear_identity(bp, ui, f, scope, &saved, endpoint, &cfg);
             let Some(editor) = R5EditorScope::capture(scope, catalog_login(f), wake, &snapshot, endpoint)
                 .map(|editor| editor.with_bank(bank.as_ref()))
-                .filter(|editor| editor.same_config_scope(&saved, &cfg)) else { return; };
+                .filter(|editor| editor.same_config_scope(&saved, &cfg) && editor.owns_bank(&cfg, bank.as_ref()))
+                else { return; };
             let devices = editor.devices.iter().map(|(d,_,_)| d.clone()).collect();
             // The independent read/selection must have survived the editor
             // capture too. Later editor writes still revalidate their own gate.
@@ -16925,7 +17020,7 @@ mod w25_native_card_tests {
                     extended_buttons_enabled: false, rear_origin:c::RearBindingOrigin::EndpointProven,
                     rear_scope_proof:None, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
                     r5_subcommand: None, r5_sub_proof: None, action_set_reason: None,
-                    gyro_mode: t!("Gyroscope inspection only"), gyro_proof: None, odin_test: None,
+                    gyro_mode: t!("Gyroscope inspection only").to_owned(), gyro_note: None, gyro_proof: None, odin_test: None,
                     odin_overview:Some(c::OdinMotionOverview{status:label,reason:t!("Start this game to configure Odin gyro as mouse."),settings:None}),
                     action_sets: vec![], active_action_set: None,
                     saved_layout: None, axes: None,
