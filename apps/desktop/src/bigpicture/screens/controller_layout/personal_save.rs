@@ -1474,7 +1474,7 @@ mod tests {
         second.id = 12;
         assert_eq!(
             overwrite_copy_with(&scope, &existing, "ARENA", || true,
-                || Ok(vec![existing.clone(), second]),
+                || Ok(vec![existing.clone(), second.clone()]),
                 || panic!("ambiguous duplicate must not attempt overwrite")),
             CopyReply::Failure(Stale),
         );

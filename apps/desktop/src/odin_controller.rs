@@ -1438,13 +1438,16 @@ mod tests {
         current.owner = ":1.20".into();
         let mut external = odin(&DS5_BASE);
         external.owner = current.owner.clone();
+        let external_owner = external.owner.clone();
+        let mut readback = Some(external);
         let confirmation = rt.block_on(current.confirm_with(
-            &[0], || Ok(false), || std::future::ready(Ok(external.clone())),
+            &[0], || Ok(false),
+            || std::future::ready(Ok(readback.take().expect("one synthetic readback"))),
         )).unwrap();
         assert!(matches!(confirmation, Activation::Superseded));
         assert!(!apply_reapply_confirmation(&mut original, &mut activation, current, confirmation));
         assert!(matches!(activation, Activation::Superseded));
-        assert_ne!(original.owner, external.owner, "a conflicting target is not owned");
+        assert_ne!(original.owner, external_owner, "a conflicting target is not owned");
     }
 
     #[test]
