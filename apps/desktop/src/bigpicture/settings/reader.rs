@@ -108,21 +108,45 @@ impl Scope {
     }
 }
 #[derive(Clone,Copy)]
-struct ReadStatus{scope:Scope,known:bool,frame:u64}
+struct ReadStatus{scope:Scope,known:bool,frame:u64,revision:u64}
 fn status_id(ctx:&egui::Context)->Id{Id::new(("w50-reader-panel-status",ctx.viewport_id()))}
 fn set_status(ctx:&egui::Context,scope:Scope,known:bool){
     // Viewport and frame getters also lock the egui Context. Capture before
     // borrowing its data so the actual panel cannot deadlock itself.
     let id=status_id(ctx);
     let frame=ctx.cumulative_frame_nr();
-    ctx.data_mut(|d|d.insert_temp(id,ReadStatus{scope,known,frame}));
+    ctx.data_mut(|d|{
+        let revision=d.get_temp::<ReadStatus>(id).map_or(1,|old|old.revision.wrapping_add(1));
+        d.insert_temp(id,ReadStatus{scope,known,frame,revision});
+    });
     crate::bigpicture::focus::reader::set_preference_read_known(ctx,known);
 }
-fn read_known(ctx:&egui::Context,scope:Scope)->bool{
+fn known_readback(ctx:&egui::Context,scope:Scope)->Option<ReadStatus>{
     let id=status_id(ctx);
     let frame=ctx.cumulative_frame_nr();
-    ctx.data(|d|d.get_temp::<ReadStatus>(id)).is_some_and(|v|v.scope==scope&&v.known
+    ctx.data(|d|d.get_temp::<ReadStatus>(id)).filter(|v|v.scope==scope&&v.known
         &&frame.checked_sub(v.frame).is_some_and(|gap|gap<=1))
+}
+fn read_known(ctx:&egui::Context,scope:Scope)->bool{
+    known_readback(ctx,scope).is_some()
+}
+
+/// Bind a held rail to the exact confirmed preferences, not the current
+/// fraction alone. Another preference or a new receipt can keep its geometry.
+pub(in crate::bigpicture::settings) fn rail_readback_scope(bp:&BigPicture,ctx:&egui::Context)->Option<Id>{
+    let scope=Scope::capture(bp,ctx)?;
+    let receipt=known_readback(ctx,scope)?;
+    let prefs=bp.settings.accessibility_cfg.reader_settings();
+    (prefs.enabled&&!settings_dropdown_open(bp)&&bp.settings.input_test.is_none()).then(||
+        Id::unique(("reader-rail-readback",receipt.revision,prefs.volume,prefs.rate,prefs.pitch,prefs.language.wire())))
+}
+
+#[cfg(test)]
+pub(in crate::bigpicture::settings) fn seed_test_rail_readback(bp:&BigPicture,ctx:&egui::Context,revision:u64){
+    let scope=Scope::capture(bp,ctx).expect("synthetic retained Reader scope");
+    let id=status_id(ctx);
+    let frame=ctx.cumulative_frame_nr();
+    ctx.data_mut(|d|d.insert_temp(id,ReadStatus{scope,known:true,frame,revision}));
 }
 // A failed read cannot manufacture a known default for an invalid file.
 // Refresh only for an actual new settings visit or explicit Retry.
@@ -152,7 +176,8 @@ pub(super) fn prepare(bp:&mut BigPicture,ctx:&egui::Context){
         frame.checked_sub(v.frame).is_some_and(|gap|gap<=1)) {
         // A live contiguous paint does not hit storage. Re-entering after
         // another category/cover missed a frame must read the file again.
-        set_status(ctx,scope,previous.known);
+        ctx.data_mut(|d|d.insert_temp(id,ReadStatus{frame,..previous}));
+        crate::bigpicture::focus::reader::set_preference_read_known(ctx,previous.known);
     }else{
         refresh(bp,ctx,scope);
     }
