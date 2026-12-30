@@ -4002,6 +4002,49 @@ fn send_verified_stop(app_id: AppId, job: odin_stop::Request<StopScope>,
     });
 }
 
+// This legacy UI row is AppID-only, so the actor must remember who
+// published it before a cancel or a late receipt can remove it.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct OdinPrefixFeedback {
+    visible: HashMap<AppId, crate::LaunchScope>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl OdinPrefixFeedback {
+    fn begin(&mut self, scope: crate::LaunchScope, mut emit: impl FnMut(Event)) {
+        self.visible.insert(scope.app_id, scope);
+        emit(Event::InstallScript { app_id: scope.app_id, step: Some("Proton setup".into()) });
+    }
+
+    fn clear(&mut self, scope: crate::LaunchScope, mut emit: impl FnMut(Event)) {
+        if self.visible.get(&scope.app_id) == Some(&scope) {
+            self.visible.remove(&scope.app_id);
+            emit(Event::InstallScript { app_id: scope.app_id, step: None });
+        }
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn reject_busy_odin_launch_preparation(
+    preparations: &mut odin_stop::Preparations,
+    scope: crate::LaunchScope,
+    busy_reason: Option<&str>,
+    mut emit: impl FnMut(Event),
+) -> bool {
+    let Some(reason) = busy_reason else { return false };
+    // A fresh Play may already have sent Begun while a cancelled worker
+    // still owns its older file slot. Retire only the new launch ticket.
+    // An already admitted worker, its file slot and CopyUse are untouched.
+    if preparations.turn(scope.app_id) == Some(scope.turn)
+        && !preparations.owns_files(scope.app_id, scope.turn)
+    {
+        preparations.finish(scope.app_id);
+        emit(Event::LaunchScoped { scope, outcome: crate::LaunchOutcome::Failed(reason.into()) });
+    }
+    true
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 struct OdinPreparationWorker {
     ticket: crate::ShaderPreparationTicket,
@@ -6390,6 +6433,142 @@ async fn m29h_cancel_during_shader_probe_drops_late_ready() {
     assert!(matches!(outcome, ShaderProbeOutcome::Retired));
     assert!(!admit_shader_probe(&mut probes, &mut preparations, &returned, true));
     assert!(!preparations.busy(42) && !probes.contains_key(&42));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn m29yn_cancelled_shader_probe_rejects_new_turn_without_releasing_old_files() {
+    use crate::{LaunchOutcome, LaunchPhase, LaunchScope, ShaderPreparationTicket};
+
+    let old = LaunchScope { owner: 7, login_epoch: 11, app_id: 42, turn: 17, phase: LaunchPhase::Spawn };
+    let retry = LaunchScope { turn: 18, ..old };
+    let subsequent = LaunchScope { turn: 19, ..retry };
+    let app = old.app_id;
+    let worker = ShaderPreparationTicket {
+        scope: old, worker: 1, connection: 2, canonical_copy: "synthetic-copy".into(),
+    };
+    let began = |scope| Event::LaunchScoped { scope, outcome: LaunchOutcome::Begun };
+    let mut view = crate::State::default();
+    view.apply(&Event::LoggedIn { steam_id: old.owner, account: "fixture".into() });
+    view.apply(&Event::LaunchEpoch { owner: old.owner, epoch: old.login_epoch });
+    view.apply(&Event::Link(crate::Link::Online));
+    view.apply(&began(old));
+
+    let mut handoffs = Handoffs::default();
+    let mut preparations = odin_stop::Preparations::default();
+    preparations.begin(app, old.turn, 10);
+    preparations.wait_for_files(app, old.turn);
+    let mut probes = [(app, worker.clone())].into_iter().collect::<HashMap<_, _>>();
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let (publish, mut receipt) = tokio::sync::oneshot::channel();
+    spawn_shader_probe(worker.clone(), preparations.queued(app), move |_| {
+        started.send(()).unwrap();
+        blocked.recv_timeout(Duration::from_secs(15)).expect("release injected in-flight read");
+        ShaderProbeOutcome::Checked(Ok(()))
+    }, move |worker, outcome| { let _ = publish.send((worker, outcome)); });
+    tokio::time::timeout(Duration::from_secs(10), entered).await.unwrap().unwrap();
+    let busy_reason = "Shader preparation is still finishing.";
+    assert!(reject_busy_odin_launch_preparation(&mut preparations, old,
+        probes.contains_key(&app).then_some(busy_reason), |_| panic!("active worker failed")));
+    assert!(preparations.owns_files(app, old.turn));
+    assert_eq!(preparations.turn(app), Some(old.turn));
+
+    assert_eq!(handoffs.cancel_launch(&mut preparations, old, old, false, 11), Some(old.turn));
+    view.apply(&Event::LaunchScoped { scope: old, outcome: LaunchOutcome::Cancelled });
+    preparations.begin(app, retry.turn, 12);
+    view.apply(&began(retry));
+    assert_eq!(view.launching, Some(app));
+    assert!(matches!(receipt.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    let mut observed = Vec::new();
+    assert!(reject_busy_odin_launch_preparation(&mut preparations, retry,
+        probes.contains_key(&app).then_some(busy_reason), |event| {
+            view.apply(&event);
+            observed.push(event);
+        }));
+    assert!(matches!(observed.as_slice(), [Event::LaunchScoped {
+        scope, outcome: LaunchOutcome::Failed(reason)
+    }] if *scope == retry && reason == busy_reason));
+    assert!(view.matches_applied_launch_outcome(&retry, &LaunchOutcome::Failed(busy_reason.into())));
+    assert_eq!(view.launching, None);
+    assert_eq!(preparations.turn(app), None);
+    assert!(preparations.owns_files(app, old.turn));
+    assert_eq!(probes.get(&app), Some(&worker));
+
+    let _ = release.send(());
+    let (returned, outcome) = tokio::time::timeout(Duration::from_secs(10), receipt).await.unwrap().unwrap();
+    assert!(matches!(outcome, ShaderProbeOutcome::Checked(Ok(()))));
+    assert!(!admit_shader_probe(&mut probes, &mut preparations, &returned, true));
+    assert!(!preparations.busy(app));
+    assert!(!probes.contains_key(&app));
+
+    preparations.begin(app, subsequent.turn, 13);
+    view.apply(&began(subsequent));
+    assert!(!reject_busy_odin_launch_preparation(&mut preparations, subsequent, None,
+        |_| panic!("old probe held a retry after its own receipt")));
+    assert_eq!(preparations.turn(app), Some(subsequent.turn));
+    assert_eq!(view.launching, Some(app));
+}
+
+#[cfg(test)]
+#[test]
+fn m29yn_cancelled_prefix_feedback_retires_once_and_never_clears_successor() {
+    use crate::{LaunchOutcome, LaunchPhase, LaunchScope};
+
+    let old = LaunchScope { owner: 7, login_epoch: 11, app_id: 42, turn: 17, phase: LaunchPhase::Spawn };
+    let app = old.app_id;
+    let replacement = LaunchScope { turn: 18, ..old };
+    let mut handoffs = Handoffs::default();
+    let mut preparations = odin_stop::Preparations::default();
+    let mut feedback = OdinPrefixFeedback::default();
+    let mut state = crate::State::default();
+    state.apply(&Event::LoggedIn { steam_id: old.owner, account: "fixture".into() });
+    state.apply(&Event::LaunchEpoch { owner: old.owner, epoch: old.login_epoch });
+    state.apply(&Event::Link(crate::Link::Online));
+    state.apply(&Event::LaunchScoped { scope: old, outcome: LaunchOutcome::Begun });
+    preparations.begin(app, old.turn, 10);
+    preparations.wait_for_files(app, old.turn);
+    feedback.begin(old, |event| state.apply(&event));
+    assert_eq!(state.install_script.get(&app).map(String::as_str), Some("Proton setup"));
+
+    assert_eq!(handoffs.cancel_launch(&mut preparations, old, old, false, 11), Some(old.turn));
+    feedback.clear(old, |event| {
+        assert!(matches!(&event, Event::InstallScript { app_id, step: None } if *app_id == app));
+        state.apply(&event);
+    });
+    // This assertion is before the independent State terminal safety net.
+    assert!(!state.install_script.contains_key(&app));
+    state.apply(&Event::LaunchScoped { scope: old, outcome: LaunchOutcome::Cancelled });
+    assert!(preparations.owns_files(app, old.turn), "removing the UI row did not release the worker");
+
+    // The new turn can fail cleanly while an old prefix worker still drains.
+    state.apply(&Event::LaunchScoped { scope: replacement, outcome: LaunchOutcome::Begun });
+    preparations.begin(app, replacement.turn, 12);
+    let reason = "Proton setup is still finishing.";
+    assert!(reject_busy_odin_launch_preparation(&mut preparations, replacement, Some(reason),
+        |event| state.apply(&event)));
+    assert_eq!(preparations.turn(app), None);
+    assert!(preparations.owns_files(app, old.turn));
+    assert!(state.matches_applied_launch_outcome(&replacement, &LaunchOutcome::Failed(reason.into())));
+
+    // A late callback has no clear to publish after Cancel, including after
+    // the same app has a newer turn or account epoch. Unrelated rows remain.
+    assert!(!preparations.files_done(app, old.turn));
+    let next = LaunchScope { turn: 19, ..replacement };
+    feedback.begin(next, |event| state.apply(&event));
+    feedback.clear(old, |_| panic!("old prefix completion erased the newer turn"));
+    feedback.clear(LaunchScope { login_epoch: 10, ..next }, |_| panic!("wrong epoch erased current setup"));
+    assert_eq!(state.install_script.get(&app).map(String::as_str), Some("Proton setup"));
+    feedback.clear(next, |event| state.apply(&event));
+    feedback.clear(next, |_| panic!("duplicate prefix clear published"));
+    assert!(!state.install_script.contains_key(&app));
+
+    // If file ownership was already gone before cancellation was observed,
+    // the exact recorded presentation can still be retired by its receipt.
+    feedback.begin(next, |event| state.apply(&event));
+    assert!(!preparations.owns_files(app, next.turn));
+    feedback.clear(next, |event| state.apply(&event));
+    assert!(!state.install_script.contains_key(&app));
 }
 
 #[cfg(test)]
@@ -10700,6 +10879,8 @@ async fn online(
         PrefixWorkerLease, Result<launch::PrefixReadback, PrefixJobError>)>();
     #[cfg(windows)]
     let (_prefix_tx, mut prefix_rx) = mpsc::unbounded_channel::<()>();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut odin_prefix_feedback = OdinPrefixFeedback::default();
     let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<StepMessage<Sink>>();
     let (sh_tx, mut sh_rx) = mpsc::unbounded_channel::<StepMessage<std::sync::Arc<std::sync::atomic::AtomicBool>>>();
     // Verifications that ended.
@@ -10815,11 +10996,19 @@ async fn online(
                 continue;
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if reject_busy_odin_launch_preparation(&mut preparations,
+                st.launch_scope(app_id, crate::LaunchPhase::Spawn),
+                st.odin_launch_preparation_busy_reason(app_id), |event| sink(event))
+            {
+                continue;
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if prefix_cleanup_blocks_copy(&install_dir) {
                 preparations.finish(app_id);
                 st.launch_failed(app_id, crate::LaunchPhase::Spawn, prefix_cleanup_block_reason().into(), sink);
                 continue;
             }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             if st.prefix_setups.running(app_id) {
                 continue;
             }
@@ -10964,7 +11153,12 @@ async fn online(
             #[cfg(not(windows))]
             if let Some(initializer) = setup {
                 let scope = st.launch_scope(app_id, crate::LaunchPhase::Spawn);
-                let Some(ticket) = st.prefix_setups.begin(app_id) else { continue };
+                let Some(ticket) = st.prefix_setups.begin(app_id) else {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    reject_busy_odin_launch_preparation(&mut preparations, scope,
+                        Some("Proton setup could not be started. Press Play again."), |event| sink(event));
+                    continue;
+                };
                 let instance = ticket.instance();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let progress_ticket = prefix_files.as_ref()
@@ -10977,6 +11171,9 @@ async fn online(
                     started: false, verified: false };
                 // Retain the legacy presentation for non-Steam surfaces, but
                 // publish a scoped copy/turn readback for native Game Mode.
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                odin_prefix_feedback.begin(scope, |event| sink(event));
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 sink(Event::InstallScript { app_id, step: Some("Proton setup".into()) });
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if let Some(ticket) = &lease.progress_ticket {
@@ -11079,7 +11276,6 @@ async fn online(
             } else {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
-                if st.shaders_busy(app_id) { continue; }
                 if !busy && starts_here && app.is_some() {
                     let Some(files) = st.claim_copy(app_id, &install_dir) else {
                         preparations.finish(app_id);
@@ -11188,6 +11384,14 @@ async fn online(
                 st.launch_failed(app_id, crate::LaunchPhase::Spawn, prefix_cleanup_block_reason().into(), sink);
                 continue;
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if reject_busy_odin_launch_preparation(&mut preparations,
+                st.launch_scope(app_id, crate::LaunchPhase::Cloud),
+                st.odin_launch_preparation_busy_reason(app_id), |event| sink(event))
+            {
+                continue;
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             if st.prefix_setups.running(app_id) {
                 continue;
             }
@@ -12624,6 +12828,7 @@ async fn online(
                     // witness; an AppID-only or generic cancellation suffix
                     // could otherwise clear the next Play of the same title.
                     st.native_pending_launches.retire(app_id);
+                    odin_prefix_feedback.clear(current, |event| sink(event));
                     sink(Event::LaunchScoped { scope: current, outcome: crate::LaunchOutcome::Cancelled });
                     st.cloud_turn = st.cloud_turn.wrapping_add(1);
                 }
@@ -14426,8 +14631,10 @@ async fn online(
                     if !lease.matches_scope(scope) { continue; }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     {
+                        // Presentation retirement needs the original scope,
+                        // not present ownership of a now-cancelled file slot.
+                        odin_prefix_feedback.clear(scope, |event| sink(event));
                         if !preparations.owns_files(app_id, scope.turn) { continue; }
-                        sink(Event::InstallScript { app_id, step: None });
                         // This retires only the per-actor scheduling entry.
                         // An unverified worker already transferred the actual
                         // CopyUse and initializer to its scoped quarantine,
@@ -14686,10 +14893,13 @@ async fn online(
                 if _turn != st.cloud_turn { continue; }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
+                    let scope = crate::LaunchScope {
+                        turn: _turn, ..st.launch_scope(app_id, crate::LaunchPhase::Spawn)
+                    };
+                    odin_prefix_feedback.clear(scope, |event| sink(event));
                     if !preparations.owns_files(app_id, _turn) {
                         continue;
                     }
-                    sink(Event::InstallScript { app_id, step: None });
                     if !preparations.files_done(app_id, _turn) {
                         continue;
                     }
@@ -20349,6 +20559,17 @@ impl Online {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if self.odin_shader_jobs.contains_key(&id) || self.odin_shader_probes.contains_key(&id) { return true; }
         self.shader_jobs.contains_key(&id)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn odin_launch_preparation_busy_reason(&self, app_id: AppId) -> Option<&'static str> {
+        if self.shaders_busy(app_id) {
+            Some("Shader preparation is still finishing. Press Play again when it has ended.")
+        } else if self.prefix_setups.running(app_id) {
+            Some("Proton setup is still finishing. Press Play again when it has ended.")
+        } else {
+            None
+        }
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
