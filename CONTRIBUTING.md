@@ -66,6 +66,13 @@ captures fixture state or an explicit cache is `FnMut`: bind it as
 live closures. For shape-only callbacks, `finish_frame` removes that
 explicit mutable-cache capture.
 
+Read the viewport ID and frame or pass counters before entering a
+`Context::data_mut` callback. Accessing the same Context there, including
+through `finish_frame`, can deadlock. Finish the frame after the callback
+returns. When a helper spans multiple frames, pass it the existing cache
+by mutable reference. For image regressions, inspect the texture on the
+rectangle's brush and check the resulting mesh or pixels after tessellation.
+
 Run `python tools/check_headless_textures.py --root <absolute-source-root> --base <full-ancestor-SHA>`
 and targeted regressions against the actual build. Never discard or clear
 nonempty deltas, swallow assertions, use user directories, or load private
