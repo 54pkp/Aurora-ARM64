@@ -1246,11 +1246,13 @@ mod tests {
 
     #[test]
     fn m28j_long_pinyin_last_page_selection_preserves_tail_and_word_completeness() {
-        for raw in [
-            "zhongguorenmin",
-            "chuansongmen",
-            "nihaoyouxi",
-            "zhongguorenminnihaoyouxizhongguorenm",
+        // Pin the intact word and the literal tail independently of the IME's offset table.
+        for (raw, word, tail, tail_page) in [
+            ("zhongguorenmin", "中国人", "guorenmin", 1),
+            ("chuansongmen", "传送", "ansongmen", 1),
+            ("nihaoyouxi", "你好", "ihaoyouxi", 0),
+            ("zhongguorenminnihaoyouxizhongguorenm", "中国人", "guorenminnihaoyouxizhongguorenm", 1),
+            ("shou", "手", "", 0),
         ] {
             let mut ime = compose(raw);
             let total = ime.page_count();
@@ -1270,10 +1272,13 @@ mod tests {
             }
             assert_eq!(page_idx, total, "{raw}");
             assert_eq!(paged_words, ime.words, "{raw} must not drop or duplicate candidates across pages");
+            assert!(paged_words.contains(&word), "{raw} must retain {word} as one candidate");
             assert!(!ime.next_page(), "{raw}");
 
-            // Out-of-bounds slot on the partial last page must not commit or mutate preedit/page.
+            // The first absent slot must be inert on either a full or a partial last page.
             let last_len = ime.candidates().len();
+            if raw == "shou" { assert_eq!(last_len, PAGE_SIZE); }
+            else { assert!(last_len < PAGE_SIZE, "{raw} must exercise a partial last page"); }
             let before_rev = ime.revision();
             assert_eq!(ime.commit(last_len), None, "{raw}");
             assert_eq!((ime.preedit(), ime.page(), ime.revision()), (raw, total, before_rev), "{raw}");
@@ -1282,15 +1287,22 @@ mod tests {
             let last_slot = last_len - 1;
             let expected_word = ime.candidates()[last_slot];
             let expected_consumed = ime.consumed[ime.words.len() - 1] as usize;
-            let expected_tail = &raw[expected_consumed..];
+            assert_eq!(&raw[expected_consumed..], tail, "{raw} consumed prefix");
             assert_eq!(ime.commit(last_slot), Some(expected_word), "{raw}");
-            assert_eq!(ime.preedit(), expected_tail, "{raw}");
-            if expected_tail.is_empty() {
-                assert!(ime.is_empty(), "{raw}");
+            assert_eq!(ime.preedit(), tail, "{raw}");
+            assert_eq!(ime.is_empty(), tail.is_empty(), "{raw}");
+            let fresh = compose(tail);
+            assert_eq!(ime.words, fresh.words, "{raw} tail candidates");
+            assert_eq!((ime.page(), ime.page_count()), (tail_page, fresh.page_count()), "{raw}");
+            assert_eq!(ime.candidates(), fresh.candidates(), "{raw} visible tail candidates");
+            if tail_page == 0 {
+                // A pending unmatched spelling is NOT an empty draft. No phantom page or fallback commit.
+                let revision = ime.revision();
                 assert_eq!((ime.page(), ime.page_count()), (0, 0), "{raw}");
-            } else {
-                assert_eq!(ime.page(), 1, "{raw} tail must reset cleanly to page 1");
-                assert_eq!(ime.words, compose(expected_tail).words, "{raw} tail candidates");
+                assert!(ime.candidates().is_empty());
+                assert!(!ime.next_page() && !ime.prev_page());
+                assert_eq!(ime.commit(0), None);
+                assert_eq!((ime.preedit(), ime.revision()), (tail, revision));
             }
         }
     }

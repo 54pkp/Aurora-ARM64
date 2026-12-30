@@ -3603,10 +3603,15 @@ fn clear_native_replay_gate(ctx: &Context) {
 fn publish_native_replay_gate(ctx: &Context, view: crate::app::NativeReplayView,
     notice: Option<crate::app::ReplayFeedbackKey>, notice_now: f64, page: bool) {
     if ctx.will_discard() || ctx.current_pass_index() != 0 { return; }
-    ctx.data_mut(|data| data.insert_temp(native_replay_gate_id(), NativeReplayGate {
-        view, notice, notice_now, frame: ctx.cumulative_frame_nr(), pass: ctx.cumulative_pass_nr(),
-        viewport: ctx.viewport_id(), page,
-    }));
+    // Context getters take the same lock as data_mut. Stamp this viewport before borrowing data.
+    let viewport = ctx.viewport_id();
+    let gate = NativeReplayGate {
+        view, notice, notice_now,
+        frame: ctx.cumulative_frame_nr_for(viewport),
+        pass: ctx.cumulative_pass_nr_for(viewport),
+        viewport, page,
+    };
+    ctx.data_mut(|data| data.insert_temp(native_replay_gate_id(), gate));
 }
 
 fn native_replay_uncovered(bp: &BigPicture) -> bool {
@@ -7004,6 +7009,38 @@ mod tests {
     }
 
     #[test]
+    fn w53_native_replay_gate_captures_current_viewport_before_borrowing_data() {
+        let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let root = ViewportId::ROOT;
+        let detail = ViewportId::from_hash_of("w53-detached-replay");
+        let view = crate::app::NativeReplayView {
+            instance: 1, input_epoch: 2, owner: 3, login: 4,
+            launch_epoch: 5, app: 6, session: 7,
+        };
+        let key = crate::app::ReplayFeedbackKey::new(3, 6, 7, 5, 8);
+        for (viewport, page) in [(root, true), (detail, false), (root, true)] {
+            let mut input = egui::RawInput { viewport_id: viewport, ..Default::default() };
+            if viewport != root {
+                input.viewports.entry(viewport).or_default().parent = Some(root);
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx();
+                assert_eq!(ctx.viewport_id(), viewport);
+                let notice = (!page).then_some(key);
+                let frame = ctx.cumulative_frame_nr();
+                let pass = ctx.cumulative_pass_nr();
+                publish_native_replay_gate(ctx, view, notice, 12.0, page);
+                let gate = ctx.data(|data| data.get_temp::<NativeReplayGate>(native_replay_gate_id()))
+                    .expect("the live first pass can publish its gate");
+                assert_eq!((gate.viewport, gate.frame, gate.pass), (viewport, frame, pass));
+                assert_eq!((gate.view, gate.notice, gate.notice_now, gate.page), (view, notice, 12.0, page));
+            });
+            textures.finish(&mut out);
+        }
+    }
+
+    #[test]
     fn w52_native_replay_notice_requires_fully_painted_settled_exact_card() {
         use super::super::system::notif_rules::ToastCorner;
         let ctx = Context::default();
@@ -7094,11 +7131,20 @@ mod tests {
                 // Narrow/150% viewport that fits only 2 cards vertically reselects
                 // so both the newest screenshot and the settled replay receipt fit.
                 for ppp in [1.0_f32, 1.5_f32] {
-                    ctx.set_pixels_per_point(ppp);
+                    // Native monitor scale is a viewport property. A zoom
+                    // change would temporarily replace the incoming screen
+                    // rectangle with the previous viewport scaled by its ratio.
+                    let raw_frame = |screen: Rect| {
+                        let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                        let viewport = raw.viewports.entry(ViewportId::ROOT).or_default();
+                        viewport.native_pixels_per_point = Some(ppp);
+                        viewport.monitor_size = Some(screen.size());
+                        raw
+                    };
                     let narrow_two = Rect::from_min_size(Pos2::ZERO, egui::vec2(280.0, 230.0));
                     let mut picked_two = Vec::new();
                     let mut hit_two = None;
-                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(narrow_two), ..Default::default() }, |ui| {
+                    let mut out = ctx.run_ui(raw_frame(narrow_two), |ui| {
                         let notices = select_native_notices_for_height(
                             ui, narrow_two, &toasts, now, true, &theme, true, 56.0,
                             ToastCorner::TopRight, None, None, true, false,
@@ -7110,6 +7156,8 @@ mod tests {
                         );
                     });
                     crate::test_textures::finish_frame(&ctx, &mut out);
+                    assert_eq!(out.pixels_per_point, ppp);
+                    assert_eq!(ctx.content_rect(), narrow_two);
                     assert_eq!(picked_two.len(), 2, "narrow viewport should reselect to 2 fitting cards");
                     assert!(picked_two.iter().any(|(k, _, u, _)| *k == Some(key) && *u == 14.5));
                     assert!(picked_two.iter().any(|(_, shot, u, _)| *shot && *u == 14.9));
@@ -7121,36 +7169,39 @@ mod tests {
                     // Single-card height cannot fit both: newest screenshot wins and
                     // no false replay hit is fabricated.
                     let narrow_one = Rect::from_min_size(Pos2::ZERO, egui::vec2(280.0, 140.0));
-                    let mut picked_one = 0usize;
+                    let mut picked_one = Vec::new();
                     let mut hit_one = None;
-                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(narrow_one), ..Default::default() }, |ui| {
+                    let mut out = ctx.run_ui(raw_frame(narrow_one), |ui| {
                         let notices = select_native_notices_for_height(
                             ui, narrow_one, &toasts, now, true, &theme, true, 56.0,
                             ToastCorner::TopRight, None, None, true, false,
                         );
-                        picked_one = notices.len();
+                        picked_one = notices.iter().map(|(t, _)| (t.is_screenshot(), t.until)).collect();
                         hit_one = paint_ingame_toasts_scoped(
                             ui, narrow_one, &notices, &theme, true, 56.0,
                             ToastCorner::TopRight, None, None, true, false,
                         );
                     });
                     crate::test_textures::finish_frame(&ctx, &mut out);
-                    assert_eq!(picked_one, 1);
+                    assert_eq!(picked_one, [(true, 14.9)]);
                     assert!(hit_one.is_none(), "unpainted replay must never produce a hit");
 
                     // Non-steam surface still denies replay activation even when visible.
+                    let mut non_steam_selected_replay = false;
                     let mut non_steam_hit = None;
-                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(narrow_two), ..Default::default() }, |ui| {
+                    let mut out = ctx.run_ui(raw_frame(narrow_two), |ui| {
                         let notices = select_native_notices_for_height(
                             ui, narrow_two, &toasts, now, true, &theme, true, 56.0,
                             ToastCorner::TopRight, None, None, false, true,
                         );
+                        non_steam_selected_replay = notices.iter().any(|(t, _)| t.replay_feedback_key() == Some(key));
                         non_steam_hit = paint_ingame_toasts_scoped(
                             ui, narrow_two, &notices, &theme, true, 56.0,
                             ToastCorner::TopRight, None, None, false, true,
                         );
                     });
                     crate::test_textures::finish_frame(&ctx, &mut out);
+                    assert!(non_steam_selected_replay, "non-Steam frame must still exercise the replay receipt");
                     assert!(non_steam_hit.is_none());
                 }
 

@@ -36,24 +36,30 @@ pub(super) fn redirect(cmd: Command, install_dir: &Path) -> Command {
         tracing::warn!("{} has a colon in its path and a private mount isn't possible here ({e}); starting it as is", folder.display());
         return cmd;
     }
-    let mut out = Command::new(swap(cmd.get_program(), &folder, &alias));
-    out.args(cmd.get_args().map(|a| swap(a, &folder, &alias)));
-    for (k, v) in cmd.get_envs() {
-        match v {
-            Some(v) => out.env(k, swap(v, &folder, &alias)),
-            None => out.env_remove(k),
-        };
-    }
-    // The working folder is entered after the mount (std would enter it
-    // before, when the colon-free path doesn't exist yet).
-    let cwd = cmd.get_current_dir().map(|d| PathBuf::from(swap(d.as_os_str(), &folder, &alias)));
-    // Every game command here gets its own process group (see `kill_tree`).
-    out.process_group(0);
+    let (mut out, cwd) = aliased_command(&cmd, &folder, &alias);
     if enter_namespace(&mut out, &folder, &alias, cwd.as_deref()).is_err() {
         return cmd;
     }
     tracing::info!("{} has a colon in its path: the game sees it at {}", folder.display(), alias.display());
     out
+}
+
+/// Prepare argv, environment and the post-mount cwd without entering a namespace.
+fn aliased_command(cmd: &Command, folder: &Path, alias: &Path) -> (Command, Option<PathBuf>) {
+    let mut out = Command::new(swap(cmd.get_program(), folder, alias));
+    out.args(cmd.get_args().map(|a| swap(a, folder, alias)));
+    for (k, v) in cmd.get_envs() {
+        match v {
+            Some(v) => out.env(k, swap(v, folder, alias)),
+            None => out.env_remove(k),
+        };
+    }
+    // The working folder is entered after the mount (std would enter it
+    // before, when the colon-free path doesn't exist yet).
+    let cwd = cmd.get_current_dir().map(|d| PathBuf::from(swap(d.as_os_str(), folder, alias)));
+    // Every game command here gets its own process group (see `kill_tree`).
+    out.process_group(0);
+    (out, cwd)
 }
 
 fn alias_base() -> Option<PathBuf> {
@@ -208,44 +214,80 @@ mod tests {
         assert_eq!(alias_for(&first).as_deref(), Some(alias.as_path()));
     }
 
+    // Always exercise the real redirect. A restricted Linux runner must launch
+    // unchanged, not silently lose the alias-path assertions or require new rights.
+    fn exercise_fixture(
+        game: &Path, make_cmd: impl Fn() -> Command, expected: impl Fn(&Path, &Path) -> String,
+    ) -> String {
+        let run = |mut cmd: Command| {
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "fixture exited {:?}: {}", output.status, String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let folder = colon_folder(game).unwrap();
+        let alias = alias_for(&folder).unwrap();
+        let relative = game.strip_prefix(&folder).unwrap();
+        let alias_game = alias.join(relative);
+        let alias_pwd = alias.canonicalize().unwrap().join(relative);
+        let mut text = run(redirect(make_cmd(), game));
+
+        if text == expected(game, &game.canonicalize().unwrap()) {
+            // Confirm that the kernel actually denied the mount. A regression
+            // that falls back on a capable host remains a hard failure.
+            let mut probe = Command::new("true");
+            enter_namespace(&mut probe, &folder, &alias, None).unwrap();
+            let err = probe.status().expect_err("unchanged command despite a usable private mount");
+            assert!(matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES | libc::ENOSYS | libc::ENOSPC)), "{err}");
+            eprintln!("private mount unavailable ({err}); verified unchanged launch; checking alias argv and cwd on a private fixture");
+
+            // Independently run the real argument/cwd transformation on a
+            // private fixture with the same script at the alias, no mount.
+            std::fs::create_dir_all(&alias_game).unwrap();
+            let replica = alias_game.join("run.sh");
+            std::fs::hard_link(game.join("run.sh"), &replica).unwrap();
+            let (mut rewritten, cwd) = aliased_command(&make_cmd(), &folder, &alias);
+            assert_eq!(cwd.as_deref(), Some(alias_game.as_path()));
+            rewritten.current_dir(cwd.unwrap());
+            text = run(rewritten);
+            std::fs::remove_file(replica).unwrap();
+        }
+        assert_eq!(text, expected(&alias_game, &alias_pwd), "{text}");
+        text
+    }
+
     /// A program under a colon path runs, from the colon-free path.
     #[test]
     fn runs_a_game_from_a_colon_free_path() {
-        let base = std::env::temp_dir().join(format!("sir-colon-{}", std::process::id()));
-        let game = base.join("usb-0:0-part1").join("steamapps").join("common").join("Game");
+        let base = tempfile::tempdir_in(crate::store::test_profile_root()).unwrap();
+        let game = base.path().join("usb-0:0-part1/steamapps/common/Game \u{6e38}\u{620f}");
         std::fs::create_dir_all(&game).unwrap();
         let script = game.join("run.sh");
-        std::fs::write(&script, "#!/bin/sh\nprintf '%s|%s|%s' \"$(pwd)\" \"$0\" \"$GAME_DIR\"\n").unwrap();
+        std::fs::write(&script, "#!/bin/sh\nprintf '%s|%s|%s' \"$(pwd -P)\" \"$0\" \"$GAME_DIR\"\n").unwrap();
         std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        let mut cmd = Command::new(&script);
-        cmd.current_dir(&game).env("GAME_DIR", &game);
-        let mut out = redirect(cmd, &game);
-        let text = String::from_utf8(out.output().unwrap().stdout).unwrap();
-        let alias = alias_for(&base.join("usb-0:0-part1")).unwrap();
-        let _ = std::fs::remove_dir_all(&base);
-        let expected = alias.join("steamapps/common/Game");
-        assert_eq!(text, format!("{0}|{0}/run.sh|{0}", expected.display()), "{text}");
+        let text = exercise_fixture(&game, || {
+            let mut cmd = Command::new(&script);
+            cmd.current_dir(&game).env("GAME_DIR", &game);
+            cmd
+        }, |path, pwd| format!("{}|{1}/run.sh|{1}", pwd.display(), path.display()));
         assert!(!text.contains(':'));
     }
 
-    /// With a launch-options wrapper (`env %command%`) the mount still
+    /// With a launch-options wrapper (such as env) the mount still
     /// applies: it's added after the wrapper.
     #[test]
     fn works_with_a_launch_options_wrapper() {
-        let base = std::env::temp_dir().join(format!("sir-colon-w-{}", std::process::id()));
-        let game = base.join("drive-1:2").join("Game");
+        let base = tempfile::tempdir_in(crate::store::test_profile_root()).unwrap();
+        let game = base.path().join("drive-1:2/Game");
         std::fs::create_dir_all(&game).unwrap();
         let script = game.join("run.sh");
-        std::fs::write(&script, "#!/bin/sh\nprintf '%s|%s' \"$(pwd)\" \"$FLAG\"\n").unwrap();
+        std::fs::write(&script, "#!/bin/sh\nprintf '%s|%s' \"$(pwd -P)\" \"$FLAG\"\n").unwrap();
         std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let opts = super::super::UserOptions::parse("FLAG=on env %command%");
-        let mut cmd = Command::new(&script);
-        cmd.current_dir(&game);
-        let mut out = redirect(opts.wrap(cmd), &game);
-        let text = String::from_utf8(out.output().unwrap().stdout).unwrap();
-        let alias = alias_for(&base.join("drive-1:2")).unwrap();
-        let _ = std::fs::remove_dir_all(&base);
-        assert_eq!(text, format!("{}|on", alias.join("Game").display()), "{text}");
+        exercise_fixture(&game, || {
+            let mut cmd = Command::new(&script);
+            cmd.current_dir(&game);
+            opts.wrap(cmd)
+        }, |_, pwd| format!("{}|on", pwd.display()));
     }
 }
 
