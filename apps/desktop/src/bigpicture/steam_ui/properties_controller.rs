@@ -2,7 +2,7 @@
     use crate::bigpicture::settings::property_input::{
         PROPERTY_INPUT_STATUS_LEN, PropertyConnectionSample, PropertyInputPolicy,
     };
-    use super::controller::property_readback::property_family_readout_policy;
+    use super::controller::property_readback::property_family_state_reason;
     use super::controller::controller_calibration_paint::controller_deep_bridge::stacked_property_controller;
 
     let policy_access = has_manage_snapshot && id != 0 && !f.app.demo
@@ -339,7 +339,7 @@
     // Keep the ordinary settling/gesture logic above; the display column,
     // including Steam, uses one fresh observation from the passive producer.
     use crate::bigpicture::steam_ui::controller::property_readback::{
-        PropertyControllerStatus, property_controller_status_rows,
+        PropertyConnectionIndicator, PropertyControllerStatus, property_controller_status_rows,
     };
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -540,21 +540,50 @@
     // device findings. Keep the shared uncertainty explicit once, while a
     // partially known observation still names each individual unknown row.
     fn connection_readout(observation: Option<ConnectionCounts>)
-        -> (bool, [(String, bool); PROPERTY_INPUT_STATUS_LEN])
+        -> (bool, [PropertyConnectionIndicator; PROPERTY_INPUT_STATUS_LEN])
     {
         let counts = observation.unwrap_or([None; PROPERTY_INPUT_STATUS_LEN]);
-        let global_unknown = counts.iter().all(Option::is_none);
-        let rows = counts.map(|count| {
-            let text = match count {
-                Some(0) => t!("Disconnected").to_owned(),
-                Some(1) => t!("Connected").to_owned(),
-                Some(n) => format!("{} ({n})", t!("Connected")),
-                None if global_unknown => String::new(),
-                None => t!("Not verified").to_owned(),
-            };
-            (text, count.is_some_and(|n| n > 0))
-        });
-        (global_unknown, rows)
+        (counts.iter().all(Option::is_none), counts.map(PropertyConnectionIndicator::from_count))
+    }
+
+    fn paint_connection_mark(p: &egui::Painter, at: Pos2, radius: f32, state: PropertyConnectionIndicator) {
+        let ink = SpPalette::GREYNEUTRAL_12;
+        match state {
+            PropertyConnectionIndicator::Connected(_) => {
+                p.circle_filled(at, radius, Color32::from_rgb(55, 131, 211));
+            }
+            PropertyConnectionIndicator::Disconnected => {
+                p.circle_stroke(at, radius, Stroke::new((radius * 0.32).max(0.7), ink));
+            }
+            PropertyConnectionIndicator::Unknown => {
+                p.line_segment([at - vec2(radius, 0.0), at + vec2(radius, 0.0)],
+                    Stroke::new((radius * 0.32).max(0.7), ink));
+            }
+        }
+    }
+
+    // A long localized family or reason expands its measured row. Keep the
+    // gap and the dot reservation inside the first column even at 150%.
+    fn status_columns(width: f32, scale: f32) -> (f32, f32, [f32; 2]) {
+        let pad = (30.0 * scale).min(width * 0.14);
+        let policy = (178.0 * scale).min(width * 0.43);
+        let gap = (8.0 * scale).min(width * 0.04);
+        (pad, policy, [(policy - pad - gap).max(1.0), (width - policy - pad).max(1.0)])
+    }
+
+    fn status_galley(p: &egui::Painter, state: &str, reason: Option<&str>, scale: f32, width: f32)
+        -> Arc<egui::Galley>
+    {
+        let font = w::font(14.0 * scale);
+        let mut job = egui::text::LayoutJob::default();
+        job.append(state, 0.0, egui::TextFormat { font_id: font.clone(), color: SpPalette::FIELD_LABEL, ..Default::default() });
+        if let Some(reason) = reason {
+            job.append(" · ", 0.0, egui::TextFormat { font_id: font.clone(), color: SpPalette::GREYNEUTRAL_12, ..Default::default() });
+            job.append(reason, 0.0, egui::TextFormat { font_id: font, color: SpPalette::GREYNEUTRAL_12, ..Default::default() });
+        }
+        job.wrap.max_width = width.max(1.0);
+        job.wrap.break_anywhere = true;
+        p.layout_job(job)
     }
 
     #[cfg(test)]
@@ -565,18 +594,36 @@
         for observation in [None, Some([None; PROPERTY_INPUT_STATUS_LEN])] {
             let (global_unknown, rows) = connection_readout(observation);
             assert!(global_unknown);
-            assert!(rows.iter().all(|(text, connected)| text.is_empty() && !connected));
+            assert!(rows.iter().all(|state| *state == PropertyConnectionIndicator::Unknown));
         }
         let (global_unknown, rows) = connection_readout(Some([Some(0); PROPERTY_INPUT_STATUS_LEN]));
         assert!(!global_unknown);
-        assert!(rows.iter().all(|(text, connected)| text == t!("Disconnected") && !connected));
+        assert!(rows.iter().all(|state| *state == PropertyConnectionIndicator::Disconnected));
         let (global_unknown, rows) = connection_readout(Some([Some(0), Some(1), None, Some(2), None]));
         assert!(!global_unknown);
-        assert_eq!(rows[0], (t!("Disconnected").to_owned(), false));
-        assert_eq!(rows[1], (t!("Connected").to_owned(), true));
-        assert_eq!(rows[2], (t!("Not verified").to_owned(), false));
-        assert_eq!(rows[3], (format!("{} (2)", t!("Connected")), true));
-        assert_eq!(rows[4], (t!("Not verified").to_owned(), false));
+        assert_eq!(rows[0], PropertyConnectionIndicator::Disconnected);
+        assert_eq!(rows[1], PropertyConnectionIndicator::Connected(1));
+        assert_eq!(rows[2], PropertyConnectionIndicator::Unknown);
+        assert_eq!(rows[3], PropertyConnectionIndicator::Connected(2));
+        assert_eq!(rows[4], PropertyConnectionIndicator::Unknown);
+        assert_eq!(rows[0].label(), t!("Disconnected"));
+        assert_eq!(rows[1].label(), t!("Connected"));
+        assert_eq!(rows[2].label(), t!("Not verified"));
+        assert_eq!(rows[3].label(), format!("{} (2)", t!("Connected")));
+        for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+            for width in [210.0_f32, 420.0, 960.0] {
+                let (pad, policy, columns) = status_columns(width, scale);
+                assert!(pad > 0.0 && policy > pad);
+                assert!(pad + columns[0] < policy);
+                assert!(policy + columns[1] < width);
+                let family = status_galley(ui.painter(), "An unusually long translated controller family",
+                    None, scale, columns[0]);
+                let state = status_galley(ui.painter(), "Enabled",
+                    Some("A very long translated effective global policy reason"), scale, columns[1]);
+                assert!(!family.elided && !state.elided);
+                assert!(family.size().x <= columns[0] + 1.0 && state.size().x <= columns[1] + 1.0);
+            }
+        }
     }
     let (global_connection_unknown, connection_rows) = connection_readout(connection_counts);
 
@@ -600,23 +647,18 @@
     }
     y = heading.bottom();
     let rows = property_controller_status_rows();
-    let pad = (30.0 * s).min(matrix_w * 0.08);
+    let (pad, policy_offset, columns) = status_columns(matrix_w, s);
     let family_x = left + indent + pad;
-    let policy_x = left + indent + (178.0 * s).min(matrix_w * 0.38);
-    let connection_x = left + indent + (0.74 * matrix_w).min(matrix_w - pad);
-    let gap = (8.0 * s).min(matrix_w * 0.04);
-    let columns = [
-        (policy_x - family_x - gap).max(1.0),
-        (connection_x - policy_x - gap).max(1.0),
-        (left + indent + matrix_w - connection_x - gap).max(1.0),
-    ];
-    // All three real status columns wrap independently. Reserve the maximum
-    // measured line height per row before painting or positioning later fields.
+    let mark_x = left + indent + pad * 0.45;
+    let mark_radius = (3.5 * s).min(pad * 0.21);
+    let policy_x = left + indent + policy_offset;
+    // Family + actual policy reason only. Connection is an independent mark
+    // and an accessible passive description, not a competing text column.
     let measured: Vec<_> = rows.into_iter().zip(connection_rows)
-        .map(|(row, (connection, connected))| {
+        .map(|(row, connection)| {
             use client::ControllerFamily::*;
             use PropertyControllerStatus::*;
-            let (label, policy_label) = match row {
+            let (label, (state, reason)) = match row {
                 Mapped(family) => {
                     let label = match family {
                         Xbox => t!("Xbox"),
@@ -624,43 +666,71 @@
                         SwitchPro => t!("Switch Pro"),
                         Generic => t!("Generic"),
                     };
-                    (label, property_family_readout_policy(policy).family_label(family, globals))
+                    (label, property_family_state_reason(policy, family, globals))
                 }
-                SteamController => (t!("Steam Controller"), t!("Not verified").to_owned()),
+                SteamController => (t!("Steam Controller"), (t!("Not verified"), None)),
             };
             let p = ui.painter();
-            let galleys = [
-                p.layout(label.to_owned(), w::font(14.0 * s), SpPalette::GREYNEUTRAL_12, columns[0]),
-                p.layout(policy_label.to_string(), w::font(14.0 * s), SpPalette::FIELD_LABEL, columns[1]),
-                p.layout(connection, w::font(14.0 * s), SpPalette::GREYNEUTRAL_12, columns[2]),
-            ];
+            let mut family_job = egui::text::LayoutJob::simple(label.to_owned(), w::font(14.0 * s),
+                SpPalette::GREYNEUTRAL_12, columns[0]);
+            family_job.wrap.break_anywhere = true;
+            let galleys = [p.layout_job(family_job), status_galley(p, state, reason, s, columns[1])];
             let height = galleys.iter().map(|g| g.size().y).fold(0.0_f32, f32::max);
-            (galleys, (30.0 * s).max(height + 6.0 * s), connected)
+            let explanation = format!("{label}: {} · {}{}", connection.label(), state,
+                reason.map_or(String::new(), |reason| format!(" · {reason}")));
+            (galleys, (30.0 * s).max(height + 6.0 * s), connection, explanation)
         }).collect();
-    let panel_h = measured.iter().map(|(_, h, _)| *h).sum::<f32>() + 5.0 * s;
+    let panel_h = measured.iter().map(|(_, h, _, _)| *h).sum::<f32>() + 5.0 * s;
     let panel = Rect::from_min_size(pos2(left + indent, y), vec2(matrix_w, panel_h));
     let panel_clip = clip.intersect(panel);
     if panel_clip.is_positive() {
         let painter = ui.painter().with_clip_rect(panel_clip);
         painter.rect_filled(panel, primitives::corner_radius(2.0 * s), Color32::from_rgb(32, 35, 39));
         let mut row_top = panel.top() + 2.0 * s;
-        for (galleys, height, connected) in measured {
+        for (index, (galleys, height, connection, explanation)) in measured.into_iter().enumerate() {
             let cy = row_top + height * 0.5;
-            if connected {
-                painter.circle_filled(pos2(family_x - 12.0 * s, cy), 3.5 * s,
-                    Color32::from_rgb(55, 131, 211));
+            paint_connection_mark(&painter, pos2(mark_x, cy), mark_radius, connection);
+            let row = Rect::from_min_size(pos2(panel.left(), row_top), vec2(matrix_w, height));
+            let exposed = row.intersect(panel_clip).intersect(ui.clip_rect());
+            if exposed.is_positive() && ui.is_visible() && ui.is_enabled() {
+                let response = ui.interact(exposed, steam_input_id.with(("read-only-family-status", index)), egui::Sense::hover());
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, explanation.as_str()));
+                let _ = response.on_hover_text(explanation.as_str());
             }
-            for (g, (x, ink)) in galleys.into_iter().zip([
-                (family_x, SpPalette::GREYNEUTRAL_12),
-                (policy_x, SpPalette::FIELD_LABEL),
-                (connection_x, SpPalette::GREYNEUTRAL_12),
-            ]) {
-                painter.galley(pos2(x, cy - g.size().y * 0.5), g, ink);
+            for (g, x) in galleys.into_iter().zip([family_x, policy_x]) {
+                painter.galley(pos2(x, cy - g.size().y * 0.5), g, SpPalette::FIELD_LABEL);
             }
             row_top += height;
         }
     }
-    y = panel.bottom() + if odin_body { card_gap } else { 6.0 * s };
+    // One secondary, localized legend for all five rows. Measure each
+    // independent glyph+label in a third of this width; no focusable control.
+    let legend_top = panel.bottom() + 3.0 * s;
+    let legend_total = (420.0 * s).min(matrix_w);
+    let legend_width = legend_total / 3.0;
+    let legend_mark = (3.5 * s).min(legend_width * 0.08);
+    let legend_pad = (18.0 * s).min(legend_width * 0.20);
+    let legend: Vec<_> = [PropertyConnectionIndicator::Connected(1),
+        PropertyConnectionIndicator::Disconnected, PropertyConnectionIndicator::Unknown]
+        .into_iter().map(|state| {
+            let mut job = egui::text::LayoutJob::simple(state.label(), w::font(12.0 * s),
+                SpPalette::GREYNEUTRAL_12, (legend_width - legend_pad - 4.0 * s).max(1.0));
+            job.wrap.break_anywhere = true;
+            (state, ui.painter().layout_job(job))
+        }).collect();
+    let legend_h = legend.iter().map(|(_, g)| g.size().y).fold(0.0_f32, f32::max) + 4.0 * s;
+    let legend_rect = Rect::from_min_size(pos2(panel.left(), legend_top), vec2(legend_total, legend_h));
+    let legend_clip = legend_rect.intersect(clip).intersect(ui.clip_rect());
+    if legend_clip.is_positive() {
+        let painter = ui.painter().with_clip_rect(legend_clip);
+        for (i, (state, label)) in legend.into_iter().enumerate() {
+            let x = legend_rect.left() + i as f32 * legend_width;
+            let cy = legend_rect.center().y;
+            paint_connection_mark(&painter, pos2(x + legend_pad * 0.42, cy), legend_mark, state);
+            painter.galley(pos2(x + legend_pad, cy - label.size().y * 0.5), label, SpPalette::GREYNEUTRAL_12);
+        }
+    }
+    y = legend_rect.bottom() + if odin_body { card_gap } else { 6.0 * s };
 
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -708,20 +778,7 @@
             if editable { card_single_h } else { card_detail_h },
             t!("Virtual controller target"), None, target_value, native_reason, target_scope);
         y = bottom;
-        // The target ID, capabilities and failure text are not an action or a
-        // narrow dropdown value. Measure every wrapped row, even when scrolled
-        // off-screen, so the next control and content height follow the text.
-        let detail_pad = (12.0 * s).min(width * 0.08);
-        let detail_w = (width - 2.0 * detail_pad).max(1.0);
-        let detail_ink = SpPalette::GREYNEUTRAL_12;
-        let detail_galley = game_input::layout_target_property_detail(ui.painter(), target_detail, s, detail_w);
-        let detail_rect = Rect::from_min_size(pos2(left + detail_pad, y + 4.0 * s),
-            vec2(detail_w, detail_galley.size().y));
-        let detail_clip = clip.intersect(detail_rect);
-        if detail_clip.is_positive() {
-            ui.painter().with_clip_rect(detail_clip).galley(detail_rect.min, detail_galley, detail_ink);
-        }
-        y = detail_rect.bottom() + if odin_body { card_gap } else { 6.0 * s };
+        y += if odin_body { card_gap } else { 6.0 * s };
         if target_act && let Some(scope) = policy_scope.filter(|_| target_scope.is_some()) {
             let next = io.read.as_ref().map(|v| v.next_target());
             let _accepted = game_input::decide_property_policy(ui.ctx(), scope, io.read.as_ref(), next);
@@ -749,6 +806,20 @@
                 let _accepted = game_input::decide_property_policy(ui.ctx(), scope, io.read.as_ref(), next);
             }
         }
+        // Keep both actionable selectors adjacent; target/capability details
+        // are secondary, non-interactive and still fully readable below them.
+        let detail_pad = (12.0 * s).min(width * 0.08);
+        let detail_w = (width - 2.0 * detail_pad).max(1.0);
+        let detail_ink = SpPalette::GREYNEUTRAL_12;
+        let details = format!("{} · {}\n{target_detail}", t!("Virtual controller target"), t!("Details"));
+        let detail_galley = game_input::layout_target_property_detail(ui.painter(), details, s, detail_w);
+        let detail_rect = Rect::from_min_size(pos2(left + detail_pad, y + 4.0 * s),
+            vec2(detail_w, detail_galley.size().y));
+        let detail_clip = clip.intersect(detail_rect).intersect(ui.clip_rect());
+        if detail_clip.is_positive() {
+            ui.painter().with_clip_rect(detail_clip).galley(detail_rect.min, detail_galley, detail_ink);
+        }
+        y = detail_rect.bottom() + if odin_body { card_gap } else { 6.0 * s };
     }
 
     if !odin_body {
