@@ -1323,6 +1323,10 @@ fn property_language_compact_caption(
     property_language_readout(access, saved, installed, observed, catalog, available)
 }
 
+fn property_language_change_allowed(code: &str, state: game_language::ChoiceReadback) -> bool {
+    state.selectable() && (code.is_empty() || client::game_language::platform_key(code))
+}
+
 // Only actual choice tokens may enter either stage of the write review.
 // Informational and navigation indices are deliberately outside this vector.
 fn property_language_writable_choice<'a>(codes: &'a [String], options: &[(game_language::ChoiceReadback, Option<Id>)],
@@ -1330,8 +1334,7 @@ fn property_language_writable_choice<'a>(codes: &'a [String], options: &[(game_l
 {
     if choice == selected { return None; }
     let (code, (state, _)) = codes.get(choice).zip(options.get(choice))?;
-    (state.selectable() && (code.is_empty() || client::game_language::platform_key(code)))
-        .then_some((code.as_str(), *state))
+    property_language_change_allowed(code, *state).then_some((code.as_str(), *state))
 }
 
 #[test]
@@ -9870,9 +9873,11 @@ fn draw_properties_inner(
     );
     let language_has_change = language_access != PropertyLanguageAccess::Select || language_app.is_some_and(|app| {
         let (codes, selected) = property_language_tokens(app, &snap.language);
-        let options: Vec<_> = codes.iter().map(|code|
-            game_language::choice_readback(bp, f, id, code, installed_language.as_deref())).collect();
-        (0..codes.len()).any(|index| property_language_writable_choice(&codes, &options, index, selected).is_some())
+        // Stop at the first real change. Rendering the ordinary row must
+        // not plan every possible language depot on every frame.
+        codes.iter().enumerate().any(|(index, code)| index != selected &&
+            property_language_change_allowed(code,
+                game_language::choice_readback(bp, f, id, code, installed_language.as_deref()).0))
     });
     if !language_has_change { language_access = PropertyLanguageAccess::ReadOnly; }
     let language_block_reason = match language_access {
