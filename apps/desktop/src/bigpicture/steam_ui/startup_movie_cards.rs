@@ -93,9 +93,10 @@ pub(super) struct IntroLayout {
 impl IntroLayout {
     pub(super) fn new(p: &Painter, width: f32, u: f32, title: &str, help: &str,
         title_font: FontId, help_font: FontId) -> Self {
-        let inset = (8.0 * u).min(width * 0.05);
+        let u = if u.is_finite() && u > 0.0 { u } else { 1.0 };
+        let inset = (4.0 * u).min(width.max(0.0) * 0.05);
         let gap = 4.0 * u;
-        let room = (width - 2.0 * inset).max(1.0);
+        let room = (width - inset).max(1.0);
         let layout = |text: &str, font: FontId| {
             let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, Color32::PLACEHOLDER, room);
             job.wrap.break_anywhere = true;
@@ -109,7 +110,8 @@ impl IntroLayout {
 
     pub(super) fn paint(self, p: &Painter, row: Rect, title_ink: Color32, help_ink: Color32) {
         let p = p.with_clip_rect(row.intersect(p.clip_rect()));
-        let at = row.min + vec2(self.inset, self.inset);
+        if !p.clip_rect().is_positive() { return; }
+        let at = row.min + vec2(0.0, self.inset);
         let help_at = at + vec2(0.0, self.title.size().y + self.gap);
         p.galley(at, self.title, title_ink);
         p.galley(help_at, self.help, help_ink);
@@ -131,7 +133,7 @@ impl Geometry {
         // The golden 92 CSS px field contains a 100×62.5 art rectangle,
         // 12px edge inset and 30px leading check/text separation. Retain the
         // text lane first at narrow/high-scale layouts, not an overflowing card.
-        let scale = u.max(0.01);
+        let scale = if u.is_finite() { u.max(0.01) } else { 1.0 };
         let inset = (12.0 * scale).min(width * 0.06);
         let check = (30.0 * scale).min(width * 0.12);
         let thumb_width = (100.0 * scale).min(width * 0.28);
@@ -211,9 +213,11 @@ impl Layout {
         let text_at = pos2(row.left()+g.text_left,text_top);
         let text_p = p.with_clip_rect(Rect::from_min_size(
             pos2(text_at.x,row.top()), vec2(g.text_width,row.height())).intersect(p.clip_rect()));
-        let ink = if card.enabled() { Color32::from_rgb(220,222,223) }
+        let ink = if !card.enabled() { Color32::from_rgb(184,188,191) }
+            else if focused { Color32::WHITE }
+            else { Color32::from_rgb(220,222,223) };
+        let sub = if card.enabled() && focused { Color32::from_rgb(220,222,223) }
             else { Color32::from_rgb(184,188,191) };
-        let sub = if focused { ink } else { Color32::from_rgb(184,188,191) };
         text_p.galley(text_at,self.title.clone(),ink);
         text_p.galley(text_at+vec2(0.0,self.title.size().y+4.0*g.scale),self.note,sub);
         if checked && card.enabled() {
@@ -503,6 +507,105 @@ mod tests {
                 assert!(r.contains_rect(a));
                 assert!(g.text_left+g.text_width <= a.left()-g.inset+0.01);
                 assert!(g.text_width>0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn m29l_intro_and_movie_cards_stay_compact_and_non_overlapping_across_scales_and_states() {
+        let ctx = egui::Context::default();
+        let title = "Startup Movie";
+        let ready_help = "Choose a custom movie to play when Steam starts.";
+        let loading_help = format!("{ready_help}\n{}", t!("Loading…"));
+        let long_name = "中英 mixed 🎞 Synthetic Long Startup Movie Name ".repeat(6);
+        let inventory = [
+            model::ProfileItemChoice {
+                id: 7,
+                app_id: 42,
+                name: long_name.clone(),
+                image: "items/42/poster.png".into(),
+                ..Default::default()
+            },
+            model::ProfileItemChoice {
+                id: 8,
+                app_id: 42,
+                name: "Unavailable Synthetic".into(),
+                image: "items/42/unavail.png".into(),
+                ..Default::default()
+            },
+        ];
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1200.0));
+        for scale in [1.0f32, 1.25, 1.42, 1.5] {
+            for width in [220.0f32, 520.0, 1007.0] {
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        let painter = ui.painter().with_clip_rect(screen);
+                        let tf = FontId::proportional(16.0 * scale);
+                        let hf = FontId::proportional(12.0 * scale);
+                        let ready = IntroLayout::new(&painter, width, scale, title, ready_help, tf.clone(), hf.clone());
+                        let loading = IntroLayout::new(&painter, width, scale, title, &loading_help, tf.clone(), hf.clone());
+                        assert!(ready.height.is_finite() && ready.height > 0.0);
+                        assert!(ready.height < loading.height);
+                        assert!(ready.help.size().x <= width);
+                        assert!(loading.help.size().x <= width);
+                        let origin = pos2(308.5, 102.0);
+                        let ready_rect = Rect::from_min_size(origin, vec2(width, ready.height));
+                        ready.paint(&painter, ready_rect, Color32::WHITE, Color32::GRAY);
+
+                        // Non-finite scales fall back cleanly without NaN/Inf bounds.
+                        for bad in [f32::NAN, f32::INFINITY, -1.0] {
+                            let safe_intro = IntroLayout::new(&painter, width, bad, title, ready_help, tf.clone(), hf.clone());
+                            assert!(safe_intro.height.is_finite() && safe_intro.height > 0.0);
+                            let safe_geo = Geometry::new(width, bad);
+                            assert!(safe_geo.height(32.0).is_finite() && safe_geo.text_width > 0.0);
+                        }
+
+                        // Multi-card layout across Default, Owned (focused+checked), and Unavailable.
+                        let cards = [
+                            (MovieCard::Default, "Startup", true, false),
+                            (MovieCard::Owned(7), long_name.as_str(), true, true),
+                            (MovieCard::Unavailable(8), "Unavailable Synthetic", true, true),
+                        ];
+                        let mut y = ready_rect.bottom() + 8.0;
+                        for (card, label, checked, focused) in cards {
+                            let layout = Layout::new(&painter, width, scale, label, card.note(), tf.clone(), hf.clone());
+                            let row = Rect::from_min_size(pos2(origin.x, y), vec2(width, layout.height));
+                            let art = layout.geo.art(row);
+                            assert!(row.contains_rect(art));
+                            assert!(layout.geo.text_left + layout.geo.text_width <= art.left() - row.left() - layout.geo.inset + 0.01);
+                            layout.paint(ui, &painter, row, card, checked, focused, Some(&inventory));
+                            y = row.bottom() + 6.0;
+                        }
+                    },
+                );
+                out.textures_delta.clear();
+
+                // Ready intro aligns flush-left with the column origin.
+                let intro_title = out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == title => Some(text),
+                    _ => None,
+                }).expect("intro title painted");
+                assert!((intro_title.pos.x - 308.5).abs() < 0.01);
+
+                // Only Default and Owned(7) paint checkmarks; Unavailable(8) never does.
+                let checks = out.shapes.iter().filter(|s| matches!(
+                    &s.shape,
+                    egui::Shape::Text(text) if text.galley.job.text == icons::CHECK
+                )).count();
+                assert_eq!(checks, 2);
+
+                // Focused Owned(7) lifts title ink to crisp white.
+                let owned_title = out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == long_name => Some(text),
+                    _ => None,
+                }).expect("owned title painted");
+                let color = owned_title.override_text_color.unwrap_or_else(|| {
+                    let c = owned_title.galley.job.sections[0].format.color;
+                    if c == Color32::PLACEHOLDER { owned_title.fallback_color } else { c }
+                });
+                assert_eq!(color, Color32::WHITE);
             }
         }
     }
