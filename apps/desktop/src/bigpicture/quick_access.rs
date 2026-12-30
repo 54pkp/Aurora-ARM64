@@ -386,20 +386,34 @@ pub(super) mod steam_offline_switch {
             // may still be ambiguous within this exact source lifetime.
         }
 
+        fn expire_online_observation(&mut self, still_owned: bool) {
+            // A timely Online observation can retire the waiting presentation,
+            // but it still cannot confirm an operation without its receipt.
+            self.unconfirmed = self.pending.take()
+                .filter(|p| still_owned && !p.observed_online).map(|p| p.request);
+        }
+
         /// Every admitted link-kind change invalidates the old visible
         /// confirmation and refusal, even if the next event restores the same
-        /// paint snapshot before a frame is drawn. Keep only the actual
-        /// in-flight GoOnline receipt across recovery/new transport; reaching
-        /// Online is evidence against a stale refusal, not an operation ACK.
+        /// paint snapshot before a frame is drawn. A newly expired operation
+        /// on this edge is not an old presentation and is not an ACK.
         fn admitted_link(&mut self, live: Option<&Login>, before: client::Link,
             next: client::Link, now: Instant) -> Option<u64>
         {
-            let accepted_offline = self.offline_link(live, before, next, now);
-            if std::mem::discriminant(&before) != std::mem::discriminant(&next) {
+            let changed = std::mem::discriminant(&before) != std::mem::discriminant(&next);
+            if changed {
                 self.retire_link_presentation();
+            }
+            let accepted_offline = self.offline_link(live, before, next, now);
+            if changed {
                 if let Some(p) = self.pending.as_mut().filter(|p| !p.request.offline) {
                     if next == client::Link::Online {
-                        p.observed_online = true;
+                        if now >= p.deadline {
+                            let still_owned = live.is_some_and(|l| p.request.still_owned(l));
+                            self.expire_online_observation(still_owned);
+                        } else {
+                            p.observed_online = true;
+                        }
                     } else if before == client::Link::Online && p.observed_online {
                         // A later loss retires the old attempt's presentation;
                         // a delayed success/refusal cannot settle a fresh loss.
@@ -434,6 +448,13 @@ pub(super) mod steam_offline_switch {
                 if now >= p.deadline {
                     self.miss_offline_observation();
                 }
+                return None;
+            }
+
+            // First seeing the target on reopen cannot beat the deadline,
+            // even if the exact authentication receipt is already queued.
+            if actual == Some(false) && now >= p.deadline {
+                self.expire_online_observation(true);
                 return None;
             }
 
@@ -482,8 +503,7 @@ pub(super) mod steam_offline_switch {
             // This is a UI wait bound, not an actor result. A real terminal
             // refusal bypasses it above. No late result can confirm another click.
             if now >= p.deadline {
-                let expired = self.pending.take();
-                self.unconfirmed = expired.filter(|p| !p.observed_online).map(|p| p.request);
+                self.expire_online_observation(true);
             }
             None
         }
@@ -939,6 +959,52 @@ pub(super) mod steam_offline_switch {
                 assert_eq!(tx.unconfirmed.as_ref().map(|r| (r.id, r.offline)), Some((id, target == Link::Offline)));
                 assert_eq!(tx.observe(Some(&reopened.login), known(state.link), start + REQUEST_TIMEOUT + Duration::from_secs(1)), None);
                 assert_eq!(tx.unconfirmed.as_ref().map(|r| r.id), Some(id));
+            }
+        }
+
+        #[test]
+        fn m28ld_switch_rechecks_real_link_edge_and_exact_online_receipt_against_deadline() {
+            for (source, target, via_event) in [
+                (Link::Online, Link::Offline, true),
+                (Link::Offline, Link::Online, true),
+                (Link::Offline, Link::Online, false),
+            ] {
+                for offset_ms in [-1i64, 0, 1] {
+                    let mut state = state(7, source, 20);
+                    let mut tx = Transition::default();
+                    let start = Instant::now();
+                    let s = scope(&state, Surface::Account, 1, 1);
+                    let id = issue(&mut tx, &s, source, start);
+                    let deadline = start + REQUEST_TIMEOUT;
+                    let edge = if offset_ms < 0 {
+                        deadline - Duration::from_millis(1)
+                    } else {
+                        deadline + Duration::from_millis(offset_ms as u64)
+                    };
+                    if target == Link::Online {
+                        let pending = tx.pending.as_mut().unwrap();
+                        let ticket = pending.request.online_ticket();
+                        let (reply, rx) = tokio::sync::oneshot::channel();
+                        pending.reply = Some(rx);
+                        reply.send(GoOnlineReceipt { ticket, result: GoOnlineResult::Authenticated { transport: 21 } }).unwrap();
+                    }
+                    let event_receipt = if via_event {
+                        tx.admitted_link(Some(&s.login), source, target, edge)
+                    } else { None };
+                    state.apply(&Event::Link(target));
+                    if target == Link::Online {
+                        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+                        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 21 });
+                    }
+                    let reopened = scope_at_generation(&state, Surface::QuickAccess, 5, 5,
+                        if target == Link::Online { 2 } else { 1 });
+                    let paint_receipt = tx.observe(Some(&reopened.login), known(state.link), edge);
+                    assert_eq!(event_receipt, (offset_ms < 0 && target == Link::Offline).then_some(id));
+                    assert_eq!(paint_receipt, (offset_ms < 0 && target == Link::Online).then_some(id));
+                    assert!(tx.pending.is_none());
+                    assert_eq!(tx.unconfirmed.as_ref().map(|r| (r.id, r.offline)),
+                        (offset_ms >= 0).then_some((id, target == Link::Offline)));
+                }
             }
         }
 
@@ -17678,17 +17744,18 @@ impl QamChatPrivacy {
 struct QamNotificationReadScope {
     owner: SteamId,
     launch_epoch: u64,
+    refresh: u64,
 }
 
 impl QamNotificationReadScope {
     fn capture(state: &client::State) -> Self {
-        Self { owner: state.steam_id, launch_epoch: state.launch_epoch }
+        Self { owner: state.steam_id, launch_epoch: state.launch_epoch, refresh: state.notification_refresh }
     }
 
     fn current(self, state: &client::State) -> bool {
-        self.owner != 0 && self.launch_epoch != 0
+        self.owner != 0 && self.launch_epoch != 0 && self.refresh != 0
             && self.owner == state.steam_id && self.launch_epoch == state.launch_epoch
-            && state.notification_live()
+            && self.refresh == state.notification_refresh && state.notification_live()
     }
 }
 
@@ -18224,6 +18291,7 @@ fn m27u_notice_host_scope_requires_visible_original_id_and_complete_read_cohort(
     assert_eq!(qam_notice_effect(actor+1, &state, false, newest), None);
     assert_eq!(qam_notice_effect(actor, &state, false, A::MarkAllRead), Some(QamNoticeEffect::MarkAll));
     let old_scope = QamNotificationReadScope::capture(&state);
+    assert!(old_scope.current(&state));
     let Some(client::Command::MarkNotificationsRead { read, ids, .. }) = state.notification_read(Some(newest_id))
         else { panic!("synthetic visible unread should admit its exact ticket"); };
     assert_eq!(ids, vec![newest_id]);
@@ -18243,6 +18311,7 @@ fn m27u_notice_host_scope_requires_visible_original_id_and_complete_read_cohort(
     });
     state.apply(&client::Event::NotificationReadReceipt { request: read.clone(), confirmed: false });
     assert!(!old_scope.current(&state));
+    assert!(QamNotificationReadScope::capture(&state).current(&state));
     assert_eq!(qam_notice_effect(actor, &state, false, newest), None);
     assert_eq!(qam_notice_effect(actor, &state, false, A::MarkAllRead), None);
     assert!(matches!(state.notification_read_status(None), client::NotificationReadStatus::Unread | client::NotificationReadStatus::Failed));

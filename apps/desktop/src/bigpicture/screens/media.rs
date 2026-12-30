@@ -17735,12 +17735,22 @@ mod tests {
         let clip_stamp = FileStamp(1, 202, 8192, 1_700_000_200, 0, (1_700_000_200, 0));
         let t_shot = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_100);
         let t_clip = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_200);
+        // Shelf projection and rescan identity require witnessed roots, not path strings alone.
+        // No media files are needed: the entry names, stamps and duration stay synthetic.
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let shots_path = root.join("shots");
+        let recordings_path = root.join("recordings");
+        std::fs::create_dir(&shots_path).unwrap();
+        std::fs::create_dir(&recordings_path).unwrap();
+        let shots_dir = Arc::new(open_dir_no_symlinks(&shots_path).unwrap().unwrap());
+        let recordings_dir = Arc::new(open_dir_no_symlinks(&recordings_path).unwrap().unwrap());
         let mixed = Album {
-            dir: None,
-            path: PathBuf::from("/synthetic/shots"),
+            dir: Some(shots_dir),
+            path: shots_path,
             game_shots: Vec::new(),
-            recordings_dir: None,
-            recordings_path: Some(PathBuf::from("/synthetic/recordings")),
+            recordings_dir: Some(recordings_dir),
+            recordings_path: Some(recordings_path),
             names: vec![
                 std::ffi::OsString::from("clip_70_1700000200.mp4"),
                 std::ffi::OsString::from("shot_a.png"),

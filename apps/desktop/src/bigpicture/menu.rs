@@ -9441,16 +9441,20 @@ mod power_tests {
             }
             assert_eq!(frame(&mut menu, live, a), Some(MainMenuTarget::ResumeGame(440)));
 
-            assert_eq!(frame(&mut menu, live, &[(Press::B, false)]), None);
+            assert!(menu.input(&[(Press::B, false)], 2.0) == Outcome::None);
             assert_eq!(menu.view, View::Main);
-            assert_eq!(menu.focus.current, Some(running_game_item_id()));
+            assert_eq!(menu.focus.current, Some(running_game_item_id()), "Back input restores the provisional opener");
+            // The visible Back paint checks the live launch even though its
+            // selection is fenced. The same AppID need not be the same launch.
+            assert_eq!(frame(&mut menu, live, &[]), None, "Back paint cannot activate a row");
+            let root_focus = if live == scope { running_game_item_id() } else { main_menu_item_id("home") };
+            assert_eq!(menu.focus.current, Some(root_focus), "Back paint checks the opener's owner");
             assert_eq!(frame(&mut menu, live, a), None, "right pane evidence cannot arm left");
+            assert_eq!(menu.focus.current, Some(root_focus), "rejected A must not move focus");
 
             if live != scope {
-                // B restores a provisional opener ID, not the previous
-                // launch's authority. The active root must keep the new
-                // game reachable without selecting it on the stale edge.
-                assert_eq!(menu.focus.current, Some(main_menu_item_id("home")));
+                // The new game remains reachable via a fresh direction, not
+                // by transferring the previous launch's actionable opener.
                 assert_eq!(frame(&mut menu, live, &[]), None, "the rejected A must not replay");
                 assert_eq!(menu.focus.current, Some(main_menu_item_id("home")));
                 assert_eq!(frame(&mut menu, live, &[(Press::Move(Dir::Up), false)]), None);
