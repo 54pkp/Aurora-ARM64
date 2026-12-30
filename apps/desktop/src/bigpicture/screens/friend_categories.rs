@@ -215,6 +215,7 @@ mod tests{
     fn w52_friend_category_real_frames_retire_stale_a_and_touch_geometry(){
         use crate::bigpicture::focus::{Focus,Place};
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(960.0,720.0));
         let rect=Rect::from_min_size(egui::pos2(40.0,100.0),egui::vec2(320.0,70.0));
         let mut focus=Focus::default();
@@ -232,7 +233,7 @@ mod tests{
                 gate.finish(ui);
                 focus.end(&[id],Id::NULL);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         };
         step(first_scope,id,rect,false,vec![],false);
         step(first_scope,id,rect,true,vec![],true);
@@ -275,6 +276,7 @@ mod tests{
     fn m24j_category_popup_muted_frames_cannot_arm_a_reenabled_row() {
         use crate::bigpicture::focus::{Focus,Place};
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(960.0,720.0));
         let rect=Rect::from_min_size(egui::pos2(40.0,100.0),egui::vec2(320.0,70.0));
         let id=row_id((7,8,9,10),Partition::Category(258),17);
@@ -290,7 +292,7 @@ mod tests{
                 gate.finish(ui);
                 focus.end(&[id],Id::NULL);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 

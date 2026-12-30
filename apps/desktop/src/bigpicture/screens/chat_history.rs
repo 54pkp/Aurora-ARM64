@@ -2402,6 +2402,7 @@ mod tests {
     fn w52_chat_font_density_is_bounded_independent_and_reflows_the_same_reader() {
         use crate::app::ChatFontSize as Size;
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
             for scale in [1.0,1.25,1.5] {
                 let plain=ChatDensity::new(Size::Default,false,scale,true);
@@ -2451,7 +2452,7 @@ mod tests {
             let restored=relocated_scroll(changed.into_iter(),anchors,clip).unwrap();
             assert!((restored-(changed[2].top+3.0)).abs()<0.01);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -3049,6 +3050,7 @@ mod tests {
         let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(640.0, 240.0));
         let theme = ui::Theme::daylight();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.data_mut(|d| {
             d.insert_temp(
                 egui::Id::unique("aurora_active_skin"),
@@ -3077,11 +3079,12 @@ mod tests {
                     bp.focus.paint_ring(ui, &theme, 1.0, 4.0, screen);
                 },
             );
-            out.textures_delta.clear();
-            let ring_strokes = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0)).count();
-            assert_eq!(ring_strokes, 0, "SteamGameMode chat_history zoo control must suppress cyan ring");
-            let has_white_fill = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG));
-            assert!(has_white_fill, "SteamGameMode chat_history zoo control must use SpPalette::FOCUS_BG inversion");
+            textures.with_frame(&mut out, |_, output| {
+                let ring_strokes = output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0)).count();
+                assert_eq!(ring_strokes, 0, "SteamGameMode chat_history zoo control must suppress cyan ring");
+                let has_white_fill = output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG));
+                assert!(has_white_fill, "SteamGameMode chat_history zoo control must use SpPalette::FOCUS_BG inversion");
+            });
         }
     }
 
