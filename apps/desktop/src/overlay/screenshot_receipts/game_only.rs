@@ -118,6 +118,25 @@ fn fresh_frame(now_ns: u64, pts_ns: u64) -> bool {
     pts_ns != 0 && now_ns.checked_sub(pts_ns).is_some_and(|age| age <= 150_000_000)
 }
 
+// A frame returned by the bounded wait can be ready when the deadline is
+// reached. Its own PTS is still checked before any read, and a revoked surface
+// takes precedence over every wait result (including a producer error).
+fn game_only_wait_outcome(
+    result: io::Result<bool>,
+    live: bool,
+    deadline_reached: bool,
+) -> Result<bool, GameShotFailure> {
+    if !live {
+        return Err(GameShotFailure::FrameExpired);
+    }
+    match result {
+        Ok(true) => Ok(true),
+        Ok(false) if deadline_reached => Err(GameShotFailure::TimedOut),
+        Ok(false) => Ok(false),
+        Err(_) => Err(GameShotFailure::FrameUnavailable),
+    }
+}
+
 // Retain the actual one-shot surface lease, never another frame or FD clone.
 // The encoded PNG can be moved into bounded preparation; the same compositor
 // authority still owns each final storage predicate until the publisher returns.
@@ -161,12 +180,17 @@ pub(super) fn capture(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() { return Err(GameShotFailure::TimedOut.message()); }
-        let ready = snapshot.wait_frame(remaining.min(Duration::from_millis(20)))
-            .map_err(|err| GameShotFailure::FrameUnavailable.io_notice(err))?;
-        current()?;
-        if !snapshot.is_live() { return Err(GameShotFailure::FrameExpired.message()); }
-        if Instant::now() >= deadline { return Err(GameShotFailure::TimedOut.message()); }
-        if ready { break; }
+        let waited = snapshot.wait_frame(remaining.min(Duration::from_millis(20)));
+        // A failed wait cannot yield a frame; classify a revoked producer as
+        // expired even when the independent route permission also changed.
+        if waited.is_ok() {
+            current()?;
+        }
+        if game_only_wait_outcome(waited, snapshot.is_live(), Instant::now() >= deadline)
+            .map_err(GameShotFailure::message)?
+        {
+            break;
+        }
     }
 
     current()?;
@@ -216,6 +240,23 @@ pub(super) fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w53_game_only_ready_frame_at_deadline_and_revoked_wait_classification() {
+        use GameShotFailure::{FrameExpired, FrameUnavailable, TimedOut};
+        let failed = || Err(io::Error::other("synthetic private frame failure"));
+
+        assert_eq!(game_only_wait_outcome(Ok(true), true, true), Ok(true));
+        assert_eq!(game_only_wait_outcome(Ok(true), false, true), Err(FrameExpired));
+        assert_eq!(game_only_wait_outcome(Ok(false), false, true), Err(FrameExpired));
+        assert_eq!(game_only_wait_outcome(failed(), false, false), Err(FrameExpired));
+        assert_eq!(game_only_wait_outcome(failed(), false, true), Err(FrameExpired));
+        assert_eq!(game_only_wait_outcome(failed(), true, true), Err(FrameUnavailable));
+        assert_eq!(game_only_wait_outcome(Ok(false), true, true), Err(TimedOut));
+        assert_eq!(game_only_wait_outcome(Ok(false), true, false), Ok(false));
+        assert!(fresh_frame(1_150_000_000, 1_000_000_000));
+        assert!(!fresh_frame(1_150_000_001, 1_000_000_000));
+    }
+
     #[test]
     fn w50_game_only_failure_notices_use_fixed_localized_classes_and_discard_details() {
         let cases = [
