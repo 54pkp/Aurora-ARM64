@@ -5028,7 +5028,7 @@ mod tests {
                     SpCapsuleStyle::default(), 1.0, 0.0, CapsuleArtTreatment::Standard,
                     |_, _| panic!("cold/pending/ready never emits missing title")), card);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let layers = flatten_clipped_shapes(&out.shapes).into_iter().filter_map(|shape| {
                 let (id, alpha) = match shape {
                     egui::Shape::Rect(r) => (r.brush.as_ref()?.fill_texture_id, r.fill.a()),
@@ -5080,16 +5080,18 @@ mod tests {
         let px = vec2(128.0, 192.0);
         let art = ResidentArt { texture: SizedTexture::new(egui::TextureId::User(533), px),
             uri_hint: w::sized_url(uri, px, true) };
-        let _ = ctx.run_ui(egui::RawInput { time: Some(1.0), ..Default::default() }, |_| {
+        let mut output = ctx.run_ui(egui::RawInput { time: Some(1.0), ..Default::default() }, |_| {
             assert!(cache.lookup_live(&ctx, key).is_none());
             assert_eq!(cache.ready(&ctx, key, art.clone(), 1.0, false).opacity, 0.0);
             assert!(cache.retain_other_bucket(&ctx,key,&[uri],px*2.0).is_none(),
                 "the current URL alone cannot turn invisible incoming art into resident fallback");
         });
-        let _ = ctx.run_ui(egui::RawInput { time: Some(1.2), ..Default::default() }, |_| {
+        crate::test_textures::finish_frame(&ctx, &mut output);
+        let mut output = ctx.run_ui(egui::RawInput { time: Some(1.2), ..Default::default() }, |_| {
             assert_eq!(cache.ready(&ctx,key,art.clone(),1.2,false).opacity,1.0);
             assert_eq!(cache.retain_other_bucket(&ctx,key,&[uri],px*2.0).unwrap().id,art.texture.id);
         });
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]

@@ -3034,16 +3034,18 @@ mod markup_tests {
             bytes
         }
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let cache = super::animation_cache(&ctx);
         let url = "bytes://avatar-worker-generation.gif";
         let key = (egui::ViewportId::ROOT, url.to_owned());
         ctx.include_bytes(url, gif([255, 0, 0, 255]));
         let start = std::time::Instant::now();
         let ticket = loop {
-            let _ = ctx.run_ui(Default::default(), |ui| {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
                 let rect = egui::Rect::from_min_size(ui.min_rect().min, egui::vec2(32.0, 32.0));
                 super::paint_cover_animated(ui, rect, url, egui::CornerRadius::ZERO, 24.0);
             });
+            textures.finish(&mut output);
             let state = cache.0.lock().unwrap();
             if let Some(entry) = state.entries.get(&key) {
                 break std::sync::Arc::downgrade(&entry.mailbox);
@@ -3052,26 +3054,34 @@ mod markup_tests {
             assert!(start.elapsed() < std::time::Duration::from_secs(3), "worker admission timed out");
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
-        let _ = ctx.run_ui(Default::default(), |_ui| {});
+        let mut output = ctx.run_ui(Default::default(), |_ui| {});
+        textures.finish(&mut output);
         assert!(cache.0.lock().unwrap().entries.is_empty(), "unmount retires in-flight generations");
         ctx.forget_image(url);
         ctx.include_bytes(url, gif([0, 0, 255, 255]));
         let start = std::time::Instant::now();
         loop {
-            let _ = ctx.run_ui(Default::default(), |ui| {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
                 let rect = egui::Rect::from_min_size(ui.min_rect().min, egui::vec2(32.0, 32.0));
                 super::paint_cover_animated(ui, rect, url, egui::CornerRadius::ZERO, 24.0);
             });
-            let state = cache.0.lock().unwrap();
-            if let Some(entry) = state.entries.get(&key) {
-                assert!(!std::sync::Weak::ptr_eq(&ticket, &std::sync::Arc::downgrade(&entry.mailbox)));
-                if let super::Apng::Decoded(images, _, true) = &entry.body {
-                    assert!(images.iter().all(|image| image.pixels[0] == egui::Color32::BLUE));
-                    assert!(!entry.frames.is_empty());
-                    break;
+            let ready = textures.with_frame(&mut output, |frame, _| {
+                let state = cache.0.lock().unwrap();
+                if let Some(entry) = state.entries.get(&key) {
+                    assert!(!std::sync::Weak::ptr_eq(&ticket, &std::sync::Arc::downgrade(&entry.mailbox)));
+                    if let super::Apng::Decoded(images, _, true) = &entry.body {
+                        assert!(images.iter().all(|image| image.pixels[0] == egui::Color32::BLUE));
+                        assert!(!entry.frames.is_empty());
+                        for resident in &entry.frames {
+                            let image = frame.image(resident.texture.id()).expect("fresh animation frame must be uploaded");
+                            assert_eq!(image.pixels, images[resident.index].pixels, "resident texture must match this generation");
+                        }
+                        return true;
+                    }
                 }
-            }
-            drop(state);
+                false
+            });
+            if ready { break; }
             assert!(start.elapsed() < std::time::Duration::from_secs(3), "fresh local worker did not publish");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }

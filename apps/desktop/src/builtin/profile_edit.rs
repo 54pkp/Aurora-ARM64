@@ -1984,7 +1984,7 @@ mod tests {
         // Collapsed grid visits only the first row, never the full 5,000-item catalog.
         let collapsed_draws = Cell::new(0usize);
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             item_grid(
                 ui,
                 &theme,
@@ -2000,11 +2000,12 @@ mod tests {
                 &|_ui, _r| {},
             );
         });
+        crate::test_textures::finish_frame(&ctx, &mut output);
         assert!(collapsed_draws.get() <= 10, "collapsed item_grid drew {} items", collapsed_draws.get());
 
         // Expanded grid virtualizes to visible + prefetch rows only.
         let expanded_draws = Cell::new(0usize);
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             item_grid(
                 ui,
                 &theme,
@@ -2020,6 +2021,7 @@ mod tests {
                 &|_ui, _r| {},
             );
         });
+        crate::test_textures::finish_frame(&ctx, &mut output);
         assert!(expanded_draws.get() > 0 && expanded_draws.get() < 200, "expanded item_grid drew {} of 5000 items", expanded_draws.get());
 
         // Delayed picker: leaving page (frame gap > 1) or account switch drops late reply; same scope confirms once.
