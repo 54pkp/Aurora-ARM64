@@ -1146,6 +1146,13 @@ fn overview_rear_grid_proof(
     proof
 }
 
+/// View identity includes the published set list and the expanded state.
+/// Keep focus IDs stable, while retiring a held press from an earlier projection.
+fn overview_quick_proof(ui: &Ui, model: &ControllerOverviewModel<'_>, quick: &ControllerQuickSummary) -> Id {
+    let sets: Vec<_> = quick.action_sets.iter().map(|pill| (pill.proof, pill.label.as_str())).collect();
+    overview_rear_grid_proof(ui,model,quick).with(("overview-quick",quick.extended_buttons_enabled,sets,quick.action_set_reason))
+}
+
 fn action_set_browse_needed(quick:&ControllerQuickSummary)->bool{
     !quick.action_sets.iter().any(|pill|pill.proof.is_some())
 }
@@ -1670,23 +1677,24 @@ fn draw_overview_quick(
     let p = ui.painter().with_clip_rect(clip);
     let bg = overview_paint::QUICK_CARD_SURFACE;
     let field = egui::Color32::from_rgb(66, 69, 76);
-    let right = left + width;
+    let projection = overview_quick_proof(ui, model, quick);
     for (index, (pill, cell)) in quick.action_sets.iter().zip(&sets.cells).enumerate() {
         let r = cell.translate(vec2(0.0, y));
         let selected = pill.proof.is_some() && quick.active_action_set == Some(index);
         let fill = if selected { egui::Color32::from_rgb(50,55,61) } else { egui::Color32::TRANSPARENT };
         let id = pill.proof.map(|proof|overview_action_set_id(model.app_id,Some(proof)))
             .unwrap_or_else(||Id::new(("bp-read-only-action-set",model.app_id,index)));
-        if quick_control(ui, focus, clip, id, r, &pill.label, Some(&pill.label), fill, true,
-            pill.proof.is_some() && model.can_edit && r.width() >= paint::MIN_HIT_TARGET_PX, s) {
+        if quick_control_guarded(ui, focus, clip, id, r, &pill.label, Some(&pill.label), fill, true,
+            pill.proof.is_some() && model.can_edit && r.width() >= paint::MIN_HIT_TARGET_PX, s,
+            Some(projection)) {
             if let Some(proof)=pill.proof {intent.get_or_insert(Action::SelectActionSet(Some(proof)));}
         }
     }
     if action_set_browse_needed(quick) && let Some(cell)=sets.cells.get(quick.action_sets.len()) {
         let r=cell.translate(vec2(0.0,y));
-        if quick_control(ui,focus,clip,overview_action_set_id(model.app_id,None),r,
+        if quick_control_guarded(ui,focus,clip,overview_action_set_id(model.app_id,None),r,
             t!("Browse Action Sets"),None,egui::Color32::from_rgb(50,55,61),true,
-            model.can_edit && r.width()>=paint::MIN_HIT_TARGET_PX,s) {
+            model.can_edit && r.width()>=paint::MIN_HIT_TARGET_PX,s,Some(projection)) {
             intent.get_or_insert(Action::SelectActionSet(None));
         }
     }
@@ -1715,6 +1723,12 @@ fn draw_overview_quick(
     // optimistic click. Only the surface differs from flat properties rows.
     let actionable=model.can_edit&&ui.is_enabled()&&quick.rear_origin!=RearBindingOrigin::ReadUnavailable;
     let display_enabled=quick.extended_buttons_enabled && quick.rear_origin!=RearBindingOrigin::ReadUnavailable;
+    let toggle_stable=rear_sub_witness(ui,toggle_id,toggle,clip,projection,actionable,false);
+    // Retain immediate directional confirmation, but never reinterpret a
+    // release of a contact held over another controller/bank/expanded state.
+    let positional_release=ui.input(|i|i.raw.events.iter().any(|e|matches!(e,
+        egui::Event::PointerButton{button:egui::PointerButton::Primary,pressed:false,..}
+        |egui::Event::Touch{phase:egui::TouchPhase::End,..})));
     let (focused,glow,activated,thumb,rail)=if actionable{
         let hit_rect=Rect::from_center_size(toggle.center(),vec2(
             toggle.width().max(paint::MIN_HIT_TARGET_PX),toggle.height().max(paint::MIN_HIT_TARGET_PX)));
@@ -1740,13 +1754,13 @@ fn draw_overview_quick(
     overview_paint::paint_extended_card(&p,&toggle_layout,&label,display_enabled,
         actionable,focused,glow,high_contrast,thumb,rail,s);
     if actionable && visible.contains_rect(toggle) && ui.clip_rect().contains_rect(toggle)
-        && activated && !focus.moved {
+        && activated && !focus.moved && (!positional_release || toggle_stable) {
         intent.get_or_insert(Action::ToggleExtendedButtons(quick.extended_buttons_enabled));
     }
     y += toggle.height()+gap;
 
     if rear_grid_visible(quick) {
-        let rear_proof = overview_rear_grid_proof(ui, model, quick);
+        let rear_proof = projection;
         let card_w = (width - gap * (cols - 1) as f32) / cols as f32;
         let (rear_card_h,key_h,rear_h,inline_gear)=measured_rear_grid(&p,card_w,card_h,gap,s,&quick.rear_bindings);
         let (inset,tag_size,key_l,key_r,show_tag)=rear_binding_span(card_w,s,inline_gear);
@@ -1802,7 +1816,7 @@ fn draw_overview_quick(
             paint::line(&p,badge.center(),Align2::CENTER_CENTER,"R5",w::font_bold(13.0*s),SpPalette::FOCUS_INK,badge.width());
         }
         let prefixed=sub.badge.is_none().then(||format!("R5 · {label}"));
-        let proof=quick.r5_sub_proof.unwrap_or(Id::NULL);
+        let proof=projection.with((quick.r5_sub_proof,quick.r5_subcommand.as_deref()));
         let enabled=model.can_edit&&quick.r5_sub_proof.is_some()&&quick.r5_subcommand.is_some();
         if quick_control_guarded(ui,focus,clip,overview_r5_subcommand_id(model.app_id),sub.sub,
             prefixed.as_deref().unwrap_or(label),Some(label),field,false,
@@ -1816,24 +1830,26 @@ fn draw_overview_quick(
         }
         y += sub.height + gap;
     }
-    let gyro_row = Rect::from_min_size(pos2(left, y), vec2(width, card_h));
+    let gyro=overview_paint::overview_gyro_layout(&p,left,y,width,s,card_h,t!("Gyro behavior"),quick.gyro_mode);
+    let gyro_row=gyro.card;
     p.rect_filled(gyro_row, paint::radius(2.0 * s), bg);
     let painted_gyro=gyro_row.intersect(clip).intersect(ui.clip_rect()).intersect(p.clip_rect());
     if ui.is_visible() && ui.opacity()>0.0 && painted_gyro.is_positive() {
         crate::shell::protect_visible_controller_row(ui.ctx(),painted_gyro);
     }
-    let choice_w = (250.0 * s).min(width * 0.52);
-    let choice = Rect::from_center_size(
-        pos2(right - 12.0 * s - choice_w / 2.0, gyro_row.center().y),
-        vec2(choice_w, (40.0 * s).max(paint::MIN_HIT_TARGET_PX)),
-    );
+    let choice=gyro.choice;
     let gyro_available = model.can_edit && quick.gyro_proof.is_some()
         && choice.width() >= paint::MIN_HIT_TARGET_PX;
-    paint::line(&p, pos2(left + 12.0 * s, gyro_row.center().y), Align2::LEFT_CENTER,
-        t!("Gyro behavior"), w::font(16.0 * s), SpPalette::HIGH_EMPHASIS,
-        (choice.left() - left - 24.0 * s).max(1.0));
-    if quick_control_guarded(ui,focus,clip,overview_gyro_id(model.app_id),choice,quick.gyro_mode,
-        Some(t!("Gyro behavior")),field,false,gyro_available,s,Some(quick.gyro_proof.unwrap_or(Id::NULL))) {
+    overview_paint::paint_controller_label(&p,gyro.label,t!("Gyro behavior"),w::font(16.0*s),
+        SpPalette::HIGH_EMPHASIS,Align2::LEFT_CENTER);
+    // The whole choice remains the hit target, but value and caret have distinct
+    // paint bounds. The card can expand without changing the proof or action.
+    let gyro_target=quick_control_guarded(ui,focus,clip,overview_gyro_id(model.app_id),choice,"",
+        Some(t!("Gyro behavior")),field,false,gyro_available,s,
+        Some(projection.with(quick.gyro_proof)));
+    overview_paint::paint_controller_label(&p,gyro.value,quick.gyro_mode,w::font(16.0*s),
+        if gyro_available {overview_paint::QUICK_CARD_INK}else{SpPalette::GREYNEUTRAL_11},Align2::LEFT_CENTER);
+    if gyro_target {
         if let Some(proof)=quick.gyro_proof.filter(|_|axis_review_input_live(ui)){
             let witnessed=GyroOverviewWitness{frame:ui.ctx().cumulative_frame_nr(),choice,proof};
             let key=gyro_overview_witness_id(ui,model.app_id);
@@ -1841,12 +1857,14 @@ fn draw_overview_quick(
             intent.get_or_insert(Action::OpenOverviewGyro(proof));
         }
     }
-    let marker = pos2(choice.right() - 14.0 * s, choice.center().y);
-    p.add(egui::Shape::convex_polygon(
-        vec![marker + vec2(-6.0 * s,-3.0 * s), marker + vec2(6.0 * s,-3.0 * s),
-             marker + vec2(0.0,4.0 * s)], SpPalette::GREYNEUTRAL_11, egui::Stroke::NONE,
+    let marker=gyro.caret.center();
+    let half=(6.0*s).min(gyro.caret.width()/2.0);
+    let h=(4.0*s).min(gyro.caret.height()/2.0);
+    p.with_clip_rect(p.clip_rect().intersect(gyro.caret)).add(egui::Shape::convex_polygon(
+        vec![marker+vec2(-half,-h),marker+vec2(half,-h),marker+vec2(0.0,h)],
+        SpPalette::GREYNEUTRAL_11,egui::Stroke::NONE,
     ));
-    y += card_h + 16.0 * s;
+    y += gyro_row.height() + 16.0 * s;
     if let Some(proof) = quick.odin_test {
         let id = odin_test_id(model.app_id);
         let row = Rect::from_min_size(pos2(left, y), vec2(width, card_h));
@@ -1992,8 +2010,10 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode_with_device_gear(
             (4 / cols) as f32 * (rear_card_h + gap)
                 + r5_sub_geometry(&p,quick_left,0.0,card_w,card_h,gap,s,r5_sub_label(quick)).height + gap
         } else { 0.0 };
+        let gyro_h=overview_paint::overview_gyro_layout(&p,quick_left,0.0,quick_width,s,card_h,
+            t!("Gyro behavior"),quick.gyro_mode).card.height();
         sets.height + reason.as_ref().map_or(0.0, |reason| reason.extra_height)
-            + 12.0 * s + toggle_h + gap + rear_h + card_h + 16.0 * s
+            + 12.0 * s + toggle_h + gap + rear_h + gyro_h + 16.0 * s
             + if quick.odin_test.is_some() { card_h + gap } else { 0.0 }
             + quick.odin_overview.map_or(0.0,|motion|odin_overview_layout(&p,quick_width,s,card_h,motion).height)
             + quick.axes.map_or(0.0,|_|overview_paint::overview_axes_height(s)
@@ -2072,13 +2092,24 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode_with_device_gear(
         ControllerInputPreference::Unknown => t!("Unknown"),
     };
     {
+        let projection=model.quick.as_ref().map(|quick|overview_quick_proof(ui,model,quick));
+        let positional_release=ui.input(|i|i.raw.events.iter().any(|e|matches!(e,
+            egui::Event::PointerButton{button:egui::PointerButton::Primary,pressed:false,..}
+            |egui::Event::Touch{phase:egui::TouchPhase::End,..})));
         let mut quick_row = |key: &'static str, label: &str, value: &str, action| {
             let rect = Rect::from_min_size(pos2(left, y), vec2(section_w, quick_h));
             let hit = primitives::sp_row_action(
                 ui, focus, quick_id(id, key), rect, clip,
                 label, None, Some(value), false, s,
             );
-            if ui.is_enabled() && rect.intersect(clip).is_positive() && hit.activated && intent.is_none() {
+            // A rear-grid expansion or newly wrapped bank name moves the row.
+            // A release must not activate a different row or its new geometry.
+            let target=Rect::from_center_size(rect.center(),vec2(
+                rect.width().max(paint::MIN_HIT_TARGET_PX),rect.height().max(paint::MIN_HIT_TARGET_PX)));
+            let stable=rear_sub_witness(ui,quick_id(id,key),target,clip,
+                Id::new((projection,key,value)),ui.is_enabled(),false);
+            if ui.is_enabled() && rect.intersect(clip).is_positive() && hit.activated && intent.is_none()
+                && (!positional_release || stable) {
                 intent = Some(action);
             }
             y += step;
@@ -3024,6 +3055,88 @@ mod tests {
                 assert!(ui.ctx().read_response(overview_gyro_id(42)).is_none());
             });
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_overview_bank_and_toggle_retire_replaced_projection_touch() {
+        use ControllerOverviewAction as Action;
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,2400.0));
+        for scale in [1.42_f32,1.5] {
+            for toggle in [false,true] {
+                let before=DetectionSnapshot { backend:"fixture",controllers:vec![pad(ControllerFamily::Xbox,"same-name")],note:None };
+                let mut replacement=before.controllers[0].clone();
+                replacement.id="replacement-fixture-id".into();
+                let after=DetectionSnapshot {backend:"fixture",controllers:vec![replacement],note:None};
+                let sets=test_action_sets();
+                let proof=sets[1].proof.unwrap();
+                let mut model=ControllerOverviewModel {
+                    app_id:42,game_title:"Synthetic",steam_input_preference:ControllerInputPreference::Enabled,
+                    virtual_target_label:None,virtual_face_label:None,virtual_target_hint:None,device_preset_label:None,
+                    observed:Some(&before),layout_name:"Synthetic",can_edit:true,can_view:true,
+                    can_open_input:false,can_open_calibration:false,rumble_enabled:false,
+                    quick:Some(ControllerQuickSummary{
+                        extended_buttons_enabled:true,rear_origin:RearBindingOrigin::EndpointProven,
+                        rear_scope_proof:None,rear_bindings:["A","B","X","Y"].map(str::to_owned),
+                        r5_subcommand:None,r5_sub_proof:None,action_set_reason:None,
+                        gyro_mode:"Off",gyro_proof:None,odin_test:None,odin_overview:None,
+                        action_sets:sets,active_action_set:Some(0),saved_layout:None,axes:None,
+                    }),
+                };
+                let id=if toggle{overview_extended_buttons_id(42)}else{overview_action_set_id(42,Some(proof))};
+                let ctx=egui::Context::default();
+                let mut focus=Focus::default();
+                let mut target=None;
+                for (frame,edge) in [None,Some(true),Some(false),None,Some(true),Some(false)].into_iter().enumerate(){
+                    if frame==2 {model.observed=Some(&after);}
+                    let events=edge.map_or_else(Vec::new,|pressed|{
+                        let pos=target.unwrap();
+                        vec![Event::Touch{device_id:TouchDeviceId(7),id:TouchId(9),
+                            phase:if pressed{TouchPhase::Start}else{TouchPhase::End},pos,force:None},
+                            Event::PointerMoved(pos),
+                            Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE}]
+                    });
+                    let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),time:Some(1.0+frame as f64*0.1),
+                        focused:true,events,..Default::default()},|ui|{
+                        focus.begin(ui,None,false);
+                        let action=draw_controller_overview_mode(ui,&mut focus,view,0.0,scale,&model,None).1;
+                        assert_eq!(action,if frame==5 {Some(if toggle{Action::ToggleExtendedButtons(true)}
+                            else{Action::SelectActionSet(Some(proof))})}else{None});
+                    });
+                    out.textures_delta.clear();
+                    let point=ctx.read_response(id).expect("real control remains registered").rect.center();
+                    if let Some(old)=target {assert_eq!(old,point);}
+                    target=Some(point);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_gyro_overview_measured_choice_keeps_value_and_caret_separate() {
+        let title="Synthetic long localized gyro behavior label";
+        let value="A long synthetic distinct gyro mode name that wraps without hiding its suffix".repeat(3);
+        for s in [1.42_f32,1.5] {
+            for width in [780.0*s,320.0*s,125.0*s] {
+                let ctx=egui::Context::default();
+                let mut output=ctx.run_ui(egui::RawInput::default(),|ui|{
+                    let p=ui.painter();
+                    let l=overview_paint::overview_gyro_layout(p,0.0,0.0,width,s,64.0*s,title,&value);
+                    assert!(l.card.contains_rect(l.label));
+                    assert!(l.card.contains_rect(l.choice));
+                    assert!(l.choice.contains_rect(l.value));
+                    assert!(l.choice.contains_rect(l.caret));
+                    assert!(!l.label.intersect(l.choice).is_positive());
+                    assert!(!l.value.intersect(l.caret).is_positive());
+                    assert!(l.choice.width()>=paint::MIN_HIT_TARGET_PX);
+                    assert!(l.card.height()>64.0*s);
+                    let g=overview_paint::controller_label_galley(p,&value,w::font(16.0*s),
+                        egui::Color32::WHITE,l.value.width(),Align2::LEFT_CENTER);
+                    assert!(g.size().y<=l.value.height());
+                });
+                output.textures_delta.clear();
+            }
         }
     }
 
