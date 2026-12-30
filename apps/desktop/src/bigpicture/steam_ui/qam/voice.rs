@@ -272,6 +272,46 @@ fn call_name(state: &State, target: CallTarget) -> Option<String> {
     }
 }
 
+fn party_readout_row(rows: &mut DrawerRows<'_>, name: &str, activity: &str, sound_off: bool) {
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let painter = rows.ui.painter();
+    let width = rows.span.span().max(1.0);
+    let gap = 12.0 * rows.s;
+    let name_color = palette.text_primary;
+    let activity_color = if activity == t!("Talking") { palette.accent_blue }
+        else { palette.text_secondary };
+    let font = ui::widgets::font_medium(16.0 * rows.s);
+    let status = if sound_off { format!("{activity} · {}", t!("Sound off")) }
+        else { activity.to_owned() };
+    let status_line = painter.layout_no_wrap(status.clone(), font.clone(), activity_color);
+    let status_width = status_line.size().x;
+    let side = status_width + gap + 96.0 * rows.s <= width;
+
+    let layout = |label: &str, color, wrap_width, max_rows| {
+        let mut job = egui::text::LayoutJob::simple(label.to_owned(), font.clone(), color, wrap_width);
+        job.wrap.max_rows = max_rows;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        painter.layout_job(job)
+    };
+    let name_width = if side { (width - gap - status_width).max(1.0) } else { width };
+    let name = layout(name, name_color, name_width, 2);
+    let status = if side { status_line } else { layout(&status, activity_color, width, 2) };
+    let (height, status_x, status_y) = if side {
+        (name.size().y.max(status.size().y), (width - status_width).max(0.0), 0.0)
+    } else {
+        (name.size().y + 2.0 * rows.s + status.size().y, 0.0, name.size().y + 2.0 * rows.s)
+    };
+    let rect = rows.next_rect((height / rows.s + 6.0).max(26.0));
+    let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(rect);
+    if !clip.is_positive() || !rows.ui.is_rect_visible(clip) { return; }
+    let p = rows.ui.painter().with_clip_rect(clip);
+    let at = rect.left_top() + egui::vec2(0.0, 3.0 * rows.s);
+    p.galley(at - name.rect.min.to_vec2(), name, name_color);
+    // Private display names are never registered as QA labels or as action IDs.
+    p.galley(at + egui::vec2(status_x, status_y) - status.rect.min.to_vec2(), status, activity_color);
+}
+
 pub(super) fn paint(
     rows: &mut DrawerRows<'_>, gestures: &mut Gestures, owner: Id,
     view: &View, state: &State, mut live_room: impl FnMut(model::voice::VoiceSessionScope, u64, u64) -> bool, now: f64, presented: bool, can_act: bool, can_open_page: bool,
@@ -313,16 +353,11 @@ pub(super) fn paint(
                     action_row(rows, gestures, owner, action,
                         t!("People in voice chat"), "", true, presented, can_act)
                 } else { None };
-                if let Some(media) = media.as_ref() { qa_caption(rows, &media.playback_label()); }
-                if let Some((_, speaker)) = party_media {
-                    if let Some(speaker) = speaker {
-                        let rect = rows.next_rect(26.0);
-                        let p = rows.ui.painter().with_clip_rect(rows.clip.intersect(rect));
-                        let color = SteamSkinPalette::steam_deck_dark().accent_blue;
-                        let text = crate::bigpicture::paint::layout_line(&p, &speaker,
-                            ui::widgets::font_medium(16.0 * rows.s), color, rect.width());
-                        let at = egui::Align2::LEFT_CENTER.anchor_size(rect.left_center(), text.size()).min;
-                        p.galley(at - text.rect.min.to_vec2(), text, color); // private display name, no QA label
+                if let Some(media) = media.as_ref() {
+                    let output = party_media.map_or_else(|| media.playback_label(), |(output, _)| output);
+                    qa_caption(rows, &output);
+                    for person in media.party_roster(state, *scope) {
+                        party_readout_row(rows, &person.name, person.activity, person.sound_off);
                     }
                 }
                 open
@@ -580,6 +615,50 @@ mod tests {
     }
 
     #[test]
+    fn w52_m24j_party_readouts_are_stable_across_reorder_switch_and_same_room_rejoin() {
+        use crate::bigpicture::screens::current_call_media;
+        let (mut state, old) = party_fixture();
+        let first = state.voice.call.as_ref().unwrap().people[0].steam_id;
+        let second = model::account_to_steam_id(4);
+        state.personas.insert(second, model::Persona {
+            steam_id: second, name: "Synthetic muted member".into(), ..Default::default()
+        });
+        state.voice.call.as_mut().unwrap().people.push(model::voice::Participant {
+            steam_id: second, stream_revision: 18, talking: true, muted: true,
+            ..Default::default()
+        });
+        let projected = |s: &State, scope| {
+            current_call_media(s, scope, |_, _, _| true).map_or_else(Vec::new, |media|
+                media.party_roster(s, scope).into_iter()
+                    .map(|row| (row.name, row.activity)).collect::<Vec<_>>())
+        };
+        let expect = projected(&state, old);
+        assert_eq!(expect.len(), 2);
+        assert_eq!(expect[0].1, t!("Talking"));
+        assert_eq!(expect[1].1, t!("Muted"));
+        state.voice.call.as_mut().unwrap().people.reverse();
+        assert_eq!(projected(&state, old), expect, "wire roster order is not row identity");
+        state.voice_settings.output = Some("new-output".into());
+        let switched = projected(&state, old);
+        assert!(switched[0].0.contains("Synthetic member"));
+        assert_eq!(switched[0].1, t!("In voice chat"), "old route cannot light speaking");
+        assert_eq!(switched[1], expect[1], "microphone mute is independent");
+        state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+        assert!(projected(&state, old).is_empty());
+        let next = VoiceCallScope { generation: old.generation + 1, ..old };
+        state.voice_call_scope = Some(next);
+        state.voice.call.as_mut().unwrap().phase = CallPhase::InCall;
+        assert!(projected(&state, old).is_empty(), "same-room rejoin invalidates the old scope");
+        assert_ne!(projected(&state, next)[0].1, t!("Talking"));
+        state.voice_settings.readback.output_device.verified_route = Some((next, "new-output".into()));
+        assert_eq!(projected(&state, next), expect);
+        state.voice.call.as_mut().unwrap().people.push(model::voice::Participant {
+            steam_id: first, stream_revision: 999, ..Default::default()
+        });
+        assert_eq!(projected(&state, next), vec![expect[1].clone()], "ambiguous ID never chooses a stream");
+    }
+
+    #[test]
     fn w52_party_overlay_actual_paint_at_150_and_back_to_game_or_launcher() {
         use crate::bigpicture::{BigPicture, Page, PictureSurface, QamVoiceReturn,
             publish_qam_configure_generation, quick_access::{QuickAccess, Section, SteamRailTab}};
@@ -629,8 +708,15 @@ mod tests {
                     egui::Shape::Text(t) if t.galley.job.text.starts_with(t!("Talking")) => Some(t),
                     _ => None,
                 }).expect("verified live speaker highlight");
-                assert!(talk.galley.elided, "real long-name text must fit at 150%");
-                assert!(talk.galley.size().x <= 313.);
+                assert!(!talk.galley.elided, "activity is not squeezed by a long name");
+                let name = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.job.text.starts_with("Synthetic member") => Some(t),
+                    _ => None,
+                }).expect("verified live speaker name");
+                assert!(name.galley.elided && name.galley.size().x <= 313.);
+                assert!(!name.galley.rect.translate(name.pos.to_vec2())
+                    .intersects(talk.galley.rect.translate(talk.pos.to_vec2())),
+                    "status and name have distinct real galleys");
             }
             // A cached room and the same local stream are not a live room lease.
             // Keep the safety rows, but do not repaint either private identity
