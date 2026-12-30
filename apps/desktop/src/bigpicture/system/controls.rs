@@ -806,6 +806,7 @@ pub struct Controls {
     qam_mic_absent: bool,
     pub pending_mixer: bool,
     qam_mixer_receipt: Option<QamMixerReceipt>,
+    track_route_revision: u64,
     qam_output_receipt: Option<QamOutputReceipt>,
     qam_route_generation: u64,
     pub bt_audio_cards: Vec<BluetoothAudioCardInfo>,
@@ -1036,6 +1037,10 @@ impl Controls {
     ) -> Option<(&Target, &str, Option<u8>, Option<bool>)> {
         Some((self.qam_microphone_target()?, self.mic_source_id.as_deref()?,
             self.mic_volume_pct, self.mic_muted))
+    }
+
+    pub(in crate::bigpicture) fn track_route_revision(&self) -> u64 {
+        self.track_route_revision
     }
 
     pub(in crate::bigpicture) fn qam_mixer_receipt(&self) -> Option<&QamMixerReceipt> {
@@ -2898,6 +2903,8 @@ struct State {
     mixer_publish_floor: Option<Instant>,
     // Only track evidence, not master gain or the independent microphone.
     mixer_track_floor: Option<Instant>,
+    // UI-facing continuity witness, separate from mixer freshness and mic/master.
+    mixer_track_revision: u64,
     // Level-only reads may omit topology; keep the last complete target inventory.
     mixer_track_inventory: Option<Audio>,
     qam_track_receipt_sample: Option<Instant>,
@@ -4070,6 +4077,7 @@ impl State {
 
     fn retire_track_route(&mut self, at: Instant) {
         self.mixer_track_floor = Some(self.mixer_track_floor.map_or(at, |old| old.max(at)));
+        self.mixer_track_revision = self.mixer_track_revision.wrapping_add(1);
         for pending in [&self.queued, &self.active, &self.active_fast] {
             if let Some(lease) = &pending.track_route_lease {
                 lease.store(false, Ordering::Release);
@@ -4105,6 +4113,7 @@ impl State {
             if original.invocation_generation != self.qam_invocation_generation
                 || self.qam_mixer_receipt.as_ref().is_none_or(|current| {
                     current.request_id != original.request_id || current.endpoint != original.endpoint
+                        || (matches!(original.endpoint, QamMixerEndpoint::Track { .. }) && !current.is_pending())
                 })
             {
                 return;
@@ -4127,6 +4136,16 @@ impl State {
             } else {
                 false
             };
+            // A delayed track completion must not replace or clear a newer
+            // independently published graph, nor claim its earlier readback.
+            let newer_track_sample = matches!(original.endpoint, QamMixerEndpoint::Track { .. })
+                && self.mixer_at.is_some_and(|latest| latest > ticket.admitted
+                    && sampled_at.is_none_or(|at| at < latest));
+            if newer_track_sample {
+                receipt.outcome = QamMixerOutcome::RejectedStale;
+                self.qam_mixer_receipt = Some(receipt);
+                return;
+            }
             let same_request_read = mixer.is_some()
                 && sampled_at.is_some_and(|at| at >= ticket.admitted && at < ticket.deadline());
             if !same_request_read && matches!(receipt.outcome, QamMixerOutcome::Confirmed(_)) {
@@ -4141,6 +4160,9 @@ impl State {
                 // Unknown after a missing proof. A later, independent
                 // observation can reestablish the route, but never this receipt.
                 self.mixer_publish_floor = Some(now);
+                if matches!(original.endpoint, QamMixerEndpoint::Track { .. }) {
+                    self.mixer_track_revision = self.mixer_track_revision.wrapping_add(1);
+                }
                 self.report.mixer = None;
                 self.mixer_at = None;
                 return;
@@ -4152,6 +4174,16 @@ impl State {
             && self.mixer_publish_floor.is_none_or(|floor| at >= floor)
             && self.mixer_at.is_none_or(|prev| at >= prev)
         {
+            if self.report.mixer.as_ref().is_some_and(|prior|
+                prior.stream_backend == Some(StreamBackend::ObservedPulseSinkInput)
+                && audio_mixer::route_change::lost_proven_track(&prior.streams,
+                    if mixer.stream_backend == Some(StreamBackend::ObservedPulseSinkInput) {
+                        &mixer.streams
+                    } else { &[] })) {
+                // Keep the new sample. The generation retires old UI leases
+                // even when a later observation returns the same exact ID.
+                self.mixer_track_revision = self.mixer_track_revision.wrapping_add(1);
+            }
             // An observed gap or reused index permanently retires the exact
             // old receipt/ticket; a later equal-looking route is a new read.
             if self.qam_mixer_receipt.as_ref().is_some_and(|receipt| {
@@ -4585,6 +4617,7 @@ impl State {
             state.mic_endpoint = m.mic_target.clone();
             state.mic_volume_pct = m.mic_volume_pct;
         }
+        state.track_route_revision = self.mixer_track_revision;
         state.qam_mixer_receipt = self.qam_mixer_receipt.clone();
         if let Some(receipt) = &mut state.qam_mixer_receipt {
             if matches!(receipt.endpoint, QamMixerEndpoint::Track { .. })
@@ -7250,6 +7283,66 @@ mod w52_m24f_track_route_tests {
             state.complete_job(Job { read_audio: true, ..Default::default() },
                 Report { audio: Some(disappeared), ..Default::default() }, None);
             assert!(!state.track_sample_current(state.mixer_track_floor.unwrap()));
+        }
+    }
+
+    #[test]
+    fn m24p_late_track_completion_and_unpainted_round_trip_keep_current_sample() {
+        for change in [TrackChange::Volume(50), TrackChange::Mute { was: false, set: true }] {
+            let start = Instant::now();
+            let (mut state, scope, original) = state_with_mixer(start);
+            let endpoint = QamMixerEndpoint::Track {
+                id: "41".into(), original: original.streams[0].pulse_receipt.unwrap(),
+            };
+            let intent = Intent::mixer_probe_fixture(Publication {
+                owner: Some(scope), backend: original.stream_backend.unwrap(), streams: &original.streams,
+            }, change);
+            assert!(state.admit_qam_mixer(
+                MixerRequest::QamStreamVolume { intent, max_safe_volume_pct: 80 },
+                endpoint, change, (Some(25), Some(false)), start, start,
+            ).accepted_request_id().is_some());
+            let job = state.next_fast();
+            let ticket = job.qam_mixer_ticket.as_ref().unwrap();
+            let old_at = start + Duration::from_millis(1);
+            let new_at = start + Duration::from_millis(2);
+            let mut old_after = original.clone();
+            match change {
+                TrackChange::Volume(want) => old_after.streams[0].volume_pct = want,
+                TrackChange::Mute { set, .. } => {
+                    old_after.streams[0].muted = set;
+                    old_after.streams[0].pulse_receipt.as_mut().unwrap().observed_mute = Some(set);
+                }
+            }
+            let reply = ticket.report(old_at, true, Some(&old_after));
+            assert!(reply.confirmed_levels().is_some());
+            let before_revision = state.mixer_track_revision;
+            let mut newer = original.clone();
+            newer.streams[0].volume_pct = 37;
+            let read = Job { read_mixer: true, ..Default::default() };
+            state.complete_mixer(&read, None, Some(newer.clone()), Some(new_at), None);
+            assert_eq!(state.mixer_track_revision, before_revision, "a level read is not a route cutover");
+            state.complete_mixer(&job, Some(reply.clone()), Some(old_after.clone()), Some(old_at), None);
+            assert!(state.qam_mixer_receipt.as_ref().unwrap().is_rejected_stale());
+            assert_eq!(state.report.mixer.as_ref().unwrap().streams, newer.streams);
+            assert_eq!(state.mixer_at, Some(new_at));
+
+            // A -> removed/rebuilt -> A while the UI has not painted. Old
+            // tickets stay terminal, the generation records the lost route,
+            // and current levels come solely from the new independent sample.
+            let mut gone = newer.clone();
+            gone.streams.remove(0);
+            let gap_at = start + Duration::from_millis(3);
+            state.complete_mixer(&read, None, Some(gone), Some(gap_at), None);
+            assert_ne!(state.mixer_track_revision, before_revision);
+            let returned_at = start + Duration::from_millis(4);
+            state.complete_mixer(&read, None, Some(newer.clone()), Some(returned_at), None);
+            state.complete_mixer(&job, Some(reply), Some(old_after), Some(old_at), None);
+            let published = state.cached_at(returned_at);
+            assert_eq!(published.controls.app_streams, newer.streams);
+            assert_ne!(published.controls.track_route_revision(), before_revision);
+            assert!(published.controls.qam_mixer_receipt().unwrap().is_rejected_stale());
+            assert_eq!(published.volume_percent, Some(71));
+            assert_eq!(published.mic_volume_percent, Some(31));
         }
     }
 
