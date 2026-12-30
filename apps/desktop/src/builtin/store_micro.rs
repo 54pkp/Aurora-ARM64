@@ -8,7 +8,6 @@
 use super::{Load, Store};
 use egui::{Color32, CornerRadius, Rect, Ui, pos2};
 use model::AppId;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -147,15 +146,25 @@ impl Preferences {
 
 /// How long the pointer rests on a card before its clip starts (seconds).
 const DELAY: Duration = Duration::from_millis(450);
+/// Cooldown before retrying the same failing microtrailer source.
+const FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
+/// Maximum number of failing microtrailer sources retained per session.
+const FAILURE_CACHE_LIMIT: usize = 64;
+
+struct FailedClip {
+    id: AppId,
+    source: String,
+    retry_at: Instant,
+}
 
 #[derive(Default)]
 pub(super) struct Micro {
     /// The card under the pointer, and since when.
     hovered: Option<(AppId, egui::Id, egui::ViewportId, Instant)>,
     /// At most one active decoded clip at a time across the entire Store.
-    player: Option<(AppId, video::Player)>,
-    /// Clips that failed to decode or download this session (stay on static art).
-    failed: HashSet<AppId>,
+    player: Option<(AppId, String, video::Player)>,
+    /// Bounded, source-aware cooldowns for clips that failed to decode or download.
+    failed: Vec<FailedClip>,
     /// A card was hovered this frame (else the active clip is dropped).
     seen: bool,
 }
@@ -173,6 +182,32 @@ impl Micro {
             }
         };
         DELAY.saturating_sub(now.saturating_duration_since(since))
+    }
+
+    fn prune_expired_failures(&mut self, now: Instant) {
+        self.failed.retain(|entry| now < entry.retry_at);
+    }
+
+    fn is_failed(&mut self, id: AppId, source: &str, now: Instant) -> bool {
+        self.prune_expired_failures(now);
+        self.failed.iter().any(|entry| entry.id == id && entry.source == source)
+    }
+
+    fn record_failure(&mut self, id: AppId, source: impl Into<String>, now: Instant) {
+        let source = source.into();
+        self.prune_expired_failures(now);
+        let retry_at = now + FAILURE_COOLDOWN;
+        if let Some(pos) = self.failed.iter().position(|entry| entry.id == id && entry.source == source) {
+            self.failed.remove(pos);
+        } else if self.failed.len() >= FAILURE_CACHE_LIMIT {
+            if let Some(oldest) = self.failed.iter().enumerate()
+                .min_by_key(|(_, entry)| entry.retry_at)
+                .map(|(idx, _)| idx)
+            {
+                self.failed.remove(oldest);
+            }
+        }
+        self.failed.push(FailedClip { id, source, retry_at });
     }
 
     pub(super) fn stop(&mut self) {
@@ -291,7 +326,7 @@ impl Store {
     /// Draw a hovering microtrailer over `img` when the pointer rests on card `id`.
     pub(super) fn micro(&mut self, ui: &Ui, id: AppId, card: egui::Id, img: Rect, corner: CornerRadius, hovered: bool) {
         if !hovered || id == 0 || !ui.is_enabled() || !ui.is_visible() || !ui.is_rect_visible(img) || !video::supported()
-            || self.micro.failed.contains(&id) || self.micro_preferences.scope.is_none()
+            || self.micro_preferences.scope.is_none()
             || crate::bigpicture::is_reduced_motion_ctx(ui.ctx()) || !crate::bigpicture::handoff::focused(ui.ctx())
             || self.safe(id) != Some(true)
         {
@@ -319,16 +354,25 @@ impl Store {
                 return;
             };
             let Some(url) = info.trailers.iter().find_map(|t| t.micro_mp4.clone()) else { return };
+            if self.micro.is_failed(id, &url, now) {
+                return;
+            }
             let opts = video::Options { autoplay: true, muted: true, volume: 0.0, looping: true, width: 480 };
-            self.micro.player = Some((id, video::Player::new(&self.rt, ui.ctx(), video::Source::Mp4(url), opts)));
+            let player = video::Player::new(&self.rt, ui.ctx(), video::Source::Mp4(url.clone()), opts);
+            self.micro.player = Some((id, url, player));
         }
-        let Some((_, p)) = self.micro.player.as_mut() else { return };
-        p.poll(ui.ctx());
-        if p.status() == video::Status::Failed {
-            self.micro.failed.insert(id);
-            self.micro.player = None;
+        let failed = {
+            let Some((_, _, p)) = self.micro.player.as_mut() else { return };
+            p.poll(ui.ctx());
+            p.status() == video::Status::Failed
+        };
+        if failed {
+            if let Some((failed_id, failed_source, _)) = self.micro.player.take() {
+                self.micro.record_failure(failed_id, failed_source, now);
+            }
             return;
         }
+        let Some((_, _, p)) = self.micro.player.as_mut() else { return };
         if let Some((tex, size)) = p.texture() {
             // Cover the card art (crop sides or top/bottom cleanly to preserve aspect).
             let (want, have) = (img.width() / img.height().max(1.0), size.x / size.y.max(1.0));
@@ -633,6 +677,102 @@ mod preference_tests {
         assert!(pending(&mut prefs, next).send(flag(Some(true))).is_ok());
         assert!(prefs.poll(next));
         assert!(!prefs.allows(next));
+    }
+
+    #[test]
+    fn micro_failure_cache_bounded_and_source_aware() {
+        use client::{Event, Link};
+        let now = Instant::now();
+        let mut micro = Micro::default();
+        let card = egui::Id::new("featured");
+        let viewport = egui::ViewportId::ROOT;
+        let src_a = "https://cdn.example/42/a.mp4";
+        let src_b = "https://cdn.example/42/b.mp4";
+
+        // Continuous hover after a transient failure stays in cooldown without a retry storm.
+        assert_eq!(micro.dwell(42, card, viewport, now), DELAY);
+        let failed_at = now + DELAY;
+        assert_eq!(micro.dwell(42, card, viewport, failed_at), Duration::ZERO);
+        micro.record_failure(42, src_a, failed_at);
+        for offset in [Duration::ZERO, Duration::from_millis(16), FAILURE_COOLDOWN - Duration::from_millis(1)] {
+            let t = failed_at + offset;
+            assert_eq!(micro.dwell(42, card, viewport, t), Duration::ZERO);
+            assert!(micro.is_failed(42, src_a, t));
+        }
+
+        // Leaving and re-hovering during cooldown still respects the active cooldown.
+        micro.stop();
+        assert!(micro.is_failed(42, src_a, failed_at + Duration::from_secs(1)));
+
+        // Switching to a different trailer source for the same AppId recovers immediately.
+        assert!(!micro.is_failed(42, src_b, failed_at + Duration::from_secs(1)));
+        assert!(micro.is_failed(42, src_a, failed_at + Duration::from_secs(1)));
+
+        // Cooldown expiration recovers the original source and prunes the stale entry.
+        let recovered_at = failed_at + FAILURE_COOLDOWN;
+        assert!(!micro.is_failed(42, src_a, recovered_at));
+        assert!(micro.failed.is_empty());
+
+        // Exceeding FAILURE_CACHE_LIMIT stays bounded and evicts the oldest cooldowns first.
+        let overflow = 5usize;
+        let total = FAILURE_CACHE_LIMIT + overflow;
+        for i in 0..total {
+            let id = 1_000 + i as AppId;
+            let t = recovered_at + Duration::from_millis(i as u64);
+            micro.record_failure(id, format!("https://cdn.example/{id}.mp4"), t);
+            assert!(micro.failed.len() <= FAILURE_CACHE_LIMIT);
+        }
+        let check_at = recovered_at + Duration::from_millis(total as u64);
+        assert_eq!(micro.failed.len(), FAILURE_CACHE_LIMIT);
+        for i in 0..overflow {
+            let id = 1_000 + i as AppId;
+            assert!(!micro.is_failed(id, &format!("https://cdn.example/{id}.mp4"), check_at));
+        }
+        for i in overflow..total {
+            let id = 1_000 + i as AppId;
+            assert!(micro.is_failed(id, &format!("https://cdn.example/{id}.mp4"), check_at));
+        }
+
+        // Refreshing an existing failing source does not grow the cache or evict another entry.
+        let newest_id = 1_000 + (total - 1) as AppId;
+        let oldest_retained_id = 1_000 + overflow as AppId;
+        micro.record_failure(newest_id, format!("https://cdn.example/{newest_id}.mp4"), check_at);
+        assert_eq!(micro.failed.len(), FAILURE_CACHE_LIMIT);
+        assert!(micro.is_failed(oldest_retained_id, &format!("https://cdn.example/{oldest_retained_id}.mp4"), check_at));
+
+        // Account or connection scope changes clear the failure cache via Store::sync_micro_scope.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut store = Store::new(rt.handle().clone(), egui::Context::default());
+        let owner = 76561197960265735;
+        let other = owner + 1;
+        let mut state = client::State::default();
+        state.apply(&Event::ConnectingScoped { attempt: 1 });
+        state.apply(&logged_in(owner));
+        state.apply(&Event::LaunchEpoch { owner, epoch: 4 });
+        state.apply(&Event::Link(Link::Online));
+        store.sync_micro_scope(&state);
+        store.micro.record_failure(42, src_a, check_at);
+        assert!(store.micro.is_failed(42, src_a, check_at));
+
+        // New connection for the same account clears failures.
+        state.apply(&Event::ConnectingScoped { attempt: 2 });
+        state.apply(&logged_in(owner));
+        state.apply(&Event::LaunchEpoch { owner, epoch: 5 });
+        state.apply(&Event::Link(Link::Online));
+        store.sync_micro_scope(&state);
+        assert!(store.micro.failed.is_empty());
+        assert!(!store.micro.is_failed(42, src_a, check_at));
+
+        // Switching accounts also clears failures.
+        store.micro.record_failure(42, src_a, check_at);
+        assert!(store.micro.is_failed(42, src_a, check_at));
+        state.apply(&Event::ConnectingScoped { attempt: 3 });
+        state.apply(&logged_in(other));
+        state.apply(&Event::LaunchEpoch { owner: other, epoch: 6 });
+        state.apply(&Event::Link(Link::Online));
+        store.sync_micro_scope(&state);
+        assert!(store.micro.failed.is_empty());
+        assert!(!store.micro.is_failed(42, src_a, check_at));
     }
 
     #[test]
