@@ -5883,6 +5883,93 @@ fn w52_update_selector_long_localized_value_and_source_are_measured_not_elided()
     }
 }
 
+#[test]
+fn w53_background_download_question_survives_narrow_and_wide_readouts() {
+    // Long translated questions can wrap independently of the selected
+    // value and the optional provenance. The question is not a hit target.
+    for question in [
+        "Télécharger les autres mises à jour pendant que le jeu Les Chroniques du Royaume oublié est en cours d’exécution ?",
+        "Загружать другие обновления, пока запущена игра «Хроники большого забытого королевства»?",
+    ] {
+        for width in [280.0_f32, 760.0] {
+            for scale in [1.0_f32, 1.5] {
+                for (mode, locked) in [(0, false), (2, false), (0, true), (2, true)] {
+                    let ctx = egui::Context::default();
+                    ui::install_fonts(&ctx);
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(width + 40.0, 620.0));
+                    let row = PropertiesDropdownKind::BackgroundDownloads.origin(42);
+                    let (value, source) = property_background_update_label(mode, Some(false));
+                    let reason = t!("Busy");
+                    let blocked = locked.then_some(reason);
+                    let inherited_and_busy = source.filter(|_| locked).map(|s| format!("{s}\n{reason}"));
+                    let subtitle = inherited_and_busy.as_deref().or(source).or(blocked);
+                    let mut focus = Focus::default();
+                    focus.current = Some(row);
+                    let frame = |focus: &mut Focus, press, events| {
+                        let mut result = (false, 0.0);
+                        let out = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), events, ..Default::default()
+                        }, |ui| {
+                            focus.begin(ui, None, press);
+                            result = background_update_selector(
+                                ui, focus, row, screen, 20.0, 20.0, width, question,
+                                value, source, blocked, WideBody { top: 20.0, unit: scale },
+                            );
+                        });
+                        (out, result)
+                    };
+                    let (out, (activated, bottom)) = frame(&mut focus, false, vec![]);
+                    assert!(!activated);
+                    let text_rect = |expected| out.shapes.iter().find_map(|shape| {
+                        if let egui::Shape::Text(text) = &shape.shape && text.galley.job.text == expected {
+                            assert!(!text.galley.elided, "{expected}");
+                            let rect = Rect::from_min_size(text.pos, text.galley.size());
+                            assert!(shape.clip_rect.contains_rect(rect) && rect.bottom() <= bottom);
+                            Some(rect)
+                        } else {
+                            None
+                        }
+                    }).expect("complete background download readout");
+                    let question_rect = text_rect(question);
+                    let value_rect = text_rect(value);
+                    assert!(text_rect(t!("Background downloads")).bottom() <= question_rect.top() + 0.5);
+                    assert!(question_rect.bottom() < value_rect.top());
+                    if let Some(subtitle) = subtitle {
+                        assert!(value_rect.bottom() <= text_rect(subtitle).top() + 0.5);
+                    }
+                    let hit = ctx.read_response(row).map(|r| r.interact_rect);
+                    out.drop_without_applying_deltas();
+
+                    if locked {
+                        assert!(hit.is_none(), "locked readout registered a pointer action");
+                        focus.current = Some(row);
+                        assert!(!frame(&mut focus, true, vec![]).1.0, "locked row accepted a pad confirm");
+                        continue;
+                    }
+                    let well = hit.expect("enabled background selector");
+                    assert!(screen.contains_rect(well) && well.contains_rect(value_rect));
+                    assert!(question_rect.bottom() <= well.top(), "help must not receive selector input");
+                    assert!(focus.exists(row));
+                    assert!(frame(&mut focus, true, vec![]).1.0, "fresh pad confirm");
+                    assert!(!frame(&mut focus, false, vec![]).1.0, "pad confirm must not repeat");
+
+                    let tap = |pos, pressed| vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                        },
+                    ];
+                    for (pos, accepted) in [(question_rect.center(), false), (well.center(), true)] {
+                        assert!(!frame(&mut focus, false, tap(pos, true)).1.0);
+                        assert_eq!(frame(&mut focus, false, tap(pos, false)).1.0, accepted);
+                        assert!(!frame(&mut focus, false, vec![]).1.0);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Unknown background policy has no checked row, never an invented inheritance.
 fn background_update_choice(mode:u8)->usize {
     if mode<=2{usize::from(mode)}else{usize::MAX}
@@ -6623,6 +6710,15 @@ fn wide_update_selector(ui: &Ui, focus: &mut Focus, id: Id, clip: Rect, x: f32, 
             tip + vec2(0.0,4.0*s)], well_ink, Stroke::NONE));
     }
     (activated, bottom)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn background_update_selector(
+    ui: &Ui, focus: &mut Focus, id: Id, clip: Rect, x: f32, y: f32, width: f32,
+    question: &str, value: &str, source: Option<&str>, blocked: Option<&str>, form: WideBody,
+) -> (bool, f32) {
+    wide_update_selector(ui, focus, id, clip, x, y, width, t!("Background downloads"),
+        Some(question), value, source, blocked, form)
 }
 
 fn property_field_background(ui: &Ui, rect: Rect, clip: Rect, s: f32, fill: Color32) {
@@ -11528,95 +11624,48 @@ fn draw_properties_inner(
             let background_id = PropertiesDropdownKind::BackgroundDownloads.origin(id);
             bp.preferred = update_block.is_none().then_some(auto_id);
             let help = t!("Download other updates while {name} is running?", name = &name);
-            if let Some(fields) = wide_fields {
+            let (auto, background_top, fields) = if let Some(fields) = wide_fields {
                 let (auto, bottom) = wide_update_selector(ui, &mut bp.focus, auto_id, clip, left,
                     fields.first(), width, t!("Automatic updates"), None, auto_label, auto_source, update_block, fields);
-                let (bg, bottom) = wide_update_selector(ui, &mut bp.focus, background_id, clip, left,
-                    bottom + 28.0 * fields.unit, width, t!("Background downloads"), Some(&help),
-                    background_label, background_source, update_block, fields);
-                if auto || bg {
-                    active_dropdown = Some(if auto { PropertiesDropdownKind::AutoUpdate } else { PropertiesDropdownKind::BackgroundDownloads });
-                    ui.ctx().request_repaint();
-                }
-                y = bottom + 16.0 * fields.unit;
+                (auto, bottom + 28.0 * fields.unit, fields)
             } else if update_block.is_some()
-                || [auto_label,background_label].into_iter().any(|text|paint::text_width(ui.painter(),text,
-                    w::font(SpTypography::FIELD_LABEL*s))>(width*0.44).min(242.0*s))
-                || [auto_source,background_source].into_iter().flatten().any(|text|paint::text_width(ui.painter(),text,
-                    w::font(SpTypography::FIELD_DESC*s))>width*0.44) {
-                let fields=WideBody{top:y,unit:s};
-                let (auto,bottom)=wide_update_selector(ui,&mut bp.focus,auto_id,clip,left,y,width,
-                    t!("Automatic updates"),None,auto_label,auto_source,update_block,fields);
-                let (bg,bottom)=wide_update_selector(ui,&mut bp.focus,background_id,clip,left,bottom+12.0*s,width,
-                    t!("Background downloads"),Some(&help),background_label,background_source,update_block,fields);
-                if auto||bg{
-                    active_dropdown=Some(if auto{PropertiesDropdownKind::AutoUpdate}else{PropertiesDropdownKind::BackgroundDownloads});
-                    ui.ctx().request_repaint();
-                }
-                y=bottom+16.0*s;
+                || [auto_label, background_label].into_iter().any(|text| paint::text_width(ui.painter(), text,
+                    w::font(SpTypography::FIELD_LABEL * s)) > (width * 0.44).min(242.0 * s))
+                || [auto_source, background_source].into_iter().flatten().any(|text| paint::text_width(ui.painter(), text,
+                    w::font(SpTypography::FIELD_DESC * s)) > width * 0.44) {
+                let fields = WideBody { top: y, unit: s };
+                let (auto, bottom) = wide_update_selector(ui, &mut bp.focus, auto_id, clip, left,
+                    y, width, t!("Automatic updates"), None, auto_label, auto_source, update_block, fields);
+                (auto, bottom + 12.0 * s, fields)
             } else if odin_body {
                 let auto_r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                if paint_properties_card_dropdown(
+                let auto = paint_properties_card_dropdown(
                     ui, &mut bp.focus, auto_id, auto_r, clip,
                     t!("Automatic updates"), auto_source, auto_label, s,
-                ) {
-                    active_dropdown = Some(PropertiesDropdownKind::AutoUpdate);
-                    ui.ctx().request_repaint();
-                }
-                y += card_detail_h + card_gap;
-
-                let bg_r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                if paint_properties_card_dropdown(
-                    ui, &mut bp.focus, background_id, bg_r, clip,
-                    t!("Background downloads"), background_source, background_label, s,
-                ) {
-                    active_dropdown = Some(PropertiesDropdownKind::BackgroundDownloads);
-                    ui.ctx().request_repaint();
-                }
-                y += card_detail_h + 14.0 * s;
+                );
+                (auto, auto_r.bottom() + card_gap, odin_metrics)
             } else {
                 let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
                 primitives::sp_section_header(ui.painter(), hdr, t!("Updates"), s);
-                y = hdr.bottom() + 4.0 * s;
+                let auto_r = Rect::from_min_size(pos2(left, hdr.bottom() + 4.0 * s), vec2(width, row_h));
+                let auto = primitives::sp_row_action(
+                    ui, &mut bp.focus, auto_id, auto_r, clip,
+                    t!("Automatic updates"), auto_source, Some(auto_label), false, s,
+                ).activated;
+                (auto, auto_r.bottom() + 6.0 * s, odin_metrics)
+            };
 
-                if primitives::sp_row_action(
-                    ui,
-                    &mut bp.focus,
-                    auto_id,
-                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                    clip,
-                    t!("Automatic updates"),
-                    auto_source,
-                    Some(auto_label),
-                    false,
-                    s,
-                )
-                .activated
-                {
-                    active_dropdown = Some(PropertiesDropdownKind::AutoUpdate);
-                    ui.ctx().request_repaint();
-                }
-                y += row_h;
-
-                if primitives::sp_row_action(
-                    ui,
-                    &mut bp.focus,
-                    background_id,
-                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                    clip,
-                    t!("Background downloads"),
-                    background_source,
-                    Some(background_label),
-                    false,
-                    s,
-                )
-                .activated
-                {
-                    active_dropdown = Some(PropertiesDropdownKind::BackgroundDownloads);
-                    ui.ctx().request_repaint();
-                }
-                y += row_h;
+            // All widths keep the question outside the control, even when an
+            // explicit policy has no inheritance subtitle.
+            let (bg, bottom) = background_update_selector(
+                ui, &mut bp.focus, background_id, clip, left, background_top, width, &help,
+                background_label, background_source, update_block, fields,
+            );
+            if auto || bg {
+                active_dropdown = Some(if auto { PropertiesDropdownKind::AutoUpdate } else { PropertiesDropdownKind::BackgroundDownloads });
+                ui.ctx().request_repaint();
             }
+            y = bottom + 16.0 * fields.unit;
 
             // Both fields correspond to the exact selected install, not the
             // public branch catalog, another copy or the wall-clock now.
