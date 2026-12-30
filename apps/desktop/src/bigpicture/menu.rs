@@ -2090,6 +2090,11 @@ impl Menu {
             self.set_view(View::Main);
             self.fence_after_back(true);
         } else {
+            if !scope_current {
+                // A vanished/replaced detail game no longer owns its old
+                // Stop opener, even when the next game has the same AppId.
+                self.parent_focus = None;
+            }
             self.blur();
         }
     }
@@ -5029,7 +5034,9 @@ fn confirm_rows(
         View::ConfirmQuit if download.is_none() => (t!("Quit Aurora?"), t!("Quit Aurora"), icons::POWER, MenuAction::Quit),
         View::ConfirmQuit => (t!("A download is in progress"), t!("Exit anyway"), icons::POWER, MenuAction::Quit),
         View::ConfirmStop(id) => {
-            let label = if stop_route.is_some_and(GameStopReview::force_review) { t!("Force quit current game") } else { t!("Stop game") };
+            let label = if stop_information.is_some() { t!("Exit game") }
+                else if stop_route.is_some_and(GameStopReview::force_review) { t!("Force quit current game") }
+                else { t!("Stop game") };
             (label, label, icons::STOP, MenuAction::Stop(id))
         },
         View::ConfirmSignOut => (t!("Sign out of account"), t!("Sign out"), icons::SIGN_OUT, MenuAction::SignOut),
@@ -6050,7 +6057,9 @@ fn show_steam_modal(
                     (t!("A download is in progress"), t!("Exit anyway"), icons::POWER, MenuAction::Quit)
                 }
                 View::ConfirmStop(id) => {
-                    let label = if menu.stop_review.is_some_and(|r| r.route.force_review()) { t!("Force quit current game") } else { t!("Stop game") };
+                    let label = if menu.stop_review.is_some_and(|r| r.route.information().is_some()) { t!("Exit game") }
+                        else if menu.stop_review.is_some_and(|r| r.route.force_review()) { t!("Force quit current game") }
+                        else { t!("Stop game") };
                     (label, label, icons::STOP, MenuAction::Stop(id))
                 }
                 View::ConfirmSignOut => {
@@ -7248,6 +7257,34 @@ mod power_tests {
         assert_eq!(menu.parent_focus, Some(origin));
         assert!(menu.stop_review.is_none());
         assert!(menu.confirmed_stop(42, &state, 120.0, true).is_none());
+    }
+
+    #[test]
+    fn w52_exit_readback_replacement_never_restores_old_detail_opener() {
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.account = "exit-fixture".into();
+        state.phase = client::state::Phase::LoggedIn;
+        state.launch_epoch = 9;
+        state.playing = Some(42);
+        state.playing_revision = 1;
+        for same_scope in [false, true] {
+            let mut menu = Menu::new(0.0);
+            let opener = menu_id("synthetic-replaced-detail-stop");
+            menu.capture_parent_focus(Some(opener));
+            menu.set_view(View::ConfirmStop(42));
+            seed_stop_route(&mut menu, &state);
+            let review = menu.stop_review.as_mut().unwrap();
+            review.from_detail = true;
+            review.route = GameStopReview::Informational { submitted: true, receipt: None };
+            // Scope loss means natural exit OR replacement, even same AppId.
+            // Explicitly leaving the still-current review retains its origin.
+            menu.retire_stale_stop_review(same_scope, false);
+            assert!(menu.closing.is_some());
+            assert!(menu.stop_review.is_none());
+            assert_eq!(menu.parent_focus, same_scope.then_some(opener));
+            assert!(menu.confirmed_stop(42, &state, 120.0, true).is_none());
+        }
     }
 
     #[test]
