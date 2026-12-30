@@ -241,17 +241,23 @@ impl Arbiter {
         }
         Effect::None
     }
+    fn select_settings_choice(
+        &mut self, stamp: Stamp, scope: Scope, logical: Option<Id>,
+        visible: Option<(Id, SettingsChoice)>, locale: i18n::Lang,
+    ) -> Effect {
+        self.layer(stamp, Some(scope));
+        if let Some((id, choice)) = visible.filter(|(id, _)| Some(*id) == logical) {
+            self.offer(stamp, id, true, &choice.label(locale));
+        }
+        self.select_public(stamp, Some(scope), logical, visible.map(|(id, _)| id))
+    }
+
     fn select_settings_language(
         &mut self, stamp: Stamp, scope: Scope, logical: Option<Id>,
         visible: Option<(Id, super::super::system::accessibility::ReaderLanguage)>,
     ) -> Effect {
-        // The exact foreground selector replaces the base offers rather
-        // than falling through to the Accessibility row beneath the sheet.
-        self.layer(stamp, Some(scope));
-        if let Some((id, language)) = visible.filter(|(id, _)| Some(*id) == logical) {
-            self.offer(stamp, id, true, &language.settings_caption_for_reader(i18n::language()));
-        }
-        self.select_public(stamp, Some(scope), logical, visible.map(|(id, _)| id))
+        self.select_settings_choice(stamp, scope, logical,
+            visible.map(|(id, language)| (id, SettingsChoice::Language(language))), i18n::language())
     }
 
     fn end(&mut self, stamp: Stamp, retained: bool, focused: bool) -> Effect {
@@ -402,6 +408,31 @@ pub(crate) fn select_public(
     ctx.data_mut(|d| d.get_temp_mut_or_default::<Arbiter>(key()).select_public(stamp, scope, logical, visible))
 }
 
+// Explicitly enumerated public foreground choices only: no arbitrary text
+// or selection callback crosses this reader boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsChoice {
+    Language(super::super::system::accessibility::ReaderLanguage),
+    ColorFilter(super::super::system::accessibility::ColorblindFilterMode),
+}
+impl SettingsChoice {
+    fn label(self, locale: i18n::Lang) -> String {
+        match self {
+            Self::Language(value) => value.settings_caption_for_reader(locale),
+            Self::ColorFilter(value) => value.label(locale).into(),
+        }
+    }
+}
+pub(crate) fn select_settings_choice(
+    ctx: &Context, scope: Scope, logical: Option<Id>,
+    visible: Option<(Id, SettingsChoice)>,
+) -> Effect {
+    if !root(ctx) { return Effect::None; }
+    let stamp = Stamp::now(ctx);
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Arbiter>(key())
+        .select_settings_choice(stamp, scope, logical, visible, i18n::language()))
+}
+
 pub(crate) fn select_settings_language(
     ctx: &Context, scope: Scope, logical: Option<Id>,
     visible: Option<(Id, super::super::system::accessibility::ReaderLanguage)>,
@@ -484,6 +515,42 @@ mod tests {
         assert_eq!(a.end(stamp(7, 7), true, true), Effect::Speak("Reader Language".into()));
         paint(&mut a, stamp(8, 8), s, parent, "Reader Language", true);
         assert_eq!(a.end(stamp(8, 8), true, true), Effect::None);
+    }
+
+    #[test]
+    fn m29v_reader_speaks_only_painted_color_filter_option_if_uncovered() {
+        use super::super::super::system::accessibility::ColorblindFilterMode as Mode;
+        for locale in [i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
+            let mut a = Arbiter::default();
+            let s = scope(Layer::Page);
+            let row = Id::new("public-color-sheet");
+            let id = row.with(1);
+            let next = row.with(2);
+            let mut sink = Vec::<String>::new();
+            for (frame, logical, visible, cover, retained) in [
+                (1, Some(id), Some((id, Mode::Protanopia)), false, false),
+                (2, Some(id), Some((id, Mode::Protanopia)), false, true),
+                (3, Some(next), None, false, true), // moving or clipped: never speak
+                (4, Some(next), Some((next, Mode::Deuteranopia)), false, true),
+                (5, Some(next), Some((next, Mode::Deuteranopia)), true, true),
+                (6, Some(next), Some((next, Mode::Deuteranopia)), true, true),
+                (7, None, None, false, true), // uncommitted return
+            ] {
+                let t = stamp(frame, frame);
+                a.begin(t, true);
+                a.layer(t, Some(s));
+                a.offer(t, row, true, "underlying/private label");
+                if cover { let _ = a.revoke_frame(t); }
+                assert_eq!(a.select_settings_choice(t, s, logical,
+                    visible.map(|(id, mode)| (id, SettingsChoice::ColorFilter(mode))), locale), Effect::None);
+                if let Effect::Speak(label) = a.end(t,retained,true) {
+                    assert!(!cover && retained);
+                    sink.push(label);
+                }
+            }
+            assert_eq!(sink, vec![Mode::Protanopia.label(locale).to_owned(),
+                Mode::Deuteranopia.label(locale).to_owned()]);
+        }
     }
 
     // Pure reducer: no speech backend or actual device. Exact same

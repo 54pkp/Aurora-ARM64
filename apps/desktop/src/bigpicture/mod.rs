@@ -1899,7 +1899,8 @@ impl BigPicture {
         self.quick_access = None;
         self.game_gear_menu = None;
         self.library_filter_drawer = None;
-        self.guide_chord_sheet = false;
+        input::menu_chords::set_guide_sheet(ctx, &mut self.guide_chord_sheet, &mut self.guide_chord_visit,
+            self.page_focus_epoch, Some(false));
         self.activate_product.close();
         self.discard_pin_modal();
         let _ = self.focus_arbitrator.close_all_overlays();
@@ -2592,7 +2593,7 @@ impl BigPicture {
         self.modal_keys.clear();
         self.pointer_hint = None;
         self.quick_access = None;
-        self.guide_chord_sheet = false;
+        input::menu_chords::clear_guide_visit(&mut self.guide_chord_sheet, &mut self.guide_chord_visit);
         self.menu = None;
         self.cloud_conflict.close();
         self.activate_product.close();
@@ -3200,7 +3201,8 @@ impl BigPicture {
         self.quick_access = None;
         self.game_gear_menu = None;
         self.library_filter_drawer = None;
-        self.guide_chord_sheet = false;
+        input::menu_chords::set_guide_sheet(ctx, &mut self.guide_chord_sheet, &mut self.guide_chord_visit,
+            self.page_focus_epoch, Some(false));
         self.cloud_conflict.close();
         self.activate_product.close();
         // The launcher may be hidden, but an outstanding mandatory challenge
@@ -5668,8 +5670,14 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     let horizontal = |press: &Press| matches!(press, Press::Move(Dir::Left | Dir::Right));
     input::begin_qam_fps_pad_drain(ctx,
         bp.queued.iter().any(horizontal) || bp.pointer_hint.as_ref().is_some_and(horizontal));
+    if input::begin_capture_pad_drain(ctx) {
+        bp.queued.retain(|press| !matches!(press, Press::A | Press::B | Press::Y
+            | Press::Move(Dir::Left | Dir::Right)));
+        bp.handoff_tap = None;
+    }
     let events: Vec<_> = rx.try_iter()
-        .filter_map(|event| input::quicktest_current_event(ctx, event)).collect();
+        .filter_map(|event| input::quicktest_current_event(ctx, event))
+        .filter_map(|event| input::capture_current_event(ctx, event)).collect();
     let (reader_count,reader_competing)=reader_view_batch(&events);
     let reader_admitted=reader_count==1&&!reader_competing&&reader_scope_before.is_some()
         &&bp.queued.is_empty()&&bp.pointer_hint.is_none()&&!reader_view_raw_conflict(ctx);
@@ -5884,7 +5892,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 show_window |= bp.handle_pad_press(ctx, press, focused, playing);
             }
             PadEvent::Press(_) | PadEvent::OskHeldXPress | PadEvent::NavigationMove { .. }
-            | PadEvent::QuickTestStamped(..) => {}
+            | PadEvent::QuickTestStamped(..) | PadEvent::CaptureStamped(..) => {}
         }
     }
     bp.pad = Some(rx);
@@ -6205,7 +6213,7 @@ fn pad_event_counts_as_user_activity(event: &PadEvent) -> bool {
         | PadEvent::Connected(_)
         | PadEvent::ForceQuitWitness(_)
         | PadEvent::CancelTouchpads
-        | PadEvent::CancelOskXHold | PadEvent::QuickTestStamped(..) => false,
+        | PadEvent::CancelOskXHold | PadEvent::QuickTestStamped(..) | PadEvent::CaptureStamped(..) => false,
     }
 }
 
@@ -12501,8 +12509,8 @@ impl BigPicture {
     fn observe_reader_privacy(&self, ctx: &egui::Context, app: &SteamApp) {
         if ctx.viewport_id() == egui::ViewportId::ROOT {
             // The generic page/drawer scope still treats every settings sheet
-            // as a cover. Only the typed Reader Language picker may supply
-            // a separate final offer; it cannot retain the underlying owner.
+            // as a cover. Only the typed Reader Language or Color Filter
+            // picker may supply its own final offer, never the lower page.
             let covered = self.reader_private_owner(ctx, app)
                 && self.reader_language_sheet_scope(ctx, app).is_none();
             dispatch_accessibility_reader(observe_accessibility_reader_privacy(ctx, covered));
@@ -12747,8 +12755,11 @@ impl BigPicture {
         let conflict_open = self.cloud_conflict.is_open();
         let activate_open = self.activate_product.is_open();
         let pin_open = self.pin_modal.is_some();
-        input::menu_chords::set_guide_sheet(&ctx, &mut self.guide_chord_sheet, &mut self.guide_chord_visit,
-            self.page_focus_epoch, None);
+        let guide_covered = pin_open || self.is_lock_screen_active() || conflict_open || activate_open
+            || self.launch_dialog || self.launch_modal_owns_input() || self.osk_open()
+            || app.launch_popup.is_some();
+        input::menu_chords::retire_covered_guide(&ctx, &mut self.guide_chord_sheet,
+            &mut self.guide_chord_visit, self.page_focus_epoch, guide_covered);
         // Read-only Guide Help owns launcher navigation through its release
         // batch. Do not let a stale Enter/B/remapped menu key operate the
         // newly exposed drawer/page. A higher priority modal keeps its input.
@@ -13180,7 +13191,7 @@ impl BigPicture {
             && !app.demo && !app.exiting && app.state.playing.is_none() && app.state.launching.is_none()
             && ctx.viewport_id() == egui::ViewportId::ROOT
             && !pin_open && !conflict_open && !activate_open && !self.launch_dialog
-            && !self.is_lock_screen_active() && !self.guide_chord_sheet
+            && !self.is_lock_screen_active() && !menu_keys::guide_owns_frame(&ctx, self.guide_chord_sheet)
             && !quick_chat_owned && !settings::quick_chat_host::private_surface(self,&ctx)
             && !private_beta_fenced && !private_beta_owned && !family_owns_input
             && !embedded_typing && !typing && !local_keyboard && !self.osk_open()
@@ -15457,6 +15468,12 @@ impl BigPicture {
                 ctx.request_repaint();
             }
         }
+        let guide_covered = self.pin_modal_open() || self.is_lock_screen_active()
+            || self.cloud_conflict.is_open() || self.activate_product.is_open()
+            || self.launch_dialog || self.launch_modal_owns_input() || self.osk_open()
+            || osk_active || f.app.launch_popup.is_some();
+        input::menu_chords::retire_covered_guide(&ctx, &mut self.guide_chord_sheet,
+            &mut self.guide_chord_visit, self.page_focus_epoch, guide_covered);
         if self.is_steam_skin()
             && self.guide_chord_sheet && self.guide_chord_visit == Some(self.page_focus_epoch)
             && !self.pin_modal_open()
@@ -15591,7 +15608,7 @@ impl BigPicture {
                 && self.reader_language_sheet_scope(&ctx, f.app) == Some(*start));
         let effect=if let Some((sheet, owner)) = reader_language {
             let (logical, visible) = self.public_reader_language_focus(&ctx, sheet);
-            focus::reader::select_settings_language(&ctx, owner.scope, logical, visible)
+            focus::reader::select_settings_choice(&ctx, owner.scope, logical, visible)
         }else if let Some((scope,proof))=detail{
             use focus::reader::DetailPresentation as P;
             let presented=proof.switching_to.map_or(P::Painted(proof.selected.reader_selection()),|to|

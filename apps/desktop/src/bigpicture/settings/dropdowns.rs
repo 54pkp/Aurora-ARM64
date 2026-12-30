@@ -1470,6 +1470,34 @@ fn public_reader_language_option(
         .then_some(language)
 }
 
+fn public_reader_color_catalogue(origin: &ListedChoiceOrigin, locale: i18n::Lang) -> bool {
+    use crate::bigpicture::system::accessibility::ColorblindFilterMode as Mode;
+    origin.section == ACCESSIBILITY
+        && origin.row == Id::unique(("bp-set-row", ACCESSIBILITY, "disp-acc-colorblind"))
+        && origin.options.entries.len() == Mode::ALL.len()
+        && origin.options.selected.is_some_and(|index| index < Mode::ALL.len())
+        && origin.options.entries.iter().zip(Mode::ALL).enumerate()
+            .all(|(i, ((wire, label), mode))| *wire == i.to_string() && label == mode.label(locale))
+}
+fn public_reader_color_option(origin: &ListedChoiceOrigin, sheet: Id, id: Id, locale: i18n::Lang)
+    -> Option<crate::bigpicture::system::accessibility::ColorblindFilterMode>
+{
+    use crate::bigpicture::system::accessibility::ColorblindFilterMode as Mode;
+    if !public_reader_color_catalogue(origin, locale) { return None; }
+    Mode::ALL.into_iter().enumerate().find(|(i, _)| sheet.with(*i) == id)
+        .map(|(_, mode)| mode)
+}
+fn public_reader_settings_catalogue(origin: &ListedChoiceOrigin, locale: i18n::Lang) -> bool {
+    public_reader_language_catalogue(origin) || public_reader_color_catalogue(origin, locale)
+}
+fn public_reader_settings_option(origin: &ListedChoiceOrigin, sheet: Id, id: Id, locale: i18n::Lang)
+    -> Option<crate::bigpicture::focus::reader::SettingsChoice>
+{
+    use crate::bigpicture::focus::reader::SettingsChoice;
+    public_reader_language_option(origin, sheet, id, locale).map(SettingsChoice::Language)
+        .or_else(|| public_reader_color_option(origin, sheet, id, locale).map(SettingsChoice::ColorFilter))
+}
+
 impl BigPicture {
     pub(in crate::bigpicture) fn public_reader_language_sheet(&self, ctx: &egui::Context) -> Option<Id> {
         let picker = &self.settings.listed_dropdown;
@@ -1483,7 +1511,11 @@ impl BigPicture {
             || picker.mode_preview.as_ref().is_some_and(|preview| !preview.detached)
             || super::downloads::cap_editor_visible(self)
             || !super::display::language_picker_reader_known(self, ctx)
-            || !public_reader_language_catalogue(origin)
+            || !public_reader_settings_catalogue(origin, i18n::language())
+            || (public_reader_color_catalogue(origin, i18n::language())
+                && origin.options.selected.and_then(|i|
+                    crate::bigpicture::system::accessibility::ColorblindFilterMode::ALL.get(i).copied())
+                    != Some(self.settings.accessibility_cfg.colorblind_mode))
         {
             return None;
         }
@@ -1508,12 +1540,12 @@ impl BigPicture {
 
     pub(in crate::bigpicture) fn public_reader_language_focus(
         &self, ctx: &egui::Context, sheet: Id,
-    ) -> (Option<Id>, Option<(Id, crate::bigpicture::system::accessibility::ReaderLanguage)>) {
+    ) -> (Option<Id>, Option<(Id, crate::bigpicture::focus::reader::SettingsChoice)>) {
         if self.public_reader_language_sheet(ctx) != Some(sheet) { return (None, None); }
         let picker = &self.settings.listed_dropdown;
         let Some((origin, _)) = picker.opened.as_ref() else { return (None, None); };
         let Some(id) = picker.focus.current else { return (None, None); };
-        let Some(language) = public_reader_language_option(origin, sheet, id, i18n::language())
+        let Some(language) = public_reader_settings_option(origin, sheet, id, i18n::language())
             else { return (None, None); };
         let visible = picker.reader_language_paint
             == Some((ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr(), id))
@@ -1786,7 +1818,7 @@ impl ListedDropdown {
             primitives::sp_dropdown_overlay_owned(ui, &mut self.focus, screen, title, &names,
                 selected, s, sheet_id, origin.row, false)
         };
-        if outcome == primitives::SpDropdownOutcome::Open && public_reader_language_catalogue(origin) {
+        if outcome == primitives::SpDropdownOutcome::Open && public_reader_settings_catalogue(origin, i18n::language()) {
             let focus = self.focus.reader_visible_focus(ctx);
             let wheel = ui.input(|i| i.smooth_scroll_delta.y != 0.0);
             if let Some(id) = focus {
@@ -3462,6 +3494,91 @@ fn w52_m24l_reader_option_accepts_only_the_typed_visible_sheet_row() {
     assert_eq!(public_reader_language_option(&origin, sheet, sheet.with(2_usize), locale), None);
     origin.options.entries.swap(1, 2);
     assert!(!public_reader_language_catalogue(&origin));
+}
+
+#[test]
+fn m29v_reader_color_filter_catalogue_rejects_private_captions_and_replaced_sheet() {
+    use crate::bigpicture::system::accessibility::ColorblindFilterMode as Mode;
+    use crate::bigpicture::focus::reader::SettingsChoice;
+    let row = Id::unique(("bp-set-row", ACCESSIBILITY, "disp-acc-colorblind"));
+    for locale in [i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
+        let mut origin = ListedChoiceOrigin { section: ACCESSIBILITY, row,
+            title: "never uttered".into(), value: "never uttered".into(),
+            options: ChoiceOptions { selected: Some(0),
+                entries: Mode::ALL.into_iter().enumerate().map(|(i, mode)|
+                    (i.to_string(), mode.label(locale).to_owned())).collect() } };
+        let sheet = row.with(("listed-options", ACCESSIBILITY, 42_u64));
+        assert!(public_reader_color_catalogue(&origin, locale));
+        for (i, mode) in Mode::ALL.into_iter().enumerate() {
+            assert_eq!(public_reader_settings_option(&origin,sheet,sheet.with(i),locale),
+                Some(SettingsChoice::ColorFilter(mode)));
+        }
+        let other = row.with(("listed-options", ACCESSIBILITY, 43_u64));
+        for id in [row,other.with(1_usize),sheet.with(Mode::ALL.len())] {
+            assert_eq!(public_reader_settings_option(&origin,sheet,id,locale), None);
+        }
+        origin.options.entries[1].1 = "synthetic private fixture".into();
+        assert!(!public_reader_settings_catalogue(&origin, locale));
+        assert_eq!(public_reader_settings_option(&origin,sheet,sheet.with(0_usize),locale), None);
+    }
+}
+
+#[test]
+fn m29v_reader_color_filter_real_picker_retained_paint_and_back() {
+    use crate::bigpicture::{Press, system::accessibility::ColorblindFilterMode as Mode};
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+    ui::install_fonts(&ctx);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 540.0));
+    let row = Id::unique(("bp-set-row", ACCESSIBILITY, "disp-acc-colorblind"));
+    let mut bp = BigPicture::default();
+    bp.open_settings_at(ACCESSIBILITY, 0.0);
+    apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+    bp.sync_skin_with_ctx(&ctx);
+    let locale = i18n::language();
+    let mut time = 0.0;
+    let mut witnessed = Vec::new();
+    for (open, mut presses) in [
+        (true, vec![]), (false, vec![]), (false, vec![]),
+        (false, vec![(Press::Move(Dir::Down), false)]),
+        (false, vec![]), (false, vec![]), (false, vec![(Press::B, false)]),
+    ] {
+        time += 0.25;
+        let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen),
+            time: Some(time), ..Default::default() }, |ui| {
+            crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, 150);
+            let captured = capture_settings_dropdown(&mut bp, &ctx, &mut presses, true, true);
+            let step = menu_step(Mode::ALL.map(|mode| mode.label(locale)), Some(0),
+                |_,_,_,_| panic!("Reader cannot select a filter"));
+            route_listed_setting_row(&mut bp,&ctx,row,"Colorblind Filter",Mode::None.label(locale),true,open,step);
+            if let Some((section, active_row, pick)) =
+                bp.settings.listed_dropdown.draw(ui, screen, 1.25, &captured, None)
+            {
+                assert_eq!((section,active_row),(ACCESSIBILITY,row));
+                assert!(pick.is_none());
+                restore_listed_choice(&mut bp,section,active_row);
+            }
+            let picker = &bp.settings.listed_dropdown;
+            if let Some((origin, opened)) = picker.opened.as_ref() {
+                let sheet = row.with(("listed-options", ACCESSIBILITY,*opened));
+                if let Some((frame,pass,id)) = picker.reader_language_paint {
+                    assert_eq!((frame,pass),(ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr()));
+                    assert_eq!(picker.focus.reader_visible_focus(&ctx),Some(id));
+                    if let Some(mode) = public_reader_color_option(origin,sheet,id,locale) {
+                        witnessed.push(mode);
+                    }
+                }
+            } else {
+                assert!(picker.reader_language_paint.is_none());
+            }
+        });
+        textures.finish(&mut out);
+    }
+    assert!(witnessed.contains(&Mode::None) && witnessed.contains(&Mode::Protanopia));
+    assert!(!bp.settings.listed_dropdown.is_open());
+    assert_eq!(bp.settings.last_focus,Some(row));
+    assert_eq!(bp.settings.accessibility_cfg.colorblind_mode,Mode::None);
 }
 
 #[test]
