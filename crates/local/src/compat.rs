@@ -667,6 +667,26 @@ pub fn compat_tools(root: &Path) -> Vec<CompatTool> {
 /// under `root` and the ordered list of custom tool / Wine Cellar directories
 /// `dirs`, without mutating any files on disk.
 pub fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<CompatTool> {
+    discover_compat_tools(root, dirs, false)
+}
+
+/// Every registered candidate in the effective Steam libraries and tool roots.
+/// The inventory's first-by-name view is not proof of a unique registration.
+pub fn compat_registration_candidates(root: &Path) -> Vec<CompatTool> {
+    compat_registration_candidates_in(root, compat_tool_dirs(root))
+}
+
+/// Selection must see all registrations even if inventory hides duplicate keys.
+/// Explicit roots let catalogue callers inspect the same evidence in isolation.
+pub fn compat_registration_candidates_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<CompatTool> {
+    discover_compat_tools(root, dirs, true)
+}
+
+pub use self::compat_registration_candidates as wine_cellar_registration_candidates;
+
+fn discover_compat_tools(
+    root: &Path, dirs: impl IntoIterator<Item = PathBuf>, retain_registrations: bool,
+) -> Vec<CompatTool> {
     let mut out = Vec::new();
     let mut seen_builtin_dirs: Vec<PathBuf> = Vec::new();
     let mut seen_custom_specs: Vec<(PathBuf, PathBuf, Vec<String>)> = Vec::new();
@@ -724,7 +744,7 @@ pub fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> 
             let dup_id = app_id.is_some() && out.iter().any(|x: &CompatTool| x.app_id == app_id);
             let dup_name = out.iter().any(|x: &CompatTool| x.name.eq_ignore_ascii_case(&tool.name));
             let dup_dir = seen_builtin_dirs.iter().any(|existing| existing == &canon_dir);
-            if dup_id || dup_name || dup_dir {
+            if !retain_registrations && (dup_id || dup_name || dup_dir) {
                 continue;
             }
             seen_builtin_dirs.push(canon_dir.clone());
@@ -767,8 +787,8 @@ pub fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> 
                     let canon_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
                     let canon_exe = std::fs::canonicalize(&exe).unwrap_or(exe);
                     let spec_key = (canon_dir, canon_exe, template_args);
-                    if out.iter().any(|x: &CompatTool| x.name.eq_ignore_ascii_case(name))
-                        || seen_custom_specs.iter().any(|existing| existing == &spec_key)
+                    if !retain_registrations && (out.iter().any(|x: &CompatTool| x.name.eq_ignore_ascii_case(name))
+                        || seen_custom_specs.iter().any(|existing| existing == &spec_key))
                     {
                         continue;
                     }
@@ -798,8 +818,8 @@ pub fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> 
                 let canon_dir = std::fs::canonicalize(&folder).unwrap_or_else(|_| folder.clone());
                 let canon_exe = std::fs::canonicalize(&spec.exe).unwrap_or(spec.exe);
                 let spec_key = (canon_dir, canon_exe, spec.template_args);
-                if out.iter().any(|x: &CompatTool| x.name.eq_ignore_ascii_case(&folder_name))
-                    || seen_custom_specs.iter().any(|existing| existing == &spec_key)
+                if !retain_registrations && (out.iter().any(|x: &CompatTool| x.name.eq_ignore_ascii_case(&folder_name))
+                    || seen_custom_specs.iter().any(|existing| existing == &spec_key))
                 {
                     continue;
                 }
@@ -3990,6 +4010,16 @@ mod tests {
 
         let p11 = find_tool(&tools, "proton_11-arm64").unwrap();
         assert_eq!(p11.app_id, Some(PROTON_11_ARM64));
+
+        // Selection evidence must see both physical registrations, not the
+        // inventory's first row. Listing the same discovery root twice is
+        // still one observation of its registration.
+        let evidence = discover_compat_tools(&steam_root,
+            [user_compat.clone(), user_compat.clone(), system_compat.clone()], true);
+        let copies: Vec<_> = evidence.iter().filter(|t| t.name == "GE-Proton10-34")
+            .map(|t| t.dir.as_path()).collect();
+        assert_eq!(copies.len(), 2);
+        assert!(copies.contains(&user_ge.as_path()) && copies.contains(&sys_ge_dup.as_path()));
 
         // User-installed GE-Proton wins over system duplicate.
         let ge = find_tool(&tools, "GE-Proton10-34").unwrap();

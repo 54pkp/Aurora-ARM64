@@ -15,6 +15,8 @@ use local::shortcuts::Shortcut;
 use sha2::{Digest as _, Sha256};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}};
+use std::time::{Duration, Instant};
 use ui::icons;
 
 /// Raster image extensions browsable by the gamepad-native Custom Cover picker.
@@ -5679,7 +5681,8 @@ struct ShortcutPropertiesEditor {
     keyboard: Option<usize>,
     keyboard_started: u64,
     limit_rejected: bool,
-    compatible: Vec<(Option<String>, String)>,
+    compatible: ShortcutRuntimeRows,
+    runtime: ShortcutRuntimeRead,
 }
 
 fn shortcut_properties_editor_id() -> Id { Id::unique("bp-shortcut-property-editor") }
@@ -6236,6 +6239,154 @@ fn shortcut_runtime_pin_label(
     }
 }
 
+type ShortcutRuntimeRows = Arc<Vec<(Option<String>, String)>>;
+type ShortcutRuntimeReceipt = Arc<OnceLock<ShortcutRuntimeCompletion>>;
+
+const SHORTCUT_RUNTIME_TTL: Duration = Duration::from_secs(5);
+const SHORTCUT_RUNTIME_TIMEOUT: Duration = Duration::from_secs(8);
+const SHORTCUT_RUNTIME_RETRY: Duration = Duration::from_millis(250);
+
+struct ShortcutRuntimeCompletion {
+    finished: Instant,
+    rows: Option<ShortcutRuntimeRows>,
+}
+
+#[derive(Clone)]
+struct ShortcutRuntimeJob {
+    started: Instant,
+    verification: Option<ShortcutPropertyValues>,
+    receipt: ShortcutRuntimeReceipt,
+}
+
+#[derive(Clone, Default)]
+struct ShortcutRuntimeRead {
+    observed: Option<Instant>,
+    verified: Option<ShortcutPropertyValues>,
+    requested: Option<(Instant, ShortcutPropertyValues)>,
+    pending: Option<ShortcutRuntimeJob>,
+    retry_at: Option<Instant>,
+}
+
+impl ShortcutRuntimeRead {
+    fn fresh(&self, now: Instant) -> bool {
+        self.observed.is_some_and(|at| now.saturating_duration_since(at) < SHORTCUT_RUNTIME_TTL)
+    }
+
+    fn can_save_pin(&self, now: Instant, values: &ShortcutPropertyValues) -> bool {
+        self.fresh(now) && self.verified.as_ref() == Some(values)
+    }
+
+    fn verifying(&self) -> bool { self.requested.is_some() }
+
+    fn request_verification(&mut self, now: Instant, values: &ShortcutPropertyValues) {
+        if !self.verifying() {
+            self.verified = None;
+            self.requested = Some((now, values.clone()));
+            self.retry_at = None;
+        }
+    }
+
+    fn advance(&mut self, now: Instant, values: &ShortcutPropertyValues,
+        start: impl FnOnce(ShortcutRuntimeReceipt) -> bool,
+    ) -> Option<ShortcutRuntimeRows> {
+        if !self.fresh(now) || self.verified.as_ref().is_some_and(|current| current != values) {
+            self.verified = None;
+        }
+        if self.requested.as_ref().is_some_and(|(_, current)| current != values) {
+            self.requested = None;
+            if self.pending.as_ref().is_some_and(|job| job.verification.is_some()) {
+                self.pending = None;
+            }
+        }
+
+        if let Some(job) = self.pending.as_ref() {
+            let expired = |at: Instant| at.saturating_duration_since(job.started) >= SHORTCUT_RUNTIME_TIMEOUT;
+            let done = job.receipt.get();
+            if let Some(done) = done.filter(|done| !expired(done.finished))
+                && let Some(rows) = done.rows.clone()
+            {
+                self.observed = Some(done.finished);
+                if let Some(target) = &job.verification {
+                    self.verified = rows.iter().any(|(candidate, _)| candidate == &target.pin)
+                        .then(|| target.clone());
+                    self.requested = None;
+                }
+                self.pending = None;
+                self.retry_at = None;
+                return Some(rows);
+            }
+            if done.is_some() || expired(now) {
+                self.pending = None;
+                self.observed = None;
+                self.verified = None;
+                self.requested = None;
+                self.retry_at = Some(now + SHORTCUT_RUNTIME_TTL);
+            } else {
+                return None;
+            }
+        }
+
+        if self.requested.as_ref().is_some_and(|(at, _)| now.saturating_duration_since(*at) >= SHORTCUT_RUNTIME_TIMEOUT) {
+            self.requested = None;
+        }
+        if (self.verifying() || !self.fresh(now))
+            && self.retry_at.is_none_or(|retry| now >= retry)
+        {
+            let receipt = Arc::new(OnceLock::new());
+            if start(receipt.clone()) {
+                self.pending = Some(ShortcutRuntimeJob {
+                    started: now, verification: self.requested.as_ref().map(|(_, values)| values.clone()), receipt,
+                });
+                self.retry_at = None;
+            } else {
+                self.retry_at = Some(now + SHORTCUT_RUNTIME_RETRY);
+            }
+        }
+        None
+    }
+
+    fn next_wake(&self, now: Instant) -> Duration {
+        if self.pending.is_none() && self.retry_at.is_none() && self.verifying() {
+            return Duration::ZERO;
+        }
+        self.pending.as_ref().map(|job| job.started + SHORTCUT_RUNTIME_TIMEOUT)
+            .or(self.retry_at).or_else(|| self.observed.map(|at| at + SHORTCUT_RUNTIME_TTL))
+            .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
+    }
+}
+
+static SHORTCUT_RUNTIME_SCAN_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct ShortcutRuntimeScanPermit;
+impl Drop for ShortcutRuntimeScanPermit {
+    fn drop(&mut self) { SHORTCUT_RUNTIME_SCAN_ACTIVE.store(false, Ordering::Release); }
+}
+
+fn start_shortcut_runtime_scan(rt: &tokio::runtime::Runtime, ctx: &egui::Context,
+    receipt: ShortcutRuntimeReceipt,
+) -> bool {
+    if SHORTCUT_RUNTIME_SCAN_ACTIVE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return false;
+    }
+    let permit = ShortcutRuntimeScanPermit;
+    let ctx = ctx.clone();
+    rt.spawn_blocking(move || {
+        // Use genuine uncached discovery, not the process-wide five-second
+        // cache used by other consumers. This closure does no profile writes.
+        #[cfg(not(windows))]
+        let rows = local::find_steam_root().map(|root| {
+            crate::builtin::library::non_steam_runtime_catalog_from(true,
+                local::compat::compat_tools(&root).into_iter().map(|tool| (tool.name, tool.display)))
+        });
+        #[cfg(windows)]
+        let rows = Some(crate::builtin::library::non_steam_runtime_catalog_from(false, std::iter::empty()));
+        let _ = receipt.set(ShortcutRuntimeCompletion { finished: Instant::now(), rows: rows.map(Arc::new) });
+        drop(permit);
+        ctx.request_repaint();
+    });
+    true
+}
+
 /// Refresh an open editor's runtime catalog when discovery changes.
 /// Returns `true` iff the active catalog changed.
 /// - An unchanged stored pin (even unavailable) is retained untouched.
@@ -6245,8 +6396,9 @@ fn shortcut_runtime_pin_label(
 ///   stored pin without selecting another runtime.
 fn refresh_shortcut_runtime_catalog(
     editor: &mut ShortcutPropertiesEditor,
-    live_catalog: Vec<(Option<String>, String)>,
+    live_catalog: impl Into<ShortcutRuntimeRows>,
 ) -> bool {
+    let live_catalog = live_catalog.into();
     if editor.compatible == live_catalog {
         return false;
     }
@@ -6291,20 +6443,23 @@ fn shortcut_runtime_pin_allowed(
 type ShortcutCompatStampTarget = (
     std::sync::Arc<ShortcutPropertyDraft>,
     Option<String>,
-    Vec<(Option<String>, String)>,
+    ShortcutRuntimeRows,
 );
 type ShortcutSaveStampTarget = (
     std::sync::Arc<ShortcutPropertyDraft>,
     ShortcutPropertyValues,
-    Vec<(Option<String>, String)>,
+    Option<ShortcutRuntimeRows>,
+    bool,
 );
 
-fn retire_shortcut_runtime_inputs(ui: &Ui) {
+fn retire_shortcut_runtime_inputs(ui: &Ui, include_save: bool) {
     let compat = shortcut_action_cache(ui, "property-compat");
     let save = shortcut_action_cache(ui, "save");
     ui.ctx().data_mut(|d| {
         d.remove::<ShortcutActionHistory<ShortcutCompatStampTarget>>(compat);
-        d.remove::<ShortcutActionHistory<ShortcutSaveStampTarget>>(save);
+        if include_save {
+            d.remove::<ShortcutActionHistory<ShortcutSaveStampTarget>>(save);
+        }
     });
 }
 
@@ -6331,19 +6486,14 @@ fn shortcut_properties_page(
         retire_shortcut_properties_to_back(bp, ui, back_id);
     }
     let expected = expected.filter(|_| !draft_conflicts);
-    let live_catalog = crate::builtin::library::active_non_steam_runtime_catalog();
     let mut editor = match (old, expected) {
-        (Some(mut editor), Some(_)) => {
-            if refresh_shortcut_runtime_catalog(&mut editor, live_catalog) {
-                retire_shortcut_runtime_inputs(ui);
-                ui.ctx().request_repaint();
-            }
-            Some(editor)
-        }
+        (Some(editor), Some(_)) => Some(editor),
         (None, Some(expected)) => Some(ShortcutPropertiesEditor {
             visit: visit.clone(), page_epoch: bp.page_focus_epoch,
             values: expected.values.clone(), expected, keyboard: None,
-            keyboard_started: 0, limit_rejected: false, compatible: live_catalog,
+            keyboard_started: 0, limit_rejected: false,
+            compatible: Arc::new(crate::builtin::library::non_steam_runtime_catalog_from(false, std::iter::empty())),
+            runtime: Default::default(),
         }),
         _ => None,
     };
@@ -6458,13 +6608,48 @@ fn shortcut_properties_page(
             y += 72.0 * s;
         }
     }
+    let now = Instant::now();
+    // Decky-supplied shortcut literals remain read-only; their existing
+    // Aurora-owned compatibility-pin action uses the same catalog proof.
+    let runtime_scope = live;
+    if runtime_scope {
+        let checked = editor.runtime.advance(now, &editor.values,
+            |receipt| start_shortcut_runtime_scan(&f.app._rt, ui.ctx(), receipt));
+        if let Some(rows) = checked {
+            let freshly_verified = editor.runtime.can_save_pin(now, &editor.values);
+            let had_pin_edit = editor.values.pin != editor.expected.values.pin;
+            if refresh_shortcut_runtime_catalog(&mut editor, rows) {
+                // A fresh scan with a different set/order is never permission
+                // to save the older review. The user must review it again.
+                editor.runtime.verified = None;
+                retire_shortcut_runtime_inputs(ui, had_pin_edit);
+                ui.ctx().request_repaint();
+            } else if freshly_verified {
+                // The Review action and the final Save cannot share a held A
+                // or the release of the same touchscreen gesture.
+                retire_shortcut_runtime_inputs(ui, true);
+                ui.ctx().request_repaint();
+            }
+        }
+        ui.ctx().request_repaint_after(editor.runtime.next_wake(now));
+    } else {
+        // The cached labels may be painted passively, but no receipt or
+        // checked pin survives a non-editable/covered editor frame.
+        editor.runtime = Default::default();
+    }
     let pin_label = shortcut_runtime_pin_label(&editor.compatible, &editor.values.pin);
-    let label = format!("{}: {}", t!("Compatibility"), pin_label);
+    let label = if runtime_scope && !editor.runtime.fresh(now) {
+        let status = if editor.runtime.pending.is_some() { t!("Checking…") } else { t!("Unavailable") };
+        format!("{}: {pin_label} · {status}", t!("Compatibility"))
+    } else {
+        format!("{}: {pin_label}", t!("Compatibility"))
+    };
     let pin_id = editor_id(4);
     let pin_at = pos2(left, y);
     let pin_width = paint::pill_width(ui, true, &label, s);
     let controller_before = bp.focus.controller_press_on(pin_id);
-    let can_cycle_pin = shortcut_runtime_can_cycle(&editor.compatible, &editor.values.pin);
+    let can_cycle_pin = runtime_scope && editor.runtime.fresh(now) && !editor.runtime.verifying()
+        && shortcut_runtime_can_cycle(&editor.compatible, &editor.values.pin);
     let (_, pick) = button(bp, ui, f, pin_id, pin_at, 0.0, Some(icons::GEAR), &label,
         if can_cycle_pin { Kind::Secondary } else { Kind::Muted }, None);
     let stamp = ShortcutActionStamp {
@@ -6483,15 +6668,20 @@ fn shortcut_properties_page(
     y += 76.0 * s;
     let id = editor_id(5);
     let at = pos2(left, y);
-    let wanted = paint::pill_width(ui, true, t!("Save"), s);
+    let pin_changed = editor.values.pin != editor.expected.values.pin;
+    let pin_verified = editor.runtime.can_save_pin(now, &editor.values);
+    let save_label = if !pin_changed || pin_verified { t!("Save") }
+        else if editor.runtime.verifying() { t!("Checking…") } else { t!("Review") };
+    let wanted = paint::pill_width(ui, true, save_label, s);
     let controller_before = bp.focus.controller_press_on(id);
     let dirty = editor.values != editor.expected.values;
     let too_long = [&editor.values.name, &editor.values.exe, &editor.values.start_dir, &editor.values.args]
         .into_iter().zip([&editor.expected.values.name, &editor.expected.values.exe,
             &editor.expected.values.start_dir, &editor.expected.values.args])
         .any(|(value, old)| value != old && value.chars().count() > PROPERTY_TEXT_LIMIT);
-    let pin_allowed = shortcut_runtime_pin_allowed(&editor.expected.values, &editor.values, &editor.compatible);
-    let (_, save) = button(bp, ui, f, id, at, 0.0, Some(icons::CHECK), t!("Save"),
+    let pin_allowed = !pin_changed || (runtime_scope && editor.runtime.fresh(now) && !editor.runtime.verifying()
+        && shortcut_runtime_pin_allowed(&editor.expected.values, &editor.values, &editor.compatible));
+    let (_, save) = button(bp, ui, f, id, at, 0.0, Some(icons::CHECK), save_label,
         if dirty && !too_long && pin_allowed { Kind::Primary } else { Kind::Muted }, None);
     // The previous frame must have painted this exact complete draft and active
     // runtime catalog. Input-only changes never commit on the same frame or via
@@ -6499,24 +6689,21 @@ fn shortcut_properties_page(
     let stamp = ShortcutActionStamp {
         visit: visit.clone(), page_epoch: editor.page_epoch, stage: "properties", action: "save",
         control: id, online: f.app.state.online(),
-        target: (editor.expected.clone(), editor.values.clone(), editor.compatible.clone()),
+        target: (editor.expected.clone(), editor.values.clone(),
+            pin_changed.then(|| editor.compatible.clone()), pin_verified),
         name: row.name.clone(), cover: row.custom_cover.clone(),
         rect: shortcut_button_hit_rect(at, wanted, s, paint::is_steam_skin_ctx(ui.ctx())), clip,
     };
     let apply = visible_shortcut_action(bp, ui, stamp, &save, controller_before, settled,
         live && dirty && !too_long && pin_allowed && requested.is_none());
     if apply {
-        let pin_changed = editor.values.pin != editor.expected.values.pin;
-        let commit_catalog = pin_changed.then(crate::builtin::library::active_non_steam_runtime_catalog);
-        if let Some(live_catalog) = commit_catalog.as_ref()
-            && *live_catalog != editor.compatible
-        {
-            // Discovery changed between the painted catalog and Save: retire
-            // stale options/inputs without committing or switching a stored pin.
-            refresh_shortcut_runtime_catalog(&mut editor, live_catalog.clone());
-            retire_shortcut_runtime_inputs(ui);
+        if pin_changed && !pin_verified {
+            editor.runtime.request_verification(now, &editor.values);
+            retire_shortcut_runtime_inputs(ui, true);
             ui.ctx().request_repaint();
         } else {
+            let commit_catalog = pin_changed.then_some(editor.compatible.as_slice());
+            editor.runtime.verified = None;
             let result = with_library(f.app, f.actions, |lib, ctx| {
                 active_shortcut_count(lib, ctx.state, visit.owner)?;
                 let fresh = lib.shortcut_property_draft(visit.owner, visit.key);
@@ -6524,7 +6711,7 @@ fn shortcut_properties_page(
                 let saved = lib.commit_shortcut_properties_in_catalog(
                     editor.expected.as_ref(),
                     editor.values.clone(),
-                    commit_catalog.as_deref(),
+                    commit_catalog,
                 );
                 Some(saved.map(|key| {
                     let readback = lib.shortcut_property_draft(visit.owner, key)
@@ -8388,6 +8575,77 @@ mod m29l_library_facets_tests {
     }
 
     #[test]
+    fn w53_shortcut_runtime_catalog_slow_refresh_never_blocks_paint_or_saves_retired_pin() {
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let default = ShortcutPropertyValues::default();
+        let draft = ShortcutPropertyValues { pin: Some("fixture-tool".into()), ..default.clone() };
+        let catalog = Arc::new(vec![(None, "Default".into()), (draft.pin.clone(), "Fixture".into())]);
+        let removed = Arc::new(vec![(None, "Default".into())]);
+        let never_start = |_| panic!("the pending/fresh snapshot must not start a second read");
+        let mut state = ShortcutRuntimeRead::default();
+
+        let mut browse = None;
+        assert!(state.advance(now, &draft, |receipt| { browse = Some(receipt); true }).is_none());
+        for frame in 1..600 {
+            assert!(state.advance(at(frame), &draft, never_start).is_none());
+            assert!(!state.fresh(at(frame)));
+        }
+        assert!(shortcut_runtime_pin_allowed(&default, &default, &[]),
+            "a text-only edit still needs no runtime catalog");
+        assert!(browse.unwrap().set(ShortcutRuntimeCompletion {
+            finished: at(600), rows: Some(catalog.clone()),
+        }).is_ok());
+        let accepted = state.advance(at(601), &draft, never_start).unwrap();
+        assert!(Arc::ptr_eq(&accepted, &catalog));
+        assert!(!state.can_save_pin(at(601), &draft), "preview cannot authorize a write");
+
+        state.request_verification(at(602), &draft);
+        let mut previous_visit = None;
+        assert!(state.advance(at(603), &draft, |receipt| { previous_visit = Some(receipt); true }).is_none());
+        // Visit retirement uses a new state, not the receipt of the replaced
+        // editor. An old result arriving after the new one cannot authorize it.
+        let mut reentered = ShortcutRuntimeRead::default();
+        let mut current_visit = None;
+        assert!(reentered.advance(at(604), &draft, |receipt| { current_visit = Some(receipt); true }).is_none());
+        assert!(current_visit.unwrap().set(ShortcutRuntimeCompletion {
+            finished: at(620), rows: Some(catalog.clone()),
+        }).is_ok());
+        assert!(previous_visit.unwrap().set(ShortcutRuntimeCompletion {
+            finished: at(625), rows: Some(catalog.clone()),
+        }).is_ok());
+        assert!(Arc::ptr_eq(&reentered.advance(at(626), &draft, never_start).unwrap(), &catalog));
+        assert!(!reentered.can_save_pin(at(626), &draft));
+
+        reentered.request_verification(at(627), &draft);
+        let mut verify = None;
+        assert!(reentered.advance(at(628), &draft, |receipt| { verify = Some(receipt); true }).is_none());
+        assert!(verify.unwrap().set(ShortcutRuntimeCompletion {
+            finished: at(640), rows: Some(removed.clone()),
+        }).is_ok());
+        assert!(Arc::ptr_eq(&reentered.advance(at(641), &draft, never_start).unwrap(), &removed));
+        assert!(!reentered.can_save_pin(at(641), &draft), "a removed tool cannot pass fresh review");
+        assert!(!shortcut_runtime_pin_allowed(&default, &draft, &removed));
+
+        reentered.request_verification(at(642), &draft);
+        let mut verify = None;
+        assert!(reentered.advance(at(643), &draft, |receipt| { verify = Some(receipt); true }).is_none());
+        assert!(verify.unwrap().set(ShortcutRuntimeCompletion {
+            finished: at(650), rows: Some(catalog.clone()),
+        }).is_ok());
+        assert!(reentered.advance(at(651), &draft, never_start).is_some());
+        assert!(reentered.can_save_pin(at(651), &draft));
+        assert!(!reentered.can_save_pin(at(5650), &draft), "expired proof cannot be reused");
+        let mut next = None;
+        assert!(reentered.advance(at(5650), &draft, |receipt| { next = Some(receipt); true }).is_none());
+        assert!(next.unwrap().set(ShortcutRuntimeCompletion {
+            finished: at(5700), rows: Some(catalog),
+        }).is_ok());
+        assert!(reentered.advance(at(5701), &draft, never_start).is_some());
+        assert!(!reentered.can_save_pin(at(5701), &draft), "a passive refresh cannot renew old approval");
+    }
+
+    #[test]
     fn m29l_shortcut_runtime_catalog_refresh_removal_reorder_broken_pin_and_decky() {
         use crate::builtin::library::{non_steam_runtime_catalog_from, Library};
 
@@ -8457,7 +8715,8 @@ mod m29l_library_facets_tests {
             keyboard: None,
             keyboard_started: 0,
             limit_rejected: false,
-            compatible: catalog_a.clone(),
+            compatible: Arc::new(catalog_a.clone()),
+            runtime: Default::default(),
         };
 
         // 1. Existing unavailable stored pin is retained and labeled without selecting another runtime.
@@ -8520,7 +8779,7 @@ mod m29l_library_facets_tests {
             action: "save",
             control: save_id,
             online: true,
-            target: (ed.expected.clone(), ed.values.clone(), ed.compatible.clone()),
+            target: (ed.expected.clone(), ed.values.clone(), Some(ed.compatible.clone()), false),
             name: "Local Game".into(),
             cover: None,
             rect: save_rect,
@@ -8546,7 +8805,7 @@ mod m29l_library_facets_tests {
             Some(Some("GE-Proton9-1".to_owned()))
         );
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            retire_shortcut_runtime_inputs(ui);
+            retire_shortcut_runtime_inputs(ui, true);
             bp.recording_fresh_a = true;
             bp.focus.begin(ui, None, true);
             let before = bp.focus.controller_press_on(compat_id);
@@ -8624,7 +8883,8 @@ mod m29l_library_facets_tests {
             keyboard: None,
             keyboard_started: 0,
             limit_rejected: false,
-            compatible: catalog_a,
+            compatible: Arc::new(catalog_a),
+            runtime: Default::default(),
         };
         decky_editor.values.pin = Some("GE-Proton9-2".into());
         assert!(refresh_shortcut_runtime_catalog(&mut decky_editor, catalog_removed));
