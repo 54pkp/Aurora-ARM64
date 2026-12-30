@@ -1915,10 +1915,44 @@ impl Album {
         let image = origin.ok_or(ShotError::Missing).and_then(|original|
             self.load_d01_target_with_while(original, thumbnail, current));
         if image.is_err() {
-            self.inspected = None;
-            self.selected_id = None;
+            self.clear_trim_selection();
         }
         (image, false)
+    }
+
+    // The scan is still a useful inventory, but its numeric browse cursor
+    // is not the reviewed asset. The existing out-of-range selection state
+    // has no current path, label, stamp, action or local focus.
+    fn clear_trim_selection(&mut self) {
+        self.at = usize::MAX;
+        self.label.clear();
+        self.inspected = None;
+        self.selected_id = None;
+    }
+
+    // If a worker's result is replaced before UI delivery, the prior
+    // inspected original is the only possible fallback. Transfer its
+    // already-verified identity/metadata only if both album snapshots and
+    // the currently anchored recording still agree. Never decode here.
+    fn recover_trim_origin_from(&mut self, previous: &Album) -> bool {
+        self.clear_trim_selection();
+        let Some(origin) = MediaD01Origin::capture(previous, previous.at) else { return false; };
+        if !origin.is_prepared(previous) || !previous.publication_clip_current() {
+            return false;
+        }
+        let Some(index) = origin.requested_index(self) else { return false; };
+        let Some(stamp) = origin.stamp else { return false; };
+        self.at = index;
+        self.inspected = Some(stamp);
+        self.selected_id = Some(FileIdentity(stamp.0, stamp.1));
+        if !origin.is_prepared(self) || !self.publication_clip_current() {
+            self.clear_trim_selection();
+            return false;
+        }
+        self.label = display_name(&self.names, index);
+        self.sizes[index] = stamp.2;
+        self.durations[index] = previous.durations.get(previous.at).copied().flatten();
+        true
     }
 
     // A validated trim result may focus exactly its publication. If it was
@@ -6746,10 +6780,23 @@ impl Gallery {
     }
 
     fn reveal_trim_output(&mut self, tile: Id) {
+        self.reveal_trim_return(Some(tile));
+    }
+
+    fn trim_selection_absent(&self) -> bool {
+        self.shot_error == Some(ShotError::Missing)
+            && self.album.as_ref().is_none_or(|a| a.at == usize::MAX
+                && a.inspected.is_none() && a.selected_id.is_none())
+    }
+
+    fn reveal_trim_return(&mut self, tile: Option<Id>) {
         self.pending_focus = None;
         self.steam_grid_focus = None;
+        self.steam_shelf_focus_origin = None;
+        self.steam_shelf_focus_anchor = None;
+        if tile.is_none() { self.steam_shelf_anchor = None; }
         self.steam_shelf_return = self.preview_visit.filter(|&visit| visit != 0).map(|visit|
-            MediaShelfReturn { tile: Some(tile), fraction: None, visit: Some(visit) });
+            MediaShelfReturn { tile, fraction: None, visit: Some(visit) });
     }
 
     fn start_playback(&mut self, origin: Id, source: PathBuf, f: &mut Frame, ctx: &egui::Context, view_epoch:u64) {
@@ -7165,7 +7212,18 @@ impl Gallery {
                 Ok(Some((mut album, mut image, mut focus_new_clip))) => {
                     // A real receipt can outlive its pathname. Rejoin at the
                     // single delivery edge too, before scheduling output focus.
-                    if focus_new_clip && (self.pending_recording_focus || self.pending_trim_focus)
+                    if self.pending_trim_focus && (focus_new_clip || album.inspected.is_some())
+                        && !album.publication_clip_current()
+                    {
+                        // Output or fallback changed after the worker prepared
+                        // it. Do not transfer its image or focus to a namesake.
+                        let recovered = self.album.as_ref()
+                            .is_some_and(|prior| album.recover_trim_origin_from(prior));
+                        if !recovered { album.clear_trim_selection(); }
+                        image = Some(if recovered { Ok(None) } else { Err(ShotError::Missing) });
+                        focus_new_clip = false;
+                        self.refresh = true;
+                    } else if focus_new_clip && self.pending_recording_focus
                         && !album.publication_clip_current()
                     {
                         album.inspected = None;
@@ -7200,16 +7258,36 @@ impl Gallery {
                         let tile = (focus_new_clip && album.inspected.is_some() && !album.names.is_empty())
                             .then(|| album.tile_focus_id(album.at));
                         self.finish_steam_asset_return(anchor, tile);
-                    }else if focus_new_clip && !tab_changed && !sort_changed && self.step == 0
+                    }else if (focus_new_clip || self.pending_trim_focus)
+                        && !tab_changed && !sort_changed && self.step == 0
                         && self.page_step == 0 && self.select_index.is_none()
                         && !self.fullscreen && !self.filter_dropdown_open
                         && self.steam_overlay.is_none()
                         && self.confirm.is_none() && self.trim.is_none()
                     {
-                        if self.pending_trim_focus && is_steam_skin(ctx) {
-                            // Reveal through the live shelf projection, not an
-                            // unconditional activation of a stale tile ID.
-                            self.reveal_trim_output(album.tile_focus_id(album.at));
+                        if self.pending_trim_focus {
+                            // Exactly one reviewed output OR exact original.
+                            // Without either, the shelf return is deliberately
+                            // neutral, not the first/nearest scanned item.
+                            let tile = album.publication_clip_current()
+                                .then(|| album.tile_focus_id(album.at));
+                            if tile.is_none() {
+                                // A final delivery-edge revocation also retires
+                                // the cursor/image, not just the focus plan.
+                                album.clear_trim_selection();
+                                image = Some(Err(ShotError::Missing));
+                            }
+                            if is_steam_skin(ctx) {
+                                if let Some(tile) = tile {
+                                    self.reveal_trim_output(tile);
+                                } else {
+                                    self.reveal_trim_return(None);
+                                }
+                            } else {
+                                self.pending_focus = Some(if tile.is_some() {
+                                    shot_focus_id()
+                                } else { control_id(0) });
+                            }
                         } else {
                             if self.pending_recording_focus && is_steam_skin(ctx) {
                                 self.steam_grid_focus = None;
@@ -7253,6 +7331,13 @@ impl Gallery {
                     }
                 }
                 Ok(None) => {
+                    let missing_trim = self.pending_trim_focus || self.trim_selection_absent();
+                    if self.pending_trim_focus && !tab_changed && !sort_changed
+                        && self.step == 0 && self.page_step == 0 && self.select_index.is_none()
+                    {
+                        if is_steam_skin(ctx) { self.reveal_trim_return(None); }
+                        else { self.pending_focus = Some(control_id(0)); }
+                    }
                     if self.asset_return_pending{
                         self.asset_return_pending = false;
                         if let Some(anchor) = self.asset_return.take() {
@@ -7261,13 +7346,20 @@ impl Gallery {
                         self.d01_cancel_edge = true;
                     }
                     self.failed = false;
-                    self.shot_error = None;
+                    self.shot_error = missing_trim.then_some(ShotError::Missing);
                     self.page_paint = None; self.album = None;
                     self.texture = None;
                     self.step = 0;
                     self.page_step = 0;
                 }
                 _ => {
+                    let missing_trim = self.pending_trim_focus || self.trim_selection_absent();
+                    if self.pending_trim_focus && !tab_changed && !sort_changed
+                        && self.step == 0 && self.page_step == 0 && self.select_index.is_none()
+                    {
+                        if is_steam_skin(ctx) { self.reveal_trim_return(None); }
+                        else { self.pending_focus = Some(control_id(0)); }
+                    }
                     if self.asset_return_pending{
                         self.asset_return_pending = false;
                         if let Some(anchor) = self.asset_return.take() {
@@ -7276,7 +7368,7 @@ impl Gallery {
                         self.d01_cancel_edge = true;
                     }
                     self.failed = true;
-                    self.shot_error = None;
+                    self.shot_error = missing_trim.then_some(ShotError::Missing);
                     self.page_paint = None; self.album = None;
                     self.texture = None;
                     self.step = 0;
@@ -7353,6 +7445,7 @@ impl Gallery {
         let rejected_previous = self.shot_error == Some(ShotError::Missing)
             && self.album.as_ref().is_some_and(|a| !a.names.is_empty()
                 && a.inspected.is_none() && a.selected_id.is_none());
+        let rejected_trim_selection = self.trim_selection_absent();
         let mut selected_path = if steam { None } else {
             select_index.and_then(|index| self.album.as_ref()?.entry_path(index))
         };
@@ -7531,6 +7624,16 @@ impl Gallery {
                             .and_then(|origin| origin.exact_or_distinct(&a, target.index));
                         let (image, _) = a.load_gallery_selection_while(exact.as_ref(), &current);
                         return (a, image, false);
+                    }
+                    // A failed trim return has no selected asset at all.
+                    // Fresh passive inventories (including a sort or a later
+                    // arrival in an empty inventory) cannot manufacture one.
+                    // A real explicit row selection/new scope still works.
+                    if passive && wanted.is_none() && !fresh && !switch && !tab_changed
+                        && rejected_trim_selection
+                    {
+                        a.clear_trim_selection();
+                        return (a, Some(Err(ShotError::Missing)), false);
                     }
                     // Passive refresh cannot re-arm a previously rejected
                     // replacement; a real new click still reaches the branch above.
@@ -9981,11 +10084,10 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         .unwrap_or_else(|| format!("App #{app_id}"));
     let game_title = resolve_game_name(id);
     let total_shots = bp.media.album.as_ref().filter(|_| same).map_or(0, |a| a.names.len());
-    let active_idx = bp
-        .media
-        .album
-        .as_ref()
-        .map_or(0, |a| a.at.min(a.names.len().saturating_sub(1)));
+    // Do not clamp the explicit no-selection marker to an unrelated last row.
+    let active_idx = bp.media.album.as_ref().map_or(usize::MAX, |a| {
+        if a.at == usize::MAX { usize::MAX } else { a.at.min(a.names.len().saturating_sub(1)) }
+    });
     let page = bp.media.page_paint(same, id, &game_title, steam_album_window(total_shots), total_shots);
     let cloud_query = bp.media.cloud_query(f.app, id, same);
     let mut cloud_coverage = if same && !show_shared && !scope.online
@@ -11349,6 +11451,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     }
 
     let active_tile = bp.media.album.as_ref()
+        .filter(|album| active_idx < album.names.len())
         .map_or_else(shot_focus_id, |album| album.tile_focus_id(active_idx));
     if open_fullscreen_req && has_decoded && next_tab.is_none() {
         bp.media.open_local_steam_fullscreen(&mut bp.focus, active_tile,
@@ -17125,6 +17228,15 @@ mod tests {
             |path, _| { assert_eq!(path, source); None }, &|| true);
         assert!(image.is_ok() && !focused);
         assert_eq!(replaced.current_local_path().as_ref(), Some(&source));
+        // The same source witness is also the only allowed late-delivery
+        // restoration. Keep the verified inventory entries and exact focus.
+        let mut late = scan();
+        assert!(late.recover_trim_origin_from(&absent));
+        assert_eq!(late.current_local_path().as_ref(), Some(&source));
+        let mut gallery = Gallery { preview_visit: Some(12), ..Gallery::default() };
+        gallery.reveal_trim_output(late.tile_focus_id(late.at));
+        let original_tile = gallery.steam_shelf_return.take().unwrap().tile;
+        assert_eq!(original_tile, Some(absent.tile_focus_id(absent.at)));
 
         std::fs::write(&replacement, synthetic_movie(5)).unwrap();
         std::fs::rename(&replacement, &source).unwrap();
@@ -17133,6 +17245,23 @@ mod tests {
             |_, _| panic!("neither replacement may inherit the old review"), &|| true);
         assert!(matches!(image, Err(ShotError::Missing)) && !focused);
         assert!(no_origin.current_local_path().is_none());
+        assert!(no_origin.current_kind().is_none() && no_origin.review_stamp().is_none());
+        assert!(no_origin.label.is_empty() && no_origin.selected_id.is_none());
+        assert_eq!(no_origin.at, usize::MAX);
+        assert!(no_origin.names.len() >= 3, "deselect, do not erase unrelated inventory");
+        assert!(!no_origin.recover_trim_origin_from(&absent));
+        assert!(no_origin.current_local_path().is_none());
+        gallery.shot_error = Some(ShotError::Missing);
+        gallery.album = Some(no_origin);
+        assert!(gallery.trim_selection_absent());
+        gallery.album = None;
+        assert!(gallery.trim_selection_absent(), "a lost root is not a new selection");
+        gallery.reveal_trim_return(None);
+        let unrelated = synthetic_strip_row("recordings/unrelated.mp4", 900, 0);
+        let pose = gallery.steam_shelf_return.take().unwrap();
+        assert!(pose.live_for(12));
+        assert_eq!(pose.resolve(&[&unrelated],false),
+            (steam_shelf_neutral_focus(false),None,None));
     }
 
     #[test]

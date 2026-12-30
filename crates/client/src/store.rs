@@ -213,9 +213,28 @@ fn resolve_config_dir(primary: Option<PathBuf>) -> PathBuf {
 
 #[cfg(not(test))]
 fn resolve_local_data_dir(primary: Option<PathBuf>) -> PathBuf {
-    let dir = primary.filter(|p| !p.as_os_str().is_empty() && p != Path::new(".")).unwrap_or_else(fallback_local_data_dir);
+    let dir = select_local_data_path(primary);
     let _ = ensure_private_dir_at(&dir, None);
     dir
+}
+
+#[cfg(not(test))]
+fn select_local_data_path(primary: Option<PathBuf>) -> PathBuf {
+    primary.filter(|p| !p.as_os_str().is_empty() && p != Path::new(".")).unwrap_or_else(fallback_local_data_dir)
+}
+
+/// Same backup destination as local_data_dir(), without creating its data child
+/// or changing permissions. Managed previews and test profiles cannot fall back
+/// to the signed-in user's actual storage.
+pub(crate) fn local_data_dir_for_read() -> PathBuf {
+    if let Some(root) = preview_root() { return root.join("data"); }
+    #[cfg(all(not(test), target_os = "windows", debug_assertions, feature = "windows-test-profile"))]
+    if windows_test_profile_active() { return test_profile_root().join("data"); }
+    #[cfg(test)]
+    { test_profile_root().join("data") }
+    #[cfg(not(test))]
+    { select_local_data_path(directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")
+        .map(|d| d.data_local_dir().to_path_buf())) }
 }
 
 // The desktop test binary depends on a normal client library: cfg(test) does
@@ -1242,6 +1261,17 @@ mod tests {
         for invalid in ["", "0", "true", "01", " 1", "fixture/path"] {
             assert!(windows_test_profile_marker(Some(OsStr::new(invalid))).is_err());
         }
+    }
+
+    #[test]
+    fn w52_cloud_space_read_path_stays_in_the_synthetic_profile() {
+        let root = test_profile_root();
+        let candidate = root.join("data");
+        // A read must not create the data child or switch to a real profile.
+        // Other tests may already have created this process-wide test child.
+        assert_eq!(local_data_dir_for_read(), candidate);
+        assert_eq!(local_data_dir(), candidate);
+        assert_ne!(config_dir_for_read(), candidate);
     }
 
     #[test]

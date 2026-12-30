@@ -1661,7 +1661,11 @@ mod tests {
 
     #[test]
     fn w52_dualstack_default_handoff_paints_only_same_interface_gateways() {
-        use crate::bigpicture::system::net_diag::EthernetRoutes;
+        use crate::bigpicture::{focus::Scroller, system::net_diag::EthernetRoutes};
+        // Hold the existing test locale lease across construction and paint:
+        // concurrent localization fixtures otherwise change the expected and
+        // produced Unknown/status/field labels between frames.
+        crate::builtin::with_language(i18n::Lang::English, || {
         let wifi_dns = vec!["2001:db8:ffff:abcf:1234:5678:9abc:def0".to_owned()];
         let mut wifi = fixture(&wifi_dns);
         let wifi_device = "wlan-fixture123";
@@ -1683,7 +1687,9 @@ mod tests {
             }),
         };
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 2800.0));
-        let pane = Rect::from_min_size(pos2(200.0, 0.0), vec2(320.0, 2800.0));
+        // A real clipped viewport with independent 150% font/view scaling.
+        // Do not assume all wrapped rows fit even a very tall synthetic pane.
+        let pane = Rect::from_min_size(pos2(200.0, 12.0), vec2(320.0, 720.0));
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         settings_paint::publish_native_text_scale(&ctx, 150);
@@ -1694,33 +1700,77 @@ mod tests {
         let status = format!("{} · ExampleWiFi (74%) · {} · {}: {}",
             t!("Connected"), t!("Wi-Fi"), t!("Internet"), t!("Unknown"));
         wifi.status_label = Some(&status);
+        let mut reveals = 0;
         let mut frame = |wifi: &CachedNetwork<'_>, wired: &EthernetReadback, defaults,
                          key, expected: &str, owner: Option<&str>| {
             let id = info_id(key);
-            focus.current = Some(id);
-            let mut bounds = Rect::NOTHING;
-            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                focus.begin(ui, None, false);
-                let result = draw_with_default_route_interfaces(
-                    ui, &mut focus, pane, pane.x_range(), pane.top(), 1.5, true, Place::Page,
-                    wifi, Some(wireless), Some(wired), None, None, Some(defaults),
-                );
-                assert_eq!(result.action, None);
-                assert_eq!(focus.current, Some(id));
-                bounds = focus.focused().expect("actual focused readout").0;
-            });
-            output.textures_delta.clear();
-            let shape = output.shapes.iter().find_map(|s| match &s.shape {
-                Shape::Text(text) if text.galley.job.text == expected
-                    && bounds.contains(text.pos) => Some(text),
-                _ => None,
-            }).expect("value painted on its own scoped row");
-            assert!(!shape.galley.elided);
-            assert!(bounds.expand(0.5).contains_rect(shape.galley.rect.translate(shape.pos.to_vec2())));
-            if let Some(owner) = owner {
-                assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(text)
-                    if bounds.contains(text.pos) && text.galley.job.text.ends_with(&format!("({owner})")))));
+            let mut draw_frame = |offset: f32| {
+                focus.current = Some(id);
+                let origin = pane.top() - offset;
+                let mut bounds = Rect::NOTHING;
+                let mut extent = 0.0;
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.begin(ui, None, false);
+                    let result = draw_with_default_route_interfaces(
+                        ui, &mut focus, pane, pane.x_range(), origin, 1.5, true, Place::Page,
+                        wifi, Some(wireless), Some(wired), None, None, Some(defaults),
+                    );
+                    assert_eq!(result.action, None);
+                    assert_eq!(focus.current, Some(id));
+                    bounds = focus.focused().expect("actual focused readout").0;
+                    extent = result.next_y - origin;
+                });
+                output.textures_delta.clear();
+                (bounds, extent, output.shapes)
+            };
+            let (mut bounds, extent, mut shapes) = draw_frame(0.0);
+            assert_eq!(bounds.x_range(), pane.x_range());
+            assert!(bounds.height() <= pane.height(), "{key}: fixture row can fit the viewport");
+            if !pane.contains_rect(bounds) {
+                // Focus registers the measured full row even when its paint
+                // is outside the clip. Reveal via the existing scroll model,
+                // then require real visible text, not an offscreen layout.
+                let mut scroll = Scroller::default();
+                scroll.reveal(bounds.top() - pane.top(), bounds.bottom() - pane.top(), pane.height(), 0.0);
+                scroll.clamp(extent, pane.height());
+                assert!(scroll.target > 0.0, "{key}: reveal requires a positive offset");
+                let (revealed, _, shown) = draw_frame(scroll.target);
+                bounds = revealed;
+                shapes = shown;
+                reveals += 1;
             }
+            assert!(pane.expand(0.5).contains_rect(bounds), "{key}: focused readout was not revealed");
+            let clip = bounds.intersect(pane);
+            let heading = match key {
+                "gw" => route_label(t!("Wi-Fi"), "GW"),
+                "gw6" => route_label(t!("Wi-Fi"), "IPv6 GW"),
+                "dns" => route_label(t!("Wi-Fi"), "DNS"),
+                "wired-gw4" => route_label(t!("Ethernet"), "GW"),
+                "wired-gw6" => route_label(t!("Ethernet"), "IPv6 GW"),
+                "wired-dns" => route_label(t!("Ethernet"), "DNS"),
+                "wired-status" => t!("Ethernet").to_owned(),
+                "status" => t!("Wi-Fi status").to_owned(),
+                "default-iface4" => route_label(t!("Default route"), "IPv4"),
+                _ => panic!("unexpected frozen readout key {key}"),
+            };
+            let heading = owner.map_or(heading.clone(), |device| format!("{heading} ({device})"));
+            let painted = |exact: &str| {
+                // line_galley positions the raw origin using galley.rect.min.
+                // Match the row's actual clip and full translated bounds,
+                // not a font-dependent untransformed origin or another row.
+                let text = shapes.iter().find_map(|entry| match &entry.shape {
+                    Shape::Text(text) if entry.clip_rect == clip && text.galley.job.text == exact => Some(text),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("{key}: exact text not painted in its focused row: {exact}"));
+                assert!(!text.galley.elided, "{key}: full text must remain unelided");
+                let painted_bounds = text.galley.rect.translate(text.pos.to_vec2());
+                assert!(bounds.expand(0.5).contains_rect(painted_bounds), "{key}: text outside row");
+                assert!(clip.expand(0.5).contains_rect(painted_bounds), "{key}: text outside visible clip");
+                painted_bounds
+            };
+            let label = painted(&heading);
+            let value = painted(expected);
+            assert!(label.bottom() <= value.top() + 0.5, "{key}: owner label overlaps value");
         };
         let split = [Some("eth-fixture"), Some(wifi_device)];
         let vpn = [Some("vpn-fixture"), Some(wifi_device)];
@@ -1742,6 +1792,9 @@ mod tests {
         wifi.address_receipt_current = false;
         frame(&wifi, &wired, moved, "gw", t!("Unknown"), None);
         frame(&wifi, &wired, moved, "dns", t!("Unknown"), None);
+        drop(frame);
+        assert!(reveals > 0, "frozen case exercised real scroll reveal at large text scale");
+        });
     }
 
     fn fixture(dns: &[String]) -> CachedNetwork<'_> {

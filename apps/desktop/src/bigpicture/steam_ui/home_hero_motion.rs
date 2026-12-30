@@ -1467,11 +1467,20 @@ mod tests {
     }
 
 
+    const M23_CADENCE_HERO_SIZE: egui::Vec2 = egui::Vec2 { x: 1280.0, y: 600.0 };
+
+    #[derive(Debug, PartialEq)]
+    struct M23CadenceMesh {
+        texture: egui::TextureId,
+        alpha: u8,
+        positions: Vec<egui::Pos2>,
+    }
+
     fn m23_cadence_still_frame(
         ctx: &Context, cards: &[HomeCarouselCard], focus: usize, time: f64,
         visible: bool, foreground: bool, animate: bool,
-    ) -> (Vec<(egui::TextureId, u8)>, Duration) {
-        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 600.0));
+    ) -> (Vec<M23CadenceMesh>, Duration) {
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, M23_CADENCE_HERO_SIZE);
         let mut meshes = vec![];
         let mut output = ctx.run_ui(egui::RawInput {
             screen_rect: Some(rect), time: Some(time), ..Default::default()
@@ -1480,8 +1489,11 @@ mod tests {
             let mut shapes = vec![];
             paint(ui, rect, cards, Some(focus), None, time, 1.0, visible, foreground, animate, 1, &mut shapes);
             meshes = shapes.into_iter().filter_map(|shape| match shape {
-                egui::Shape::Mesh(mesh) => Some((mesh.texture_id,
-                    mesh.vertices.iter().map(|v| v.color.a()).max().unwrap_or(0))),
+                egui::Shape::Mesh(mesh) => Some(M23CadenceMesh {
+                    texture: mesh.texture_id,
+                    alpha: mesh.vertices.iter().map(|v| v.color.a()).max().unwrap_or(0),
+                    positions: mesh.vertices.iter().map(|v| v.pos).collect(),
+                }),
                 _ => None,
             }).collect();
         });
@@ -1493,14 +1505,22 @@ mod tests {
     fn m23_hero_real_paint_fade_at_60_120_and_jitter_keeps_held_pose() {
         for (hz, steps) in [(60., &[1][..]), (120., &[1][..]), (120., &[1, 2, 1, 3][..])] {
             let (ctx, stills, cards, urls) = w28_still_fixture();
-            stills.set(&urls[0], true);
-            stills.set(&urls[1], true);
+            // The real loader looks up the render-size/density bucket, not
+            // the raw artwork URL returned by hero_urls.
+            let density = ctx.pixels_per_point();
+            for url in &urls[..2] {
+                stills.set(&home_hero_uri(url, M23_CADENCE_HERO_SIZE, density), true);
+            }
             let sample = |focus, time| m23_cadence_still_frame(&ctx, &cards, focus, time, true, true, true);
-            let a = sample(0, 8.0).0[0].0;
+            let (initial, _) = sample(0, 8.0);
+            assert_eq!(initial.len(), 1, "the first real hero must paint");
+            assert_eq!(initial[0].alpha, 255);
+            let a = initial[0].texture;
             sample(0, 8.25);
             sample(0, 8.5);
             let (start, delay) = sample(1, 9.0);
-            assert_eq!(start, vec![(a, 255)]);
+            assert_eq!(start.len(), 1);
+            assert_eq!((start[0].texture, start[0].alpha), (a, 255));
             assert!(!delay.is_zero() && delay <= Duration::from_millis(9));
             let mut step = 0;
             let mut frame = 0;
@@ -1511,21 +1531,25 @@ mod tests {
                 let at = frame as f64 / hz;
                 let (drawn, delay) = sample(1, 9.0 + at);
                 assert_eq!(drawn.len(), 2);
-                assert_eq!(drawn[0].0, a);
+                assert_eq!(drawn[0].texture, a);
                 let expected = (255. * switch_layers(at, 1).0.alpha).round() as u8;
-                assert!(drawn[1].1.abs_diff(expected) <= 1);
-                assert!(drawn[1].1 >= last);
+                assert!(drawn[1].alpha.abs_diff(expected) <= 1);
+                assert!(drawn[1].alpha >= last);
                 assert!(!delay.is_zero() && delay <= Duration::from_millis(9));
-                last = drawn[1].1;
+                last = drawn[1].alpha;
             }
             let held = sample(1, 9.22).0;
+            assert_eq!(held.len(), 2, "occlusion must hold an in-flight fade");
+            assert_eq!(held[0].texture, a);
+            let b = held[1].texture;
+            assert_ne!(a, b);
             let (hidden, delay) = m23_cadence_still_frame(&ctx, &cards, 1, 30., false, false, true);
             assert!(hidden.is_empty());
             assert_eq!(delay, Duration::MAX);
-            assert_eq!(sample(1, 90.).0, held);
+            assert_eq!(sample(1, 90.).0, held, "wake retains both mesh poses");
             let (settled, delay) = sample(1, 90.10);
             assert_eq!(settled.len(), 1);
-            assert_eq!(settled[0].1, 255);
+            assert_eq!((settled[0].texture, settled[0].alpha), (b, 255));
             assert_eq!(delay, Duration::from_millis(33));
             let (_, delay) = m23_cadence_still_frame(&ctx, &cards, 1, 91., true, true, false);
             assert_eq!(delay, Duration::MAX);

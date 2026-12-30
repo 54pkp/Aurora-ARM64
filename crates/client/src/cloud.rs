@@ -20,6 +20,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod review;
+mod space;
 pub(crate) mod ownership;
 pub(crate) use review::Review;
 pub use review::{
@@ -2493,6 +2494,7 @@ async fn sync_reviewed_inner_with_quota(
     let mut downloads = Vec::new();
     let mut converged = Vec::new();
     let mut conflicts = Vec::new();
+    let mut restore_batch = space::Batch::default();
 
     for (name, path) in &local {
         if revoked(&mut report, valid) {
@@ -2546,6 +2548,14 @@ async fn sync_reviewed_inner_with_quota(
             Plan::Conflict
         } else { plan };
         review.track_transfer(plan, name, path, local_sha.as_deref(), r, tombstones);
+        if matches!(plan, Plan::Conflict | Plan::Download) {
+            restore_batch.add(
+                (plan == Plan::Conflict).then_some(name.as_str()),
+                path,
+                r.filter(|file| file.size_reported).map(|file| file.size),
+                local_sha.as_ref().map(|_| local_size),
+            );
+        }
         match plan {
             Plan::Same => {
                 report.up_to_date += 1;
@@ -2635,6 +2645,34 @@ async fn sync_reviewed_inner_with_quota(
         };
         review.resolve_choice(mode, &choice)
     };
+    // An inspection previews "use cloud"; an answer prices only the files
+    // it actually selected. Never authorize a transfer from a displayed value.
+    let restore_requested = match &resolution {
+        review::ResolutionPlan::Apply { keep_cloud, .. } if !keep_cloud.is_empty() => {
+            restore_batch.select(keep_cloud);
+            true
+        }
+        _ => false,
+    };
+    if restore_requested || (!conflicts.is_empty()
+        && matches!(&resolution, review::ResolutionPlan::Inspect | review::ResolutionPlan::Refresh))
+    {
+        let measured = restore_batch.measure(t.steam_id, t.app_id).await;
+        if revoked(&mut report, valid) {
+            return report;
+        }
+        if let Err(e) = storage.verify() {
+            report.errors.push((String::new(), e));
+            return report;
+        }
+        review.restore_space = Some(measured);
+        if restore_requested && measured.insufficient() {
+            // Return another review before even the first upload, journal
+            // mutation or rollback copy. The user can free room and recheck.
+            report.review_changed = true;
+            return report;
+        }
+    }
     match resolution {
         review::ResolutionPlan::Cancelled | review::ResolutionPlan::Inspect => {
             if !report.conflicts.is_empty() {

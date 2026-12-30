@@ -12463,6 +12463,23 @@ mod tests {
                 supported_languages: if cloud_only { vec!["english".into(), "schinese".into()] } else { vec![] },
                 cloud: Some(Default::default()), ..Default::default()
             })].into_iter().collect());
+            if cloud_only {
+                // Display metadata alone is not a current preference lease. Use the
+                // production reducer's pending -> accepted catalogue publication,
+                // without relaxing the General page's language input gate.
+                let owner = app.state.steam_id;
+                let epoch = app.state.launch_epoch;
+                let publication = |apps| client::Event::CurrentCatalogLicense(
+                    client::CurrentCatalogLicense { owner, epoch, turn: 1, apps },
+                );
+                assert!(!app.state.has_current_catalog_license(id));
+                app.state.apply(&publication(None));
+                assert!(!app.state.has_current_catalog_license(id));
+                app.state.apply(&publication(Some(std::sync::Arc::new(
+                    [id].into_iter().collect(),
+                ))));
+                assert!(app.state.has_current_catalog_license(id));
+            }
             app.local.games.clear();
             app.local.libraries.clear();
             if installed {
