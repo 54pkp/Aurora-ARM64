@@ -9101,6 +9101,10 @@ fn dispatch_accessibility_reader(effect: focus::reader::Effect) {
     match effect {
         focus::reader::Effect::Speak(label) => system::accessibility::reader::speak(&label),
         focus::reader::Effect::Cancel => system::accessibility::reader::cancel(),
+        focus::reader::Effect::CancelClipped => system::accessibility::reader::cancel_clipped(),
+        focus::reader::Effect::RecoverClipped(label) => {
+            let _ = system::accessibility::reader::recover_clipped_for_feedback(&label);
+        }
         focus::reader::Effect::None => {}
     }
     #[cfg(test)]
@@ -9358,6 +9362,9 @@ fn install_accessibility_reader_retained_pass(ctx: &egui::Context) {
                 focus::reader::Effect::Speak(label) => {
                     system::accessibility::reader::speak_for_feedback(&label)
                 }
+                focus::reader::Effect::RecoverClipped(label) => {
+                    system::accessibility::reader::recover_clipped_for_feedback(&label)
+                }
                 effect => {
                     dispatch_accessibility_reader(effect);
                     false
@@ -9587,11 +9594,11 @@ mod reader_boundary_tests {
         fn consume(&mut self, effect: Effect) {
             match effect {
                 Effect::None => {}
-                Effect::Speak(label) => {
+                Effect::Speak(label) | Effect::RecoverClipped(label) => {
                     self.admitted.push(label.clone());
                     self.pending = Some(label);
                 }
-                Effect::Cancel => {
+                Effect::Cancel | Effect::CancelClipped => {
                     self.active = None;
                     self.pending = None;
                     self.cancellations += 1;

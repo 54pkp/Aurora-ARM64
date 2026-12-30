@@ -55,12 +55,27 @@ struct Utterance {
     language: i18n::Lang,
 }
 
+// Metadata only: an interrupted offer is never a source of speech text.
+#[derive(Clone, Copy)]
+struct OfferTiming {
+    ready_at: Instant,
+    expires_at: Instant,
+}
+
+impl From<&Utterance> for OfferTiming {
+    fn from(job: &Utterance) -> Self {
+        Self { ready_at: job.ready_at, expires_at: job.expires_at }
+    }
+}
+
 struct Mailbox {
     settings: ReaderSettings,
     language: i18n::Lang,
     generation: u64,
     pending: Option<Utterance>,
     active: Option<u64>,
+    active_unhanded: Option<OfferTiming>,
+    clipped_offer: Option<OfferTiming>,
     paused: bool,
     wake_epoch: u64,
     // A real inability to establish termination of our owned child is a
@@ -82,6 +97,8 @@ impl Default for Mailbox {
             generation: 0,
             pending: None,
             active: None,
+            active_unhanded: None,
+            clipped_offer: None,
             paused: false,
             wake_epoch: live_wake_epoch(),
             drain_uncertain: false,
@@ -99,11 +116,14 @@ impl Mailbox {
     fn retire(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.pending = None;
+        self.active_unhanded = None;
+        self.clipped_offer = None;
     }
 
     // Frame-end no-focus cancellation may be called more than once. Wake
     // only when a pending or still-current active ticket actually exists.
     fn revoke_if_live(&mut self) -> bool {
+        self.clipped_offer = None;
         if self.pending.is_none() && self.active != Some(self.generation) {
             return false;
         }
@@ -115,6 +135,35 @@ impl Mailbox {
         if self.wake_epoch == live { return false; }
         self.wake_epoch = live;
         self.revoke_if_live()
+    }
+
+    fn cancel_clipped(&mut self, now: Instant) -> bool {
+        let timing = self.pending.as_ref().map(OfferTiming::from)
+            .or(self.active_unhanded).filter(|t| now < t.expires_at);
+        let revoked = self.revoke_if_live();
+        if revoked {
+            self.clipped_offer = timing;
+        }
+        revoked
+    }
+
+    fn recover_clipped(&mut self, text: &str, now: Instant, language: i18n::Lang) -> SpeechAdmission {
+        if self.observe_wake(live_wake_epoch()) {
+            return SpeechAdmission::WakeOnly;
+        }
+        let Some(timing) = self.clipped_offer.take().filter(|t| now < t.expires_at) else {
+            return SpeechAdmission::Unchanged;
+        };
+        let admitted = self.admit_current(text, now, language);
+        if admitted == SpeechAdmission::Claimed {
+            if let Some(job) = &mut self.pending {
+                // One more real retained paint can recover a lost offer, but
+                // cannot renew its queue lifetime or reset the settle clock.
+                job.ready_at = timing.ready_at;
+                job.expires_at = timing.expires_at;
+            }
+        }
+        admitted
     }
 
     fn resume_boundary(&mut self, boundary: ResumeBoundary) -> bool {
@@ -188,7 +237,7 @@ impl Mailbox {
     fn worker_start_failed(&mut self) {
         self.worker_started = false;
         self.failed = self.settings.enabled;
-        self.pending = None;
+        self.revoke_if_live();
     }
 
     fn wake_on_revoke(&mut self) -> SpeechAdmission {
@@ -200,6 +249,7 @@ impl Mailbox {
     }
 
     fn admit(&mut self, text: &str, now: Instant, live: i18n::Lang) -> SpeechAdmission {
+        self.clipped_offer = None;
         let wake_retired = self.observe_wake(live_wake_epoch());
         let result = self.admit_current(text, now, live);
         if wake_retired && result == SpeechAdmission::Unchanged { SpeechAdmission::WakeOnly }
@@ -333,7 +383,14 @@ impl Mailbox {
         }
         let job = self.pending.take()?;
         self.active = Some(job.generation);
+        self.active_unhanded = Some(OfferTiming::from(&job));
         Some(job)
+    }
+
+    fn mark_handoff(&mut self, generation: u64) {
+        if self.active == Some(generation) {
+            self.active_unhanded = None;
+        }
     }
 
     fn finish(&mut self, generation: u64, success: Option<bool>) {
@@ -341,6 +398,7 @@ impl Mailbox {
             return;
         }
         self.active = None;
+        self.active_unhanded = None;
         if self.current(generation) {
             if let Some(success) = success {
                 self.failed = !success;
@@ -437,6 +495,41 @@ pub(crate) fn speak_for_feedback(text: &str) -> bool {
     }
     // Unsupported platforms and test binaries must not launch a program or
     // retain speech text even if a preference is enabled.
+    #[cfg(not(all(target_os = "linux", not(test))))]
+    {
+        let _ = text;
+        false
+    }
+}
+
+/// The ROOT arbiter calls this only for one verified clipped frame of the
+/// same public logical row. Speech is still revoked immediately.
+pub(crate) fn cancel_clipped() {
+    let engine = engine();
+    let changed = engine.lock().cancel_clipped(Instant::now());
+    if changed {
+        engine.changed.notify_one();
+    }
+}
+
+/// The arbiter supplies fresh retained text for the exact returning row.
+pub(crate) fn recover_clipped_for_feedback(text: &str) -> bool {
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        let engine = engine();
+        let result = {
+            let mut state = engine.lock();
+            if state.worker_started {
+                state.recover_clipped(text, Instant::now(), i18n::language())
+            } else {
+                SpeechAdmission::Unchanged
+            }
+        };
+        if result != SpeechAdmission::Unchanged {
+            engine.changed.notify_one();
+        }
+        result == SpeechAdmission::Claimed
+    }
     #[cfg(not(all(target_os = "linux", not(test))))]
     {
         let _ = text;
@@ -715,7 +808,7 @@ mod linux {
             return handoff_allowed(engine, job).then_some(false);
         }
         {
-            let state = engine.lock();
+            let mut state = engine.lock();
             if !state.can_handoff_at(job, i18n::language(), Instant::now()) {
                 return None;
             }
@@ -725,6 +818,7 @@ mod linux {
             // EOF is part of the short handoff. Do not let a revocation
             // slip between this check/write and committing the input.
             drop(stdin);
+            state.mark_handoff(job.generation);
         }
         // After the text is handed off, keep the existing active time
         // budget and revocation checks; queue age must not clip live speech.
@@ -757,6 +851,70 @@ mod tests {
 
     fn on() -> ReaderSettings {
         ReaderSettings { enabled: true, ..Default::default() }
+    }
+
+    #[test]
+    fn w52_reader_clipped_pending_and_pre_handoff_recover_from_a_fresh_offer_without_time_renewal() {
+        let now = Instant::now();
+        let ms = |n| now + Duration::from_millis(n);
+        let en = i18n::Lang::English;
+        for pre_handoff in [false, true] {
+            let mut m = Mailbox::default();
+            assert!(m.configure(on(), en));
+            m.offer_at("Initial public focus", now);
+            let preceding = m.take_speech().unwrap();
+            m.mark_handoff(preceding.generation);
+            assert_eq!(m.admit("Old slider 23%", ms(4), en), SpeechAdmission::Claimed);
+            m.finish(preceding.generation, None);
+            assert_eq!(m.pending.as_ref().unwrap().ready_at, ms(79));
+            let in_flight = pre_handoff.then(|| m.take_speech().unwrap());
+            assert!(m.cancel_clipped(ms(85)));
+            assert!(m.pending.is_none());
+            if let Some(old) = in_flight {
+                assert!(!m.can_handoff_at(&old, en, ms(86)));
+                m.finish_drained(old.generation, en, None, true);
+            }
+            assert_eq!(m.recover_clipped("Fresh painted label", ms(90), en), SpeechAdmission::Claimed);
+            assert_eq!(m.recover_clipped("Duplicate retained pass", ms(91), en), SpeechAdmission::Unchanged);
+            let job = m.take_speech().unwrap();
+            assert_eq!(job.text, "Fresh painted label");
+            assert_eq!(job.ready_at, ms(79));
+            assert_eq!(job.expires_at, ms(504));
+            assert!(m.can_handoff_at(&job, en, ms(503)));
+            assert!(!m.can_handoff_at(&job, en, ms(504)));
+        }
+    }
+
+    #[test]
+    fn w52_reader_clipping_does_not_replay_spoken_text_or_cross_real_boundaries() {
+        let now = Instant::now();
+        let tick = |ms| now + Duration::from_millis(ms);
+        let en = i18n::Lang::English;
+        for boundary in ["handoff", "ordinary cancel", "expiry", "wake", "pause", "locale", "settings", "new focus", "second gap"] {
+            let mut m = Mailbox::default();
+            m.configure(on(), en);
+            m.offer_at("Original public focus", now);
+            if boundary == "handoff" {
+                let handed = m.take_speech().unwrap();
+                m.mark_handoff(handed.generation);
+            }
+            let gap = if boundary == "expiry" { tick(500) } else { tick(16) };
+            assert!(m.cancel_clipped(gap));
+            match boundary {
+                "ordinary cancel" => { m.revoke_if_live(); }
+                "wake" => { m.observe_wake(live_wake_epoch().wrapping_add(1)); }
+                "pause" => { m.resume_boundary(ResumeBoundary::Suspend); }
+                "locale" => { m.configure(on(), i18n::Lang::French); }
+                "settings" => { m.configure(ReaderSettings { rate: 40, ..on() }, en); }
+                "new focus" => { m.admit("A different row", tick(22), en); }
+                "second gap" => { m.cancel_clipped(tick(32)); }
+                _ => {}
+            }
+            let retry = m.recover_clipped("Fresh public focus", gap + Duration::from_millis(20), en);
+            assert_ne!(retry, SpeechAdmission::Claimed, "{boundary}");
+            assert_eq!(m.pending.as_ref().map(|u| u.text.as_str()),
+                (boundary == "new focus").then_some("A different row"), "{boundary}");
+        }
     }
 
     #[test]
@@ -1130,6 +1288,10 @@ mod tests {
             match focus::end(ctx, true) {
                 focus::Effect::Speak(label) => { assert!(state.offer_at(&label, now)); }
                 focus::Effect::Cancel => { state.revoke_if_live(); }
+                focus::Effect::CancelClipped => { state.cancel_clipped(now); }
+                focus::Effect::RecoverClipped(label) => {
+                    state.recover_clipped(&label, now, i18n::Lang::English);
+                }
                 focus::Effect::None => {}
             }
         }).textures_delta.clear();
@@ -1276,6 +1438,55 @@ mod tests {
         retained_focus(&ctx,&mut state,now,None);
         assert!(matches!(state.next_work(now+FOCUS_SETTLE,en),Work::Idle));
         assert_eq!(sink.0.len(),2);
+    }
+
+    #[test]
+    fn w52_reader_same_page_reflow_recovers_only_a_not_yet_delivered_focus() {
+        let ctx = egui::Context::default();
+        let mut box_ = Mailbox::default();
+        let en = i18n::Lang::English;
+        let page = focus::Scope { owner: 1, login: 2, visit: 3, layer: focus::Layer::Page };
+        let row = egui::Id::new("public slider");
+        let public = "UI Text Scale 125%";
+        let start = Instant::now();
+        box_.configure(on(), en);
+        accept_probe(&mut box_, start, en);
+        let frame = |box_: &mut Mailbox, tick, visible, covered| {
+            let at = start + Duration::from_millis(tick);
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx();
+                focus::begin(ctx, true);
+                let scope = (!covered).then_some(page);
+                focus::begin_layer(ctx, scope);
+                if visible { focus::offer_reader_label(ctx, row, true, public); }
+                let boundary = focus::select_public(ctx, scope, (!covered).then_some(row), visible.then_some(row));
+                if boundary == focus::Effect::Cancel { box_.revoke_if_live(); }
+                match focus::end(ctx, true) {
+                    focus::Effect::Speak(label) => { box_.admit(&label, at, en); }
+                    focus::Effect::Cancel => { box_.revoke_if_live(); }
+                    focus::Effect::CancelClipped => { box_.cancel_clipped(at); }
+                    focus::Effect::RecoverClipped(label) => { box_.recover_clipped(&label, at, en); }
+                    focus::Effect::None => {}
+                }
+            }).textures_delta.clear();
+        };
+        frame(&mut box_, 0, true, false);
+        frame(&mut box_, 16, false, false);
+        assert!(box_.pending.is_none());
+        frame(&mut box_, 32, true, false);
+        frame(&mut box_, 48, true, false);
+        let at = start + Duration::from_millis(48);
+        let job = ready(&mut box_, at, en);
+        let mut sink = FakeOutput::default();
+        assert!(sink.handoff(&box_, &job, en));
+        box_.mark_handoff(job.generation);
+        frame(&mut box_, 64, false, false);
+        frame(&mut box_, 80, true, false);
+        assert!(box_.pending.is_none());
+        box_.finish_drained(job.generation, en, None, true);
+        frame(&mut box_, 96, false, true);
+        assert!(box_.clipped_offer.is_none() && box_.pending.is_none());
+        assert_eq!(sink.0, [(public.to_owned(), en)]);
     }
 
     #[test]
@@ -1440,6 +1651,9 @@ mod tests {
                 let speech = match focus::end(ctx, true) {
                     focus::Effect::Speak(label) => state.admit(&label, at, lang) == SpeechAdmission::Claimed,
                     focus::Effect::Cancel => { state.revoke_if_live(); false }
+                    focus::Effect::CancelClipped => { state.cancel_clipped(at); false }
+                    focus::Effect::RecoverClipped(label) =>
+                        state.recover_clipped(&label, at, lang) == SpeechAdmission::Claimed,
                     focus::Effect::None => false,
                 };
                 nav_sound::finish_reader_feedback(ctx, true, speech);
