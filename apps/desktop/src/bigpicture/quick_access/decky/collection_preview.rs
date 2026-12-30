@@ -1780,4 +1780,87 @@ mod tests {
         assert_eq!(plan.collections.len(), 1);
         assert_eq!(plan.collections[0].name, "Proton Mirror");
     }
+
+    #[test]
+    fn m28w_card_status_transition_retires_input_and_blocks_non_unique_buttons() {
+        let visible = BTreeSet::from([10, 20, 30]);
+        let emu_input = CandidateInput {
+            name: "Armada Emulators".into(),
+            category: Some("Emulation".into()),
+            appids: vec![10, 20],
+        };
+        let store_input = CandidateInput {
+            name: "Armada Store Packs".into(),
+            category: Some("Store".into()),
+            appids: vec![30],
+        };
+
+        let mut first = ManualPreview::new(
+            718,
+            Some(718),
+            "Armada Store",
+            &visible,
+            &[],
+            std::slice::from_ref(&emu_input),
+        )
+        .unwrap();
+        let emu_id = first.candidates()[0].id.clone();
+        assert_eq!(emu_id, candidate_id("armada emulators"));
+
+        let mut gate = ReviewInput::default();
+        gate.replace(1, false);
+        assert!(!gate.presented(2, true, false, false)); // first live paint never arms
+        assert!(gate.presented(3, true, false, false)); // continuous live paint arms
+        assert!(first.toggle(&emu_id));
+        assert_eq!(first.selected_count(), 1);
+
+        // Status refresh arrives while contact is held; "Armada Emulators" is now
+        // an existing shelf and must not remain a selectable button.
+        let prev_gen = gate.generation();
+        first.cancel();
+        let existing = vec![ExistingCollection {
+            name: "Armada Emulators".into(),
+            appids: BTreeSet::from([10, 20]),
+        }];
+        let mut refreshed = ManualPreview::new(
+            718,
+            Some(718),
+            "Armada Store",
+            &visible,
+            &existing,
+            &[emu_input, store_input],
+        )
+        .unwrap();
+        gate.replace(4, true);
+        assert_ne!(gate.generation(), prev_gen);
+        assert!(!gate.presented(4, true, true, true));
+        assert!(!gate.presented(5, true, false, true)); // release from held press drains
+        assert!(gate.presented(6, true, false, false)); // fresh frame arms
+
+        let emu_row = refreshed
+            .candidates()
+            .iter()
+            .find(|c| c.id == emu_id)
+            .expect("card identity remains deterministic");
+        assert_eq!(emu_row.duplicate, DuplicateStatus::Unchanged);
+        assert!(!refreshed.toggle(&emu_id));
+        assert!(!refreshed.set_selected(&emu_id, true));
+
+        let store_id = refreshed
+            .candidates()
+            .iter()
+            .find(|c| c.name == "Armada Store Packs")
+            .unwrap()
+            .id
+            .clone();
+        assert!(refreshed.toggle(&store_id));
+        assert_eq!(refreshed.selected_count(), 1);
+
+        // Clean cancellation drops selection and prevents post-cancel activation.
+        refreshed.cancel();
+        assert!(refreshed.is_cancelled());
+        assert_eq!(refreshed.selected_count(), 0);
+        assert!(!refreshed.toggle(&store_id));
+        assert_eq!(refreshed.commit_plan(718, &[]), Err(PreviewError::Cancelled));
+    }
 }
