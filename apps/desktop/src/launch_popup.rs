@@ -699,6 +699,9 @@ impl LaunchProgress {
         {
             return None;
         }
+        if outcome.terminal() {
+            p.clear_preparation_feedback();
+        }
         match outcome {
             client::LaunchOutcome::Failed(_) | client::LaunchOutcome::CloudFailed(_) => {
                 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1557,6 +1560,7 @@ pub struct LaunchPopup {
     prefix_cleanup_scope: Option<client::LaunchScope>,
     preparation_detail: Option<String>,
     shader_detail: Option<String>,
+    shader_progress: Option<f32>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     cancel_arm: CancelArm,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1872,8 +1876,20 @@ impl LaunchPopup {
         self.cancel_request = CancelRequest::Idle;
         self.cancel_unavailable = false;
         self.retry_not_queued = false;
-        self.preparation_detail = None;
+        self.clear_preparation_feedback();
         true
+    }
+
+    fn clear_preparation_feedback(&mut self) {
+        self.preparation_detail = None;
+        self.shader_detail = None;
+        self.shader_progress = None;
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn set_shader_feedback(&mut self, stage: Option<client::LaunchPreparationStage>) {
+        self.shader_detail = stage.and_then(shader_stage_detail);
+        self.shader_progress = stage.and_then(shader_stage_progress);
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1948,6 +1964,7 @@ impl LaunchPopup {
             prefix_cleanup_scope: None,
             preparation_detail: None,
             shader_detail: None,
+            shader_progress: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             cancel_arm: CancelArm::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2951,7 +2968,7 @@ fn settle_selected_copy(progress: &mut LaunchProgress, slot: &mut Option<LaunchP
         popup.cancel_unavailable = false;
         popup.revoke_progress_input();
         popup.retry_not_queued = false;
-        popup.preparation_detail = None;
+        popup.clear_preparation_feedback();
         // The exact new worker receipt is the only way a same-instance retry
         // can replace its old scoped turn. Nothing in the pre-State hook writes it.
         progress.scoped_popup=Some(ScopedPopup {
@@ -3859,6 +3876,15 @@ fn shader_count_detail(done: u32, total: u32) -> String {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn shader_stage_progress(stage: client::LaunchPreparationStage) -> Option<f32> {
+    match stage {
+        client::LaunchPreparationStage::ShaderCompiling { done, total }
+            if total > 0 && done <= total => Some(done as f32 / total as f32),
+        _ => None,
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn shader_stage_detail(stage: client::LaunchPreparationStage) -> Option<String> {
     use client::LaunchPreparationStage::*;
     Some(match stage {
@@ -3884,9 +3910,9 @@ fn popup_shader_stage(
     if !matches!(popup.stage, Stage::Launching) || popup.copy_pending.is_some() {
         return None;
     }
-    let scope = state.launch_scope?;
+    let scope = state.pending_launch_cancel_scope(popup.app_id)?;
     if !progress.scoped_popup.is_some_and(|bound|
-        bound.matches(scope.owner, scope.login_epoch, popup.app_id, scope.turn, popup.instance))
+        bound.matches(scope.owner, scope.login_epoch, scope.app_id, scope.turn, popup.instance))
     {
         return None;
     }
@@ -3977,7 +4003,6 @@ fn scoped_launch_preparation_detail(
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        if scope.phase != LaunchPhase::Prepare { return None; }
         let (copy, _) = popup.copy_origin.as_ref()?;
         // Existing in-memory selected rows only. The exact accepted copy
         // and actor receipt carry path/turn identity; never probe the disk
@@ -3985,18 +4010,34 @@ fn scoped_launch_preparation_detail(
         let mut rows = installations.iter().filter(|row| copy.matches_row(row));
         let row = rows.next()?;
         if rows.next().is_some() { return None; }
-        install_preparation_detail(state.launch_preparation_for(scope.app_id, &row.install_dir)?.stage)
+        scoped_preparation_worker_detail(state, scope, &row.install_dir)
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     { let _ = installations; None }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn install_preparation_detail(stage: client::LaunchPreparationStage) -> Option<String> {
-    // Terminal/partial install receipts are not success or a continuing
-    // worker. The existing launch outcome/failure card remains authoritative.
-    matches!(stage, client::LaunchPreparationStage::InstallPreparing)
-        .then(|| t!("Running install script…").to_owned())
+fn scoped_preparation_worker_detail(
+    state: &client::State, scope: client::LaunchScope, dir: &std::path::Path,
+) -> Option<String> {
+    let current = state.pending_launch_cancel_scope(scope.app_id)?;
+    if !current.same_turn(&scope) { return None; }
+    let receipt = state.launch_preparation_for(scope.app_id, dir)?;
+    preparation_worker_caption(current.phase, receipt.stage).map(str::to_owned)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn preparation_worker_caption(
+    phase: client::LaunchPhase, stage: client::LaunchPreparationStage,
+) -> Option<&'static str> {
+    // A terminal receipt is not a successful launch or proof of cleanup.
+    // The launch outcome/failure card remains authoritative.
+    Some(match (phase, stage) {
+        (client::LaunchPhase::Prepare, client::LaunchPreparationStage::InstallPreparing) =>
+            t!("Running install script…"),
+        (_, client::LaunchPreparationStage::RuntimePreparing) => t!("Preparing Proton runtime…"),
+        _ => return None,
+    })
 }
 
 // Project the shared submission only into the exact bound popup, never a
@@ -4023,7 +4064,12 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if !matches!(p.stage, Stage::Failed { .. }) { p.recheck_offer = None; p.family_recheck = None; }
         p.cancel_request.expire(now);
-        p.shader_detail = popup_shader_detail(&app.state, &app.launch_progress, p, &app.local);
+        p.clear_preparation_feedback();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let shader_stage = popup_shader_stage(&app.state, &app.launch_progress, p, &app.local);
+            p.set_shader_feedback(shader_stage);
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let steam = crate::bigpicture::is_steam_skin_ctx(ctx);
@@ -4034,7 +4080,9 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
                 p.native_cancel_scope(&app.launch_progress, &app.state)
             } else { None };
             p.steam_abort_clock.sync(cancel_scope, now);
-            p.preparation_detail = if steam {
+            p.preparation_detail = if !matches!(p.stage, Stage::Launching) {
+                None
+            } else if steam {
                 scoped_launch_preparation_detail(&app.state, &app.launch_progress, p, &app.local.installations)
             } else {
                 preparation_detail(&app.state, p.app_id)
@@ -4044,7 +4092,9 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
         // their original local preparation readout; do not invent a copy.
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         {
-            p.preparation_detail = preparation_detail(&app.state, p.app_id);
+            if matches!(p.stage, Stage::Launching) {
+                p.preparation_detail = preparation_detail(&app.state, p.app_id);
+            }
         }
     }
     let Some(p) = &app.launch_popup else { return };
@@ -4943,13 +4993,28 @@ fn paint_steam_launch_stage(
                 } else { None };
                 let noninterruptible = (preparing && abort==SteamLaunchAbort::CloseOnly)
                     .then(|| t!("Return to game details without cancelling the launch."));
-                if let Some(text) = popup.cancel_request.feedback(abort==SteamLaunchAbort::Unavailable)
-                    .or(evidence).or(noninterruptible) {
+                let cancel_feedback = popup.cancel_request.feedback(abort==SteamLaunchAbort::Unavailable);
+                if let Some(text) = cancel_feedback.or(evidence).or(noninterruptible) {
                     // Show only evidence owned by this card. Cancel feedback
                     // still wins; ordinary unproven stages remain spinner-only.
                     let width = (stage_rect.width() - 32.0 * css_s).max(1.0);
                     let galley = p.layout(text.to_owned(), w::font(18.0 * css_s), SpPalette::GREYNEUTRAL_12, width);
-                    let (spinner_stage, text_pos) = steam_progress_feedback_layout(stage_rect, galley.size(), css_s);
+                    let mut size = galley.size();
+                    let bar_h = zoo::PROGRESS_BAR_HEIGHT_CSS * css_s;
+                    let gap = 8.0 * css_s;
+                    let progress = popup.shader_progress.filter(|_| preparing && visible
+                        && cancel_feedback.is_none() && popup.shader_detail.is_some()
+                        && stage_rect.height() >= size.y + bar_h + 2.0 * gap
+                        && stage_rect.width() >= 64.0 * css_s);
+                    if progress.is_some() { size.y += gap + bar_h; }
+                    let (spinner_stage, text_pos) = steam_progress_feedback_layout(stage_rect, size, css_s);
+                    if let Some(frac) = progress {
+                        let bar_rect = egui::Rect::from_center_size(
+                            pos2(stage_rect.center().x, text_pos.y + size.y - bar_h * 0.5),
+                            vec2(width.min(320.0 * css_s), bar_h),
+                        );
+                        zoo::paint_zoo_progress_bar(&stage_painter, bar_rect, Some(frac), 0.0, css_s);
+                    }
                     animate_visible_spinner = paint_steamos_launch_spinner(&stage_painter, spinner_stage, css_s, now, spinner);
                     stage_painter.galley(text_pos, galley, SpPalette::GREYNEUTRAL_12);
                 } else {
@@ -5739,12 +5804,19 @@ mod tests {
 
     #[test]
     fn w47_install_preparation_is_only_live_worker_not_completion_or_failure() {
+        use client::LaunchPhase::*;
         use client::LaunchPreparationStage::*;
-        assert_eq!(install_preparation_detail(InstallPreparing).as_deref(),
+        assert_eq!(preparation_worker_caption(Prepare, InstallPreparing),
             Some(t!("Running install script…")));
-        for stage in [InstallFailed, InstallCompleted, InstallPartial { completed: 1 },
-            InstallExecutedUnconfirmed { completed: 1 }, ShaderCompiled] {
-            assert!(install_preparation_detail(stage).is_none());
+        assert!(preparation_worker_caption(Cloud, InstallPreparing).is_none());
+        for phase in [Prepare, Cloud, Spawn] {
+            assert_eq!(preparation_worker_caption(phase, RuntimePreparing),
+                Some(t!("Preparing Proton runtime…")));
+            for stage in [RuntimePreparationEnded, InstallFailed, InstallCompleted,
+                InstallPartial { completed: 1 }, InstallExecutedUnconfirmed { completed: 1 },
+                ShaderCompiled] {
+                assert!(preparation_worker_caption(phase, stage).is_none());
+            }
         }
     }
 
@@ -5854,6 +5926,11 @@ mod tests {
     #[test]
     fn w39_shader_detail_uses_only_real_counts_and_terminal_stages() {
         use client::LaunchPreparationStage::*;
+        assert_eq!(shader_stage_progress(ShaderCompiling { done: 0, total: 0 }), None);
+        assert_eq!(shader_stage_progress(ShaderCompiling { done: 2, total: 6 }), Some(2.0 / 6.0));
+        assert_eq!(shader_stage_progress(ShaderCompiling { done: 4, total: 4 }), Some(1.0));
+        assert_eq!(shader_stage_progress(ShaderCompiling { done: 4, total: 3 }), None);
+        assert_eq!(shader_stage_progress(ShaderCompiled), None);
         let waiting = shader_stage_detail(ShaderCompiling { done: 0, total: 0 });
         assert_eq!(waiting.as_deref(), Some(t!("Processing Vulkan shaders…")));
         for (done, total) in [(1, 0), (4, 3), (4, 4)] {
@@ -5866,6 +5943,80 @@ mod tests {
         assert_ne!(shader_stage_detail(ShaderDegraded), shader_stage_detail(ShaderNotStarted));
         assert_ne!(shader_stage_detail(ShaderReapFailed), shader_stage_detail(ShaderReaped));
         assert_eq!(shader_stage_detail(InstallPreparing), None);
+    }
+
+
+    #[test]
+    fn w53_steam_launch_progress_requires_scoped_counts_and_fits_at_150_percent() {
+        use client::LaunchPreparationStage::ShaderCompiling;
+        for scale in [1.0, 1.5] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut fonts = egui::FontDefinitions::default();
+            let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+            for font in [w::font_medium(14.0), w::font_bold(17.0)] {
+                fonts.families.insert(font.family, fallback.clone());
+            }
+            ctx.set_fonts(fonts);
+            let screen = egui::Rect::from_min_size(pos2(12.0, 16.0), vec2(480.0, 270.0));
+            ctx.data_mut(|d| {
+                use crate::bigpicture::steam_skin_switch::ActiveSkin;
+                d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+            });
+            let theme = ui::Theme::default();
+            let mut popup = LaunchPopup::new(42, "Synthetic".into(), 1.0);
+            let presentation = ProgressPresentation {
+                scale,
+                reduced_motion: true,
+                focused_action: None,
+                glyph_family: GlyphFamily::Keyboard,
+                swap_face_ink: false,
+            };
+            for (stage, replacement, cancelled, want_bar) in [
+                (Some(ShaderCompiling { done: 0, total: 0 }), false, false, false),
+                (Some(ShaderCompiling { done: 2, total: 6 }), false, false, true),
+                (Some(ShaderCompiling { done: 2, total: 6 }), false, true, false),
+                (None, true, false, false),
+            ] {
+                if replacement {
+                    popup = LaunchPopup::new(43, "Other synthetic game".into(), 2.0);
+                    assert!(popup.shader_detail.is_none() && popup.preparation_detail.is_none());
+                    assert!(popup.shader_progress.is_none());
+                } else {
+                    popup.set_shader_feedback(stage);
+                }
+                popup.cancel_request = if cancelled { CancelRequest::Rejected } else { CancelRequest::Idle };
+                for frame in 0..2 {
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), ..Default::default()
+                    }, |_| {
+                        assert_eq!(progress_card_scaled(&ctx, &theme, &popup, Preparation::Local,
+                            presentation), None);
+                    });
+                    textures.finish(&mut out);
+                    let (rects, _, _, _) = collect_shapes_and_texts(&out.shapes);
+                    let tracks: Vec<_> = rects.iter().filter(|r| r.fill == zoo::PROGRESS_BAR_TRACK_BG).collect();
+                    let fills: Vec<_> = rects.iter().filter(|r| r.fill == zoo::PROGRESS_BAR_FILL_BG).collect();
+                    if frame == 1 {
+                        let expected = if want_bar { 1 } else { 0 };
+                        assert_eq!(tracks.len(), expected);
+                        assert_eq!(fills.len(), expected);
+                    }
+                    if let ([track], [fill]) = (tracks.as_slice(), fills.as_slice()) {
+                        let css_s = chrome::steam_launcher_css_scale(screen, scale, ctx.pixels_per_point());
+                        let footer_h = chrome::standard_launcher_footer_height(screen, css_s);
+                        assert!(screen.contains_rect(track.rect) && track.rect.bottom() < screen.bottom() - footer_h);
+                        assert!(track.rect.contains_rect(fill.rect));
+                        assert!((fill.rect.width() / track.rect.width() - 1.0 / 3.0).abs() < 0.02);
+                    }
+                }
+            }
+            popup.preparation_detail = Some("Fixture".into());
+            popup.set_shader_feedback(Some(ShaderCompiling { done: 2, total: 6 }));
+            popup.clear_preparation_feedback();
+            assert!(popup.shader_detail.is_none() && popup.preparation_detail.is_none()
+                && popup.shader_progress.is_none());
+        }
     }
 
     #[test]

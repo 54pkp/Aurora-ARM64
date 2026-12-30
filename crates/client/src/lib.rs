@@ -2617,6 +2617,10 @@ impl std::fmt::Debug for ShaderPreparationTicket {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchPreparationStage {
+    /// The current launch admitted its exact copy to the Proton prefix worker.
+    RuntimePreparing,
+    /// Retire the running label without implying success or verified cleanup.
+    RuntimePreparationEnded,
     InstallPreparing,
     InstallCompleted,
     InstallFailed,
@@ -5620,5 +5624,42 @@ mod w13_explicit_admission_tests {
             session: scope, group: 2, room: 3, lease: 4,
         }));
         assert!(rx.try_recv().is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod w53_runtime_preparation_receipt_tests {
+    use super::*;
+    use LaunchPreparationStage::{RuntimePreparing, RuntimePreparationEnded};
+
+    #[test]
+    fn same_copy_proton_runtime_readback_retires_without_reviving_on_next_turn() {
+        let mut state = state::State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 2 });
+        let scope = LaunchScope { owner: 7, login_epoch: 2, app_id: 42, turn: 3,
+            phase: LaunchPhase::Cloud };
+        state.apply(&Event::LaunchScoped { scope, outcome: LaunchOutcome::Begun });
+        let a = std::path::PathBuf::from("/fixture/copy-a");
+        let b = std::path::PathBuf::from("/fixture/copy-b");
+        let ticket = ShaderPreparationTicket { scope: LaunchScope { phase: LaunchPhase::Spawn,
+            ..scope }, worker: 9, connection: 4, canonical_copy: a.clone() };
+        let receipt = |stage, sequence| Event::LaunchPreparation(LaunchPreparationReceipt {
+            ticket: ticket.clone(), stage, skip: None, selected_dir: a.clone(), sequence,
+        });
+        state.apply(&receipt(RuntimePreparing, 1));
+        let observed = state.launch_preparation_for(42, &a).unwrap();
+        assert_eq!(observed.stage, RuntimePreparing);
+        assert!(observed.skip.is_none());
+        assert!(state.launch_preparation_for(42, &b).is_none());
+        assert!(state.launch_preparation_for(99, &a).is_none());
+        state.apply(&receipt(RuntimePreparationEnded, 2));
+        state.apply(&receipt(RuntimePreparing, 1));
+        assert_eq!(state.launch_preparation_for(42, &a).unwrap().stage, RuntimePreparationEnded);
+        let next = LaunchScope { turn: 4, phase: LaunchPhase::Prepare, ..scope };
+        state.apply(&Event::LaunchScoped { scope: next, outcome: LaunchOutcome::Begun });
+        state.apply(&receipt(RuntimePreparing, 3));
+        assert!(state.launch_preparation_for(42, &a).is_none());
     }
 }

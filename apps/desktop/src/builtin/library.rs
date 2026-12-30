@@ -9103,7 +9103,8 @@ impl Library {
                                 use client::LaunchPreparationStage::*;
                                 !matches!(r.stage, ShaderCompiled | ShaderDegraded | ShaderNotStarted
                                     | ShaderSkipped | ShaderReaped | InstallCompleted | InstallFailed
-                                    | InstallPartial { .. } | InstallExecutedUnconfirmed { .. })
+                                    | InstallPartial { .. } | InstallExecutedUnconfirmed { .. }
+                                    | RuntimePreparing | RuntimePreparationEnded)
                             }) => {
                                 use client::LaunchPreparationStage::*;
                                 if let Some(receipt) = ctx.state.launch_preparation_for(id, &g.install_dir) {
