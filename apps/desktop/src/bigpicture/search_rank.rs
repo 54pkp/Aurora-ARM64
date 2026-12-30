@@ -480,7 +480,7 @@ pub(crate) fn cmp_normalized(a: &str, b: &str) -> Ordering {
 }
 
 struct NormalizedChars<'a> {
-    chars: std::iter::Peekable<std::str::Chars<'a>>,
+    chars: KeyboardChars<'a>,
     lower: Option<std::char::ToLowercase>,
     emitted_any: bool,
     pending_space: bool,
@@ -489,7 +489,7 @@ struct NormalizedChars<'a> {
 impl<'a> NormalizedChars<'a> {
     #[inline]
     fn new(text: &'a str) -> Self {
-        Self { chars: text.chars().peekable(), lower: None, emitted_any: false, pending_space: false }
+        Self { chars: KeyboardChars::new(text), lower: None, emitted_any: false, pending_space: false }
     }
 }
 
@@ -505,7 +505,7 @@ impl Iterator for NormalizedChars<'_> {
             }
             self.lower = None;
         }
-        while let Some(ch) = next_keyboard_char(&mut self.chars) {
+        for ch in self.chars.by_ref() {
             if ch.is_whitespace() {
                 if self.emitted_any {
                     self.pending_space = true;
@@ -559,7 +559,7 @@ fn match_title(
     None
 }
 
-/// Compose canonical Hangul and adjacent kana marks, fold full-width ASCII (`！..=～`) to ASCII, lowercase via Unicode case
+/// Compose canonical keyboard sequences, fold full-width ASCII (`！..=～`) to ASCII, lowercase via Unicode case
 /// mapping, and collapse all whitespace runs to a single ASCII space into `out`.
 fn normalize_into(text: &str, out: &mut String) {
     out.clear();
@@ -581,8 +581,7 @@ fn normalize_into(text: &str, out: &mut String) {
         return;
     }
     let mut pending_space = false;
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = next_keyboard_char(&mut chars) {
+    for ch in KeyboardChars::new(text) {
         if ch.is_whitespace() {
             if !out.is_empty() {
                 pending_space = true;
@@ -626,6 +625,185 @@ pub(crate) fn next_keyboard_char(chars: &mut std::iter::Peekable<std::str::Chars
         return Some(composed);
     }
     Some(fold_keyboard_char(ch))
+}
+
+
+/// The filter, ranking and title tie-break share this stream. Keep ordinary
+/// scalar input and simple adjacent Latin pairs allocation-free. Only a
+/// multi-mark Latin segment needs scratch space for canonical ordering.
+pub(crate) struct KeyboardChars<'a> {
+    chars: std::iter::Peekable<std::str::Chars<'a>>,
+    pending: std::vec::IntoIter<char>,
+}
+
+impl<'a> KeyboardChars<'a> {
+    pub(crate) fn new(text: &'a str) -> Self {
+        Self { chars: text.chars().peekable(), pending: Vec::new().into_iter() }
+    }
+}
+
+impl Iterator for KeyboardChars<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        if let Some(mark) = self.pending.next() {
+            return Some(mark);
+        }
+        let mut base = next_keyboard_char(&mut self.chars)?;
+        if !is_latin_keyboard_starter(base)
+            || !self.chars.peek().is_some_and(|&mark| latin_combining_class(mark) != 0)
+        {
+            return Some(base);
+        }
+        if base.is_ascii() {
+            let mut look = self.chars.clone();
+            if let Some(mark) = look.next()
+                && !matches!(mark, '\u{0340}' | '\u{0341}' | '\u{0343}' | '\u{0344}')
+                && !look.peek().is_some_and(|&next| latin_combining_class(next) != 0)
+            {
+                // If no canonical mapping exists, leave the mark for the next
+                // iteration rather than strip or fold it into the plain letter.
+                if let Some(composed) = compose_latin_pair(base, mark) {
+                    self.chars = look;
+                    return Some(composed);
+                }
+                return Some(base);
+            }
+        }
+
+        // A precomposed starter can itself contain a mark which must be
+        // ordered against incoming marks, e.g. â + dot-below equals ậ.
+        let mut marks = Vec::new();
+        while let Some((starter, mark)) = decompose_latin_pair(base) {
+            marks.push(mark);
+            base = starter;
+        }
+        marks.reverse();
+        while let Some(mark) = self.chars.next_if(|&mark| latin_combining_class(mark) != 0) {
+            match mark {
+                '\u{0340}' => marks.push('\u{0300}'),
+                '\u{0341}' => marks.push('\u{0301}'),
+                '\u{0343}' => marks.push('\u{0313}'),
+                '\u{0344}' => marks.extend(['\u{0308}', '\u{0301}']),
+                _ => marks.push(mark),
+            }
+        }
+        // Stable sort preserves distinctions between marks of equal class. A
+        // mark that did not compose blocks another of the same class.
+        marks.sort_by_key(|&mark| latin_combining_class(mark));
+        let mut blocking_class = 0;
+        marks.retain(|&mark| {
+            let class = latin_combining_class(mark);
+            if blocking_class < class && let Some(composed) = compose_latin_pair(base, mark) {
+                base = composed;
+                false
+            } else {
+                blocking_class = class;
+                true
+            }
+        });
+        self.pending = marks.into_iter();
+        Some(base)
+    }
+}
+
+fn is_latin_keyboard_starter(ch: char) -> bool {
+    ch.is_ascii_alphabetic()
+        || matches!(ch, '\u{00c0}'..='\u{02af}' | '\u{1d00}'..='\u{1eff}'
+            | '\u{2c60}'..='\u{2c7f}' | '\u{a720}'..='\u{a7ff}' | '\u{ab30}'..='\u{ab6f}')
+            && ch.is_alphabetic()
+}
+
+fn latin_combining_class(mark: char) -> u8 {
+    match mark {
+        '\u{0300}'..='\u{0314}' => 230,
+        '\u{0315}' => 232,
+        '\u{0316}'..='\u{0319}' => 220,
+        '\u{031a}' => 232,
+        '\u{031b}' => 216,
+        '\u{031c}'..='\u{0320}' => 220,
+        '\u{0321}'..='\u{0322}' => 202,
+        '\u{0323}'..='\u{0326}' => 220,
+        '\u{0327}'..='\u{0328}' => 202,
+        '\u{0329}'..='\u{0333}' => 220,
+        '\u{0334}'..='\u{0338}' => 1,
+        '\u{0339}'..='\u{033c}' => 220,
+        '\u{033d}'..='\u{0344}' => 230,
+        '\u{0345}' => 240,
+        '\u{0346}' => 230,
+        '\u{0347}'..='\u{0349}' => 220,
+        '\u{034a}'..='\u{034c}' => 230,
+        '\u{034d}'..='\u{034e}' => 220,
+        '\u{0350}'..='\u{0352}' => 230,
+        '\u{0353}'..='\u{0356}' => 220,
+        '\u{0357}' => 230,
+        '\u{0358}' => 232,
+        '\u{0359}'..='\u{035a}' => 220,
+        '\u{035b}' => 230,
+        '\u{035c}' => 233,
+        '\u{035d}'..='\u{035e}' => 234,
+        '\u{035f}' => 233,
+        '\u{0360}'..='\u{0361}' => 234,
+        '\u{0362}' => 233,
+        '\u{0363}'..='\u{036f}' => 230,
+        _ => 0,
+    }
+}
+
+// Unicode 13.0.0 canonical NFC pairs for Latin letters using U+0300–036F
+// (no compatibility, accent-stripping or locale-specific substitutions).
+// Each string is successive (starter, composed) chars for the given mark.
+const LATIN_MARK_PAIRS: &[(char, &str)] = &[
+    ('\u{0300}', "AÀEÈIÌNǸOÒUÙWẀYỲaàeèiìnǹoòuùwẁyỳÂẦÊỀÔỒÜǛâầêềôồüǜĂẰăằĒḔēḕŌṐōṑƠỜơờƯỪưừ"),
+    ('\u{0301}', "AÁCĆEÉGǴIÍKḰLĹMḾNŃOÓPṔRŔSŚUÚWẂYÝZŹaácćeégǵiíkḱlĺmḿnńoópṕrŕsśuúwẃyýzźÂẤÅǺÆǼÇḈÊẾÏḮÔỐÕṌØǾÜǗâấåǻæǽçḉêếïḯôốõṍøǿüǘĂẮăắĒḖēḗŌṒōṓŨṸũṹƠỚơớƯỨưứ"),
+    ('\u{0302}', "AÂCĈEÊGĜHĤIÎJĴOÔSŜUÛWŴYŶZẐaâcĉeêgĝhĥiîjĵoôsŝuûwŵyŷzẑẠẬạậẸỆẹệỌỘọộ"),
+    ('\u{0303}', "AÃEẼIĨNÑOÕUŨVṼYỸaãeẽiĩnñoõuũvṽyỹÂẪÊỄÔỖâẫêễôỗĂẴăẵƠỠơỡƯỮưữ"),
+    ('\u{0304}', "AĀEĒGḠIĪOŌUŪYȲaāeēgḡiīoōuūyȳÄǞÆǢÕȬÖȪÜǕäǟæǣõȭöȫüǖǪǬǫǭȦǠȧǡȮȰȯȱḶḸḷḹṚṜṛṝ"),
+    ('\u{0306}', "AĂEĔGĞIĬOŎUŬaăeĕgğiĭoŏuŭȨḜȩḝẠẶạặ"),
+    ('\u{0307}', "AȦBḂCĊDḊEĖFḞGĠHḢIİMṀNṄOȮPṖRṘSṠTṪWẆXẊYẎZŻaȧbḃcċdḋeėfḟgġhḣmṁnṅoȯpṗrṙsṡtṫwẇxẋyẏzżŚṤśṥŠṦšṧſẛṢṨṣṩ"),
+    ('\u{0308}', "AÄEËHḦIÏOÖUÜWẄXẌYŸaäeëhḧiïoötẗuüwẅxẍyÿÕṎõṏŪṺūṻ"),
+    ('\u{0309}', "AẢEẺIỈOỎUỦYỶaảeẻiỉoỏuủyỷÂẨÊỂÔỔâẩêểôổĂẲăẳƠỞơởƯỬưử"),
+    ('\u{030a}', "AÅUŮaåuůwẘyẙ"),
+    ('\u{030b}', "OŐUŰoőuű"),
+    ('\u{030c}', "AǍCČDĎEĚGǦHȞIǏKǨLĽNŇOǑRŘSŠTŤUǓZŽaǎcčdďeěgǧhȟiǐjǰkǩlľnňoǒrřsštťuǔzžÜǙüǚƷǮʒǯ"),
+    ('\u{030f}', "AȀEȄIȈOȌRȐUȔaȁeȅiȉoȍrȑuȕ"),
+    ('\u{0311}', "AȂEȆIȊOȎRȒUȖaȃeȇiȋoȏrȓuȗ"),
+    ('\u{031b}', "OƠUƯoơuư"),
+    ('\u{0323}', "AẠBḄDḌEẸHḤIỊKḲLḶMṂNṆOỌRṚSṢTṬUỤVṾWẈYỴZẒaạbḅdḍeẹhḥiịkḳlḷmṃnṇoọrṛsṣtṭuụvṿwẉyỵzẓƠỢơợƯỰưự"),
+    ('\u{0324}', "UṲuṳ"),
+    ('\u{0325}', "AḀaḁ"),
+    ('\u{0326}', "SȘTȚsștț"),
+    ('\u{0327}', "CÇDḐEȨGĢHḨKĶLĻNŅRŖSŞTŢcçdḑeȩgģhḩkķlļnņrŗsştţ"),
+    ('\u{0328}', "AĄEĘIĮOǪUŲaąeęiįoǫuų"),
+    ('\u{032d}', "DḒEḘLḼNṊTṰUṶdḓeḙlḽnṋtṱuṷ"),
+    ('\u{032e}', "HḪhḫ"),
+    ('\u{0330}', "EḚIḬUṴeḛiḭuṵ"),
+    ('\u{0331}', "BḆDḎKḴLḺNṈRṞTṮZẔbḇdḏhẖkḵlḻnṉrṟtṯzẕ"),
+];
+
+fn compose_latin_pair(base: char, mark: char) -> Option<char> {
+    let i = LATIN_MARK_PAIRS.binary_search_by_key(&mark, |&(mark, _)| mark).ok()?;
+    let mut pairs = LATIN_MARK_PAIRS[i].1.chars();
+    while let (Some(starter), Some(composed)) = (pairs.next(), pairs.next()) {
+        if starter == base {
+            return Some(composed);
+        }
+    }
+    None
+}
+
+fn decompose_latin_pair(ch: char) -> Option<(char, char)> {
+    if !ch.is_ascii() {
+        for &(mark, pairs) in LATIN_MARK_PAIRS {
+            let mut pairs = pairs.chars();
+            while let (Some(starter), Some(composed)) = (pairs.next(), pairs.next()) {
+                if composed == ch {
+                    return Some((starter, mark));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Compose only Unicode's modern Hangul L+V+[T] and LV+T sequences.
@@ -704,8 +882,7 @@ fn extract_words_into(raw: &str, words: &mut WordScratch) {
     let mut word_start = 0u32;
     let mut prev_kind: Option<CharKind> = None;
 
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = next_keyboard_char(&mut chars) {
+    for ch in KeyboardChars::new(raw) {
         if !ch.is_alphanumeric() {
             let end = words.chars.len() as u32;
             if end > word_start {

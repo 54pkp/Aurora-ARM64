@@ -553,17 +553,10 @@ fn is_ascii_separator(b: u8) -> bool {
 
 #[inline]
 fn for_each_folded(text: &str, mut f: impl FnMut(char) -> bool) -> bool {
-    // IMEs can emit the canonical decomposed spelling (u + diaeresis).
-    // Normalize just this pair, on both the query and title path; do not fold
-    // a bare "u", or turn arbitrary Latin accents into false title matches.
-    use crate::bigpicture::search_rank::next_keyboard_char;
+    use crate::bigpicture::search_rank::KeyboardChars;
 
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = next_keyboard_char(&mut chars) {
-        if matches!(ch, 'u' | 'U') && chars.peek() == Some(&'\u{0308}') {
-            chars.next();
-            if f('ü') { return true; }
-        } else if ch.is_ascii() {
+    for ch in KeyboardChars::new(text) {
+        if ch.is_ascii() {
             if f(ch.to_ascii_lowercase()) {
                 return true;
             }
@@ -759,9 +752,11 @@ impl Term {
             return false;
         }
 
-        // Keep the raw literal fast path unless it could split a kana pair.
-        // For example, a bare カ must not match the first scalar of カ + U+3099.
-        if name.contains(&self.key) && !name.contains(['\u{3099}', '\u{309a}']) {
+        // The literal fast path must not split a canonical keyboard pair:
+        // Cafe is not a match for Cafe + acute, or カ for カ + dakuten.
+        if name.contains(&self.key)
+            && !name.contains(|ch| matches!(ch, '\u{0300}'..='\u{036f}' | '\u{3099}' | '\u{309a}'))
+        {
             return true;
         }
 
@@ -1019,6 +1014,46 @@ mod tests {
             assert!(!Query::new(q).matches("NU"));
         }
         assert!(!Query::new("nu").matches("女"));
+    }
+
+    #[test]
+    fn m29p_canonical_latin_ime_filter_exact_rank_tie_bidirectional() {
+        use crate::bigpicture::search_rank::{
+            CompiledQuery, MatchTier, SearchScratch, cmp_normalized, ranked_admitted_indices,
+        };
+        for (composed, decomposed, plain) in [
+            ("Café", "CAFE\u{301}", "Cafe"),
+            ("español", "espan\u{303}ol", "espanol"),
+            ("NÜ", "ＮＵ\u{308}", "NU"),
+            ("Trậc", "TRA\u{302}\u{323}C", "Trac"),
+            ("Trậc", "trâ\u{323}c", "Trac"),
+            ("ǘ", "u\u{308}\u{301}", "u"),
+        ] {
+            for (key, title) in [(composed, decomposed), (decomposed, composed)] {
+                let q = Query::new(key);
+                assert!(q.matches(title), "{key:?} against {title:?}");
+                assert!(q.matches_title_or_aliases("Display title", &[title]));
+                assert!(!q.matches(plain));
+                assert!(!Query::new(plain).matches(title), "plain {plain:?} against {title:?}");
+                assert_eq!(cmp_normalized(key, title), Ordering::Equal);
+                assert_ne!(cmp_normalized(key, plain), Ordering::Equal);
+                assert_eq!(CompiledQuery::new(key).match_aliases(
+                    "Different title", &[title], &mut SearchScratch::default()), Some(MatchTier::Exact));
+
+                // Actual already-admitted rank path used by All/Friends and
+                // the same Query used by Library/Tools, preserving raw titles.
+                let prefix = format!("{title} Extra");
+                let rows = [(prefix.as_str(), vec![], false), ("Display", vec![title], false)];
+                assert_eq!(ranked_admitted_indices(key, &rows), [1, 0]);
+            }
+        }
+        assert!(Query::new("\u{301}").matches("Caf \u{301}"));
+        assert!(!Query::new("\u{301}").matches("Cafe\u{301}"));
+        assert!(!Query::new("Café").matches("Cafe \u{301}"));
+        assert_ne!(cmp_normalized("u\u{301}\u{308}", "u\u{308}\u{301}"), Ordering::Equal);
+        for q in ["nü", "nu\u{308}", "ＮＵ\u{308}"] {
+            assert!(Query::new(q).matches("女旅"));
+        }
     }
 
     #[test]
