@@ -3786,6 +3786,104 @@ fn post_game_error_is_logged_but_not_announced() {
     assert_eq!(failed_shot_disposition(false, false, true), (true, true));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverlayCapturePhase {
+    Unavailable,
+    Idle,
+    Running(AppId),
+    Closing(AppId),
+}
+
+impl OverlayCapturePhase {
+    fn project(
+        account_ready: bool, launch_pending: bool, closing: bool,
+        actor_game: Option<AppId>, overlay_game: Option<AppId>,
+    ) -> Self {
+        if !account_ready || launch_pending { return Self::Unavailable; }
+        match (actor_game, overlay_game) {
+            (Some(actor), Some(overlay)) if actor != 0 && actor == overlay => {
+                if closing { Self::Closing(actor) } else { Self::Running(actor) }
+            }
+            (None, None) => Self::Idle,
+            _ => Self::Unavailable,
+        }
+    }
+
+    // Closing retires new commands, not completion of a save already
+    // admitted for this exact game. Idle is separate and needs the ended lease.
+    fn receipt_game(self) -> Option<AppId> {
+        match self {
+            Self::Running(app) | Self::Closing(app) => Some(app),
+            _ => None,
+        }
+    }
+
+    fn window_can_capture(self, game: AppId, renderer: Option<AppId>, native: bool, input: bool) -> bool {
+        !native && input && self == Self::Running(game) && renderer == Some(game)
+    }
+}
+
+fn overlay_capture_phase(app: &SteamApp) -> OverlayCapturePhase {
+    let actor_game = app.state.playing;
+    OverlayCapturePhase::project(
+        !app.demo && !app.exiting && app.state.phase == client::state::Phase::LoggedIn
+            && model::account_id(app.state.steam_id) != 0,
+        app.state.launching.is_some()
+            || app.launch_popup.as_ref().is_some_and(|p| matches!(p.stage, crate::launch_popup::Stage::Launching)),
+        actor_game.is_some_and(|id| app.state.game_exit_status(id) == client::GameExitStatus::Closing),
+        actor_game,
+        app.overlay.game.map(|(id, _)| id),
+    )
+}
+
+fn active_overlay_renderer(overlay: Option<AppId>, actor: Option<AppId>) -> Option<AppId> {
+    overlay.filter(|id| *id != 0 && actor == Some(*id))
+}
+
+fn renderer_capture_owner(app: &SteamApp) -> screenshot_receipts::RendererCaptureOwner {
+    screenshot_receipts::RendererCaptureOwner {
+        steam_id: app.state.steam_id,
+        launch_epoch: app.state.launch_epoch,
+        login_generation: app.qam_identity_epochs().0,
+    }
+}
+
+fn current_renderer_capture_key(
+    app: &SteamApp, ctx: &egui::Context, app_id: AppId,
+) -> Option<screenshot_receipts::CaptureKey> {
+    screenshot_receipts::CaptureKey::bound_renderer(ctx, renderer_capture_owner(app))
+        .filter(|key| key.game == app_id && key.is_current(model::account_id(app.state.steam_id), app.overlay.game))
+}
+
+#[cfg(test)]
+#[test]
+fn w52_overlay_capture_lifecycle_uses_actor_and_original_game_never_an_old_window() {
+    use OverlayCapturePhase::*;
+    let phase = |ready, pending, closing, actor, overlay| {
+        OverlayCapturePhase::project(ready, pending, closing, actor, overlay)
+    };
+    assert_eq!(phase(true, false, false, None, None), Idle);
+    assert_eq!(phase(true, true, false, None, Some(7)), Unavailable);
+    assert_eq!(phase(true, false, false, Some(7), None), Unavailable);
+    assert_eq!(phase(true, false, false, Some(8), Some(7)), Unavailable);
+    assert_eq!(phase(false, false, false, Some(7), Some(7)), Unavailable);
+    let live = phase(true, false, false, Some(7), Some(7));
+    assert_eq!(live, Running(7));
+    assert_eq!(live.receipt_game(), Some(7));
+    assert!(live.window_can_capture(7, Some(7), false, true));
+    assert!(!live.window_can_capture(7, Some(8), false, true));
+    assert!(!live.window_can_capture(7, Some(7), true, true));
+    assert!(!live.window_can_capture(7, Some(7), false, false));
+    let closing = phase(true, false, true, Some(7), Some(7));
+    assert_eq!(closing, Closing(7));
+    assert_eq!(closing.receipt_game(), Some(7));
+    assert!(!closing.window_can_capture(7, Some(7), false, true));
+    assert_eq!(phase(true, false, false, Some(8), Some(8)).receipt_game(), Some(8));
+    assert_eq!(active_overlay_renderer(Some(7), None), None);
+    assert_eq!(active_overlay_renderer(Some(7), Some(8)), None);
+    assert_eq!(active_overlay_renderer(Some(8), Some(8)), Some(8));
+}
+
 /// Public captures may only retire after this tick's live renderer and ROOT
 /// validation; ordinary completed saves retain their existing end-game route.
 fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) {
@@ -3811,20 +3909,20 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
         }
     });
     let current_account = model::account_id(app.state.steam_id);
+    let phase = overlay_capture_phase(app);
     for (key, source, saved) in completed_saves {
+        let current = phase.receipt_game() == Some(key.game)
+            && key.is_current(current_account, app.overlay.game);
         if let ShotOrigin::PublicPerformanceHud { ticket, proof } = source {
             let allowed = client::ingame::parent_screenshot_allowed()
-                && key.is_current(current_account, app.overlay.game)
+                && current
                 && shot_route::consume_public_receipt(ticket, proof, Instant::now());
             if !allowed { shot_route::finish(ticket); continue; }
         }
         if !client::ingame::parent_screenshot_allowed() {continue;}
         let screenshot_receipts::CaptureKey { game: origin_app, owner: origin_account, launch } = key;
         let same_account = origin_account != 0 && origin_account == current_account;
-        let current = key.is_current(current_account, app.overlay.game);
-        let idle = app.overlay.game.is_none() && app.state.playing.is_none()
-            && app.state.launching.is_none()
-            && !app.launch_popup.as_ref().is_some_and(|p| matches!(p.stage, crate::launch_popup::Stage::Launching));
+        let idle = phase == OverlayCapturePhase::Idle;
         let launcher_shot = same_account && idle && origin_app == 0 && launch.is_none();
         if let ShotOrigin::NativeGameFrame { ticket } = source {
             // A successful result from the sealed native publisher is bound
@@ -3919,7 +4017,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     // Preserve the ordinary and native game-only post-game receipt drain.
     // Public screenshot results have a stricter active-only scope, below.
     poll_screenshot_saves(app, ctx, false);
-    let current = app.overlay.game.map(|(id, _)| id);
+    let current = active_overlay_renderer(app.overlay.game.map(|(id, _)| id), app.state.playing);
     if current.is_some_and(|id| app.overlay.ingame.as_ref().is_some_and(|s| s.conn.app_id != id)) {
         // GameStarted already reset A's UI. A request for B may have opened it again.
         retire_ingame(app, ctx);
@@ -3963,6 +4061,16 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         // native/hook grant. Only the next foreground/output sync may rebind.
         app.overlay.sync_managed_game_hud(ctx, None, None, false);
         app.overlay.standalone_sample.hide();
+        // Bind the capture owner on renderer admission, not on the first
+        // asynchronous packet. An account boundary may preserve this peer
+        // for input/layout; it must not acquire a different capture owner.
+        if client::ingame::parent_screenshot_allowed() {
+            let _ = screenshot_receipts::CaptureKey::for_admitted_renderer(
+                session.conn.app_id, model::account_id(app.state.steam_id), app.overlay.game,
+                !app.demo && app.state.phase == client::state::Phase::LoggedIn,
+                current == Some(session.conn.app_id),
+            ).and_then(|key| key.bind_renderer(&session.ctx, renderer_capture_owner(app)));
+        }
         app.overlay.ingame = Some(session);
         // Let go of Shift+Tab now: the game handles it.
         app.overlay.checked = None;
@@ -4190,11 +4298,9 @@ fn drain_renderer(app: &mut SteamApp, ctx: &egui::Context, mut old: crate::ingam
     // Read the original key from its own context, never restamp on retirement.
     // An admitted final completion may still reach finish_game_screenshots
     // after the actor reports exit but before the old UI launch is cleared.
-    let key = screenshot_receipts::CaptureKey::bound_renderer(&old.ctx).filter(|key| {
-        key.game == old.conn.app_id
-            && (app.state.playing == Some(key.game)
-                || (app.state.playing.is_none() && app.state.launching.is_none()))
-            && key.is_current(model::account_id(app.state.steam_id), app.overlay.game)
+    let key = current_renderer_capture_key(app, &old.ctx, old.conn.app_id).filter(|key| {
+        app.state.playing == Some(key.game)
+            || (app.state.playing.is_none() && app.state.launching.is_none())
     });
     if let Some(key) = key {
         drain_captures(|| old.poll(), |res| deliver_capture_owned(app, ctx, key, res));
@@ -4292,11 +4398,8 @@ fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, r
     if !client::ingame::parent_screenshot_allowed() { return; }
     let Some(session) = app.overlay.ingame.as_ref().filter(|s| s.conn.app_id == origin_app)
         else { return; };
-    let Some(key) = screenshot_receipts::CaptureKey::for_admitted_renderer(
-        origin_app, model::account_id(app.state.steam_id), app.overlay.game,
-        app.state.phase == client::state::Phase::LoggedIn && !app.demo,
-        app.state.playing == Some(origin_app),
-    ).and_then(|candidate| candidate.bind_renderer(&session.ctx)) else { return; };
+    if overlay_capture_phase(app).receipt_game() != Some(origin_app) { return; }
+    let Some(key) = current_renderer_capture_key(app, &session.ctx, origin_app) else { return; };
     deliver_capture_owned(app, ctx, key, res);
 }
 
@@ -4437,15 +4540,22 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
     if !std::mem::take(&mut app.overlay.take_shot_requested) {
         return;
     }
-    if !client::ingame::parent_screenshot_allowed() { return; }
+    if !client::ingame::parent_screenshot_allowed() || app.overlay.show_chord_sheet { return; }
+    let phase = overlay_capture_phase(app);
+    if !matches!(phase, OverlayCapturePhase::Idle | OverlayCapturePhase::Running(_)) { return; }
     if let Some(game_id) = active_game
         && let Some(s) = app.overlay.ingame.as_ref()
         && s.is_active_for(Some(game_id))
+        && current_renderer_capture_key(app, &s.ctx, game_id).is_some()
         && s.take_screenshot()
     {
         return;
     }
-    let app_id = active_game.unwrap_or(0);
+    let app_id = match phase {
+        OverlayCapturePhase::Idle => 0,
+        OverlayCapturePhase::Running(game) if active_game == Some(game) => game,
+        _ => return,
+    };
     #[cfg(target_os = "linux")]
     if spawn_wayland_screenshot_capture(app, ctx, app_id) {
         return;
@@ -4462,7 +4572,8 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn publish_screenshot_authority(app: &SteamApp, ctx: &egui::Context) {
     let now = Instant::now();
-    let candidate = crate::bigpicture::screenshot_route_identity(app, ctx);
+    let candidate = crate::bigpicture::screenshot_route_identity(app, ctx)
+        .filter(|identity| overlay_capture_phase(app) == OverlayCapturePhase::Running(identity.app));
     shot_route::publish(candidate, now);
     if candidate.is_some() {
         // A background global key can only stamp a recently witnessed ROOT.
@@ -4739,7 +4850,9 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
         if requested { shot_unavailable(app, ctx); }
         return;
     }
-    let Some(identity) = crate::bigpicture::screenshot_route_identity(app, ctx) else {
+    let Some(identity) = crate::bigpicture::screenshot_route_identity(app, ctx)
+        .filter(|identity| overlay_capture_phase(app) == OverlayCapturePhase::Running(identity.app))
+    else {
         revoke_pending_screenshot();
         cancel_public_shot(app);
         if requested { shot_unavailable(app, ctx); }
@@ -5197,7 +5310,7 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
     app.overlay.set_achievement_private(app.prefs.hide_chat_previews);
     load_once(app);
     let Some(mut s) = app.overlay.ingame.take() else { return };
-    let active_game = app.overlay.game.map(|(id, _)| id);
+    let active_game = active_overlay_renderer(app.overlay.game.map(|(id, _)| id), app.state.playing);
     let enabled = app.overlay.enabled && app.prefs.overlay_enabled;
     let session_ok = s.is_active_for(active_game);
     let t = app.prefs.theme.clone();
@@ -5977,6 +6090,19 @@ fn content(
     let chrome_t: &Theme = steam_theme.as_ref().unwrap_or(t);
     let confirming = active && app.overlay.confirm_stop.is_some();
     let frame = ctx.cumulative_frame_nr();
+    let guide_frame = egui::Id::unique(("overlay-guide-owned-frame", ctx.viewport_id()));
+    let guide_before = active && steam_skin && app.overlay.show_chord_sheet;
+    if !confirming && !exit && ctx.current_pass_index() == 0
+        && handle_chord_sheet_keys(&ctx, &mut app.overlay.show_chord_sheet, steam_skin, active, nested)
+    {
+        ctx.data_mut(|d| d.insert_temp(guide_frame, frame));
+        ctx.request_repaint();
+    }
+    let guide_key_owned = guide_before || (active && steam_skin && app.overlay.show_chord_sheet)
+        || ctx.data(|d| d.get_temp::<u64>(guide_frame) == Some(frame));
+    if guide_key_owned && !nested && !confirming {
+        ctx.input_mut(|i| discard_guide_action_keys(&mut i.events));
+    }
     let dismiss_id = confirm_stop_dismiss_id(&ctx);
     if active && ctx.data(|d| d.get_temp::<u64>(dismiss_id) == Some(frame)) {
         return false;
@@ -5994,7 +6120,15 @@ fn content(
     };
     egui::CentralPanel::default().frame(egui::Frame::new().fill(fill)).show(ui, |ui| {
         if active {
-            if !confirming { top_strip(app, ui, chrome_t, steam_skin); }
+            if !confirming {
+                let before = app.overlay.show_chord_sheet;
+                top_strip(app, ui, chrome_t, steam_skin);
+                if before != app.overlay.show_chord_sheet {
+                    ctx.data_mut(|d| d.insert_temp(guide_frame, frame));
+                }
+            }
+            let guide_noninteractive = guide_key_owned || app.overlay.show_chord_sheet
+                || ctx.data(|d| d.get_temp::<u64>(guide_frame) == Some(frame));
             if !confirming && let Some(notice) = session_isolation::fallback_banner_notice(app.overlay.game.map(|(id, _)| id), capture.is_some()) {
                 fallback_banner(app, ui, chrome_t, notice);
             }
@@ -6005,7 +6139,7 @@ fn content(
                     self, InGameOverlaySpec, OverlayFocusTarget,
                 };
                 let mut activate_target: Option<OverlayFocusTarget> = None;
-                if !confirming && !nested && !ctx.text_edit_focused() {
+                if !confirming && !nested && !guide_noninteractive && !ctx.text_edit_focused() {
                     let (up, down, accept) = ui.input_mut(|i| {
                         let up = i.consume_key(egui::Modifiers::NONE, Key::ArrowUp);
                         let down = i.consume_key(egui::Modifiers::NONE, Key::ArrowDown);
@@ -6042,8 +6176,8 @@ fn content(
                     .unwrap_or_else(|| t!("App {id}", id = app_id));
                 let mut spec = InGameOverlaySpec::new(title, session_text(since));
                 spec.focused = app.overlay.steam_drawer_focus;
-                let hover_pos = ui.input(|i| i.pointer.hover_pos()).filter(|_| !confirming);
-                let clicked = !confirming && ui.input(|i| i.pointer.primary_clicked());
+                let hover_pos = ui.input(|i| i.pointer.hover_pos()).filter(|_| !confirming && !guide_noninteractive);
+                let clicked = !confirming && !guide_noninteractive && ui.input(|i| i.pointer.primary_clicked());
                 let pre_layout = steam_skin_overlay::compute_ingame_overlay_layout(drawer_vp, &spec);
                 if let Some(pos) = hover_pos {
                     if pre_layout.resume_rect.contains(pos) {
@@ -6128,11 +6262,15 @@ fn content(
     chat_window(app, &ctx, chrome_t, actions);
     notes_window(app, &ctx, chrome_t);
     timer_window(app, &ctx, chrome_t);
-    screenshots_window(app, &ctx, chrome_t, capture);
+    let guide_owned = guide_key_owned || (active && steam_skin && app.overlay.show_chord_sheet)
+        || ctx.data(|d| d.get_temp::<u64>(guide_frame) == Some(frame));
+    let capture_input = active && app.overlay.open && ctx.current_pass_index() == 0
+        && !nested && !exit && !drawer_resume && !guide_owned;
+    screenshots_window(app, &ctx, chrome_t, capture, capture_input);
     controller_window(app, &ctx, chrome_t, actions);
     community_window(app, &ctx, chrome_t, actions);
     steam_pages_window(app, &ctx, chrome_t, actions);
-    game_recording_toolbar(app, &ctx, chrome_t, active, steam_skin);
+    game_recording_toolbar(app, &ctx, chrome_t, active, steam_skin, capture, capture_input);
     if popup && !egui::Popup::is_any_open(&ctx) {
         // The menu just closed on Escape without consuming the key. Do
         // not let the same edge also close a chat modal or image preview.
@@ -6193,12 +6331,9 @@ fn content(
     } else {
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
-    // SteamGameMode chord sheet keys: F1 toggles, Esc dismisses the sheet before closing the overlay.
-    if handle_chord_sheet_keys(&ctx, &mut app.overlay.show_chord_sheet, steam_skin, active, nested) {
-        ctx.request_repaint();
-    }
     // Chat previews and dialogs get the first opportunity to consume back.
-    let back = active && take_overlay_back(&ctx, nested);
+    // A Guide dismissal does not also dismiss the underlying overlay.
+    let back = active && take_overlay_back(&ctx, nested || guide_owned);
     let close = active && app.overlay.open && (exit || back || drawer_resume);
     if active && (close || !app.overlay.open) && dedicated {
         release_overlay_focus(&ctx, capture.is_some());
@@ -6253,6 +6388,32 @@ fn handle_chord_sheet_keys(
     }
     if nested || ctx.text_edit_focused() { return false; }
     ctx.input_mut(|i| apply_chord_sheet_events(&mut i.events, show_chord_sheet))
+}
+
+fn discard_guide_action_keys(events: &mut Vec<egui::Event>) {
+    // Retain releases so no held key can stick in the renderer. A press
+    // delivered to Guide is neither an underlying action nor a new press
+    // upon return, including F12 and same-batch Confirm.
+    events.retain(|event| !matches!(event,
+        egui::Event::Key { pressed: true, .. } | egui::Event::Text(_) | egui::Event::Paste(_)));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_overlay_guide_dismissal_never_replays_capture_or_confirm() {
+    let press = |key, pressed| egui::Event::Key {
+        key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+    };
+    let mut showing = false;
+    let mut opening = vec![press(Key::F1, true), press(Key::Enter, true), press(Key::F12, true)];
+    assert!(apply_chord_sheet_events(&mut opening, &mut showing) && showing);
+    discard_guide_action_keys(&mut opening);
+    assert!(opening.is_empty());
+    let mut closing = vec![press(Key::Escape, true), press(Key::Space, true), press(Key::F12, true),
+        press(Key::F12, false)];
+    assert!(apply_chord_sheet_events(&mut closing, &mut showing) && !showing);
+    discard_guide_action_keys(&mut closing);
+    assert_eq!(closing, vec![press(Key::F12, false)]);
 }
 
 fn apply_chord_sheet_events(events: &mut Vec<egui::Event>, show_chord_sheet: &mut bool) -> bool {
@@ -6386,7 +6547,7 @@ fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme, steam_skin: bool) {
             app.overlay.show_chord_sheet,
             0,
         )
-        .clicked()
+        .clicked() && ui.ctx().current_pass_index() == 0
         {
             app.overlay.show_chord_sheet = !app.overlay.show_chord_sheet;
         }
@@ -7364,8 +7525,15 @@ mod replay_hud_source_tests {
     }
 }
 
-fn game_recording_toolbar(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, active: bool, steam_skin: bool) {
+fn game_recording_toolbar(
+    app: &mut SteamApp, ctx: &egui::Context, t: &Theme, active: bool, steam_skin: bool,
+    capture: Option<AppId>, capture_input: bool,
+) {
     if !active || !app.overlay.recording_toolbar_open { return; }
+    let OverlayCapturePhase::Running(game) = overlay_capture_phase(app) else {
+        app.overlay.recording_toolbar_open = false;
+        return;
+    };
     let bg = if steam_skin {
         crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_6
     } else {
@@ -7391,16 +7559,22 @@ fn game_recording_toolbar(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, ac
                         // Never acquire a capture scope, prompt for permissions, or initiate
                         // start/stop/save here. This action only navigates to the root owner.
                         ui.label(w::text_semibold(t!("Game Recording"), 14.0, t.text));
-                        if overlay_action_button(ui, t, None, t!("Game Recording settings"), false).clicked() {
-                            app.bigpicture.open_recording_authorization(ctx.input(|i| i.time));
-                            app.overlay.recording_toolbar_open = false;
-                            app.overlay.close();
-                        } else if w::icon_button_sized(ui, t, icons::X, t!("Close"), false, 0, OVERLAY_CONTROL_MIN_SIZE).clicked() {
-                            app.overlay.recording_toolbar_open = false;
-                        }
+                        ui.add_enabled_ui(capture_input, |ui| {
+                            if overlay_action_button(ui, t, None, t!("Game Recording settings"), false).clicked() {
+                                app.bigpicture.open_recording_authorization(ctx.input(|i| i.time));
+                                app.overlay.recording_toolbar_open = false;
+                                app.overlay.close();
+                            } else if w::icon_button_sized(ui, t, icons::X, t!("Close"), false, 0, OVERLAY_CONTROL_MIN_SIZE).clicked() {
+                                app.overlay.recording_toolbar_open = false;
+                            }
+                        });
                     });
-                    let game = app.overlay.ingame.as_ref().map(|session| session.conn.app_id);
-                    if let Some(status) = crate::bigpicture::recording_game_hud(app, &app.bigpicture, game) {
+                    // ingame_frame temporarily owns Session while invoking
+                    // content; only its actual capture argument can prove
+                    // the renderer game here.
+                    if let Some(status) =
+                        crate::bigpicture::recording_game_hud(app, &app.bigpicture, capture.filter(|id| *id == game))
+                    {
                         ui.label(status.label());
                     }
                 });
@@ -7753,7 +7927,9 @@ impl ShotOrigin {
     }
 }
 
-fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<AppId>) {
+fn screenshots_window(
+    app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<AppId>, capture_input: bool,
+) {
     let Some((id, _)) = app.overlay.game else { return };
     if !app.overlay.win(Win::Screenshots).open { return; }
     if !client::ingame::parent_screenshot_allowed() {
@@ -7765,8 +7941,12 @@ fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, captur
         return;
     }
     let account = model::account_id(app.state.steam_id);
-    let selected = !app.demo && app.state.phase == client::state::Phase::LoggedIn
-        && account != 0 && id != 0 && app.local.steam_root.is_absolute();
+    let phase = overlay_capture_phase(app);
+    let selected = phase == OverlayCapturePhase::Running(id) && app.local.steam_root.is_absolute();
+    let native = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+    let renderer_offer = selected && phase.window_can_capture(id, capture, native, true)
+        && current_renderer_capture_key(app, ctx, id).is_some();
+    let can_capture = renderer_offer && capture_input;
     let folder = selected.then(|| client::ingame::screenshots_dir(&app.local.steam_root, account, id));
     if app.overlay.screenshots.first().is_some_and(|s| s.path.parent() != folder.as_deref()) {
         app.overlay.screenshots.clear();
@@ -7780,37 +7960,33 @@ fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, captur
     let pos = pos2(160.0, STRIP + 60.0);
     ov_window(app, ctx, t, Win::Screenshots, &t!("Screenshots"), pos, vec2(520.0, (screen.height() - STRIP - 140.0).clamp(320.0, 620.0)), |app, ui| {
         ui.horizontal_wrapped(|ui| {
-            if selected && capture == Some(id) {
+            if can_capture {
                 if w::button(ui, t, Some(icons::CAMERA), t!("Take screenshot (F12)"), w::Kind::Primary, w::Size::Sm).clicked() {
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    {
-                        // This button is presented inside a visible overlay.
-                        // Do not close it and launder a covered request into
-                        // an uncovered one; precise simultaneous source OPEN.
-                        revoke_pending_screenshot();
-                        shot_unavailable(app, ctx);
-                    }
-                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                    {
-                        app.overlay.request_screenshot();
-                        app.overlay.close();
-                    }
+                    app.overlay.request_screenshot();
+                    app.overlay.close();
                 }
-            } else {
+            } else if native || !selected {
+                // The covered Odin overlay cannot prove a fresh uncovered ROOT
+                // route, even when it has a renderer. No dead capture button.
+                ui.label(w::text(t!("Capture unavailable."), 13.0, t.text_dim));
+            } else if !renderer_offer {
                 ui.label(w::text(t!("Capture requires an in-game connection."), 13.0, t.text_dim));
             }
             if let Some(dir) = &folder
+                && capture_input
                 && w::button(ui, t, Some(icons::FOLDER), t!("Open folder"), w::Kind::Secondary, w::Size::Sm).clicked()
                 && client::ingame::current_screenshot_folder(&app.local.steam_root, account, id).as_ref() == Some(dir)
             {
                 local::open_folder(dir);
             }
-            if w::button(ui, t, Some(icons::RESTORE), t!("Refresh"), w::Kind::Ghost, w::Size::Sm).clicked() {
+            if selected && capture_input
+                && w::button(ui, t, Some(icons::RESTORE), t!("Refresh"), w::Kind::Ghost, w::Size::Sm).clicked()
+            {
                 app.overlay.screenshots_dirty = true;
             }
         });
         ui.add_space(8.0);
-        if let Some(receipt) = app.overlay.screenshot_receipts.latest_for(id, account)
+        if selected && let Some(receipt) = app.overlay.screenshot_receipts.latest_for(id, account)
             && let Some((text, is_error)) = screenshot_receipts::format_receipt_summary(receipt)
         {
             if !is_error && receipt.upload == screenshot_receipts::UploadDisposition::LocalOnly {
@@ -7830,7 +8006,7 @@ fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, captur
             ui.add_space(4.0);
         }
         if app.overlay.screenshots.is_empty() {
-            let hint = if capture == Some(id) { t!("No screenshots for this game yet. Press F12 while playing to capture one.") } else { t!("No screenshots yet") };
+            let hint = if renderer_offer { t!("No screenshots for this game yet. Press F12 while playing to capture one.") } else { t!("No screenshots yet") };
             ui.label(w::text(hint, 13.0, t.text_faint));
             return;
         }
@@ -7852,7 +8028,7 @@ fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, captur
                                 }
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if w::icon_button(ui, t, icons::EXTERNAL, t!("Open"), false, 0).clicked()
+                                if capture_input && w::icon_button(ui, t, icons::EXTERNAL, t!("Open"), false, 0).clicked()
                                     && let Some(dir) = client::ingame::current_screenshot_folder(&app.local.steam_root, account, id)
                                     && shot.path.parent() == Some(dir.as_path())
                                     && std::fs::symlink_metadata(&shot.path).is_ok_and(|m| m.is_file())

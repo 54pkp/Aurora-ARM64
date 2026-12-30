@@ -14,7 +14,7 @@
                 try_recording_property_policy, RecordingPolicyWarmKey, poll_recording_policy_warm,
                 start_recording_policy_warm, PropertyManualAction, PropertyDiscardReview,
                 PropertyDiscardReturn, property_discard_review_key, property_discard_key,
-                property_discard_layout,
+                property_discard_layout, observed_settings_save,
             };
             use super::super::settings::property_input::{
                 PropertyCommit, commit_property_value, recording_preference_readout,
@@ -265,8 +265,13 @@
                 Some(RecordingState::Unavailable { reason }) => Some(*reason),
                 _ => None,
             };
+            let view_clear = property_view_clear(bp, ui, id, has_inline_confirm);
+            let reentry = (view_clear && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+                && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open())
+                .then(|| observed_settings_save(f.app, Some(id))).flatten();
             let recent = recording_property_feedback(runtime_current, state, ctl.recent);
-            let saving = recent == Some(RecentRecordingState::Saving);
+            let saving = recent == Some(RecentRecordingState::Saving)
+                || reentry.as_ref().is_some_and(|save| save.busy);
             // Same nonblocking manager observation supplied cached readiness.
             // Unknown backend state is not an active grant.
             let backend_unavailable = backend_unavailable.filter(|_| runtime_current && idle);
@@ -276,7 +281,9 @@
                     review_eligible, ctl.reviewing, ctl.awaiting_return, ctl.review_elsewhere, ctl.can_revoke))
             });
             let mut clean_input = input_unfenced && !picker_retired && recording_property_input_pass(ui.ctx());
-            let view_clear = property_view_clear(bp, ui, id, has_inline_confirm);
+            if saving {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            }
             let fallback = if policy_ready { policy_id } else { settings_id };
             if !policy_ready && bp.focus.current == Some(policy_id) {
                 reset_recording_focus(&mut bp.focus, view_clear.then_some(fallback));
@@ -480,7 +487,7 @@
             // Master Off can coexist with an already submitted save. Report
             // only the same game's observed feedback; never arm a new action.
             let off_feedback = recording_property_off_feedback(master_off,
-                launch.is_some() && ctl.app_id == Some(id), ctl.state.as_ref(), ctl.recent);
+                launch.is_some() && ctl.app_id == Some(id) && reentry.is_none(), ctl.state.as_ref(), ctl.recent);
             let status_text = if master_off {
                 let off = t!("Game recording is disabled for all games.");
                 match off_feedback {
@@ -1015,10 +1022,39 @@
                 }
             }
 
+            // Passive result is independent of recording mode/readiness. Only
+            // a complete, current gesture on the exact live job can cancel it.
+            let cancel_id = Id::unique(("bp-game-recording-cancel-save", id));
+            if let Some(save) = reentry.as_ref() {
+                y = paint_recording_info(ui, y, t!("Recording status"), &save.label);
+                if let Some(cancel) = save.cancel.as_ref() {
+                    let label = t!("Cancel save");
+                    let layout = action_layout(ui, label, None);
+                    let row = Rect::from_min_size(pos2(left, y), vec2(width, layout.height));
+                    y = row.bottom() + rec_row_gap;
+                    let scope = (view_clear && clean_input && discard_view && !discard_restoring)
+                        .then(|| cancel.witness().with((visit, bp.page_focus_epoch, ui.ctx().viewport_id())));
+                    if guarded_complete_property_row(ui, &mut bp.focus, cancel_id, row, clip, scope,
+                        |ui, focus| paint_action(ui, focus, cancel_id, row, label, None, &layout))
+                    {
+                        if !property_view_clear(bp, ui, id, has_inline_confirm) || !cancel.request(f.app) {
+                            f.actions.push(extensions::Action::Toast(t!("Save cancellation was not accepted").into()));
+                        }
+                        bp.focus.take_press();
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+            if reentry.as_ref().and_then(|save| save.cancel.as_ref()).is_none() {
+                ui.ctx().data_mut(|d| d.remove::<CompleteRowInput>(cancel_id.with("complete-row-input")));
+                if bp.focus.current == Some(cancel_id) {
+                    reset_recording_focus(&mut bp.focus, view_clear.then_some(fallback));
+                }
+            }
             if runtime_current {
                 // A queued save is not a published clip. Use only the scoped
                 // terminal readback and exact recorded duration.
-                let receipt=match recent {
+                let receipt=match recent.filter(|_| reentry.is_none()) {
                     // The main status already announces Saving. Do not duplicate it.
                     Some(RecentRecordingState::Saving)=>None,
                     Some(RecentRecordingState::Saved{duration_ms})=>Some((t!("Clip saved"),format!("{duration_ms} ms"))),

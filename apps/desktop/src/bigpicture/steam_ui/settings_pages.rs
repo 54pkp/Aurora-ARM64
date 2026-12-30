@@ -802,7 +802,8 @@ fn finish_recording_mode_choice(
 fn steam_recording_session_row(row: &Row) -> bool {
     matches!(row, Row::Info { .. })
         || matches!(row, Row::Button { key, .. } if recording_button_for_key(key)
-            .is_some_and(|button| !matches!(button, RecordingSettingsButton::Manage | RecordingSettingsButton::Help)))
+            .is_some_and(|button| !matches!(button, RecordingSettingsButton::Manage | RecordingSettingsButton::Help))
+            || key.starts_with("rec-job-cancel-"))
 }
 
 fn partition_steam_recording_rows(
@@ -7130,6 +7131,33 @@ mod row_renderer {
                             y = r.bottom() + row_gap;
                             continue;
                         }
+                        if section == GAME_RECORDING && key.starts_with("rec-job-cancel-") {
+                            let u = control_scale;
+                            let pad = (12.0 * u).min(width * 0.08);
+                            let galley = layout_wrapped(&q, &label, field_label_font.clone(),
+                                SpPalette::HIGH_EMPHASIS, (width - 2.0 * pad).max(1.0), usize::MAX);
+                            let h = (galley.size().y + 2.0 * pad).max(48.0 * u).max(paint::MIN_HIT_TARGET_PX);
+                            let r = column.next(&mut y, h, row_gap);
+                            let id = Id::unique(("bp-set-row", section, key.as_str()));
+                            let scope = (body_input.active && !body_input.scrolling && !skin_overlay
+                                && child.is_visible() && child.is_enabled() && !child.ctx().will_discard()
+                                && child.ctx().current_pass_index() == 0)
+                                .then(|| id.with((bp.page_focus_epoch, child.ctx().viewport_id())));
+                            let gesture = super::super::game_menus::begin_complete_property_row(
+                                &child, &mut bp.focus, id, r, row_clip.intersect(body_input.clip), scope);
+                            let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
+                                &mut first_row, &mut reveal, &key, r, &label);
+                            if !steam_skin {
+                                steam_skin_settings::paint_settings_field_card(&q, shown, hit.focused, row_scale);
+                            }
+                            q.with_clip_rect(shown.intersect(row_clip)).galley(
+                                pos2(shown.left() + pad, shown.center().y - galley.size().y * 0.5),
+                                galley, SpPalette::HIGH_EMPHASIS);
+                            if gesture.accept(&child, id, hit.activated) {
+                                route_settings_action(&mut picked, f.actions, true, None, act);
+                            }
+                            continue;
+                        }
                         if steam_skin && section == GAME_RECORDING && let Some(kind) = super::recording_button_for_key(&key) {
                             let disabled = key.ends_with(".disabled");
                             let cta = kind.cta();
@@ -8121,7 +8149,33 @@ mod categories {
             }
             let retained_index=rows.len();
             rows.push(retained_replay);
-            if let Some(recent) = &control.recent {
+            let reentry = (!bp.pin_modal_open() && !bp.is_lock_screen_active()
+                && !bp.activate_product.is_open()).then(||
+                crate::bigpicture::settings::recording_property_input::observed_settings_save(f.app, None)).flatten();
+            if let Some(save) = reentry.as_ref() {
+                rows.push(Row::Info { label: t!("Recording status").into(), value: save.label.clone() });
+                if let Some(cancel) = save.cancel.clone() {
+                    let key = format!("rec-job-cancel-{:?}-{}", cancel.witness(), visit.lease);
+                    let viewport = ctx.viewport_id();
+                    let page = bp.page_focus_epoch;
+                    rows.push(Row::Button {
+                        key, icon: icons::X, label: t!("Cancel save").into(), danger: false, checked: false,
+                        act: act(move |bp, f, ctx| {
+                            if bp.page() != Page::Settings || bp.settings.section != GAME_RECORDING
+                                || bp.page_focus_epoch != page || ctx.viewport_id() != viewport
+                                || ctx.will_discard() || ctx.current_pass_index() != 0
+                                || bp.pin_modal_open() || bp.is_lock_screen_active() || bp.menu.is_some()
+                            { return; }
+                            if !cancel.request(f.app) {
+                                f.actions.push(Action::Toast(t!("Save cancellation was not accepted").into()));
+                            }
+                            bp.focus.take_press();
+                            ctx.request_repaint();
+                        }),
+                    });
+                }
+                if save.busy { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
+            } else if let Some(recent) = &control.recent {
                 let value = match recent {
                     RecentRecordingState::Saving => t!("Saving recording clip…").into(),
                     RecentRecordingState::Saved { duration_ms } =>
@@ -8164,7 +8218,9 @@ mod categories {
                     if visit.permits(B::SaveManual(ticket), frame) { add(B::SaveManual(ticket), icons::DOWNLOAD, false); }
                     if visit.permits(B::AskDiscard(ticket), frame) { add(B::AskDiscard(ticket), icons::X, true); }
                 }
-            } else if !matches!(&control.recent, Some(RecentRecordingState::Saving)) {
+            } else if !matches!(&control.recent, Some(RecentRecordingState::Saving))
+                && !reentry.as_ref().is_some_and(|save| save.busy)
+            {
                 if visit.permits(B::Review, frame) { add(B::Review, icons::CAMERA, false); }
                 if visit.permits(B::SaveRecent, frame) { add(B::SaveRecent, icons::DOWNLOAD, false); }
             }
