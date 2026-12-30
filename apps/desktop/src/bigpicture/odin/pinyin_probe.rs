@@ -182,6 +182,7 @@ impl Trial {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_textures::FrameTextures;
     use super::*;
     use crate::bigpicture::{osk, split_osk_field, typing_target_id};
 
@@ -189,6 +190,7 @@ mod tests {
     fn pinyin_probe_replays_all_stages_through_the_keyboard_without_submitting() {
         let screen = egui::Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(1280., 720.));
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let theme = ui::Theme::default();
         let mut bp = BigPicture::game_drawer();
         bp.switch_tab(Tab::Library, 0., true);
@@ -230,7 +232,7 @@ mod tests {
                         actions = osk::draw_overlay(keyboard, ui, &theme, 0.72, screen, now, "Done", input);
                     }
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 for action in actions {
                     let (state, text) = split_osk_field(&mut bp, &page).unwrap();
                     let result = osk::apply_overlay_action(state, text, action, None, false);

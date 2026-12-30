@@ -304,6 +304,7 @@ pub(super) fn draw(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_textures::FrameTextures;
     use super::*;
     use egui::Pos2;
 
@@ -335,6 +336,7 @@ mod tests {
     fn w52_quick_chat_unprojected_touch_targets_only_the_matching_slot() {
         use egui::{Event, TouchPhase};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let target = ChatTarget::Friend(101);
         let first = slot_id(target, 0);
         let second = slot_id(target, 1);
@@ -364,7 +366,7 @@ mod tests {
                     assert!(!picked_slot(Some(id), second, true, false));
                 }
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
         let native_end = touch(TouchPhase::End, b.center());
         let projected_end = Event::PointerButton {
@@ -378,6 +380,7 @@ mod tests {
     fn w52_quick_chat_target_switch_retires_touch_before_fresh_controller_or_tap() {
         use egui::{Event, RawInput, TouchPhase};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let friend = ChatTarget::Friend(17);
         let channel = ChatTarget::Group(18, 19);
         let bounds = Rect::from_min_size(Pos2::ZERO, vec2(430.0, 150.0));
@@ -418,7 +421,7 @@ mod tests {
                 }
                 previous = Some(PaintedSlots { scope, frame, painted, focus, tap });
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
         let id = slot_id(channel, 0);
         assert_eq!(inserts, vec![(channel, id), (channel, id)]);
@@ -477,6 +480,7 @@ mod tests {
         let original_targets = targets(&original_painted);
         let compact_targets = targets(&compact_painted);
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let scope = Id::unique("synthetic-quick-chat-visit");
         let touch = |phase, pos| Event::Touch {
             device_id: egui::TouchDeviceId(9), id: egui::TouchId(2), phase, pos, force: None,
@@ -521,8 +525,9 @@ mod tests {
                     scope, frame, painted: controls.to_vec(), focus, tap,
                 });
             });
-            assert!(output.shapes.iter().filter(|shape| matches!(shape.shape, egui::Shape::Rect(_))).count() >= 8);
-            output.textures_delta.clear();
+            textures.with_frame(&mut output, |_, output| {
+                assert!(output.shapes.iter().filter(|shape| matches!(shape.shape, egui::Shape::Rect(_))).count() >= 8);
+            });
         }
         assert!(popup_fully_visible(header, short));
         assert_eq!(accepted, [original]);
@@ -541,6 +546,7 @@ mod tests {
         state.friends.insert(2, model::Relationship::Friend);
         let draft = "prefix e\u{301}\u{4e2d} suffix";
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let compact = Rect::from_min_size(Pos2::ZERO, vec2(430.0, 150.0));
         let mut bp = BigPicture::default();
         bp.active = true;
@@ -580,7 +586,7 @@ mod tests {
                 assert!(bp.osk.selected_all);
                 assert!(bp.drafts.take_send(1, target, true, false).is_none());
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 
@@ -593,6 +599,7 @@ mod tests {
         assert!(scale >= 1.0 && scale < 1.5);
         assert_eq!(slots.len(), 8);
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             for (i, slot) in slots.iter().copied().enumerate() {
                 assert_eq!(slot.intersect(screen), slot);
@@ -611,7 +618,7 @@ mod tests {
                 assert!(galley.size().y <= text.height());
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
