@@ -1259,6 +1259,9 @@ pub(super) mod native_drawer {
             Some(Self {
                 first: inset(self.first)?,
                 second: match self.second {
+                    // A proved second plate can be too narrow to have any
+                    // safe interior yet. Do not blank the already-visible rail.
+                    Some(second) if !second.shrink(pixel).is_positive() => None,
                     Some(second) => Some(inset(second)?),
                     None => None,
                 },
@@ -1291,46 +1294,64 @@ pub(super) mod native_drawer {
             {
                 return None;
             }
-            let clipped = rect.rect.intersect(entry.clip_rect).intersect(band);
-            (clipped.is_positive()
-                && clipped.top() == band.top()
-                && clipped.bottom() == band.bottom())
-            .then_some((rect.rect, clipped))
+            if !rect.rect.is_positive() {
+                return None;
+            }
+            let aperture = rect.rect.intersect(band);
+            let clipped = aperture.intersect(entry.clip_rect);
+            // Authorize clipping by the screen edge, not an arbitrary
+            // narrower clip, a missing vertical strip, or a guessed width.
+            let visible = if aperture.is_positive() {
+                (clipped == aperture).then_some(Some(clipped))
+            } else if matches!(side, Side::Qam)
+                && rect.rect.left() >= band.right()
+                && entry.clip_rect.top() <= band.top()
+                && entry.clip_rect.bottom() >= band.bottom()
+            {
+                // Both raw QAM plates can be emitted before the content
+                // has entered. Its matching rail may already be visible.
+                Some(None)
+            } else {
+                None
+            };
+            // Count malformed backing candidates too; dropping one could
+            // turn an ambiguous list into a seemingly valid lone/pair plate.
+            Some((rect.rect, visible))
         });
-        // The Guide also paints a same-color vertical seam at its right
-        // edge. It is not a second backing and cannot mint an opaque region.
+        // The Guide's moving left edge can be outside the aperture.
+        // Its inset same-color seam does not constitute a second backing.
         let mut backing = backing.filter(|(raw, _)| match side {
-            Side::Guide => raw.left() == band.left(),
+            Side::Guide => raw.left() <= band.left(),
             Side::Qam => true,
         });
         let (raw, first) = backing.next()?;
         match side {
-            Side::Guide => (raw.left() == band.left()
-                && raw.right() < band.right()
-                && first == raw
+            Side::Guide => (raw.right() < band.right()
+                && raw.width() < band.width()
                 && backing.next().is_none())
             .then_some(OpaqueAreas {
-                first,
+                first: first.flatten()?,
                 second: None,
             }),
             Side::Qam => {
                 let (raw_other, second) = backing.next()?;
-                if raw != first || raw_other != second || backing.next().is_some() {
+                if backing.next().is_some() {
                     return None;
                 }
-                let (left, right) = if first.left() < second.left() {
-                    (first, second)
+                let ((left_raw, left), (right_raw, right)) = if raw.left() < raw_other.left() {
+                    ((raw, first), (raw_other, second))
                 } else {
-                    (second, first)
+                    ((raw_other, second), (raw, first))
                 };
-                // Native QAM paints rail and content separately. A missing,
-                // shifted, or gapped plate is not authorization to fill a hole.
-                (left.left() > band.left()
-                    && left.right() == right.left()
-                    && right.right() == band.right())
+                // Match the real moving pair before clipping; separate
+                // plates still cannot bridge or paint the AA seam.
+                (left_raw.left() > band.left()
+                    && left_raw.right() == right_raw.left()
+                    && right_raw.right() >= band.right()
+                    && right_raw.right() - left_raw.left() < band.width())
                 .then_some(OpaqueAreas {
-                    first: left,
-                    second: Some(right),
+                    first: left.flatten()?,
+                    second: right?,
                 })
             }
         }
@@ -1662,6 +1683,81 @@ pub(super) mod native_drawer {
             let a = plate(strip(0.0, 480.0), shell);
             let b = plate(strip(0.0, 500.0), shell);
             assert_eq!(opaque_panel(Side::Guide, band(), [a, b].iter()), None);
+        }
+
+        #[test]
+        fn m26j_same_output_colors_real_sliding_plate_clip_once() {
+            let b = band();
+            let shell = SpPalette::GREYNEUTRAL_2;
+            let mask = Color32::from_black_alpha(178);
+            let tint = placement_alpha(
+                &evaluate_color_pipeline_for_scanout(&DisplayColorParams {
+                    night_mode_enabled: true,
+                    night_mode_strength: 0.6,
+                    ..Default::default()
+                }, false, false, false),
+                true, Some(known_composited_sdr()), false, false, false,
+            ).expect("valid SDR night tint");
+            for ppp in [1.0_f32, 1.25, 1.5] {
+                let ctx = Context::default();
+                for (frame, (side, visible_width)) in [
+                    (Side::Guide, 178.0), (Side::Qam, 44.0),
+                    (Side::Qam, 68.5), (Side::Qam, 280.0), (Side::Guide, 68.0),
+                ].into_iter().enumerate() {
+                    let mut output = ctx.run_ui(egui::RawInput {
+                        time: Some(frame as f64 + 1.0),
+                        screen_rect: Some(b),
+                        ..Default::default()
+                    }, |ui| {
+                        let a = PaintStart::begin(ui, side).unwrap();
+                        let duplicate = PaintStart::begin(ui, side).unwrap();
+                        let painter = ui.painter();
+                        painter.rect_filled(b, CornerRadius::ZERO, mask);
+                        let (raw, other) = match side {
+                            Side::Guide => (strip(visible_width - 480.0, visible_width), None),
+                            Side::Qam => {
+                                let x = b.right() - visible_width;
+                                (strip(x, x + 68.0), Some(strip(x + 68.0, x + 660.0)))
+                            }
+                        };
+                        let actual_clip = raw.union(other.unwrap_or(raw)).intersect(b);
+                        let visible = painter.with_clip_rect(actual_clip);
+                        if let Some(other) = other {
+                            visible.rect_filled(other, CornerRadius::ZERO, shell);
+                        }
+                        visible.rect_filled(raw, CornerRadius::ZERO, shell);
+                        let a = a.finish(ui, b).expect("actual edge clipping is witnessed");
+                        let duplicate = duplicate.finish(ui, b).unwrap();
+                        let pixel = ctx.pixels_per_point().recip();
+                        assert_eq!(a.areas.first, raw.intersect(b).shrink(pixel));
+                        assert_eq!(a.areas.second, other.map(|part| part.intersect(b).shrink(pixel))
+                            .filter(|part| part.is_positive()));
+                        let at_scale = OpaqueAreas {
+                            first: raw.intersect(b),
+                            second: other.map(|part| part.intersect(b))
+                                .filter(|part| part.is_positive()),
+                        }.inset(ppp.recip(), b).unwrap();
+                        assert!(actual_clip.contains_rect(at_scale.first));
+                        if let Some(part) = at_scale.second {
+                            assert!(actual_clip.contains_rect(part));
+                            assert!(at_scale.first.right() < part.left());
+                        }
+                        a.paint_checked(ui, tint);
+                        duplicate.paint_checked(ui, tint);
+                    });
+                    let meshes: Vec<_> = output.shapes.iter().filter_map(|entry| match &entry.shape {
+                        egui::Shape::Mesh(mesh) => Some((entry.clip_rect, mesh)),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(meshes.len(), 1);
+                    let full_masks = output.shapes.iter().filter(|entry|
+                        matches!(&entry.shape, egui::Shape::Rect(r) if r.rect == b && r.fill == mask)
+                    ).count();
+                    assert_eq!(full_masks, 1);
+                    assert!(meshes[0].1.vertices.iter().all(|v| v.color == tint));
+                    output.textures_delta.clear();
+                }
+            }
         }
 
         #[test]
