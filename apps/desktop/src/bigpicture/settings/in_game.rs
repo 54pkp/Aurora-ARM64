@@ -101,7 +101,7 @@ pub(super) fn hotkey_card_geometry(card: Rect,scale:f32)->Option<(Rect,Rect)> {
 const KEY: &str = "ov-screenshot-include-ui";
 
 pub(super) fn screenshot_heading(label: &str, value: &str) -> bool {
-    value.is_empty() && (label == t!("Screenshots") || label == t!("Hotkeys") || label == t!("More"))
+    value.is_empty() && [t!("Hotkeys"), t!("Screenshots"), t!("More"), t!("Game Recording")].contains(&label)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -176,29 +176,9 @@ fn note(view: ScreenshotUiView, available: bool) -> String {
     else { String::new() }
 }
 
-pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
-    rows: &mut Vec<Row>)
-{
-    hotkeys::append_rows(bp,f,ctx,rows);
-    let current_owner = (!f.app.demo && !f.app.exiting)
-        .then(|| ScreenshotUiScope::current(&f.app.state)).flatten();
-    let current = f.app.prefs.screenshot_ui_view(current_owner);
-    let visit = Visit::current(bp, f, ctx);
-    let frame = ctx.cumulative_frame_nr();
-    let key = Id::unique(("w50-screenshot-pref-fence", ctx.viewport_id()));
-    let (down, edge) = ctx.input(|i| (i.pointer.primary_down(),
-        i.pointer.primary_pressed() || i.pointer.primary_released()));
-    let mut fence = ctx.data(|d| d.get_temp::<Fence>(key)).unwrap_or_default();
-    let presented = fence.present(visit, frame, current, down, edge);
-    ctx.data_mut(|d| d.insert_temp(key, fence));
-    if visit.is_some() && current.pending.is_some() {
-        ctx.request_repaint_after(std::time::Duration::from_millis(250));
-    } else if presented.is_some_and(|p| p.blocked) && !down {
-        ctx.request_repaint();
-    }
-    rows.push(Row::Info { label: t!("Screenshots").into(), value: String::new() });
-    rows.push(toggle_enabled(KEY, t!("Include Steam UI elements in screenshots"),
-        &note(current, visit.is_some()), current.enabled,
+fn screenshot_toggle(current: ScreenshotUiView, presented: Option<Presented>, key: Id) -> Row {
+    toggle_enabled(KEY, t!("Include Steam UI elements in screenshots"),
+        &note(current, presented.is_some()), current.enabled,
         presented.is_some_and(|shown| !shown.blocked), act(move |bp, f, ctx| {
             let Some(shown) = presented else { return; };
             let current_visit = Visit::current(bp, f, ctx);
@@ -222,8 +202,49 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
                 crate::overlay::revoke_pending_screenshot();
             }
             ctx.request_repaint();
-        })));
-    network_privacy::append_rows(bp, f, ctx, rows);
+        }))
+}
+
+fn place_launcher_groups(
+    rows: &mut Vec<Row>,
+    (menu, recording): ([Row; 3], [Row; 3]),
+    screenshot: Row,
+    append_network: impl FnOnce(&mut Vec<Row>),
+) {
+    // The caller supplies the existing overlay and FPS controls. In Steam Game
+    // Mode they follow the complete native lead-in, including any extra rows
+    // the network chooser needs for review and retry.
+    let overlay_count = rows.len();
+    rows.extend(menu);
+    rows.push(Row::Info { label: t!("Screenshots").into(), value: String::new() });
+    rows.push(screenshot);
+    append_network(rows);
+    rows.rotate_left(overlay_count);
+    rows.extend(recording);
+}
+
+pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
+    rows: &mut Vec<Row>)
+{
+    let keys = hotkeys::row_groups(bp, f, ctx);
+    let current_owner = (!f.app.demo && !f.app.exiting)
+        .then(|| ScreenshotUiScope::current(&f.app.state)).flatten();
+    let current = f.app.prefs.screenshot_ui_view(current_owner);
+    let visit = Visit::current(bp, f, ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let key = Id::unique(("w50-screenshot-pref-fence", ctx.viewport_id()));
+    let (down, edge) = ctx.input(|i| (i.pointer.primary_down(),
+        i.pointer.primary_pressed() || i.pointer.primary_released()));
+    let mut fence = ctx.data(|d| d.get_temp::<Fence>(key)).unwrap_or_default();
+    let presented = fence.present(visit, frame, current, down, edge);
+    ctx.data_mut(|d| d.insert_temp(key, fence));
+    if visit.is_some() && current.pending.is_some() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    } else if presented.is_some_and(|p| p.blocked) && !down {
+        ctx.request_repaint();
+    }
+    place_launcher_groups(rows, keys, screenshot_toggle(current, presented, key),
+        |rows| network_privacy::append_rows(bp, f, ctx, rows));
 }
 
 #[cfg(test)]
@@ -328,6 +349,70 @@ mod tests {
         assert!(gate.accept(fresh, off, true));
         gate.present(None, 9, off, false, false); // Back/leave visit
         assert!(!gate.accept(fresh, off, true));
+    }
+
+    #[test]
+    fn w53_m29l_in_game_first_screen_keeps_native_controls_and_aurora_extras() {
+        use crate::app::MenuChordView;
+        use crate::bigpicture::input::menu_chords::MenuChords;
+        use super::super::host::{gap1a::Group, notifications};
+
+        let view = ScreenshotUiView::default();
+        let mut fence = Fence::default();
+        // Same visit across consecutive frames, then an in-flight preference.
+        // Use the production row builders with non-user, in-memory state.
+        for (frame, fps, pending, closed) in [
+            (1, FpsCorner::Off, None, false),
+            (2, FpsCorner::TopLeft, None, false),
+            (3, FpsCorner::TopLeft, Some(true), true),
+        ] {
+            let mut rows = notifications::overlay_rows(AppFlags {
+                fps_counter: fps, overlay_enabled: true, ..AppFlags::default()
+            });
+            let keys = hotkeys::project_row_groups(Some(visit()), frame, MenuChordView {
+                pair: MenuChords::default(), pending: false, failed: false,
+            });
+            let current = ScreenshotUiView { pending, ..view };
+            let presented = fence.present(Some(visit()), frame, current, false, false);
+            place_launcher_groups(&mut rows, keys,
+                screenshot_toggle(current, presented, Id::new("m29l-shot-test")),
+                |rows| {
+                    // This fixture isolates placement; the actual network
+                    // choice/readback and B fences have separate tests.
+                    rows.push(Row::Info { label: t!("More").into(), value: String::new() });
+                    rows.push(Row::Info {
+                        label: t!("Steam Networking").into(), value: "policy readback".into(),
+                    });
+                    if pending.is_some() {
+                        rows.push(Row::Info { label: t!("Cancel").into(), value: "network review".into() });
+                    }
+                });
+            let rows = Group::InGame.project(rows, closed);
+            assert!(matches!(&rows[0], Row::Info { label, value } if label == t!("Hotkeys") && value.is_empty()));
+            assert!(matches!(&rows[1], Row::Button { key, .. } if key == "w50-menu-chord-guide"));
+            assert!(matches!(&rows[2], Row::Button { key, .. } if key == "w50-menu-chord-quick"));
+            assert!(matches!(&rows[3], Row::Info { label, value } if label == t!("Screenshots") && value.is_empty()));
+            assert!(matches!(&rows[4], Row::Toggle { key, .. } if key == KEY));
+            assert!(matches!(&rows[5], Row::Info { label, value } if label == t!("More") && value.is_empty()));
+            assert!(matches!(&rows[6], Row::Info { label, value } if label == t!("Steam Networking") && value == "policy readback"));
+            if pending.is_some() {
+                assert!(matches!(&rows[7], Row::Info { label, value } if label == t!("Cancel") && value == "network review"));
+            }
+            assert!(matches!(&rows[7 + usize::from(pending.is_some())], Row::Toggle { key, .. } if key == "ov-enabled"));
+            let keys: Vec<_> = rows.iter().filter_map(|row| match row {
+                Row::Button { key, .. } | Row::Toggle { key, .. } | Row::Choice { key, .. } => Some(key.as_str()),
+                _ => None,
+            }).collect();
+            let mut expected = vec!["w50-menu-chord-guide", "w50-menu-chord-quick", KEY,
+                "ov-enabled", "ov-performance-options"];
+            if !closed {
+                expected.push("ov-fps");
+                if fps != FpsCorner::Off { expected.push("ov-fps-hc"); }
+            }
+            expected.extend(["ov-preview", "w52-recording-manual-shortcut", "w52-recording-save30-shortcut"]);
+            assert_eq!(keys, expected);
+            assert!(matches!(&rows[rows.len() - 3], Row::Info { label, value } if label == t!("Game Recording") && screenshot_heading(label, value)));
+        }
     }
 
     #[test]

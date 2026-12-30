@@ -247,19 +247,23 @@ fn w52_storage_volume_tabs_compact_overflow_without_changing_identity_or_whole_t
     use host::storage_details::{MountInstance,VolumeKey,VolumeTab};
     let receipt=Instant::now();
     let long=format!("{} · External USB","VeryLong无断点卷名".repeat(48));
-    let make=|i:u64,title:String,preferred:bool|VolumeTab{
+    let make=|i:u64,title:String,preferred:bool,read_only:bool|VolumeTab{
         key:VolumeKey{root:PathBuf::from(format!("/synthetic/library{i}")),
             mount:MountInstance{canonical:PathBuf::from(format!("/synthetic/library{i}")),dev:i,inode:i,
                 mount:format!("fixture-{i}")},receipt},title,capacity:"50 GiB free / 100 GiB".into(),
-        preferred,kind:if i==3{StorageKind::InternalStorage}else{StorageKind::ExternalUsb},
+        preferred,read_only,kind:if i==3{StorageKind::InternalStorage}else{StorageKind::ExternalUsb},
     };
-    let tabs=[make(1,long.clone(),true),make(2,long.clone(),false),make(3,"Short · Internal Storage".into(),false)];
+    let tabs=[make(1,long.clone(),true,false),make(2,long.clone(),false,true),make(3,"Short · Internal Storage".into(),false,false)];
     let ids=tabs.each_ref().map(|tab|tab.key.tab_id());
     assert_ne!(ids[0],ids[1]);
     assert!(storage_tab_full_readout(0,&tabs[0]).contains(long.as_str()));
     assert!(storage_tab_full_readout(0,&tabs[0]).contains(t!("Default install drive")));
+    assert!(!storage_tab_full_readout(0,&tabs[0]).contains(t!("Read-only")));
     assert!(storage_tab_full_readout(1,&tabs[1]).contains(long.as_str()));
     assert!(storage_tab_full_readout(1,&tabs[1]).contains(tabs[1].capacity.as_str()));
+    assert!(storage_tab_full_readout(1,&tabs[1]).contains(t!("Read-only")));
+    assert!(tabs[1].subtitle().contains(t!("Read-only")));
+    assert!(!tabs[2].subtitle().contains(t!("Read-only")));
     assert!(storage_tab_full_readout(1,&tabs[1]).starts_with("#2 · "));
     assert_eq!(storage_tab_neighbor(0,ids.len(),false),None);
     assert_eq!(storage_tab_neighbor(0,ids.len(),true),Some(1));
@@ -3350,6 +3354,30 @@ mod w52_pad_device_glyph_tests {
 #[cfg(test)]
 mod wave6_column_tests {
     use super::host::{sections, nav_id, REMOTE_READOUT, Dir, Id, SettingsColumnMove, SettingsPageLayout};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w53_compatibility_two_cards_keep_the_actual_rail_and_row_ids() {
+        use super::host::COMPATIBILITY;
+        let rail = nav_id(COMPATIBILITY);
+        let tool = Id::unique(("bp-set-row", COMPATIBILITY, "compat-tool"));
+        let show_all = Id::unique(("bp-set-row", COMPATIBILITY, "compat-show-all"));
+        let rows = [tool, show_all];
+        assert_eq!(SettingsPageLayout::settings_column_move(Some(Dir::Right), Some(rail), true,
+            &rows, false, true), SettingsColumnMove::EnterRows);
+        for row in rows {
+            assert_eq!(SettingsPageLayout::settings_column_move(Some(Dir::Left), Some(row), false,
+                &rows, false, true), SettingsColumnMove::ReturnToRail);
+            assert_eq!(SettingsPageLayout::settings_column_move(Some(Dir::Left), Some(row), false,
+                &rows, false, false), SettingsColumnMove::Stay); // the open picker owns the edge
+            assert_eq!(SettingsPageLayout::resolve_row_focus(Some(row), &rows, Some(0)), Some(row));
+        }
+        // When the real compatibility provider is absent the selector is
+        // passive. Losing it must not transfer a stale action to a different tab.
+        assert_eq!(SettingsPageLayout::resolve_row_focus(Some(tool), &[show_all], Some(0)), Some(show_all));
+        assert_eq!(SettingsPageLayout::resolve_row_focus(Some(tool), &[], Some(0)), None);
+    }
+
     #[test]
     fn settings_every_root_category_uses_real_source_and_respects_steppers_and_overlays() {
         // Include the appended read-only Remote Play category, not only the
@@ -5896,7 +5924,8 @@ mod row_renderer {
                             continue;
                         }
                         if section == OVERLAY && steam_launcher && super::in_game::screenshot_heading(&label, &value) {
-                            let heading = settings_paint::section_subheader_rect(pos2(x, y), width, control_scale, false);
+                            // The first Hotkeys band follows the page title, not another card.
+                            let heading = settings_paint::section_subheader_rect(pos2(x, y), width, control_scale, index == 0);
                             settings_paint::paint_section_subheader(&q, heading, &label,
                                 w::font_medium(16.0 * control_scale), control_scale);
                             y = heading.bottom();
@@ -6163,7 +6192,8 @@ mod row_renderer {
                             let badge = if tab.preferred { 18.0 * scale } else { 0.0 };
                             let title = storage_details::storage_text_galley(&q, &tab.title,
                                 field_label_font.clone(), (available - badge).max(1.0));
-                            let capacity = storage_details::storage_text_galley(&q, &tab.capacity,
+                            let subtitle = tab.subtitle();
+                            let capacity = storage_details::storage_text_galley(&q, &subtitle,
                                 field_note_font.clone(), available);
                             (title, capacity)
                         }).collect();
@@ -6183,7 +6213,8 @@ mod row_renderer {
                                 let badge=if tab.preferred{18.0 * compact_badge_scale}else{0.0};
                                 let title=storage_tab_compact_galley(&q,i,tab,field_label_font.clone(),
                                     (compact_available-badge).max(1.0),(h-4.0*scale).max(1.0));
-                                let capacity=storage_tab_one_line(&q,&tab.capacity,field_note_font.clone(),compact_available);
+                                let subtitle=tab.subtitle();
+                                let capacity=storage_tab_one_line(&q,&subtitle,field_note_font.clone(),compact_available);
                                 (title,capacity)
                             }).collect::<Vec<_>>()
                         }else{labels};
@@ -6890,9 +6921,28 @@ mod row_renderer {
                             && (section == AUDIO && matches!(key.as_str(), "audio-output-device" | "audio-input-source")
                                 || disabled_update_selector || disabled_compatibility_selector)
                         {
-                            // Same dropdown-shaped affordance with no hidden action.
+                            // Same dropdown-shaped affordance with no hidden action. Compatibility
+                            // can explain an unavailable catalog in more than a nominal one-line note.
                             let u = control_scale;
-                            let h = field_height(16.0*u, if note.is_empty() { 0.0 } else { 12.0*u }, !note.is_empty());
+                            let inset = steam_skin_settings::settings_field_inset(width, u);
+                            let box_w = (250.0 * u).min(width * 0.44);
+                            let room = (width - 2.0 * inset - box_w - 12.0 * u).max(1.0);
+                            let ink = SpPalette::GREYNEUTRAL_12;
+                            let rows = if disabled_compatibility_selector { usize::MAX } else { 2 };
+                            let title = layout_wrapped(&q, &label, field_label_font.clone(),
+                                SpPalette::HIGH_EMPHASIS, room, rows);
+                            let why = layout_wrapped(&q, &note, field_note_font.clone(), ink, room, rows);
+                            let text = layout_wrapped(&q, &value, field_label_font.clone(), ink,
+                                (box_w - 24.0 * u).max(1.0),
+                                if disabled_compatibility_selector { usize::MAX } else { 1 });
+                            let (h, selector_h) = if disabled_compatibility_selector {
+                                let selector_h = (40.0 * u).max(text.size().y + 8.0 * u);
+                                (field_height(title.size().y, why.size().y, !note.is_empty())
+                                    .max(selector_h + 18.0 * u), selector_h)
+                            } else {
+                                (field_height(16.0 * u, if note.is_empty() { 0.0 } else { 12.0 * u },
+                                    !note.is_empty()), 40.0 * u)
+                            };
                             let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                             let (hit, shown) = if disabled_update_selector || disabled_compatibility_selector {
                                 // An unavailable managed update provider is not an actionable focus stop.
@@ -6904,26 +6954,35 @@ mod row_renderer {
                                 (Some((id, hit)), shown)
                             };
                             let p = q.with_clip_rect(shown.intersect(row_clip));
-                            let inset = steam_skin_settings::settings_field_inset(width, u);
-                            let box_w = (250.*u).min(width*0.44);
                             let selector = Rect::from_center_size(pos2(shown.right()-inset-box_w/2., shown.center().y),
-                                vec2(box_w,(40.0*u).min(shown.height())));
+                                vec2(box_w, selector_h.min(shown.height())));
                             p.rect_filled(selector, paint::radius(2.*u), Color32::from_rgb(47,52,61));
-                            let ink = SpPalette::GREYNEUTRAL_12;
-                            let text = layout_wrapped(&p, &value, field_label_font.clone(), ink,
-                                (selector.width()-24.*u).max(1.), 1);
-                            p.galley(pos2(selector.left()+8.*u, selector.center().y-text.size().y/2.), text, ink);
+                            let value_at = pos2(selector.left()+8.*u, selector.center().y-text.size().y/2.);
+                            if disabled_compatibility_selector {
+                                // Constrain any oversized fallback glyph to the actual label area
+                                // instead of drawing into the caret or outside the passive face.
+                                let value_clip = Rect::from_min_max(pos2(value_at.x, selector.top()),
+                                    pos2(selector.right() - 16.0 * u, selector.bottom()));
+                                if value_clip.is_positive() {
+                                    p.with_clip_rect(value_clip.intersect(p.clip_rect())).galley(value_at, text, ink);
+                                }
+                            } else {
+                                p.galley(value_at, text, ink);
+                            }
                             let tip = pos2(selector.right()-10.*u, selector.center().y);
                             p.add(egui::Shape::line(vec![tip+vec2(-3.*u,-2.*u), tip+vec2(0.,1.*u), tip+vec2(3.*u,-2.*u)],
                                 egui::Stroke::new(1.4*u,ink)));
-                            let room = (selector.left() - (shown.left()+inset) - 12.*u).max(1.);
-                            let title = layout_wrapped(&p, &label, field_label_font.clone(), SpPalette::HIGH_EMPHASIS, room, 2);
-                            let why = layout_wrapped(&p, &note, field_note_font.clone(), ink, room, 2);
                             let note_height = if note.is_empty() { 0. } else { why.size().y + 3.*u };
                             let yy = shown.center().y - (title.size().y + note_height)/2.;
                             let bottom = yy + title.size().y;
-                            p.galley(pos2(shown.left()+inset, yy), title, SpPalette::HIGH_EMPHASIS);
-                            if !note.is_empty() { p.galley(pos2(shown.left()+inset, bottom+3.*u), why, ink); }
+                            let label_x = shown.left() + inset;
+                            let label_p = if disabled_compatibility_selector {
+                                let label_clip = Rect::from_min_max(pos2(label_x, shown.top()),
+                                    pos2(selector.left() - 12.0 * u, shown.bottom()));
+                                p.with_clip_rect(label_clip.intersect(p.clip_rect()))
+                            } else { p.clone() };
+                            label_p.galley(pos2(label_x, yy), title, SpPalette::HIGH_EMPHASIS);
+                            if !note.is_empty() { label_p.galley(pos2(label_x, bottom+3.*u), why, ink); }
                             if hit.as_ref().is_some_and(|(id, hit)|
                                 body_input.activate(&child, *id, hit, r, Some(selector)) != Activation::None)
                                 && !skin_overlay && child.is_enabled() && shown.intersects(row_clip) && !note.is_empty() {
@@ -8734,8 +8793,10 @@ mod categories {
                     open_storage_top_app(bp, id, f.now);
                 }
                 (Some(Act::EnterStorageDetails(selected)), _) => {
-                    if downloads::storage_selection_is_live(bp, f, &ctx, &selected)
-                        && enter_storage_details(bp, &f.app.local.libraries, Instant::now(), selected) {
+                    if downloads::storage_details_selection_is_live(bp, f, &ctx, &selected)
+                        && enter_storage_details(bp, &f.app.local.libraries, Instant::now(), selected)
+                    {
+                        downloads::stamp_storage_detail_session(bp, f);
                         ctx.request_repaint();
                     }
                 }
@@ -9930,7 +9991,7 @@ mod columns {
                         login: f.app.state.launch_epoch,
                         connection: f.app.state.connection_attempt, viewport: ctx.viewport_id(),
                     };
-                    let restored = downloads::restore_storage_copy_anchor(bp, f, ctx, &projected);
+                    let restored = downloads::restore_storage_copy_anchor(bp, f, ctx, &projected, &list_rows);
                     let key = storage_details::StorageRootFocusVisit::key(ctx);
                     let prior = ctx.data(|d| d.get_temp::<storage_details::StorageRootFocusVisit>(key));
                     let frame = ctx.cumulative_frame_nr();
@@ -9991,6 +10052,15 @@ mod columns {
                     ctx.data_mut(|d| d.insert_temp(key, next));
                 }
                 storage_focus = Some(projected);
+            } else if bp.settings.section == STORAGE
+                && bp.settings.storage_detail_parent.is_none() && matches!(bp.page(), Page::Settings)
+                && root_owns_input && !mixed_section && !skin_overlay && ui.is_enabled()
+                && crate::bigpicture::handoff::focused(ctx)
+            {
+                if downloads::restore_storage_detail_return_compat(bp, f, ctx, &list_rows) {
+                    storage_block_input = true;
+                    storage_retargeted = true;
+                }
             }
             let painted_contents = !list_rows.is_empty() && area.intersect(ui.clip_rect()).is_positive();
             let painted_text = super::settings_paint::settings_text_scale_pct(ctx);
@@ -10502,6 +10572,7 @@ mod page_session {
         }
 
         pub(in crate::bigpicture) fn reset_themes_navigation(&mut self) {
+            self.retire_hdr_preview();
             self.steam_theme_nav.clear();
             self.osk_position_dropdown.clear();
             self.osk_theme_dropdown.clear();
@@ -10644,10 +10715,10 @@ mod page_session {
                 display::draw_color_editor(bp, ui, f);
                 return f.view.height();
             }
+            apply_storage_transition_focus(bp);
             if steam_skin {
                 steam_theme_nav::apply_transition_focus(bp);
                 apply_network_transition_focus(bp);
-                apply_storage_transition_focus(bp);
                 apply_bluetooth_transition_focus(bp);
                 apply_controller_calibration_transition(bp);
                 // The published Bluetooth overview must never enter the Bluetooth
@@ -10677,7 +10748,27 @@ mod page_session {
                     bp.settings.network_details.clear();
                 }
             } else {
+                let compat_detail = storage_details_open(bp)
+                    .then(|| bp.settings.storage_detail_parent.take())
+                    .flatten();
+                let compat_return = (bp.settings.section == STORAGE)
+                    .then(|| bp.settings.storage_return_expected.take())
+                    .flatten();
+                let compat_anchor = (bp.settings.section == STORAGE)
+                    .then(|| bp.settings.storage_copy_return.take())
+                    .flatten()
+                    .filter(|origin| origin.is_compat_detail_return());
                 bp.settings.reset_themes_navigation();
+                bp.settings.storage_detail_parent = compat_detail;
+                bp.settings.storage_return_expected = compat_return;
+                bp.settings.storage_copy_return = compat_anchor;
+                if storage_details_open(bp) {
+                    downloads::draw_live_storage_details(bp, ui, f);
+                    return f.view.height();
+                }
+                if bp.settings.storage_detail_parent.is_some() {
+                    bp.settings.storage_detail_parent = None;
+                }
             }
             if bp.settings.section != BLUETOOTH && bp.settings.bt_scan.is_some() {
                 bp.settings.bt_scan = None;

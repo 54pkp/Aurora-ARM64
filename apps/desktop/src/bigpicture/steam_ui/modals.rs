@@ -14,7 +14,7 @@ use ui::{icons, widgets as w};
 
 use super::super::focus::{Focus, Hit, Place, Scroller};
 use super::super::paint::GlyphFamily;
-use super::super::pin_modal::{KeypadCell, PinInputMode, PinModalPurpose, PinPointerAim};
+use super::super::pin_modal::{KeypadCell, PinInputMode, PinModalPurpose, PinPointerAim, pin_cancel_label};
 use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use super::super::system::family_pin::{MAX_PIN_LEN, MIN_PIN_LEN, PinInputKey};
 use super::super::system::power::PowerAction;
@@ -114,9 +114,15 @@ impl FlatContextList {
 pub(super) fn paint_flat_context_caption(
     p: &Painter, panel: Rect, anchor_x: f32, title: &str, s: f32,
 ) {
+    paint_flat_context_caption_scaled(p, panel, anchor_x, title, s, 26.0 * s);
+}
+
+fn paint_flat_context_caption_scaled(
+    p: &Painter, panel: Rect, anchor_x: f32, title: &str, text_s: f32, offset_y: f32,
+) {
     super::super::paint::line(
-        p, pos2(anchor_x, panel.top() - 26.0 * s), Align2::CENTER_CENTER,
-        title, w::font(18.0 * s), SpPalette::FIELD_LABEL, panel.width(),
+        p, pos2(anchor_x, panel.top() - offset_y), Align2::CENTER_CENTER,
+        title, w::font(18.0 * text_s), SpPalette::FIELD_LABEL, panel.width(),
     );
 }
 
@@ -494,13 +500,35 @@ fn draw_context_menu_modal(
     let text_pct = super::settings_paint::native_text_scale_pct(ui.ctx());
     let text_factor = super::settings_paint::text_scale_factor(text_pct);
     let text_s = primitives::sanitize_scale(s * text_factor);
-    // QA44 D01 uses the shared 280px launcher list, not the review card width.
+    // QA44 D01 uses the shared 280px launcher list at 100% text scale.
+    // Only expand width and external caption clearance when text_factor > 1.0
+    // so 100% retains strict official 280x48 + 42pt caption geometry.
     let mut flat = external_title.then(|| FlatContextList::new(flat_bounds, s));
     let mut row_h = flat.map_or_else(|| modal_button_height(s), |list| list.row_h);
+    let mut caption_offset_y = 26.0 * s;
     if text_factor > 1.0 {
         row_h = row_h.max((SpTypography::FIELD_LABEL * text_s + 16.0 * s).ceil());
         if let Some(list) = flat.as_mut() {
             list.row_h = row_h;
+            let p = ui.painter();
+            let label_font = w::font(SpTypography::FIELD_LABEL * text_s);
+            let trailing_font = w::font(SpTypography::ACTIVITY_META * text_s);
+            let caption_font = w::font(18.0 * text_s);
+            let pad_x = zoo::CONTEXT_MENU_PAD_CSS * s;
+            let max_safe_w = (flat_bounds.width() - 2.0 * list.margin).max(1.0);
+            let title_galley = p.layout_no_wrap(title.to_owned(), caption_font, SpPalette::FIELD_LABEL);
+            let mut needed_w = list.width.max((title_galley.size().x + 16.0 * s).ceil());
+            for row in rows {
+                let label_w = p.layout_no_wrap(row.label.clone(), label_font.clone(), Color32::WHITE).size().x;
+                let trailing_w = row.trailing_value.map_or(0.0, |v| {
+                    p.layout_no_wrap(v.to_owned(), trailing_font.clone(), Color32::WHITE).size().x + 10.0 * s
+                });
+                needed_w = needed_w.max((label_w + trailing_w + 2.0 * pad_x + 4.0 * s).ceil());
+            }
+            list.width = needed_w.min(max_safe_w);
+            let title_h = title_galley.size().y;
+            caption_offset_y = (26.0 * s).max(title_h * 0.5 + 15.0 * s);
+            list.caption = (42.0 * s).max((title_h + 20.0 * s).ceil());
         }
     }
     let header_h = if external_title {
@@ -557,7 +585,7 @@ fn draw_context_menu_modal(
     };
     let p = ui.painter().with_clip_rect(screen);
     if external_title {
-        paint_flat_context_caption(&p, card, card.center().x, title, s);
+        paint_flat_context_caption_scaled(&p, card, card.center().x, title, text_s, caption_offset_y);
     } else if header_h > 0.0 {
         paint_line(
             &p, card.left() + 16.0 * s, card.top() + header_h * 0.5, title,
@@ -1166,7 +1194,11 @@ fn paint_uninstall_button(
     label: &str, destructive: bool, s: f32, text_s: f32, pointer_blocked: bool,
 ) -> Hit {
     let hit_rect = confirm_touch_rect(rect);
-    let interaction_clip = if pointer_blocked { Rect::NOTHING } else { clip };
+    let hit_visible = !pointer_blocked
+        && rect.is_positive()
+        && clip.contains_rect(rect)
+        && clip.contains_rect(hit_rect);
+    let interaction_clip = if hit_visible { clip } else { Rect::NOTHING };
     let mut hit = focus.item(ui, id, hit_rect, interaction_clip, Place::Page);
     if let Some(response) = hit.response.take() {
         hit.response = Some(response.on_hover_cursor(egui::CursorIcon::PointingHand));
@@ -1276,7 +1308,11 @@ fn paint_cancel_confirm_pair(
 ) -> (SpConfirmOutcome, bool) {
     let [cancel_rect, confirm_rect] = confirm_button_rects(area, s, presentation);
     let live_clip = clip.intersect(ui.clip_rect());
-    let fully_visible = |rect: Rect| rect.is_positive() && live_clip.contains_rect(rect);
+    let fully_visible = |rect: Rect| {
+        rect.is_positive()
+            && live_clip.contains_rect(rect)
+            && live_clip.contains_rect(confirm_touch_rect(rect))
+    };
     let interaction_clip = |rect| {
         if !pointer_blocked && fully_visible(rect) { live_clip } else { Rect::NOTHING }
     };
@@ -1338,13 +1374,12 @@ fn paint_cancel_confirm_pair(
         (cancel_hit, confirm_hit)
     };
     focus.end(&[cancel_id], cancel_id);
-    let cancelled = active && (presentation == ConfirmPresentation::Uninstall
-        || fully_visible(cancel_rect)) && cancel_hit.activated;
+    let cancelled = active && fully_visible(cancel_rect) && cancel_hit.activated;
     // Focus still drains a blocked A on this frame, but clipped actions
     // cannot activate. The owner's direct Back route remains independent.
     let confirm_activated = active && confirm_ready && labels_fit && !cancelled
         && fully_visible(confirm_rect) && confirm_hit.activated;
-    if !confirm_ready || !labels_fit {
+    if !confirm_ready || !labels_fit || !fully_visible(confirm_rect) {
         focus.take_press();
     }
     let both_actions_visible = active && labels_fit && !pointer_blocked
@@ -1464,6 +1499,22 @@ impl UninstallBodyTouch {
         &mut self, frame: u64, view: UninstallTouchView, focused: bool,
         accept_drag: bool, events: &[egui::Event],
     ) -> UninstallTouchSample {
+        self.read_with_drag_bounds(frame, view, focused, accept_drag, events, view.body_clip, 8.0 * view.scale)
+    }
+
+    fn read_pin_feedback(
+        &mut self, frame: u64, view: UninstallTouchView, focused: bool,
+        accept_drag: bool, events: &[egui::Event],
+    ) -> UninstallTouchSample {
+        let min_drag = (8.0 * view.scale).min(view.body_clip.height() * 0.25).max(4.0);
+        self.read_with_drag_bounds(frame, view, focused, accept_drag, events, view.viewport, min_drag)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_with_drag_bounds(
+        &mut self, frame: u64, view: UninstallTouchView, focused: bool,
+        accept_drag: bool, events: &[egui::Event], drag_bounds: Rect, min_drag: f32,
+    ) -> UninstallTouchSample {
         use egui::{Event, PointerButton, TouchPhase};
         let last = self.previous.replace((frame, view));
         let uninterrupted = last.is_some_and(|(f, old)| f.saturating_add(1) >= frame && old == view);
@@ -1529,7 +1580,7 @@ impl UninstallBodyTouch {
                         self.held = None;
                         scroll = 0.0;
                     } else if let Some(contact) = self.held.as_mut().filter(|contact| contact.id == id) {
-                        if !view.body_clip.contains(*pos) {
+                        if !drag_bounds.contains(*pos) {
                             // Once outside, no re-entry or release can turn
                             // this into a new drag (or an Uninstall/Cancel tap).
                             self.held = None;
@@ -1538,7 +1589,7 @@ impl UninstallBodyTouch {
                             let movement = *pos - contact.origin;
                             if contact.vertical_drag {
                                 scroll += contact.last_y - pos.y;
-                            } else if movement.y.abs() >= 8.0 * view.scale
+                            } else if movement.y.abs() >= min_drag
                                 && movement.y.abs() >= movement.x.abs()
                             {
                                 contact.vertical_drag = true;
@@ -1851,9 +1902,13 @@ fn draw_confirm_modal_frame(
     });
     let button_gap_y = if uninstall { 26.0 } else { 20.0 } * s;
     let btn_h = if uninstall {
-        (UNINSTALL_BUTTON_HEIGHT * s).max(super::super::paint::MIN_HIT_TARGET_PX)
+        (UNINSTALL_BUTTON_HEIGHT * s)
+            .max((SpTypography::FIELD_LABEL * text_s * 1.25 + 16.0 * s).ceil())
+            .max(super::super::paint::MIN_HIT_TARGET_PX)
     } else {
-        modal_button_height(s).max(48.0 * s)
+        modal_button_height(s)
+            .max((SpTypography::FIELD_LABEL * text_s * 1.25 + 16.0 * s).ceil())
+            .max(48.0 * s)
     };
     // Reserve the actual measured heading when it can fit with both full
     // actions. A short title can wrap at a large scale: reserving only the
@@ -1960,28 +2015,28 @@ fn draw_confirm_modal_frame(
         focus.take_press();
     }
 
-    if !uninstall && active && clip.is_positive() {
+    if active && clip.is_positive() {
         // Register below the action widgets: inert card content owns its
         // click, so a tap on the disclosure cannot reach the obscured view.
         let pointer_only = Sense::click().difference(Sense::focusable_noninteractive());
         ui.interact(clip, review_id.with("confirm-card-shield"), pointer_only);
     }
-    let touch_review = if uninstall { review_scope } else { active.then_some(review_id) };
+    let touch_review = review_scope.or_else(|| active.then_some(review_id));
     let touch = touch_review.map_or_else(UninstallTouchSample::default, |review| {
         read_review_touch(ui, UninstallTouchView {
             review, disclosure: review_id, body_clip, viewport: aperture, scale: s,
             pixels_per_point: ui.ctx().pixels_per_point(),
         }, active && entrance.confirmation_allowed() && max_body_offset > 0.0, uninstall)
     });
-    let page = if !uninstall && active && !replaced && max_body_offset > 0.0
+    let page = if active && !replaced && max_body_offset > 0.0
         && !ui.ctx().will_discard() && super::super::handoff::focused(ui.ctx())
     {
         review_page_key(ui)
     } else { 0 };
-    let wheel = if active && !uninstall && super::super::handoff::focused(ui.ctx()) {
+    let wheel = if active && super::super::handoff::focused(ui.ctx()) {
         take_confirm_wheel(ui, body_clip, s)
     } else { 0.0 };
-    let reading = page != 0 || (!uninstall && max_body_offset > 0.0 && (wheel != 0.0 || stick_delta != 0.0));
+    let reading = page != 0 || (max_body_offset > 0.0 && (wheel != 0.0 || stick_delta != 0.0));
     let delta = if active {
         if replaced { 0.0 } else {
             stick_delta + touch.scroll + wheel + review_page_distance(body_clip, page, s)
@@ -2123,6 +2178,7 @@ pub(crate) fn pin_error_shake_offset_px(elapsed_secs: f32, reduced_motion: bool)
 
 #[derive(Clone, Debug)]
 pub(crate) struct PinModalViewSpec<'a> {
+    pub mandatory: bool,
     pub purpose: PinModalPurpose,
     pub confirm_second_stage: bool,
     pub input_mode: PinInputMode,
@@ -2204,7 +2260,25 @@ impl PinCardLayout {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PinTextMeasurement<'a> {
+    painter: &'a Painter,
+    title: &'a str,
+    prompt: &'a str,
+    mode_label: &'a str,
+}
+
 pub(in crate::bigpicture) fn pin_card_layout(bounds: Rect, requested: f32, mode: PinInputMode) -> Option<PinCardLayout> {
+    pin_card_layout_with_bands(bounds, requested, mode, 1.0, None)
+}
+
+fn pin_card_layout_with_bands(
+    bounds: Rect,
+    requested: f32,
+    mode: PinInputMode,
+    text_factor: f32,
+    measured: Option<PinTextMeasurement<'_>>,
+) -> Option<PinCardLayout> {
     if !primitives::rect_is_finite(bounds) || !bounds.is_positive() {
         return None;
     }
@@ -2212,17 +2286,68 @@ pub(in crate::bigpicture) fn pin_card_layout(bounds: Rect, requested: f32, mode:
         PinInputMode::Numeric => (4.0, 3.0),
         PinInputMode::QuickPin => (3.0, 4.0),
     };
+    let scaled_text = text_factor > 1.0;
     let nominal = |s: f32| {
         let width = confirm_card_width(bounds, s);
-        let inner_w = (width - 48.0 * s).min(412.0 * s);
-        let cell_h = (52.0 * s).max(48.0);
-        let height = 222.0 * s + rows * (cell_h + 8.0 * s) + cell_h;
-        (inner_w >= columns * 48.0 + (columns - 1.0) * 8.0 * s
+        let base_inner_w = (width - 48.0 * s).min(412.0 * s);
+        let inner_w = if scaled_text {
+            (width - 48.0 * s).min((412.0 * s * text_factor).max(base_inner_w))
+        } else {
+            base_inner_w
+        };
+        let text_s = primitives::sanitize_scale(s * text_factor);
+        let (pad_y, dots_h, gap) = (24.0 * s, 44.0 * s, 8.0 * s);
+        let (title_h, prompt_h, feedback_h, switch_h, mode_h, cell_h) = if scaled_text {
+            let measure_h = |text: &str, font: FontId, max_w: f32, max_h: f32| -> f32 {
+                let Some(m) = measured else { return 0.0; };
+                let mut job = LayoutJob::simple(text.to_owned(), font, Color32::WHITE, max_w.max(1.0));
+                job.wrap.break_anywhere = true;
+                m.painter.layout_job(job).size().y.min(max_h)
+            };
+            let icon_slot = (30.0 * s).max((20.0 * text_s).min(36.0 * s) + 10.0 * s);
+            let title_w = (inner_w - icon_slot).max(1.0);
+            let mode_text_w = (inner_w - 66.0 * s).max(1.0);
+            let title_h = (30.0 * s * text_factor)
+                .max(measure_h(
+                    measured.map_or("", |m| m.title),
+                    w::font_bold(SpTypography::PAGE_TITLE * text_s),
+                    title_w,
+                    88.0 * s,
+                ) + 6.0 * s)
+                .ceil();
+            let prompt_h = (28.0 * s * text_factor)
+                .max(measure_h(
+                    measured.map_or("", |m| m.prompt),
+                    w::font((SpTypography::ACTIVITY_META * text_s).max(9.0)),
+                    inner_w,
+                    72.0 * s,
+                ) + 6.0 * s)
+                .ceil();
+            let feedback_h = (28.0 * s * text_factor).ceil();
+            let switch_h = (40.0 * s)
+                .max((SpTypography::FIELD_LABEL * text_s * 1.25 + 14.0 * s).ceil())
+                .max(measure_h(
+                    measured.map_or("", |m| m.mode_label),
+                    w::font((SpTypography::FIELD_LABEL * text_s).max(10.0)),
+                    mode_text_w,
+                    68.0 * s,
+                ) + 12.0 * s)
+                .ceil();
+            let mode_h = switch_h + 4.0 * s;
+            let cell_h = (52.0 * s)
+                .max((SpTypography::FIELD_LABEL * text_s * 1.25 + 16.0 * s).ceil())
+                .max(48.0);
+            (title_h, prompt_h, feedback_h, switch_h, mode_h, cell_h)
+        } else {
+            (30.0 * s, 28.0 * s, 28.0 * s, 40.0 * s, 44.0 * s, (52.0 * s).max(48.0))
+        };
+        let height = 2.0 * pad_y + title_h + prompt_h + dots_h + feedback_h + mode_h
+            + rows * (cell_h + gap) + cell_h;
+        (inner_w >= columns * 48.0 + (columns - 1.0) * gap
             && height + 32.0 * s <= bounds.height()).then(|| PinCardLayout {
             card: centered_card(bounds, width, height, s),
-            scale: s, inner_w, pad_y: 24.0 * s, title_h: 30.0 * s, prompt_h: 28.0 * s,
-            dots_h: 44.0 * s, feedback_h: 28.0 * s, mode_h: 44.0 * s, switch_h: 40.0 * s,
-            cell_h, gap: 8.0 * s,
+            scale: s, inner_w, pad_y, title_h, prompt_h, dots_h, feedback_h, mode_h, switch_h,
+            cell_h, gap,
         })
     };
     let requested = primitives::sanitize_scale(requested);
@@ -2250,20 +2375,32 @@ pub(in crate::bigpicture) fn pin_card_layout(bounds: Rect, requested: f32, mode:
     // In a short or narrow viewport remove decorative spacing before
     // reducing controls. All painted controls still have whole, disjoint
     // rectangles; a surface too small even for those never becomes actionable.
-    let (pad_y, pad_x, gap, margin) = (6.0, 8.0, 3.0, 6.0);
-    let (title_h, prompt_h, dots_h, feedback_h, mode_h, switch_h) = (18.0, 15.0, 20.0, 16.0, 32.0, 28.0);
-    let reserved = pad_y * 2.0 + title_h + prompt_h + dots_h + feedback_h + mode_h + rows * gap;
-    let cell_h = ((bounds.height() - 2.0 * margin - reserved) / (rows + 1.0)).min(48.0);
-    let width = (bounds.width() - 2.0 * margin).min(confirm_card_width(bounds, requested).clamp(200.0, 480.0));
-    let inner_w = width - 2.0 * pad_x;
-    if cell_h < 34.0 || inner_w < columns * 34.0 + (columns - 1.0) * gap {
-        return None;
+    let try_compact = |tf: f32| {
+        let (pad_y, pad_x, gap, margin) = (6.0, 8.0, 3.0, 6.0);
+        let title_h = if tf > 1.0 { (18.0 * tf).ceil() } else { 18.0 };
+        let prompt_h = if tf > 1.0 { (15.0 * tf).ceil() } else { 15.0 };
+        let dots_h = 20.0;
+        let feedback_h = if tf > 1.0 { (16.0 * tf).ceil() } else { 16.0 };
+        let switch_h = if tf > 1.0 { (28.0 * tf).ceil() } else { 28.0 };
+        let mode_h = switch_h + 4.0;
+        let reserved = pad_y * 2.0 + title_h + prompt_h + dots_h + feedback_h + mode_h + rows * gap;
+        let cell_h = ((bounds.height() - 2.0 * margin - reserved) / (rows + 1.0)).min(48.0);
+        let width = (bounds.width() - 2.0 * margin).min(confirm_card_width(bounds, requested).clamp(200.0, 480.0));
+        let inner_w = width - 2.0 * pad_x;
+        if cell_h < 34.0 || inner_w < columns * 34.0 + (columns - 1.0) * gap {
+            return None;
+        }
+        Some(PinCardLayout {
+            card: Rect::from_center_size(bounds.center(), vec2(width, reserved + (rows + 1.0) * cell_h)),
+            scale: 0.5, inner_w, pad_y, title_h, prompt_h, dots_h, feedback_h, mode_h, switch_h,
+            cell_h, gap,
+        })
+    };
+    if scaled_text {
+        try_compact(text_factor.min(1.3)).or_else(|| try_compact(1.0))
+    } else {
+        try_compact(1.0)
     }
-    Some(PinCardLayout {
-        card: Rect::from_center_size(bounds.center(), vec2(width, reserved + (rows + 1.0) * cell_h)),
-        scale: 0.5, inner_w, pad_y, title_h, prompt_h, dots_h, feedback_h, mode_h, switch_h,
-        cell_h, gap,
-    })
 }
 
 fn pin_fully_visible(rect: Rect, clip: Rect) -> bool {
@@ -2313,11 +2450,38 @@ fn pin_feedback_scroll_geometry(height: f32, text_height: f32, requested: f32) -
     (overflow, offset, top_in_view)
 }
 
+fn pin_feedback_touch_key(ui: &Ui) -> Id {
+    Id::new(("bp-pin-feedback-touch", ui.ctx().viewport_id(), ui.layer_id()))
+}
+
+fn read_pin_feedback_touch(
+    ui: &Ui, identity: Id, clip: Rect, viewport: Rect, scale: f32, accept_drag: bool,
+) -> UninstallTouchSample {
+    let ctx = ui.ctx();
+    let key = pin_feedback_touch_key(ui);
+    let frame = ctx.cumulative_frame_nr();
+    let focused = super::super::handoff::focused(ctx);
+    let view = UninstallTouchView {
+        review: identity,
+        disclosure: identity,
+        body_clip: clip,
+        viewport,
+        scale,
+        pixels_per_point: ctx.pixels_per_point(),
+    };
+    let mut touch = ctx.data(|d| d.get_temp::<UninstallBodyTouch>(key)).unwrap_or_default();
+    let sample = ctx.input(|i| touch.read_pin_feedback(frame, view, focused, accept_drag, &i.events));
+    ctx.data_mut(|d| d.insert_temp(key, touch));
+    sample
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(in crate::bigpicture) fn paint_pin_feedback(ui: &Ui, p: &Painter, rect: Rect, identity: Id, text: &str, ink: Color32, s: f32, armed: bool, pad_scroll: f32) {
+pub(in crate::bigpicture) fn paint_pin_feedback(ui: &Ui, p: &Painter, rect: Rect, identity: Id, text: &str, ink: Color32, s: f32, armed: bool, pad_scroll: f32) -> bool {
     let clip = rect.intersect(p.clip_rect()).intersect(ui.clip_rect());
     if !primitives::rect_is_finite(clip) || !clip.is_positive() {
-        return;
+        return read_pin_feedback_touch(
+            ui, identity, Rect::NOTHING, ui.ctx().content_rect(), s, false,
+        ).block_activation;
     }
     let text_pct = super::settings_paint::native_text_scale_pct(ui.ctx());
     let font_size = (SpTypography::ACTIVITY_META * s).max(9.0)
@@ -2336,14 +2500,30 @@ pub(in crate::bigpicture) fn paint_pin_feedback(ui: &Ui, p: &Painter, rect: Rect
     if last != identity || overflow == 0.0 {
         offset = 0.0;
     }
+    let touch = read_pin_feedback_touch(
+        ui, identity, clip, ui.ctx().content_rect(), s, overflow > 0.0 && armed,
+    );
+    let mut pointer_blocked = touch.block_activation;
     if overflow > 0.0 && armed {
         let response = ui.interact(clip, identity.with("feedback"), Sense::drag());
         let wheel = if response.hovered() {
-            ui.ctx().input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta.y))
+            take_confirm_wheel(ui, clip, s)
         } else {
             0.0
         };
-        offset += pad_scroll - wheel - response.drag_delta().y;
+        let mouse_drag = if touch.block_activation {
+            0.0
+        } else {
+            if response.dragged()
+                || response.drag_started()
+                || response.drag_stopped()
+                || response.is_pointer_button_down_on()
+            {
+                pointer_blocked = true;
+            }
+            response.drag_delta().y
+        };
+        offset += pad_scroll + touch.scroll + wheel - mouse_drag;
     }
     let (_, offset, top_in_view) = pin_feedback_scroll_geometry(height, text_height, offset);
     ui.ctx().data_mut(|d| d.insert_temp(key, (identity, offset)));
@@ -2356,6 +2536,7 @@ pub(in crate::bigpicture) fn paint_pin_feedback(ui: &Ui, p: &Painter, rect: Rect
         let width = clip.width().min(2.0);
         painter.rect_filled(Rect::from_min_size(pos2(clip.right() - width, y), vec2(width, h)), CornerRadius::ZERO, ink);
     }
+    pointer_blocked
 }
 
 /// Paint one sharp `2px`-radius keypad cell; returns `(hovered, clicked)`.
@@ -2438,7 +2619,22 @@ pub(crate) fn draw_pin_modal_in(
             Id::new(("pin-covered", host.opened_frame)), false, 1.0);
         return (events, false);
     }
-    let Some(layout) = pin_card_layout(bounds, scale, spec.input_mode) else {
+    let title = match spec.purpose {
+        PinModalPurpose::Unlock => t!("Unlock Family View"),
+        PinModalPurpose::ConfigureNew => t!("Set Family View PIN"),
+        PinModalPurpose::VerifyToDisable => t!("Remove PIN"),
+    };
+    let prompt = pin_modal_prompt(spec.purpose, spec.confirm_second_stage, spec.input_mode);
+    let mode_label = spec.input_mode.label();
+    let text_pct = super::settings_paint::native_text_scale_pct(ui.ctx());
+    let text_factor = super::settings_paint::text_scale_factor(text_pct);
+    let Some(layout) = pin_card_layout_with_bands(
+        bounds,
+        scale,
+        spec.input_mode,
+        text_factor,
+        Some(PinTextMeasurement { painter: ui.painter(), title, prompt, mode_label }),
+    ) else {
         // Keep the cover and negative input even when there is genuinely
         // not enough visible space for a usable keypad.
         let card = centered_card(bounds, confirm_card_width(bounds, 1.0), 56.0, 1.0);
@@ -2458,7 +2654,7 @@ pub(crate) fn draw_pin_modal_in(
     let identity = Id::new(("pin-modal", host.opened_frame, std::mem::discriminant(&spec.purpose),
         spec.confirm_second_stage, std::mem::discriminant(&spec.input_mode),
         pin_geometry_key(bounds), pin_geometry_key(layout.card), s.to_bits(),
-        ui.ctx().pixels_per_point().to_bits()));
+        ui.ctx().pixels_per_point().to_bits(), text_pct));
     let (card, chrome, entrance) = zoo::paint_d01_entrance_in(
         ui, cover, bounds, layout.card, s, host.active, identity, host.allow_motion, 1.0,
     );
@@ -2469,33 +2665,39 @@ pub(crate) fn draw_pin_modal_in(
         && pin_fully_visible(confirm_rect, clip);
     let armed = armed && reviewed;
     let aim = PinPointerAim::sample(ui, "bp-pin-steam-contact", identity, armed);
+    let text_s = primitives::sanitize_scale(s * text_factor);
     let key_text_scale = pin_key_text_scale(ui, scale);
     let key_x = confirm_rect.left();
     let dot_center = card.center().x;
     let p = ui.painter().with_clip_rect(clip);
     let mut y = card.top() + pad_y;
-    let title = match spec.purpose {
-        PinModalPurpose::Unlock => t!("Unlock Family View"),
-        PinModalPurpose::ConfigureNew => t!("Set Family View PIN"),
-        PinModalPurpose::VerifyToDisable => t!("Remove PIN"),
+    let icon_size = if text_factor > 1.0 {
+        (20.0 * text_s).min(title_h * 0.85)
+    } else {
+        20.0 * s
+    };
+    let icon_slot = if text_factor > 1.0 {
+        (30.0 * s).max((20.0 * text_s).min(36.0 * s) + 10.0 * s)
+    } else {
+        30.0 * s
     };
     p.text(
-        pos2(key_x + 10.0 * s, y + title_h * 0.5),
+        pos2(key_x + (icon_slot - 10.0 * s) * 0.5, y + title_h * 0.5),
         Align2::CENTER_CENTER,
         icons::LOCK,
-        w::font(20.0 * s),
+        w::font(icon_size),
         SpPalette::BLUE_8,
     );
-    let title_left = key_x + 30.0 * s;
+    let title_left = key_x + icon_slot;
     let title_rect = Rect::from_min_max(pos2(title_left, y), pos2(confirm_rect.right(), y + title_h));
     let title_ink = SpPalette::HIGH_EMPHASIS;
-    let galley = pin_text_galley(&p, title_rect, title, w::font_bold(SpTypography::PAGE_TITLE * s), title_ink);
-    p.galley(pos2(title_left, title_rect.center().y - galley.size().y * 0.5), galley, title_ink);
+    let galley = pin_text_galley(&p, title_rect, title, w::font_bold(SpTypography::PAGE_TITLE * text_s), title_ink);
+    p.with_clip_rect(clip.intersect(title_rect)).galley(
+        pos2(title_left, title_rect.center().y - galley.size().y * 0.5), galley, title_ink);
     y += title_h;
-    let prompt = pin_modal_prompt(spec.purpose, spec.confirm_second_stage, spec.input_mode);
     let prompt_rect = Rect::from_min_size(pos2(key_x, y), vec2(inner_w, prompt_h));
     let prompt_ink = SpPalette::GREYNEUTRAL_12;
-    let galley = pin_text_galley(&p, prompt_rect, prompt, w::font((SpTypography::ACTIVITY_META * s).max(9.0)), prompt_ink);
+    let galley = pin_text_galley(&p, prompt_rect, prompt, w::font((SpTypography::ACTIVITY_META * text_s).max(9.0)), prompt_ink);
     p.with_clip_rect(clip.intersect(prompt_rect)).galley(
         pos2(key_x, (prompt_rect.center().y - galley.size().y * 0.5 - 2.0 * s).max(y)), galley, prompt_ink);
     y += prompt_h;
@@ -2528,17 +2730,28 @@ pub(crate) fn draw_pin_modal_in(
             pos2(dot_center + dots_w * 0.5 + 13.0 * s + shake, dots_cy),
             Align2::LEFT_CENTER,
             format!("+{extra}"),
-            w::font(SpTypography::ACTIVITY_META * s),
+            w::font(SpTypography::ACTIVITY_META * text_s),
             SpPalette::GREYNEUTRAL_12,
         );
     }
     y += dots_h;
 
     // Status copy may wrap and scroll without moving any focus or hit target.
-    if let Some((feedback, color)) = spec.feedback {
+    // An active touch/drag on feedback owns the pointer frame and inhibits
+    // keypad hits and outside scrim dismissal.
+    let feedback_blocked = if let Some((feedback, color)) = spec.feedback {
         let rect = Rect::from_min_size(pos2(key_x, y), vec2(inner_w, feedback_h));
-        paint_pin_feedback(ui, &p, rect, identity, feedback, color, s, armed, host.feedback_scroll);
-    }
+        paint_pin_feedback(ui, &p, rect, identity, feedback, color, s, armed, host.feedback_scroll)
+    } else {
+        read_pin_feedback_touch(ui, identity, Rect::NOTHING, ui.ctx().content_rect(), s, false)
+            .block_activation
+    };
+    let aim = if feedback_blocked {
+        PinPointerAim::clear(ui, "bp-pin-steam-contact");
+        PinPointerAim::default()
+    } else {
+        aim
+    };
     y += feedback_h;
 
     // Mode switch bar with vector View glyph.
@@ -2578,8 +2791,8 @@ pub(crate) fn draw_pin_modal_in(
         pos2(switch_rect.right() - 12.0 * s, switch_rect.bottom() - 1.0),
     );
     let mode_ink = pin_cell_ink(switch_focused, switch_enabled);
-    let galley = pin_text_galley(&p, mode_text, spec.input_mode.label(),
-        w::font((SpTypography::FIELD_LABEL * s).max(10.0)), mode_ink);
+    let galley = pin_text_galley(&p, mode_text, mode_label,
+        w::font((SpTypography::FIELD_LABEL * text_s).max(10.0)), mode_ink);
     p.with_clip_rect(clip.intersect(mode_text)).galley(
         pos2(mode_text.left(), mode_text.center().y - galley.size().y * 0.5), galley, mode_ink,
     );
@@ -2624,7 +2837,7 @@ pub(crate) fn draw_pin_modal_in(
                             w::font_bold(20.0 * key_text_scale), ink),
                         KeypadCell::Backspace => paint_pin_label(&p, rect, icons::ARROW_LEFT,
                             w::font(18.0 * key_text_scale), ink),
-                        KeypadCell::Cancel => paint_pin_label(&p, rect, t!("Cancel"),
+                        KeypadCell::Cancel => paint_pin_label(&p, rect, pin_cancel_label(spec.mandatory),
                             w::font_bold((SpTypography::FIELD_LABEL * key_text_scale).max(10.0)), ink),
                         KeypadCell::SwitchMode | KeypadCell::Confirm => {}
                     }
@@ -2713,7 +2926,7 @@ pub(crate) fn draw_pin_modal_in(
                 let ink = pin_cell_ink(focused, enabled);
                 let label = match cell {
                     KeypadCell::Backspace => icons::ARROW_LEFT,
-                    _ => t!("Cancel"),
+                    _ => pin_cancel_label(spec.mandatory),
                 };
                 paint_pin_label(&p, rect, label, w::font_bold((SpTypography::FIELD_LABEL * key_text_scale).max(10.0)), ink);
             }
@@ -2740,9 +2953,9 @@ pub(crate) fn draw_pin_modal_in(
         events.clicked_cell = Some(KeypadCell::Confirm);
     }
     paint_pin_label(&p, confirm_rect, &format!("{}  {}", icons::CHECK, t!("Confirm")),
-        w::font_bold((SpTypography::FIELD_LABEL * s).max(10.0)),
+        w::font_bold((SpTypography::FIELD_LABEL * key_text_scale).max(10.0)),
         pin_cell_ink(confirm_focused, confirm_enabled));
-    if outside_armed && chrome.dismissed_outside {
+    if outside_armed && !feedback_blocked && chrome.dismissed_outside {
         // Cancel needs no affirmative presentation credit.
         events = PinModalDrawEvents { dismissed_outside: true, ..Default::default() };
     } else if !armed {
@@ -7986,7 +8199,7 @@ mod tests {
                         screen_rect: Some(screen), focused: true, ..Default::default()
                     }, |ui| {
                         let spec = PinModalViewSpec {
-                            purpose, confirm_second_stage: stage, input_mode: mode,
+                            mandatory: false, purpose, confirm_second_stage: stage, input_mode: mode,
                             entered_len: 0, focused_cell: KeypadCell::Cancel, locked_out: false,
                             feedback: None, error_shake_elapsed_secs: None, family: GlyphFamily::SteamDeck,
                         };
@@ -8111,7 +8324,7 @@ mod tests {
             crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, reduced);
             let _gl = super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
             let animated = !reduced && !zoo::motion_low_power();
-            let spec = PinModalViewSpec { purpose: PinModalPurpose::ConfigureNew,
+            let spec = PinModalViewSpec { mandatory: false, purpose: PinModalPurpose::ConfigureNew,
                 confirm_second_stage: false, input_mode: PinInputMode::Numeric, entered_len: 4,
                 focused_cell: KeypadCell::Confirm, locked_out: false, feedback: None,
                 error_shake_elapsed_secs: None, family: GlyphFamily::SteamDeck };
@@ -8169,6 +8382,7 @@ mod tests {
         let bounds = screen();
         let spec = uninstall_confirm_spec(42, "Fixture", "72 MB", "fixture-copy".to_owned(), false);
         let pin = PinModalViewSpec {
+            mandatory: false,
             purpose: PinModalPurpose::Unlock, confirm_second_stage: false,
             input_mode: PinInputMode::Numeric, entered_len: 0,
             focused_cell: KeypadCell::Digit(5), locked_out: false,
@@ -8222,6 +8436,7 @@ mod tests {
         // This fixture asserts exact settled geometry/ink; MT36 has its own clock regression.
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
         let numeric = PinModalViewSpec {
+            mandatory: false,
             purpose: PinModalPurpose::Unlock,
             confirm_second_stage: false,
             input_mode: PinInputMode::Numeric,
@@ -8324,6 +8539,7 @@ mod tests {
                 // This fixture asserts exact settled geometry/ink; MT36 has its own clock regression.
                 crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
                 let spec = PinModalViewSpec {
+                    mandatory: false,
                     purpose: PinModalPurpose::Unlock,
                     confirm_second_stage: false,
                     input_mode: mode,
@@ -8377,6 +8593,7 @@ mod tests {
             (KeypadCell::Confirm, pos2(640.0, 607.0), SpPalette::GREYNEUTRAL_5),
         ] {
             let spec = PinModalViewSpec {
+                mandatory: false,
                 purpose: PinModalPurpose::Unlock, confirm_second_stage: false,
                 input_mode: PinInputMode::Numeric, entered_len: 4, focused_cell: cell,
                 locked_out: true, feedback: None, error_shake_elapsed_secs: None,
@@ -8445,6 +8662,7 @@ mod tests {
         };
         let frame = |scale, second_stage, events| {
             let spec = PinModalViewSpec {
+                mandatory: false,
                 purpose: PinModalPurpose::ConfigureNew, confirm_second_stage: second_stage,
                 input_mode: PinInputMode::Numeric, entered_len: MIN_PIN_LEN,
                 focused_cell: KeypadCell::Confirm, locked_out: false, feedback: None,
@@ -8492,6 +8710,7 @@ mod tests {
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), focused: true,
                     ..Default::default() }, |ui| {
                     let spec = PinModalViewSpec {
+                        mandatory: false,
                         purpose: PinModalPurpose::ConfigureNew, confirm_second_stage: false,
                         input_mode: PinInputMode::Numeric, entered_len: MIN_PIN_LEN,
                         focused_cell: KeypadCell::Confirm, locked_out: false,
@@ -8573,6 +8792,7 @@ mod tests {
             // This fixture asserts exact settled geometry/ink; MT36 has its own clock regression.
             crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
             let spec = PinModalViewSpec {
+                mandatory: false,
                 purpose: PinModalPurpose::Unlock,
                 confirm_second_stage: false,
                 input_mode: PinInputMode::Numeric,
@@ -9530,6 +9750,7 @@ mod tests {
         // 5. Quick-PIN Backspace/Cancel row aligns flush with Switch Mode, 2x4 grid,
         // and Confirm CTA (fixes prior 100 CSS px leftward shift on 1280x800 / 1080p).
         let pin_spec = PinModalViewSpec {
+            mandatory: false,
             purpose: PinModalPurpose::Unlock,
             confirm_second_stage: false,
             input_mode: PinInputMode::QuickPin,
@@ -9837,5 +10058,573 @@ mod tests {
                 out.textures_delta.clear();
             }
         }
+    }
+
+    #[test]
+    fn m29h_uninstall_modal_shield_scroll_reading_and_text_scale() {
+        let locales = [
+            (
+                "de",
+                "Deinstallieren",
+                "Abbrechen",
+                "Deinstallieren",
+                format!("Pfad/{}/Ende", "Verzeichnis-Langname-Test/".repeat(48)),
+                "Spielstände im Installationsordner werden ebenfalls gelöscht. Steam-Cloud-Spielstände bleiben erhalten.",
+            ),
+            (
+                "ja",
+                "アンインストール",
+                "キャンセル",
+                "アンインストール",
+                format!("パス/{}/終端", "日本語インストールパス検証用ディレクトリ/".repeat(36)),
+                "ゲームフォルダ内に保存されたセーブデータも削除されます。Steamクラウドのセーブは影響を受けません。",
+            ),
+            (
+                "zh",
+                "卸载",
+                "取消",
+                "卸载",
+                format!("路径/{}/末尾", "简体中文长路径卸载确认测试目录/".repeat(40)),
+                "保存在游戏文件夹内的存档也会一并删除。Steam 云存档不受影响。",
+            ),
+        ];
+
+        for size in [vec2(680.0, 360.0), vec2(1280.0, 720.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            for (tag, title, cancel_lbl, confirm_lbl, long_path, warning) in &locales {
+                let mut spec = uninstall_confirm_spec(420, "Fixture", "2.4 GB", long_path.clone(), false);
+                spec.title = (*title).to_owned();
+                spec.cancel_label = (*cancel_lbl).to_owned();
+                spec.confirm_label = (*confirm_lbl).to_owned();
+                spec.warning_callout = Some((*warning).to_owned());
+
+                // 1. Uninstall buttons scale up from 100% -> 150% without elision.
+                let mut button_sizes = Vec::new();
+                for text_pct in [100_u8, 150] {
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    ui::install_fonts(&ctx);
+                    crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+                    let mut focus = Focus::default();
+                    let mut scroll = Scroller::default();
+                    let mut confirm_rect = Rect::NOTHING;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen),
+                        focused: true,
+                        ..Default::default()
+                    }, |ui| {
+                        super::super::settings_paint::publish_native_text_scale(ui.ctx(), text_pct);
+                        focus.begin(ui, None, false);
+                        let _ = draw_scoped_uninstall_confirm_modal(
+                            ui, &mut focus, &mut scroll, screen, 1.0, 1.0, 0.0, true, &spec,
+                            Id::new(("m29h-uninst-scale", *tag, size.x as i32, text_pct)),
+                        );
+                        confirm_rect = ctx.read_response(spec.confirm_id).expect("confirm btn").rect;
+                    });
+                    textures.finish(&mut out);
+                    let confirm_text = flat_shapes(&out).into_iter().find_map(|s| match s {
+                        egui::Shape::Text(t)
+                            if t.galley.job.text == *confirm_lbl
+                                && confirm_rect.expand(1.0).contains_rect(t.galley.rect.translate(t.pos.to_vec2())) =>
+                        {
+                            Some(t)
+                        }
+                        _ => None,
+                    }).expect("painted uninstall confirm button label");
+                    assert!(!confirm_text.galley.elided, "{tag} @{size:?} {text_pct}% must not elide");
+                    button_sizes.push(confirm_text.galley.job.sections[0].format.font_id.size);
+                }
+                assert!(
+                    button_sizes[1] > button_sizes[0],
+                    "uninstall button font must grow at 150% ({tag} @{size:?}): {button_sizes:?}"
+                );
+
+                // 2. Card shield blocks click-through, wheel is scoped to body_clip,
+                //    and reading (wheel / PageDown / stick) prevents Confirm misfire.
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                ui::install_fonts(&ctx);
+                crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+                let scope = Id::new(("m29h-uninst-live", *tag, size.x as i32));
+                let mut focus = Focus::default();
+                let mut scroll = Scroller::default();
+                struct UninstallFrameSample {
+                    outcome: SpConfirmOutcome,
+                    body_clip: Rect,
+                    cancel_rect: Rect,
+                    confirm_rect: Rect,
+                    scroll_pos: f32,
+                    underlying_clicked: bool,
+                    remaining_wheel: f32,
+                    press_leftover: bool,
+                }
+                let mut tick = 0_u32;
+                let mut run_frame = |events: Vec<egui::Event>,
+                                     injected_wheel: f32,
+                                     stick: f32,
+                                     accept: bool,
+                                     focus_confirm: bool,
+                                     shield_probe: Option<Rect>| {
+                    tick += 1;
+                    let mut outcome = SpConfirmOutcome::dismissed(false);
+                    let mut body_clip = Rect::NOTHING;
+                    let mut cancel_rect = Rect::NOTHING;
+                    let mut confirm_rect = Rect::NOTHING;
+                    let mut underlying_clicked = false;
+                    let mut remaining_wheel = 0.0_f32;
+                    let mut press_leftover = false;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(f64::from(tick) * 0.02),
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    }, |ui| {
+                        super::super::settings_paint::publish_native_text_scale(ui.ctx(), 150);
+                        if injected_wheel != 0.0 {
+                            ui.ctx().input_mut(|i| i.smooth_scroll_delta.y = injected_wheel);
+                        }
+                        if let Some(probe) = shield_probe {
+                            underlying_clicked = ui
+                                .interact(probe, Id::new(("m29h-behind-uninstall", *tag)), Sense::click())
+                                .clicked();
+                        }
+                        if focus_confirm {
+                            focus.current = Some(spec.confirm_id);
+                        }
+                        focus.begin(ui, None, accept);
+                        outcome = draw_scoped_uninstall_confirm_modal(
+                            ui, &mut focus, &mut scroll, screen, 1.0, 1.0, stick, true, &spec, scope,
+                        );
+                        press_leftover = focus.take_press();
+                        remaining_wheel = ui.input(|i| i.smooth_scroll_delta.y);
+                        let key = review_touch_key(ui, true);
+                        body_clip = ctx.data(|d| d.get_temp::<UninstallBodyTouch>(key))
+                            .and_then(|touch| touch.previous)
+                            .map_or(Rect::NOTHING, |(_, v)| v.body_clip);
+                        cancel_rect = ctx.read_response(spec.cancel_id).map_or(Rect::NOTHING, |r| r.rect);
+                        confirm_rect = ctx.read_response(spec.confirm_id).map_or(Rect::NOTHING, |r| r.rect);
+                    });
+                    textures.finish(&mut out);
+                    UninstallFrameSample {
+                        outcome,
+                        body_clip,
+                        cancel_rect,
+                        confirm_rect,
+                        scroll_pos: scroll.pos,
+                        underlying_clicked,
+                        remaining_wheel,
+                        press_leftover,
+                    }
+                };
+
+                // Settle entrance across two frames and register underlying probe before clicking.
+                let _ = run_frame(vec![], 0.0, 0.0, false, false, None);
+                let settled = run_frame(vec![], 0.0, 0.0, false, false, None);
+                let body_clip = settled.body_clip;
+                assert!(body_clip.is_positive() && settled.cancel_rect.is_positive() && settled.confirm_rect.is_positive());
+                let _ = run_frame(vec![], 0.0, 0.0, false, false, Some(body_clip));
+
+                // Click inside card body: confirm-card-shield absorbs click so underlying widget is never hit.
+                let probe_pt = body_clip.center();
+                let ptr = |pos, pressed| egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                };
+                let down = run_frame(
+                    vec![egui::Event::PointerMoved(probe_pt), ptr(probe_pt, true)],
+                    0.0, 0.0, false, false, Some(body_clip),
+                );
+                let up = run_frame(
+                    vec![ptr(probe_pt, false)],
+                    0.0, 0.0, false, false, Some(body_clip),
+                );
+                assert!(
+                    !down.underlying_clicked && !up.underlying_clicked,
+                    "confirm-card-shield must block click-through ({tag} @{size:?})"
+                );
+                assert!(!down.outcome.dismissed_outside && !up.outcome.dismissed_outside);
+                assert!(!up.outcome.cancel_activated && !up.outcome.confirm_activated);
+
+                // Wheel outside body_clip must neither scroll nor consume global smooth_scroll_delta.y.
+                let outside_pt = pos2(4.0, 4.0);
+                let outside_wheel = run_frame(
+                    vec![egui::Event::PointerMoved(outside_pt)],
+                    -48.0, 0.0, false, true, None,
+                );
+                assert_eq!(outside_wheel.scroll_pos, 0.0, "wheel outside body_clip must not scroll ({tag} @{size:?})");
+                assert_eq!(outside_wheel.remaining_wheel, -48.0, "wheel outside body_clip must not be consumed ({tag} @{size:?})");
+
+                // Wheel inside body_clip scrolls, consumes delta, and sets reading=true to block Confirm.
+                let wheel_read = run_frame(
+                    vec![egui::Event::PointerMoved(probe_pt)],
+                    -48.0, 0.0, true, true, None,
+                );
+                assert!(wheel_read.scroll_pos > 0.0, "wheel inside body_clip must scroll ({tag} @{size:?})");
+                assert_eq!(wheel_read.remaining_wheel, 0.0, "wheel inside body_clip must be consumed ({tag} @{size:?})");
+                assert!(
+                    !wheel_read.outcome.confirm_activated && !wheel_read.press_leftover,
+                    "wheel reading frame must block Confirm ({tag})"
+                );
+
+                // PageDown scrolls and blocks simultaneous Confirm press.
+                let page_read = run_frame(
+                    vec![egui::Event::Key {
+                        key: egui::Key::PageDown,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    0.0, 0.0, true, true, None,
+                );
+                assert!(
+                    page_read.scroll_pos > wheel_read.scroll_pos,
+                    "PageDown must scroll uninstall disclosure ({tag} @{size:?})"
+                );
+                assert!(
+                    !page_read.outcome.confirm_activated && !page_read.press_leftover,
+                    "PageDown reading must block Confirm ({tag})"
+                );
+
+                // Stick scroll blocks simultaneous Confirm press.
+                let stick_read = run_frame(vec![], 0.0, 40.0, true, true, None);
+                assert!(
+                    stick_read.scroll_pos > page_read.scroll_pos,
+                    "stick must scroll uninstall disclosure ({tag} @{size:?})"
+                );
+                assert!(
+                    !stick_read.outcome.confirm_activated && !stick_read.press_leftover,
+                    "stick reading must block Confirm ({tag})"
+                );
+
+                // Fresh non-scrolling frame still allows explicit Confirm.
+                let clean = run_frame(vec![], 0.0, 0.0, true, true, None);
+                assert!(clean.outcome.confirm_activated, "fresh settled press must still confirm ({tag} @{size:?})");
+
+                // 3. Partially clipped / sub-MIN_HIT_TARGET_PX Uninstall buttons must not activate
+                //    when confirm_touch_rect extends outside live_clip.
+                let clipped_screen = Rect::from_min_size(Pos2::ZERO, vec2(size.x, 36.0));
+                let clip_ctx = egui::Context::default();
+                let mut clip_textures = crate::test_textures::FrameTextures::default();
+                ui::install_fonts(&clip_ctx);
+                crate::bigpicture::paint::set_reduced_motion_ctx(&clip_ctx, true);
+                let mut clip_focus = Focus::default();
+                let mut clip_scroll = Scroller::default();
+                for target_id in [spec.cancel_id, spec.confirm_id] {
+                    for frame_i in 0..3 {
+                        let mut out = clip_ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(clipped_screen),
+                            time: Some(f64::from(frame_i) * 0.02),
+                            focused: true,
+                            ..Default::default()
+                        }, |ui| {
+                            super::super::settings_paint::publish_native_text_scale(ui.ctx(), 150);
+                            clip_focus.current = Some(target_id);
+                            clip_focus.begin(ui, None, frame_i == 2);
+                            let outcome = draw_scoped_uninstall_confirm_modal(
+                                ui, &mut clip_focus, &mut clip_scroll, clipped_screen,
+                                1.0, 1.0, 0.0, true, &spec,
+                                Id::new(("m29h-uninst-touch-clip", *tag, size.x as i32)),
+                            );
+                            assert!(
+                                !outcome.cancel_activated && !outcome.confirm_activated,
+                                "sub-MIN_HIT_TARGET_PX clipped button must not activate ({tag} @{size:?})"
+                            );
+                        });
+                        clip_textures.finish(&mut out);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m29h_power_flat_menu_100_parity_and_150_i18n_width() {
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
+
+        // 1. Official 100% parity at CSS 1353.5x761.5 @ 1.0 and 1920x1080 @ 1.42 ROOT.
+        {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+            let drawer = Rect::from_min_max(viewport.min, pos2(viewport.right(), 719.5));
+            let model = PowerModalModel {
+                in_game: false,
+                power_supported: true,
+                sleep_available: true,
+                shutdown_available: true,
+                restart_available: true,
+                show_exit_big_picture: false,
+                show_unavailable_client_lifecycle: true,
+                desktop_switch_available: true,
+                status_notes: Vec::new(),
+            };
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let mut first_row = Rect::NOTHING;
+            let mut cancel_row = Rect::NOTHING;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(viewport),
+                focused: true,
+                ..Default::default()
+            }, |ui| {
+                super::super::settings_paint::publish_native_text_scale(ui.ctx(), 100);
+                focus.begin(ui, None, false);
+                assert_eq!(
+                    draw_power_modal(ui, &mut focus, &mut scroll, drawer, 1.0, 1.0, 1.0, 0.0, true, &model),
+                    (None, false),
+                );
+                first_row = ctx.read_response(power_row_id(PowerAction::Sleep)).expect("Sleep row").rect;
+                cancel_row = ctx.read_response(menu_id("power-cancel")).expect("Cancel row").rect;
+            });
+            textures.finish(&mut out);
+            let shapes = flat_shapes(&out);
+            assert_finite(&shapes);
+            assert!((first_row.width() - 280.0).abs() < 0.01, "100% width must stay 280, got {}", first_row.width());
+            assert!((first_row.height() - 48.0).abs() < 0.01, "100% row height must stay 48, got {}", first_row.height());
+            assert!((cancel_row.width() - 280.0).abs() < 0.01);
+            assert!((cancel_row.height() - 48.0).abs() < 0.01);
+            let caption = shapes.iter().find_map(|s| match s {
+                egui::Shape::Text(t) if t.galley.job.text == t!("Power") => Some(t),
+                _ => None,
+            }).expect("100% external Power caption");
+            assert!((caption.galley.job.sections[0].format.font_id.size - 18.0).abs() < 0.01);
+            let caption_cy = caption.pos.y + caption.galley.size().y * 0.5;
+            assert!((caption_cy - (first_row.top() - 26.0)).abs() < 1.0);
+            let sep_count = shapes.iter().filter(|s| matches!(
+                s,
+                egui::Shape::Rect(r)
+                    if r.fill == Color32::BLACK
+                        && (r.rect.width() - 280.0).abs() < 0.01
+                        && (r.rect.height() - 2.0).abs() < 0.01
+            )).count();
+            assert_eq!(sep_count, 3, "official 8-item Power menu paints three 280x2 black separators");
+
+            // 1920x1080 @ 1.42 ROOT parity.
+            let root_ctx = egui::Context::default();
+            let mut root_textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&root_ctx);
+            let full_1080 = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+            let drawer_1080 = Rect::from_min_max(full_1080.min, pos2(1920.0, 1021.0));
+            let body_1080 = Rect::from_min_max(pos2(0.0, 56.8), drawer_1080.max);
+            let mut rf = Focus::default();
+            let mut rs = Scroller::default();
+            let mut root_row = Rect::NOTHING;
+            let mut out_root = root_ctx.run_ui(egui::RawInput {
+                screen_rect: Some(full_1080),
+                focused: true,
+                ..Default::default()
+            }, |ui| {
+                super::super::settings_paint::publish_native_text_scale(ui.ctx(), 100);
+                super::super::chrome::publish_root_launcher_geometry(
+                    ui.ctx(), full_1080, Some(ViewScalePreference::Auto { restore: 1.3 }), 1.38,
+                );
+                let root = launcher_power_root_geometry(ui, drawer_1080, body_1080, true, true).unwrap();
+                rf.begin(ui, None, false);
+                assert_eq!(
+                    draw_power_modal_for_client_root(
+                        ui, &mut rf, &mut rs, drawer_1080, 1.15, 1.38, 1.0, 0.0, true, &model, [false; 2], Some(root),
+                    ),
+                    (None, false),
+                );
+                root_row = root_ctx.read_response(power_row_id(PowerAction::Sleep)).unwrap().rect;
+            });
+            root_textures.finish(&mut out_root);
+            assert!((root_row.width() - 397.6).abs() < 0.5, "1.42x width must stay 397.6, got {}", root_row.width());
+            assert!((root_row.height() - 68.16).abs() < 0.5, "1.42x height must stay 68.16, got {}", root_row.height());
+        }
+
+        // 2. 150% large text with German / Japanese / Chinese: width expands within safe bounds,
+        //    zero label truncation, scaled caption clears header and top row, and scroll hits match painted rows.
+        let i18n_menus: [(&str, &str, bool, [&str; 8]); 3] = [
+            (
+                "de",
+                "Energie",
+                true,
+                [
+                    "Ruhezustand",
+                    "Herunterfahren",
+                    "Neu starten",
+                    "Benutzerkonto wechseln",
+                    "Big-Picture-Modus beenden",
+                    "Steam neu starten",
+                    "Zum Desktop wechseln",
+                    "Abbrechen",
+                ],
+            ),
+            (
+                "ja",
+                "電源",
+                true,
+                [
+                    "スリープ",
+                    "シャットダウン",
+                    "再起動",
+                    "アカウントを変更",
+                    "Big Pictureモードを終了",
+                    "Steamを再起動",
+                    "デスクトップに切り替え",
+                    "キャンセル",
+                ],
+            ),
+            (
+                "zh",
+                "电源",
+                false,
+                [
+                    "睡眠",
+                    "关机",
+                    "重启",
+                    "更改帐户",
+                    "退出大屏幕模式",
+                    "重启 Steam",
+                    "切换至桌面",
+                    "取消",
+                ],
+            ),
+        ];
+
+        let build_rows = |labels: &[&str; 8]| -> Vec<PowerModalRowSpec> {
+            let specs = [
+                (power_row_id(PowerAction::Sleep), icons::CLOCK, false, false, PowerModalItemAction::ConfirmSystem(PowerAction::Sleep)),
+                (power_row_id(PowerAction::ShutDown), icons::POWER, true, false, PowerModalItemAction::ConfirmSystem(PowerAction::ShutDown)),
+                (power_row_id(PowerAction::Restart), icons::REFRESH, true, true, PowerModalItemAction::ConfirmSystem(PowerAction::Restart)),
+                (menu_id("signout"), icons::SIGN_OUT, false, false, PowerModalItemAction::ChangeAccount),
+                (menu_id("exit-big-picture"), icons::SIGN_OUT, false, false, PowerModalItemAction::ExitBigPicture),
+                (menu_id("restart-steam"), icons::REFRESH, false, true, PowerModalItemAction::RestartClient),
+                (menu_id("leave"), icons::DESKTOP, false, true, PowerModalItemAction::SwitchToDesktop),
+                (menu_id("power-cancel"), icons::BACK, false, false, PowerModalItemAction::Back),
+            ];
+            specs.into_iter().zip(labels.iter()).map(|((id, icon, danger, divider_after, action), label)| {
+                PowerModalRowSpec {
+                    id,
+                    icon,
+                    label: (*label).to_owned(),
+                    trailing_value: None,
+                    enabled: true,
+                    danger,
+                    divider_after,
+                    action,
+                }
+            }).collect()
+        };
+
+        let desktop_vp = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let header_top = super::super::chrome::header_height(desktop_vp, 1.0);
+        for (tag, title, expects_wider, labels) in &i18n_menus {
+            let rows = build_rows(labels);
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let mut first_rect = Rect::NOTHING;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(desktop_vp),
+                focused: true,
+                ..Default::default()
+            }, |ui| {
+                super::super::settings_paint::publish_native_text_scale(ui.ctx(), 150);
+                focus.begin(ui, None, false);
+                assert_eq!(
+                    draw_context_menu_modal(
+                        ui, &mut focus, &mut scroll, desktop_vp, 1.0, 1.0, 0.0, true,
+                        title, &[], &rows, rows[0].id, Some(1.0), None, false,
+                    ),
+                    (None, false),
+                );
+                first_rect = ctx.read_response(rows[0].id).expect("top power row").rect;
+            });
+            textures.finish(&mut out);
+            let shapes = flat_shapes(&out);
+            assert_finite(&shapes);
+            let max_safe_w = desktop_vp.width() - 32.0;
+            assert!(first_rect.width() <= max_safe_w + 0.01, "{tag} width exceeded safe viewport");
+            if *expects_wider {
+                assert!(
+                    first_rect.width() > 280.0,
+                    "{tag} 150% flat menu must expand beyond 280px, got {}",
+                    first_rect.width()
+                );
+            } else {
+                assert!(first_rect.width() >= 280.0);
+            }
+            for (idx, row) in rows.iter().enumerate() {
+                let row_rect = ctx.read_response(row.id).expect("visible power row").rect;
+                assert!((row_rect.width() - first_rect.width()).abs() < 0.01, "{tag} row {idx} width mismatch");
+                let text = shapes.iter().find_map(|s| match s {
+                    egui::Shape::Text(t) if t.galley.job.text == row.label => Some(t),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("missing row label `{}` for {tag}", row.label));
+                assert!(!text.galley.elided, "{tag} 150% row `{}` must not truncate", row.label);
+                assert!((text.galley.job.sections[0].format.font_id.size - 24.0).abs() < 0.01);
+                assert!(row_rect.expand(0.5).contains_rect(text.galley.rect.translate(text.pos.to_vec2())));
+            }
+            let caption = shapes.iter().find_map(|s| match s {
+                egui::Shape::Text(t) if t.galley.job.text == *title => Some(t),
+                _ => None,
+            }).expect("150% external Power caption");
+            assert!(!caption.galley.elided, "{tag} 150% caption must not truncate");
+            assert!((caption.galley.job.sections[0].format.font_id.size - 27.0).abs() < 0.01);
+            let caption_rect = caption.galley.rect.translate(caption.pos.to_vec2());
+            assert!(caption_rect.top() >= header_top, "{tag} 150% caption must clear top header");
+            assert!(
+                caption_rect.bottom() <= first_rect.top() - 13.0,
+                "{tag} 150% caption must keep clearance above top row ({} vs {})",
+                caption_rect.bottom(),
+                first_rect.top()
+            );
+        }
+
+        // 3. Compact overflowing viewport at 150%: scroll reveals expanded Cancel row whose
+        //    interactive hit target aligns with the painted row and activates Back on click.
+        let compact_vp = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+        let de_rows = build_rows(&i18n_menus[0].3);
+        let cancel_id = menu_id("power-cancel");
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let mut step = 0_u32;
+        let mut run_compact = |stick: f32, events: Vec<egui::Event>| {
+            step += 1;
+            let mut result = (None, false);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(compact_vp),
+                time: Some(f64::from(step) * 0.02),
+                focused: true,
+                events,
+                ..Default::default()
+            }, |ui| {
+                super::super::settings_paint::publish_native_text_scale(ui.ctx(), 150);
+                focus.begin(ui, None, false);
+                result = draw_context_menu_modal(
+                    ui, &mut focus, &mut scroll, compact_vp, 1.0, 1.0, stick, true,
+                    "Energie", &[], &de_rows, de_rows[0].id, Some(1.0), None, false,
+                );
+            });
+            textures.finish(&mut out);
+            (result, scroll.pos, out)
+        };
+        let _ = run_compact(0.0, vec![]);
+        let (_, scrolled_pos, _) = run_compact(10_000.0, vec![]);
+        assert!(scrolled_pos > 0.0, "150% German power menu must scroll on 640x360");
+        let (_, _, settled_out) = run_compact(0.0, vec![]);
+        let cancel_resp = ctx.read_response(cancel_id).expect("scrolled Cancel hit rect");
+        assert_eq!(cancel_resp.rect, cancel_resp.interact_rect);
+        assert!(cancel_resp.rect.width() > 280.0 && cancel_resp.rect.width() <= compact_vp.width() - 32.0);
+        let cancel_text = flat_shapes(&settled_out).into_iter().find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.job.text == "Abbrechen" => Some(t),
+            _ => None,
+        }).expect("painted scrolled Cancel text");
+        assert!(cancel_resp.rect.expand(0.5).contains_rect(cancel_text.galley.rect.translate(cancel_text.pos.to_vec2())));
+        let hit_pt = cancel_resp.rect.center();
+        let ptr = |pressed| egui::Event::PointerButton {
+            pos: hit_pt, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(run_compact(0.0, vec![egui::Event::PointerMoved(hit_pt), ptr(true)]).0, (None, false));
+        assert_eq!(run_compact(0.0, vec![ptr(false)]).0, (Some(PowerModalItemAction::Back), false));
     }
 }

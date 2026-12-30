@@ -3017,22 +3017,50 @@ fn append_first_storage_volume(out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, c
     disambiguate_drive_labels(&mut options);
     let default = exact_storage_preference(entries, bp.settings.storage_prefs.default_library_path.as_deref());
     let keys = first_volume_keys(preview);
-    let Some((index, selected)) = presented_storage_volume(bp, f, ctx, &keys, default)
+    let scope = storage_volume_visit(bp, f, ctx);
+    if bp.is_steam_skin() {
+        let labeled: Vec<_> = keys.iter().map(|(i, key)| (key.clone(), options[*i].1.clone())).collect();
+        remember_storage_volume_labels(ctx, scope, &labeled);
+    }
+    let (chosen, unavailable_notice) = presented_storage_volume_with_availability(bp, f, ctx, &keys, default);
+    let Some((index, selected)) = chosen
         else {
-            out.push(Row::Info { label: t!("Storage volume").into(), value: t!("Scanning…").into() });
+            let value = unavailable_notice.map_or_else(
+                || t!("Scanning…").into(),
+                |notice| format!("{} · {}", notice.label, t!("Drive unavailable")),
+            );
+            out.push(Row::Info { label: t!("Storage volume").into(), value });
             return;
         };
+    let selected_ro = mountinfo_line_is_read_only(&selected.mount.mount);
     if bp.is_steam_skin() {
         let tabs = keys.iter().map(|(i, key)| storage_details::VolumeTab {
             kind: entries[*i].mount_summary.kind,
+            read_only: mountinfo_line_is_read_only(&key.mount.mount),
             key: key.clone(), title: options[*i].1.clone(), preferred: default == Some(*i),
             capacity: storage_details::volume_capacity_caption(&entries[*i])
                 .unwrap_or_else(|| t!("Unknown").to_owned()),
         }).collect();
         out.push(Row::StorageTabs { tabs, selected: selected.clone() });
+        if let Some(notice) = unavailable_notice {
+            out.push(Row::Info {
+                label: format!("{} · {}", t!("Storage volume"), t!("Drive unavailable")),
+                value: format!("{} → {}", notice.label, options[*index].1),
+            });
+        }
+        if selected_ro {
+            out.push(Row::Info {
+                label: t!("Storage volume").into(),
+                value: t!("This drive is read-only").into(),
+            });
+        }
     } else {
-        out.push(Row::Info { label: t!("Storage volume").into(),
-            value: storage_details::volume_caption(&options[*index].1, &entries[*index]) });
+        let mut caption = storage_details::volume_caption(&options[*index].1, &entries[*index]);
+        if selected_ro {
+            caption.push_str(" · ");
+            caption.push_str(t!("Read-only"));
+        }
+        out.push(Row::Info { label: t!("Storage volume").into(), value: caption });
     }
     if !storage_details::entry_is_observed(&entries[*index]) {
         if bp.is_steam_skin() {
@@ -3046,10 +3074,34 @@ fn append_first_storage_volume(out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, c
     publish_storage_first_cards(bp, f, ctx, cards, &played);
 }
 
-fn accounted_volume_title(label: &str, usage: Option<VolumeStorageUsage>) -> String {
+fn accounted_volume_title(label: &str, usage: Option<VolumeStorageUsage>, read_only: bool) -> String {
     let capacity = usage.and_then(storage_details::accounted_capacity_caption)
         .unwrap_or_else(|| t!("Unknown").to_owned());
-    format!("{label} · {capacity}")
+    if read_only {
+        format!("{label} · {capacity} · {}", t!("Read-only"))
+    } else {
+        format!("{label} · {capacity}")
+    }
+}
+
+fn compat_storage_details_row(
+    exact_key: Option<&storage_details::VolumeKey>,
+    entry: &StorageEntry,
+    drive_label: &str,
+    scanning: bool,
+) -> Row {
+    if let Some(key) = exact_key {
+        storage_details_entry_row_for(
+            storage_details::ReadOnlyLibrarySelection::from_volume(key),
+            entry,
+            drive_label,
+        )
+    } else {
+        Row::Info {
+            label: format!("{} · {drive_label} · {}", t!("Library details"), entry.path.display()),
+            value: if scanning { t!("Scanning…").into() } else { t!("Drive unavailable").into() },
+        }
+    }
 }
 
 fn append_storage_volume(
@@ -3073,10 +3125,19 @@ fn append_storage_volume(
     // The non-tab presentation uses the same receipt and exact mount binding
     // for every caption and the selected breakdown, not a path lookup.
     let legacy_usage = |index| indexed_usage(&indexed, &readouts, receipt, index);
-    let (index, key) = if bp.is_steam_skin() {
-        let Some(chosen) = presented_storage_volume(bp, f, ctx, &indexed, default) else {
-            out.push(Row::Info { label: t!("Storage volume").into(), value:
-                if retained.is_some() { t!("Scanning…").into() } else { t!("Drive unavailable").into() } });
+    let legacy_read_only = |index| indexed.iter().find(|(candidate, _)| *candidate == index)
+        .is_some_and(|(_, key)| mountinfo_line_is_read_only(&key.mount.mount));
+    let (index, key, compat_fallback) = if bp.is_steam_skin() {
+        let scope = storage_volume_visit(bp, f, ctx);
+        let labeled: Vec<_> = indexed.iter().map(|(i, key)| (key.clone(), options[*i].1.clone())).collect();
+        remember_storage_volume_labels(ctx, scope, &labeled);
+        let (chosen, unavailable_notice) = presented_storage_volume_with_availability(bp, f, ctx, &indexed, default);
+        let Some(chosen) = chosen else {
+            let value = unavailable_notice.map_or_else(
+                || if retained.is_some() { t!("Scanning…").into() } else { t!("Drive unavailable").into() },
+                |notice| format!("{} · {}", notice.label, t!("Drive unavailable")),
+            );
+            out.push(Row::Info { label: t!("Storage volume").into(), value });
             if retained.is_some() {
                 out.push(unavailable_install_drive(t!("Scanning…"), t!("Scanning…").into()));
             } else { append_default_install_drive(out, bp, f, ctx, receipt, entries, &options); }
@@ -3089,27 +3150,51 @@ fn append_storage_volume(
                 .unwrap_or_else(|| t!("Unknown").to_owned());
             storage_details::VolumeTab {
                 kind: entry.mount_summary.kind,
+                read_only: mountinfo_line_is_read_only(&key.mount.mount),
                 key: key.clone(), title: options[*i].1.clone(), capacity,
                 preferred: default == Some(*i),
             }
         }).collect();
         out.push(Row::StorageTabs { tabs, selected: chosen.1.clone() });
-        (chosen.0, Some(chosen.1.clone()))
+        if let Some(notice) = unavailable_notice {
+            out.push(Row::Info {
+                label: format!("{} · {}", t!("Storage volume"), t!("Drive unavailable")),
+                value: format!("{} → {}", notice.label, options[chosen.0].1),
+            });
+        }
+        if mountinfo_line_is_read_only(&chosen.1.mount.mount) {
+            out.push(Row::Info {
+                label: t!("Storage volume").into(),
+                value: t!("This drive is read-only").into(),
+            });
+        }
+        (chosen.0, Some(chosen.1.clone()), None)
     } else {
         let current = ctx.data(|d| d.get_temp::<PathBuf>(view_key));
-        (current.as_ref().and_then(|root| paths.iter().position(|p| p == root))
-            .or(default).unwrap_or(0), None)
+        let fallback_from = current.as_ref()
+            .filter(|root| !paths.iter().any(|p| p == *root))
+            .cloned();
+        let chosen = current.as_ref().and_then(|root| paths.iter().position(|p| p == root))
+            .or(default).unwrap_or(0);
+        (chosen, None, fallback_from)
     };
     let entry = entries.get(index)?;
     let title = options[index].1.clone();
+    let compat_key = if !bp.is_steam_skin() {
+        let mut matches = indexed.iter().filter(|(candidate, _)| *candidate == index);
+        matches.next().filter(|_| matches.next().is_none()).map(|(_, key)| key.clone())
+    } else {
+        None
+    };
     if !bp.is_steam_skin() && entries.len() > 1 && retained.is_none() {
         let ids = paths.clone();
         let previews = options.iter().zip(entries).enumerate().map(|(i, ((_, label), volume))| (
             storage_details::entry_key(&volume.path),
-            accounted_volume_title(label, legacy_usage(i)),
+            accounted_volume_title(label, legacy_usage(i), legacy_read_only(i)),
         )).collect::<Vec<_>>();
         out.push(choice("storage-volume", t!("Storage volume"), "",
-            accounted_volume_title(&title, legacy_usage(index)), index == 0, index + 1 == paths.len(),
+            accounted_volume_title(&title, legacy_usage(index), legacy_read_only(index)),
+            index == 0, index + 1 == paths.len(),
             keyed_menu_step(previews, Some(index), move |bp, f, ctx, change| {
                 let next = change.index(ids.len(), index);
                 // Selection is presentation only. Revalidate the actual publish
@@ -3123,18 +3208,26 @@ fn append_storage_volume(
             })));
     } else if !bp.is_steam_skin() {
         out.push(Row::Info { label: t!("Storage volume").into(),
-            value: accounted_volume_title(&title, legacy_usage(index)) });
+            value: accounted_volume_title(&title, legacy_usage(index), legacy_read_only(index)) });
+    }
+    if let Some(lost) = compat_fallback {
+        out.push(Row::Info {
+            label: format!("{} · {}", t!("Storage volume"), t!("Drive unavailable")),
+            value: format!("{} → {title}", lost.display()),
+        });
+    }
+    if compat_key.as_ref().is_some_and(|k| mountinfo_line_is_read_only(&k.mount.mount)) {
+        out.push(Row::Info {
+            label: t!("Storage volume").into(),
+            value: t!("This drive is read-only").into(),
+        });
     }
     let selected = key.as_ref().map_or_else(
         || storage_details::ReadOnlyLibrarySelection::from_visible_row(receipt, &entry.path),
         storage_details::ReadOnlyLibrarySelection::from_volume,
     );
-    let sample = if let Some(key) = key.as_ref() {
-        sampled_volume_readout(&readouts, receipt, key)
-    } else {
-        indexed.iter().find(|(candidate, _)| *candidate == index)
-            .and_then(|(_, key)| sampled_volume_readout(&readouts, receipt, key))
-    };
+    let sample = key.as_ref().or(compat_key.as_ref())
+        .and_then(|key| sampled_volume_readout(&readouts, receipt, key));
     let snapshot = sample.map_or(storage_details::VolumeSnapshot::Unavailable, |sample|
         storage_details::VolumeSnapshot::Accounted {
             receipt, entries, usage: sample.usage, app_usage_complete: sample.app_usage_complete,
@@ -3169,7 +3262,16 @@ fn append_storage_volume(
             append_storage_media_rows(out, f, &selected, media);
         }
     }
-    out.push(storage_details_entry_row_for(selected, entry, drive_label));
+    if bp.is_steam_skin() {
+        out.push(storage_details_entry_row_for(selected, entry, drive_label));
+    } else {
+        out.push(compat_storage_details_row(
+            compat_key.as_ref().filter(|_| retained.is_none() && sample.is_some()),
+            entry,
+            drive_label,
+            retained.is_some(),
+        ));
+    }
     if retained.is_some() {
         let value = if bp.settings.storage_prefs_loaded {
             install_drive_value::<InstallDriveIdentity>(&[], def, entries, &options)
@@ -3186,10 +3288,13 @@ fn append_storage_volume(
     }
     out.push(Row::Info { label: t!("Drive health").into(),
         value: entry.mount_summary.format_drive_health_badge(locale) });
-    if entry.orphaned.total_bytes() > 0 {
-        out.push(Row::Info { label: t!("Orphaned shader & compatdata").into(),
-            value: format!("{} ({})", ui::bytes(entry.orphaned.total_bytes()), entry.orphaned.total_dirs()) });
-    }
+    let residue_complete = retained.is_none()
+        && sample.is_some_and(|row| row.app_usage_complete && row.usage.categories.is_some());
+    let residue = storage_details::ResidueReadout::from_entry(entry, residue_complete);
+    out.push(Row::Info {
+        label: t!("Orphaned shader & compatdata").into(),
+        value: if retained.is_some() { t!("Scanning…").into() } else { residue.root_summary() },
+    });
     Some((receipt, entry.path.clone()))
 }
 
@@ -3618,31 +3723,130 @@ fn storage_volume_intent(ctx: &egui::Context, scope: storage_details::StorageRoo
         .filter(|(observed, _)| *observed == scope).map(|(_, key)| key)
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StorageVolumeUnavailableNotice {
+    scope: storage_details::StorageRootFocusScope,
+    origin: storage_details::VolumeKey,
+    label: String,
+}
+
+fn storage_volume_unavailable_id(scope: storage_details::StorageRootFocusScope) -> Id {
+    Id::unique(("w53-storage-volume-unavailable", scope.viewport))
+}
+
+fn remember_storage_volume_unavailable(
+    ctx: &egui::Context,
+    scope: storage_details::StorageRootFocusScope,
+    origin: &storage_details::VolumeKey,
+    label: String,
+) {
+    ctx.data_mut(|data| data.insert_temp(
+        storage_volume_unavailable_id(scope),
+        StorageVolumeUnavailableNotice { scope, origin: origin.clone(), label },
+    ));
+}
+
+fn storage_volume_unavailable(
+    ctx: &egui::Context,
+    scope: storage_details::StorageRootFocusScope,
+) -> Option<StorageVolumeUnavailableNotice> {
+    ctx.data(|data| data.get_temp::<StorageVolumeUnavailableNotice>(storage_volume_unavailable_id(scope)))
+        .filter(|notice| notice.scope == scope)
+}
+
+fn clear_storage_volume_unavailable(
+    ctx: &egui::Context,
+    scope: storage_details::StorageRootFocusScope,
+) {
+    ctx.data_mut(|data| data.remove::<StorageVolumeUnavailableNotice>(storage_volume_unavailable_id(scope)));
+}
+
+fn storage_volume_label_id(scope: storage_details::StorageRootFocusScope) -> Id {
+    Id::unique(("w53-storage-volume-labels", scope.viewport))
+}
+
+fn remember_storage_volume_labels(
+    ctx: &egui::Context,
+    scope: storage_details::StorageRootFocusScope,
+    entries: &[(storage_details::VolumeKey, String)],
+) {
+    let mut map = ctx.data(|data| {
+        data.get_temp::<(storage_details::StorageRootFocusScope, std::collections::BTreeMap<PathBuf, String>)>(
+            storage_volume_label_id(scope),
+        )
+    })
+    .filter(|(saved, _)| *saved == scope)
+    .map(|(_, map)| map)
+    .unwrap_or_default();
+    for (key, label) in entries {
+        map.insert(key.root.clone(), label.clone());
+    }
+    ctx.data_mut(|data| data.insert_temp(storage_volume_label_id(scope), (scope, map)));
+}
+
+fn remembered_storage_volume_label(
+    ctx: &egui::Context,
+    scope: storage_details::StorageRootFocusScope,
+    key: &storage_details::VolumeKey,
+) -> String {
+    ctx.data(|data| {
+        data.get_temp::<(storage_details::StorageRootFocusScope, std::collections::BTreeMap<PathBuf, String>)>(
+            storage_volume_label_id(scope),
+        )
+    })
+    .filter(|(saved, _)| *saved == scope)
+    .and_then(|(_, map)| map.get(&key.root).cloned())
+    .unwrap_or_else(|| key.root.display().to_string())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PresentedStorageVolume<'a> {
+    chosen: Option<&'a (usize, storage_details::VolumeKey)>,
+    // Presentation-only fallback origin within the same visit when a selected
+    // volume disappears or is replaced by a different mount at the same path.
+    unavailable_origin: Option<storage_details::VolumeKey>,
+}
+
 // The host remembers every painted tab, including a scan-only fallback.
 // That is continuity, not a user override of the configured default.
 // A manual tab or a verified Back restores only its exact mount instance.
+fn resolve_presented_storage_volume<'a>(
+    keys: &'a [(usize, storage_details::VolumeKey)],
+    intent: Option<&storage_details::VolumeKey>, preferred: Option<usize>,
+    painted: Option<&storage_details::VolumeKey>,
+) -> PresentedStorageVolume<'a> {
+    let exact = |expected: &storage_details::VolumeKey| {
+        let mut same = keys.iter().filter(|(_, key)| key.same_instance(expected));
+        same.next().filter(|_| same.next().is_none())
+    };
+    let unavailable_origin = match intent {
+        Some(expected) if exact(expected).is_none() => Some(expected.clone()),
+        None => painted.filter(|prev| exact(prev).is_none()).cloned(),
+        _ => None,
+    };
+    let chosen = intent.and_then(exact)
+        .or_else(|| preferred.and_then(|index| keys.iter().find(|(i, _)| *i == index)))
+        .or_else(|| painted.and_then(exact))
+        .or_else(|| keys.first());
+    PresentedStorageVolume { chosen, unavailable_origin }
+}
+
+#[cfg(test)]
 fn choose_presented_storage_volume<'a>(
     keys: &'a [(usize, storage_details::VolumeKey)],
     intent: Option<&storage_details::VolumeKey>, preferred: Option<usize>,
     painted: Option<&storage_details::VolumeKey>,
 ) -> Option<&'a (usize, storage_details::VolumeKey)> {
-    let exact = |expected: &storage_details::VolumeKey| {
-        let mut same = keys.iter().filter(|(_, key)| key.same_instance(expected));
-        same.next().filter(|_| same.next().is_none())
-    };
-    intent.and_then(exact)
-        .or_else(|| preferred.and_then(|index| keys.iter().find(|(i, _)| *i == index)))
-        .or_else(|| painted.and_then(exact))
-        .or_else(|| keys.first())
+    resolve_presented_storage_volume(keys, intent, preferred, painted).chosen
 }
 
-fn presented_storage_volume<'a>(
+fn presented_storage_volume_with_availability<'a>(
     bp: &BigPicture, f: &Frame, ctx: &egui::Context,
     keys: &'a [(usize, storage_details::VolumeKey)], preferred: Option<usize>,
-) -> Option<&'a (usize, storage_details::VolumeKey)> {
+) -> (Option<&'a (usize, storage_details::VolumeKey)>, Option<StorageVolumeUnavailableNotice>) {
     let painted = bp.settings.storage_volume_view.as_ref();
     if !bp.is_steam_skin() {
-        return choose_volume(keys, painted, preferred);
+        return (choose_volume(keys, painted, preferred), None);
     }
     let scope = storage_volume_visit(bp, f, ctx);
     // The shared Settings host clears its view when opening a section.
@@ -3651,14 +3855,31 @@ fn presented_storage_volume<'a>(
     } else {
         ctx.data_mut(|data| data.remove::<(storage_details::StorageRootFocusScope, storage_details::VolumeKey)>(
             storage_volume_intent_id(scope)));
+        clear_storage_volume_unavailable(ctx, scope);
         None
     };
-    // Keep the existing read-only copy return on its mount while its origin
-    // is still pending. The exact receipt and copy checks in the host remain.
+    // Keep the existing read-only copy/detail return on its mount while its
+    // origin is still pending. The exact receipt and copy checks remain.
     let returning = bp.settings.storage_copy_return.as_ref()
         .filter(|origin| origin.matches(scope))
-        .and_then(|origin| origin.copy.volume.volume());
-    choose_presented_storage_volume(keys, returning.or(intent.as_ref()), preferred, painted)
+        .and_then(|origin| origin.returning_volume());
+    let decision = resolve_presented_storage_volume(keys, returning.or(intent.as_ref()), preferred, painted);
+    let notice = if let Some(lost) = decision.unavailable_origin {
+        let label = remembered_storage_volume_label(ctx, scope, &lost);
+        remember_storage_volume_unavailable(ctx, scope, &lost, label.clone());
+        Some(StorageVolumeUnavailableNotice { scope, origin: lost, label })
+    } else if let Some(existing) = storage_volume_unavailable(ctx, scope) {
+        let restored_same = keys.iter().filter(|(_, key)| key.same_instance(&existing.origin)).count() == 1;
+        if restored_same {
+            clear_storage_volume_unavailable(ctx, scope);
+            None
+        } else {
+            Some(existing)
+        }
+    } else {
+        None
+    };
+    (decision.chosen, notice)
 }
 
 #[cfg(test)]
@@ -3699,16 +3920,87 @@ fn w52_storage_ready_restores_preferred_after_preview_and_hotplug() {
     let both = [(0, internal.clone()), (1, preferred.clone())];
 
     assert_eq!(choose_presented_storage_volume(&preview, None, None, None), Some(&preview[0]));
-    assert_eq!(choose_presented_storage_volume(&both, None, Some(1), Some(&first)), Some(&both[1]));
+    let upgraded = resolve_presented_storage_volume(&both, None, Some(1), Some(&first));
+    assert_eq!(upgraded.chosen, Some(&both[1]));
+    assert!(upgraded.unavailable_origin.is_none(), "preview fallback upgrade is not an unavailable drive");
     assert_eq!(choose_presented_storage_volume(&both, Some(&first), Some(1), Some(&first)), Some(&both[0]));
 
     let unplugged = [(0, internal.clone())];
-    assert_eq!(choose_presented_storage_volume(&unplugged, None, None, Some(&preferred)), Some(&unplugged[0]));
+    let fallback = resolve_presented_storage_volume(&unplugged, None, None, Some(&preferred));
+    assert_eq!(fallback.chosen, Some(&unplugged[0]), "remaining drive A stays browsable when B disappears");
+    assert_eq!(fallback.unavailable_origin, Some(preferred.clone()), "fallback preserves unavailable B origin");
     let replacement = test_volume_key("/fixture/card", 22, complete);
-    let returned = [(7, internal), (3, replacement)];
+    let returned = [(7, internal.clone()), (3, replacement.clone())];
     assert_eq!(choose_presented_storage_volume(&returned, None, Some(3), Some(&first)), Some(&returned[1]));
-    // A same-path replacement is not a manual override of a different default.
-    assert_eq!(choose_presented_storage_volume(&returned, Some(&preferred), Some(7), Some(&first)), Some(&returned[0]));
+    // A same-path replacement is not a manual override of a different default,
+    // and never silently satisfies the old mount's intent or action ticket.
+    let replaced_pick = resolve_presented_storage_volume(&returned, Some(&preferred), Some(7), Some(&first));
+    assert_eq!(replaced_pick.chosen, Some(&returned[0]));
+    assert_eq!(replaced_pick.unavailable_origin, Some(preferred.clone()));
+    assert!(!replacement.same_instance(&preferred));
+    assert!(!selected_volume_matches(&returned, Some(&preferred), Some(7), &preferred));
+    assert!(!selected_volume_matches(&returned, Some(&preferred), Some(7), &replacement));
+
+    // Only a verified exact mountinfo record proves read-only; missing write
+    // proof, rw mounts, and malformed/non-Linux mount strings never fake ro.
+    let ro_mount = "42 1 8:1 / /run/media/card ro,nosuid,nodev - ext4 /dev/sda1 rw,relatime";
+    let sb_ro_mount = "43 1 8:2 / /run/media/card2 rw,nosuid,nodev - ext4 /dev/sda2 ro,errors=remount-ro";
+    let rw_mount = "44 1 8:3 / /run/media/card3 rw,nosuid,nodev - ext4 /dev/sda3 rw,errors=remount-ro";
+    let malformed = "45 1 8:4 / /run/media/card4 ro,rw - ext4 /dev/sda4 rw";
+    assert!(mountinfo_line_is_read_only(ro_mount));
+    assert!(mountinfo_line_is_read_only(sb_ro_mount));
+    assert!(!mountinfo_line_is_read_only(rw_mount));
+    assert!(!mountinfo_line_is_read_only(malformed));
+    assert!(!mountinfo_line_is_read_only("fixture-1"));
+    assert!(!mountinfo_line_is_read_only(""));
+
+    let ro_root = PathBuf::from("/run/media/card/Steam");
+    let rw_unproved_root = PathBuf::from("/run/media/card3/Steam");
+    let ro_key = storage_details::VolumeKey {
+        root: ro_root.clone(),
+        receipt: complete,
+        mount: storage_details::MountInstance {
+            canonical: ro_root.clone(), dev: 8, inode: 101, mount: ro_mount.to_owned(),
+        },
+    };
+    let rw_key = storage_details::VolumeKey {
+        root: rw_unproved_root.clone(),
+        receipt: complete,
+        mount: storage_details::MountInstance {
+            canonical: rw_unproved_root.clone(), dev: 8, inode: 102, mount: rw_mount.to_owned(),
+        },
+    };
+    let ro_tab = storage_details::VolumeTab {
+        key: ro_key.clone(), title: "Card RO".into(), capacity: "8.0 GB free / 16.0 GB".into(),
+        preferred: false, read_only: mountinfo_line_is_read_only(&ro_key.mount.mount),
+        kind: hardware_info::StorageKind::MicroSd,
+    };
+    let rw_tab = storage_details::VolumeTab {
+        key: rw_key.clone(), title: "Card RW".into(), capacity: "8.0 GB free / 16.0 GB".into(),
+        preferred: false, read_only: mountinfo_line_is_read_only(&rw_key.mount.mount),
+        kind: hardware_info::StorageKind::MicroSd,
+    };
+    assert!(ro_tab.read_only && ro_tab.subtitle().contains(t!("Read-only")) && ro_tab.accessible_label().contains(t!("Read-only")));
+    assert!(!rw_tab.read_only && !rw_tab.subtitle().contains(t!("Read-only")) && !rw_tab.accessible_label().contains(t!("Read-only")));
+
+    // Verified ro drive remains browsable in VolumeTab but is never falsely
+    // admitted into the writable install-drive catalog when not admitted.
+    let make_observed = |root: &PathBuf| StorageEntry {
+        path: root.clone(), free_bytes: Some(8), summary: Default::default(),
+        breakdown: local::storage_breakdown::LibraryStorageBreakdown {
+            library: root.clone(), free_space_bytes: Some(8), ..Default::default()
+        },
+        per_game: Default::default(), cached_copies: vec![], orphaned: Default::default(),
+        mount_summary: Default::default(), verified_removable_mount: None,
+    };
+    let ro_entries = [make_observed(&ro_root), make_observed(&rw_unproved_root)];
+    let labels = [
+        (ro_root.display().to_string(), "Card RO".to_owned()),
+        (rw_unproved_root.display().to_string(), "Card RW".to_owned()),
+    ];
+    let admitted = std::collections::BTreeMap::<PathBuf, u64>::new();
+    assert!(install_drive_catalog(complete, &ro_entries, &labels, &admitted).is_empty(),
+        "missing write proof never turns rw into ro and never fakes writable readiness for ro");
 }
 
 #[test]
@@ -3719,8 +4011,15 @@ fn w52_storage_explicit_tab_intent_is_scoped_and_not_a_receipt() {
     let at = Instant::now();
     let old = test_volume_key("/fixture/internal", 11, at);
     let fresh = test_volume_key("/fixture/internal", 11, at + Duration::from_millis(1));
+    let lost_b = test_volume_key("/fixture/card", 21, at);
+    let replaced_b = test_volume_key("/fixture/card", 22, at + Duration::from_millis(1));
     remember_storage_volume_intent(&ctx, origin, &old);
+    remember_storage_volume_unavailable(&ctx, origin, &lost_b, "EG8Y7".into());
     assert_eq!(storage_volume_intent(&ctx, origin), Some(old.clone()));
+    assert_eq!(
+        storage_volume_unavailable(&ctx, origin),
+        Some(StorageVolumeUnavailableNotice { scope: origin, origin: lost_b.clone(), label: "EG8Y7".into() }),
+    );
     for changed in [
         storage_details::StorageRootFocusScope { visit: 8, ..origin },
         storage_details::StorageRootFocusScope { opened: 3, ..origin },
@@ -3730,12 +4029,34 @@ fn w52_storage_explicit_tab_intent_is_scoped_and_not_a_receipt() {
         storage_details::StorageRootFocusScope { viewport: egui::ViewportId::from_hash_of("other"), ..origin },
     ] {
         assert!(storage_volume_intent(&ctx, changed).is_none());
+        assert!(storage_volume_unavailable(&ctx, changed).is_none());
     }
     let keys = [(0, fresh.clone())];
     assert!(fresh.same_instance(&old));
     assert_ne!(old.tab_id(), fresh.tab_id());
     assert_eq!(choose_presented_storage_volume(&keys, Some(&old), None, None), Some(&keys[0]));
     assert!(!selected_volume_matches(&keys, Some(&old), None, &old));
+
+    // Offline B keeps A browsable while marking B as the unavailable origin
+    // without creating any live receipt or action ticket for B.
+    let offline = resolve_presented_storage_volume(&keys, Some(&lost_b), None, Some(&lost_b));
+    assert_eq!(offline.chosen, Some(&keys[0]));
+    assert_eq!(offline.unavailable_origin, Some(lost_b.clone()));
+    assert!(!selected_volume_matches(&keys, Some(&lost_b), None, &lost_b));
+
+    // Same-path replacement instance cannot clear or inherit old B's action.
+    let with_replacement = [(0, fresh), (1, replaced_b.clone())];
+    let after_replace = resolve_presented_storage_volume(&with_replacement, Some(&lost_b), Some(0), Some(&lost_b));
+    assert_eq!(after_replace.chosen, Some(&with_replacement[0]));
+    assert_eq!(after_replace.unavailable_origin, Some(lost_b.clone()));
+    assert!(!replaced_b.same_instance(&lost_b));
+    assert_ne!(replaced_b.tab_id(), lost_b.tab_id());
+    assert!(!selected_volume_matches(&with_replacement, Some(&lost_b), Some(0), &lost_b));
+    assert!(!selected_volume_matches(&with_replacement, Some(&lost_b), Some(0), &replaced_b));
+
+    // Explicit live selection clears the scoped unavailable notice.
+    clear_storage_volume_unavailable(&ctx, origin);
+    assert!(storage_volume_unavailable(&ctx, origin).is_none());
 }
 
 #[test]
@@ -3903,7 +4224,9 @@ pub(super) fn choose_storage_tab(
     if first_storage_view_current(bp, f, ctx, &before, Some(&after))
         || retained_storage_view_current(bp, f, ctx, &before, Some(&after))
     {
-        remember_storage_volume_intent(ctx, storage_volume_visit(bp, f, ctx), &after);
+        let scope = storage_volume_visit(bp, f, ctx);
+        remember_storage_volume_intent(ctx, scope, &after);
+        clear_storage_volume_unavailable(ctx, scope);
         apply_storage_tab_transition(bp, after);
         ctx.request_repaint();
         return;
@@ -3920,7 +4243,9 @@ pub(super) fn choose_storage_tab(
         return;
     }
     // Do not touch default_library_path, prefs, actions, or the probe worker.
-    remember_storage_volume_intent(ctx, storage_volume_visit(bp, f, ctx), &after);
+    let scope = storage_volume_visit(bp, f, ctx);
+    remember_storage_volume_intent(ctx, scope, &after);
+    clear_storage_volume_unavailable(ctx, scope);
     apply_storage_tab_transition(bp, after);
     ctx.request_repaint();
 }
@@ -4134,7 +4459,7 @@ impl<'a> MountCoverage<'a> {
 /// A readable table is not necessarily a trustworthy negative observation.
 /// Require the structure the kernel emits, a namespace root, and unique mount
 /// IDs; a malformed/truncated table cannot prove that a drive disappeared.
-fn mountinfo_record(line: &str) -> Option<(u64, (u32, u32), PathBuf)> {
+fn mountinfo_options_parts(line: &str) -> Option<(u64, (u32, u32), PathBuf, &str, &str)> {
     let mut fields = line.split_ascii_whitespace();
     let id = fields.next()?.parse::<u64>().ok()?;
     let _parent = fields.next()?.parse::<u64>().ok()?;
@@ -4143,17 +4468,51 @@ fn mountinfo_record(line: &str) -> Option<(u64, (u32, u32), PathBuf)> {
     let root = fields.next()?;
     let point = fields.next()?;
     if id == 0 || !root.starts_with('/') || !point.starts_with('/') { return None; }
-    let _mount_options = fields.next()?;
+    let mount_options = fields.next()?;
     fields.by_ref().find(|field| *field == "-")?;
     let _filesystem = fields.next()?;
     let _source = fields.next()?;
-    let _super_options = fields.next()?;
+    let super_options = fields.next()?;
     if fields.next().is_some() { return None; }
     // Decode the kernel's four pathname escapes exactly once. Decode the
     // escaped backslash last so a literal \040 remains literal.
     let point = PathBuf::from(point.replace("\\040", " ").replace("\\011", "\t")
         .replace("\\012", "\n").replace("\\134", "\\"));
+    Some((id, device, point, mount_options, super_options))
+}
+
+fn mountinfo_record(line: &str) -> Option<(u64, (u32, u32), PathBuf)> {
+    let (id, device, point, _, _) = mountinfo_options_parts(line)?;
     Some((id, device, point))
+}
+
+fn mount_opts_read_only(opts: &str) -> Option<bool> {
+    let mut ro = false;
+    let mut rw = false;
+    for opt in opts.split(',') {
+        match opt {
+            "ro" => ro = true,
+            "rw" => rw = true,
+            _ => {}
+        }
+    }
+    match (ro, rw) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+/// Prove read-only strictly from an exact parsed `/proc/self/mountinfo` record.
+/// Missing, non-Linux, malformed, or merely unproved-writable mounts return false.
+pub(super) fn mountinfo_line_is_read_only(line: &str) -> bool {
+    let Some((_, _, _, mount_opts, super_opts)) = mountinfo_options_parts(line) else {
+        return false;
+    };
+    matches!(
+        (mount_opts_read_only(mount_opts), mount_opts_read_only(super_opts)),
+        (Some(true), Some(_)) | (Some(_), Some(true))
+    )
 }
 
 fn covering_mount<'a>(mounts: Option<&'a str>, path: &std::path::Path) -> MountCoverage<'a> {
@@ -4508,7 +4867,12 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> Optio
                 // Keep the original per-root inventory gate. The view-only
                 // volume capacity never creates a free_bytes permission sentinel.
                 let sample = readouts.get(&path);
-                let detailed = sample.and_then(|_| details.remove(&path)).unwrap_or_default();
+                let mut detailed = sample.and_then(|_| details.remove(&path)).unwrap_or_default();
+                if sample.is_none_or(|row| !row.app_usage_complete || row.usage.categories.is_none())
+                    || detailed.breakdown.library != path
+                {
+                    detailed.orphaned.evidence = local::storage_breakdown::OrphanedStorageEvidence::Unverified;
+                }
                 let total_bytes = sample.and_then(|sample| sample.usage.capacity).map_or(0, |cap| cap.total);
                 let breakdown = detailed.breakdown;
                 let free_bytes = breakdown.free_space_bytes;
@@ -5803,8 +6167,8 @@ fn storage_details_entry_row_for(
     }
 }
 
-pub(super) fn storage_details_scope(bp: &BigPicture) -> bool {
-    let usable = bp.is_steam_skin() && matches!(bp.page(), Page::Settings) && bp.settings.section == STORAGE
+fn storage_details_route_scope(bp: &BigPicture) -> bool {
+    let usable = matches!(bp.page(), Page::Settings) && bp.settings.section == STORAGE
         && !bp.osk_open() && !bp.settings.network_details.is_open()
         && !bp.settings.steam_theme_nav.is_open() && bp.settings.eject_confirm.is_none()
         && bp.settings.signout_guard.is_none();
@@ -5813,15 +6177,37 @@ pub(super) fn storage_details_scope(bp: &BigPicture) -> bool {
     usable
 }
 
+pub(super) fn storage_details_scope(bp: &BigPicture) -> bool {
+    bp.is_steam_skin() && storage_details_route_scope(bp)
+}
+
 pub(super) fn storage_details_open(bp: &BigPicture) -> bool {
-    storage_details_scope(bp) && bp.settings.storage_detail_parent.is_some()
+    storage_details_route_scope(bp)
+        && bp.settings.storage_detail_parent.as_ref()
+            .is_some_and(|parent| parent.steam_skin == bp.is_steam_skin())
+}
+
+pub(super) fn stamp_storage_detail_session(bp: &mut BigPicture, f: &Frame) {
+    if let Some(parent) = bp.settings.storage_detail_parent.as_mut() {
+        if parent.owner.is_none() {
+            parent.owner = crate::offline_ui::session_owner(&f.app.state);
+        }
+        if parent.login.is_none() && f.app.state.launch_epoch != 0 {
+            parent.login = Some(f.app.state.launch_epoch);
+        }
+    }
 }
 
 pub(super) fn enter_storage_details(
     bp: &mut BigPicture, current_roots: &[PathBuf], now: Instant,
     selected: storage_details::ReadOnlyLibrarySelection,
 ) -> bool {
-    if !storage_details_scope(bp) || bp.settings.storage_detail_parent.is_some() {
+    if !storage_details_route_scope(bp) || bp.settings.storage_detail_parent.is_some() {
+        return false;
+    }
+    // Non-Steam compat layout must supply a provable exact VolumeKey
+    // (root + mount instance + receipt) rather than a bare path token.
+    if !bp.is_steam_skin() && selected.volume().is_none() {
         return false;
     }
     let Some((receipt, entries)) = usable_storage_cache(&bp.settings, current_roots, now) else { return false };
@@ -5838,6 +6224,9 @@ pub(super) fn enter_storage_details(
         row_index: old_index,
         pos: finite(scroll.pos),
         target: finite(scroll.target),
+        steam_skin: bp.is_steam_skin(),
+        owner: None,
+        login: None,
     };
     bp.settings.storage_detail_parent = Some(parent);
     bp.settings.storage_transition_focus = Some((storage_details::back_id(), Some(0)));
@@ -5861,6 +6250,9 @@ pub(super) fn close_storage_details(bp: &mut BigPicture) -> bool {
     let scroll = bp.scroller("rows");
     scroll.pos = parent.pos;
     scroll.target = parent.target;
+    if let Some(anchor) = StorageCopyReturn::detail_refresh(bp, parent) {
+        bp.settings.storage_copy_return = Some(anchor);
+    }
     true
 }
 
@@ -5882,9 +6274,12 @@ pub(super) fn check_storage_return_row(bp: &mut BigPicture, rows: &[Row]) {
         _ => false,
     });
     if !exists {
-        // If the root vanished, select the neutral Storage category, never
-        // another library's actionable row.
+        // If the root vanished or is currently rescanning after TTL/rev
+        // invalidation, hold neutral Storage focus rather than another
+        // library's actionable row. Any armed same-mount DetailRefresh anchor
+        // waits for the settled fresh receipt.
         let neutral = nav_id(STORAGE);
+        bp.focus.take_press();
         bp.focus.current = Some(neutral);
         bp.settings.last_focus = Some(neutral);
         bp.settings.last_row_index = None;
@@ -5898,6 +6293,24 @@ pub(super) fn storage_selection_is_live(
 ) -> bool {
     live_storage_receipt(bp, f, ctx, selected.receipt(), selected.root())
         && selected.volume().is_some_and(|key| volume_key_observed(ctx, key))
+}
+
+pub(super) fn storage_details_selection_is_live(
+    bp: &BigPicture, f: &Frame, ctx: &egui::Context,
+    selected: &storage_details::ReadOnlyLibrarySelection,
+) -> bool {
+    let Some(key) = selected.volume() else { return false; };
+    if !storage_details_route_scope(bp)
+        || !storage_receipt_current(bp, f, ctx, key.receipt, None, STORAGE_DETAILS_MAX_AGE)
+    {
+        return false;
+    }
+    let Some(state) = storage_probe_state(ctx) else { return false; };
+    let scan = state.lock().unwrap_or_else(|e| e.into_inner());
+    scan.ticket == key.receipt
+        && matches!(&scan.phase, ProbePhase::Ready { identities, readouts, .. }
+            if identities.get(&key.root) == Some(&key.mount)
+                && sampled_volume_readout(readouts, key.receipt, key).is_some())
 }
 
 fn observed_storage_copy(
@@ -5934,6 +6347,7 @@ pub(super) fn inspect_storage_copy(
         {
             parent.copy_rank = rank;
             parent.copy = Some(copy);
+            stamp_storage_detail_session(bp, f);
             ctx.request_repaint();
         }
     }
@@ -6014,19 +6428,82 @@ pub(super) fn storage_shortcut_capabilities(
     storage_shortcut_source(bp, f, ctx, copy).map_or((false, false), |(_, can_move)| (true, can_move))
 }
 
+enum StorageReturnKind {
+    ManageCopy {
+        owner: model::SteamId,
+        login: u64,
+        copy: storage_details::StorageCopyRow,
+        rank: Option<usize>,
+        pos: f32,
+        target: f32,
+    },
+    DetailRefresh {
+        visit: u64,
+        opened: u64,
+        steam_skin: bool,
+        owner: Option<model::SteamId>,
+        login: Option<u64>,
+        selected: storage_details::ReadOnlyLibrarySelection,
+        copy: Option<storage_details::StorageCopyRow>,
+        row_index: Option<usize>,
+        pos: f32,
+        target: f32,
+    },
+}
+
 pub(super) struct StorageCopyReturn {
-    owner: model::SteamId,
-    login: u64,
-    copy: storage_details::StorageCopyRow,
-    rank: Option<usize>,
-    pos: f32,
-    target: f32,
+    kind: StorageReturnKind,
 }
 
 impl StorageCopyReturn {
+    fn manage_copy(
+        owner: model::SteamId, login: u64, copy: storage_details::StorageCopyRow,
+        rank: Option<usize>, pos: f32, target: f32,
+    ) -> Self {
+        Self { kind: StorageReturnKind::ManageCopy { owner, login, copy, rank, pos, target } }
+    }
+
+    fn detail_refresh(bp: &BigPicture, parent: StorageDetailParent) -> Option<Self> {
+        parent.selected.volume()?;
+        Some(Self {
+            kind: StorageReturnKind::DetailRefresh {
+                visit: bp.page_focus_epoch,
+                opened: bp.page_since.to_bits(),
+                steam_skin: parent.steam_skin,
+                owner: parent.owner,
+                login: parent.login,
+                selected: parent.selected,
+                copy: parent.copy,
+                row_index: parent.row_index,
+                pos: parent.pos,
+                target: parent.target,
+            },
+        })
+    }
+
+    pub(super) fn is_compat_detail_return(&self) -> bool {
+        matches!(self.kind, StorageReturnKind::DetailRefresh { steam_skin: false, .. })
+    }
+
     fn matches(&self, scope: storage_details::StorageRootFocusScope) -> bool {
-        self.owner != 0 && self.login != 0
-            && scope.owner == Some(self.owner) && scope.login == self.login
+        match &self.kind {
+            StorageReturnKind::ManageCopy { owner, login, .. } => {
+                *owner != 0 && *login != 0
+                    && scope.owner == Some(*owner) && scope.login == *login
+            }
+            StorageReturnKind::DetailRefresh { visit, opened, owner, login, .. } => {
+                *visit == scope.visit && *opened == scope.opened
+                    && owner.is_none_or(|expected| scope.owner == Some(expected))
+                    && login.is_none_or(|expected| scope.login == expected)
+            }
+        }
+    }
+
+    fn returning_volume(&self) -> Option<&storage_details::VolumeKey> {
+        match &self.kind {
+            StorageReturnKind::ManageCopy { copy, .. } => copy.volume.volume(),
+            StorageReturnKind::DetailRefresh { selected, .. } => selected.volume(),
+        }
     }
 }
 
@@ -6037,7 +6514,7 @@ fn m24g_storage_return_requires_current_signed_in_owner_and_login() {
         volume: storage_details::ReadOnlyLibrarySelection::from_volume(&key),
         app_id: 42, install_dir: key.root.join("Fixture"),
     };
-    let origin = StorageCopyReturn { owner: 11, login: 15, copy, rank: Some(2), pos: 800.0, target: 820.0 };
+    let origin = StorageCopyReturn::manage_copy(11, 15, copy, Some(2), 800.0, 820.0);
     let scope = storage_details::StorageRootFocusScope { visit: 1, opened: 2,
         owner: Some(11), login: 15, connection: Some(18), viewport: egui::ViewportId::ROOT };
     assert!(origin.matches(scope));
@@ -6108,26 +6585,102 @@ pub(super) fn open_storage_shortcut_review(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     { bp.slot = Default::default(); } // only the proven unique primary copy
     bp.settings.storage_volume_view = copy.volume.volume().cloned();
-    bp.settings.storage_copy_return = Some(StorageCopyReturn { owner, login, copy, rank, pos, target });
+    bp.settings.storage_copy_return = Some(StorageCopyReturn::manage_copy(owner, login, copy, rank, pos, target));
     true
 }
 
-// Consume a return only after the root takes input ownership and an actual
-// full-scan result is available. Preview/retained rows cannot settle it.
-pub(super) fn restore_storage_copy_anchor(bp: &mut BigPicture, f: &Frame,
-    ctx: &egui::Context, projected: &storage_details::StorageRootFocusRows) -> bool {
+fn find_unique_detail_return_row(
+    rows: &[Row],
+    old_selected: &storage_details::ReadOnlyLibrarySelection,
+    old_copy: Option<&storage_details::StorageCopyRow>,
+) -> Option<(Id, storage_details::VolumeKey)> {
+    let old_key = old_selected.volume()?;
+    if let Some(old_copy) = old_copy {
+        let mut matches = rows.iter().filter_map(|row| match row {
+            Row::Button { act: Act::InspectStorageCopy(copy), .. }
+                if copy.app_id == old_copy.app_id && copy.install_dir == old_copy.install_dir =>
+            {
+                let key = copy.volume.volume()?;
+                (key.same_instance(old_key) && key.receipt >= old_key.receipt)
+                    .then(|| (copy.row_id(), key.clone()))
+            }
+            _ => None,
+        });
+        matches.next().filter(|_| matches.next().is_none())
+    } else {
+        let mut matches = rows.iter().filter_map(|row| match row {
+            Row::Button { act: Act::EnterStorageDetails(selected), .. } => {
+                let key = selected.volume()?;
+                (key.same_instance(old_key) && key.receipt >= old_key.receipt)
+                    .then(|| (selected.row_id(), key.clone()))
+            }
+            _ => None,
+        });
+        matches.next().filter(|_| matches.next().is_none())
+    }
+}
+
+fn settle_storage_detail_return(
+    bp: &mut BigPicture,
+    ctx: &egui::Context,
+    scope: storage_details::StorageRootFocusScope,
+    probe_settled: bool,
+    projected: Option<&storage_details::StorageRootFocusRows>,
+    rows: &[Row],
+) -> bool {
     let Some(origin) = bp.settings.storage_copy_return.as_ref() else { return false; };
-    let scope = storage_volume_visit(bp, f, ctx);
-    let valid = origin.matches(scope);
-    let ready = valid && storage_probe_state(ctx).is_some_and(|probe| {
-        let scan = probe.lock().unwrap_or_else(|e| e.into_inner());
-        let available = usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())
-            .filter(|(receipt, _)| *receipt == scan.ticket).map(|(_, entries)| entries);
-        matches!(root_storage_state(&scan.phase, available), RootStorageState::Ready
-            | RootStorageState::Empty | RootStorageState::Failed)
-    });
-    if valid && !ready { return false; }
+    let StorageReturnKind::DetailRefresh { steam_skin, .. } = &origin.kind else {
+        return false;
+    };
+    let valid = origin.matches(scope) && *steam_skin == bp.is_steam_skin()
+        && bp.page() == Page::Settings && bp.settings.section == STORAGE;
+    if valid && !probe_settled {
+        // Keep the one-shot anchor armed while the root rescans after expiry
+        // or revision change; never auto-open details or activate a row.
+        return false;
+    }
     let Some(origin) = bp.settings.storage_copy_return.take() else { return false; };
+    let StorageReturnKind::DetailRefresh { selected, copy, row_index, pos, target, .. } = origin.kind else {
+        return false;
+    };
+    if !valid {
+        return false;
+    }
+    let original_id = copy.as_ref().map_or_else(|| selected.row_id(), |c| c.row_id());
+    if let Some((matched_id, matched_key)) = find_unique_detail_return_row(rows, &selected, copy.as_ref()) {
+        if matched_id == original_id && bp.focus.current == Some(original_id) {
+            if bp.is_steam_skin() {
+                remember_storage_volume_intent(ctx, scope, &matched_key);
+            }
+            return false;
+        }
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        bp.settings.pending_step = None;
+        bp.settings.storage_return_expected = None;
+        bp.settings.storage_transition_focus = None;
+        if bp.is_steam_skin() {
+            remember_storage_volume_intent(ctx, scope, &matched_key);
+            bp.settings.storage_volume_view = Some(matched_key);
+        }
+        let scroll = bp.scroller("rows");
+        if pos.is_finite() && target.is_finite() {
+            scroll.pos = pos.max(0.0);
+            scroll.target = target.max(0.0);
+        } else {
+            scroll.pos = 0.0;
+            scroll.target = 0.0;
+        }
+        bp.focus.redirect_direction(matched_id);
+        bp.settings.last_focus = Some(matched_id);
+        bp.settings.last_row_index = row_index;
+        bp.settings.rows_paused = Some(matched_id);
+        ctx.request_repaint();
+        return true;
+    }
+    // Original physical mount did not return (unplugged, replaced at the same
+    // path, duplicate, or scan empty/failed). Never inherit focus or scroll
+    // onto a replacement mount or another drive's actionable row.
     bp.focus.take_press();
     bp.focus.retire_drawer_pointer_for_repaint();
     bp.settings.pending_step = None;
@@ -6135,7 +6688,64 @@ pub(super) fn restore_storage_copy_anchor(bp: &mut BigPicture, f: &Frame,
     bp.settings.storage_transition_focus = None;
     bp.settings.last_row_index = None;
     bp.settings.rows_paused = None;
-    let keep_volume = valid && origin.copy.volume.volume().zip(projected.selected.as_ref())
+    let scroll = bp.scroller("rows");
+    scroll.pos = 0.0;
+    scroll.target = 0.0;
+    let same_mount_tab = copy.as_ref().and_then(|_| {
+        let old_key = selected.volume()?;
+        projected.and_then(|p| p.selected.as_ref())
+            .filter(|current| current.same_instance(old_key) && current.receipt >= old_key.receipt)
+            .and_then(|_| projected.and_then(|p| p.selected_tab()))
+    });
+    let fallback = same_mount_tab.unwrap_or_else(|| nav_id(STORAGE));
+    bp.focus.redirect_direction(fallback);
+    bp.settings.last_focus = Some(fallback);
+    ctx.request_repaint();
+    true
+}
+
+fn storage_probe_settled(bp: &BigPicture, f: &Frame, ctx: &egui::Context, now: Instant) -> bool {
+    storage_probe_state(ctx).is_some_and(|probe| {
+        let scan = probe.lock().unwrap_or_else(|e| e.into_inner());
+        let available = usable_storage_cache(&bp.settings, &f.app.local.libraries, now)
+            .filter(|(receipt, _)| *receipt == scan.ticket).map(|(_, entries)| entries);
+        matches!(root_storage_state(&scan.phase, available), RootStorageState::Ready
+            | RootStorageState::Empty | RootStorageState::Failed)
+    })
+}
+
+pub(super) fn restore_storage_detail_return_compat(
+    bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, rows: &[Row],
+) -> bool {
+    let scope = storage_volume_visit(bp, f, ctx);
+    let settled = storage_probe_settled(bp, f, ctx, Instant::now());
+    settle_storage_detail_return(bp, ctx, scope, settled, None, rows)
+}
+
+// Consume a return only after the root takes input ownership and an actual
+// full-scan result is available. Preview/retained rows cannot settle it.
+pub(super) fn restore_storage_copy_anchor(bp: &mut BigPicture, f: &Frame,
+    ctx: &egui::Context, projected: &storage_details::StorageRootFocusRows, rows: &[Row]) -> bool {
+    let Some(origin) = bp.settings.storage_copy_return.as_ref() else { return false; };
+    let scope = storage_volume_visit(bp, f, ctx);
+    let ready = storage_probe_settled(bp, f, ctx, Instant::now());
+    if matches!(origin.kind, StorageReturnKind::DetailRefresh { .. }) {
+        return settle_storage_detail_return(bp, ctx, scope, ready, Some(projected), rows);
+    }
+    let valid = origin.matches(scope);
+    if valid && !ready { return false; }
+    let Some(origin) = bp.settings.storage_copy_return.take() else { return false; };
+    let StorageReturnKind::ManageCopy { copy, rank, pos, target, .. } = origin.kind else {
+        return false;
+    };
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    bp.settings.pending_step = None;
+    bp.settings.storage_return_expected = None;
+    bp.settings.storage_transition_focus = None;
+    bp.settings.last_row_index = None;
+    bp.settings.rows_paused = None;
+    let keep_volume = valid && copy.volume.volume().zip(projected.selected.as_ref())
         .is_some_and(|(old, selected)| old.same_instance(selected));
     if keep_volume && let Some(selected) = projected.selected.as_ref() {
         // Keep the user's original selected volume on subsequent frames too,
@@ -6146,14 +6756,14 @@ pub(super) fn restore_storage_copy_anchor(bp: &mut BigPicture, f: &Frame,
         bp.settings.storage_volume_view = None;
     }
     let scroll = bp.scroller("rows");
-    if keep_volume && origin.pos.is_finite() && origin.target.is_finite() {
-        scroll.pos = origin.pos.max(0.0);
-        scroll.target = origin.target.max(0.0);
+    if keep_volume && pos.is_finite() && target.is_finite() {
+        scroll.pos = pos.max(0.0);
+        scroll.target = target.max(0.0);
     } else {
         scroll.pos = 0.0;
         scroll.target = 0.0;
     }
-    let row = valid.then(|| projected.copy_return_focus(&origin.copy, origin.rank)).flatten();
+    let row = valid.then(|| projected.copy_return_focus(&copy, rank)).flatten();
     let id = row.unwrap_or_else(|| nav_id(STORAGE));
     bp.focus.redirect_direction(id);
     bp.settings.last_focus = Some(id);
@@ -7120,6 +7730,7 @@ mod volume_snapshot_tests {
         let now = Instant::now();
         let roots = [PathBuf::from("/fixture/internal"), PathBuf::from("/fixture/removable")];
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 640.0));
         let mut bp = BigPicture::default();
         bp.open_settings_at(STORAGE, 0.0);
@@ -7143,7 +7754,7 @@ mod volume_snapshot_tests {
                     bp.focus.begin(ui, None, false);
                     draw_cached_storage_details(&mut bp, ui, screen, 20.0, v, &roots, now);
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 let heading = output.shapes.iter().find_map(|entry| match &entry.shape {
                     egui::Shape::Text(text) if text.galley.job.text == t!("Library details") => Some(text),
                     _ => None,
@@ -7160,6 +7771,251 @@ mod volume_snapshot_tests {
                 assert_eq!(bp.page(), Page::Settings);
             }
         }
+
+        // Non-Steam compat layout: provable exact VolumeKey on Drive B (including
+        // verified read-only mount) reuses read-only details & Back without Manage;
+        // unavailable/bare tokens produce read-only info or reject entry; same-path
+        // replacement mount never inherits old B's receipt.
+        let rw_mount = "41 1 8:1 / /fixture/internal rw,nosuid,nodev - ext4 /dev/sda1 rw,relatime";
+        let ro_mount = "42 1 8:2 / /fixture/removable ro,nosuid,nodev - ext4 /dev/sda2 rw,relatime";
+        let mounts_table: Arc<str> = Arc::from(format!("1 0 8:0 / / rw,relatime - ext4 /dev/root rw\n{rw_mount}\n{ro_mount}\n"));
+        let make_live = |root: &PathBuf, app_id: model::AppId, name: &str| {
+            let mut item = entry(root);
+            item.free_bytes = Some(500);
+            item.breakdown.library = root.clone();
+            item.breakdown.games_bytes = 120;
+            item.breakdown.free_space_bytes = Some(500);
+            item.mount_summary.total_bytes = 1000;
+            item.cached_copies = vec![storage_details::CachedCopy {
+                app_id, name: name.to_owned(), base_bytes: 120,
+                install_dir: root.join(format!("steamapps/common/{app_id}")),
+            }];
+            item
+        };
+        let entry_a = make_live(&roots[0], 10, "Internal Game");
+        let entry_b = make_live(&roots[1], 77, "Compat ReadOnly Game");
+        let key_a_t0 = storage_details::VolumeKey {
+            root: roots[0].clone(), receipt: now,
+            mount: storage_details::MountInstance {
+                canonical: roots[0].clone(), dev: 8, inode: 100, mount: rw_mount.to_owned(),
+            },
+        };
+        let key_b_t0 = storage_details::VolumeKey {
+            root: roots[1].clone(), receipt: now,
+            mount: storage_details::MountInstance {
+                canonical: roots[1].clone(), dev: 8, inode: 200, mount: ro_mount.to_owned(),
+            },
+        };
+        let usage_sample = local::storage_breakdown::VolumeStorageUsage {
+            capacity: local::storage_breakdown::VolumeCapacity::measured(1000, 500),
+            categories: Some(local::storage_breakdown::VolumeCategoryTotals {
+                games: 120, dlc: Some(0), music: 0, shaders: 0, compatdata: 0, workshop: 0,
+            }),
+        };
+        let install_probe = |at: Instant, key_a: &storage_details::VolumeKey, key_b: &storage_details::VolumeKey, visit_bits: u64| {
+            let identities = VolumeIdentities::from([
+                (key_a.root.clone(), key_a.mount.clone()),
+                (key_b.root.clone(), key_b.mount.clone()),
+            ]);
+            let readouts: VolumeReadouts = Arc::new(std::collections::BTreeMap::from([
+                (key_a.root.clone(), AccountedVolume { mount: key_a.mount.clone(), usage: usage_sample, app_usage_complete: true }),
+                (key_b.root.clone(), AccountedVolume { mount: key_b.mount.clone(), usage: usage_sample, app_usage_complete: true }),
+            ]));
+            let scope = ScanScope {
+                visit: visit_bits, owner: 0, login: 0, session_owner: None, demo: false,
+                inventory_rev: 1,
+                libraries: vec![(roots[0].clone(), Default::default()), (roots[1].clone(), Default::default())],
+                mounts: Some(mounts_table.clone()),
+            };
+            ctx.data_mut(|d| {
+                d.insert_temp(Id::unique(STORAGE_MOUNTS), (at, Some(mounts_table.clone())));
+                d.insert_temp(Id::unique(STORAGE_SCAN), Arc::new(Mutex::new(StorageProbe {
+                    scope, ticket: at,
+                    phase: ProbePhase::Ready { cache_size: None, identities, installable: Default::default(), readouts },
+                    retained: None, first: FirstVolumeProbe::new(at),
+                })));
+            });
+        };
+
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::AuroraDefault, None);
+        bp.sync_skin_with_ctx(&ctx);
+        assert!(!bp.is_steam_skin());
+        bp.settings.storage_cache = Some((now, vec![entry_a.clone(), entry_b.clone()], 0));
+        install_probe(now, &key_a_t0, &key_b_t0, bp.page_since.to_bits());
+
+        // Unavailable/scanning compat rows emit read-only Info instead of a dead button.
+        assert!(matches!(compat_storage_details_row(None, &entry_b, "MicroSD", false),
+            Row::Info { value, .. } if value == t!("Drive unavailable")));
+        assert!(matches!(compat_storage_details_row(None, &entry_b, "MicroSD", true),
+            Row::Info { value, .. } if value == t!("Scanning…")));
+        let bare_compat = storage_details::ReadOnlyLibrarySelection::from_visible_row(now, &roots[1]);
+        assert!(!enter_storage_details(&mut bp, &roots, now, bare_compat),
+            "compat layout must reject bare path selection without exact VolumeKey");
+
+        let Row::Button { act: Act::EnterStorageDetails(compat_sel_b), .. } =
+            compat_storage_details_row(Some(&key_b_t0), &entry_b, "MicroSD", false)
+        else { panic!("provable VolumeKey must produce a real compat EnterStorageDetails row"); };
+        assert_eq!(compat_sel_b.volume(), Some(&key_b_t0));
+        bp.settings.last_row_index = Some(3);
+        bp.scroller("rows").pos = 48.0;
+        bp.scroller("rows").target = 64.0;
+        assert!(enter_storage_details(&mut bp, &roots, now, compat_sel_b.clone()));
+        assert!(storage_details_open(&bp));
+        apply_storage_transition_focus(&mut bp);
+        settings_paint::publish_native_text_scale(&ctx, 100);
+        let compat_screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 960.0));
+        let mut compat_out = ctx.run_ui(egui::RawInput { screen_rect: Some(compat_screen), focused: true, ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            draw_cached_storage_details(&mut bp, ui, compat_screen, 20.0, 1.0, &roots, now);
+        });
+        let compat_texts: Vec<String> = compat_out.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+            _ => None,
+        }).collect();
+        textures.finish(&mut compat_out);
+        assert!(compat_texts.contains(&t!("Library details").to_owned()));
+        assert!(compat_texts.contains(&t!("This drive is read-only").to_owned()));
+        assert!(compat_texts.contains(&"Compat ReadOnly Game".to_owned()));
+        assert!(!compat_texts.contains(&t!("Manage").to_owned()), "compat details stays strictly read-only");
+        assert!(consume_active_settings_back(&mut bp));
+        apply_storage_transition_focus(&mut bp);
+        assert!(!storage_details_open(&bp));
+        assert_eq!(bp.focus.current, Some(compat_sel_b.row_id()));
+        assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (48.0, 64.0));
+        let compat_rows_t0 = vec![compat_storage_details_row(Some(&key_b_t0), &entry_b, "MicroSD", false)];
+        check_storage_return_row(&mut bp, &compat_rows_t0);
+        assert_eq!(bp.focus.current, Some(compat_sel_b.row_id()));
+
+        // Same-path replacement mount at /fixture/removable (different inode) cannot
+        // reuse old B's ticket in compat layout.
+        let replaced_t0 = storage_details::VolumeKey {
+            mount: storage_details::MountInstance { inode: 999, ..key_b_t0.mount.clone() },
+            ..key_b_t0.clone()
+        };
+        let replaced_sel = storage_details::ReadOnlyLibrarySelection::from_volume(&replaced_t0);
+        assert!(enter_storage_details(&mut bp, &roots, now, replaced_sel));
+        apply_storage_transition_focus(&mut bp);
+        let mut mismatch_out = ctx.run_ui(egui::RawInput { screen_rect: Some(compat_screen), focused: true, ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            draw_cached_storage_details(&mut bp, ui, compat_screen, 20.0, 1.0, &roots, now);
+        });
+        let mismatch_texts: Vec<String> = mismatch_out.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+            _ => None,
+        }).collect();
+        textures.finish(&mut mismatch_out);
+        assert!(!mismatch_texts.contains(&"Compat ReadOnly Game".to_owned()),
+            "same-path replacement mount must not read old mount's details");
+        assert!(consume_active_settings_back(&mut bp));
+        bp.settings.storage_copy_return = None;
+        bp.settings.storage_return_expected = None;
+        bp.settings.storage_transition_focus = None;
+
+        // Logical-clock TTL expiration & one-shot same-mount return anchor:
+        // exceed TTL in Steam details -> stale A rejected -> B arms pending anchor ->
+        // Scanning holds neutral focus -> unique new same-mount receipt recovers new
+        // row & scroll without auto-opening or passing stale A -> same-path replacement
+        // refuses recovery and resets to neutral Storage rail.
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(&ctx);
+        let t0 = now;
+        let sel_b_t0 = storage_details::ReadOnlyLibrarySelection::from_volume(&key_b_t0);
+        bp.settings.storage_cache = Some((t0, vec![entry_a.clone(), entry_b.clone()], 0));
+        install_probe(t0, &key_a_t0, &key_b_t0, bp.page_since.to_bits());
+        bp.settings.last_row_index = Some(4);
+        bp.scroller("rows").pos = 72.0;
+        bp.scroller("rows").target = 84.0;
+        assert!(enter_storage_details(&mut bp, &roots, t0, sel_b_t0.clone()));
+        apply_storage_transition_focus(&mut bp);
+
+        let expired_at = t0 + STORAGE_DETAILS_MAX_AGE + Duration::from_secs(1);
+        ctx.data_mut(|d| d.insert_temp(Id::unique(STORAGE_MOUNTS), (expired_at, Some(mounts_table.clone()))));
+        assert!(matches!(storage_volume_snapshot(&bp.settings, &roots, expired_at, &sel_b_t0), VolumeSnapshot::Expired));
+        bp.focus.current = Some(Id::unique("stale-detail-row"));
+        let mut expired_out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, true);
+            draw_cached_storage_details(&mut bp, ui, screen, 20.0, 1.0, &roots, expired_at);
+        });
+        let expired_texts: Vec<String> = expired_out.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+            _ => None,
+        }).collect();
+        textures.finish(&mut expired_out);
+        assert!(storage_details_open(&bp), "stale A on non-back row must not fire on expired details");
+        assert!(expired_texts.contains(&t!("Storage changed").to_owned()));
+        assert!(expired_texts.contains(&t!("Refresh storage info").to_owned()));
+        assert!(!expired_texts.contains(&"Compat ReadOnly Game".to_owned()));
+
+        // Press B on expired details: closes details and arms one-shot same-mount anchor.
+        assert!(consume_active_settings_back(&mut bp));
+        apply_storage_transition_focus(&mut bp);
+        assert!(!storage_details_open(&bp));
+        assert!(bp.settings.storage_copy_return.is_some());
+        assert!(!enter_storage_details(&mut bp, &roots, expired_at, sel_b_t0.clone()),
+            "expired old ticket cannot re-open details");
+
+        let return_scope = storage_details::StorageRootFocusScope {
+            visit: bp.page_focus_epoch, opened: bp.page_since.to_bits(),
+            owner: None, login: 0, connection: None, viewport: ctx.viewport_id(),
+        };
+        // While root is rescanning (no volume rows yet), hold neutral focus and keep anchor waiting.
+        check_storage_return_row(&mut bp, &[]);
+        assert_eq!(bp.focus.current, Some(nav_id(STORAGE)));
+        assert!(!settle_storage_detail_return(&mut bp, &ctx, return_scope, false, None, &[]));
+        assert!(bp.settings.storage_copy_return.is_some(), "anchor waits while scan is in flight");
+        assert!(!storage_details_open(&bp));
+
+        // Root finishes rescanning with a unique fresh receipt on the SAME mount instance.
+        let t1 = expired_at;
+        let key_a_t1 = storage_details::VolumeKey { receipt: t1, ..key_a_t0.clone() };
+        let key_b_t1 = storage_details::VolumeKey { receipt: t1, ..key_b_t0.clone() };
+        let sel_a_t1 = storage_details::ReadOnlyLibrarySelection::from_volume(&key_a_t1);
+        let sel_b_t1 = storage_details::ReadOnlyLibrarySelection::from_volume(&key_b_t1);
+        assert_ne!(sel_b_t1.row_id(), sel_b_t0.row_id());
+        let fresh_rows = vec![
+            storage_details_entry_row_for(sel_a_t1, &entry_a, "Internal"),
+            storage_details_entry_row_for(sel_b_t1.clone(), &entry_b, "MicroSD"),
+        ];
+        // Prime a stale press to verify recovery quarantines old A without auto-opening.
+        let mut stale_press_frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, true);
+        });
+        textures.finish(&mut stale_press_frame);
+        assert!(settle_storage_detail_return(&mut bp, &ctx, return_scope, true, None, &fresh_rows));
+        assert!(bp.settings.storage_copy_return.is_none(), "one-shot anchor consumed on settle");
+        assert_eq!(bp.focus.current, Some(sel_b_t1.row_id()));
+        assert_eq!(bp.settings.last_row_index, Some(4));
+        assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (72.0, 84.0));
+        assert!(!storage_details_open(&bp), "recovery must not auto-open details");
+        assert!(!bp.focus.take_press(), "stale A press must be cleared on recovery");
+
+        // Contrast: same-path replacement mount after TTL expiry refuses recovery,
+        // clears scroll, settles on neutral Storage rail, and consumes stale A.
+        bp.settings.storage_cache = Some((t1, vec![entry_a.clone(), entry_b.clone()], 0));
+        install_probe(t1, &key_a_t1, &key_b_t1, bp.page_since.to_bits());
+        assert!(enter_storage_details(&mut bp, &roots, t1, sel_b_t1));
+        apply_storage_transition_focus(&mut bp);
+        assert!(consume_active_settings_back(&mut bp));
+        apply_storage_transition_focus(&mut bp);
+        let t2 = t1 + STORAGE_DETAILS_MAX_AGE + Duration::from_secs(1);
+        let key_b_replaced = storage_details::VolumeKey {
+            receipt: t2,
+            mount: storage_details::MountInstance { inode: 888, ..key_b_t1.mount.clone() },
+            ..key_b_t1.clone()
+        };
+        let sel_b_replaced = storage_details::ReadOnlyLibrarySelection::from_volume(&key_b_replaced);
+        let replaced_rows = vec![storage_details_entry_row_for(sel_b_replaced.clone(), &entry_b, "MicroSD")];
+        let mut stale_press_frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, true);
+        });
+        textures.finish(&mut stale_press_frame);
+        assert!(settle_storage_detail_return(&mut bp, &ctx, return_scope, true, None, &replaced_rows));
+        assert!(bp.settings.storage_copy_return.is_none());
+        assert_eq!(bp.focus.current, Some(nav_id(STORAGE)));
+        assert_ne!(bp.focus.current, Some(sel_b_replaced.row_id()));
+        assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (0.0, 0.0));
+        assert!(!storage_details_open(&bp));
+        assert!(!bp.focus.take_press());
     }
 
     #[test]
@@ -7212,26 +8068,29 @@ pub(super) fn draw_cached_storage_details(
 }
 
 pub(super) fn draw_live_storage_details(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) {
+    stamp_storage_detail_session(bp, f);
     let text_pct = bp.settings.ensure_accessibility_loaded().ui_text_scale_pct;
     super::super::steam_ui::settings_paint::publish_native_text_scale(ui.ctx(), text_pct);
     let now = Instant::now();
     let requested = bp.settings.storage_detail_parent.as_ref().and_then(|parent| parent.copy.clone());
-    let can_manage = requested.as_ref().is_some_and(|copy| storage_manage_copy_is_current(bp, f, copy));
+    // Non-Steam compat layout stays strictly read-only and never enables Manage.
+    let can_manage = bp.is_steam_skin()
+        && requested.as_ref().is_some_and(|copy| storage_manage_copy_is_current(bp, f, copy));
     let valid_scope = storage_probe_state(ui.ctx()).is_some_and(|scan| {
         let scan = scan.lock().unwrap_or_else(|e| e.into_inner());
         scan.scope.owner == f.app.state.steam_id && scan.scope.login == f.app.state.launch_epoch
             && scan.scope.inventory_rev == f.app.local_rev
     });
     let selected = bp.settings.storage_detail_parent.as_ref().map(|parent| parent.selected.clone());
-    let media = selected.as_ref().filter(|_| requested.is_none() && valid_scope)
+    let media = selected.as_ref().filter(|_| bp.is_steam_skin() && requested.is_none() && valid_scope)
         .map(|selection| storage_media_rows(bp, f, ui.ctx(), selection)).unwrap_or_default();
     let (manage, media_action) = draw_storage_details_body(bp, ui, f.view, f.pad, f.s,
         &f.app.local.libraries, now, can_manage, valid_scope, &media, f.stick_scroll);
-    if let Some(action) = media_action && let Some(selected) = selected {
+    if bp.is_steam_skin() && let Some(action) = media_action && let Some(selected) = selected {
         activate_storage_media(bp, f, ui.ctx(), &selected, action, true);
         return;
     }
-    if manage && let Some(copy) = requested
+    if bp.is_steam_skin() && manage && let Some(copy) = requested
         && storage_selection_is_live(bp, f, ui.ctx(), &copy.volume)
         && usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())
             .is_some_and(|(at, entries)| observed_storage_copy(&copy, at, entries))
@@ -7241,9 +8100,9 @@ pub(super) fn draw_live_storage_details(bp: &mut BigPicture, ui: &Ui, f: &mut Fr
         let owner = f.app.state.steam_id;
         let login = f.app.state.launch_epoch;
         let id = copy.app_id;
-        let anchor = bp.settings.storage_detail_parent.as_ref().map(|parent| StorageCopyReturn {
-            owner, login, copy, rank: parent.copy_rank, pos: parent.pos, target: parent.target,
-        });
+        let anchor = bp.settings.storage_detail_parent.as_ref().map(|parent| StorageCopyReturn::manage_copy(
+            owner, login, copy, parent.copy_rank, parent.pos, parent.target,
+        ));
         if close_storage_details(bp) && open_storage_top_app(bp, id, f.now) {
             bp.settings.storage_copy_return = anchor;
             ui.ctx().request_repaint();
@@ -7281,6 +8140,7 @@ fn w52_storage_detail_touch_drag_does_not_activate_a_row() {
     use egui::{Event, Modifiers, PointerButton, pos2};
 
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0));
     let body = Rect::from_min_max(pos2(80.0, 100.0), pos2(710.0, 550.0));
     let row = Rect::from_min_max(pos2(80.0, 200.0), pos2(710.0, 340.0));
@@ -7293,16 +8153,29 @@ fn w52_storage_detail_touch_drag_does_not_activate_a_row() {
         pressed,
         modifiers: Modifiers::NONE,
     };
-    let draw = |events| {
+    // This headless gesture fixture still owns a renderer's texture lifetime
+    // across frames (including the warm-up that uploads the font atlas).
+    let mut draw = |events| {
         let mut motion = 0.0;
         let mut clicked = false;
-        let _ = ctx.run_ui(
+        let mut output = ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
             |ui| {
                 motion += storage_detail_drag_delta(ui, body, id);
                 clicked |= ui.interact(row, id.with("row"), egui::Sense::click()).clicked();
             },
         );
+        textures.with_frame(&mut output, |frame, output| {
+            for primitive in ctx.tessellate(output.shapes.clone(), output.pixels_per_point) {
+                if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+                    assert!(frame.image(mesh.texture_id).is_some(), "mesh used an unbound texture");
+                }
+            }
+            let mut retiring = std::collections::HashSet::new();
+            for &id in &output.textures_delta.free {
+                assert!(retiring.insert(id) && frame.image(id).is_some(), "free before upload");
+            }
+        });
         (motion, clicked)
     };
 
@@ -7314,6 +8187,15 @@ fn w52_storage_detail_touch_drag_does_not_activate_a_row() {
     assert!(!draw(vec![edge(end, false)]).1, "a swipe release is not a row tap");
     assert_eq!(draw(vec![edge(end, true)]), (0.0, false));
     assert_eq!(draw(vec![edge(end, false)]), (0.0, true));
+
+    // Reversing a swipe over the same row must not turn its release into a tap.
+    assert_eq!(draw(vec![edge(end, true)]), (0.0, false));
+    let (motion, clicked) = draw(vec![Event::PointerMoved(start)]);
+    assert!(motion > 0.0, "a reverse swipe moves toward higher rows");
+    assert!(!clicked);
+    assert!(!draw(vec![edge(start, false)]).1, "reverse swipe is not a row tap");
+    assert_eq!(draw(vec![edge(start, true)]), (0.0, false));
+    assert_eq!(draw(vec![edge(start, false)]), (0.0, true));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7458,6 +8340,9 @@ pub(super) struct StorageDetailParent {
     pub(super) row_index: Option<usize>,
     pub(super) pos: f32,
     pub(super) target: f32,
+    steam_skin: bool,
+    owner: Option<model::SteamId>,
+    login: Option<u64>,
 }
 
 pub(super) const STORAGE_DETAILS_MAX_AGE: Duration = Duration::from_secs(15);

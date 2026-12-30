@@ -38,6 +38,7 @@ pub(super) struct VolumeTab {
     pub(super) title: String,
     pub(super) capacity: String,
     pub(super) preferred: bool,
+    pub(super) read_only: bool,
     pub(super) kind: StorageKind,
 }
 
@@ -106,8 +107,20 @@ fn w52_json_visit_storage_only_current_visible_unique_ordinals() {
 }
 
 impl VolumeTab {
+    pub(super) fn subtitle(&self) -> String {
+        if self.read_only {
+            format!("{} · {}", self.capacity, t!("Read-only"))
+        } else {
+            self.capacity.clone()
+        }
+    }
+
     pub(super) fn accessible_label(&self) -> String {
         let mut label = format!("{} {}", self.title, self.capacity);
+        if self.read_only {
+            label.push(' ');
+            label.push_str(t!("Read-only"));
+        }
         if self.preferred {
             label.push(' ');
             label.push_str(t!("Default install drive"));
@@ -376,7 +389,7 @@ impl StorageRootFocusRows {
             let geometry = match row {
                 Row::StorageTabs { tabs, selected } => Id::unique(("tabs", selected,
                     tabs.iter().map(|t| (t.key.tab_id(), &t.title, &t.capacity,
-                        t.preferred, std::mem::discriminant(&t.kind))).collect::<Vec<_>>())),
+                        t.preferred, t.read_only, std::mem::discriminant(&t.kind))).collect::<Vec<_>>())),
                 Row::StorageBar { label, detail, segments } => Id::unique(("bar", label, detail,
                     segments.iter().map(|(fraction, color)| (fraction.to_bits(), color.to_array()))
                         .collect::<Vec<_>>())),
@@ -1089,6 +1102,75 @@ impl VolumeSnapshot<'_> {
     }
 }
 
+/// Read-only evidence projection for orphaned `shadercache`/`compatdata`
+/// directories belonging to one exact observed root/receipt. Never adds
+/// deletion actions or alters capacity totals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) enum ResidueReadout {
+    #[default]
+    Unverified,
+    ConfirmedEmpty,
+    Confirmed {
+        shader_dirs: usize,
+        shader_bytes: u64,
+        compat_dirs: usize,
+        compat_bytes: u64,
+    },
+}
+
+impl ResidueReadout {
+    pub(super) fn from_entry(entry: &StorageEntry, complete: bool) -> Self {
+        use local::storage_breakdown::OrphanedStorageEvidence as Evidence;
+        if !complete
+            || entry.path.as_os_str().is_empty()
+            || entry.path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+            || entry.breakdown.library != entry.path
+        {
+            return Self::Unverified;
+        }
+        let o = &entry.orphaned;
+        match o.evidence {
+            Evidence::Unverified => Self::Unverified,
+            Evidence::ConfirmedEmpty => {
+                if o.total_dirs() == 0 && o.total_bytes() == 0 {
+                    Self::ConfirmedEmpty
+                } else {
+                    Self::Unverified
+                }
+            }
+            Evidence::Confirmed => {
+                if o.total_dirs() > 0 {
+                    Self::Confirmed {
+                        shader_dirs: o.orphaned_shader_apps.len(),
+                        shader_bytes: o.orphaned_shader_bytes,
+                        compat_dirs: o.orphaned_compat_apps.len(),
+                        compat_bytes: o.orphaned_compat_bytes,
+                    }
+                } else {
+                    Self::Unverified
+                }
+            }
+        }
+    }
+
+    pub(super) fn root_summary(self) -> String {
+        match self {
+            Self::Unverified => t!("Unknown").to_owned(),
+            Self::ConfirmedEmpty => t!("None found").to_owned(),
+            Self::Confirmed { shader_dirs, shader_bytes, compat_dirs, compat_bytes } => {
+                let total_bytes = shader_bytes.saturating_add(compat_bytes);
+                let total_dirs = shader_dirs.saturating_add(compat_dirs);
+                format!(
+                    "{} ({total_dirs}) · {}: {} ({shader_dirs}) · {}: {} ({compat_dirs})",
+                    ui::bytes(total_bytes),
+                    t!("Shader cache"), ui::bytes(shader_bytes),
+                    t!("Compatdata"), ui::bytes(compat_bytes),
+                )
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 struct VolumeUsage {
     // Games, shaders, compatdata, Workshop, other on this volume, free.
@@ -1098,6 +1180,8 @@ struct VolumeUsage {
     volume_sample: bool,
     omitted_copies: usize,
     inventory_unknown: bool,
+    read_only: bool,
+    residue: Option<ResidueReadout>,
 }
 
 impl VolumeUsage {
@@ -1126,6 +1210,8 @@ impl VolumeUsage {
             volume_sample: false,
             omitted_copies,
             inventory_unknown: false,
+            read_only: false,
+            residue: None,
         }
     }
 
@@ -1148,6 +1234,8 @@ impl VolumeUsage {
             volume_sample: true,
             omitted_copies,
             inventory_unknown: false,
+            read_only: false,
+            residue: None,
         }
     }
 
@@ -1310,7 +1398,9 @@ fn volume_detail(
             VolumeUsage::from_accounting(usage, omitted)),
         None => (summarize(entry), VolumeUsage::from_entry(entry, omitted)),
     };
+    let residue_complete = snapshot.copy_inventory().unwrap_or_else(|| entry_is_observed(entry));
     usage.inventory_unknown = inventory_unknown;
+    usage.residue = Some(ResidueReadout::from_entry(entry, residue_complete));
     (DetailView { library: entry.path.display().to_string(), summary, games }, usage)
 }
 
@@ -2225,8 +2315,13 @@ pub(super) fn draw_observed(
         }
     }) {
         Ok(entry) => {
-            let (mut view, usage) = volume_detail(entry, snapshot, summarize);
-            if let Some(copy) = copy { view.games.retain(|game| game.app_id == copy.app_id); }
+            let (mut view, mut usage) = volume_detail(entry, snapshot, summarize);
+            usage.read_only = selected.volume()
+                .is_some_and(|key| super::downloads::mountinfo_line_is_read_only(&key.mount.mount));
+            if let Some(copy) = copy {
+                view.games.retain(|game| game.app_id == copy.app_id);
+                usage.residue = None;
+            }
             draw_detail(ui, focus, clip, origin, s, text, active, selected.root(), Some(&view),
                 Some(usage), None, copy.filter(|_| can_manage && selected.volume().is_some()),
                 if copy.is_none() { Some((selected, media)) } else { None }, Some(selected.row_id()))
@@ -2651,6 +2746,12 @@ fn draw_detail(
     }
     if let Some(view) = view {
         if let Some(usage) = usage {
+            if usage.read_only {
+                let field = layout(t!("Storage volume"), t!("This drive is read-only"), None);
+                let rect = row(y, field.height(43.0, s));
+                info(&field, project(rect));
+                y = rect.bottom();
+            }
             let categories = usage.categories(media.map_or(&[][..], |(_, rows)| rows), false);
             let mut fields = usage_labels().into_iter().zip(categories).collect::<Vec<_>>();
             fields.insert(3, (t!("Compatdata").to_owned(), usage.observed[2]));
@@ -2668,6 +2769,54 @@ fn draw_detail(
                 let rect = row(y, field.height(43.0, s));
                 info(&field, project(rect));
                 y = rect.bottom();
+            }
+            if let Some(residue) = usage.residue {
+                let heading = format!("{} · {}", t!("Orphaned shader & compatdata"), t!("Read-only"));
+                match residue {
+                    ResidueReadout::Unverified => {
+                        let field = layout(&heading, t!("Unknown"), None);
+                        let rect = row(y, field.height(43.0, s));
+                        info(&field, project(rect));
+                        y = rect.bottom();
+                    }
+                    ResidueReadout::ConfirmedEmpty => {
+                        let field = layout(&heading, t!("None found"), None);
+                        let rect = row(y, field.height(43.0, s));
+                        info(&field, project(rect));
+                        y = rect.bottom();
+                    }
+                    ResidueReadout::Confirmed { shader_dirs, shader_bytes, compat_dirs, compat_bytes } => {
+                        let total_bytes = shader_bytes.saturating_add(compat_bytes);
+                        let total_dirs = shader_dirs.saturating_add(compat_dirs);
+                        let summary = format!("{} ({total_dirs})", usage_bytes(total_bytes));
+                        let field = layout(&heading, &summary, None);
+                        let rect = row(y, field.height(43.0, s));
+                        info(&field, project(rect));
+                        y = rect.bottom();
+
+                        let shader_label = format!("{} · {}", t!("Orphaned shader & compatdata"), t!("Shader cache"));
+                        let shader_value = if shader_dirs == 0 {
+                            t!("None found").to_owned()
+                        } else {
+                            format!("{} ({shader_dirs})", usage_bytes(shader_bytes))
+                        };
+                        let field = layout(&shader_label, &shader_value, None);
+                        let rect = row(y, field.height(43.0, s));
+                        info(&field, project(rect));
+                        y = rect.bottom();
+
+                        let compat_label = format!("{} · {}", t!("Orphaned shader & compatdata"), t!("Compatdata"));
+                        let compat_value = if compat_dirs == 0 {
+                            t!("None found").to_owned()
+                        } else {
+                            format!("{} ({compat_dirs})", usage_bytes(compat_bytes))
+                        };
+                        let field = layout(&compat_label, &compat_value, None);
+                        let rect = row(y, field.height(43.0, s));
+                        info(&field, project(rect));
+                        y = rect.bottom();
+                    }
+                }
             }
         }
         if let Some((selected, rows)) = media {
@@ -2811,7 +2960,7 @@ mod tests {
         -> StorageRootFocusRows {
         let mut rows=vec![super::super::Row::StorageTabs {
             tabs: tabs.iter().map(|key|VolumeTab { key:key.clone(), title:"Fixture".into(),
-                capacity:"Known".into(), preferred:false, kind: StorageKind::InternalStorage }).collect(), selected:selected.clone() }];
+                capacity:"Known".into(), preferred:false, read_only:false, kind: StorageKind::InternalStorage }).collect(), selected:selected.clone() }];
         rows.extend(copies.iter().map(|copy|super::super::Row::Button {
             key:copy.row_key(), icon:icons::DRIVES, label:"Fixture".into(), danger:false,
             checked:false, act:super::super::Act::InspectStorageCopy(copy.clone()) }));
@@ -3042,7 +3191,7 @@ mod tests {
             total: ">= 10".into(), facts: vec![StorageFact::Status(t!("Scanning…").into())] };
         let rows = vec![
             Row::StorageTabs { tabs: [a.clone(), b.clone()].into_iter().map(|key| VolumeTab {
-                key, title: "Same label".into(), capacity: "Known".into(), preferred: false, kind: StorageKind::InternalStorage,
+                key, title: "Same label".into(), capacity: "Known".into(), preferred: false, read_only: false, kind: StorageKind::InternalStorage,
             }).collect(), selected: a.clone() },
             Row::Info { label: card.title.clone(), value: card.row_key() },
         ];
@@ -4213,19 +4362,24 @@ mod tests {
     #[test]
     fn w52_storage_star_requires_known_preference_even_for_internal_drive() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         for preferred in [false, true] {
-            for kind in [StorageKind::InternalStorage, StorageKind::MicroSd, StorageKind::ExternalUsb] {
-                let tab = VolumeTab { key: root_focus_volume("/fixture", 1, Instant::now()),
-                    title: "Fixture".into(), capacity: "8 GB".into(), preferred, kind };
-                assert_eq!(tab.accessible_label().contains(t!("Default install drive")), preferred);
-                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    tab.paint_device(ui.painter(), pos2(30., 30.), 1., Color32::WHITE);
-                    tab.paint_preference(ui.painter(), Rect::from_min_max(pos2(50.,20.), pos2(100.,40.)), 1.);
-                });
-                output.textures_delta.clear();
-                let stars = output.shapes.iter().filter(|s| matches!(&s.shape,
-                    egui::Shape::Path(path) if path.fill == Color32::from_rgb(255, 204, 51))).count();
-                assert_eq!(stars, if preferred { 5 } else { 0 });
+            for read_only in [false, true] {
+                for kind in [StorageKind::InternalStorage, StorageKind::MicroSd, StorageKind::ExternalUsb] {
+                    let tab = VolumeTab { key: root_focus_volume("/fixture", 1, Instant::now()),
+                        title: "Fixture".into(), capacity: "8 GB".into(), preferred, read_only, kind };
+                    assert_eq!(tab.accessible_label().contains(t!("Default install drive")), preferred);
+                    assert_eq!(tab.accessible_label().contains(t!("Read-only")), read_only);
+                    assert_eq!(tab.subtitle().contains(t!("Read-only")), read_only);
+                    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        tab.paint_device(ui.painter(), pos2(30., 30.), 1., Color32::WHITE);
+                        tab.paint_preference(ui.painter(), Rect::from_min_max(pos2(50.,20.), pos2(100.,40.)), 1.);
+                    });
+                    textures.finish(&mut output);
+                    let stars = output.shapes.iter().filter(|s| matches!(&s.shape,
+                        egui::Shape::Path(path) if path.fill == Color32::from_rgb(255, 204, 51))).count();
+                    assert_eq!(stars, if preferred { 5 } else { 0 });
+                }
             }
         }
     }
@@ -4541,7 +4695,7 @@ mod tests {
         let preference = sort_id(&key.root).with(("root-order", Some(&key.mount)));
         let tabs = || Row::StorageTabs { tabs: vec![VolumeTab { key: key.clone(),
             kind: StorageKind::InternalStorage, title: "Fixture".into(),
-            preferred: true, capacity: "Known".into() }], selected: key.clone() };
+            preferred: true, read_only: false, capacity: "Known".into() }], selected: key.clone() };
         let app_ids = |rows: &[Row]| rows.iter().filter_map(|row| match row {
             Row::Button { act: Act::InspectStorageCopy(copy), .. } => Some(copy.app_id),
             _ => None,
@@ -4710,7 +4864,7 @@ mod tests {
             let tabs = |key: &VolumeKey, keys: &[VolumeKey], caption: String| vec![Row::StorageTabs {
                 tabs: keys.iter().map(|tab| VolumeTab {
                     key: tab.clone(), title: "Games".into(), capacity: caption.clone(),
-                    preferred: false, kind: StorageKind::ExternalUsb,
+                    preferred: false, read_only: false, kind: StorageKind::ExternalUsb,
                 }).collect(),
                 selected: key.clone(),
             }];
@@ -5028,7 +5182,7 @@ mod tests {
                 Row::StorageTabs {
                     tabs: tabs.iter().map(|key| VolumeTab {
                         key: key.clone(), title: "Steam Library".into(),
-                        capacity: "64.0 GB free / 128.0 GB".into(), preferred: false,
+                        capacity: "64.0 GB free / 128.0 GB".into(), preferred: false, read_only: false,
                         kind: StorageKind::ExternalUsb,
                     }).collect(),
                     selected: selected.clone(),
@@ -5227,6 +5381,131 @@ mod tests {
                 assert!(back_triggered);
             }
         }
+    }
+
+    #[test]
+    fn m29k_storage_details_read_only_residue_distinguishes_unverified_empty_and_zero_byte_sources() {
+        use local::storage_breakdown::{OrphanedStorageEvidence as Evidence, VolumeCategoryTotals};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let receipt = Instant::now();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 1080.0));
+        let pane = Rect::from_min_size(pos2(40.0, 20.0), egui::vec2(640.0, 1020.0));
+        let ro_mount = "42 1 8:1 / /run/media/fixture/ro-card ro,nosuid,nodev - ext4 /dev/sda1 rw,relatime";
+        let rw_mount = "43 1 8:2 / /run/media/fixture/rw-card rw,nosuid,nodev - ext4 /dev/sdb1 rw,relatime";
+
+        let mut drive_a = w37_observed_entry("/run/media/fixture/rw-card/Steam", 400, 10);
+        drive_a.breakdown.games_bytes = 100;
+        drive_a.orphaned.orphaned_shader_apps = vec![999];
+        drive_a.orphaned.orphaned_shader_bytes = 317;
+        drive_a.orphaned.orphaned_compat_apps = vec![999];
+        drive_a.orphaned.orphaned_compat_bytes = 613;
+        drive_a.orphaned.evidence = Evidence::Confirmed;
+
+        let mut drive_b = w37_observed_entry("/run/media/fixture/ro-card/Steam", 500, 20);
+        drive_b.breakdown.games_bytes = 100;
+        drive_b.orphaned.evidence = Evidence::ConfirmedEmpty;
+
+        let key_a = VolumeKey {
+            root: drive_a.path.clone(),
+            receipt,
+            mount: MountInstance {
+                canonical: drive_a.path.clone(), dev: 8, inode: 101, mount: rw_mount.into(),
+            },
+        };
+        let key_b = VolumeKey {
+            root: drive_b.path.clone(),
+            receipt,
+            mount: MountInstance {
+                canonical: drive_b.path.clone(), dev: 8, inode: 202, mount: ro_mount.into(),
+            },
+        };
+        let usage = VolumeStorageUsage {
+            capacity: VolumeCapacity::measured(1000, 500),
+            categories: Some(VolumeCategoryTotals {
+                games: 100, dlc: Some(0), music: 0, shaders: 0, compatdata: 0, workshop: 0,
+            }),
+        };
+
+        let mut render_texts = |selected: &ReadOnlyLibrarySelection, entries: &[StorageEntry], complete: bool| {
+            let mut focus = Focus::default();
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+                |ui| {
+                    focus.begin(ui, None, false);
+                    let res = draw_observed(
+                        ui, &mut focus, pane, pane.top(), 1.0, 1.0, true, selected,
+                        VolumeSnapshot::Accounted {
+                            receipt, entries, usage, app_usage_complete: complete,
+                        },
+                        None, false, &[], |_| "500 B free / 1000 B".into(),
+                    );
+                    assert!(!res.manage && res.media.is_none());
+                },
+            );
+            let texts: Vec<String> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            }).collect();
+            textures.finish(&mut out);
+            texts
+        };
+
+        // 1. Confirmed empty on read-only Drive B: never borrows Drive A's residue,
+        //    shows ConfirmedEmpty ("None found") and verified read-only notice.
+        let sel_b = ReadOnlyLibrarySelection::from_volume(&key_b);
+        let texts_b_empty = render_texts(&sel_b, &[drive_a.clone(), drive_b.clone()], true);
+        let residue_heading = format!("{} · {}", t!("Orphaned shader & compatdata"), t!("Read-only"));
+        let shader_heading = format!("{} · {}", t!("Orphaned shader & compatdata"), t!("Shader cache"));
+        let compat_heading = format!("{} · {}", t!("Orphaned shader & compatdata"), t!("Compatdata"));
+        assert!(texts_b_empty.contains(&t!("This drive is read-only").to_owned()));
+        assert!(texts_b_empty.contains(&residue_heading));
+        assert!(texts_b_empty.contains(&t!("None found").to_owned()));
+        assert!(!texts_b_empty.contains(&shader_heading));
+        assert!(!texts_b_empty.contains(&compat_heading));
+        assert!(!texts_b_empty.iter().any(|s| s.contains("930 B") || s.contains("317 B") || s.contains("613 B")));
+
+        // 2. Incomplete scan on Drive B: residue becomes Unverified ("Unknown"),
+        //    never falsely reported as ConfirmedEmpty or confirmed bytes.
+        let texts_b_incomplete = render_texts(&sel_b, &[drive_a.clone(), drive_b.clone()], false);
+        assert!(texts_b_incomplete.contains(&residue_heading));
+        assert!(texts_b_incomplete.contains(&t!("Unknown").to_owned()));
+        assert!(!texts_b_incomplete.contains(&t!("None found").to_owned()));
+        assert!(!texts_b_incomplete.contains(&shader_heading));
+
+        // 3. Zero-byte orphaned directories on Drive B: shows Confirmed "0 B (3)",
+        //    shader source "0 B (2)", compat source "0 B (1)" (read-only only).
+        let mut drive_b_zero = drive_b.clone();
+        drive_b_zero.orphaned.orphaned_shader_apps = vec![501, 502];
+        drive_b_zero.orphaned.orphaned_shader_bytes = 0;
+        drive_b_zero.orphaned.orphaned_compat_apps = vec![601];
+        drive_b_zero.orphaned.orphaned_compat_bytes = 0;
+        drive_b_zero.orphaned.evidence = Evidence::Confirmed;
+        let texts_b_zero = render_texts(&sel_b, &[drive_a.clone(), drive_b_zero.clone()], true);
+        assert!(texts_b_zero.contains(&residue_heading));
+        assert!(texts_b_zero.contains(&shader_heading));
+        assert!(texts_b_zero.contains(&compat_heading));
+        assert!(texts_b_zero.contains(&format!("{} (3)", usage_bytes(0))));
+        assert!(texts_b_zero.contains(&format!("{} (2)", usage_bytes(0))));
+        assert!(texts_b_zero.contains(&format!("{} (1)", usage_bytes(0))));
+        assert_eq!(
+            ResidueReadout::from_entry(&drive_b_zero, true).root_summary(),
+            format!(
+                "{} (3) · {}: {} (2) · {}: {} (1)",
+                ui::bytes(0), t!("Shader cache"), ui::bytes(0), t!("Compatdata"), ui::bytes(0),
+            ),
+        );
+
+        // 4. Drive A (rw mount, classified shader + compat residue): NOT marked read-only,
+        //    shows per-source shader (300 B (1)) and compat (700 B (1)) read-only breakdown.
+        let sel_a = ReadOnlyLibrarySelection::from_volume(&key_a);
+        let texts_a = render_texts(&sel_a, &[drive_a, drive_b], true);
+        assert!(!texts_a.contains(&t!("This drive is read-only").to_owned()));
+        assert!(texts_a.contains(&shader_heading));
+        assert!(texts_a.contains(&compat_heading));
+        assert!(texts_a.contains(&format!("{} (2)", usage_bytes(930))));
+        assert!(texts_a.contains(&format!("{} (1)", usage_bytes(317))));
+        assert!(texts_a.contains(&format!("{} (1)", usage_bytes(613))));
     }
 
     #[test]

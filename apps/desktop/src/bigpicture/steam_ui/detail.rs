@@ -1280,6 +1280,10 @@ fn detail_favorite_id(id: AppId) -> Id {
     Id::unique(("bp-steam-detail-favorite", id))
 }
 
+fn detail_family_recheck_id(id: AppId) -> Id {
+    Id::unique(("bp-steam-detail-family-recheck", id))
+}
+
 // ---------- Authoritative SteamOS Game Detail Renderer ----------
 
 type DetailArtRoot<'a> = (&'a Path, &'a tokio::runtime::Handle);
@@ -1542,12 +1546,16 @@ pub(crate) fn draw(
     let family_review_binding = observe_family_review_binding(
         ui, secondary_scope, family_review_witness.clone(),
     );
-    // A real installed-game NoAction face can offer a specific read-only
-    // recheck when the current catalogue is proved. The existing review and
-    // personal-license primary are left exactly as they were.
+    // A real Play/Install/Update NoAction face can offer a specific read-only
+    // recheck when the current catalogue is proved. Multi-copy ReviewCopies
+    // with unresolved occupancy also exposes a separate scoped non-launch
+    // recheck while keeping View copies and personal-license primary intact.
     let family_retry_visit = secondary_scope.and_then(|_|family_availability_visit(bp,ui,f));
-    let family_retry_offer = (matches!(model.primary_cta,PrimaryCtaKind::Play)
-        && family_primary_remedy(&model.primary_cta,family.as_ref())==Some(FamilyRemedy::NoAction)
+    let family_remedy_kind = family_primary_remedy(&model.primary_cta,family.as_ref());
+    let family_retry_offer = (matches!(
+            family_remedy_kind,
+            Some(FamilyRemedy::NoAction | FamilyRemedy::ReviewCopies)
+        )
         && family_retry_visit.is_some())
         .then(||client::family::FamilyRecheckOffer::current_availability(&f.app.state,model.app_id)).flatten();
     let family_availability_retry = observe_family_availability(ui,family_retry_visit,family_retry_offer);
@@ -1770,7 +1778,13 @@ pub(crate) fn draw(
                     && row_surface_current && family_availability_retry.is_some()
                     && family_availability_painted(ui.ctx()) =>
             {
-                issue_family_availability(bp,ui,f,family_availability_retry.unwrap(),model.app_id);
+                issue_family_availability(bp,ui,f,&model.primary_cta,family_availability_retry.unwrap(),model.app_id);
+            }
+            Some(DetailAuxiliary::RecheckFamilyAvailability(paint))
+                if row_surface_current && family_availability_retry == Some(paint)
+                    && family_availability_painted(ui.ctx()) =>
+            {
+                issue_family_availability(bp,ui,f,&model.primary_cta,paint,model.app_id);
             }
             Some(DetailAuxiliary::RetryAchievements(key)) => {
                 retry_detail_achievements(bp, ui, f, model, key);
@@ -1887,6 +1901,7 @@ pub(crate) fn draw(
 enum DetailAuxiliary {
     ReviewFamilyCopies,
     RetryFamilyAvailability,
+    RecheckFamilyAvailability(FamilyAvailabilityPaint),
     RetryActivity(Id),
     RetryFriendsGameplay(Id),
     RetryAchievements(Id),
@@ -2880,18 +2895,23 @@ fn family_availability_painted(ctx:&egui::Context)->bool {
 }
 
 fn issue_family_availability(bp:&BigPicture,ui:&Ui,f:&Frame<'_>,
-    paint:FamilyAvailabilityPaint,app:AppId) {
+    cta:&PrimaryCtaKind,paint:FamilyAvailabilityPaint,app:AppId) {
     let Some(visit)=family_availability_visit(bp,ui,f) else{return;};
     if bp.page()!=Page::Game(app) || ui.ctx().current_pass_index()!=0 || ui.ctx().will_discard(){return;}
-    // A painted Retry may have become Play, Review or a blocked non-retry
-    // face before release. Recheck the same live projection; do not forward
-    // this contact to its replacement or dispatch a stale read.
+    // A painted Retry/Recheck may have become Play, a fresh conflict, or a
+    // non-launchable CTA before release. Recheck the same live projection;
+    // do not forward this contact to its replacement or dispatch a stale read.
     let (detail, _) = current_family_detail(ui, &f.app.state, app);
-    if detail.as_ref().and_then(|d| d.remedy) != Some(FamilyRemedy::NoAction) {
+    if !matches!(family_primary_remedy(cta, detail.as_ref()),
+        Some(FamilyRemedy::NoAction | FamilyRemedy::ReviewCopies))
+    {
         clear_family_availability(ui.ctx());
         return;
     }
-    let Some(offer)=client::family::FamilyRecheckOffer::current_availability(&f.app.state,app) else{return;};
+    let Some(offer)=client::family::FamilyRecheckOffer::current_availability(&f.app.state,app) else{
+        clear_family_availability(ui.ctx());
+        return;
+    };
     let Some(cell)=family_availability_cell(ui.ctx(),false) else{return;};
     let Ok(mut state)=cell.lock() else{return;};
     if state.may_issue(ui.ctx().cumulative_frame_nr(),paint,visit,&offer) {
@@ -2905,7 +2925,7 @@ fn issue_family_availability(bp:&BigPicture,ui:&Ui,f:&Frame<'_>,
 fn detail_family_remedy(cta:&PrimaryCtaKind,family:Option<&FamilyDetail>,
     retry:Option<FamilyAvailabilityPaint>)->Option<FamilyRemedy> {
     let original=family_primary_remedy(cta,family);
-    if matches!(cta,PrimaryCtaKind::Play) && original==Some(FamilyRemedy::NoAction) && retry.is_some(){
+    if original==Some(FamilyRemedy::NoAction) && retry.is_some(){
         Some(FamilyRemedy::RetryAvailability)
     } else {original}
 }
@@ -3044,6 +3064,7 @@ fn observe_detail_gesture(ui: &Ui, gesture: impl std::hash::Hash, binding: Optio
 #[derive(Clone, Copy, Hash)]
 enum DetailSecondaryAction {
     Primary,
+    RecheckFamilyAvailability,
     Stop,
     Controller,
     Gear { soundtrack: bool },
@@ -3158,8 +3179,8 @@ fn detail_secondary_controller(bp: &BigPicture, id: Id) -> bool {
 /// describe the real hardware edge, not synthesize a future unbound press.
 pub(super) fn action_row_footer_select(bp: &BigPicture, ctx: &egui::Context, app: AppId) -> Option<bool> {
     let Some(id) = bp.focus.current else { return Some(false); };
-    if ![detail_play_id(app), detail_stop_id(app), detail_controller_id(app),
-        detail_gear_id(app), detail_favorite_id(app)].contains(&id)
+    if ![detail_play_id(app), detail_family_recheck_id(app), detail_stop_id(app),
+        detail_controller_id(app), detail_gear_id(app), detail_favorite_id(app)].contains(&id)
     {
         // A body or tab target retains its own bindings. An absent old
         // target, including another app's row, cannot advertise Select.
@@ -3190,7 +3211,9 @@ fn observe_detail_secondary_with_floor(ui: &Ui, id: Id, scope: Option<Id>, actio
     controller_eligible: bool, navigation_batch: bool, min_hit_points: f32) -> bool {
     let hit_rect = detail_hit_rect_with_floor(rect, min_hit_points);
     let geometry = |r: Rect| [r.left().to_bits(), r.top().to_bits(), r.right().to_bits(), r.bottom().to_bits()];
-    let action_clip = if matches!(action, DetailSecondaryAction::Workshop) {
+    let action_clip = if matches!(action,
+        DetailSecondaryAction::Workshop | DetailSecondaryAction::RecheckFamilyAvailability)
+    {
         detail_secondary_hit_clip(ui, rect, clip)
     } else {
         detail_action_slot_clip_with_floor(ui, rect, clip, min_hit_points)
@@ -3502,7 +3525,7 @@ impl DetailReveal {
         if DetailTab::ALL.into_iter().any(|tab| tab.id() == id) {
             RevealRegion::Tab
         } else if [
-            detail_play_id(self.app), detail_stop_id(self.app),
+            detail_play_id(self.app), detail_family_recheck_id(self.app), detail_stop_id(self.app),
             detail_favorite_id(self.app), detail_controller_id(self.app),
             detail_gear_id(self.app),
         ].contains(&id) {
@@ -3748,6 +3771,15 @@ fn draw_inner_observed(
         note
     }));
     let family_note = input.family.map(|_| family_rect);
+    let family_recheck_rect = (remedy == Some(FamilyRemedy::ReviewCopies)
+        && navigation.family_availability_retry.is_some())
+        .then(|| {
+            let top = family_note.map_or(layout.action_row_rect.bottom() + 8.0 * s, |row| row.bottom() + 8.0 * s);
+            Rect::from_min_size(
+                pos2(family_rect.left(), top),
+                vec2(family_rect.width(), paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s)),
+            )
+        });
     // The same view's evidence and CTA must age without another navigation
     // event. Clipped pages don't initiate any new expiry wake.
     if navigation.family_display_deadline.is_some()
@@ -3756,6 +3788,9 @@ fn draw_inner_observed(
         super::super::identity::request_family_display_at(ui.ctx(), navigation.family_display_deadline);
     }
     if let Some(row) = family_note {
+        strip_top = strip_top.max(row.bottom() + 16.0 * s);
+    }
+    if let Some(row) = family_recheck_rect {
         strip_top = strip_top.max(row.bottom() + 16.0 * s);
     }
     let caption = caption_below_cover
@@ -3853,7 +3888,8 @@ fn draw_inner_observed(
         else { model.active_tab.id() });
     if !gear_owns_input && ui.is_enabled() && (fixture || input.secondary_scope.is_some())
         && bp.focus.current.is_some_and(|focus|
-            slots.iter().any(|&(id, rect)| focus == id && (!usable(rect) || (id == play_id && !enabled && !waiting_focus))))
+            slots.iter().any(|&(id, rect)| focus == id && (!usable(rect) || (id == play_id && !enabled && !waiting_focus)))
+            || (focus == detail_family_recheck_id(model.app_id) && family_recheck_rect.is_none()))
     {
         bp.focus.take_press();
         bp.focus.current = bp.preferred;
@@ -4021,6 +4057,73 @@ fn draw_inner_observed(
         } else {
             super::detail_body_paint::paint_detail_family_evidence(ui.painter(), row,
                 &evidence.source, &evidence.occupancy, s);
+        }
+    }
+    if let (Some(recheck_rect), Some(paint)) = (family_recheck_rect, navigation.family_availability_retry) {
+        let recheck_id = detail_family_recheck_id(model.app_id);
+        let recheck_waiting = paint.waiting();
+        let recheck_hit_clip = detail_secondary_hit_clip(ui, recheck_rect, secondary_clip);
+        let recheck_usable = primitives::rect_is_finite(recheck_rect) && recheck_rect.is_positive();
+        let recheck_enabled = recheck_usable && !recheck_waiting && (scope.is_some() || fixture)
+            && !gear_owns_input && ui.is_enabled() && (fixture || input.secondary_scope.is_some());
+        let recheck_waiting_focus = recheck_waiting && recheck_usable
+            && !gear_owns_input && ui.is_enabled() && input.secondary_scope.is_some();
+        if recheck_waiting_focus && bp.focus.current == Some(recheck_id) {
+            bp.focus.take_press();
+        }
+        if !gear_owns_input && ui.is_enabled() && (fixture || input.secondary_scope.is_some())
+            && bp.focus.current == Some(recheck_id) && !recheck_enabled && !recheck_waiting_focus
+        {
+            bp.focus.take_press();
+            bp.focus.current = bp.preferred;
+        }
+        let mut inert_recheck_focus = super::super::focus::Focus::default();
+        let recheck_focus = if recheck_enabled || recheck_waiting_focus {
+            &mut bp.focus
+        } else {
+            &mut inert_recheck_focus
+        };
+        let label = if recheck_waiting { t!("Checking…") } else { t!("Check family copy availability") };
+        let value = (!recheck_waiting).then(|| t!("Retry"));
+        let recheck_hit = ui.add_enabled_ui(recheck_enabled, |ui| {
+            primitives::sp_row_action(
+                ui,
+                recheck_focus,
+                recheck_id,
+                recheck_rect,
+                if recheck_enabled || recheck_waiting_focus { recheck_hit_clip } else { Rect::NOTHING },
+                label,
+                None,
+                value,
+                false,
+                s,
+            )
+        }).inner;
+        if !fixture && (recheck_enabled || recheck_waiting_focus) && recheck_hit_clip.is_positive()
+            && ui.is_visible() && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        {
+            note_family_availability_paint(ui.ctx(), paint);
+        }
+        let recheck_binding = input.secondary_scope.map(|view_scope| private_ui_id((view_scope, paint.binding)));
+        let recheck_controller = detail_secondary_controller(bp, recheck_id);
+        let recheck_accepted = if fixture {
+            recheck_enabled && recheck_hit.activated
+        } else {
+            observe_detail_secondary(
+                ui,
+                recheck_id,
+                recheck_binding,
+                DetailSecondaryAction::RecheckFamilyAvailability,
+                recheck_rect,
+                secondary_clip,
+                &recheck_hit,
+                recheck_enabled && action.is_none() && auxiliary.is_none() && bp.focus.last_dir.is_none(),
+                recheck_controller,
+                primary_navigation,
+            )
+        };
+        if recheck_accepted && action.is_none() && auxiliary.is_none() && !bp.focus.moved {
+            auxiliary = Some(DetailAuxiliary::RecheckFamilyAvailability(paint));
         }
     }
     if let Some(caption) = caption.filter(|caption| caption.intersect(clip).is_positive()) {
@@ -13534,7 +13637,11 @@ mod tests {
         assert_eq!(detail_family_remedy(&PrimaryCtaKind::Play,Some(&detail),Some(paint)),
             Some(FamilyRemedy::RetryAvailability));
         assert_eq!(detail_family_remedy(&PrimaryCtaKind::Install,Some(&detail),Some(paint)),
-            Some(FamilyRemedy::NoAction));
+            Some(FamilyRemedy::RetryAvailability));
+        assert_eq!(detail_family_remedy(&PrimaryCtaKind::Update,Some(&detail),Some(paint)),
+            Some(FamilyRemedy::RetryAvailability));
+        assert_eq!(detail_family_remedy(&PrimaryCtaKind::Running { can_resume: false },Some(&detail),Some(paint)),
+            None);
         assert_eq!(detail_family_remedy(&PrimaryCtaKind::Play,Some(&detail),None),
             Some(FamilyRemedy::NoAction));
 
@@ -13592,6 +13699,293 @@ mod tests {
         assert!(attempt.observe(None,4,now).is_none());
         state.apply(&client::Event::Link(client::Link::Offline));
         assert!(client::family::FamilyRecheckOffer::current_availability(&state,app).is_none());
+    }
+
+    #[test]
+    fn w53_m29p_detail_multicopy_and_install_update_availability_recheck() {
+        use client::Event;
+        use model::{FamilyMember, FamilyPlayingMember, FamilyRole, FamilyRunningApp};
+        let app = 10;
+        let mut state = client::State::default();
+        w16_owned_detail_login(&mut state, app, 41);
+
+        // 1. Multi-copy borrowed game (owners.len() >= 2).
+        let mut catalogue = state.family.as_ref().unwrap().as_ref().unwrap().clone();
+        let group = catalogue.family.as_mut().unwrap();
+        group.members.push(FamilyMember { steam_id: 9, role: FamilyRole::Adult, ..Default::default() });
+        group.shared[0].owners = vec![8, 9];
+        state.apply(&Event::Family { steam_id: 7, result: Ok(catalogue.clone()) });
+        assert!(client::family::inspect(&state, app).is_borrowed());
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut bp = BigPicture::default();
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.app_id = app;
+        model.primary_cta = PrimaryCtaKind::Play;
+        let play = detail_play_id(app);
+        let recheck = detail_family_recheck_id(app);
+        let visit = Id::new(("w53-m29p-multicopy-visit", app));
+
+        let mut run_frame = |state: &client::State,
+                             model: &GameDetailModel,
+                             screen: Rect,
+                             view: Rect,
+                             top: f32,
+                             scale: f32,
+                             events: Vec<egui::Event>,
+                             press: bool,
+                             selected: Option<Id>| {
+            let mut result = (
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                None,
+                None,
+                None,
+            );
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_clip_rect(view);
+                    if let Some(id) = selected {
+                        bp.focus.current = Some(id);
+                    }
+                    bp.recording_fresh_a = press;
+                    bp.focus.begin(ui, None, press);
+                    let (family, deadline) = current_family_detail(ui, state, app);
+                    let scope = super::super::super::screens::synthetic_family_detail_scope(state, app);
+                    let secondary = Some(scope.key.with(visit));
+                    let witness = family
+                        .as_ref()
+                        .filter(|detail| {
+                            detail.remedy == Some(FamilyRemedy::ReviewCopies) && detail.review_available
+                        })
+                        .and_then(|_| super::super::super::identity::copy_review_witness(state, app));
+                    let review = observe_family_review_binding(ui, secondary, witness);
+                    let remedy_kind = family_primary_remedy(&model.primary_cta, family.as_ref());
+                    let offer = matches!(
+                        remedy_kind,
+                        Some(FamilyRemedy::NoAction | FamilyRemedy::ReviewCopies)
+                    )
+                    .then(|| client::family::FamilyRecheckOffer::current_availability(state, app))
+                    .flatten();
+                    let retry = observe_family_availability(ui, Some(visit), offer);
+                    let remedy = detail_family_remedy(&model.primary_cta, family.as_ref(), retry);
+                    let (_, action, auxiliary, _) = draw_inner_observed(
+                        &mut bp,
+                        ui,
+                        DetailDrawInput {
+                            view,
+                            top,
+                            scale,
+                            lb: false,
+                            rb: false,
+                            start: false,
+                            glyph_family: GlyphFamily::SteamDeck,
+                            logo_anchor: None,
+                            interface_high_contrast: Some(false),
+                            steam_launcher: true,
+                            standard_text_scale: true,
+                            steam_art: None,
+                            store_shots: Vec::new(),
+                            social: None,
+                            share: None,
+                            family: family.as_ref(),
+                            primary_scope: Some(scope),
+                            secondary_scope: secondary,
+                        },
+                        model,
+                        None,
+                        None,
+                        None,
+                        None,
+                        DetailNavView {
+                            family_review_binding: review,
+                            family_availability_retry: retry,
+                            family_display_deadline: deadline,
+                            ..Default::default()
+                        },
+                        None,
+                    );
+                    let painted = family_availability_painted(ui.ctx());
+                    if retry.is_some() && !painted {
+                        clear_family_availability(ui.ctx());
+                    }
+                    let play_rect = ui.ctx().read_response(play).map(|r| r.interact_rect);
+                    let recheck_rect = ui.ctx().read_response(recheck).map(|r| r.interact_rect);
+                    let receipt = take_primary_release(ui);
+                    let footer_select = action_row_footer_select(&bp, ui.ctx(), app);
+                    result = (
+                        action,
+                        auxiliary,
+                        remedy,
+                        retry,
+                        play_rect,
+                        recheck_rect,
+                        bp.focus.current,
+                        painted,
+                        family_primary_release_admitted(family.as_ref(), false),
+                        receipt,
+                        Some(scope.key),
+                        footer_select,
+                    );
+                },
+            );
+            textures.finish(&mut out);
+            result
+        };
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+
+        // Fresh conflict on multi-copy borrowed game: ReviewCopies only, NO recheck row.
+        state.apply(&Event::FamilyRunningApps {
+            steam_id: 7,
+            family_id: 1,
+            apps: vec![FamilyRunningApp {
+                app_id: app,
+                playing_members: vec![
+                    FamilyPlayingMember { member: 8, owner: 8 },
+                    FamilyPlayingMember { member: 9, owner: 9 },
+                ],
+            }],
+        });
+        assert!(client::family::FamilyRecheckOffer::current_availability(&state, app).is_none());
+        let fresh_conflict = run_frame(&state, &model, screen, view, view.top(), 1.0, vec![], false, Some(play));
+        assert_eq!(fresh_conflict.2, Some(FamilyRemedy::ReviewCopies));
+        assert!(fresh_conflict.3.is_none());
+        assert!(fresh_conflict.5.is_none(), "fresh conflict must not show availability recheck row");
+        assert!(!fresh_conflict.8);
+
+        // Switching preferred lender clears occupancy to Unknown while remedy stays ReviewCopies.
+        state.apply(&Event::PreferredCopyChanged {
+            request_id: 1,
+            steam_id: 7,
+            family_id: 1,
+            app_id: app,
+            lender: 9,
+            result: Ok(()),
+        });
+        let offer = client::family::FamilyRecheckOffer::current_availability(&state, app)
+            .expect("multi-copy Unknown must expose current_availability offer");
+        let unknown_multi = run_frame(&state, &model, screen, view, view.top(), 1.0, vec![], false, Some(play));
+        assert_eq!(unknown_multi.2, Some(FamilyRemedy::ReviewCopies), "primary stays View copies");
+        let paint = unknown_multi.3.expect("availability retry paint must be observed");
+        assert!(unknown_multi.7, "visible Recheck row must mark family_availability_painted");
+        assert!(!unknown_multi.8, "Recheck must never admit primary launch");
+        let play_rect = unknown_multi.4.expect("View copies button hit rect");
+        let recheck_rect = unknown_multi.5.expect("Recheck availability row hit rect");
+        assert!(recheck_rect.top() > play_rect.bottom(), "Recheck row must sit below primary row");
+
+        // Primary CTA (View copies) remains intact with primary_release_id receipt.
+        let view_copies = run_frame(&state, &model, screen, view, view.top(), 1.0, vec![], true, Some(play));
+        assert_eq!((view_copies.0, view_copies.1), (None, Some(DetailAuxiliary::ReviewFamilyCopies)));
+        assert_eq!(view_copies.9, view_copies.10, "ReviewCopies keeps primary release receipt");
+
+        // Scoped non-launch Recheck row activates via controller A without primary release receipt.
+        let focus_recheck = run_frame(&state, &model, screen, view, view.top(), 1.0, vec![], false, Some(recheck));
+        assert_eq!(focus_recheck.11, Some(true), "footer select advertises active Recheck row");
+        let press_recheck = run_frame(&state, &model, screen, view, view.top(), 1.0, vec![], true, Some(recheck));
+        assert_eq!(press_recheck.0, None, "Recheck must never emit PrimaryCta");
+        assert_eq!(press_recheck.1, Some(DetailAuxiliary::RecheckFamilyAvailability(paint)));
+        assert_eq!(press_recheck.9, None, "Recheck must not claim primary_release_id");
+        let cell = family_availability_cell(&ctx, false).expect("availability cell exists");
+        assert!(
+            cell.lock().unwrap().may_issue(ctx.cumulative_frame_nr(), paint, visit, &offer),
+            "painted multi-copy Recheck row satisfies may_issue fence"
+        );
+
+        // Pointer press on Recheck row is retired by license-ABA turn change before release.
+        let at = recheck_rect.center();
+        let ptr = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run_frame(&state, &model, screen, view, view.top(), 1.0, vec![egui::Event::PointerMoved(at), ptr(true)], false, Some(recheck));
+        state.apply(&w16_detail_catalog(7, 41, 1, None));
+        let aba_release = run_frame(&state, &model, screen, view, view.top(), 1.0, vec![ptr(false)], false, Some(recheck));
+        assert_eq!((aba_release.0, aba_release.1), (None, None), "license-ABA must retire held Recheck pointer");
+        let post_aba_paint = aba_release.3.expect("new offer after license turn");
+        assert_ne!(post_aba_paint.binding, paint.binding);
+
+        // Fresh pointer click after ABA succeeds.
+        let _ = run_frame(&state, &model, screen, view, view.top(), 1.0, vec![egui::Event::PointerMoved(at), ptr(true)], false, Some(recheck));
+        let clicked = run_frame(&state, &model, screen, view, view.top(), 1.0, vec![ptr(false)], false, Some(recheck));
+        assert_eq!(clicked.0, None);
+        assert_eq!(clicked.1, Some(DetailAuxiliary::RecheckFamilyAvailability(post_aba_paint)));
+
+        // Offscreen/clipped Recheck row retires the availability lease.
+        let scrolled = run_frame(&state, &model, screen, view, view.top() - 700.0, 1.0, vec![], false, Some(recheck));
+        assert!(!scrolled.7, "clipped Recheck row must not mark painted");
+        assert!(family_availability_cell(&ctx, false).is_none(), "offscreen Recheck must clear lease");
+
+        // Narrow/scaled layout keeps Recheck row finite and non-overlapping below primary row.
+        let narrow_screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 760.0));
+        let narrow_view = Rect::from_min_max(pos2(0.0, 40.0), pos2(720.0, 720.0));
+        let narrow = run_frame(&state, &model, narrow_screen, narrow_view, narrow_view.top(), 1.25, vec![], false, Some(recheck));
+        let narrow_play = narrow.4.expect("narrow play rect");
+        let narrow_recheck = narrow.5.expect("narrow recheck rect");
+        assert!(narrow_recheck.top() > narrow_play.bottom());
+        assert!(narrow_recheck.width() > 0.0 && narrow_recheck.height() >= paint::MIN_HIT_TARGET_PX);
+
+        // When occupancy resolves to free + valid license, Recheck disappears and stale focus recovers to Play eating A.
+        state.apply(&w16_detail_catalog(7, 41, 2, Some(&[app])));
+        state.apply(&Event::FamilyRunningApps {
+            steam_id: 7,
+            family_id: 1,
+            apps: vec![FamilyRunningApp { app_id: app, playing_members: vec![] }],
+        });
+        let resolved = run_frame(&state, &model, screen, view, view.top(), 1.0, vec![], true, Some(recheck));
+        assert_eq!((resolved.0, resolved.1), (None, None), "disappearing Recheck consumes stale A without launching");
+        assert_eq!(resolved.2, None);
+        assert_eq!(resolved.6, Some(play));
+
+        // 2. Install & Update CTAs with NoAction + Unknown expose RetryAvailability; Running/Cancel do not.
+        let mut single_state = client::State::default();
+        w16_owned_detail_login(&mut single_state, app, 42);
+        let mut single_cat = single_state.family.as_ref().unwrap().as_ref().unwrap().clone();
+        single_cat.family.as_mut().unwrap().shared[0].owners = vec![8];
+        single_state.apply(&Event::Family { steam_id: 7, result: Ok(single_cat) });
+        for cta in [PrimaryCtaKind::Install, PrimaryCtaKind::Update] {
+            let mut m = model.clone();
+            m.primary_cta = cta.clone();
+            let warm = run_frame(&single_state, &m, screen, view, view.top(), 1.0, vec![], false, Some(play));
+            assert_eq!(warm.2, Some(FamilyRemedy::RetryAvailability));
+            assert!(warm.7, "Install/Update RetryAvailability must mark painted");
+            assert!(!warm.8, "Install/Update RetryAvailability must not admit launch/transfer");
+            let fired = run_frame(&single_state, &m, screen, view, view.top(), 1.0, vec![], true, Some(play));
+            assert_eq!(fired.0, None);
+            assert_eq!(fired.1, Some(DetailAuxiliary::RetryFamilyAvailability));
+        }
+        for non_launch in [
+            PrimaryCtaKind::Running { can_resume: false },
+            PrimaryCtaKind::Launching { label: "Launching".into(), cancelable: true },
+            PrimaryCtaKind::Exiting { label: "Stopping".into() },
+            PrimaryCtaKind::Queued,
+        ] {
+            let mut m = model.clone();
+            m.primary_cta = non_launch;
+            let keep = run_frame(&single_state, &m, screen, view, view.top(), 1.0, vec![], false, Some(play));
+            assert_eq!(keep.2, None, "non-Play/Install/Update CTA must not be confiscated");
+            assert!(keep.3.is_none());
+        }
     }
 
 

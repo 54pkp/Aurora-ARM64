@@ -13,6 +13,138 @@ type Key = (SteamId, AppId);
 // across page exits, changes of installation and reconstruction of ManageState.
 static NEXT: AtomicU64 = AtomicU64::new(1 << 63);
 const FAMILY_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+const FAMILY_RECHECK_TIMEOUT: Duration = Duration::from_secs(15);
+
+enum RecheckPhase {
+    Waiting {
+        _lease: Option<family::FamilyRecheckLease>,
+        receipt: tokio::sync::oneshot::Receiver<family::FamilyRecheckResult>,
+    },
+    Requested,
+    Observed,
+    Failed,
+}
+
+struct RecheckState {
+    offer: family::FamilyRecheckOffer,
+    since: Instant,
+    phase: RecheckPhase,
+}
+
+impl RecheckState {
+    fn start(
+        offer: family::FamilyRecheckOffer,
+        receipt: Option<(
+            family::FamilyRecheckLease,
+            tokio::sync::oneshot::Receiver<family::FamilyRecheckResult>,
+        )>,
+        now: Instant,
+    ) -> Self {
+        let phase = match receipt {
+            Some((lease, receipt)) => RecheckPhase::Waiting { _lease: Some(lease), receipt },
+            None => RecheckPhase::Failed,
+        };
+        Self { offer, since: now, phase }
+    }
+
+    #[cfg(test)]
+    fn start_waiting_for_test(
+        offer: family::FamilyRecheckOffer,
+        receipt: tokio::sync::oneshot::Receiver<family::FamilyRecheckResult>,
+        now: Instant,
+    ) -> Self {
+        Self { offer, since: now, phase: RecheckPhase::Waiting { _lease: None, receipt } }
+    }
+
+    fn pending(&self) -> bool {
+        matches!(self.phase, RecheckPhase::Waiting { .. } | RecheckPhase::Requested)
+    }
+
+    fn feedback(&self) -> &'static str {
+        match self.phase {
+            RecheckPhase::Waiting { .. } => t!("Checking family copy availability…"),
+            RecheckPhase::Requested => t!("Family copy check requested; awaiting live report"),
+            RecheckPhase::Observed => t!("Live family copy report received (not tied to this request)"),
+            RecheckPhase::Failed => t!("Family copy check could not be confirmed"),
+        }
+    }
+
+    fn next_poll_delay(&self, now: Instant) -> Duration {
+        Duration::from_millis(200)
+            .min(FAMILY_RECHECK_TIMEOUT.saturating_sub(now.saturating_duration_since(self.since)))
+    }
+
+    fn poll_at(&mut self, state: &State, now: Instant) {
+        use family::FamilyRecheckResult;
+        let elapsed = now.saturating_duration_since(self.since);
+        if let RecheckPhase::Waiting { receipt, .. } = &mut self.phase {
+            let next = match receipt.try_recv() {
+                Ok(FamilyRecheckResult::Requested) => Some(RecheckPhase::Requested),
+                Ok(FamilyRecheckResult::Failed)
+                | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => Some(RecheckPhase::Failed),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    if elapsed >= FAMILY_RECHECK_TIMEOUT =>
+                {
+                    Some(RecheckPhase::Failed)
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+            };
+            if let Some(next) = next {
+                self.phase = next;
+            }
+        }
+        if matches!(self.phase, RecheckPhase::Requested) {
+            // RPC acknowledgement is not a running-app report; stop waiting at
+            // the original bounded deadline and never auto-retry.
+            if self.offer.observed_again(state) {
+                self.phase = RecheckPhase::Observed;
+            } else if elapsed >= FAMILY_RECHECK_TIMEOUT {
+                self.phase = RecheckPhase::Failed;
+            }
+        }
+    }
+}
+
+fn recheck_offer(state: &State, app: AppId) -> Option<family::FamilyRecheckOffer> {
+    family::FamilyRecheckOffer::current_availability(state, app)
+        .or_else(|| family::FamilyRecheckOffer::current(state, app))
+}
+
+fn poll_recheck_slot(
+    slot: &mut Option<RecheckState>,
+    state: &State,
+    live_offer: Option<&family::FamilyRecheckOffer>,
+    now: Instant,
+) -> bool {
+    let Some(check) = slot.as_mut() else {
+        return false;
+    };
+    if live_offer != Some(&check.offer) || !check.offer.matches(state) {
+        *slot = None;
+        return true;
+    }
+    let was_pending = check.pending();
+    check.poll_at(state, now);
+    was_pending != check.pending()
+}
+
+fn missing_data_notice(state: &State, owner: SteamId) -> Option<&'static str> {
+    if !state.online() {
+        return Some(t!("Family sharing cannot be checked offline."));
+    }
+    if identity::viewer(state) != Some(owner) {
+        return None;
+    }
+    match &state.family {
+        Some(Err(_)) => Some(t!("Unable to load family copies. Try again.")),
+        Some(Ok(status))
+            if status.family.as_ref().is_some_and(|group| !group.shared_available) =>
+        {
+            Some(t!("Could not load the family library."))
+        }
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Target {
@@ -334,6 +466,10 @@ fn refresh_row_id(key: Key) -> Id {
     Id::unique(("family-refresh", key))
 }
 
+fn recheck_row_id(key: Key) -> Id {
+    Id::unique(("family-recheck", key))
+}
+
 // Status text has no action ID, even if the catalogue retains that owner or
 // a separate DLC paging button is available.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -504,6 +640,7 @@ pub(super) struct Panel {
     // Pending writes can outlive their page. Only a full family snapshot
     // resolves ambiguous failures, including those received while away.
     unverified: std::collections::BTreeSet<Key>,
+    recheck: Option<RecheckState>,
     notice: Option<&'static str>,
 }
 
@@ -530,6 +667,57 @@ impl Panel {
                 .contains(&key)
                 .then(|| t!("Could not verify the change. Refresh family copies to check your preference."))
         })
+    }
+
+    fn effective_notice(&self, state: &State, key: Key, demo: bool, exiting: bool) -> Option<&'static str> {
+        if !demo && !exiting && identity::viewer(state) == Some(key.0) && !state.online() {
+            return Some(t!("Family sharing cannot be checked offline."));
+        }
+        if self.pending.is_some()
+            || self.loading
+            || self.accepted.as_ref().is_some_and(|(target, _, _)| target.key == key)
+        {
+            return None;
+        }
+        self.notice_for(key).or_else(|| {
+            (!demo && !exiting && identity::viewer(state) == Some(key.0))
+                .then(|| missing_data_notice(state, key.0))
+                .flatten()
+        })
+    }
+
+    fn live_recheck_offer(&self, state: &State, key: Key, enabled: bool) -> Option<family::FamilyRecheckOffer> {
+        if !enabled
+            || !self.fresh(key)
+            || self.review.is_some()
+            || self.loading
+            || self.pending.is_some()
+            || !family::verified_family(state).is_some_and(|(_, group)| self.fresh_family == Some(group.id))
+        {
+            return None;
+        }
+        recheck_offer(state, key.1)
+    }
+
+    fn poll_recheck_at(
+        &mut self,
+        state: &State,
+        live_offer: Option<&family::FamilyRecheckOffer>,
+        now: Instant,
+    ) -> bool {
+        poll_recheck_slot(&mut self.recheck, state, live_offer, now)
+    }
+
+    fn start_recheck(
+        &mut self,
+        offer: family::FamilyRecheckOffer,
+        receipt: Option<(
+            family::FamilyRecheckLease,
+            tokio::sync::oneshot::Receiver<family::FamilyRecheckResult>,
+        )>,
+        now: Instant,
+    ) {
+        self.recheck = Some(RecheckState::start(offer, receipt, now));
     }
 
     pub(super) fn summary(&self, state: &State, app: AppId) -> String {
@@ -668,6 +856,7 @@ impl Panel {
         {
             let difference = self.catalog.as_ref().and_then(|book| book.difference(lender));
             self.review = Some(Review { lender, difference, difference_page: 0, frame, seen: frame, wake, buttons: None });
+            self.recheck = None;
             self.notice = None;
         }
     }
@@ -731,6 +920,7 @@ impl Panel {
         self.dlc_pages.clear();
         self.return_focus = None;
         self.review = None;
+        self.recheck = None;
         self.notice = None;
     }
 }
@@ -756,6 +946,18 @@ impl ManageState {
                 self.family_details = None;
                 *panel = Panel::default();
             }
+            Event::LaunchEpoch { owner, .. } if me == 0 || *owner == me => {
+                // Rotating the session epoch invalidates the family index,
+                // running reports, in-flight requests, and any open sheet.
+                panel.retire_pending();
+                self.family_block_sheet = None;
+                self.family_details = None;
+                *panel = Panel {
+                    superseded: std::mem::take(&mut panel.superseded),
+                    retired_input: true,
+                    ..Default::default()
+                };
+            }
             Event::InventoryAccess { owner, key } if me != 0 && *owner == me => {
                 let next = std::sync::Arc::downgrade(key);
                 if panel.connection.as_ref().is_some_and(|prior| !prior.ptr_eq(&next)) {
@@ -775,11 +977,21 @@ impl ManageState {
             }
             Event::FamilyAction(Ok(action)) if me != 0 && !matches!(action, model::FamilyActionDone::InviteResent) => {
                 // The client schedules a reload after a successful family mutation.
-                // Do not confirm a selection from the pre-mutation list.
+                // Do not confirm a selection from the pre-mutation list or keep
+                // a pre-mutation occupancy sheet open.
+                self.family_block_sheet = None;
+                if matches!(action, model::FamilyActionDone::Left | model::FamilyActionDone::Deleted) {
+                    self.family_details = None;
+                }
                 panel.begin_reload();
             }
             Event::Family { steam_id, result } if me != 0 && me == *steam_id => {
                 let reviewing = panel.review.is_some();
+                let shared_missing = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|status| status.family.as_ref())
+                    .is_some_and(|group| !group.shared_available);
                 // An authoritative replacement always retires the review.
                 // Restore only its exact still-present owner in the same
                 // catalogue domain; this is a focus hint, never a new review.
@@ -791,6 +1003,7 @@ impl ManageState {
                     let status = result.as_ref().ok()?;
                     let group = status.family.as_ref()?;
                     (details == Some(book.key)
+                        && group.shared_available
                         && family::status_matches_viewer(me,status)
                         && group.id == book.family && Catalog::roster(group) == book.roster
                         && group.copies(book.key.1,book.key.0).contains(&focus.owner))
@@ -805,11 +1018,15 @@ impl ManageState {
                 panel.accepted = None;
                 panel.waiting_since = None;
                 panel.unverified.clear();
-                panel.fresh_for = result.is_ok().then_some(me);
-                panel.fresh_family = result.as_ref().ok().and_then(|status| status.family.as_ref())
-                    .map(|family| family.id).filter(|id| *id != 0);
+                panel.fresh_for = (result.is_ok() && !shared_missing).then_some(me);
+                panel.fresh_family = (!shared_missing)
+                    .then(|| result.as_ref().ok().and_then(|status| status.family.as_ref())
+                        .map(|family| family.id).filter(|id| *id != 0))
+                    .flatten();
                 if result.is_err() {
                     panel.notice = Some(t!("Unable to load family copies. Try again."));
+                } else if shared_missing {
+                    panel.notice = Some(t!("Could not load the family library."));
                 } else if reviewing {
                     panel.notice = Some(t!("Family details changed. Review the copies again."));
                 }
@@ -893,6 +1110,7 @@ impl BigPicture {
             self.focus.current = Some(Id::unique(("family-source", key)));
         } else if self.focus.current == Some(Id::unique(("family-source", key)))
             || self.focus.current == Some(refresh_row_id(key))
+            || self.focus.current == Some(recheck_row_id(key))
             || self.manage.family_copy.catalog.as_ref().is_some_and(|book| {
                 book.key == key && book.copies.iter().any(|c| {
                     self.focus.current == Some(owner_row_id(key, c.owner))
@@ -1202,7 +1420,7 @@ impl BlockWitness {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BlockAction { Close, Review }
+enum BlockAction { Close, Review, Recheck }
 
 #[derive(Clone, Copy)]
 struct BlockButtons {
@@ -1225,7 +1443,10 @@ impl BlockButtons {
     fn gesture(self, pointer: &OwnerPointer, action: BlockAction, down_on_row: bool) -> (bool, bool) {
         let rect = match action {
             BlockAction::Close => self.close,
-            BlockAction::Review => match self.review { Some(rect) => rect, None => return (false, false) },
+            BlockAction::Review | BlockAction::Recheck => match self.review {
+                Some(rect) => rect,
+                None => return (false, false),
+            },
         };
         let bound = match pointer.down {
             Some(pos) => self.held.is_none() && rect.contains(pos),
@@ -1243,31 +1464,78 @@ pub(super) struct BlockSheet {
     opened: u64,
     witness: Option<BlockWitness>,
     awaiting_report: bool,
+    recheck: Option<RecheckState>,
     closing: bool,
     open_chooser: bool,
     origin_scroll: Scroller,
     offset: f32,
     last_buttons: Option<BlockButtons>,
+    last_secondary: Option<BlockAction>,
 }
 
 impl BlockSheet {
     fn open(state: &State, key: Key, visit: u64, frame: u64) -> Option<Self> {
         let (witness, _) = BlockWitness::read(state, key)?;
-        Some(Self { key, visit, opened: frame, witness: Some(witness), awaiting_report: false, closing: false,
-            open_chooser: false, origin_scroll: Scroller::default(), offset: 0.0, last_buttons: None })
+        Some(Self {
+            key, visit, opened: frame, witness: Some(witness), awaiting_report: false,
+            recheck: None, closing: false, open_chooser: false,
+            origin_scroll: Scroller::default(), offset: 0.0,
+            last_buttons: None, last_secondary: None,
+        })
+    }
+
+    fn recheck_offer(&self, state: &State) -> Option<family::FamilyRecheckOffer> {
+        self.witness.as_ref()?;
+        recheck_offer(state, self.key.1)
+    }
+
+    fn secondary_action(&self, state: &State, can_review: bool) -> Option<BlockAction> {
+        if can_review {
+            Some(BlockAction::Review)
+        } else if self.recheck_offer(state).is_some()
+            && !self.recheck.as_ref().is_some_and(RecheckState::pending)
+        {
+            Some(BlockAction::Recheck)
+        } else {
+            None
+        }
+    }
+
+    fn start_recheck(
+        &mut self,
+        offer: family::FamilyRecheckOffer,
+        receipt: Option<(
+            family::FamilyRecheckLease,
+            tokio::sync::oneshot::Receiver<family::FamilyRecheckResult>,
+        )>,
+        now: Instant,
+    ) {
+        self.recheck = Some(RecheckState::start(offer, receipt, now));
+        self.last_buttons = None;
+        self.last_secondary = None;
     }
 
     fn presentation(&self, state: &State) -> (&'static str, Vec<String>, bool) {
-        if self.awaiting_report && self.witness.is_some() {
-            return (t!("Copy availability unknown"), vec![wait_for_copy_note().to_owned()], false);
+        let (title, mut lines, can_review) = if self.awaiting_report && self.witness.is_some() {
+            (t!("Copy availability unknown"), vec![wait_for_copy_note().to_owned()], false)
+        } else if let Some(w) = self.witness.as_ref() {
+            w.presentation(state, self.key)
+        } else {
+            let detail = missing_data_notice(state, self.key.0)
+                .unwrap_or_else(|| t!("Family details changed. Review the copies again."));
+            (t!("Copy availability unknown"), vec![detail.to_owned()], false)
+        };
+        if let Some(check) = self.recheck.as_ref() {
+            lines.push(check.feedback().to_owned());
         }
-        self.witness.as_ref().map_or_else(
-            || (t!("Copy availability unknown"), vec![t!("Family details changed. Review the copies again.").to_owned()], false),
-            |w| w.presentation(state, self.key),
-        )
+        (title, lines, can_review)
     }
 
     fn observe(&mut self, state: &State) -> Option<Instant> {
+        self.observe_at(state, Instant::now())
+    }
+
+    fn observe_at(&mut self, state: &State, now: Instant) -> Option<Instant> {
         let presented = self.witness.as_ref()?;
         match BlockWitness::current(state, self.key) {
             Some((current, deadline))
@@ -1279,16 +1547,28 @@ impl BlockSheet {
                     // unknown report to trigger an action on restored evidence.
                     self.witness = Some(current);
                     self.last_buttons = None;
+                    self.last_secondary = None;
                     self.offset = 0.0;
                 }
                 self.awaiting_report = false;
+                let live = recheck_offer(state, self.key.1);
+                if poll_recheck_slot(&mut self.recheck, state, live.as_ref(), now) {
+                    self.last_buttons = None;
+                    self.last_secondary = None;
+                }
                 return Some(deadline);
             }
             None if presented.same_copy_context(state, self.key) => {
                 if !self.awaiting_report {
                     self.awaiting_report = true;
                     self.last_buttons = None;
+                    self.last_secondary = None;
                     self.offset = 0.0;
+                }
+                let live = recheck_offer(state, self.key.1);
+                if poll_recheck_slot(&mut self.recheck, state, live.as_ref(), now) {
+                    self.last_buttons = None;
+                    self.last_secondary = None;
                 }
                 return None;
             }
@@ -1297,7 +1577,9 @@ impl BlockSheet {
         // A later account/rejoin/roster replacement cannot revive this sheet.
         self.witness = None;
         self.awaiting_report = false;
+        self.recheck = None;
         self.last_buttons = None;
+        self.last_secondary = None;
         self.offset = 0.0;
         None
     }
@@ -1388,7 +1670,7 @@ fn block_button_height(ui: &Ui, icon: &str, label: &str, width: f32, s: f32) -> 
     let pad_x = (BUTTON_PAD_X_CSS * s).min(width * 0.25);
     let galley = block_button_galley(ui, icon, label, (width - 2.0 * pad_x).max(1.0), s, usize::MAX);
     let base = if galley.rows.len() > 1 { 52.0 } else { 48.0 } * s;
-    base.max(galley.size().y + 2.0 * BUTTON_PAD_Y_CSS * s)
+    base.max((galley.size().y + 2.0 * BUTTON_PAD_Y_CSS * s).ceil())
 }
 
 fn block_button_visible(ui: &Ui, rect: Rect, clip: Rect, icon: &str, label: &str, s: f32) -> bool {
@@ -1452,37 +1734,55 @@ pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
     }
     if f.app.demo || f.app.exiting {
         sheet.witness = None;
+        sheet.recheck = None;
         sheet.last_buttons = None;
+        sheet.last_secondary = None;
     }
-    let deadline = sheet.observe(&f.app.state);
+    let now = Instant::now();
+    let deadline = sheet.observe_at(&f.app.state, now);
+    if let Some(check) = sheet.recheck.as_ref().filter(|check| check.pending()) {
+        ui.ctx().request_repaint_after(check.next_poll_delay(now));
+    }
     let (title, details, review) = sheet.presentation(&f.app.state);
     identity::request_family_display_at(ui.ctx(), deadline);
     let view = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
     if view.is_finite() && view.is_positive() {
         let s = f.s;
-        let (_, measure, _, _) = block_sheet_layout_measured(view, s, 1.0, review, [48.0*s; 2]);
-        let desired = [block_button_height(ui, icons::X, t!("Close"), measure.width(), s),
-            block_button_height(ui, icons::STACK, t!("View copies"), measure.width(), s)];
+        let id = Id::unique(("family-block-close", sheet.key, sheet.visit, sheet.opened));
+        let secondary_action = sheet.secondary_action(&f.app.state, review);
+        let secondary_spec = secondary_action.map(|action| match action {
+            BlockAction::Review => (id.with("review"), icons::STACK, t!("View copies")),
+            BlockAction::Recheck => (id.with("recheck"), icons::REFRESH, t!("Check family copy availability")),
+            BlockAction::Close => unreachable!(),
+        });
+        let (_, measure, _, _) = block_sheet_layout_measured(view, s, 1.0, secondary_spec.is_some(), [48.0 * s; 2]);
+        let second_h = secondary_spec.map_or(48.0 * s, |(_, icon, label)| {
+            block_button_height(ui, icon, label, measure.width(), s)
+        });
+        let desired = [block_button_height(ui, icons::X, t!("Close"), measure.width(), s), second_h];
         let rows = block_body_rows(ui, title, &details, measure.width(), s);
         let gap = 8.0 * s;
         let text_h = rows.iter().map(|(g, _)| g.size().y).sum::<f32>()
             + gap * rows.len().saturating_sub(1) as f32;
-        let (card, body, close, review_rect) = block_sheet_layout_measured(view, s, text_h, review, desired);
+        let (card, body, close, secondary_rect) =
+            block_sheet_layout_measured(view, s, text_h, secondary_spec.is_some(), desired);
         let button_clip = card.intersect(view);
         let close_visible = block_button_visible(ui, close, button_clip, icons::X, t!("Close"), s);
-        let review_rect = review_rect.filter(|r|
-            block_button_visible(ui, *r, button_clip, icons::STACK, t!("View copies"), s));
-        let id = Id::unique(("family-block-close", sheet.key, sheet.visit, sheet.opened));
-        let review_id = id.with("review");
+        let secondary_rect = secondary_rect.filter(|r| {
+            secondary_spec.is_some_and(|(_, icon, label)| block_button_visible(ui, *r, button_clip, icon, label, s))
+        });
+        let active_secondary = secondary_rect.and(secondary_action);
         let ctx = ui.ctx().clone();
-        let wake = ctx.data(|d| d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
+        let input = ctx.data(|d| d.get_temp::<Input>(Id::NULL));
+        let wake = input.as_ref().map(Input::stamp);
         let current = ctx.current_pass_index() == 0 && !ctx.will_discard();
         let active = current && ui.is_enabled() && ui.is_visible() && handoff::focused(&ctx)
             && !f.app.demo && !f.app.exiting && bp.menu.is_none() && bp.quick_access.is_none()
             && !bp.launch_dialog && !bp.pin_modal_open() && close_visible;
-        let mut next = BlockButtons { frame: ctx.cumulative_frame_nr(), scale_bits: s.to_bits(), close, review: review_rect,
-            viewport: ctx.viewport_id(), wake, held: None };
-        let prior = sheet.last_buttons.filter(|prior| active && prior.follows(next));
+        let mut next = BlockButtons { frame: ctx.cumulative_frame_nr(), scale_bits: s.to_bits(), close,
+            review: secondary_rect, viewport: ctx.viewport_id(), wake, held: None };
+        let prior = sheet.last_buttons.filter(|prior| active
+            && sheet.last_secondary == active_secondary && prior.follows(next));
         if prior.is_none() {
             bp.focus.take_press();
             bp.focus.current = Some(id);
@@ -1495,10 +1795,14 @@ pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
         let pointer = ui.input(|i| OwnerPointer::from_events(&i.events, prior.is_some_and(|p| p.held.is_some())));
         let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(card));
         if !active || scrolling { buttons.disable(); }
+        let mut started_recheck = false;
+        let second_button = active_secondary.zip(secondary_rect).zip(secondary_spec).map(|((action, rect), (button_id, icon, label))| {
+            (action, button_id, Some(rect), icon, label, zoo::ZooButtonState::MutedSecondary)
+        });
         for (action, button_id, rect, icon, label, idle) in [
-            (BlockAction::Close, id, close_visible.then_some(close), icons::X, t!("Close"), zoo::ZooButtonState::Idle),
-            (BlockAction::Review, review_id, review_rect, icons::STACK, t!("View copies"), zoo::ZooButtonState::MutedSecondary),
-        ] {
+            Some((BlockAction::Close, id, close_visible.then_some(close), icons::X, t!("Close"), zoo::ZooButtonState::Idle)),
+            second_button,
+        ].into_iter().flatten() {
             let Some(rect) = rect else { continue };
             let already_focused = bp.focus.current == Some(button_id);
             let hit = zoo::zoo_focus_button(&buttons, &mut bp.focus, button_id, rect, card,
@@ -1510,6 +1814,24 @@ pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
                 let clicked = hit.response.as_ref().is_some_and(egui::Response::clicked);
                 let deliberate = if clicked { released } else { already_focused && !bp.focus.moved };
                 if hit.activated && deliberate {
+                    if action == BlockAction::Recheck {
+                        if let Some(offer) = sheet.recheck_offer(&f.app.state) {
+                            let attempt = match (input.as_ref(), wake) {
+                                (Some(input), Some(stamp)) => input.if_current(stamp, || {
+                                    f.app.client.try_recheck_family_copies(offer.clone())
+                                }),
+                                (None, None) => Some(f.app.client.try_recheck_family_copies(offer.clone())),
+                                _ => None,
+                            };
+                            if let Some(receipt) = attempt {
+                                sheet.start_recheck(offer, receipt, now);
+                                started_recheck = true;
+                            }
+                        }
+                        bp.focus.pause_frame();
+                        ctx.request_repaint();
+                        break;
+                    }
                     sheet.closing = true;
                     sheet.open_chooser = action == BlockAction::Review;
                     bp.focus.pause_frame();
@@ -1520,10 +1842,13 @@ pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
         }
         if current {
             if active && prior.is_none() { ctx.request_repaint(); }
-            sheet.last_buttons = (active && !scrolling).then_some(next);
+            let keep = active && !scrolling && !started_recheck;
+            sheet.last_buttons = keep.then_some(next);
+            sheet.last_secondary = keep.then_some(active_secondary).flatten();
         }
     } else {
         sheet.last_buttons = None;
+        sheet.last_secondary = None;
     }
     bp.manage.family_block_sheet = Some(sheet);
     true
@@ -1617,10 +1942,18 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     if let Some(start) = panel.waiting_since {
         ui.ctx().request_repaint_after(FAMILY_REPLY_TIMEOUT.saturating_sub(now.saturating_duration_since(start)));
     }
+    let live_offer = panel.live_recheck_offer(&f.app.state, key, enabled);
+    if panel.poll_recheck_at(&f.app.state, live_offer.as_ref(), now) {
+        review_retired = true;
+        ui.ctx().request_repaint();
+    }
+    if let Some(check) = panel.recheck.as_ref().filter(|check| check.pending()) {
+        ui.ctx().request_repaint_after(check.next_poll_delay(now));
+    }
     // Refresh hides its row. A changed snapshot can also remove Confirm.
     // Focus::end honors this fallback only when the focused row disappeared;
     // otherwise the next A press could toggle the game's favorite flag.
-    let notice = panel.notice_for(key);
+    let notice = panel.effective_notice(&f.app.state, key, f.app.demo, f.app.exiting);
     if enabled {
         bp.preferred = Some(Id::unique(("family-source", key)));
     }
@@ -1655,8 +1988,43 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     let return_to_refresh = review_disappeared || prior.as_ref()
         .is_some_and(|paint| paint.focused_owner(key, bp.focus.current));
     if !bp.manage.family_copy.fresh(key) {
-        if return_to_refresh { redirect_chooser_focus(bp, refresh_row_id(key)); }
+        if return_to_refresh || bp.focus.current == Some(recheck_row_id(key)) {
+            redirect_chooser_focus(bp, refresh_row_id(key));
+        }
         return;
+    }
+    if bp.manage.family_copy.review.is_none() {
+        let recheck_pending = bp.manage.family_copy.recheck.as_ref().is_some_and(RecheckState::pending);
+        if let Some(feedback) = bp.manage.family_copy.recheck.as_ref().map(RecheckState::feedback) {
+            note(ui, f, y, left, width, feedback);
+        }
+        if let Some(offer) = live_offer.as_ref().filter(|_| !recheck_pending) {
+            let recheck = family_action_row(
+                bp, ui, f, y, left, width, recheck_row_id(key),
+                icons::REFRESH, t!("Check family copy availability"), "", t!("Retry"), false,
+            ).activated;
+            if recheck && !bp.focus.moved && !review_retired {
+                if let Some(current) = recheck_offer(&f.app.state, key.1).filter(|cur| cur == offer) {
+                    let attempt = match (input.as_ref(), wake) {
+                        (Some(input), Some(stamp)) => input.if_current(stamp, || {
+                            f.app.client.try_recheck_family_copies(current.clone())
+                        }),
+                        (None, None) => Some(f.app.client.try_recheck_family_copies(current.clone())),
+                        _ => None,
+                    };
+                    if let Some(receipt) = attempt {
+                        bp.manage.family_copy.start_recheck(current, receipt, now);
+                        redirect_chooser_focus(bp, refresh_row_id(key));
+                    }
+                }
+                review_retired = true;
+                bp.focus.take_press();
+                bp.focus.moved = true;
+                ui.ctx().request_repaint();
+            }
+        } else if bp.focus.current == Some(recheck_row_id(key)) {
+            redirect_chooser_focus(bp, refresh_row_id(key));
+        }
     }
     let panel = &mut bp.manage.family_copy;
     if panel.catalog.is_none() {
@@ -4265,5 +4633,312 @@ mod tests {
         assert!(Catalog::read(&state, app_a).is_none());
         let offline_summary = bp.manage.family_copy.summary(&state, app_a.1);
         assert!(!offline_summary.contains("HolderTen") && !offline_summary.contains("HolderEleven"));
+    }
+
+    #[test]
+    fn w53_m29p_recheck_after_switch_launch_epoch_and_missing_data_states() {
+        use crate::builtin::library::family_launch_block;
+        let key = (7, 91);
+        let (mut state, mut family) = w47_copy_fixture(&[8, 9]);
+        family.members.push(model::FamilyMember {
+            steam_id: 10, role: model::FamilyRole::Adult, ..Default::default()
+        });
+        family.members.push(model::FamilyMember {
+            steam_id: 11, role: model::FamilyRole::Adult, ..Default::default()
+        });
+        family.preferred = vec![(key.1, 8)];
+        let epoch_ev = Event::LaunchEpoch { owner: key.0, epoch: 19 };
+        state.apply(&epoch_ev);
+        let connection = std::sync::Arc::new(());
+        let access_ev = Event::InventoryAccess { owner: key.0, key: connection };
+        state.apply(&access_ev);
+
+        let mut bp = BigPicture::default();
+        bp.stack.push(Page::GameManage(key.1));
+        bp.manage.family_event(&epoch_ev, key.0);
+        bp.manage.family_event(&access_ev, key.0);
+        let deliver_family = |state: &mut State, manage: &mut ManageState, group: &Family| {
+            let ev = Event::Family {
+                steam_id: key.0,
+                result: Ok(model::FamilyStatus {
+                    family: Some(group.clone()), role: model::FamilyRole::Adult, ..Default::default()
+                }),
+            };
+            state.apply(&ev);
+            manage.family_event(&ev, key.0);
+        };
+        deliver_family(&mut state, &mut bp.manage, &family);
+        bp.manage.family_details = Some(key);
+
+        let hold_8 = model::FamilyPlayingMember { member: 10, owner: 8 };
+        let hold_9 = model::FamilyPlayingMember { member: 11, owner: 9 };
+        w47_copy_running(&mut state, key.1, vec![hold_8]);
+
+        // 1. After SetPreferredLender succeeds, state wipes the app's running report;
+        //    the panel must offer a scoped read-only Recheck availability action with a 15s bound.
+        let before = Catalog::read(&state, key).unwrap();
+        bp.manage.family_copy.catalog = Some(before.clone());
+        bp.manage.family_copy.select(9, 10, None);
+        let (req_id, _) = bp.manage.family_copy.confirm(Some(&before), 11, None).unwrap();
+        let switched = Event::PreferredCopyChanged {
+            request_id: req_id, steam_id: key.0, family_id: family.id, app_id: key.1, lender: 9, result: Ok(()),
+        };
+        state.apply(&switched);
+        bp.manage.family_event(&switched, key.0);
+        assert!(family::copy_occupancy(&state, key.1).is_none());
+        let after_switch = Catalog::read(&state, key).unwrap();
+        assert_eq!(after_switch.preferred, Some(9));
+        assert!(after_switch.waiting_for_exact_copy_use());
+        bp.manage.family_copy.verify_accepted(key, Some(&after_switch));
+        assert!(bp.manage.family_copy.fresh(key));
+        assert_eq!(bp.manage.family_copy.notice, Some(t!("Preferred copy updated.")));
+
+        let now = Instant::now();
+        let switch_offer = bp.manage.family_copy.live_recheck_offer(&state, key, true)
+            .expect("scoped read-only Availability offer after preferred copy switch");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        bp.manage.family_copy.recheck = Some(RecheckState::start_waiting_for_test(switch_offer.clone(), rx, now));
+        assert!(bp.manage.family_copy.recheck.as_ref().unwrap().pending());
+        assert_eq!(bp.manage.family_copy.recheck.as_ref().unwrap().feedback(), t!("Checking family copy availability…"));
+
+        // RPC Requested acknowledgement does NOT fabricate occupancy or grant launch.
+        assert!(tx.send(family::FamilyRecheckResult::Requested).is_ok());
+        assert!(!bp.manage.family_copy.poll_recheck_at(&state, Some(&switch_offer), now + Duration::from_secs(1)));
+        assert!(bp.manage.family_copy.recheck.as_ref().unwrap().pending());
+        assert_eq!(
+            bp.manage.family_copy.recheck.as_ref().unwrap().feedback(),
+            t!("Family copy check requested; awaiting live report"),
+        );
+        assert!(family::copy_occupancy(&state, key.1).is_none());
+        assert!(family_launch_block(&state, key.1).is_none());
+        assert!(!bp.manage.family_copy.poll_recheck_at(
+            &state, Some(&switch_offer), now + FAMILY_RECHECK_TIMEOUT - Duration::from_millis(1),
+        ));
+        assert!(bp.manage.family_copy.recheck.as_ref().unwrap().pending());
+
+        // Reaching the 15s timeout fails cleanly without auto-retry and fences input on return.
+        assert!(bp.manage.family_copy.poll_recheck_at(&state, Some(&switch_offer), now + FAMILY_RECHECK_TIMEOUT));
+        assert!(!bp.manage.family_copy.recheck.as_ref().unwrap().pending());
+        assert_eq!(
+            bp.manage.family_copy.recheck.as_ref().unwrap().feedback(),
+            t!("Family copy check could not be confirmed"),
+        );
+        assert!(!bp.manage.family_copy.poll_recheck_at(
+            &state, Some(&switch_offer), now + FAMILY_RECHECK_TIMEOUT + Duration::from_secs(5),
+        ));
+
+        // Failed enqueue (None receipt) fails closed; live report retires the offer & recheck state.
+        bp.manage.family_copy.start_recheck(switch_offer.clone(), None, now);
+        assert!(!bp.manage.family_copy.recheck.as_ref().unwrap().pending());
+        assert_eq!(bp.manage.family_copy.recheck.as_ref().unwrap().feedback(), t!("Family copy check could not be confirmed"));
+        let (_tx2, rx2) = tokio::sync::oneshot::channel();
+        bp.manage.family_copy.recheck = Some(RecheckState::start_waiting_for_test(switch_offer, rx2, now));
+        w47_copy_running(&mut state, key.1, vec![hold_8]);
+        let after_live = bp.manage.family_copy.live_recheck_offer(&state, key, true);
+        assert!(after_live.is_none());
+        assert!(bp.manage.family_copy.poll_recheck_at(&state, after_live.as_ref(), now + Duration::from_secs(2)));
+        assert!(bp.manage.family_copy.recheck.is_none());
+
+        // 2. Roster change and fresh anonymous owner==0 multi-copy session both admit manual recheck,
+        //    and controller B on recheck_row_id dismisses the family panel cleanly.
+        family.preferred.clear();
+        family.members[2].joined += 1;
+        deliver_family(&mut state, &mut bp.manage, &family);
+        assert!(bp.manage.family_copy.live_recheck_offer(&state, key, true).is_some(), "roster change wipes running report");
+        w47_copy_running(&mut state, key.1, vec![model::FamilyPlayingMember { member: 8, owner: 0 }]);
+        let anon_book = Catalog::read(&state, key).unwrap();
+        assert!(anon_book.waiting_for_exact_copy_use() && chooser_actions(&anon_book).is_empty());
+        assert!(bp.manage.family_copy.live_recheck_offer(&state, key, true).is_some());
+        bp.focus.current = Some(recheck_row_id(key));
+        assert!(bp.cancel_family_review());
+        assert!(bp.manage.family_details.is_none() && bp.manage.family_copy.recheck.is_none());
+        assert_eq!(bp.focus.current, Some(Id::unique(("family-source", key))));
+
+        // 3. BlockSheet scoped Recheck across AllCopiesInUse, contradictory report, and localized layouts
+        family.preferred = vec![(key.1, 8)];
+        deliver_family(&mut state, &mut bp.manage, &family);
+        w47_copy_running(&mut state, key.1, vec![hold_8, hold_9]);
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        bp.set_family_copy_panel(&ctx, &state, key, true);
+        let sheet = bp.manage.family_block_sheet.as_mut().unwrap();
+        assert_eq!(sheet.secondary_action(&state, false), Some(BlockAction::Recheck));
+        let busy_offer = sheet.recheck_offer(&state).expect("BlockSheet exposes BorrowedBusy recheck");
+
+        let mut resident_ids = std::collections::BTreeSet::new();
+        for lang in [i18n::Lang::English, i18n::Lang::French, i18n::Lang::Spanish, i18n::Lang::Russian, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let (title, details, can_review) = sheet.presentation(&state);
+                assert!(!can_review);
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    for s in [1.0_f32, 1.42, 1.5] {
+                        let view = Rect::from_min_size(pos2(10.0, 10.0), vec2(760.0, 540.0));
+                        let (_, measure, _, _) = block_sheet_layout_measured(view, s, 1.0, true, [48.0 * s; 2]);
+                        let desired = [
+                            block_button_height(ui, icons::X, t!("Close"), measure.width(), s),
+                            block_button_height(ui, icons::REFRESH, t!("Check family copy availability"), measure.width(), s),
+                        ];
+                        let rows = block_body_rows(ui, title, &details, measure.width(), s);
+                        let gap = 8.0 * s;
+                        let text_h = rows.iter().map(|(g, _)| g.size().y).sum::<f32>()
+                            + gap * rows.len().saturating_sub(1) as f32;
+                        let (card, body, close, recheck_rect) =
+                            block_sheet_layout_measured(view, s, text_h, true, desired);
+                        let recheck_rect = recheck_rect.expect("room for Close and Recheck buttons");
+                        assert!(body.bottom() < close.top() && close.bottom() < recheck_rect.top());
+                        assert!(block_button_visible(ui, close, card, icons::X, t!("Close"), s));
+                        assert!(block_button_visible(
+                            ui, recheck_rect, card, icons::REFRESH, t!("Check family copy availability"), s,
+                        ));
+                    }
+                });
+                textures.with_frame(&mut out, |frame, output| {
+                    resident_ids.extend(output.textures_delta.set.keys().copied());
+                    for &id in &resident_ids {
+                        let image = frame.image(id).expect("resident family-sheet texture");
+                        assert!(image.size[0] > 0 && image.size[1] > 0
+                            && image.pixels.len() == image.size[0] * image.size[1]);
+                    }
+                    for id in &output.textures_delta.free {
+                        resident_ids.remove(id);
+                    }
+                });
+            });
+        }
+
+        let (btx, brx) = tokio::sync::oneshot::channel();
+        sheet.recheck = Some(RecheckState::start_waiting_for_test(busy_offer, brx, now));
+        assert_eq!(sheet.secondary_action(&state, false), None, "pending recheck hides duplicate button");
+        assert!(sheet.presentation(&state).1.iter().any(|l| l == t!("Checking family copy availability…")));
+        assert!(btx.send(family::FamilyRecheckResult::Requested).is_ok());
+        assert!(sheet.observe_at(&state, now + Duration::from_secs(1)).is_some());
+        assert!(sheet.presentation(&state).1.iter().any(|l| l == t!("Family copy check requested; awaiting live report")));
+        assert!(sheet.observe_at(&state, now + FAMILY_RECHECK_TIMEOUT).is_some());
+        assert!(sheet.presentation(&state).1.iter().any(|l| l == t!("Family copy check could not be confirmed")));
+        assert_eq!(sheet.secondary_action(&state, false), Some(BlockAction::Recheck));
+        assert!(sheet.last_buttons.is_none());
+
+        // Contradictory report keeps awaiting_report and still offers Availability Recheck.
+        w47_copy_running(&mut state, key.1, vec![hold_8, hold_8]);
+        assert!(sheet.observe_at(&state, now + Duration::from_secs(16)).is_none());
+        assert!(sheet.awaiting_report && sheet.witness.is_some());
+        assert_eq!(sheet.secondary_action(&state, false), Some(BlockAction::Recheck));
+        w47_copy_running(&mut state, key.1, vec![hold_8]);
+        assert!(sheet.observe_at(&state, now + Duration::from_secs(17)).is_some());
+        assert!(sheet.presentation(&state).2);
+        assert_eq!(sheet.secondary_action(&state, true), Some(BlockAction::Review));
+
+        // 4. LaunchEpoch rotates session: retires panel, block sheet, details, pending, accepted, recheck;
+        //    foreign owner LaunchEpoch is ignored; controller B does not swallow input after retirement.
+        w47_copy_running(&mut state, key.1, vec![hold_8, hold_9]);
+        bp.set_family_copy_panel(&ctx, &state, key, true);
+        let pending_target = Target { key, family: family.id, lender: 9 };
+        bp.manage.family_copy.pending = Some((4242, pending_target));
+        bp.manage.family_copy.accepted = Some((pending_target, before.clone(), now));
+        bp.manage.family_copy.catalog = Some(before.clone());
+        bp.manage.family_copy.review = Some(Review {
+            lender: 9, difference: None, difference_page: 0, frame: 5, seen: 5, wake: None, buttons: None,
+        });
+        bp.manage.family_event(&Event::LaunchEpoch { owner: 8, epoch: 99 }, key.0);
+        assert!(bp.manage.family_block_sheet.is_some() && bp.manage.family_details == Some(key));
+        let next_epoch = Event::LaunchEpoch { owner: key.0, epoch: 20 };
+        state.apply(&next_epoch);
+        bp.manage.family_event(&next_epoch, key.0);
+        assert!(bp.manage.family_block_sheet.is_none());
+        assert!(bp.manage.family_details.is_none());
+        assert!(bp.manage.family_copy.fresh_for.is_none() && bp.manage.family_copy.fresh_family.is_none());
+        assert!(bp.manage.family_copy.catalog.is_none() && bp.manage.family_copy.review.is_none());
+        assert!(bp.manage.family_copy.pending.is_none() && bp.manage.family_copy.accepted.is_none());
+        assert!(bp.manage.family_copy.recheck.is_none() && bp.manage.family_copy.retired_input);
+        assert_eq!(bp.manage.family_copy.superseded.get(&4242), Some(&pending_target));
+        assert!(!bp.cancel_family_review(), "B must not be swallowed after LaunchEpoch retires BlockSheet");
+
+        // 5. FamilyAction(Ok) clears family_block_sheet (except InviteResent) and clears family_details on Left|Deleted.
+        let fresh_access = Event::InventoryAccess { owner: key.0, key: std::sync::Arc::new(()) };
+        state.apply(&fresh_access);
+        bp.manage.family_event(&fresh_access, key.0);
+        deliver_family(&mut state, &mut bp.manage, &family);
+        w47_copy_running(&mut state, key.1, vec![hold_8, hold_9]);
+        bp.set_family_copy_panel(&ctx, &state, key, true);
+        bp.manage.family_event(&Event::FamilyAction(Ok(model::FamilyActionDone::InviteResent)), key.0);
+        assert!(bp.manage.family_block_sheet.is_some() && bp.manage.family_details == Some(key));
+        bp.manage.family_event(&Event::FamilyAction(Ok(model::FamilyActionDone::Removed)), key.0);
+        assert!(bp.manage.family_block_sheet.is_none());
+        assert_eq!(bp.manage.family_details, Some(key));
+        assert!(bp.manage.family_copy.loading);
+
+        for ended in [model::FamilyActionDone::Left, model::FamilyActionDone::Deleted] {
+            deliver_family(&mut state, &mut bp.manage, &family);
+            w47_copy_running(&mut state, key.1, vec![hold_8, hold_9]);
+            bp.set_family_copy_panel(&ctx, &state, key, true);
+            assert!(bp.manage.family_block_sheet.is_some() && bp.manage.family_details == Some(key));
+            bp.manage.family_event(&Event::FamilyAction(Ok(ended)), key.0);
+            assert!(bp.manage.family_block_sheet.is_none());
+            assert!(bp.manage.family_details.is_none());
+            assert!(!bp.cancel_family_review());
+        }
+
+        // 6. Distinguish offline vs load error vs shared_available==false vs family details changed
+        //    in both Panel::effective_notice (used by show()) and BlockSheet::presentation.
+        deliver_family(&mut state, &mut bp.manage, &family);
+        w47_copy_running(&mut state, key.1, vec![hold_8, hold_9]);
+        let mut sheet_shared_missing = BlockSheet::open(&state, key, 1, 1).unwrap();
+        let mut sheet_load_err = BlockSheet::open(&state, key, 1, 1).unwrap();
+        let mut sheet_offline = BlockSheet::open(&state, key, 1, 1).unwrap();
+        let mut sheet_changed = BlockSheet::open(&state, key, 1, 1).unwrap();
+
+        let mut no_shared_family = family.clone();
+        no_shared_family.shared_available = false;
+        no_shared_family.shared.clear();
+        let no_shared_ev = Event::Family {
+            steam_id: key.0,
+            result: Ok(model::FamilyStatus {
+                family: Some(no_shared_family), role: model::FamilyRole::Adult, ..Default::default()
+            }),
+        };
+        let mut st_no_shared = state.clone();
+        st_no_shared.apply(&no_shared_ev);
+        bp.manage.family_event(&no_shared_ev, key.0);
+        assert!(bp.manage.family_copy.fresh_for.is_none() && !bp.manage.family_copy.fresh(key));
+        let notice_no_shared = bp.manage.family_copy.effective_notice(&st_no_shared, key, false, false).unwrap();
+        assert_eq!(notice_no_shared, t!("Could not load the family library."));
+        assert!(bp.manage.family_copy.live_recheck_offer(&st_no_shared, key, true).is_none());
+        assert!(sheet_shared_missing.observe(&st_no_shared).is_none());
+        assert_eq!(sheet_shared_missing.presentation(&st_no_shared).1, vec![t!("Could not load the family library.").to_owned()]);
+        assert_eq!(sheet_shared_missing.secondary_action(&st_no_shared, false), None);
+
+        let err_ev = Event::Family { steam_id: key.0, result: Err("synthetic load error".into()) };
+        let mut st_err = state.clone();
+        st_err.apply(&err_ev);
+        bp.manage.family_event(&err_ev, key.0);
+        let notice_err = bp.manage.family_copy.effective_notice(&st_err, key, false, false).unwrap();
+        assert_eq!(notice_err, t!("Unable to load family copies. Try again."));
+        assert!(sheet_load_err.observe(&st_err).is_none());
+        assert_eq!(sheet_load_err.presentation(&st_err).1, vec![t!("Unable to load family copies. Try again.").to_owned()]);
+
+        let offline_ev = Event::Link(client::Link::Offline);
+        let mut st_offline = state.clone();
+        st_offline.apply(&offline_ev);
+        bp.manage.family_event(&offline_ev, key.0);
+        let notice_offline = bp.manage.family_copy.effective_notice(&st_offline, key, false, false).unwrap();
+        assert_eq!(notice_offline, t!("Family sharing cannot be checked offline."));
+        assert!(sheet_offline.observe(&st_offline).is_none());
+        assert_eq!(sheet_offline.presentation(&st_offline).1, vec![t!("Family sharing cannot be checked offline.").to_owned()]);
+
+        let mut other_family = family.clone();
+        other_family.id = 999;
+        let mut st_changed = state.clone();
+        w47_copy_catalogue(&mut st_changed, &other_family);
+        assert!(sheet_changed.observe(&st_changed).is_none());
+        let notice_changed = sheet_changed.presentation(&st_changed).1;
+        assert_eq!(notice_changed, vec![t!("Family details changed. Review the copies again.").to_owned()]);
+
+        assert_ne!(notice_offline, notice_err);
+        assert_ne!(notice_offline, notice_no_shared);
+        assert_ne!(notice_err, notice_no_shared);
+        assert_ne!(notice_changed[0], notice_offline);
+        assert_ne!(notice_changed[0], notice_err);
+        assert_ne!(notice_changed[0], notice_no_shared);
     }
 }

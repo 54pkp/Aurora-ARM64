@@ -85,6 +85,11 @@ impl PinInputMode {
     }
 }
 
+/// The same key closes ordinary modals but only clears a mandatory entry.
+pub(in crate::bigpicture) fn pin_cancel_label(mandatory: bool) -> &'static str {
+    if mandatory { t!("Clear") } else { t!("Cancel") }
+}
+
 /// Shared presentation only. Describe the actual purpose, stage and input
 /// mode; never derive permission or PIN validity from this text.
 pub(crate) fn pin_purpose_prompt(
@@ -1553,6 +1558,42 @@ impl PinLockModal {
         (PinModalOutcome::Pending, None)
     }
 
+    fn paint_native_pin_key_label(
+        &self, p: &egui::Painter, rect: Rect, cell: KeypadCell, scale: f32, ink: Color32,
+    ) {
+        let label = match cell {
+            KeypadCell::SwitchMode => t!("Switch input mode"),
+            KeypadCell::Digit(d) => PinInputKey::Digit(d).label(),
+            KeypadCell::Backspace => icons::ARROW_LEFT,
+            KeypadCell::Cancel => pin_cancel_label(self.mandatory.is_some()),
+            KeypadCell::Confirm => t!("Confirm"),
+        };
+        let font = match (self.input_mode, cell) {
+            (PinInputMode::Numeric, KeypadCell::Digit(_)) => w::font_bold(22.0 * scale),
+            (PinInputMode::Numeric, KeypadCell::Backspace) => w::font(20.0 * scale),
+            _ => w::font_semibold(16.0 * scale),
+        };
+        super::steam_ui::modals::paint_pin_label(p, rect, label, font, ink);
+    }
+
+    fn steam_view_spec<'a>(
+        &self, locked_out: bool, feedback: Option<(&'a str, Color32)>,
+        error_shake_elapsed_secs: Option<f32>, family: paint::GlyphFamily,
+    ) -> super::steam_ui::modals::PinModalViewSpec<'a> {
+        super::steam_ui::modals::PinModalViewSpec {
+            mandatory: self.mandatory.is_some(),
+            purpose: self.purpose,
+            confirm_second_stage: matches!(&self.stage, ConfigureStage::ConfirmSecond { .. }),
+            input_mode: self.input_mode,
+            entered_len: self.digits.len(),
+            focused_cell: self.focus,
+            locked_out,
+            feedback,
+            error_shake_elapsed_secs,
+            family,
+        }
+    }
+
     /// Render the fullscreen PIN modal, handle gamepad/keyboard/pointer input,
     /// and return the current [`PinModalOutcome`].
     pub(crate) fn show(
@@ -1579,7 +1620,12 @@ impl PinLockModal {
                 // Never adopt another login/wake or apply its input. Keep
                 // rendering a covered, inert prompt until the host rebinds.
                 self.retire_entry();
-                return self.show_inner(bp, ui, f, ctrl, now_secs, false);
+                let outcome = self.show_inner(bp, ui, f, ctrl, now_secs, false);
+                if outcome != PinModalOutcome::Pending {
+                    bp.retire_pin_input();
+                    ui.ctx().stop_dragging();
+                }
+                return outcome;
             }
         } else if self.mandatory.is_some() || !self.accepts_session(owner, ctrl)
             || !self.accepts_presented_login(owner, f.app.state.launch_epoch)
@@ -1649,12 +1695,11 @@ impl PinLockModal {
         let guide = self.take_cancelled_guide(outcome).filter(|_| {
             !ctrl.mandatory_required() && self.return_origin.is_some_and(|origin| origin.same_visit(current))
         });
-        if let Some((section, row)) = self.return_row(outcome)
-            && self.return_origin.is_some_and(|origin| origin.same_visit(current))
-            && bp.page() == super::Page::Settings && bp.settings.restore_pin_row(section, row) {
-            bp.focus.current = Some(row);
-            bp.focus.by_pointer = false;
-        } else if outcome == PinModalOutcome::Cancelled {
+        let restored = self.return_origin.is_some_and(|origin| origin.same_visit(current))
+            && self.return_row(outcome).is_some_and(|(section, row)| {
+                bp.restore_family_pin_focus(section, row, ctrl)
+            });
+        if !restored && outcome == PinModalOutcome::Cancelled {
             if settings_origin || !self.return_origin.take().is_some_and(|saved| saved.still_covers(current)) {
                 // A vanished opener or a changed visit must not restore an old ID.
                 bp.focus.current = None;
@@ -1673,6 +1718,21 @@ impl PinLockModal {
         }
     }
 
+    fn finish_back_batch(
+        &mut self,
+        bp: &mut super::BigPicture,
+        ui: &Ui,
+        frame_nr: u64,
+        primary_down: bool,
+    ) -> PinModalOutcome {
+        let outcome = self.back_batch(frame_nr, primary_down);
+        bp.retire_pin_input();
+        ui.ctx().stop_dragging();
+        PinPointerAim::clear(ui, "bp-pin-steam-contact");
+        PinPointerAim::clear(ui, "bp-pin-host-contact");
+        outcome
+    }
+
     fn show_inner(
         &mut self,
         bp: &mut super::BigPicture,
@@ -1689,7 +1749,10 @@ impl PinLockModal {
         let s = sanitize_scale(f.s);
         let steam = bp.is_steam_skin();
         let cover = ui.max_rect().intersect(ctx.content_rect()).intersect(ui.clip_rect());
-        let (screen, footer) = pin_host_layout(cover, s, super::osk::painted_keyboard_rect(&ctx));
+        let footer_scale = s * super::steam_ui::settings_paint::text_scale_factor(
+            super::steam_ui::settings_paint::native_text_scale_pct(&ctx),
+        );
+        let (screen, footer) = pin_host_layout(cover, footer_scale, super::osk::painted_keyboard_rect(&ctx));
         let surface = PinEntrySurface::new(screen, footer, s, ctx.pixels_per_point(), steam);
         let covered_by_app_overlay = pin_app_surface_covered(
             f.app.exiting,
@@ -1772,11 +1835,9 @@ impl PinLockModal {
         if armed && pin_cancel_pressed(self.input_mode, &presses, keyboard.fresh_escape) {
             nav_sound::play_with_policy(Cue::Back, nav_policy);
             ctx.request_repaint();
-            let outcome = self.back_batch(frame_nr, ctx.input(|i| i.pointer.primary_down()));
+            let outcome = self.finish_back_batch(bp, ui, frame_nr, ctx.input(|i| i.pointer.primary_down()));
             if outcome == PinModalOutcome::Cancelled { return outcome; }
             // Mandatory Back clears but never removes the cover.
-            bp.retire_pin_input();
-            ctx.stop_dragging();
             self.keep_focus_visible(input_locked);
             presses.clear();
             armed = false;
@@ -1785,10 +1846,11 @@ impl PinLockModal {
         let pointer_blocked = self.clear_batch.blocks_pointer(frame_nr, primary_down);
         let pointer_armed = armed && !pointer_blocked;
         let pointer_active = ctx.input(|i| i.pointer.delta().length_sq() > 0.0 || i.pointer.any_pressed());
-        let (clear_target, back_target) = pin_footer_action_targets(footer, s);
+        let mandatory = self.mandatory.is_some();
+        let (clear_target, back_target) = pin_footer_action_targets(footer, s, mandatory);
         let footer_id = Id::new(("bp-pin-footer", opened_frame,
             std::mem::discriminant(&self.input_mode), self.pin_layout().1,
-            ctx.viewport_id(), ctx.pixels_per_point().to_bits()));
+            ctx.viewport_id(), ctx.pixels_per_point().to_bits(), mandatory));
         let aim = PinPointerAim::sample(ui, "bp-pin-host-contact",
             footer_id.with((pin_rect_key(screen), pin_rect_key(footer), s.to_bits(), steam)), pointer_armed);
         let clear_clicked = clear_target
@@ -1798,10 +1860,8 @@ impl PinLockModal {
         if footer_back {
             nav_sound::play_with_policy(Cue::Back, nav_policy);
             ctx.request_repaint();
-            let outcome = self.back_batch(frame_nr, primary_down);
+            let outcome = self.finish_back_batch(bp, ui, frame_nr, primary_down);
             if outcome == PinModalOutcome::Cancelled { return outcome; }
-            bp.retire_pin_input();
-            ctx.stop_dragging();
             self.keep_focus_visible(input_locked);
             presses.clear();
             armed = false;
@@ -1837,7 +1897,7 @@ impl PinLockModal {
             }).sum::<f32>().clamp(-6.0, 6.0) * 12.0
         } else { 0.0 };
         let steam_view = if steam {
-            use super::steam_ui::modals::{PinHostEntrance, PinModalViewSpec, draw_pin_modal_in};
+            use super::steam_ui::modals::{PinHostEntrance, draw_pin_modal_in};
             // The next actual error starts at its beginning, even if the
             // modal has exactly the same geometry as the preceding attempt.
             PinFeedbackPresentation::new(entry_ready, self.feedback, self.error_started_at)
@@ -1847,17 +1907,10 @@ impl PinLockModal {
             } else {
                 Some((t!("Release controls to continue.").to_owned(), palette.body_text))
             };
-            let spec = PinModalViewSpec {
-                purpose: self.purpose,
-                confirm_second_stage: matches!(&self.stage, ConfigureStage::ConfirmSecond { .. }),
-                input_mode: self.input_mode,
-                entered_len: self.digits.len(),
-                focused_cell: self.focus,
-                locked_out: input_locked,
-                feedback: feedback.as_ref().map(|(text, color)| (text.as_str(), *color)),
-                error_shake_elapsed_secs: shake,
-                family: bp.active_glyph_family(bp.effective_pad_mode(f.app.prefs.bigpicture_hints)),
-            };
+            let spec = self.steam_view_spec(
+                input_locked, feedback.as_ref().map(|(text, color)| (text.as_str(), *color)),
+                shake, bp.active_glyph_family(bp.effective_pad_mode(f.app.prefs.bigpicture_hints)),
+            );
             Some(draw_pin_modal_in(ui, cover, screen, s, pointer_armed, &spec, PinHostEntrance {
                 opened_frame, active: !bp.chat_input_blocked, allow_motion: !reduced_motion, feedback_scroll,
             }))
@@ -1877,11 +1930,9 @@ impl PinLockModal {
         if pointer_cancel || painted_pad_cancel {
             nav_sound::play_with_policy(Cue::Back, nav_policy);
             ctx.request_repaint();
-            let outcome = self.back_batch(frame_nr, primary_down);
+            let outcome = self.finish_back_batch(bp, ui, frame_nr, primary_down);
             if outcome == PinModalOutcome::Cancelled { return outcome; }
             // Mandatory Back clears but never removes the cover or footer.
-            bp.retire_pin_input();
-            ctx.stop_dragging();
             self.keep_focus_visible(input_locked);
             presses.clear();
             armed = false;
@@ -1937,14 +1988,12 @@ impl PinLockModal {
                 && matches!((press, self.input_mode, self.focus),
                     (Press::A, PinInputMode::Numeric, KeypadCell::Cancel)))
             {
-                let outcome = self.back_batch(frame_nr, primary_down);
+                let outcome = self.finish_back_batch(bp, ui, frame_nr, primary_down);
                 nav_sound::play_with_policy(Cue::Back, nav_policy);
                 ctx.request_repaint();
                 if outcome == PinModalOutcome::Cancelled { return outcome; }
                 // Empty Quick-PIN L3 is Back, not a one-symbol edit. A
                 // mandatory Back must also discard the rest of this batch.
-                bp.retire_pin_input();
-                ctx.stop_dragging();
                 armed = false;
                 break;
             }
@@ -1956,6 +2005,10 @@ impl PinLockModal {
                 nav_sound::play_with_policy(c, nav_policy);
             }
             if outcome != PinModalOutcome::Pending {
+                bp.retire_pin_input();
+                ctx.stop_dragging();
+                PinPointerAim::clear(ui, "bp-pin-steam-contact");
+                PinPointerAim::clear(ui, "bp-pin-host-contact");
                 ctx.request_repaint();
                 return outcome;
             }
@@ -1998,17 +2051,20 @@ impl PinLockModal {
             ui.painter().rect_filled(cover, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(6, 10, 14, 196));
         }
         ui.painter().rect_filled(footer, CornerRadius::ZERO, f.t.surface);
-        let footer_text_scale = super::steam_ui::modals::pin_key_text_scale(ui, s);
         if let Some(clear) = clear_target {
             let clear_hint = match painted_layout.0 {
                 PinInputMode::Numeric => "L3 / Del",
                 PinInputMode::QuickPin => "← / Del   → = B",
             };
-            paint_pin_footer(ui, clear, t!("Clear"), clear_hint, footer_text_scale, f.t.text);
+            paint_pin_footer(ui, clear, t!("Clear"), clear_hint, s, f.t.text);
         }
         if let Some(cancel) = back_target {
-            let cancel_label = if self.mandatory.is_some() { t!("Clear") } else { t!("Cancel") };
-            paint_pin_footer(ui, cancel, cancel_label, "B / Esc", footer_text_scale, f.t.text);
+            let hint = match (mandatory, painted_layout.0) {
+                (false, _) => "B / Esc",
+                (true, PinInputMode::Numeric) => "L3 / Del / B / Esc",
+                (true, PinInputMode::QuickPin) => "← / Del / B / Esc   → = B",
+            };
+            paint_pin_footer(ui, cancel, pin_cancel_label(mandatory), hint, s, f.t.text);
         }
         // Neither a claimed batch nor the release of a pre-clear gesture may
         // act on the card, even if its geometry overlaps on a narrow screen.
@@ -2029,11 +2085,14 @@ impl PinLockModal {
             );
             let before_mode = self.input_mode;
             let (outcome, cue) = self.apply_steam_pin_pointer(events, armed, ctrl, now_secs);
-            if armed && (self.fence_mode_switch(before_mode, frame_nr, primary_down)
-                || self.fence_pending_confirmation(&confirm, outcome, frame_nr, primary_down))
+            if outcome != PinModalOutcome::Pending
+                || (armed && (self.fence_mode_switch(before_mode, frame_nr, primary_down)
+                    || self.fence_pending_confirmation(&confirm, outcome, frame_nr, primary_down)))
             {
                 bp.retire_pin_input();
                 ctx.stop_dragging();
+                PinPointerAim::clear(ui, "bp-pin-steam-contact");
+                PinPointerAim::clear(ui, "bp-pin-host-contact");
                 ctx.request_repaint();
             }
             if let Some(cue) = cue {
@@ -2097,7 +2156,7 @@ impl PinLockModal {
             matches!(&self.stage, ConfigureStage::ConfirmSecond { .. }), self.input_mode);
         super::steam_ui::modals::paint_pin_label(
             &p, Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), compact.map_or(26.0 * s, |l| l.prompt_h))),
-            subtitle, w::font(15.0 * s), body_fg,
+            subtitle, w::font(15.0 * key_text_scale), body_fg,
         );
         y += compact.map_or(28.0 * s, |l| l.prompt_h);
 
@@ -2134,13 +2193,23 @@ impl PinLockModal {
         PinFeedbackPresentation::new(entry_ready, self.feedback, self.error_started_at)
             .reset_if_replaced(&mut self.feedback_presentation, &ctx, ui.layer_id());
         let feedback_h = compact.map_or(28.0 * s, |layout| layout.feedback_h);
-        if let Some((msg, col)) = feedback_text.as_ref() {
+        let feedback_blocked = if let Some((msg, col)) = feedback_text.as_ref() {
             let feedback_rect =
                 Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), feedback_h));
             paint_native_pin_feedback(
                 ui, &p, feedback_rect, footer_id, msg, *col, s, armed, feedback_scroll,
-            );
-        }
+            )
+        } else {
+            paint_native_pin_feedback(
+                ui, &p, Rect::NOTHING, footer_id, "", body_fg, s, false, 0.0,
+            )
+        };
+        let aim = if feedback_blocked {
+            PinPointerAim::clear(ui, "bp-pin-host-contact");
+            PinPointerAim::default()
+        } else {
+            aim
+        };
         y += feedback_h;
 
         let cell_radius = CornerRadius::same(if steam { 6 } else { 10 });
@@ -2236,19 +2305,7 @@ impl PinLockModal {
                                 StrokeKind::Outside,
                             );
                         }
-                        let label: &str = match cell {
-                            KeypadCell::SwitchMode => t!("Switch input mode"),
-                            KeypadCell::Digit(d) => PinInputKey::Digit(d).label(),
-                            KeypadCell::Backspace => icons::ARROW_LEFT,
-                            KeypadCell::Cancel => t!("Cancel"),
-                            KeypadCell::Confirm => t!("Confirm"),
-                        };
-                        let font = match cell {
-                            KeypadCell::Digit(_) => w::font_bold(22.0 * key_text_scale),
-                            KeypadCell::Backspace => w::font(20.0 * key_text_scale),
-                            _ => w::font_semibold(16.0 * key_text_scale),
-                        };
-                        super::steam_ui::modals::paint_pin_label(&p, rect, label, font, fg);
+                        self.paint_native_pin_key_label(&p, rect, cell, key_text_scale, fg);
                     }
                 }
                 y + 4.0 * eff_cell_h + 3.0 * gap + gap * 1.25
@@ -2290,14 +2347,12 @@ impl PinLockModal {
                             Stroke::new(if hovered { 2.0 } else { 1.0 }, if hovered { accent } else { card_border }),
                             StrokeKind::Inside,
                         );
-                        paint::line(
+                        super::steam_ui::modals::paint_pin_label(
                             &p,
-                            rect.center(),
-                            Align2::CENTER_CENTER,
+                            rect,
                             key.label(),
-                            w::font_bold(19.0 * s),
+                            w::font_bold(19.0 * key_text_scale),
                             fg,
-                            rect.width() - 8.0 * s,
                         );
                     }
                 }
@@ -2305,9 +2360,9 @@ impl PinLockModal {
                 // Utility row: Backspace + Cancel (>= 48px height).
                 let util_y = y + 2.0 * (eff_cell_h + gap);
                 let util_w = ((inner.width() - gap) * 0.5).max(minimum);
-                for (idx, (cell, label, enabled)) in [
-                    (KeypadCell::Backspace, icons::ARROW_LEFT, !self.digits.is_empty()),
-                    (KeypadCell::Cancel, t!("Cancel"), true),
+                for (idx, (cell, enabled)) in [
+                    (KeypadCell::Backspace, !self.digits.is_empty()),
+                    (KeypadCell::Cancel, true),
                 ]
                 .into_iter()
                 .enumerate()
@@ -2332,8 +2387,7 @@ impl PinLockModal {
                     if focused {
                         p.rect_stroke(rect, cell_radius, Stroke::new(2.0, accent), StrokeKind::Inside);
                     }
-                    super::steam_ui::modals::paint_pin_label(&p, rect, label,
-                        w::font_semibold(16.0 * key_text_scale), fg);
+                    self.paint_native_pin_key_label(&p, rect, cell, key_text_scale, fg);
                 }
 
                 y + 3.0 * eff_cell_h + 2.0 * gap + gap * 1.25
@@ -2384,10 +2438,8 @@ impl PinLockModal {
 
         if let Some(cell) = clicked_cell.filter(|cell| entry_ready || cell.is_recovery_action()) {
             if cell == KeypadCell::Cancel {
-                let outcome = self.back_batch(frame_nr, primary_down);
+                let outcome = self.finish_back_batch(bp, ui, frame_nr, primary_down);
                 if outcome == PinModalOutcome::Pending {
-                    bp.retire_pin_input();
-                    ctx.stop_dragging();
                     self.keep_focus_visible(input_locked);
                 }
                 nav_sound::play_with_policy(Cue::Back, nav_policy);
@@ -2401,11 +2453,14 @@ impl PinLockModal {
             }
             let before_mode = self.input_mode;
             let (outcome, cue) = self.activate_cell(cell, ctrl, now_secs);
-            if self.fence_mode_switch(before_mode, frame_nr, primary_down)
+            if outcome != PinModalOutcome::Pending
+                || self.fence_mode_switch(before_mode, frame_nr, primary_down)
                 || self.fence_pending_confirmation(&confirm, outcome, frame_nr, primary_down)
             {
                 bp.retire_pin_input();
                 ctx.stop_dragging();
+                PinPointerAim::clear(ui, "bp-pin-steam-contact");
+                PinPointerAim::clear(ui, "bp-pin-host-contact");
             }
             if let Some(c) = cue {
                 nav_sound::play_with_policy(c, nav_policy);
@@ -2682,11 +2737,17 @@ fn pin_footer_targets(footer: Rect, scale: f32) -> Option<(Rect, Rect)> {
 /// When clipping leaves room for one real hit target but not the usual pair,
 /// retain the recovery route rather than hiding both. The host still maps
 /// this target to Clear (never dismissal) for a mandatory challenge.
-fn pin_footer_action_targets(footer: Rect, scale: f32) -> (Option<Rect>, Option<Rect>) {
+fn pin_footer_action_targets(footer: Rect, scale: f32, mandatory: bool) -> (Option<Rect>, Option<Rect>) {
     if ![footer.left(), footer.top(), footer.right(), footer.bottom()]
         .into_iter().all(f32::is_finite)
     {
         return (None, None);
+    }
+    if mandatory {
+        // Both footer intents clear the same draft. Expose one real hit target
+        // through the mandatory Back route, without adding a dismissal path.
+        return (None, (footer.width() >= MIN_KEYPAD_CELL_PX && footer.height() >= 34.0)
+            .then_some(footer));
     }
     match pin_footer_targets(footer, scale) {
         Some((clear, back)) => (Some(clear), Some(back)),
@@ -2761,6 +2822,13 @@ impl PinPointerAim {
         aim
     }
 
+    pub(in crate::bigpicture) fn clear(ui: &Ui, domain: &'static str) {
+        let ctx = ui.ctx();
+        let key = Id::new((domain, ctx.viewport_id(), ui.layer_id()));
+        type Hold = (u64, Id, Rect);
+        ctx.data_mut(|d| d.remove::<Hold>(key));
+    }
+
     fn released_outside(self, screen: Rect, card: Rect) -> bool {
         self.release.is_some_and(|path| screen.contains_rect(path)
             && (path.right() < card.left() || path.left() > card.right()
@@ -2796,11 +2864,11 @@ fn paint_native_pin_feedback(
     scale: f32,
     armed: bool,
     scroll: f32,
-) {
+) -> bool {
     let id = modal_id.with(("native-feedback", pin_rect_key(rect), scale.to_bits()));
     super::steam_ui::modals::paint_pin_feedback(
         ui, painter, rect, id, text, color, scale, armed, scroll,
-    );
+    )
 }
 
 fn pin_footer_clicked(ui: &Ui, rect: Rect, id: Id, aim: PinPointerAim) -> bool {
@@ -2821,7 +2889,10 @@ fn pin_footer_galley(
     let fits = |galley: &egui::Galley| {
         galley.size().y <= rect.height() && galley.size().x <= rect.width() + 0.5
     };
-    let mut size = (16.0 * scale).max(10.0);
+    let text_factor = super::steam_ui::settings_paint::text_scale_factor(
+        super::steam_ui::settings_paint::native_text_scale_pct(p.ctx()),
+    );
+    let mut size = (16.0 * scale * text_factor).max(10.0);
     loop {
         let action = p.layout_job(job(label, size));
         if fits(&action) {
@@ -4235,11 +4306,11 @@ mod tests {
     fn m26e_pin_footer_keeps_one_real_recovery_target_under_narrow_clipping() {
         for scale in [1.0, 1.25, 1.5] {
             let narrow = Rect::from_min_size(pos2(25.0, 300.0), vec2(90.0, 40.0));
-            assert_eq!(pin_footer_action_targets(narrow, scale), (None, Some(narrow)));
+            assert_eq!(pin_footer_action_targets(narrow, scale, false), (None, Some(narrow)));
             let tiny = Rect::from_min_size(narrow.min, vec2(90.0, 20.0));
-            assert_eq!(pin_footer_action_targets(tiny, scale), (None, None));
+            assert_eq!(pin_footer_action_targets(tiny, scale, false), (None, None));
             let wide = Rect::from_min_size(narrow.min, vec2(260.0, 48.0));
-            let (clear, back) = pin_footer_action_targets(wide, scale);
+            let (clear, back) = pin_footer_action_targets(wide, scale, false);
             let (clear, back) = (clear.unwrap(), back.unwrap());
             assert!(wide.contains_rect(clear) && wide.contains_rect(back));
             assert!(clear.right() < back.left());
@@ -4438,6 +4509,7 @@ mod tests {
             assert!(body.bottom() <= clear.top() && clear.right() < back.left());
             let text = "\u{5f53}\u{524d}\u{53cd}\u{9988}\u{5fc5}\u{987b}\u{5728}\u{72ec}\u{7acb}\u{533a}\u{57df}\u{663e}\u{793a}".repeat(20);
             let spec = PinModalViewSpec {
+                mandatory: false,
                 purpose: PinModalPurpose::ConfigureNew,
                 confirm_second_stage: false,
                 input_mode: PinInputMode::Numeric,
@@ -4819,6 +4891,7 @@ mod tests {
                 let surface = PinEntrySurface::new(body, footer, scale, ctx.pixels_per_point(), true).unwrap();
                 retired |= modal.observe_entry_surface(ctx.cumulative_frame_nr(), surface);
                 let spec = PinModalViewSpec {
+                    mandatory: false,
                     purpose: modal.purpose,
                     confirm_second_stage: modal.pin_layout().1,
                     input_mode: modal.input_mode,
@@ -4956,6 +5029,7 @@ mod tests {
                     if docked { super::super::osk::reserve_keyboard_rect(ui.ctx(), dock); }
                     let (body, _) = pin_host_layout(full, 1.5, super::super::osk::painted_keyboard_rect(&ctx));
                     let spec = PinModalViewSpec {
+                        mandatory: false,
                         purpose: PinModalPurpose::Unlock, confirm_second_stage: false,
                         input_mode: PinInputMode::Numeric, entered_len: 1, focused_cell: focus,
                         locked_out: false, feedback: None, error_shake_elapsed_secs: None,
@@ -5037,7 +5111,7 @@ mod tests {
                 if let Some(rect) = keyboard { super::super::osk::reserve_keyboard_rect(ui.ctx(), rect); }
                 let cover = ui.max_rect().intersect(ctx.content_rect()).intersect(ui.clip_rect());
                 let (body, _) = pin_host_layout(cover, 1.5, super::super::osk::painted_keyboard_rect(&ctx));
-                let spec = PinModalViewSpec { purpose: PinModalPurpose::Unlock, confirm_second_stage: false,
+                let spec = PinModalViewSpec { mandatory: false, purpose: PinModalPurpose::Unlock, confirm_second_stage: false,
                     input_mode: PinInputMode::Numeric, entered_len: 0, focused_cell: KeypadCell::Cancel,
                     locked_out: false, feedback: None, error_shake_elapsed_secs: None, family: paint::GlyphFamily::SteamDeck };
                 outcome = Some(draw_pin_modal_in(ui, cover, body, 1.5, true, &spec,
@@ -5079,6 +5153,7 @@ mod tests {
                         let mut footer = Rect::ZERO;
                         let shake = if frame >= 2 { Some(0.04) } else { None };
                         let spec = PinModalViewSpec {
+                            mandatory: false,
                             purpose: PinModalPurpose::Unlock, confirm_second_stage: false,
                             input_mode: mode, entered_len: MIN_PIN_LEN, focused_cell: KeypadCell::Confirm,
                             locked_out: false, feedback: Some((&feedback, Color32::RED)),
@@ -5214,6 +5289,7 @@ mod tests {
             for mode in [PinInputMode::Numeric, PinInputMode::QuickPin] {
                 let ctx = egui::Context::default();
                 let spec = PinModalViewSpec {
+                    mandatory: false,
                     purpose: PinModalPurpose::VerifyToDisable,
                     confirm_second_stage: false,
                     input_mode: mode,
@@ -5574,6 +5650,83 @@ mod tests {
     }
 
     #[test]
+    fn m29r_pin_mandatory_paints_clear_and_cancel_keeps_the_challenge() {
+        use super::super::steam_ui::modals::{PinHostEntrance, draw_pin_modal};
+        use super::super::system::family_pin::MandatoryPinTrigger;
+
+        let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1040.0, 630.0));
+        let footer = Rect::from_min_size(pos2(0.0, 570.0), vec2(1040.0, 60.0));
+        for mode in [PinInputMode::Numeric, PinInputMode::QuickPin] {
+            for steam in [false, true] {
+                for mandatory in [false, true] {
+                    let mut ctrl = configured_controller("1234");
+                    let scope = PinSessionScope::new(Some(17), 5).unwrap();
+                    let mut modal = if mandatory {
+                        assert!(ctrl.engage_mandatory(MandatoryPinTrigger::Wake, Some(scope)));
+                        PinLockModal::open_mandatory(ctrl.mandatory_challenge().unwrap(), 100)
+                    } else {
+                        PinLockModal::open(PinModalPurpose::Unlock, 100)
+                    };
+                    let challenge = ctrl.mandatory_challenge();
+                    if mode == PinInputMode::QuickPin { modal.toggle_input_mode(); }
+                    modal.focus = KeypadCell::Cancel;
+                    let key = if mode == PinInputMode::Numeric { PinInputKey::Digit(9) } else { PinInputKey::A };
+                    assert!(modal.push_key(key, &ctrl, 100));
+                    let spec = modal.steam_view_spec(false, None, None, paint::GlyphFamily::SteamDeck);
+                    assert_eq!(spec.mandatory, mandatory);
+                    assert_eq!(spec.input_mode, mode);
+                    assert_eq!(spec.focused_cell, KeypadCell::Cancel);
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let mut reviewed = false;
+                    for frame in 0..3 {
+                        let mut out = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(full), time: Some(f64::from(frame) * 0.1),
+                            focused: true, ..Default::default()
+                        }, |ui| {
+                            if steam {
+                                let (_, drawn) = draw_pin_modal(ui, full, 1.42, false, &spec, PinHostEntrance {
+                                    opened_frame: 0, active: true, allow_motion: false, feedback_scroll: 0.0,
+                                });
+                                reviewed = drawn;
+                            } else {
+                                let layout = native_pin_layout(full, 1.42, mode).unwrap();
+                                let rect = Rect::from_center_size(layout.inner.center(), vec2(160.0, 48.0));
+                                modal.paint_native_pin_key_label(ui.painter(), rect, KeypadCell::Cancel, 1.42, Color32::WHITE);
+                                reviewed = true;
+                            }
+                        });
+                        textures.with_frame(&mut out, |frame, output| {
+                            for entry in ctx.tessellate(output.shapes.clone(), output.pixels_per_point) {
+                                if let egui::epaint::Primitive::Mesh(mesh) = entry.primitive {
+                                    let image = frame.image(mesh.texture_id).expect("rendered mesh needs a live texture");
+                                    assert!(!image.pixels.is_empty());
+                                }
+                            }
+                        });
+                        if !reviewed { continue; }
+                        let has_label = |label: &str| out.shapes.iter().any(|shape| {
+                            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == label)
+                        });
+                        assert_eq!(has_label(t!("Clear")), mandatory);
+                        assert_eq!(has_label(t!("Cancel")), !mandatory);
+                    }
+                    assert!(reviewed, "must reach the real painter");
+                    let (left, right) = pin_footer_action_targets(footer, 1.42, mandatory);
+                    assert_eq!(left.is_none(), mandatory);
+                    assert_eq!(right == Some(footer), mandatory);
+                    let (outcome, _) = modal.activate_cell(KeypadCell::Cancel, &mut ctrl, 100);
+                    assert_eq!(modal.entered_len(), 0);
+                    assert_eq!(outcome, if mandatory { PinModalOutcome::Pending } else { PinModalOutcome::Cancelled });
+                    assert_eq!(ctrl.mandatory_required(), mandatory);
+                    assert_eq!(ctrl.mandatory_challenge(), challenge);
+                    assert_eq!(ctrl.state(), PinLockState::Locked);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w52_m28o_mandatory_cancel_during_cooldown_keeps_safe_cancel_focus() {
         use super::super::system::family_pin::{MandatoryPinTrigger, PinLockState};
         let mut ctrl = configured_controller("1234"); // synthetic local fixture only
@@ -5595,4 +5748,365 @@ mod tests {
         assert_eq!(ctrl.mandatory_challenge(), Some(challenge));
     }
 
+    #[test]
+    fn m29h_pin_modal_text_scale_touch_feedback_and_cancel_fence() {
+        use super::super::BigPicture;
+        use super::super::steam_ui::{
+            modals::{PinHostEntrance, PinModalDrawEvents, PinModalViewSpec, draw_pin_modal_in},
+            settings_paint,
+        };
+
+        let cases = [
+            (
+                "de",
+                i18n::Lang::English,
+                "Falsche PIN. Bitte prüfen Sie Ihre Eingabe und versuchen Sie es nach der Sperrzeit erneut. ".repeat(12),
+                "Abbrechen",
+                "Eingabe löschen",
+            ),
+            (
+                "ja",
+                i18n::Lang::English,
+                "間違ったPINが入力されました。残り試行回数を確認して再度入力してください。".repeat(12),
+                "キャンセル",
+                "クリア",
+            ),
+            (
+                "zh",
+                i18n::Lang::SimplifiedChinese,
+                "PIN 码不正确。请核对已输入的数字并在冷却结束后重试。".repeat(12),
+                "取消",
+                "清除",
+            ),
+        ];
+
+        // 1. Unified native_text_scale_pct across title, prompt, mode bar, Confirm, and footer
+        //    at 100%-150% across DE/JA/ZH and 800x600 / 1280x720.
+        for vp_size in [vec2(800.0, 600.0), vec2(1280.0, 720.0)] {
+            let full = Rect::from_min_size(pos2(0.0, 0.0), vp_size);
+            for (tag, lang, feedback, cancel_lbl, clear_lbl) in &cases {
+                crate::builtin::with_language(*lang, || {
+                    let mut recorded: Vec<[f32; 5]> = Vec::new();
+                    for pct in [100_u8, 125, 150] {
+                        let ctx = egui::Context::default();
+                        let mut textures = crate::test_textures::FrameTextures::default();
+                        ui::install_fonts(&ctx);
+                        paint::set_reduced_motion_ctx(&ctx, true);
+                        settings_paint::publish_native_text_scale(&ctx, pct);
+                        let footer_scale = settings_paint::text_scale_factor(pct);
+                        let (body, footer) = pin_host_layout(full, footer_scale, None);
+                        let (clear_rect, back_rect) = pin_footer_targets(footer, 1.0).unwrap();
+                        let spec = PinModalViewSpec {
+                            purpose: PinModalPurpose::Unlock,
+                            confirm_second_stage: false,
+                            input_mode: PinInputMode::Numeric,
+                            entered_len: MIN_PIN_LEN,
+                            focused_cell: KeypadCell::Confirm,
+                            locked_out: false,
+                            feedback: Some((feedback.as_str(), Color32::RED)),
+                            error_shake_elapsed_secs: None,
+                            family: paint::GlyphFamily::SteamDeck,
+                        };
+                        let mut settled_ready = false;
+                        let mut footer_font_size = 0.0_f32;
+                        let mut final_out = None;
+                        for frame in 0..2 {
+                            let mut out = ctx.run_ui(egui::RawInput {
+                                screen_rect: Some(full),
+                                time: Some(f64::from(frame) * 0.02),
+                                focused: true,
+                                ..Default::default()
+                            }, |ui| {
+                                let (_, ready) = draw_pin_modal_in(
+                                    ui, full, body, 1.0, true, &spec,
+                                    PinHostEntrance {
+                                        opened_frame: 0,
+                                        active: true,
+                                        allow_motion: false,
+                                        feedback_scroll: 0.0,
+                                    },
+                                );
+                                settled_ready = ready;
+                                let back_text_rect = back_rect.shrink2(vec2(4.0, 1.0));
+                                let clear_text_rect = clear_rect.shrink2(vec2(4.0, 1.0));
+                                let back_galley = pin_footer_galley(
+                                    ui.painter(), back_text_rect, cancel_lbl, "B / Esc", 1.0, Color32::WHITE,
+                                );
+                                let clear_galley = pin_footer_galley(
+                                    ui.painter(), clear_text_rect, clear_lbl, "L3 / Del", 1.0, Color32::WHITE,
+                                );
+                                assert!(
+                                    back_galley.size().y <= back_text_rect.height()
+                                        && back_galley.size().x <= back_text_rect.width() + 0.5,
+                                    "{tag} @{vp_size:?} {pct}% back footer overflow"
+                                );
+                                assert!(
+                                    clear_galley.size().y <= clear_text_rect.height()
+                                        && clear_galley.size().x <= clear_text_rect.width() + 0.5,
+                                    "{tag} @{vp_size:?} {pct}% clear footer overflow"
+                                );
+                                footer_font_size = back_galley.job.sections[0].format.font_id.size;
+                            });
+                            textures.finish(&mut out);
+                            final_out = Some(out);
+                        }
+                        assert!(settled_ready, "PIN modal must settle on frame 1 ({tag} @{vp_size:?} {pct}%)");
+                        let out = final_out.unwrap();
+                        let find_text = |wanted: &str| {
+                            out.shapes.iter().find_map(|s| match &s.shape {
+                                egui::Shape::Text(t) if t.galley.job.text == wanted => Some((t, s.clip_rect)),
+                                _ => None,
+                            }).unwrap_or_else(|| panic!("missing `{wanted}` ({tag} @{vp_size:?} {pct}%)"))
+                        };
+                        let confirm_label = format!("{}  {}", icons::CHECK, t!("Confirm"));
+                        let (title_t, title_clip) = find_text(t!("Unlock Family View"));
+                        let (prompt_t, prompt_clip) = find_text(pin_purpose_prompt(
+                            PinModalPurpose::Unlock, false, PinInputMode::Numeric,
+                        ));
+                        let (mode_t, mode_clip) = find_text(PinInputMode::Numeric.label());
+                        let (confirm_t, confirm_clip) = find_text(&confirm_label);
+                        let (fb_t, fb_clip) = find_text(feedback);
+                        for (name, text, clip) in [
+                            ("title", title_t, title_clip),
+                            ("prompt", prompt_t, prompt_clip),
+                            ("mode", mode_t, mode_clip),
+                            ("confirm", confirm_t, confirm_clip),
+                        ] {
+                            assert!(!text.galley.elided, "{name} must not elide ({tag} @{vp_size:?} {pct}%)");
+                            assert!(body.contains_rect(clip), "{name} clip outside body ({tag} @{vp_size:?} {pct}%)");
+                            assert!(
+                                clip.expand(0.5).contains_rect(text.galley.rect.translate(text.pos.to_vec2())),
+                                "{name} text overflows clip ({tag} @{vp_size:?} {pct}%)"
+                            );
+                        }
+                        assert!(body.contains_rect(fb_clip) && fb_t.galley.size().y > fb_clip.height());
+                        assert!(fb_clip.bottom() < confirm_clip.top());
+                        recorded.push([
+                            title_t.galley.job.sections[0].format.font_id.size,
+                            prompt_t.galley.job.sections[0].format.font_id.size,
+                            mode_t.galley.job.sections[0].format.font_id.size,
+                            confirm_t.galley.job.sections[0].format.font_id.size,
+                            footer_font_size,
+                        ]);
+                    }
+                    let labels = ["title", "prompt", "mode", "confirm", "footer"];
+                    for (idx, name) in labels.into_iter().enumerate() {
+                        assert!(
+                            recorded[1][idx] > recorded[0][idx] && recorded[2][idx] > recorded[0][idx],
+                            "{name} must scale up at 125%/150% vs 100% ({tag} @{vp_size:?}): {:?}",
+                            recorded.iter().map(|r| r[idx]).collect::<Vec<_>>()
+                        );
+                    }
+                });
+            }
+        }
+
+        // 2. Native Event::Touch scrolling on paint_pin_feedback + PinPointerAim key-hit mutex.
+        let touch_ev = |id: u64, phase: egui::TouchPhase, pos: egui::Pos2| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        };
+        let ptr_ev = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for vp_size in [vec2(800.0, 600.0), vec2(1280.0, 720.0)] {
+            let full = Rect::from_min_size(pos2(0.0, 0.0), vp_size);
+            let feedback = &cases[0].2;
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            paint::set_reduced_motion_ctx(&ctx, true);
+            settings_paint::publish_native_text_scale(&ctx, 150);
+            let (body, _) = pin_host_layout(full, 1.5, None);
+            let spec = PinModalViewSpec {
+                purpose: PinModalPurpose::Unlock,
+                confirm_second_stage: false,
+                input_mode: PinInputMode::Numeric,
+                entered_len: MIN_PIN_LEN,
+                focused_cell: KeypadCell::Confirm,
+                locked_out: false,
+                feedback: Some((feedback.as_str(), Color32::RED)),
+                error_shake_elapsed_secs: None,
+                family: paint::GlyphFamily::SteamDeck,
+            };
+            let mut tick = 0_u32;
+            let mut run_pin = |events: Vec<egui::Event>| {
+                tick += 1;
+                let mut drawn = (PinModalDrawEvents::default(), false);
+                let mut offset = 0.0_f32;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(full),
+                    time: Some(f64::from(tick) * 0.02),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                }, |ui| {
+                    drawn = draw_pin_modal_in(
+                        ui, full, body, 1.0, true, &spec,
+                        PinHostEntrance {
+                            opened_frame: 0,
+                            active: true,
+                            allow_motion: false,
+                            feedback_scroll: 0.0,
+                        },
+                    );
+                    let key = Id::new(("bp-pin-feedback-offset", ui.layer_id()));
+                    offset = ui.ctx().data(|d| d.get_temp::<(Id, f32)>(key)).map_or(0.0, |(_, y)| y);
+                });
+                textures.finish(&mut out);
+                (drawn, offset, out)
+            };
+            let _ = run_pin(vec![]);
+            let ((_, ready), initial_offset, settled_out) = run_pin(vec![]);
+            assert!(ready && initial_offset == 0.0);
+            let fb_clip = settled_out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == *feedback => Some(s.clip_rect),
+                _ => None,
+            }).expect("settled feedback clip");
+            let confirm_rect = painted_pin_focus_rect(&settled_out.shapes);
+            let fb_start = fb_clip.center();
+            let fb_drag = pos2(fb_start.x, fb_start.y - 36.0);
+            let confirm_c = confirm_rect.center();
+
+            // Touch starts on feedback, swipes upward to scroll, drags onto Confirm and releases:
+            // feedback must scroll and Confirm / outside dismiss must stay suppressed.
+            let ((ev_start, _), _, _) = run_pin(vec![
+                egui::Event::PointerMoved(fb_start),
+                ptr_ev(fb_start, true),
+                touch_ev(1, egui::TouchPhase::Start, fb_start),
+            ]);
+            assert_eq!(ev_start, PinModalDrawEvents::default());
+            let ((ev_move, _), scrolled_offset, _) = run_pin(vec![
+                egui::Event::PointerMoved(fb_drag),
+                touch_ev(1, egui::TouchPhase::Move, fb_drag),
+            ]);
+            assert!(scrolled_offset > 0.0, "native Event::Touch must scroll PIN feedback @{vp_size:?}");
+            assert_eq!(ev_move, PinModalDrawEvents::default());
+            let ((ev_end, _), _, _) = run_pin(vec![
+                egui::Event::PointerMoved(confirm_c),
+                touch_ev(1, egui::TouchPhase::Move, confirm_c),
+                touch_ev(1, egui::TouchPhase::End, confirm_c),
+                ptr_ev(confirm_c, false),
+            ]);
+            assert_eq!(ev_end.clicked_cell, None, "feedback touch drag ending on Confirm must not click");
+            assert!(!ev_end.dismissed_outside);
+            // Delayed trailing primary release must also remain fenced.
+            let ((ev_tail, _), _, _) = run_pin(vec![ptr_ev(confirm_c, false)]);
+            assert_eq!(ev_tail.clicked_cell, None);
+            // A fresh complete tap on Confirm still works afterwards.
+            let ((ev_fresh_down, _), _, _) = run_pin(vec![
+                egui::Event::PointerMoved(confirm_c),
+                ptr_ev(confirm_c, true),
+                touch_ev(2, egui::TouchPhase::Start, confirm_c),
+            ]);
+            assert_eq!(ev_fresh_down.clicked_cell, None);
+            let ((ev_fresh_up, _), _, _) = run_pin(vec![
+                touch_ev(2, egui::TouchPhase::End, confirm_c),
+                ptr_ev(confirm_c, false),
+            ]);
+            assert_eq!(ev_fresh_up.clicked_cell, Some(KeypadCell::Confirm));
+
+            // Feedback touch drag ending outside card on scrim must not dismiss modal.
+            let outside = pos2(8.0, 8.0);
+            let _ = run_pin(vec![
+                egui::Event::PointerMoved(fb_start),
+                ptr_ev(fb_start, true),
+                touch_ev(3, egui::TouchPhase::Start, fb_start),
+            ]);
+            let ((ev_out, _), _, _) = run_pin(vec![
+                egui::Event::PointerMoved(outside),
+                touch_ev(3, egui::TouchPhase::Move, outside),
+                touch_ev(3, egui::TouchPhase::End, outside),
+                ptr_ev(outside, false),
+            ]);
+            assert!(!ev_out.dismissed_outside && ev_out.clicked_cell.is_none());
+        }
+
+        // 3. Cancelled exit path retires pending PIN input, clears PinPointerAim, and stops dragging.
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let drag_rect = Rect::from_min_size(pos2(40.0, 40.0), vec2(220.0, 120.0));
+        let p0 = drag_rect.center();
+        let p1 = pos2(p0.x, p0.y + 12.0);
+        let p2 = pos2(p0.x, p0.y + 24.0);
+        let mut bp = BigPicture::default();
+        bp.queued.push(Press::A);
+        bp.modal_keys.push((egui::Key::Enter, egui::Modifiers::NONE));
+        bp.pin_input_boundary = false;
+        let mut modal = PinLockModal::open(PinModalPurpose::Unlock, 100);
+        let drag_id = Id::new("m29h-underlying-drag");
+        let aim_surface = Id::new("m29h-cancel-fence-aim");
+
+        // Warmup frame: register drag_rect in egui's hit-test tree before pointer down.
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.01),
+            focused: true,
+            ..Default::default()
+        }, |ui| {
+            let _ = ui.interact(drag_rect, drag_id, Sense::drag());
+        });
+        textures.finish(&mut out);
+
+        // Frame 0: pointer down starts drag + arms PinPointerAim.
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.02),
+            focused: true,
+            events: vec![egui::Event::PointerMoved(p0), ptr_ev(p0, true)],
+            ..Default::default()
+        }, |ui| {
+            let _ = ui.interact(drag_rect, drag_id, Sense::drag());
+            let _ = PinPointerAim::sample(ui, "bp-pin-steam-contact", aim_surface, true);
+        });
+        textures.finish(&mut out);
+
+        // Frame 1: pointer moves (drag is live), then Cancelled exit runs finish_back_batch.
+        let mut was_dragged = false;
+        let mut cancel_outcome = PinModalOutcome::Pending;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.04),
+            focused: true,
+            events: vec![egui::Event::PointerMoved(p1)],
+            ..Default::default()
+        }, |ui| {
+            was_dragged = ui.interact(drag_rect, drag_id, Sense::drag()).dragged();
+            let _ = PinPointerAim::sample(ui, "bp-pin-steam-contact", aim_surface, true);
+            let frame_nr = ui.ctx().cumulative_frame_nr();
+            cancel_outcome = modal.finish_back_batch(&mut bp, ui, frame_nr, true);
+        });
+        textures.finish(&mut out);
+        assert!(was_dragged, "fixture must establish an active drag before Cancel");
+        assert_eq!(cancel_outcome, PinModalOutcome::Cancelled);
+        assert!(bp.queued.is_empty() && bp.modal_keys.is_empty() && bp.pin_input_boundary);
+
+        // Frame 2: release after Cancelled must not continue/finish drag or trigger stale aim release.
+        let mut post_dragged = true;
+        let mut post_stopped = true;
+        let mut post_aim_clicked = true;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.06),
+            focused: true,
+            events: vec![egui::Event::PointerMoved(p2), ptr_ev(p2, false)],
+            ..Default::default()
+        }, |ui| {
+            let resp = ui.interact(drag_rect, drag_id, Sense::drag());
+            post_dragged = resp.dragged();
+            post_stopped = resp.drag_stopped();
+            let aim = PinPointerAim::sample(ui, "bp-pin-steam-contact", aim_surface, true);
+            post_aim_clicked = aim.target(ui, screen, drag_rect, Id::new("m29h-post-cancel-btn"), true).1;
+        });
+        textures.finish(&mut out);
+        assert!(!post_dragged && !post_stopped, "stop_dragging on Cancelled must cancel active drag");
+        assert!(!post_aim_clicked, "cleared PinPointerAim must not click after Cancelled release");
+    }
 }
