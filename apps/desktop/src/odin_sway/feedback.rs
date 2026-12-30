@@ -1358,6 +1358,93 @@ pub(crate) fn observe_display_mode_hint(wake: u64, generation: u64, connector: &
 /// Nonblocking scheduling: a single worker, one current request ticket,
 /// finite read time and bounded failure backoff. A stale request can never
 /// publish a result after its scope/sequence changes.
+pub(crate) use super::ipc::ManagedHdrProfile;
+
+/// Verified managed G22 receipt pinned to the authenticated Sway socket
+/// instance key `(dev, inode, ctime, ctime_ns)` so a reconnected or replaced
+/// compositor socket can never reuse an older connection's revision algebra.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScopedManagedHdrReceipt {
+    pub connection_key: (u64, u64, i64, i64),
+    pub profile: ManagedHdrProfile,
+}
+
+impl SocketInstance {
+    fn key(&self) -> (u64, u64, i64, i64) {
+        (self.dev, self.inode, self.ctime, self.ctime_ns)
+    }
+}
+
+/// Admit a live managed G22 IPC probe only when the broker's active watch is
+/// unretired for `scope` and no observed output proves an external connector
+/// or PQ HDR signaling/mapping (which are strict no-op paths).
+fn managed_hdr_cache_allows_probe<P: Clone>(
+    cache: &FeedbackCache,
+    scope: &DisplayScope,
+    now: std::time::Instant,
+    watch: Option<&DisplayWatch<P>>,
+) -> Option<DisplayWatch<P>> {
+    if cache.scope.as_ref() != Some(scope) {
+        return None;
+    }
+    let watch = watch?.clone();
+    if *watch.retired.borrow() {
+        return None;
+    }
+    if let Some(accepted) = cache.current_receipt(scope, now) {
+        let obs = &accepted.receipt.observation;
+        if obs.target.mode.connector != "DSI-1"
+            || obs.hdr == Some(true)
+            || obs.dsi.is_some_and(|(frame, _)| matches!(frame.mode, DsiAppliedMode::StandardPq | DsiAppliedMode::NativePq))
+        {
+            return None;
+        }
+    }
+    Some(watch)
+}
+
+/// The actual paired compositor owns admission, request revision and the
+/// physical receipt. Reuse the existing supervised peer/watch and pin the
+/// socket instance/wake across connect and response; an env hint is insufficient.
+pub(crate) async fn read_or_select_managed_hdr(
+    wake: u64,
+    edit: Option<(ManagedHdrProfile, u8)>,
+) -> Option<ScopedManagedHdrReceipt> {
+    use super::recording_scope::ManagedPeer;
+    use crate::odin_resume::recovery::global_wake_epoch;
+    let req = Request::detect(false)?;
+    let scope = display_scope(wake)?;
+    if scope.connection.as_ref() != Some(&req.display_connection()) {
+        return None;
+    }
+    let watch = {
+        let cache = DISPLAY_FEEDBACK.try_lock().ok()?;
+        managed_hdr_cache_allows_probe(&cache, &scope, std::time::Instant::now(), cache.watch.as_ref())?
+    };
+    let current = || {
+        global_wake_epoch() == wake
+            && !*watch.retired.borrow()
+            && socket_instance(&req.socket).as_ref() == Some(&watch.connection)
+            && ManagedPeer::current().as_ref() == Some(&watch.peer)
+    };
+    if !current() {
+        return None;
+    }
+    let mut socket = timeout(Duration::from_millis(200), UnixStream::connect(&req.socket))
+        .await
+        .ok()?
+        .ok()?;
+    let credential = socket.peer_cred().ok()?;
+    if credential.pid() != Some(req.pid) || credential.uid() != unsafe { libc::geteuid() } || !current() {
+        return None;
+    }
+    let profile = ipc::managed_hdr_profile(&mut socket, edit).await?;
+    current().then_some(ScopedManagedHdrReceipt {
+        connection_key: watch.connection.key(),
+        profile,
+    })
+}
+
 pub(crate) fn schedule_display_feedback(ctx: &egui::Context, wake: u64) {
     schedule_display_feedback_inner(ctx, wake, None);
 }
@@ -2857,5 +2944,80 @@ mod tests {
         assert_eq!(summary.refresh_mhz, Some(60000));
         assert_eq!(summary.hdr, Some(true));
         assert_eq!(summary.view, None);
+    }
+
+    #[test]
+    fn managed_hdr_probe_gate_blocks_external_pq_retired_watch_and_wrong_scope() {
+        let now = std::time::Instant::now();
+        let conn = DisplayConnection { socket: PathBuf::from("/tmp/sway.sock"), pid: 42 };
+        let scope = DisplayScope { wake: 5, connection: Some(conn.clone()) };
+        let other_scope = DisplayScope { wake: 6, connection: Some(conn) };
+        let sock = SocketInstance { dev: 1, inode: 2, ctime: 3, ctime_ns: 4 };
+        let (watch, _rx) = DisplayWatch::acknowledged(41u32, sock.clone(), 100);
+        let make_obs = |connector: &str, hdr: Option<bool>, dsi: Option<DsiAppliedMode>| DisplayObservation {
+            target: DisplayTarget {
+                mode: CurrentOutputMode {
+                    connector: connector.to_owned(),
+                    width_px: 1080,
+                    height_px: 1920,
+                    refresh_mhz: 120000,
+                },
+                node_id: Some(7),
+            },
+            hdr,
+            direct_scanout: Some(true),
+            output_flip: None,
+            dsi: dsi.map(|mode| (DsiFrame { node: 7, epoch: 10, seq: 1, ns: 20, mode }, now + Duration::from_secs(1))),
+            dsi_contract_seen: dsi.is_some(),
+            game_series: None,
+            live: None,
+        };
+        let mut cache = FeedbackCache {
+            scope: Some(scope.clone()),
+            seq: 1,
+            observed_generation: 1,
+            ..Default::default()
+        };
+        let set_obs = |cache: &mut FeedbackCache, observation: DisplayObservation| {
+            cache.accepted = Some(AcceptedDisplay {
+                scope: scope.clone(),
+                request: 1,
+                observed_generation: 1,
+                began: now,
+                received: now,
+                receipt: ScopedDisplayReceipt {
+                    connection: sock.clone(),
+                    observation,
+                    direct_expires: Some(now + Duration::from_secs(1)),
+                },
+            });
+        };
+
+        // Internal DSI-1 Auto-HDR / SDR paths are eligible for G22_PROFILE1 probing.
+        set_obs(&mut cache, make_obs("DSI-1", Some(false), Some(DsiAppliedMode::Auto)));
+        assert_eq!(
+            managed_hdr_cache_allows_probe(&cache, &scope, now, Some(&watch)).map(|w| w.connection.key()),
+            Some((1, 2, 3, 4))
+        );
+        set_obs(&mut cache, make_obs("DSI-1", Some(false), None));
+        assert!(managed_hdr_cache_allows_probe(&cache, &scope, now, Some(&watch)).is_some());
+
+        // External connector, PQ signaling, StandardPq, NativePq, and wrong scope are blocked.
+        for blocked in [
+            make_obs("DP-1", Some(false), None),
+            make_obs("DSI-1", Some(true), None),
+            make_obs("DSI-1", Some(false), Some(DsiAppliedMode::StandardPq)),
+            make_obs("DSI-1", Some(false), Some(DsiAppliedMode::NativePq)),
+        ] {
+            set_obs(&mut cache, blocked);
+            assert!(managed_hdr_cache_allows_probe(&cache, &scope, now, Some(&watch)).is_none());
+        }
+        set_obs(&mut cache, make_obs("DSI-1", Some(false), Some(DsiAppliedMode::Auto)));
+        assert!(managed_hdr_cache_allows_probe(&cache, &other_scope, now, Some(&watch)).is_none());
+        assert!(managed_hdr_cache_allows_probe::<u32>(&cache, &scope, now, None).is_none());
+
+        // Retired watch blocks immediately.
+        watch.retired.send_replace(true);
+        assert!(managed_hdr_cache_allows_probe(&cache, &scope, now, Some(&watch)).is_none());
     }
 }

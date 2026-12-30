@@ -241,6 +241,160 @@ async fn request<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, kind: u32, body: 
     request_with_timeout(s, kind, body, IPC_WRITE_TIMEOUT, IPC_READ_TIMEOUT).await
 }
 
+/// Paired G22 protocol v1 names one exact built-in Uniform table epoch and
+/// the only Phase-1 reviewed selections (Stock and SoftHighlights). This is
+/// not an output or input authority; Sway owns admission and per-flip proof.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManagedHdrProfile {
+    pub(crate) version: u8,
+    pub(crate) output: u64,
+    pub(crate) activation: u64,
+    pub(crate) binding: u64,
+    pub(crate) revision: u64,
+    pub(crate) selected: u8,
+    #[serde(deserialize_with = "deserialize_hdr_applied")]
+    pub(crate) applied: Option<u8>,
+    #[serde(deserialize_with = "deserialize_hdr_applied")]
+    pub(crate) confirmed: Option<u8>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn deserialize_hdr_applied<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<u8>, D::Error> {
+    <Option<u8> as serde::Deserialize>::deserialize(d)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ManagedHdrProfile {
+    pub(crate) fn valid(self) -> bool {
+        self.version == 1
+            && self.output != 0
+            && self.activation != 0
+            && self.binding != 0
+            && self.revision >= self.binding
+            && self.selected <= 1
+            && self.applied.is_none_or(|applied| applied == self.selected && self.confirmed == Some(applied))
+            && self.confirmed.is_none_or(|confirmed| confirmed == self.selected)
+    }
+
+    pub(crate) fn unconfirmed(mut self) -> Self {
+        self.applied = None;
+        self.confirmed = None;
+        self
+    }
+
+    pub(crate) fn same_binding(self, other: Self) -> bool {
+        (self.version, self.output, self.activation, self.binding)
+            == (other.version, other.output, other.activation, other.binding)
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) async fn managed_hdr_profile<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut S,
+    edit: Option<(ManagedHdrProfile, u8)>,
+) -> Option<ManagedHdrProfile> {
+    let body = match edit {
+        Some((s, v)) if s.valid() && v <= 1 && v != s.selected => format!(
+            "G22_SET1 {} {} {} {} {} {}",
+            s.version,
+            s.output,
+            s.activation,
+            s.binding,
+            s.revision,
+            v + 1
+        ),
+        Some(_) => return None,
+        None => "G22_PROFILE1".into(),
+    };
+    let packet = encode_ipc_request(ODIN_OWNER, &body).ok()?;
+    let mut out = tokio::time::timeout(Duration::from_millis(350), async {
+        socket.write_all(&packet).await.ok()?;
+        socket.flush().await.ok()?;
+        let (len, kind) = recv_header(socket).await.ok()?;
+        if kind != ODIN_OWNER || !(2..=255).contains(&len) {
+            return None;
+        }
+        let mut reply = vec![0u8; len];
+        socket.read_exact(&mut reply).await.ok()?;
+        if !reply.starts_with(b"{") {
+            return None;
+        }
+        let proof: ManagedHdrProfile = serde_json::from_slice(&reply).ok()?;
+        proof.valid().then_some(proof)
+    })
+    .await
+    .ok()
+    .flatten()?;
+    if let Some((old, requested)) = edit {
+        if !old.same_binding(out) || out.revision <= old.revision || out.selected != requested {
+            return None;
+        }
+        // Even a positive SET receipt acknowledges only the selection.
+        // Only a separate fresh GET after the physical flip can show Applied.
+        out = out.unconfirmed();
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod managed_hdr_profile_tests {
+    use super::*;
+
+    const STOCK: &str = r#"{"version":1,"output":7,"activation":9,"binding":11,"revision":13,"selected":0,"applied":0,"confirmed":0}"#;
+    const SOFT: &str = r#"{"version":1,"output":7,"activation":9,"binding":11,"revision":14,"selected":1,"applied":1,"confirmed":1}"#;
+
+    async fn exchange(body: &str, reply: &str, edit: Option<(ManagedHdrProfile, u8)>) -> Option<ManagedHdrProfile> {
+        let (mut client, mut server) = tokio::io::duplex(512);
+        let server = async {
+            let expected = encode_ipc_request(ODIN_OWNER, body).unwrap();
+            let mut request = vec![0; expected.len()];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, expected);
+            server.write_all(&encode_ipc_request(ODIN_OWNER, reply).unwrap()).await.unwrap();
+        };
+        tokio::join!(server, managed_hdr_profile(&mut client, edit)).1
+    }
+
+    #[tokio::test]
+    async fn managed_hdr_set_ack_is_pending_and_only_a_separate_exact_get_can_confirm() {
+        let stock = exchange("G22_PROFILE1", STOCK, None).await.unwrap();
+        let selected = exchange("G22_SET1 1 7 9 11 13 2", SOFT, Some((stock, 1))).await.unwrap();
+        assert_eq!((selected.selected, selected.applied, selected.confirmed), (1, None, None));
+        let confirmed = exchange("G22_PROFILE1", SOFT, None).await.unwrap();
+        assert_eq!((confirmed.selected, confirmed.applied, confirmed.confirmed), (1, Some(1), Some(1)));
+        let restored = STOCK.replace("\"revision\":13", "\"revision\":15");
+        let pending_stock = exchange("G22_SET1 1 7 9 11 14 1", &restored, Some((confirmed, 0))).await.unwrap();
+        assert_eq!((pending_stock.selected, pending_stock.applied, pending_stock.confirmed), (0, None, None));
+        let confirmed_stock = exchange("G22_PROFILE1", &restored, None).await.unwrap();
+        assert_eq!((confirmed_stock.selected, confirmed_stock.applied), (0, Some(0)));
+    }
+
+    #[tokio::test]
+    async fn managed_hdr_rejects_unknown_old_wrong_generation_and_contradictory_feedback() {
+        let stock: ManagedHdrProfile = serde_json::from_str(STOCK).unwrap();
+        for wrong in [
+            SOFT.replace("\"version\":1", "\"version\":2"),
+            SOFT.replace("\"output\":7", "\"output\":8"),
+            SOFT.replace("\"activation\":9", "\"activation\":10"),
+            SOFT.replace("\"binding\":11", "\"binding\":12"),
+            SOFT.replace("\"revision\":14", "\"revision\":13"),
+            SOFT.replace("\"applied\":1", "\"applied\":0"),
+            SOFT.replace(",\"applied\":1", ""),
+            SOFT.replace("\"version\":1", "\"version\":1,\"version\":1"),
+            SOFT.replace("\"confirmed\":1", "\"confirmed\":null"),
+        ] {
+            assert!(exchange("G22_SET1 1 7 9 11 13 2", &wrong, Some((stock, 1))).await.is_none(), "{wrong}");
+        }
+        assert!(exchange("G22_PROFILE1", "{}", None).await.is_none());
+        // Out-of-range mapping ID (> 1) or no-op same selection never writes wire bytes.
+        let (mut client, _server) = tokio::io::duplex(64);
+        assert!(managed_hdr_profile(&mut client, Some((stock, 2))).await.is_none());
+        assert!(managed_hdr_profile(&mut client, Some((stock, 0))).await.is_none());
+    }
+}
+
 /// SEND_TICK accepts a raw fixed UTF-8 body, not a RUN_COMMAND or JSON string.
 async fn send_repaint_tick<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Result<bool> {
     let reply = request(s, SEND_TICK, REPAINT_TICK_PAYLOAD).await?;

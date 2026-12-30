@@ -91,6 +91,24 @@ pub(in super::super) struct Tuning {
 impl Tuning {
     pub(super) const NEUTRAL: Self = Self { ev: 0., mid: 1., sat: 1., shoulder: 0. };
     pub(super) const SOFT: Self = Self { ev: -0.5, mid: 1., sat: 1., shoulder: 0.35 };
+    pub(in super::super) const REVIEWED_STOCK_ID: &'static str = "g22-auto:neutral";
+    pub(in super::super) const REVIEWED_SOFT_ID: &'static str = "g22-auto:soft-highlights";
+    pub(in super::super) const REVIEWED_STOCK_DIGEST: &'static str =
+        "43cbac736fbf0758ce8a1c9692dc3ea9db4b7369e789ef2304ba728dd5981db1";
+    pub(in super::super) const REVIEWED_SOFT_DIGEST: &'static str =
+        "9896fc19819afeffce55660b6ae3b11d9ac3b2638752d9b75f3d677d42b4b619";
+
+    /// Phase 1 admits only the two reviewed built-in G22 tables; custom EV/mid/sat/shoulder
+    /// vectors have no reviewed runtime table contract and remain strictly preview-only.
+    pub(in super::super) fn reviewed_builtin_id(self) -> Option<&'static str> {
+        if self == Self::NEUTRAL {
+            Some(Self::REVIEWED_STOCK_ID)
+        } else if self == Self::SOFT {
+            Some(Self::REVIEWED_SOFT_ID)
+        } else {
+            None
+        }
+    }
 
     pub(in super::super) fn parse(method: &str) -> Result<Self, &'static str> {
         const BAD: &str = "expected g22-auto:<neutral|soft-highlights>[:ev=-2..2,mid=0.5..2,sat=0..1.5,shoulder=0..1]";
@@ -129,7 +147,15 @@ impl Tuning {
     // function. Preview grid coordinates are exact fitted LUT knots, not RGB
     // screen captures, backlight settings or proof of an applied output.
     pub(super) fn map_source(self, curve: Curve, encoded: [f64; 3]) -> [f64; 3] {
-        self.apply(curve.map(encoded))
+        let original = curve.map(encoded);
+        // The paired runtime Soft preset is derived from the actual stock
+        // table's stored 16-bit knots. Use those same knots in both previews
+        // and the offline export. Arbitrary draft combinations remain preview.
+        if self == Self::SOFT {
+            self.apply(original.map(|v| (v.clamp(0., 1.) * 65535.).round() / 65535.))
+        } else {
+            self.apply(original)
+        }
     }
 
     pub(super) fn from_steps(indices: [usize; 4]) -> Option<Self> {

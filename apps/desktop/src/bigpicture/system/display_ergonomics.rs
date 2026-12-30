@@ -3455,3 +3455,425 @@ pub(crate) mod live_output {
         }
     }
 }
+
+// ============================================================================
+// Output-Scoped Managed Native G22 HDR Mapping Preferences (Phase 1)
+// ============================================================================
+
+/// Color settings store shared with `DisplayColorPersist` via field-level CAS,
+/// preserving SDR `color_settings` and `night_mode` without modifying them.
+pub(crate) const DISPLAY_HDR_MAPPING_FILENAME: &str = "display-color.json";
+pub(crate) const HDR_MAPPING_SCHEMA_VERSION: u8 = 1;
+pub(crate) const ODIN_INTERNAL_AUTO_SDR_CONNECTOR: &str = "DSI-1";
+pub(crate) const ODIN_INTERNAL_AUTO_SDR_PIPELINE: &str = "odin-native-g22-auto-sdr";
+
+/// Reviewed Phase-1 built-in native G22 Auto-HDR mapping IDs.
+/// Arbitrary EV/mid/sat/shoulder vectors have no reviewed compositor/table
+/// contract and remain strictly preview-only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ManagedHdrMappingId {
+    #[default]
+    Stock,
+    SoftHighlights,
+}
+
+#[allow(dead_code)]
+impl ManagedHdrMappingId {
+    pub(crate) const fn wire_id(self) -> u8 {
+        match self {
+            Self::Stock => 0,
+            Self::SoftHighlights => 1,
+        }
+    }
+
+    pub(crate) const fn from_wire_id(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(Self::Stock),
+            1 => Some(Self::SoftHighlights),
+            _ => None,
+        }
+    }
+
+    /// Non-zero decimal profile argument for Sway's `G22_SET1` wire protocol.
+    #[allow(dead_code)]
+    pub(crate) const fn protocol_arg(self) -> u8 {
+        self.wire_id() + 1
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn token(self) -> &'static str {
+        match self {
+            Self::Stock => "g22-auto:neutral",
+            Self::SoftHighlights => "g22-auto:soft-highlights",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn from_token(token: &str) -> Option<Self> {
+        match token {
+            "g22-auto:neutral" => Some(Self::Stock),
+            "g22-auto:soft-highlights" => Some(Self::SoftHighlights),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn steps(self) -> [usize; 4] {
+        match self {
+            Self::Stock => [8, 2, 4, 0],
+            Self::SoftHighlights => [6, 2, 4, 7],
+        }
+    }
+
+    /// Only exact reviewed Phase-1 presets map to a persistable/runtime ID.
+    /// Any custom EV/mid/sat/shoulder slider combination returns `None`.
+    pub(crate) const fn from_steps(steps: [usize; 4]) -> Option<Self> {
+        match steps {
+            [8, 2, 4, 0] => Some(Self::Stock),
+            [6, 2, 4, 7] => Some(Self::SoftHighlights),
+            _ => None,
+        }
+    }
+}
+
+/// Output identity key for persisted HDR mapping preferences.
+/// Phase 1 admits ONLY the managed native Odin internal `DSI-1` `AUTO_SDR` path;
+/// PQ outputs, external connectors, virtual displays, and unknown paths are no-ops.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct HdrOutputIdentity {
+    pub connector: String,
+    pub pipeline: String,
+}
+
+#[allow(dead_code)]
+impl HdrOutputIdentity {
+    pub(crate) fn odin_internal_auto_sdr() -> Self {
+        Self {
+            connector: ODIN_INTERNAL_AUTO_SDR_CONNECTOR.to_owned(),
+            pipeline: ODIN_INTERNAL_AUTO_SDR_PIPELINE.to_owned(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(connector: &str, pipeline: &str) -> Self {
+        Self {
+            connector: connector.to_owned(),
+            pipeline: pipeline.to_owned(),
+        }
+    }
+
+    pub(crate) fn storage_key(&self) -> Option<String> {
+        (self.connector == ODIN_INTERNAL_AUTO_SDR_CONNECTOR
+            && self.pipeline == ODIN_INTERNAL_AUTO_SDR_PIPELINE)
+            .then(|| format!("{}:{}", self.connector, self.pipeline))
+    }
+
+    pub(crate) fn is_managed_odin_internal_auto_sdr(&self) -> bool {
+        self.storage_key().is_some()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SavedHdrMapping {
+    pub version: u8,
+    pub mapping: ManagedHdrMappingId,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct HdrMappingPreferences {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub hdr_mappings: std::collections::BTreeMap<String, SavedHdrMapping>,
+}
+
+#[allow(dead_code)]
+impl HdrMappingPreferences {
+    fn validate(&self) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        if self.hdr_mappings.len() > 16 {
+            return Err(Error::new(ErrorKind::InvalidData, "too many HDR mapping entries"));
+        }
+        for (key, entry) in &self.hdr_mappings {
+            if key.is_empty()
+                || key.len() > 96
+                || !key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.'))
+                || entry.version != HDR_MAPPING_SCHEMA_VERSION
+            {
+                return Err(Error::new(ErrorKind::InvalidData, "invalid HDR mapping preference entry"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mapping_for(&self, identity: &HdrOutputIdentity) -> Option<ManagedHdrMappingId> {
+        let key = identity.storage_key()?;
+        Some(self.hdr_mappings.get(&key).map_or(ManagedHdrMappingId::Stock, |entry| entry.mapping))
+    }
+
+    fn with_mapping(&self, identity: &HdrOutputIdentity, mapping: ManagedHdrMappingId) -> Option<Self> {
+        let key = identity.storage_key()?;
+        let mut next = self.clone();
+        if mapping == ManagedHdrMappingId::Stock {
+            next.hdr_mappings.remove(&key);
+        } else {
+            next.hdr_mappings.insert(
+                key,
+                SavedHdrMapping { version: HDR_MAPPING_SCHEMA_VERSION, mapping },
+            );
+        }
+        Some(next)
+    }
+}
+
+/// Strictly read per-output HDR mapping preferences from an owner-private JSON file.
+/// Missing file returns empty defaults (`Stock`); symlinks, oversized files,
+/// non-object JSON, unknown fields, or unsupported versions fail closed.
+#[allow(dead_code)]
+pub(crate) fn read_hdr_mapping_preferences_at(path: &Path) -> std::io::Result<HdrMappingPreferences> {
+    use std::io::{Error, ErrorKind, Read};
+    let meta = match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HdrMappingPreferences::default()),
+        result => result?,
+    };
+    if !meta.is_file() || meta.len() > PREFERENCE_FILE_LIMIT {
+        return Err(Error::new(ErrorKind::InvalidData, "invalid HDR mapping preference file"));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    std::fs::File::open(path)?.take(PREFERENCE_FILE_LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > PREFERENCE_FILE_LIMIT {
+        return Err(Error::new(ErrorKind::InvalidData, "HDR mapping preference file exceeds limit"));
+    }
+    let raw: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
+    if !raw.is_object() {
+        return Err(Error::new(ErrorKind::InvalidData, "HDR mapping preference document must be an object"));
+    }
+    let prefs: HdrMappingPreferences = serde_json::from_value(raw)
+        .map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
+    prefs.validate()?;
+    Ok(prefs)
+}
+
+#[allow(dead_code)]
+pub(crate) fn read_hdr_mapping_preference_at(
+    path: &Path,
+    identity: &HdrOutputIdentity,
+) -> std::io::Result<ManagedHdrMappingId> {
+    if !identity.is_managed_odin_internal_auto_sdr() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "HDR mapping preference requires managed internal AUTO_SDR output identity",
+        ));
+    }
+    let prefs = read_hdr_mapping_preferences_at(path)?;
+    prefs.mapping_for(identity).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "unsupported HDR output identity")
+    })
+}
+
+/// Atomically persist a reviewed built-in HDR mapping preference for `identity`
+/// with CAS conflict rejection and verified readback. Never modifies SDR
+/// `color_settings` or `night_mode`, and rejects unsupported output identities.
+#[allow(dead_code)]
+pub(crate) fn commit_hdr_mapping_preference_at(
+    path: &Path,
+    identity: &HdrOutputIdentity,
+    expected: ManagedHdrMappingId,
+    desired: ManagedHdrMappingId,
+) -> std::io::Result<ManagedHdrMappingId> {
+    use std::io::{Error, ErrorKind};
+    if !identity.is_managed_odin_internal_auto_sdr() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "HDR mapping preference requires managed internal AUTO_SDR output identity",
+        ));
+    }
+    let current = read_hdr_mapping_preferences_at(path)?;
+    let observed_before = current
+        .mapping_for(identity)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "unsupported HDR output identity"))?;
+    if observed_before != expected {
+        return Err(Error::new(ErrorKind::WouldBlock, "HDR mapping preference changed"));
+    }
+    let next = current
+        .with_mapping(identity, desired)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "unsupported HDR output identity"))?;
+    if next == current {
+        return Ok(desired);
+    }
+    let merged = persist_preference_fields(path, &current, &next, HdrMappingPreferences::default())?;
+    merged.validate()?;
+    let readback = read_hdr_mapping_preference_at(path, identity)?;
+    if readback != desired || merged.mapping_for(identity) != Some(desired) {
+        return Err(Error::new(ErrorKind::InvalidData, "HDR mapping preference readback mismatch"));
+    }
+    Ok(readback)
+}
+
+#[allow(dead_code)]
+pub(crate) fn read_hdr_mapping_preference(identity: &HdrOutputIdentity) -> std::io::Result<ManagedHdrMappingId> {
+    let path = client::store::config_dir().join(DISPLAY_HDR_MAPPING_FILENAME);
+    read_hdr_mapping_preference_at(&path, identity)
+}
+
+#[allow(dead_code)]
+pub(crate) fn commit_hdr_mapping_preference(
+    identity: &HdrOutputIdentity,
+    expected: ManagedHdrMappingId,
+    desired: ManagedHdrMappingId,
+) -> std::io::Result<ManagedHdrMappingId> {
+    let path = client::store::config_dir().join(DISPLAY_HDR_MAPPING_FILENAME);
+    commit_hdr_mapping_preference_at(&path, identity, expected, desired)
+}
+
+#[cfg(test)]
+mod hdr_mapping_preference_tests {
+    use super::*;
+
+    #[test]
+    fn hdr_mapping_persists_by_output_identity_with_atomic_readback_and_preserves_sdr() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DISPLAY_HDR_MAPPING_FILENAME);
+        let odin = HdrOutputIdentity::odin_internal_auto_sdr();
+
+        // Seed realistic SDR color_settings and night_mode in display-color.json.
+        let initial = serde_json::json!({
+            "color_settings": {
+                "preset": "custom",
+                "vibrancy": 1.25,
+                "temperature_k": 5800
+            },
+            "night_mode": {
+                "enabled": true,
+                "use_schedule": true,
+                "schedule": { "start_minute": 1320, "end_minute": 420 },
+                "color_temp_kelvin": 3500
+            }
+        });
+        save_json_atomic_private(&path, &serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+
+        assert_eq!(read_hdr_mapping_preference_at(&path, &odin).unwrap(), ManagedHdrMappingId::Stock);
+        assert_eq!(
+            commit_hdr_mapping_preference_at(
+                &path,
+                &odin,
+                ManagedHdrMappingId::Stock,
+                ManagedHdrMappingId::SoftHighlights,
+            )
+            .unwrap(),
+            ManagedHdrMappingId::SoftHighlights
+        );
+
+        // Reopen readback confirms SoftHighlights while SDR & Night Mode stay identical.
+        assert_eq!(
+            read_hdr_mapping_preference_at(&path, &odin).unwrap(),
+            ManagedHdrMappingId::SoftHighlights
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(doc["color_settings"], initial["color_settings"]);
+        assert_eq!(doc["night_mode"], initial["night_mode"]);
+        assert_eq!(
+            doc["hdr_mappings"]["DSI-1:odin-native-g22-auto-sdr"],
+            serde_json::json!({ "version": 1, "mapping": "soft-highlights" })
+        );
+
+        // Stale CAS expected value is rejected without mutating disk.
+        let err = commit_hdr_mapping_preference_at(
+            &path,
+            &odin,
+            ManagedHdrMappingId::Stock,
+            ManagedHdrMappingId::SoftHighlights,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+        // Reverting to Stock clears the HDR entry and never touches SDR or Night Mode.
+        assert_eq!(
+            commit_hdr_mapping_preference_at(
+                &path,
+                &odin,
+                ManagedHdrMappingId::SoftHighlights,
+                ManagedHdrMappingId::Stock,
+            )
+            .unwrap(),
+            ManagedHdrMappingId::Stock
+        );
+        assert_eq!(read_hdr_mapping_preference_at(&path, &odin).unwrap(), ManagedHdrMappingId::Stock);
+        let reverted: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(reverted["color_settings"], initial["color_settings"]);
+        assert_eq!(reverted["night_mode"], initial["night_mode"]);
+        assert!(reverted.get("hdr_mappings").is_none());
+    }
+
+    #[test]
+    fn hdr_mapping_rejects_external_pq_unknown_identities_and_corrupt_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DISPLAY_HDR_MAPPING_FILENAME);
+        let odin = HdrOutputIdentity::odin_internal_auto_sdr();
+
+        for unsupported in [
+            HdrOutputIdentity::new("DP-1", ODIN_INTERNAL_AUTO_SDR_PIPELINE),
+            HdrOutputIdentity::new("HDMI-A-1", ODIN_INTERNAL_AUTO_SDR_PIPELINE),
+            HdrOutputIdentity::new("HEADLESS-1", ODIN_INTERNAL_AUTO_SDR_PIPELINE),
+            HdrOutputIdentity::new("DSI-1", "standard-pq"),
+            HdrOutputIdentity::new("DSI-1", "native-pq"),
+            HdrOutputIdentity::new("DSI-1", "unknown"),
+            HdrOutputIdentity::new("", ""),
+        ] {
+            assert!(!unsupported.is_managed_odin_internal_auto_sdr());
+            assert_eq!(
+                read_hdr_mapping_preference_at(&path, &unsupported).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                commit_hdr_mapping_preference_at(
+                    &path,
+                    &unsupported,
+                    ManagedHdrMappingId::Stock,
+                    ManagedHdrMappingId::SoftHighlights,
+                )
+                .unwrap_err()
+                .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+        assert!(!path.exists(), "unsupported identities must never create or write files");
+
+        // Custom EV vectors are strictly preview-only, never mapped to a reviewed ID.
+        assert_eq!(ManagedHdrMappingId::from_steps([8, 2, 4, 0]), Some(ManagedHdrMappingId::Stock));
+        assert_eq!(ManagedHdrMappingId::from_steps([6, 2, 4, 7]), Some(ManagedHdrMappingId::SoftHighlights));
+        assert_eq!(ManagedHdrMappingId::from_steps([10, 2, 4, 7]), None);
+        assert_eq!(ManagedHdrMappingId::from_steps([6, 3, 4, 7]), None);
+        assert_eq!(ManagedHdrMappingId::from_steps([6, 2, 5, 7]), None);
+        assert_eq!(ManagedHdrMappingId::from_steps([6, 2, 4, 12]), None);
+
+        // Malformed, wrong-version, unknown-field, or custom-vector JSON fails closed without overwrite.
+        for bad in [
+            "{malformed",
+            "[]",
+            r#"{"hdr_mappings":{"DSI-1:odin-native-g22-auto-sdr":{"version":2,"mapping":"soft-highlights"}}}"#,
+            r#"{"hdr_mappings":{"DSI-1:odin-native-g22-auto-sdr":{"version":1,"mapping":"custom-ev"}}}"#,
+            r#"{"hdr_mappings":{"DSI-1:odin-native-g22-auto-sdr":{"version":1,"mapping":"soft-highlights","ev":0.5}}}"#,
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(
+                read_hdr_mapping_preference_at(&path, &odin).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData,
+                "{bad}"
+            );
+            assert!(
+                commit_hdr_mapping_preference_at(
+                    &path,
+                    &odin,
+                    ManagedHdrMappingId::Stock,
+                    ManagedHdrMappingId::SoftHighlights,
+                )
+                .is_err(),
+                "{bad}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+    }
+}

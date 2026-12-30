@@ -8,6 +8,36 @@ use std::time::Duration;
 
 mod lut;
 
+use crate::bigpicture::system::display_ergonomics::ManagedHdrMappingId;
+
+/// Phase-1 managed runtime mapping IDs map strictly to the two embedded,
+/// SHA-256-pinned G22 tables built into the paired wlroots patch. Custom
+/// EV/mid/sat/shoulder vectors remain offline/preview-only and never grant
+/// runtime activation or persistence.
+#[allow(dead_code)]
+pub(crate) fn reviewed_g22_mapping_token(id: ManagedHdrMappingId) -> &'static str {
+    match id {
+        ManagedHdrMappingId::Stock => lut::tuning::Tuning::REVIEWED_STOCK_ID,
+        ManagedHdrMappingId::SoftHighlights => lut::tuning::Tuning::REVIEWED_SOFT_ID,
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn reviewed_g22_mapping_digest(id: ManagedHdrMappingId) -> &'static str {
+    match id {
+        ManagedHdrMappingId::Stock => lut::tuning::Tuning::REVIEWED_STOCK_DIGEST,
+        ManagedHdrMappingId::SoftHighlights => lut::tuning::Tuning::REVIEWED_SOFT_DIGEST,
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn reviewed_g22_mapping_from_token(token: &str) -> Option<ManagedHdrMappingId> {
+    let expected = ManagedHdrMappingId::from_token(token)?;
+    let parsed = lut::tuning::Tuning::parse(token).ok()?;
+    let reviewed = parsed.reviewed_builtin_id()?;
+    (reviewed == reviewed_g22_mapping_token(expected)).then_some(expected)
+}
+
 // These entry points consume no account settings and never open DRM.
 // The binary is a pair of colorop DATA payloads, not a calibration file.
 pub(super) fn model() -> super::Result<()> {
@@ -630,5 +660,37 @@ mod tests {
         payload.resize(MAX_BYTES + 1, b' ');
         assert!(inspect(&payload).is_none());
         assert!(inspect(b"").is_none());
+    }
+
+    #[test]
+    fn reviewed_g22_builtin_tables_match_pinned_wlroots_digests_and_reject_custom_vectors() {
+        use sha2::{Digest, Sha256};
+
+        for id in [ManagedHdrMappingId::Stock, ManagedHdrMappingId::SoftHighlights] {
+            let token = reviewed_g22_mapping_token(id);
+            assert_eq!(reviewed_g22_mapping_from_token(token), Some(id));
+            let tuning = lut::tuning::Tuning::parse(token).unwrap();
+            assert_eq!(tuning.reviewed_builtin_id(), Some(token));
+            let bytes = lut::Tables::tuned_bytes(tuning).unwrap();
+            assert_eq!(bytes.len(), 82_720);
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            assert_eq!(digest, reviewed_g22_mapping_digest(id), "{token}");
+        }
+
+        // Custom EV vectors and non-G22 tokens are never admitted as reviewed runtime IDs.
+        for rejected in [
+            "g22-auto:neutral:ev=0.5",
+            "g22-auto:soft-highlights:shoulder=0.7",
+            "g22-auto:neutral:sat=0",
+            "g22-auto:neutral:mid=1.5",
+            "g22-auto:soft-highlights:ev=0,mid=1,sat=1,shoulder=0",
+            "dsi650-pq",
+            "uniform",
+            "pq2020-to-native",
+            "",
+        ] {
+            assert_eq!(reviewed_g22_mapping_from_token(rejected), None, "{rejected}");
+        }
+        assert!(lut::tuning::Tuning::parse("g22-auto:neutral:ev=0.5").unwrap().reviewed_builtin_id().is_none());
     }
 }

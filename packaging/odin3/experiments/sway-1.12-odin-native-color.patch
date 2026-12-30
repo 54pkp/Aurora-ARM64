@@ -1,7 +1,7 @@
 diff --git a/include/sway/ipc-server.h b/include/sway/ipc-server.h
 --- a/include/sway/ipc-server.h
 +++ b/include/sway/ipc-server.h
-@@ -1,12 +1,38 @@
+@@ -1,12 +1,41 @@
  #ifndef _SWAY_IPC_SERVER_H
  #define _SWAY_IPC_SERVER_H
  #include <sys/socket.h>
@@ -37,6 +37,9 @@ diff --git a/include/sway/ipc-server.h b/include/sway/ipc-server.h
 +		bool physical, bool verified);
 +struct wlr_surface *ipc_odin_game_surface(struct sway_output *out, bool *auto_sdr,
 +		struct timespec *g22_apply_after);
++uint64_t ipc_odin_profile_render(struct sway_output *out, bool *soft);
++void ipc_odin_profile_present(struct sway_output *out, const struct wlr_output_event_present *event);
++void ipc_odin_profile_failed(struct sway_output *out, uint64_t revision);
  
  void ipc_init(struct sway_server *server);
  
@@ -59,9 +62,9 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  #include "sway/output.h"
  #include "sway/server.h"
  #include "sway/input/input-manager.h"
-@@ -55,16 +60,1202 @@
+@@ -55,16 +60,1376 @@
  	enum ipc_command_type pending_type;
-+	bool odin_seen, odin_tear_only, odin_tear_owner_only;
++	bool odin_seen, odin_tear_only, odin_tear_owner_only, odin_profile_only;
  };
  
 +// Private to the matched Odin Sway/wlroots pair. Included only by ipc-server.c.
@@ -82,6 +85,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +
 +#define ODIN_NATIVE_REQUEST 0x4f44494eu
 +#define ODIN_G22_PREVIEW_SECONDS 170
++#define ODIN_G22_PROFILE_VERSION 1
 +
 +struct odin_watch {
 +	int fd;
@@ -107,6 +111,29 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +	struct wl_listener unmap;
 +	uint64_t app_id, birth, dev, ino, view_id;
 +} odin_color;
++/* A single, volatile preference in the same bind and output activation.
++ * The monotonically issued stamps never get reused by a later bind. */
++static struct {
++	uint64_t serial, binding, output, activation, revision, capable_binding;
++	struct timespec pending_until;
++	bool soft;
++} odin_profile;
++
++static uint64_t odin_profile_next(void) {
++	return odin_profile.serial == UINT64_MAX ? 0 : ++odin_profile.serial;
++}
++
++static void odin_profile_retire_output(void) {
++	odin_profile.output = odin_profile.activation = 0;
++	odin_profile.revision = odin_profile.capable_binding = 0;
++	odin_profile.pending_until = (struct timespec){0};
++	odin_profile.soft = false;
++}
++
++static void odin_profile_clear(void) {
++	odin_profile_retire_output();
++	odin_profile.binding = 0;
++}
 +
 +// The non-HDR supervisor and its pinned game have independent lifetimes.
 +// This state never becomes a colour BIND and cannot write any colour state.
@@ -232,6 +259,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +}
 +
 +void ipc_odin_headroom_topology_changed(void) {
++	if (!root || !root->outputs || root->outputs->length != 1) odin_profile_retire_output();
 +	if (odin_tear.client && (!root || !root->outputs || root->outputs->length != 1 ||
 +			root->outputs->items[0] != odin_tear.output)) {
 +		odin_tear_revoke();
@@ -333,6 +361,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +	if (odin_color.binding) {
 +		odin_menu_invalidate();
 +		bool headroom_target = odin_color.headroom_owner && odin_color.auto_sdr;
++		odin_profile_clear();
 +		odin_color.binding = NULL;
 +		odin_color.auto_sdr = false;
 +		odin_color.g22_apply_after = (struct timespec){0};
@@ -693,6 +722,9 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +	wl_signal_add(&con->view->surface->events.unmap, &odin_color.unmap);
 +	odin_color.birth = v[2]; // already verified against the pinned game pidfd
 +	odin_color.binding = client;
++	odin_profile_clear();
++	if (request_sdr && odin_color.g22_policy != ODIN_G22_LEGACY)
++		odin_profile.binding = odin_profile_next();
 +	odin_color.auto_sdr = request_sdr;
 +	odin_color.g22_apply_after = g22_apply_after;
 +	if (request_sdr) {
@@ -956,6 +988,150 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +	return surface;
 +}
 +
++/* Like the existing game binding, this is never a grant based on AppId or a
++ * token alone. The Display overlay can obscure a verified root, so stage
++ * against the same live pinned root; normal scanout rechecks actual source. */
++static bool odin_profile_owner_live(void) {
++	return odin_profile.binding && odin_color.auto_sdr && odin_color.control &&
++		odin_color.binding && odin_open(odin_color.control) && odin_open(odin_color.binding) &&
++		getppid() == odin_color.supervisor && odin_alive(&odin_color.app_watch) &&
++		odin_alive(&odin_color.game_watch);
++}
++
++static struct sway_output *odin_profile_target(void) {
++	if (!odin_profile_owner_live() || !root || !root->outputs ||
++			root->outputs->length != 1 || server.session_lock.lock ||
++			!root_find_container(odin_matches_view, NULL) || !odin_scope()) return NULL;
++	struct sway_output *out = root->outputs->items[0];
++	if (!out || !out->enabled || !out->wlr_output || !out->wlr_output->enabled ||
++			!out->scene_output || !out->odin_map_session || !out->odin_map_session->active ||
++			!out->node.id || !out->odin_map_epoch || strcmp(out->wlr_output->name, "DSI-1"))
++		return NULL;
++	return out;
++}
++
++static bool odin_profile_matches(struct sway_output *out) {
++	return out && odin_profile.revision && out->node.id == odin_profile.output &&
++		out->odin_map_epoch == odin_profile.activation;
++}
++
++static void odin_profile_reset_choice(struct sway_output *out) {
++	odin_profile.soft = false;
++	odin_profile.pending_until = (struct timespec){0};
++	odin_profile.revision = odin_profile_next();
++	odin_profile.output = out->node.id;
++	odin_profile.activation = out->odin_map_epoch;
++	out->odin_tuning_proof = out->odin_tuning_last_proof = 0;
++}
++
++static bool odin_profile_expired(void) {
++	struct timespec due = odin_profile.pending_until, now;
++	if (!due.tv_sec && !due.tv_nsec) return false;
++	return clock_gettime(CLOCK_MONOTONIC, &now) || now.tv_sec > due.tv_sec ||
++		(now.tv_sec == due.tv_sec && now.tv_nsec >= due.tv_nsec);
++}
++
++uint64_t ipc_odin_profile_render(struct sway_output *out, bool *soft) {
++	*soft = false;
++	/* Caller just received the existing exact-game grant. Do not re-read
++	 * procfs or walk surfaces a second time on every eligible frame. */
++	if (!out || !odin_profile.binding || !out->odin_map_epoch || !out->odin_map_session ||
++			!out->odin_map_session->active) return 0;
++	if (!odin_profile_matches(out)) {
++		odin_profile.capable_binding = 0;
++		odin_profile_reset_choice(out);
++	}
++	if (odin_profile_expired()) odin_profile_reset_choice(out);
++	*soft = odin_profile.soft;
++	return odin_profile.revision;
++}
++
++void ipc_odin_profile_failed(struct sway_output *out, uint64_t revision) {
++	if (revision && revision == odin_profile.revision && odin_profile_matches(out)) {
++		odin_profile.capable_binding = 0;
++		out->odin_tuning_v1 = false;
++		odin_profile_reset_choice(out);
++	}
++}
++
++void ipc_odin_profile_present(struct sway_output *out, const struct wlr_output_event_present *e) {
++	out->odin_tuning_proof = 0;
++	if (e->odin_dsi_tuning_failed_request) {
++		ipc_odin_profile_failed(out, e->odin_dsi_tuning_failed_request);
++		return;
++	}
++	if (!e->odin_dsi_tuning_v1 || !e->odin_dsi_tuning_request ||
++			!odin_profile_matches(out) || !odin_profile_owner_live() ||
++			e->odin_dsi_tuning_request != odin_profile.revision ||
++			(out->odin_tuning_last_proof != odin_profile.revision && out != odin_profile_target()) ||
++			out->odin_map != (odin_profile.soft ? WLR_ODIN_DSI_AUTO_SOFT : WLR_ODIN_DSI_AUTO)) return;
++	if (odin_profile_expired()) {
++		odin_profile_reset_choice(out);
++		odin_damage();
++		return;
++	}
++	out->odin_tuning_v1 = true;
++	odin_profile.capable_binding = odin_profile.binding;
++	odin_profile.pending_until = (struct timespec){0};
++	out->odin_tuning_proof = out->odin_tuning_last_proof = odin_profile.revision;
++}
++
++/* One response from a fresh, credential-checked socket. Only a previously
++ * observed embedded-table Auto frame for this binding enables a selection.
++ * No generic IPC command, output name, raw LUT or filesystem path is accepted. */
++static bool odin_profile_reply(struct ipc_client *client, const char *buf, size_t len, bool first) {
++	bool query = !strcmp(buf, "G22_PROFILE1");
++	bool set = !strncmp(buf, "G22_SET1 ", 9);
++	if (!query && !set) return false;
++	if (!first || client == odin_color.control || client == odin_color.binding) return true;
++	client->odin_profile_only = true;
++	struct ucred peer;
++	socklen_t n = sizeof(peer);
++	bool owner = len == strlen(buf) &&
++		!getsockopt(client->fd, SOL_SOCKET, SO_PEERCRED, &peer, &n) && n == sizeof(peer) &&
++		peer.pid == odin_color.owner && peer.uid == geteuid();
++	struct sway_output *out = owner ? odin_profile_target() : NULL;
++	bool ok = out && odin_profile_matches(out) && out->odin_tuning_v1 &&
++		odin_profile.capable_binding == odin_profile.binding;
++	if (ok && odin_profile_expired()) odin_profile_reset_choice(out);
++	if (ok && set) {
++		uint64_t v[6] = {0};
++		struct timespec due;
++		ok = odin_fields(buf + 9, 6, v) && v[0] == ODIN_G22_PROFILE_VERSION &&
++			v[1] == odin_profile.output && v[2] == odin_profile.activation &&
++			v[3] == odin_profile.binding && v[4] == odin_profile.revision && v[5] >= 1 && v[5] <= 2 &&
++			!clock_gettime(CLOCK_MONOTONIC, &due) && !__builtin_add_overflow(due.tv_sec, 30, &due.tv_sec);
++		bool want_soft = v[5] == 2; // nonzero profile IDs on the existing decimal wire
++		if (ok && want_soft != odin_profile.soft) {
++			uint64_t revision = odin_profile_next();
++			if (!revision) ok = false;
++			else {
++				odin_profile.soft = want_soft;
++				odin_profile.pending_until = due;
++				odin_profile.revision = revision;
++				out->odin_tuning_proof = out->odin_tuning_last_proof = 0;
++				/* No mode/DPMS operation or forced source. Next naturally
++				 * eligible frame re-establishes real proof, if possible. */
++			}
++		}
++	}
++	char reply[256];
++	int sz;
++	if (ok) {
++		const char *applied = out->odin_tuning_proof == odin_profile.revision &&
++			!odin_profile_expired() ? (odin_profile.soft ? "1" : "0") : "null";
++		const char *confirmed = out->odin_tuning_last_proof == odin_profile.revision &&
++			!odin_profile_expired() ? (odin_profile.soft ? "1" : "0") : "null";
++		sz = snprintf(reply, sizeof(reply), "{\"version\":1,\"output\":%"PRIu64
++			",\"activation\":%"PRIu64",\"binding\":%"PRIu64",\"revision\":%"PRIu64
++			",\"selected\":%u,\"applied\":%s,\"confirmed\":%s}", odin_profile.output, odin_profile.activation,
++			odin_profile.binding, odin_profile.revision, odin_profile.soft ? 1u : 0u, applied, confirmed);
++	} else {
++		sz = snprintf(reply, sizeof(reply), "{}");
++	}
++	if (sz > 0 && (size_t)sz < sizeof(reply)) ipc_send_reply(client, ODIN_NATIVE_REQUEST, reply, (uint32_t)sz);
++	return true;
++}
 +// One ticket belongs to the precise bound root, not to another window from
 +// the same PID. The existing colour path intentionally has different rules.
 +static void odin_tear_count_views(struct sway_container *con, void *data) {
@@ -1236,6 +1412,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +	// These hooks run before the actual keyboard change. Revoke eagerly,
 +	// rather than briefly moving or reviving a grant after a focus round trip.
 +	odin_tear_revoke();
++	if (server.session_lock.lock) odin_profile_retire_output();
 +	// Menus become active before the uncompensated overlay is mapped.
 +	// PAUSE restores brightness without consuming the binding or inventing
 +	// a verified OFF. A later verified, eligible ON can raise it again.
@@ -1266,7 +1443,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  	if (ipc_event_source) {
  		wl_event_source_remove(ipc_event_source);
  	}
-@@ -82,6 +1273,14 @@
+@@ -82,6 +1447,14 @@
  }
  
  void ipc_init(struct sway_server *server) {
@@ -1281,7 +1458,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  	ipc_socket = socket(AF_UNIX, SOCK_STREAM, 0);
  	if (ipc_socket == -1) {
  		sway_abort("Unable to create IPC socket");
-@@ -170,7 +1369,7 @@
+@@ -170,7 +1543,7 @@
  		return 0;
  	}
  
@@ -1290,7 +1467,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  	if (!client) {
  		sway_log(SWAY_ERROR, "Unable to allocate ipc client");
  		close(client_fd);
-@@ -565,6 +1764,7 @@
+@@ -565,6 +1938,7 @@
  		return;
  	}
  
@@ -1298,7 +1475,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  	shutdown(client->fd, SHUT_RDWR);
  
  	sway_log(SWAY_INFO, "IPC Client %d disconnected", client->fd);
-@@ -615,6 +1815,18 @@
+@@ -615,6 +1989,22 @@
  		return;
  	}
  
@@ -1306,6 +1483,10 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +	client->odin_seen = true;
 +	if (client->odin_tear_only || client->odin_tear_owner_only) {
 +		ipc_client_disconnect(client); // exactly one request, never recycle a lease socket
++		return;
++	}
++	if (client->odin_profile_only) {
++		ipc_client_disconnect(client);
 +		return;
 +	}
 +	const bool native = (uint32_t)payload_type == ODIN_NATIVE_REQUEST;
@@ -1317,7 +1498,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  	char *buf = malloc(payload_length + 1);
  	if (!buf) {
  		sway_log_errno(SWAY_INFO, "Unable to allocate IPC payload");
-@@ -624,7 +1836,7 @@
+@@ -624,7 +2014,7 @@
  	if (payload_length > 0) {
  		// Payload should be fully available
  		ssize_t received = recv(client->fd, buf, payload_length, 0);
@@ -1326,11 +1507,12 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  		{
  			sway_log_errno(SWAY_INFO, "Unable to receive payload from IPC client");
  			ipc_client_disconnect(client);
-@@ -634,6 +1846,42 @@
+@@ -634,6 +2024,43 @@
  	}
  	buf[payload_length] = '\0';
  
 +	if (native) {
++		if (odin_profile_reply(client, buf, payload_length, first)) { free(buf); return; }
 +		bool receipt = buf[0] == 'R' || buf[0] == 'N';
 +		bool tear = !strncmp(buf, "TEAR1 ", 6);
 +		if (tear && first) {
@@ -1399,7 +1581,7 @@ diff --git a/sway/input/seat.c b/sway/input/seat.c
 diff --git a/include/sway/output.h b/include/sway/output.h
 --- a/include/sway/output.h
 +++ b/include/sway/output.h
-@@ -41,6 +41,14 @@
+@@ -41,6 +41,16 @@
  
  	struct wlr_output *wlr_output;
  	struct wlr_scene_output *scene_output;
@@ -1407,6 +1589,8 @@ diff --git a/include/sway/output.h b/include/sway/output.h
 +	struct wlr_session *odin_map_session;
 +	struct wl_listener odin_map_commit, odin_map_active, odin_map_destroy;
 +	uint64_t odin_map_epoch;
++	uint64_t odin_tuning_proof, odin_tuning_last_proof; // current vs last same-scope physical Auto frame
++	bool odin_tuning_v1; // retired with output/session generation
 +	enum wlr_odin_dsi_mapping odin_map;
 +	bool odin_game_selected;
 +	// Only while the existing repaint timer delays a verified-safe busy retry.
@@ -1414,7 +1598,7 @@ diff --git a/include/sway/output.h b/include/sway/output.h
  	struct sway_server *server;
  	struct wl_list link;
  
-@@ -60,6 +68,7 @@
+@@ -60,6 +70,7 @@
  	struct wl_listener layout_destroy;
  	struct wl_listener destroy;
  	struct wl_listener present;
@@ -1457,7 +1641,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  		return 0;
  	}
  
-@@ -281,6 +296,18 @@
+@@ -281,6 +296,21 @@
  		.color_transform = output->color_transform,
  	};
  
@@ -1467,6 +1651,9 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
 +	opts.odin_native_game_surface = ipc_odin_game_surface(output,
 +		&opts.odin_native_untagged_sdr, &opts.odin_native_g22_apply_after);
 +	bool selected = opts.odin_native_game_surface != NULL;
++	if (selected && opts.odin_native_untagged_sdr) {
++		opts.odin_dsi_tuning_request = ipc_odin_profile_render(output, &opts.odin_dsi_tuning_soft);
++	}
 +	if (output->odin_game_selected != selected) {
 +		output->odin_game_selected = selected;
 +		wlr_damage_ring_add_whole(&output->scene_output->damage_ring);
@@ -1476,10 +1663,11 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  	struct wlr_scene_output *scene_output = output->scene_output;
  	if (!wlr_scene_output_needs_frame(scene_output)) {
  		return 0;
-@@ -289,11 +316,22 @@
+@@ -289,11 +319,23 @@
  	struct wlr_output_state pending;
  	wlr_output_state_init(&pending);
  	if (!wlr_scene_output_build_state(output->scene_output, &pending, &opts)) {
++		ipc_odin_profile_failed(output, opts.odin_dsi_tuning_request);
 +		ipc_odin_headroom_fault(output);
  		wlr_output_state_finish(&pending);
  		return 0;
@@ -1501,7 +1689,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  		pending.tearing_page_flip = true;
  
  		if (!wlr_output_test_state(output->wlr_output, &pending)) {
-@@ -303,15 +341,65 @@
+@@ -303,15 +345,66 @@
  		}
  	}
  
@@ -1533,6 +1721,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
 +				apply_after.tv_nsec == opts.odin_native_g22_apply_after.tv_nsec;
 +		}
 +		if (!retry_busy) {
++			ipc_odin_profile_failed(output, opts.odin_dsi_tuning_request);
 +			ipc_odin_headroom_fault(output);
 +			sway_log(SWAY_ERROR, "Page-flip failed on output %s", output->wlr_output->name);
 +		}
@@ -1568,7 +1757,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  	return 0;
  }
  
-@@ -319,6 +407,12 @@
+@@ -319,6 +412,12 @@
  	struct sway_output *output =
  		wl_container_of(listener, output, frame);
  	if (!output->enabled || !output->wlr_output->enabled) {
@@ -1581,7 +1770,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  		return;
  	}
  
-@@ -433,7 +527,58 @@
+@@ -433,7 +532,62 @@
  	apply_stored_output_configs();
  }
  
@@ -1590,6 +1779,8 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
 +	// CLOCK_MONOTONIC epoch is unique even across destroy/recreate of DSI-1.
 +	static uint64_t last;
 +	struct timespec t;
++	output->odin_tuning_proof = output->odin_tuning_last_proof = 0;
++	output->odin_tuning_v1 = false;
 +	output->odin_map = WLR_ODIN_DSI_UNKNOWN;
 +	output->odin_map_epoch = 0;
 +	if (clock_gettime(CLOCK_MONOTONIC, &t) || t.tv_sec < 0 || t.tv_nsec < 0 ||
@@ -1618,6 +1809,8 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
 +	wl_list_remove(&output->odin_map_active.link);
 +	wl_list_remove(&output->odin_map_destroy.link);
 +	output->odin_map_session = NULL;
++	output->odin_tuning_proof = output->odin_tuning_last_proof = 0;
++	output->odin_tuning_v1 = false;
 +	output->odin_map_epoch = 0;
 +	output->odin_map = WLR_ODIN_DSI_UNKNOWN;
 +}
@@ -1640,7 +1833,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  
  	wl_list_remove(&output->layout_destroy.link);
  	wl_list_remove(&output->destroy.link);
-@@ -480,6 +625,24 @@
+@@ -480,6 +634,25 @@
  	physical = wlr_output_is_drm(output->wlr_output);
  #endif
  	const uint32_t flags = WLR_OUTPUT_PRESENT_HW_CLOCK | WLR_OUTPUT_PRESENT_HW_COMPLETION;
@@ -1653,6 +1846,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
 +			output_event->commit_seq == output->wlr_output->commit_seq)
 +		output->odin_map = output_event->odin_dsi_mapping;
 +#endif
++	ipc_odin_profile_present(output, output_event); // compositor map already gated by real completion
 +	ipc_odin_tear_present(output, output_event, physical);
 +	if (output->odin_headroom_commit.notify) {
 +		ipc_odin_headroom_present(output, output_event->odin_native_transition,
@@ -1665,7 +1859,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  	odin_complete(&output->odin, output_event->commit_seq,
  		(uint64_t)output_event->when.tv_sec * 1000000000ull + output_event->when.tv_nsec,
  		output->enabled && output_event->presented,
-@@ -492,6 +655,18 @@
+@@ -492,6 +665,18 @@
  	output->last_presentation = output_event->when;
  	output->refresh_nsec = output_event->refresh;
  }
@@ -1684,7 +1878,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  
  static void handle_request_state(struct wl_listener *listener, void *data) {
  	struct sway_output *output =
-@@ -600,6 +775,22 @@
+@@ -600,6 +785,22 @@
  	output->destroy.notify = handle_destroy;
  	wl_signal_add(&wlr_output->events.present, &output->present);
  	output->present.notify = handle_present;
@@ -1801,7 +1995,7 @@ diff --git a/sway/tree/output.c b/sway/tree/output.c
 diff --git a/sway/ipc-json.c b/sway/ipc-json.c
 --- a/sway/ipc-json.c
 +++ b/sway/ipc-json.c
-@@ -1530,5 +1530,23 @@
+@@ -1530,5 +1530,24 @@
  	if (ticket) {
  		json_object_object_add(sample, "ticket", json_object_new_uint64(ticket));
  	}
@@ -1811,7 +2005,8 @@ diff --git a/sway/ipc-json.c b/sway/ipc-json.c
 +	switch (output->odin_map) {
 +	case WLR_ODIN_DSI_NATIVE_PQ: mapping = "native-pq"; break;
 +	case WLR_ODIN_DSI_STANDARD_PQ: mapping = "standard-pq"; break;
-+	case WLR_ODIN_DSI_AUTO: mapping = "auto"; break;
++	case WLR_ODIN_DSI_AUTO:
++	case WLR_ODIN_DSI_AUTO_SOFT: mapping = "auto"; break;
 +	default: break;
 +	}
 +	if (mapping && output->odin_map_epoch && ns > output->odin_map_epoch &&

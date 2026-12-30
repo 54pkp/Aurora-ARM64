@@ -677,8 +677,785 @@ fn hdr_bar(label: &str, note: &str, tuning: hdr_math::Tuning) -> Row {
 
 pub(super) fn add_hdr_preview(rows: &mut Vec<Row>, bp: &mut BigPicture, f: &Frame, ctx: &egui::Context) {
     let Some(visit) = scope(bp, f, ctx) else { return; };
-    let shown = hdr_draft(&mut bp.settings, visit, current_wake_epoch());
-    hdr_rows(rows, shown, !f.app.demo && !f.app.exiting && shown.generation != u64::MAX);
+    let wake = current_wake_epoch();
+    let shown = hdr_draft(&mut bp.settings, visit, wake);
+    let controls_enabled = !f.app.demo && !f.app.exiting && shown.generation != u64::MAX;
+    let start = rows.len();
+    hdr_rows(rows, shown, controls_enabled);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    managed_hdr_runtime::decorate_rows(rows, start, bp, f, ctx, visit, wake, shown, controls_enabled);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let _ = start;
+}
+
+/// Output capability gate for Phase-1 managed native G22 HDR mapping.
+/// Only the managed internal Odin `DSI-1` `AUTO_SDR` path is admitted;
+/// PQ outputs, external displays, and unknown capabilities are strict no-ops.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManagedHdrCapability {
+    OdinInternalAutoSdr,
+    Unsupported,
+}
+
+#[allow(dead_code)]
+fn managed_hdr_capability(
+    feedback: RuntimeOutputFeedback,
+    launcher_scope: LauncherOutputScope,
+    has_live_receipt: bool,
+) -> ManagedHdrCapability {
+    use color_pass::OutputColorMapping;
+    if !feedback.managed
+        || feedback.hdr == Some(true)
+        || matches!(feedback.mapping, OutputColorMapping::StandardPq | OutputColorMapping::NativePq)
+        || launcher_scope == LauncherOutputScope::External
+    {
+        return ManagedHdrCapability::Unsupported;
+    }
+    if launcher_scope == LauncherOutputScope::InternalOnly || has_live_receipt {
+        ManagedHdrCapability::OdinInternalAutoSdr
+    } else {
+        ManagedHdrCapability::Unsupported
+    }
+}
+
+/// Compositor G22 receipt pinned to exact socket connection key, output node,
+/// activation epoch, game binding, and selection revision.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ManagedHdrReceipt {
+    connection_key: (u64, u64, i64, i64),
+    output: u64,
+    activation: u64,
+    binding: u64,
+    revision: u64,
+    selected: display_ergonomics::ManagedHdrMappingId,
+    /// Confirmed on the current physical flip ONLY (never from a SET ACK).
+    applied: Option<display_ergonomics::ManagedHdrMappingId>,
+    /// Confirmed on the last eligible game frame in this same binding/revision.
+    confirmed: Option<display_ergonomics::ManagedHdrMappingId>,
+}
+
+#[allow(dead_code)]
+impl ManagedHdrReceipt {
+    fn valid(self) -> bool {
+        self.output != 0
+            && self.activation != 0
+            && self.binding != 0
+            && self.revision >= self.binding
+            && self.applied.is_none_or(|applied| applied == self.selected && self.confirmed == Some(applied))
+            && self.confirmed.is_none_or(|confirmed| confirmed == self.selected)
+    }
+
+    fn scope_tuple(self) -> ((u64, u64, i64, i64), u64, u64, u64) {
+        (self.connection_key, self.output, self.activation, self.binding)
+    }
+
+    fn same_scope(self, other: Self) -> bool {
+        self.scope_tuple() == other.scope_tuple()
+    }
+
+    fn unconfirmed(mut self) -> Self {
+        self.applied = None;
+        self.confirmed = None;
+        self
+    }
+
+    fn applied_matches(self, expected: display_ergonomics::ManagedHdrMappingId) -> bool {
+        self.valid() && self.selected == expected && self.applied == Some(expected)
+    }
+
+    fn confirmed_matches(self, expected: display_ergonomics::ManagedHdrMappingId) -> bool {
+        self.valid() && self.selected == expected && self.confirmed == Some(expected)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn from_scoped(raw: crate::odin_sway::feedback::ScopedManagedHdrReceipt) -> Option<Self> {
+        use display_ergonomics::ManagedHdrMappingId;
+        if !raw.profile.valid() {
+            return None;
+        }
+        let selected = ManagedHdrMappingId::from_wire_id(raw.profile.selected)?;
+        let applied = match raw.profile.applied {
+            Some(v) => Some(ManagedHdrMappingId::from_wire_id(v)?),
+            None => None,
+        };
+        let confirmed = match raw.profile.confirmed {
+            Some(v) => Some(ManagedHdrMappingId::from_wire_id(v)?),
+            None => None,
+        };
+        let receipt = Self {
+            connection_key: raw.connection_key,
+            output: raw.profile.output,
+            activation: raw.profile.activation,
+            binding: raw.profile.binding,
+            revision: raw.profile.revision,
+            selected,
+            applied,
+            confirmed,
+        };
+        receipt.valid().then_some(receipt)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn to_wire_profile(self) -> crate::odin_sway::feedback::ManagedHdrProfile {
+        crate::odin_sway::feedback::ManagedHdrProfile {
+            version: 1,
+            output: self.output,
+            activation: self.activation,
+            binding: self.binding,
+            revision: self.revision,
+            selected: self.selected.wire_id(),
+            applied: self.applied.map(display_ergonomics::ManagedHdrMappingId::wire_id),
+            confirmed: self.confirmed.map(display_ergonomics::ManagedHdrMappingId::wire_id),
+        }
+    }
+}
+
+/// Separate presentation confirmation state (distinct from saved preference).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManagedHdrPresentationState {
+    Unavailable,
+    Unconfirmed,
+    Pending {
+        expected: display_ergonomics::ManagedHdrMappingId,
+        target_revision: Option<u64>,
+    },
+    Applied {
+        mapping: display_ergonomics::ManagedHdrMappingId,
+        current_frame: bool,
+    },
+}
+
+#[allow(dead_code)]
+type ManagedHdrScopeTuple = ((u64, u64, i64, i64), u64, u64, u64);
+
+/// Pure state machine reconciling persisted per-output HDR mapping preference
+/// with live compositor receipts across reopens, SET ACKs, physical flips,
+/// disconnects, wake edges, and output/game changes.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HdrMappingReconciler {
+    identity: display_ergonomics::HdrOutputIdentity,
+    wake: u64,
+    capability: ManagedHdrCapability,
+    saved: Option<display_ergonomics::ManagedHdrMappingId>,
+    saved_error: bool,
+    save_failed: bool,
+    live: Option<ManagedHdrReceipt>,
+    pending_target: Option<(ManagedHdrScopeTuple, u64, display_ergonomics::ManagedHdrMappingId)>,
+    last_scope: Option<ManagedHdrScopeTuple>,
+    last_revision: u64,
+}
+
+#[allow(dead_code)]
+impl HdrMappingReconciler {
+    fn new(
+        identity: display_ergonomics::HdrOutputIdentity,
+        wake: u64,
+        capability: ManagedHdrCapability,
+    ) -> Self {
+        Self {
+            identity,
+            wake,
+            capability,
+            saved: None,
+            saved_error: false,
+            save_failed: false,
+            live: None,
+            pending_target: None,
+            last_scope: None,
+            last_revision: 0,
+        }
+    }
+
+    fn retire_live(&mut self) {
+        self.live = None;
+        self.pending_target = None;
+        self.last_scope = None;
+        self.last_revision = 0;
+    }
+
+    fn observe_wake(&mut self, wake: u64) {
+        if wake != self.wake {
+            self.wake = wake;
+            self.retire_live();
+        }
+    }
+
+    fn observe_capability(&mut self, capability: ManagedHdrCapability) {
+        if capability != self.capability {
+            self.capability = capability;
+            if capability != ManagedHdrCapability::OdinInternalAutoSdr {
+                self.retire_live();
+            }
+        }
+    }
+
+    fn eligible(&self) -> bool {
+        self.capability == ManagedHdrCapability::OdinInternalAutoSdr
+            && self.identity.is_managed_odin_internal_auto_sdr()
+    }
+
+    fn load_saved(
+        &mut self,
+        read: impl FnOnce(&display_ergonomics::HdrOutputIdentity) -> std::io::Result<display_ergonomics::ManagedHdrMappingId>,
+    ) -> bool {
+        if !self.eligible() {
+            return false;
+        }
+        match read(&self.identity) {
+            Ok(mapping) => {
+                self.saved = Some(mapping);
+                self.saved_error = false;
+                true
+            }
+            Err(_) => {
+                self.saved = None;
+                self.saved_error = true;
+                self.retire_live();
+                false
+            }
+        }
+    }
+
+    fn save_preference(
+        &mut self,
+        desired: display_ergonomics::ManagedHdrMappingId,
+        commit: impl FnOnce(
+            &display_ergonomics::HdrOutputIdentity,
+            display_ergonomics::ManagedHdrMappingId,
+            display_ergonomics::ManagedHdrMappingId,
+        ) -> std::io::Result<display_ergonomics::ManagedHdrMappingId>,
+    ) -> std::io::Result<display_ergonomics::ManagedHdrMappingId> {
+        use std::io::{Error, ErrorKind};
+        if !self.eligible() {
+            return Err(Error::new(ErrorKind::InvalidInput, "managed HDR output unavailable"));
+        }
+        let Some(expected) = self.saved else {
+            return Err(Error::new(ErrorKind::WouldBlock, "saved HDR mapping not loaded"));
+        };
+        let observed = commit(&self.identity, expected, desired)?;
+        if observed != desired {
+            return Err(Error::new(ErrorKind::WouldBlock, "HDR mapping readback differed"));
+        }
+        self.saved = Some(observed);
+        self.saved_error = false;
+        self.save_failed = false;
+        if observed != expected {
+            if let Some(live) = self.live.as_mut() {
+                *live = live.unconfirmed();
+            }
+            self.pending_target = None;
+        }
+        Ok(observed)
+    }
+
+    fn next_compositor_edit(&self) -> Option<(ManagedHdrReceipt, display_ergonomics::ManagedHdrMappingId)> {
+        if !self.eligible() {
+            return None;
+        }
+        let saved = self.saved?;
+        let live = self.live.filter(|receipt| receipt.valid())?;
+        if live.selected == saved {
+            return None;
+        }
+        if self.pending_target.is_some_and(|(scope, _, target)| {
+            scope == live.scope_tuple() && target == saved
+        }) {
+            return None;
+        }
+        Some((live, saved))
+    }
+
+    fn observe_set_ack(
+        &mut self,
+        expected_wake: u64,
+        base: ManagedHdrReceipt,
+        requested: display_ergonomics::ManagedHdrMappingId,
+        ack: Option<ManagedHdrReceipt>,
+    ) {
+        if expected_wake != self.wake || !self.eligible() {
+            self.retire_live();
+            return;
+        }
+        let Some(ack) = ack.filter(|receipt| {
+            receipt.valid()
+                && receipt.same_scope(base)
+                && receipt.revision > base.revision
+                && receipt.selected == requested
+        }) else {
+            self.retire_live();
+            return;
+        };
+        // A G22_SET1 ACK proves selection only; strip any applied/confirmed flags
+        // until a separate fresh G22_PROFILE1 GET verifies a real physical flip.
+        let pending = ack.unconfirmed();
+        let scope = pending.scope_tuple();
+        self.live = Some(pending);
+        self.last_scope = Some(scope);
+        self.last_revision = pending.revision;
+        self.pending_target = Some((scope, pending.revision, requested));
+    }
+
+    fn observe_get(&mut self, expected_wake: u64, receipt: Option<ManagedHdrReceipt>) {
+        if expected_wake != self.wake || !self.eligible() {
+            self.retire_live();
+            return;
+        }
+        let Some(receipt) = receipt.filter(|r| r.valid()) else {
+            self.retire_live();
+            return;
+        };
+        let scope = receipt.scope_tuple();
+        if let Some((pending_scope, target_rev, target_map)) = self.pending_target {
+            if scope != pending_scope || receipt.revision < target_rev {
+                // Scope changed or stale revision while waiting on an acknowledged SET:
+                // refuse to confirm from a different connection/output/activation/binding.
+                self.retire_live();
+                return;
+            }
+            if receipt.revision == target_rev && receipt.selected == target_map {
+                if receipt.applied == Some(target_map) || receipt.confirmed == Some(target_map) {
+                    self.pending_target = None;
+                }
+            } else {
+                self.pending_target = None;
+            }
+        }
+        if self.last_scope == Some(scope) {
+            if receipt.revision < self.last_revision {
+                self.retire_live();
+                return;
+            }
+        } else {
+            // Output, activation, game binding, or socket connection changed:
+            // never carry forward a pending target or prior revision watermark.
+            self.pending_target = None;
+            self.last_scope = Some(scope);
+        }
+        self.last_revision = receipt.revision;
+        self.live = Some(receipt);
+    }
+
+    fn presentation_state(&self) -> ManagedHdrPresentationState {
+        if !self.eligible() {
+            return ManagedHdrPresentationState::Unavailable;
+        }
+        let Some(saved) = self.saved else {
+            return ManagedHdrPresentationState::Unconfirmed;
+        };
+        let Some(live) = self.live.filter(|r| r.valid()) else {
+            return ManagedHdrPresentationState::Unconfirmed;
+        };
+        if let Some((pending_scope, target_rev, target_map)) = self.pending_target {
+            if live.scope_tuple() != pending_scope || live.revision < target_rev || target_map != saved {
+                return ManagedHdrPresentationState::Unconfirmed;
+            }
+            if live.revision == target_rev && live.applied_matches(saved) {
+                return ManagedHdrPresentationState::Applied { mapping: saved, current_frame: true };
+            }
+            if live.revision == target_rev && live.confirmed_matches(saved) {
+                return ManagedHdrPresentationState::Applied { mapping: saved, current_frame: false };
+            }
+            return ManagedHdrPresentationState::Pending {
+                expected: saved,
+                target_revision: Some(target_rev),
+            };
+        }
+        if live.selected != saved {
+            return ManagedHdrPresentationState::Pending { expected: saved, target_revision: None };
+        }
+        if live.applied_matches(saved) {
+            ManagedHdrPresentationState::Applied { mapping: saved, current_frame: true }
+        } else if live.confirmed_matches(saved) {
+            ManagedHdrPresentationState::Applied { mapping: saved, current_frame: false }
+        } else {
+            ManagedHdrPresentationState::Pending {
+                expected: saved,
+                target_revision: Some(live.revision),
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn hdr_mapping_label(id: display_ergonomics::ManagedHdrMappingId) -> &'static str {
+    match id {
+        display_ergonomics::ManagedHdrMappingId::Stock => t!("Standard"),
+        display_ergonomics::ManagedHdrMappingId::SoftHighlights => t!("Soft highlights"),
+    }
+}
+
+#[allow(dead_code)]
+fn hdr_saved_preference_readout(
+    reconciler: &HdrMappingReconciler,
+    draft_reviewed: Option<display_ergonomics::ManagedHdrMappingId>,
+) -> String {
+    if reconciler.saved_error {
+        return t!("Unavailable").to_owned();
+    }
+    let Some(saved) = reconciler.saved else {
+        return t!("Pending").to_owned();
+    };
+    let label = hdr_mapping_label(saved);
+    if reconciler.save_failed {
+        format!("{label} · {}", t!("Could not save display settings."))
+    } else if draft_reviewed.is_none() {
+        format!("{label} · {}", t!("Preview: not saved yet"))
+    } else {
+        format!("{label} · {}", t!("Saved"))
+    }
+}
+
+#[allow(dead_code)]
+fn hdr_presentation_readout(state: ManagedHdrPresentationState, has_saved: bool) -> String {
+    match state {
+        ManagedHdrPresentationState::Unavailable => {
+            t!("Preview only: managed HDR tuning and readback are unavailable.").to_owned()
+        }
+        ManagedHdrPresentationState::Unconfirmed => {
+            if has_saved {
+                t!("Display readback not confirmed").to_owned()
+            } else {
+                t!("Not confirmed").to_owned()
+            }
+        }
+        ManagedHdrPresentationState::Pending { .. } => {
+            format!("{} · {}", t!("Pending"), t!("Waiting for hardware confirmation"))
+        }
+        ManagedHdrPresentationState::Applied { mapping, current_frame } => {
+            let status = if current_frame {
+                t!("Applied to this game")
+            } else {
+                t!("Last confirmed")
+            };
+            format!("{} · {status}", hdr_mapping_label(mapping))
+        }
+    }
+}
+
+/// Separate "Saved preference" and "Confirmed on this presentation" rows for
+/// the managed Odin internal `DSI-1` `AUTO_SDR` path. Phase 1 only offers Save
+/// for reviewed built-in IDs (`Standard` / `Soft highlights`); custom EV vectors
+/// stay explicitly preview-only and PQ/external/unknown paths remain no-ops.
+#[allow(dead_code)]
+fn hdr_managed_rows(
+    rows: &mut Vec<Row>,
+    section_start: usize,
+    shown: HdrDraft,
+    reconciler: &HdrMappingReconciler,
+    controls_enabled: bool,
+    busy: bool,
+    mut make_save_action: impl FnMut(display_ergonomics::ManagedHdrMappingId) -> Act,
+) {
+    if !shown.open || !reconciler.eligible() {
+        return;
+    }
+    if let Some(rel) = rows[section_start..].iter().position(|row| {
+        matches!(row, Row::Info { label, .. } if label.as_str() == t!("Output status"))
+    }) {
+        rows.remove(section_start + rel);
+    }
+    let draft_reviewed = display_ergonomics::ManagedHdrMappingId::from_steps(shown.steps);
+    let mut additions = Vec::with_capacity(4);
+    additions.push(Row::Info {
+        label: t!("Saved settings").into(),
+        value: hdr_saved_preference_readout(reconciler, draft_reviewed),
+    });
+    additions.push(Row::Info {
+        label: t!("Applied color mapping").into(),
+        value: hdr_presentation_readout(reconciler.presentation_state(), reconciler.saved.is_some()),
+    });
+    if draft_reviewed.is_none() {
+        additions.push(Row::Info {
+            label: t!("Output status").into(),
+            value: t!("Preview only. No settings will be written.").into(),
+        });
+    } else if controls_enabled && !busy && let Some(saved) = reconciler.saved {
+        if let Some(reviewed) = draft_reviewed && reviewed != saved {
+            additions.push(action_row(
+                "disp-hdr-mapping-save",
+                icons::CHECK,
+                &format!("{} · {}", t!("Save"), hdr_mapping_label(reviewed)),
+                make_save_action(reviewed),
+            ));
+        }
+        if saved != display_ergonomics::ManagedHdrMappingId::Stock {
+            additions.push(action_row(
+                "disp-hdr-mapping-restore-stock",
+                icons::RESTORE,
+                t!("Reset to default"),
+                make_save_action(display_ergonomics::ManagedHdrMappingId::Stock),
+            ));
+        }
+    }
+    let insert_at = rows[section_start..]
+        .iter()
+        .position(|row| matches!(row, Row::Button { key, .. } if key == "disp-hdr-preview-reset"))
+        .map_or(rows.len(), |rel| section_start + rel);
+    rows.splice(insert_at..insert_at, additions);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod managed_hdr_runtime {
+    use super::*;
+    use crate::odin_sway::feedback::read_or_select_managed_hdr;
+    use display_ergonomics::{
+        HdrOutputIdentity, ManagedHdrMappingId, commit_hdr_mapping_preference, read_hdr_mapping_preference,
+    };
+    use std::time::{Duration, Instant};
+
+    const REFRESH: Duration = Duration::from_millis(550);
+    const TTL: Duration = Duration::from_millis(1300);
+
+    #[derive(Clone)]
+    struct Slot {
+        visit: Visit,
+        reconciler: HdrMappingReconciler,
+        saved_loaded: bool,
+        busy: bool,
+        next_poll: Instant,
+        last_receipt_at: Option<Instant>,
+    }
+
+    fn slot_id(ctx: &egui::Context) -> Id {
+        Id::unique(("managed-g22-mapping-v1", ctx.viewport_id()))
+    }
+
+    fn schedule_poll(
+        f: &Frame,
+        ctx: &egui::Context,
+        visit: Visit,
+        wake: u64,
+        capability: ManagedHdrCapability,
+    ) {
+        let id = slot_id(ctx);
+        let now = Instant::now();
+        let job = ctx.data_mut(|d| {
+            let mut slot = d
+                .get_temp::<Slot>(id)
+                .filter(|s| s.visit == visit && s.reconciler.wake == wake)
+                .unwrap_or_else(|| Slot {
+                    visit,
+                    reconciler: HdrMappingReconciler::new(
+                        HdrOutputIdentity::odin_internal_auto_sdr(),
+                        wake,
+                        capability,
+                    ),
+                    saved_loaded: false,
+                    busy: false,
+                    next_poll: now,
+                    last_receipt_at: None,
+                });
+            slot.reconciler.observe_wake(wake);
+            slot.reconciler.observe_capability(capability);
+            if slot.last_receipt_at.is_some_and(|at| now.saturating_duration_since(at) >= TTL) {
+                slot.reconciler.retire_live();
+                slot.last_receipt_at = None;
+            }
+            if slot.busy || now < slot.next_poll || !slot.reconciler.eligible() {
+                d.insert_temp(id, slot);
+                return None;
+            }
+            let need_load = !slot.saved_loaded;
+            let edit = if need_load { None } else { slot.reconciler.next_compositor_edit() };
+            slot.busy = true;
+            slot.next_poll = now + REFRESH;
+            let identity = slot.reconciler.identity.clone();
+            d.insert_temp(id, slot);
+            Some((need_load, identity, edit))
+        });
+        let Some((need_load, identity, edit)) = job else { return; };
+        let ctx = ctx.clone();
+        f.app._rt.spawn(async move {
+            let loaded = if need_load {
+                let id_clone = identity.clone();
+                Some(tokio::task::spawn_blocking(move || read_hdr_mapping_preference(&id_clone)).await.ok())
+            } else {
+                None
+            };
+            let wire_edit = edit.map(|(base, desired)| (base.to_wire_profile(), desired.wire_id()));
+            let raw_receipt = read_or_select_managed_hdr(wake, wire_edit).await;
+            let receipt = raw_receipt.and_then(ManagedHdrReceipt::from_scoped);
+            let done_at = Instant::now();
+            ctx.data_mut(|d| {
+                let Some(mut slot) = d.get_temp::<Slot>(id)
+                    .filter(|s| s.visit == visit && s.reconciler.wake == wake) else { return; };
+                slot.busy = false;
+                if let Some(load_result) = loaded {
+                    slot.saved_loaded = true;
+                    slot.reconciler.load_saved(|_| {
+                        load_result.unwrap_or_else(|| Err(std::io::Error::other("HDR preference worker stopped")))
+                    });
+                }
+                if let Some((base, desired)) = edit {
+                    slot.reconciler.observe_set_ack(wake, base, desired, receipt);
+                } else {
+                    slot.reconciler.observe_get(wake, receipt);
+                }
+                slot.last_receipt_at = slot.reconciler.live.is_some().then_some(done_at);
+                d.insert_temp(id, slot);
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn schedule_save(
+        f: &Frame,
+        ctx: &egui::Context,
+        visit: Visit,
+        wake: u64,
+        desired: ManagedHdrMappingId,
+    ) {
+        let id = slot_id(ctx);
+        let now = Instant::now();
+        let job = ctx.data_mut(|d| {
+            let Some(mut slot) = d.get_temp::<Slot>(id)
+                .filter(|s| s.visit == visit && s.reconciler.wake == wake) else { return None; };
+            if slot.busy || !slot.reconciler.eligible() {
+                return None;
+            }
+            let expected = slot.reconciler.saved?;
+            let identity = slot.reconciler.identity.clone();
+            slot.busy = true;
+            slot.next_poll = now + REFRESH;
+            d.insert_temp(id, slot);
+            Some((identity, expected))
+        });
+        let Some((identity, expected)) = job else { return; };
+        let ctx = ctx.clone();
+        f.app._rt.spawn(async move {
+            let id_clone = identity.clone();
+            let saved = tokio::task::spawn_blocking(move || {
+                commit_hdr_mapping_preference(&id_clone, expected, desired)
+            })
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::other("HDR preference save worker stopped")));
+            let mut next_edit = None;
+            ctx.data_mut(|d| {
+                let Some(mut slot) = d.get_temp::<Slot>(id)
+                    .filter(|s| s.visit == visit && s.reconciler.wake == wake) else { return; };
+                match saved {
+                    Ok(confirmed) => {
+                        let _ = slot.reconciler.save_preference(confirmed, |_, _, _| Ok(confirmed));
+                        next_edit = slot.reconciler.next_compositor_edit();
+                        if next_edit.is_none() {
+                            slot.busy = false;
+                        }
+                    }
+                    Err(_) => {
+                        slot.busy = false;
+                        slot.reconciler.save_failed = true;
+                    }
+                }
+                d.insert_temp(id, slot);
+            });
+            if let Some((base, target)) = next_edit {
+                let ack = read_or_select_managed_hdr(
+                    wake,
+                    Some((base.to_wire_profile(), target.wire_id())),
+                )
+                .await
+                .and_then(ManagedHdrReceipt::from_scoped);
+                let done_at = Instant::now();
+                ctx.data_mut(|d| {
+                    let Some(mut slot) = d.get_temp::<Slot>(id)
+                        .filter(|s| s.visit == visit && s.reconciler.wake == wake) else { return; };
+                    slot.busy = false;
+                    slot.reconciler.observe_set_ack(wake, base, target, ack);
+                    slot.last_receipt_at = slot.reconciler.live.is_some().then_some(done_at);
+                    d.insert_temp(id, slot);
+                });
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn decorate_rows(
+        rows: &mut Vec<Row>,
+        section_start: usize,
+        bp: &mut BigPicture,
+        f: &Frame,
+        ctx: &egui::Context,
+        visit: Visit,
+        wake: u64,
+        shown: HdrDraft,
+        controls_enabled: bool,
+    ) {
+        if !shown.open || f.app.demo || f.app.exiting {
+            return;
+        }
+        let feedback = scoped_output_feedback_for_wake(wake);
+        let launcher_scope = launcher_output_scope(ctx);
+        let existing_live = ctx.data(|d| {
+            d.get_temp::<Slot>(slot_id(ctx))
+                .filter(|s| s.visit == visit && s.reconciler.wake == wake)
+                .and_then(|s| s.last_receipt_at.filter(|at| at.elapsed() < TTL).and(s.reconciler.live))
+                .is_some()
+        });
+        let capability = managed_hdr_capability(feedback, launcher_scope, existing_live);
+        if capability != ManagedHdrCapability::OdinInternalAutoSdr {
+            return;
+        }
+        schedule_poll(f, ctx, visit, wake, capability);
+        ctx.request_repaint_after(REFRESH);
+        let slot = ctx.data_mut(|d| {
+            let mut slot = d.get_temp::<Slot>(slot_id(ctx))
+                .filter(|s| s.visit == visit && s.reconciler.wake == wake)?;
+            if slot.last_receipt_at.is_some_and(|at| at.elapsed() >= TTL) {
+                slot.reconciler.retire_live();
+                slot.last_receipt_at = None;
+                d.insert_temp(slot_id(ctx), slot.clone());
+            }
+            Some(slot)
+        });
+        let Some(slot) = slot else { return; };
+        let _ = bp;
+        hdr_managed_rows(
+            rows,
+            section_start,
+            shown,
+            &slot.reconciler,
+            controls_enabled,
+            slot.busy,
+            |desired| {
+                act(move |bp, f, ctx| {
+                    if scope(bp, f, ctx) != Some(visit)
+                        || current_wake_epoch() != wake
+                        || !listed_dropdown_root(bp)
+                        || settings_dropdown_open(bp)
+                        || settings_dropdown_closed_this_frame(bp, ctx)
+                        || ctx.current_pass_index() != 0
+                        || !display_inputs_admitted(
+                            f.app.demo,
+                            f.app.exiting,
+                            ctx.will_discard(),
+                            crate::bigpicture::handoff::focused(ctx),
+                        )
+                    {
+                        return;
+                    }
+                    let live_feedback = scoped_output_feedback_for_wake(wake);
+                    let live_scope = launcher_output_scope(ctx);
+                    let has_live = ctx.data(|d| {
+                        d.get_temp::<Slot>(slot_id(ctx))
+                            .filter(|s| s.visit == visit && s.reconciler.wake == wake)
+                            .and_then(|s| s.last_receipt_at.filter(|at| at.elapsed() < TTL).and(s.reconciler.live))
+                            .is_some()
+                    });
+                    if managed_hdr_capability(live_feedback, live_scope, has_live)
+                        != ManagedHdrCapability::OdinInternalAutoSdr
+                    {
+                        return;
+                    }
+                    schedule_save(f, ctx, visit, wake, desired);
+                    ctx.request_repaint();
+                })
+            },
+        );
+    }
 }
 
 fn hdr_rows(rows: &mut Vec<Row>, shown: HdrDraft, controls_enabled: bool) {
@@ -1261,6 +2038,452 @@ mod tests {
         let reopened = custom.next(HdrAction::Toggle).unwrap().next(HdrAction::Toggle).unwrap();
         assert_eq!(reopened.steps, HDR_STD);
         assert_eq!(preset_row(reopened, true), (t!("Standard").into(), true, false));
+    }
+
+    #[test]
+    fn hdr_saved_mapping_waits_for_match_and_present() {
+        use display_ergonomics::{
+            DISPLAY_HDR_MAPPING_FILENAME, HdrOutputIdentity, ManagedHdrMappingId,
+            commit_hdr_mapping_preference_at, read_hdr_mapping_preference_at, save_json_atomic_private,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join(DISPLAY_HDR_MAPPING_FILENAME);
+        let odin = HdrOutputIdentity::odin_internal_auto_sdr();
+
+        // Seed non-default SDR DisplayColorSettings, NightModeConfig, and HDR guard.
+        let mut sdr_settings = color_pass::DisplayColorSettings::default();
+        sdr_settings.set_vibrancy(1.30);
+        sdr_settings.set_temperature_k(5600);
+        let night = display_ergonomics::NightModeConfig {
+            enabled: true,
+            use_schedule: true,
+            schedule: display_ergonomics::NightModeSchedule::from_hm(22, 0, 7, 0),
+            color_temp_kelvin: 3600,
+            advanced: None,
+        };
+        let hdr_guard = color_pass::HdrColorGuard::AUTO_HDR_ACTIVE;
+        let seeded_doc = serde_json::json!({
+            "color_settings": sdr_settings,
+            "night_mode": night,
+        });
+        save_json_atomic_private(&store_path, &serde_json::to_string_pretty(&seeded_doc).unwrap()).unwrap();
+
+        // Fake compositor tracking exact (connection_key, output, activation, binding, revision)
+        // and distinguishing SET ACK (selection only) from physical flip confirmation.
+        struct FakeCompositor {
+            connection_key: (u64, u64, i64, i64),
+            output: u64,
+            activation: u64,
+            binding: u64,
+            revision: u64,
+            selected: ManagedHdrMappingId,
+            applied: Option<ManagedHdrMappingId>,
+            confirmed: Option<ManagedHdrMappingId>,
+            disconnected: bool,
+        }
+        impl FakeCompositor {
+            fn get(&self) -> Option<ManagedHdrReceipt> {
+                if self.disconnected {
+                    return None;
+                }
+                Some(ManagedHdrReceipt {
+                    connection_key: self.connection_key,
+                    output: self.output,
+                    activation: self.activation,
+                    binding: self.binding,
+                    revision: self.revision,
+                    selected: self.selected,
+                    applied: self.applied,
+                    confirmed: self.confirmed,
+                })
+            }
+            fn set(&mut self, base: ManagedHdrReceipt, desired: ManagedHdrMappingId) -> Option<ManagedHdrReceipt> {
+                if self.disconnected
+                    || base.connection_key != self.connection_key
+                    || base.output != self.output
+                    || base.activation != self.activation
+                    || base.binding != self.binding
+                    || base.revision != self.revision
+                    || desired == self.selected
+                {
+                    return None;
+                }
+                self.revision += 1;
+                self.selected = desired;
+                self.applied = None;
+                self.confirmed = None;
+                // Deliberately return an optimistic ACK with applied=Some(desired)
+                // to prove the client strips SET ACK claims and waits for a separate GET.
+                Some(ManagedHdrReceipt {
+                    connection_key: self.connection_key,
+                    output: self.output,
+                    activation: self.activation,
+                    binding: self.binding,
+                    revision: self.revision,
+                    selected: desired,
+                    applied: Some(desired),
+                    confirmed: Some(desired),
+                })
+            }
+            fn present_flip(&mut self) {
+                self.applied = Some(self.selected);
+                self.confirmed = Some(self.selected);
+            }
+            fn overlay_obscures_game(&mut self) {
+                self.applied = None;
+            }
+            fn drop_sample(&mut self) {
+                self.applied = None;
+                self.confirmed = None;
+            }
+        }
+
+        // Session 1: Save SoftHighlights for managed Odin internal AUTO_SDR identity.
+        let mut session1 = HdrMappingReconciler::new(odin.clone(), 10, ManagedHdrCapability::OdinInternalAutoSdr);
+        assert!(session1.load_saved(|id| read_hdr_mapping_preference_at(&store_path, id)));
+        assert_eq!(session1.saved, Some(ManagedHdrMappingId::Stock));
+        assert_eq!(session1.presentation_state(), ManagedHdrPresentationState::Unconfirmed);
+        assert_eq!(
+            session1
+                .save_preference(ManagedHdrMappingId::SoftHighlights, |id, exp, des| {
+                    commit_hdr_mapping_preference_at(&store_path, id, exp, des)
+                })
+                .unwrap(),
+            ManagedHdrMappingId::SoftHighlights
+        );
+
+        // Session 2 (reopen): Saved preference survives reopen; presentation stays Unconfirmed until real flip.
+        let mut reopened = HdrMappingReconciler::new(odin.clone(), 10, ManagedHdrCapability::OdinInternalAutoSdr);
+        assert!(reopened.load_saved(|id| read_hdr_mapping_preference_at(&store_path, id)));
+        assert_eq!(reopened.saved, Some(ManagedHdrMappingId::SoftHighlights));
+        assert_eq!(reopened.presentation_state(), ManagedHdrPresentationState::Unconfirmed);
+
+        let mut comp = FakeCompositor {
+            connection_key: (1, 100, 1700, 50),
+            output: 7,
+            activation: 9,
+            binding: 11,
+            revision: 13,
+            selected: ManagedHdrMappingId::Stock,
+            applied: Some(ManagedHdrMappingId::Stock),
+            confirmed: Some(ManagedHdrMappingId::Stock),
+            disconnected: false,
+        };
+
+        // Initial GET shows Stock applied -> reconciler stays Pending and requests G22_SET1 to SoftHighlights.
+        reopened.observe_get(10, comp.get());
+        assert_eq!(
+            reopened.presentation_state(),
+            ManagedHdrPresentationState::Pending {
+                expected: ManagedHdrMappingId::SoftHighlights,
+                target_revision: None,
+            }
+        );
+        let (base, req_map) = reopened.next_compositor_edit().unwrap();
+        assert_eq!(req_map, ManagedHdrMappingId::SoftHighlights);
+        let ack = comp.set(base, req_map);
+        reopened.observe_set_ack(10, base, req_map, ack);
+        // Even an optimistic SET ACK must remain Pending, never Applied.
+        assert_eq!(
+            reopened.presentation_state(),
+            ManagedHdrPresentationState::Pending {
+                expected: ManagedHdrMappingId::SoftHighlights,
+                target_revision: Some(14),
+            }
+        );
+
+        // Separate GET before physical flip stays Pending.
+        reopened.observe_get(10, comp.get());
+        assert_eq!(
+            reopened.presentation_state(),
+            ManagedHdrPresentationState::Pending {
+                expected: ManagedHdrMappingId::SoftHighlights,
+                target_revision: Some(14),
+            }
+        );
+
+        // Mismatched receipts (wrong connection, output, activation, binding, stale revision,
+        // wrong selected, or disconnect/error) must never transition to Applied.
+        let valid_flip = ManagedHdrReceipt {
+            connection_key: comp.connection_key,
+            output: comp.output,
+            activation: comp.activation,
+            binding: comp.binding,
+            revision: 14,
+            selected: ManagedHdrMappingId::SoftHighlights,
+            applied: Some(ManagedHdrMappingId::SoftHighlights),
+            confirmed: Some(ManagedHdrMappingId::SoftHighlights),
+        };
+        for bad in [
+            Some(ManagedHdrReceipt { revision: 13, ..valid_flip }),
+            Some(ManagedHdrReceipt {
+                selected: ManagedHdrMappingId::Stock,
+                applied: Some(ManagedHdrMappingId::Stock),
+                confirmed: Some(ManagedHdrMappingId::Stock),
+                ..valid_flip
+            }),
+            Some(ManagedHdrReceipt { applied: Some(ManagedHdrMappingId::Stock), ..valid_flip }),
+            Some(ManagedHdrReceipt { confirmed: None, ..valid_flip }),
+            None,
+        ] {
+            let mut probe = reopened.clone();
+            probe.observe_get(10, bad);
+            assert!(
+                !matches!(probe.presentation_state(), ManagedHdrPresentationState::Applied { .. }),
+                "bad receipt must stay unconfirmed/pending: {bad:?}"
+            );
+        }
+        // Wrong scope (different connection_key / output / activation / binding) retires old pending
+        // target and stays Unconfirmed even if the mismatched receipt claims Applied.
+        for shifted in [
+            ManagedHdrReceipt { connection_key: (2, 100, 1700, 50), ..valid_flip },
+            ManagedHdrReceipt { output: 8, ..valid_flip },
+            ManagedHdrReceipt { activation: 10, ..valid_flip },
+            ManagedHdrReceipt { binding: 12, ..valid_flip },
+        ] {
+            let mut probe = reopened.clone();
+            probe.observe_get(10, Some(shifted));
+            assert_eq!(probe.presentation_state(), ManagedHdrPresentationState::Unconfirmed);
+        }
+
+        // Physical flip occurs on exact same scope + revision 14 -> separate fresh GET confirms Applied.
+        comp.present_flip();
+        reopened.observe_get(10, comp.get());
+        assert_eq!(
+            reopened.presentation_state(),
+            ManagedHdrPresentationState::Applied {
+                mapping: ManagedHdrMappingId::SoftHighlights,
+                current_frame: true,
+            }
+        );
+
+        // Overlay obscures game on same scope -> confirmed on last eligible game frame (current_frame = false).
+        comp.overlay_obscures_game();
+        reopened.observe_get(10, comp.get());
+        assert_eq!(
+            reopened.presentation_state(),
+            ManagedHdrPresentationState::Applied {
+                mapping: ManagedHdrMappingId::SoftHighlights,
+                current_frame: false,
+            }
+        );
+
+        // Dropped sample loses confirmation immediately.
+        comp.drop_sample();
+        reopened.observe_get(10, comp.get());
+        assert!(matches!(reopened.presentation_state(), ManagedHdrPresentationState::Pending { .. }));
+
+        // Re-confirm flip, then verify wake change, disconnect, and game switch retire Applied.
+        comp.present_flip();
+        reopened.observe_get(10, comp.get());
+        assert!(matches!(reopened.presentation_state(), ManagedHdrPresentationState::Applied { .. }));
+
+        let mut woke = reopened.clone();
+        woke.observe_wake(11);
+        assert_eq!(woke.presentation_state(), ManagedHdrPresentationState::Unconfirmed);
+        woke.observe_get(10, comp.get()); // stale pre-wake receipt ignored
+        assert_eq!(woke.presentation_state(), ManagedHdrPresentationState::Unconfirmed);
+
+        let mut disconnected = reopened.clone();
+        comp.disconnected = true;
+        disconnected.observe_get(10, comp.get());
+        assert_eq!(disconnected.presentation_state(), ManagedHdrPresentationState::Unconfirmed);
+        comp.disconnected = false;
+
+        let mut switched_game = reopened.clone();
+        switched_game.observe_get(
+            10,
+            Some(ManagedHdrReceipt {
+                binding: 12,
+                revision: 20,
+                selected: ManagedHdrMappingId::Stock,
+                applied: Some(ManagedHdrMappingId::Stock),
+                confirmed: Some(ManagedHdrMappingId::Stock),
+                ..valid_flip
+            }),
+        );
+        assert_eq!(
+            switched_game.presentation_state(),
+            ManagedHdrPresentationState::Pending {
+                expected: ManagedHdrMappingId::SoftHighlights,
+                target_revision: None,
+            }
+        );
+
+        // Revert to Stock: persists Stock, waits for SET + separate exact same-scope flip GET,
+        // and leaves SDR DisplayColorSettings, NightModeConfig, and HDR guard untouched.
+        assert_eq!(
+            reopened
+                .save_preference(ManagedHdrMappingId::Stock, |id, exp, des| {
+                    commit_hdr_mapping_preference_at(&store_path, id, exp, des)
+                })
+                .unwrap(),
+            ManagedHdrMappingId::Stock
+        );
+        assert!(!matches!(reopened.presentation_state(), ManagedHdrPresentationState::Applied { .. }));
+        let (stock_base, stock_req) = reopened.next_compositor_edit().unwrap();
+        assert_eq!(stock_req, ManagedHdrMappingId::Stock);
+        let stock_ack = comp.set(stock_base, stock_req);
+        reopened.observe_set_ack(10, stock_base, stock_req, stock_ack);
+        assert_eq!(
+            reopened.presentation_state(),
+            ManagedHdrPresentationState::Pending {
+                expected: ManagedHdrMappingId::Stock,
+                target_revision: Some(15),
+            }
+        );
+        comp.present_flip();
+        reopened.observe_get(10, comp.get());
+        assert_eq!(
+            reopened.presentation_state(),
+            ManagedHdrPresentationState::Applied {
+                mapping: ManagedHdrMappingId::Stock,
+                current_frame: true,
+            }
+        );
+
+        // Disk readback confirms SDR, Night Mode, and HDR guard/switch were never altered.
+        let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&store_path).unwrap()).unwrap();
+        assert_eq!(disk["color_settings"], seeded_doc["color_settings"]);
+        assert_eq!(disk["night_mode"], seeded_doc["night_mode"]);
+        assert!(disk.get("hdr_mappings").is_none());
+        assert_eq!(hdr_guard, color_pass::HdrColorGuard::AUTO_HDR_ACTIVE);
+
+        // PQ, external display, and unknown capability paths are strictly no-op.
+        for (feedback, scope, live) in [
+            (
+                RuntimeOutputFeedback {
+                    managed: true,
+                    hdr: Some(true),
+                    direct_scanout: Some(true),
+                    mapping: color_pass::OutputColorMapping::StandardPq,
+                },
+                LauncherOutputScope::InternalOnly,
+                true,
+            ),
+            (
+                RuntimeOutputFeedback {
+                    managed: true,
+                    hdr: Some(false),
+                    direct_scanout: Some(true),
+                    mapping: color_pass::OutputColorMapping::NativePq,
+                },
+                LauncherOutputScope::InternalOnly,
+                true,
+            ),
+            (
+                RuntimeOutputFeedback {
+                    managed: true,
+                    hdr: Some(false),
+                    direct_scanout: Some(false),
+                    mapping: color_pass::OutputColorMapping::Legacy,
+                },
+                LauncherOutputScope::External,
+                true,
+            ),
+            (
+                RuntimeOutputFeedback::default(),
+                LauncherOutputScope::Unknown,
+                false,
+            ),
+        ] {
+            assert_eq!(managed_hdr_capability(feedback, scope, live), ManagedHdrCapability::Unsupported);
+            let mut noop = HdrMappingReconciler::new(odin.clone(), 10, ManagedHdrCapability::Unsupported);
+            assert!(!noop.load_saved(|_| panic!("unsupported path must not read store")));
+            assert!(noop.save_preference(ManagedHdrMappingId::SoftHighlights, |_, _, _| {
+                panic!("unsupported path must not write store")
+            }).is_err());
+            assert_eq!(noop.next_compositor_edit(), None);
+            assert_eq!(noop.presentation_state(), ManagedHdrPresentationState::Unavailable);
+        }
+    }
+
+    #[test]
+    fn w53_hdr_mapping_split_columns_and_custom_preview_only_across_scales() {
+        use display_ergonomics::{HdrOutputIdentity, ManagedHdrMappingId};
+
+        let visit = Visit {
+            owner: Default::default(),
+            launch: 12,
+            connection: None,
+            epochs: (3, 4),
+            page: 6,
+            page_since: 7,
+            viewport: egui::ViewportId::ROOT,
+        };
+        let opened = HdrDraft::initial(visit, 20).next(HdrAction::Toggle).unwrap();
+        let soft_draft = opened.next(HdrAction::Preset(1)).unwrap();
+        let custom_draft = soft_draft.next(HdrAction::Parameter(0, 12)).unwrap();
+
+        let mut reconciler = HdrMappingReconciler::new(
+            HdrOutputIdentity::odin_internal_auto_sdr(),
+            20,
+            ManagedHdrCapability::OdinInternalAutoSdr,
+        );
+        assert!(reconciler.load_saved(|_| Ok(ManagedHdrMappingId::Stock)));
+
+        // Reviewed Soft draft on managed internal path exposes Save + split Saved/Applied rows.
+        let mut soft_rows = Vec::new();
+        hdr_rows(&mut soft_rows, soft_draft, true);
+        hdr_managed_rows(&mut soft_rows, 0, soft_draft, &reconciler, true, false, |_| act(|_, _, _| {}));
+        assert!(soft_rows.iter().any(|r| matches!(r, Row::Info { label, value }
+            if label.as_str() == t!("Saved settings") && value.contains(t!("Standard")))));
+        assert!(soft_rows.iter().any(|r| matches!(r, Row::Info { label, value }
+            if label.as_str() == t!("Applied color mapping") && value.as_str() == t!("Display readback not confirmed"))));
+        assert!(soft_rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key.as_str() == "disp-hdr-mapping-save")));
+        assert!(!soft_rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key.as_str() == "disp-hdr-mapping-restore-stock")));
+
+        // Custom EV draft NEVER exposes Save and keeps explicit preview-only status.
+        let mut custom_rows = Vec::new();
+        hdr_rows(&mut custom_rows, custom_draft, true);
+        hdr_managed_rows(&mut custom_rows, 0, custom_draft, &reconciler, true, false, |_| act(|_, _, _| {}));
+        assert!(!custom_rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key.as_str() == "disp-hdr-mapping-save")));
+        assert!(custom_rows.iter().any(|r| matches!(r, Row::Info { label, value }
+            if label.as_str() == t!("Output status") && value.as_str() == t!("Preview only. No settings will be written."))));
+
+        // Saved Soft + verified physical flip shows Restore Stock button and Applied readout.
+        reconciler.save_preference(ManagedHdrMappingId::SoftHighlights, |_, _, d| Ok(d)).unwrap();
+        reconciler.observe_get(
+            20,
+            Some(ManagedHdrReceipt {
+                connection_key: (1, 2, 3, 4),
+                output: 7,
+                activation: 9,
+                binding: 11,
+                revision: 14,
+                selected: ManagedHdrMappingId::SoftHighlights,
+                applied: Some(ManagedHdrMappingId::SoftHighlights),
+                confirmed: Some(ManagedHdrMappingId::SoftHighlights),
+            }),
+        );
+        let mut applied_rows = Vec::new();
+        hdr_rows(&mut applied_rows, soft_draft, true);
+        hdr_managed_rows(&mut applied_rows, 0, soft_draft, &reconciler, true, false, |_| act(|_, _, _| {}));
+        assert!(applied_rows.iter().any(|r| matches!(r, Row::Info { label, value }
+            if label.as_str() == t!("Applied color mapping")
+                && value.contains(t!("Soft highlights"))
+                && value.contains(t!("Applied to this game")))));
+        assert!(applied_rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key.as_str() == "disp-hdr-mapping-restore-stock")));
+
+        // Verify multi-scale / narrow-width / localized wrapping with a real headless texture consumer.
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let saved_text = hdr_saved_preference_readout(&reconciler, Some(ManagedHdrMappingId::SoftHighlights));
+            let applied_text = hdr_presentation_readout(reconciler.presentation_state(), true);
+            for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+                let font = w::font(16.0 * scale);
+                for width in [260.0_f32, 480.0, 960.0] {
+                    for text in [&saved_text, &applied_text] {
+                        let galley = ui.painter().layout(text.clone(), font.clone(), Color32::WHITE, width);
+                        assert!(galley.size().x <= width + 1.0 && galley.size().y > 0.0);
+                    }
+                }
+            }
+        });
+        textures.finish(&mut out);
     }
 
 }
