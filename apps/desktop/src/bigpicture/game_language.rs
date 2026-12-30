@@ -101,7 +101,8 @@ impl Update {
         // may spell the mounted Steam language as a locale (e.g. zh-CN).
         let canonical = client::game_language::canonical_token(chosen)?;
         let (source,platform) = state.language_scope(app,game,Some(owner))?;
-        let previous = state.proven_language(Some(app),Some(game),Some(owner));
+        let previous = state.proven_language(Some(app),Some(game),Some(owner))
+            .and_then(|value| client::game_language::canonical_token(&value));
         if previous.as_ref() == Some(&canonical) { return None; }
         let target_depots = client::game_language::content_target(app,platform,&source.branch,&canonical)?;
         let target = app
@@ -457,6 +458,100 @@ pub(super) fn preference_scope(f: &Frame<'_>, id: AppId) -> Option<PreferenceSco
         .then_some(PreferenceScope { owner, login: state.launch_epoch, app: id })
 }
 
+// A staged choice is an index in one exact paint, not a writable preference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PreferenceReview {
+    signature: Id,
+    index: usize,
+    frame: u64,
+}
+
+impl PreferenceReview {
+    pub(super) fn stage(signature: Id, index: usize, frame: u64) -> Self {
+        Self { signature, index, frame }
+    }
+
+    pub(super) fn index(self, signature: Id) -> Option<usize> {
+        (self.signature == signature).then_some(self.index)
+    }
+
+    pub(super) fn confirmed(self, signature: Id, frame: u64) -> Option<usize> {
+        (frame > self.frame).then(|| self.index(signature)).flatten()
+    }
+}
+
+pub(super) fn preference_review_row(app: AppId, apply: bool) -> Id {
+    Id::unique(("game-language-preference-confirm", app, apply))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ChoiceReadback {
+    Keep,
+    Installed,
+    Available,
+    Update,
+    Pending,
+    Unavailable,
+}
+
+impl ChoiceReadback {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Keep => "",
+            Self::Installed => t!("Installed"),
+            Self::Available => t!("Ready"),
+            Self::Update => t!("Update required"),
+            Self::Pending => t!("Pending"),
+            Self::Unavailable => t!("Unavailable"),
+        }
+    }
+
+    pub(super) fn selectable(self) -> bool {
+        self != Self::Unavailable
+    }
+}
+
+// A fresh catalog option can be saved independently of a mounted depot's
+// readback. A download badge, however, requires the existing exact-copy plan.
+pub(super) fn choice_readback(
+    bp: &BigPicture, f: &Frame<'_>, id: AppId, code: &str,
+    mounted: Option<&str>,
+) -> (ChoiceReadback, Option<Id>) {
+    use ChoiceReadback::{Available, Installed, Keep, Pending, Unavailable};
+    if code.is_empty() { return (Keep, None); }
+    let catalog = catalog_language_title(&f.app.state, id);
+    let supported = catalog.is_some_and(|app| choices(app).iter().any(|token| token == code));
+    if mounted.and_then(client::game_language::canonical_token).as_deref() == Some(code) {
+        return (Installed, None);
+    }
+    if !supported { return (Unavailable, None); }
+    let Some(copy) = bp.installation(f.app, id) else { return (Available, None); };
+    let Some((app, scope)) = catalog.zip(preference_scope(f, id)) else { return (Pending, None); };
+    if let Some(update) = Update::plan(app, copy, code, &bp.manage, scope) {
+        return (ChoiceReadback::Update, Some(update.presentation_id(Id::new("language-choice-depots"))));
+    }
+    // A valid mounted receipt makes absence of a compatible target meaningful.
+    // No receipt (or the same token with unidentified content) is still pending.
+    if bp.manage.language_available(Some(app), Some(copy), Some(scope.owner), code) == Some(false) {
+        (Unavailable, None)
+    } else {
+        (Pending, None)
+    }
+}
+
+pub(super) fn choice_epoch(bp: &BigPicture, f: &Frame<'_>, id: AppId) -> Id {
+    let copy = bp.installation(f.app, id);
+    let catalog = catalog_language_title(&f.app.state, id);
+    let receipt = catalog.zip(copy).zip(preference_scope(f, id)).and_then(|((app, game), scope)|
+        bp.manage.language_scope(app, game, Some(scope.owner)));
+    Id::new((
+        preference_scope(f, id), f.app.state.online(), f.app.state.has_current_catalog_license(id),
+        copy.map(|g| (g.app_id, &g.library, &g.install_dir)),
+        &bp.manage.installed_build,
+        receipt.map(|(r, platform)| (&r.mounted, &r.depots, &r.platform, platform)),
+    ))
+}
+
 pub(super) fn save_preference(
     f: &mut Frame<'_>, scope: PreferenceScope, displayed: &str, chosen: &str,
     installation: Option<&InstalledGame>,
@@ -464,7 +559,7 @@ pub(super) fn save_preference(
     let expected = displayed.to_owned();
     let app = catalog_language_title(&f.app.state, scope.app);
     let catalog = app.filter(|_| f.app.state.has_current_catalog_license(scope.app));
-    let result = if preference_scope(f, scope.app) != Some(scope) || app.is_none() {
+    let result = if preference_scope(f, scope.app) != Some(scope) || catalog.is_none() {
         PropertyCommit::Stale
     } else if let Some(phase) = active_language_phase(scope, displayed, catalog, installation) {
         // Both properties entry points use this commit path. The frozen
@@ -614,7 +709,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     let geometry = (left.to_bits(), width.to_bits(), s.to_bits(),
         clip.left().to_bits(), clip.top().to_bits(), clip.right().to_bits(), clip.bottom().to_bits());
     let target = update.as_ref().map(|u| u.presentation_id(visit));
-    let rows = visit.with((&options, &saved, has_owned, busy, target, geometry, job.status));
+    let language_owner = super::identity::viewer(&f.app.state).filter(|_| !f.app.demo);
+    let mounted = bp.manage.proven_language(owned, installed, language_owner);
+    let readbacks: Vec<_> = std::iter::once("").chain(options.iter().map(String::as_str))
+        .map(|code| choice_readback(bp, f, id, code, mounted.as_deref())).collect();
+    let epoch = choice_epoch(bp, f, id);
+    let rows = visit.with((&options, &saved, has_owned, busy, target, geometry, job.status, epoch, &readbacks));
     let (ready, initial_load) = readiness(bp, ui, visit, rows, options.is_empty());
     if initial_load
         && current_in_options
@@ -652,6 +752,68 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
             &missing_language_notice(&current),
         );
     }
+    let frame = ui.ctx().cumulative_frame_nr();
+    let review_key = Id::unique(("game-language-preference-review", ui.ctx().viewport_id()));
+    let review = ui.ctx().data_mut(|d| {
+        let previous = d.get_temp::<(PreferenceReview, u64)>(review_key);
+        d.remove::<(PreferenceReview, u64)>(review_key);
+        previous.filter(|(review, last)| *last == frame || last.checked_add(1) == Some(frame))
+            .map(|(review, _)| review)
+    });
+    let preference = preference_scope(f, id).filter(|_| {
+        !busy && f.app.state.has_current_catalog_license(id)
+            && bp.page() == Page::GameLanguage(id) && ui.is_enabled()
+            && super::handoff::focused(ui.ctx()) && bp.menu.is_none() && bp.quick_access.is_none()
+            && bp.game_gear_menu.is_none() && !bp.launch_dialog && !bp.osk_open()
+    });
+    if let Some((review, index, scope)) = review.and_then(|review|
+        review.index(rows).zip(preference).map(|(index, scope)| (review, index, scope)))
+        && let Some(code) = std::iter::once("").chain(options.iter().map(String::as_str)).nth(index)
+        && let Some((state, _)) = readbacks.get(index).filter(|(state, _)| state.selectable())
+    {
+        let name = if code.is_empty() { t!("Keep game language") } else { label(code) };
+        let apply = format!("{}: {name}", t!("Apply"));
+        let mut accepted = None;
+        // The follow-up is a separate pair of input targets. Returning with B
+        // drops this visit's review; neither Cancel nor a row click can save.
+        for (action, text, icon, status) in [
+            (ReviewAction::Cancel, t!("Cancel"), icons::X, ""),
+            (ReviewAction::Apply, apply.as_str(), icons::CHECK, state.label()),
+        ] {
+            let apply = action == ReviewAction::Apply;
+            let row = preference_review_row(id, apply);
+            if !apply { bp.preferred = Some(row); }
+            let height = lang_row_height(ui.painter(), width, s, text, status);
+            let rect = Rect::from_min_size(pos2(left, y), vec2(width, height));
+            let gesture = begin_complete_property_row(ui, &mut bp.focus, row, rect, clip, Some(rows.with(row)));
+            let hit = lang_row(bp, ui, f, row, rect, icon, text, status, false);
+            if gesture.accept(ui, row, hit.activated) && ready
+                && review.confirmed(rows, frame) == Some(index) && !ui.ctx().will_discard()
+            {
+                accepted = Some(if accepted == Some(ReviewAction::Cancel) { ReviewAction::Cancel } else { action });
+            }
+            y += height + (8.0 * s).max(6.0);
+        }
+        match accepted {
+            Some(ReviewAction::Apply) if choice_epoch(bp, f, id) == epoch => {
+                let copy = bp.installation(f.app, id).cloned();
+                save_preference(f, scope, &saved, code, copy.as_ref());
+            }
+            None => {
+                ui.ctx().data_mut(|d| d.insert_temp(review_key, (review, frame)));
+                return y - top + 22.0 * s;
+            }
+            _ => {}
+        }
+        bp.focus.take_press();
+        ui.ctx().request_repaint();
+        return y - top + 22.0 * s;
+    }
+    if review.is_some() {
+        bp.focus.take_press();
+        bp.focus.moved = true;
+    }
+
     if let Some(update) = update {
         let update_label = t!("Update to use {language}", language = label(&update.language));
         let row_h = if steam_skin { lang_row_height(ui.painter(), width, s, &update_label, t!("Preview")) }
@@ -699,15 +861,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         }
         y += step;
     }
-    let language_owner=super::identity::viewer(&f.app.state).filter(|_| !f.app.demo);
-    let installed = bp.manage.proven_language(owned, bp.installation(f.app,id), language_owner);
-    let preference = preference_scope(f, id).filter(|_| {
-        !busy && has_owned && bp.page() == Page::GameLanguage(id) && ui.is_enabled()
-            && super::handoff::focused(ui.ctx()) && bp.menu.is_none() && bp.quick_access.is_none()
-            && bp.game_gear_menu.is_none() && !bp.launch_dialog && !bp.osk_open()
-    });
     let mut consumed = false;
-    for code in std::iter::once("").chain(options.iter().map(String::as_str)) {
+    for (index, code) in std::iter::once("").chain(options.iter().map(String::as_str)).enumerate() {
         let row = Id::unique(("game-language", id, code));
         let selected = current.eq_ignore_ascii_case(code);
         if code.is_empty() || selected {
@@ -718,22 +873,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         } else {
             label(code)
         };
-        // Read the catalog for this row only; preference activation mutates the app below.
-        let owned = catalog_language_title(&f.app.state, id);
+        let state = readbacks[index].0;
         let status = if code.is_empty() {
-            installed.as_deref().map(label).unwrap_or("")
-        } else if installed.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(code)) {
-            t!("Installed")
-        } else if let Some(status) = job.status.filter(|_| selected) {
+            mounted.as_deref().map(label).unwrap_or("")
+        } else if let Some(status) = job.status.filter(|_| selected && state != ChoiceReadback::Installed) {
             i18n::tr(status)
-        } else if bp.manage.language_available(owned, bp.installation(f.app, id), language_owner, code)
-            == Some(false)
-        {
-            t!("Unavailable")
-        } else if selected {
-            t!("Pending")
         } else {
-            ""
+            state.label()
         };
         let row_h = if steam_skin { lang_row_height(ui.painter(), width, s, title, status) }
             else { (54.0 * s).max(44.0) };
@@ -743,11 +889,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
             preference.map(|scope| rows.with((scope, code))));
         let hit = lang_row(bp, ui, f, row, rect, icon, title, status, selected);
         if gesture.accept(ui, row, hit.activated) && ready && !selected && !consumed
-            && let Some(scope) = preference
+            && preference.is_some() && state.selectable() && !ui.ctx().will_discard()
         {
             consumed = true;
-            let copy = bp.installation(f.app, id).cloned();
-            save_preference(f, scope, &saved, code, copy.as_ref());
+            ui.ctx().data_mut(|d| d.insert_temp(review_key, (PreferenceReview::stage(rows, index, frame), frame)));
+            bp.focus.take_press();
             ui.ctx().request_repaint();
         }
         y += row_h + (8.0 * s).max(6.0);
@@ -1363,6 +1509,26 @@ mod tests {
         assert_eq!(run(1.533,true,false,identity),Some(ReviewAction::Apply));
         assert_eq!(run(1.55,true,false,identity.with("changed rows")),None);
         assert_eq!(review_action(true,true),Some(ReviewAction::Cancel));
+    }
+
+    #[test]
+    fn m24g_preference_review_only_accepts_a_later_exact_offer() {
+        let scope = Id::new(("owner-login-visit", 42, 5));
+        let original = scope.with(("online", "english", [11_u64, 12]));
+        let review = PreferenceReview::stage(original, 2, 64);
+        assert_eq!(review.confirmed(original, 64), None);
+        assert_eq!(review.confirmed(original, 65), Some(2));
+        for changed in [
+            scope.with(("offline", "english", [11_u64, 12])),
+            scope.with(("online", "german", [11_u64, 12])),
+            scope.with(("online", "english", [11_u64, 19])),
+            original.with("new visit"),
+        ] {
+            assert_eq!(review.index(changed), None);
+            assert_eq!(review.confirmed(changed, 65), None);
+        }
+        assert!(!ChoiceReadback::Unavailable.selectable());
+        assert!(ChoiceReadback::Keep.selectable());
     }
 
     #[test]

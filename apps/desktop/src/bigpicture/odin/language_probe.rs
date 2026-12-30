@@ -77,6 +77,8 @@ fn stage(page: Page, id: Id, selected: Option<&str>) -> &'static str {
         Page::GameManage(APP) if id == link() => if saved { "lang-saved" } else { "lang-open" },
         Page::GameManage(APP) if id == launch_options() => "lang-options",
         Page::GameManage(APP) => general(id).unwrap_or("page"),
+        Page::GameLanguage(APP) if id == super::super::game_language::preference_review_row(APP, false) => "lang-review-cancel",
+        Page::GameLanguage(APP) if id == super::super::game_language::preference_review_row(APP, true) => "lang-review-apply",
         Page::GameLanguage(APP) if id == row("") => if saved { "lang-clear" } else { "lang-default" },
         Page::GameLanguage(APP) if saved && id == row("schinese") => "lang-selected",
         Page::GameLanguage(APP) if saved && id == Id::unique(("game-language-info", APP)) => "lang-info",
@@ -125,6 +127,10 @@ fn button(bp: &BigPicture, last: Option<&str>, up: bool, trial: &mut super::piny
         }
         (Page::GameLanguage(APP), "lang-zh", false) if id == row("schinese") => Some(Press::A),
         (Page::GameLanguage(APP), "lang-clear", false) if id == row("") => Some(Press::A),
+        (Page::GameLanguage(APP), "lang-review-cancel", false)
+            if id == super::super::game_language::preference_review_row(APP, false) => Some(Press::Move(Dir::Down)),
+        (Page::GameLanguage(APP), "lang-review-apply", false)
+            if id == super::super::game_language::preference_review_row(APP, true) => Some(Press::A),
         (Page::GameLanguage(APP), "lang-default", false) if id == row("") => Some(Press::Move(Dir::Down)),
         (Page::GameLanguage(APP), "lang-selected", _) if id == row("schinese") => {
             Some(Press::Move(if up { Dir::Up } else { Dir::Down }))

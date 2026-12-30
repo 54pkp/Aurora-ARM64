@@ -45,6 +45,52 @@ pub(in crate::bigpicture) mod property_readback {
         }
     }
 
+    /// Keep the source and enablement separate for the two-column property
+    /// card. An unknown policy or family is not an observed disconnection.
+    pub(in crate::bigpicture) fn property_family_state_reason(
+        policy: PropertyInputPolicy, family: client::ControllerFamily,
+        globals: Option<&client::FamilyToggles>,
+    ) -> (&'static str, Option<&'static str>) {
+        let projected = property_family_readout_policy(policy);
+        let Some(enabled) = projected.family_enabled(family, globals) else {
+            return (i18n::t!("Not verified"), None);
+        };
+        let state = if enabled { i18n::t!("Enabled") } else { i18n::t!("Disabled") };
+        let reason = if projected == PropertyInputPolicy::DisabledForGame {
+            i18n::t!("Per-game")
+        } else {
+            i18n::t!("Global settings")
+        };
+        (state, Some(reason))
+    }
+
+    /// Only an actual known count is a positive or negative observation.
+    /// Do not give the uncertainty mark the same meaning as a known zero.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::bigpicture) enum PropertyConnectionIndicator {
+        Unknown,
+        Disconnected,
+        Connected(usize),
+    }
+    impl PropertyConnectionIndicator {
+        pub(in crate::bigpicture) const fn from_count(count: Option<usize>) -> Self {
+            match count {
+                None => Self::Unknown,
+                Some(0) => Self::Disconnected,
+                Some(n) => Self::Connected(n),
+            }
+        }
+
+        pub(in crate::bigpicture) fn label(self) -> String {
+            match self {
+                Self::Unknown => i18n::t!("Not verified").into(),
+                Self::Disconnected => i18n::t!("Disconnected").into(),
+                Self::Connected(1) => i18n::t!("Connected").into(),
+                Self::Connected(n) => format!("{} ({n})", i18n::t!("Connected")),
+            }
+        }
+    }
+
     /// The extra row has no separate runtime family setting. Its connection
     /// evidence must not inherit an enablement claim from Generic.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +228,32 @@ pub(in crate::bigpicture) mod property_readback {
             assert_eq!(property_connection_status(Some((&empty, true))), [Some(0); 4]);
             assert_eq!(property_connection_status(Some((&failed, true))), [None; 4]);
             assert_eq!(property_connection_status(Some((&one, true)))[0], Some(1));
+        }
+
+        #[test]
+        fn w52_property_card_state_reason_and_connection_are_independent() {
+            use client::{ControllerFamily as F, FamilyToggles};
+            use PropertyConnectionIndicator as C;
+            let globals = FamilyToggles { xbox: false, playstation: true, switch_pro: false, generic: false };
+            for requested in [0, 1] {
+                let policy = PropertyInputPolicy::from_raw(Some(requested));
+                assert_eq!(property_family_state_reason(policy, F::Xbox, Some(&globals)),
+                    (i18n::t!("Disabled"), Some(i18n::t!("Global settings"))));
+                assert_eq!(property_family_state_reason(policy, F::PlayStation, Some(&globals)),
+                    (i18n::t!("Enabled"), Some(i18n::t!("Global settings"))));
+                assert_eq!(property_family_state_reason(policy, F::Xbox, None), (i18n::t!("Not verified"), None));
+                // These are separate dimensions: a physically observed pad can
+                // have disabled translation, and an enabled policy can lack one.
+                assert_eq!(C::from_count(Some(2)), C::Connected(2));
+                assert_eq!(C::from_count(Some(0)), C::Disconnected);
+            }
+            assert_eq!(property_family_state_reason(PropertyInputPolicy::DisabledForGame, F::PlayStation, None),
+                (i18n::t!("Disabled"), Some(i18n::t!("Per-game"))));
+            assert_eq!(property_family_state_reason(PropertyInputPolicy::Unknown, F::Xbox, Some(&globals)),
+                (i18n::t!("Not verified"), None));
+            assert_eq!(C::from_count(None), C::Unknown);
+            assert_ne!(C::Unknown.label(), C::Disconnected.label());
+            assert_eq!(C::Connected(2).label(), format!("{} (2)", i18n::t!("Connected")));
         }
 
         #[test]

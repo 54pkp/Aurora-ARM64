@@ -4919,9 +4919,9 @@ mod w183_controller_hub_tests {
         for (index, t) in Template::ALL.into_iter().enumerate() {
             let rows = hub_rows(HubProfile::SteamOs, HubPane::Layout, t, &Default::default());
             let template = t.template();
-            // The fifth non-binding row is the honest read-only cloud status,
+            // Cloud status and the path to local saved layouts are read-only,
             // not another template option or a fake per-game Apply button.
-            assert_eq!(rows.len(), 5 + template.bindings.len());
+            assert_eq!(rows.len(), 6 + template.bindings.len());
             assert!(matches!(&rows[0], Row::Button { key, .. } if key == HUB_BACK));
             let Row::Choice { key, value, at_start, at_end, step, .. } = &rows[1] else {
                 panic!("read-only preview selector missing");
@@ -4947,7 +4947,10 @@ mod w183_controller_hub_tests {
             assert!(matches!(&tail[0], Row::Info { label, value }
                 if label == t!("Controller layout cloud sync")
                     && value == t!("Local layouts only; upload and restore are not supported.")));
-            assert!(matches!(&tail[1], Row::Toggle { key, enabled: true, .. }
+            assert!(matches!(&tail[1], Row::Info { label, value }
+                if label == t!("Saved Layouts") && value == &format!("{} → {} → {} → {} → {}",
+                    t!("Game"), t!("Controller"), t!("Browse Layouts"), t!("Local Layouts"), t!("Saved Layouts"))));
+            assert!(matches!(&tail[2], Row::Toggle { key, enabled: true, .. }
                 if key == "ctrl-hub-face-layout"));
         }
     }
