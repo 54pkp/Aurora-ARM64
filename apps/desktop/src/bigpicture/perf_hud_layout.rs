@@ -3838,7 +3838,7 @@ mod tests {
                         .native_pixels_per_point = Some(ppp);
                     let mut reserved = [None; 2];
                     let mut hud = None;
-                    let out = ctx.run_ui(raw, |ui| {
+                    let mut out = ctx.run_ui(raw, |ui| {
                         super::super::level_hud::publish_native_passive_text_factor(ui.ctx(), 1.5);
                         let bounds = ui.ctx().content_rect().intersect(ui.clip_rect());
                         let menu = if show_menu {
@@ -3864,6 +3864,8 @@ mod tests {
                             }
                         }
                     });
+                    // Headless test never uploads egui textures; clear per-frame delta before drop.
+                    out.textures_delta.clear();
                     let drawn: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
                         Shape::Rect(r) if r.fill == fill => Some(r.rect),
                         _ => None,

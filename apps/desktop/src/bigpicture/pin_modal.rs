@@ -5130,7 +5130,7 @@ mod tests {
             ui::install_fonts(&ctx);
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(340.0, 420.0));
             let mut rects = None;
-            let output = ctx.run_ui(egui::RawInput {
+            let mut output = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), focused: true, ..Default::default()
             }, |ui| {
                 let (body, footer) = pin_host_layout(screen, requested, None);
@@ -5150,6 +5150,7 @@ mod tests {
                     &p, label, text, w::font_bold(17.0 * requested), Color32::WHITE);
                 rects = Some([title, label]);
             });
+            output.textures_delta.clear(); // No GPU texture upload in this offline fixture.
             let rects = rects.unwrap();
             for rect in rects {
                 assert!(output.shapes.iter().any(|shape| match &shape.shape {

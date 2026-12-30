@@ -28109,7 +28109,7 @@ fn w52_friend_category_adjacent_b_returns_to_fresh_header_or_tab_and_current_geo
         let expected = if remaining { friend_categories::header_id(newer, original_id) }
             else { Id::unique("bp-friends-tab-friends") };
         let mut restored = false;
-        let _ = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             if ui.ctx().current_pass_index() != 0 { return; }
             assert!(restore_friend_category_return(&mut bp, ui, &state, &roster, &Default::default(), 0));
             assert_eq!(bp.focus.current, Some(expected));
@@ -28117,6 +28117,8 @@ fn w52_friend_category_adjacent_b_returns_to_fresh_header_or_tab_and_current_geo
             assert!(!restore_friend_category_return(&mut bp, ui, &state, &roster, &Default::default(), 0));
             restored = true;
         });
+        // Headless test has no renderer to upload egui textures; clear per-frame delta before drop.
+        out.textures_delta.clear();
         assert!(restored);
     }
     // A current live member may have moved far from its old location. The
