@@ -7934,6 +7934,9 @@ struct BpCollectionCatalogStamp {
     private_games_rev: u64,
     import_revision: Option<u64>,
     shortcut_stamp: u64,
+    // A stable displayed key/name does not establish the exact typed member.
+    // Compare only shortcut identities (not the entire Steam catalog).
+    typed_shortcuts: Option<std::sync::Arc<Vec<crate::builtin::library::CollectionShortcutRow>>>,
     local_rev: u64,
     steam_root: std::path::PathBuf,
     libraries_len: usize,
@@ -7957,6 +7960,41 @@ struct BpCollectionCatalogCache {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 static NEXT_COLLECTION_CATALOG_VERSION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn m29yy_manual_catalog_cache_retires_same_route_changed_exact_identity() {
+    use client::collections::member_identity::{Member, ShortcutSource};
+    use crate::builtin::library::CollectionShortcutRow;
+    use std::sync::Arc;
+    let row = |source, entity: &str| CollectionShortcutRow {
+        member: Member::Shortcut { owner: 41, app_id: 42, source, entity: entity.repeat(64) },
+        key: Id::new("synthetic-stable-route"), title: "Same label".into(),
+    };
+    let mut stamp = BpCollectionCatalogStamp {
+        owner: 41, viewer: Some(41), login: 7, demo: false, exiting: false,
+        apps_rev: 1, apps_len: Some(5000), coverage: client::StoreOsCoverage::Complete,
+        collections_generation: 2, private_games_rev: 3, import_revision: Some(4),
+        shortcut_stamp: 5, typed_shortcuts: Some(Arc::new(vec![row(ShortcutSource::UserImport, "a")])),
+        local_rev: 6, steam_root: Default::default(), libraries_len: 1,
+        incomplete_scans: Vec::new(), folders_fingerprint: 8, folders_ready_ptr: 9,
+        folders_ready_set: true, folders_all_ready_ptr: 10, folders_all_ready_set: true,
+    };
+    let cached = BpCollectionCatalogCache { stamp: stamp.clone(), rows: None, manual_rows: None, version: 1 };
+    assert!(cached.stamp == stamp);
+    // Same route/display/count and import generation, but a replaced identity.
+    stamp.typed_shortcuts = Some(Arc::new(vec![row(ShortcutSource::UserImport, "b")]));
+    assert!(cached.stamp != stamp);
+    stamp.typed_shortcuts = Some(Arc::new(vec![row(ShortcutSource::Plugin, "a")]));
+    assert!(cached.stamp != stamp);
+    stamp.typed_shortcuts = Some(Arc::new(Vec::new()));
+    assert!(cached.stamp != stamp);
+    stamp.typed_shortcuts = None;
+    assert!(cached.stamp != stamp);
+    stamp.typed_shortcuts = Some(Arc::new(vec![row(ShortcutSource::UserImport, "a")]));
+    stamp.login += 1;
+    assert!(cached.stamp != stamp);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LibraryFolderDigestKey {
@@ -8418,6 +8456,13 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame, folders: &Fold
             for row in &shortcut_rows {
                 (row.key, &row.name, shortcut_sort_names.get(&row.key)).hash(&mut sh);
             }
+            let typed_shortcuts = if imported.is_some() && visible {
+                with_library(f.app, f.actions, |lib, cx| {
+                    (super::identity::viewer(cx.state) == Some(owner)
+                        && lib.bp_shortcut_count_for(owner).is_some())
+                        .then(|| std::sync::Arc::new(lib.collection_shortcut_members(owner)))
+                }).flatten()
+            } else { None };
             let stamp = BpCollectionCatalogStamp {
                 owner,
                 viewer: super::identity::viewer(&f.app.state),
@@ -8431,6 +8476,7 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame, folders: &Fold
                 private_games_rev,
                 import_revision,
                 shortcut_stamp: sh.finish(),
+                typed_shortcuts,
                 local_rev: f.app.local_rev,
                 steam_root: f.app.local.steam_root.clone(),
                 libraries_len: f.app.local.libraries.len(),
