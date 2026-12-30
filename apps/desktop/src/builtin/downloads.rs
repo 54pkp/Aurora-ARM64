@@ -1426,6 +1426,7 @@ struct RegionProbe {
     scope: Option<RegionProbeScope>,
     pending: Option<u64>,
     catalog_received: bool,
+    catalog_request: Option<u64>,
     attempted: bool,
     last_attempt: Option<std::time::Instant>,
 }
@@ -1444,6 +1445,7 @@ impl RegionProbe {
         self.scope = None;
         self.pending = None;
         self.catalog_received = false;
+        self.catalog_request = None;
         self.attempted = false;
     }
 
@@ -1472,6 +1474,7 @@ impl RegionProbe {
         let request = NEXT_REQUEST.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
         self.pending = Some(request);
         self.catalog_received = false;
+        self.catalog_request = None;
         self.attempted = true;
         self.last_attempt = Some(now);
         Some(request)
@@ -1498,6 +1501,7 @@ impl RegionProbe {
             }
             client::RegionProbeStage::Final => self.pending = None,
         }
+        self.catalog_request = Some(receipt.request_id);
         true
     }
 }
@@ -2694,7 +2698,7 @@ impl Downloads {
 
     /// Only the last matching measurement for this live owner can populate
     /// selectable locations. Automatic is a policy, not a catalog entry.
-    pub(crate) fn tv_regions(&mut self, ctx: &Ctx) -> (Vec<(String, String)>, RegionProbeStatus) {
+    pub(crate) fn tv_regions(&mut self, ctx: &Ctx) -> (Vec<(String, String)>, RegionProbeStatus, Option<u64>) {
         self.observe_preference_scope(ctx.state);
         if self.regions.is_none() {
             self.request_region_probe(ctx, false);
@@ -2703,7 +2707,7 @@ impl Downloads {
         let rows = self.regions.iter().flatten().filter_map(|region| {
             region_id(region).map(|id| (id, region.name.clone()))
         }).collect();
-        (rows, status)
+        (rows, status, self.region_probe.catalog_request)
     }
 
     /// Narrow settings action; unlike retrying preferences this cannot resend a
@@ -2716,10 +2720,11 @@ impl Downloads {
     /// Commit only an explicit, still-current choice from the open picker.
     pub(crate) fn tv_select_region(
         &mut self, ctx: &Ctx, owner: model::SteamId, epoch: u64, previous: &str,
-        choice: &str,
+        choice: &str, catalog_request: Option<u64>,
     ) -> bool {
         self.observe_preference_scope(ctx.state);
         if region_probe_scope(ctx.state) != Some((owner, epoch))
+            || self.region_probe.catalog_request != catalog_request
             || self.settings.region != previous
             || !region_selection_allowed(previous, choice, self.regions.as_deref())
         {
@@ -3423,10 +3428,11 @@ impl Downloads {
             ui.add_space(8.0);
             let mut pick: Option<String> = None;
             let current = self.settings.region.clone();
+            let catalog_request = self.region_probe.catalog_request;
             let mut option = |ui: &mut Ui, id: String, name: String, ping: Option<u32>, speed: Option<u32>, tier: Option<u8>| {
                 let on = current == id;
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
-                let resp = ui.interact(r, ui.id().with(("download-region", &id)), Sense::click());
+                let resp = ui.interact(r, ui.id().with(("download-region", catalog_request, &id)), Sense::click());
                 if on || resp.hovered() {
                     ui.painter().rect_filled(r, t.corner_small(), if on { t.accent.gamma_multiply(0.16) } else { t.surface_hover });
                 }
@@ -4676,15 +4682,18 @@ mod download_policy_tests {
         assert!(!page.accept_region_receipt(&state, &receipt(first, Catalog, vec![Default::default()]), at));
         assert!(!page.accept_region_receipt(&state, &receipt(first, Catalog, vec![row(41, Some(9))]), at));
         assert!(page.accept_region_receipt(&state, &early, at));
+        assert_eq!(page.region_probe.catalog_request, Some(first));
         assert!(!page.accept_region_receipt(&state, &early, at));
         assert!(page.region_probe_status(&state, at) == RegionProbeStatus::CatalogChecking);
         assert!(region_selection_allowed("auto", "41", page.regions.as_deref()));
         assert!(page.accept_region_receipt(&state, &receipt(first, Final, vec![]), at));
+        assert_eq!(page.region_probe.catalog_request, Some(first));
         assert!(page.region_probe_status(&state, at) == RegionProbeStatus::CatalogAvailable);
         assert!(region_selection_allowed("auto", "41", page.regions.as_deref()));
         assert!(!page.accept_region_receipt(&state, &early, at));
         let later = start + REGION_PROBE_INTERVAL;
         let id = page.region_probe.begin(scope, true, later).unwrap();
+        assert_eq!(page.region_probe.catalog_request, None);
         page.regions = None;
         assert!(!page.accept_region_receipt(&state, &early, later));
         assert!(page.accept_region_receipt(&state, &receipt(id, Catalog, vec![row(41, None)]), later));

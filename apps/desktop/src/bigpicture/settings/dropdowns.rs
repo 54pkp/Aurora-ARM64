@@ -1213,7 +1213,19 @@ impl ListedDropdown {
             if opened == &origin {
                 self.fresh = Some((frame, step));
             } else if (opened.section, opened.row) == (origin.section, origin.row) {
-                self.fresh = None; // the same row no longer offers the reviewed options
+                // Only the region stream can grow/reorder within the same
+                // request. Freeze the actual presented rows and focus; remap
+                // each old index by its full current key, never by position.
+                self.fresh = download_region_remap(opened, &origin)
+                    .map(|map| (frame, StepAct {
+                        menu: Some(opened.options.clone()),
+                        run: Box::new(move |bp, f, ctx, change| {
+                            let ChoiceChange::Pick(index) = change else { return; };
+                            if let Some(&current) = map.get(index) {
+                                (step.run)(bp, f, ctx, ChoiceChange::Pick(current));
+                            }
+                        }),
+                    }));
             }
             return;
         }
@@ -1482,6 +1494,38 @@ fn download_region_has_choice(menu: Option<&ChoiceOptions>) -> bool {
 
 fn download_region_row_id() -> Id {
     Id::unique(("bp-set-row",DOWNLOADS,"dl-region"))
+}
+
+fn download_region_remap(opened: &ListedChoiceOrigin, current: &ListedChoiceOrigin) -> Option<Vec<usize>> {
+    let region = (DOWNLOADS, download_region_row_id());
+    if (opened.section, opened.row) != region || (current.section, current.row) != region
+        || opened.title != current.title || opened.value != current.value
+        || opened.options.entries.is_empty()
+    { return None; }
+    fn source(key: &str) -> Option<(u64, u64)> {
+        let (scope, tail) = key.split_once(":region-request:")?;
+        let (request, id) = tail.split_once(':')?;
+        let (scope, request) = (scope.parse::<u64>().ok()?, request.parse::<u64>().ok()?);
+        (scope != 0 && request != 0 && !id.is_empty()).then_some((scope, request))
+    }
+    let scope = source(&opened.options.entries.first()?.0)?;
+    let mut all_keys = std::collections::HashSet::new();
+    if current.options.entries.iter().any(|(key, _)| source(key) != Some(scope) || !all_keys.insert(key))
+        || opened.options.entries.iter().any(|(key, _)| source(key) != Some(scope))
+    { return None; }
+    let selected = |origin: &ListedChoiceOrigin| -> Option<String> {
+        origin.options.selected.and_then(|i| origin.options.entries.get(i)).map(|(key, _)| key.clone())
+    };
+    if opened.options.selected.is_some_and(|i| i >= opened.options.entries.len())
+        || current.options.selected.is_some_and(|i| i >= current.options.entries.len())
+        || selected(opened) != selected(current)
+    { return None; }
+    let mut used = std::collections::HashSet::new();
+    opened.options.entries.iter().map(|entry| {
+        let mut matches = current.options.entries.iter().enumerate().filter(|(_, row)| row.0 == entry.0);
+        let (index, actual) = matches.next()?;
+        (actual == entry && matches.next().is_none() && used.insert(index)).then_some(index)
+    }).collect()
 }
 
 #[derive(Clone,Copy)]
@@ -3883,6 +3927,49 @@ mod w21_settings_body_tests {
                 value:"Automatic".into(),options:measured.clone()},step,true);
             assert!(!download_region_route_ready(&mut picker,ui.ctx(),DOWNLOADS,id,Some(&empty)));
             assert!(picker.is_open() && picker.fresh.is_some(),"unrelated picker must remain live");
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_download_region_open_menu_keeps_presented_keys_and_focus_during_same_request_sort() {
+        let ctx = egui::Context::default();
+        let id = download_region_row_id();
+        let clip = r(0.,0.,400.,200.);
+        let origin = |request: u64, cells: &[&str], selected| ListedChoiceOrigin {
+            section: DOWNLOADS, row: id, title: "Download region".into(), value: "Automatic".into(),
+            options: ChoiceOptions {
+                entries: cells.iter().map(|cell| (format!("1:region-request:{request}:{cell}"), cell.to_string())).collect(),
+                selected,
+            },
+        };
+        let first = origin(7, &["auto", "41"], Some(0));
+        let sorted = origin(7, &["auto", "42", "41"], Some(0));
+        assert_eq!(download_region_remap(&first, &sorted), Some(vec![0, 2]));
+        assert!(download_region_remap(&first, &origin(8, &["auto", "42", "41"], Some(0))).is_none());
+        assert!(download_region_remap(&first, &origin(7, &["auto", "42"], Some(0))).is_none());
+        assert!(download_region_remap(&first, &origin(7, &["auto", "41", "41"], Some(0))).is_none());
+        assert!(download_region_remap(&first, &origin(7, &["auto", "41"], Some(1))).is_none());
+        let mut mixed = sorted.clone();
+        mixed.options.entries[1].0 = "2:region-request:7:42".into();
+        assert!(download_region_remap(&first, &mixed).is_none());
+        let mut picker = ListedDropdown::default();
+        let step = |o: &ListedChoiceOrigin| StepAct { menu: Some(o.options.clone()), run: Box::new(|_,_,_,_| panic!("no real write")) };
+        let focus = Id::new("region-41-fixture");
+        ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            picker.route_row(ui.ctx(), first.clone(), step(&first), true);
+            picker.focus.current = Some(focus);
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            picker.route_row(ui.ctx(), sorted.clone(), step(&sorted), false);
+            assert_eq!(picker.opened.as_ref().map(|(o,_)| o), Some(&first));
+            assert_eq!(picker.focus.current, Some(focus));
+            assert_eq!(picker.fresh.as_ref().and_then(|(_,step)| step.menu.as_ref()), Some(&first.options));
+            assert_eq!(download_region_remap(&first, &sorted).unwrap()[1], 2);
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            let replaced = origin(8, &["auto", "41"], Some(0));
+            picker.route_row(ui.ctx(), replaced.clone(), step(&replaced), false);
+            assert!(picker.fresh.is_none(), "new request cannot revive previous gesture");
         }).textures_delta.clear();
     }
 
