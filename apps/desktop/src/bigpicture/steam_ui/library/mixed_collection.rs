@@ -175,19 +175,22 @@ impl Packed {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuTarget { Steam(u32), Shortcut(Id) }
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct MenuCard {
     focus: Id,
-    app: u32,
+    target: MenuTarget,
     hit: egui::Rect,
     body: egui::Rect,
 }
 
 impl MenuCard {
-    fn presented(focus: Id, app: u32, hit: egui::Rect, body: egui::Rect, previous: Option<egui::Rect>) -> Option<Self> {
-        (app != 0 && hit.is_finite() && hit.is_positive() && body.is_finite()
+    fn presented(focus: Id, target: MenuTarget, hit: egui::Rect, body: egui::Rect, previous: Option<egui::Rect>) -> Option<Self> {
+        (!matches!(target,MenuTarget::Steam(0)) && hit.is_finite() && hit.is_positive() && body.is_finite()
             && body.contains_rect(hit) && previous == Some(hit))
-            .then_some(Self { focus, app, hit, body })
+            .then_some(Self { focus, target, hit, body })
     }
 }
 
@@ -212,15 +215,15 @@ struct MenuPaint {
 }
 
 impl MenuPaint {
-    fn admit(self, stamp: (u64, u64), focus: Option<Id>, exact_app: Option<u32>, requested: bool) -> Option<u32> {
-        (self.stamp == stamp && focus == Some(self.card.focus) && exact_app == Some(self.card.app)
-            && (requested || self.secondary)).then_some(self.card.app)
+    fn admit(self, stamp: (u64, u64), focus: Option<Id>, exact: Option<MenuTarget>, requested: bool) -> Option<MenuTarget> {
+        (self.stamp == stamp && focus == Some(self.card.focus) && exact == Some(self.card.target)
+            && (requested || self.secondary)).then_some(self.card.target)
     }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod native {
-    use super::{Candidate, MenuCard, MenuPaint, Packed, Plan, Rank, Source, menu_touch_edges, mixed_bookmark_scroll};
+    use super::{Candidate, MenuCard, MenuPaint, MenuTarget, Packed, Plan, Rank, Source, menu_touch_edges, mixed_bookmark_scroll};
     use super::super::*;
     use std::collections::HashMap;
     use client::collections::local::Member;
@@ -231,12 +234,16 @@ mod native {
     pub(crate) struct MixedMembers {
         routes: HashMap<Id,Member>,
         pub(super) plan: Plan<Member>,
+        pub(crate) generation: Option<u64>,
+        pub(crate) manual: bool,
+        pub(crate) login: u64,
     }
     impl MixedMembers {
         pub(crate) fn insert(&mut self,id:Id,member:Member){self.routes.insert(id,member);}
         pub(crate) fn get(&self,id:&Id)->Option<&Member>{self.routes.get(id)}
         pub(crate) fn set_plan(&mut self,rows:Vec<Candidate<Member>>) {self.plan=Plan::build(rows);}
         pub(crate) fn len(&self)->usize{self.plan.rows.len()}
+        pub(crate) fn has_focus(&self, id:Option<Id>)->bool{id.is_some_and(|id|self.plan.by_focus(id).is_some())}
         pub(crate) fn contains_visible_member(&self, focus: Id, member: &Member, owner: u64,
             route: crate::bigpicture::collections::CollectionMemberRoute,
             games: &[LibraryCapsuleItem], shortcuts: &[LibraryShortcutItem]) -> bool {
@@ -262,6 +269,21 @@ mod native {
                 _ => None,
             }
         }
+        fn menu_target(&self, focus: Id, model: &LibraryModel) -> Option<MenuTarget> {
+            let row = self.plan.by_focus(focus)?;
+            let owner = model.filter_scope?.owner;
+            if !row.key.valid(owner) { return None; }
+            match row.source {
+                Source::Steam(_) => self.steam_target(focus, &model.games).map(MenuTarget::Steam),
+                Source::Shortcut(i) => {
+                    let shortcut = model.shortcuts.get(i)?;
+                    let route = crate::bigpicture::collections::CollectionMemberRoute::Shortcut(shortcut.focus_id);
+                    self.contains_visible_member(focus,&row.key,owner,route,&model.games,&model.shortcuts)
+                        .then_some(MenuTarget::Shortcut(shortcut.focus_id))
+                }
+            }
+        }
+
     }
 
     fn menu_keys(bp: &BigPicture, ui: &Ui) -> (Id, Id) {
@@ -271,12 +293,22 @@ mod native {
 
     pub(in crate::bigpicture::steam_ui::library) fn painted_options_card(
         bp: &BigPicture, ui: &Ui, model: &LibraryModel, requested: bool,
-    ) -> Option<AppId> {
+    ) -> Option<LibraryAction> {
         if ui.ctx().will_discard() { return None; }
         let proof = ui.data(|d| d.get_temp::<MenuPaint>(menu_keys(bp, ui).0))?;
         let focus = bp.focus.current?;
-        let exact_app = model.typed_members.steam_target(focus, &model.games);
-        proof.admit((ui.ctx().cumulative_frame_nr(), ui.ctx().cumulative_pass_nr()), Some(focus), exact_app, requested)
+        let exact = model.typed_members.menu_target(focus, model);
+        match proof.admit((ui.ctx().cumulative_frame_nr(), ui.ctx().cumulative_pass_nr()), Some(focus), exact, requested)? {
+            MenuTarget::Steam(id) => Some(LibraryAction::GameOptions(id)),
+            MenuTarget::Shortcut(key) => {
+                let row = model.typed_members.plan.by_focus(focus)?;
+                let collection = model.drilled_collection.as_ref()?.0.clone();
+                Some(LibraryAction::OpenMixedShortcutOptions(MixedShortcutTicket {
+                    scope: model.filter_scope?, collection, member: row.key.clone(), key,
+                    generation: model.typed_members.generation?, login:model.typed_members.login,opened_stamp:proof.stamp,
+                }))
+            }
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -565,8 +597,8 @@ mod native {
                     || before_contact.is_some_and(|contact| contact.card.focus == r.focus))
                 && r.key.valid(collection.owner())
             {
-                model.typed_members.steam_target(r.focus, &model.games).and_then(|app|
-                    MenuCard::presented(r.focus, app, hit_rect, body, activation.paint.previous.complete.get(&identity).copied()))
+                model.typed_members.menu_target(r.focus, model).and_then(|target|
+                    MenuCard::presented(r.focus, target, hit_rect, body, activation.paint.previous.complete.get(&identity).copied()))
             } else { None };
             if let (Some(card), Some(scope), Some(response)) = (menu_card, menu_scope, hit.response.as_ref()) {
                 if touch_active && response.enabled() {
@@ -648,9 +680,9 @@ mod native {
                 focus_index.and_then(|i| {
                     let r = &plan.rows[i];
                     if !r.key.valid(collection.owner()) { return None; }
-                    let app = model.typed_members.steam_target(r.focus, &model.games)?;
+                    let target = model.typed_members.menu_target(r.focus, model)?;
                     let identity = r.focus.with((&r.key, r.return_route));
-                    MenuCard::presented(r.focus, app, tile(i), body,
+                    MenuCard::presented(r.focus, target, tile(i), body,
                         activation.paint.previous.complete.get(&identity).copied())
                 })
             }
@@ -781,21 +813,37 @@ mod tests{
         let emulator = Id::new(("Emulator",42));
         let hit = Rect::from_min_max(pos2(60.0,200.0),pos2(160.0,350.0));
         let body = Rect::from_min_max(pos2(30.0,40.0),pos2(320.0,380.0));
-        let card = MenuCard::presented(steam,42,hit,body,Some(hit)).unwrap();
-        assert!(MenuCard::presented(steam,42,hit,body,None).is_none());
-        assert!(MenuCard::presented(steam,42,hit,body,Some(hit.translate(egui::vec2(0.0,-20.0)))).is_none());
+        let card = MenuCard::presented(steam,MenuTarget::Steam(42),hit,body,Some(hit)).unwrap();
+        assert!(MenuCard::presented(steam,MenuTarget::Steam(42),hit,body,None).is_none());
+        assert!(MenuCard::presented(steam,MenuTarget::Steam(42),hit,body,Some(hit.translate(egui::vec2(0.0,-20.0)))).is_none());
         let clipped = Rect::from_min_max(body.min,pos2(body.right(),330.0));
         assert!(hit.intersect(clipped).is_positive());
-        assert!(MenuCard::presented(steam,42,hit,clipped,Some(hit)).is_none());
+        assert!(MenuCard::presented(steam,MenuTarget::Steam(42),hit,clipped,Some(hit)).is_none());
         let mut proof=MenuPaint { stamp:(12, 19), card, secondary:false };
-        assert_eq!(proof.admit((12,19),Some(steam),Some(42),true),Some(42));
-        assert_eq!(proof.admit((12,19),Some(steam),Some(42),false),None);
-        assert_eq!(proof.admit((12,20),Some(steam),Some(42),true),None);
-        assert_eq!(proof.admit((12,19),Some(emulator),Some(42),true),None);
-        assert_eq!(proof.admit((12,19),Some(steam),Some(14),true),None);
+        assert_eq!(proof.admit((12,19),Some(steam),Some(MenuTarget::Steam(42)),true),Some(MenuTarget::Steam(42)));
+        assert_eq!(proof.admit((12,19),Some(steam),Some(MenuTarget::Steam(42)),false),None);
+        assert_eq!(proof.admit((12,20),Some(steam),Some(MenuTarget::Steam(42)),true),None);
+        assert_eq!(proof.admit((12,19),Some(emulator),Some(MenuTarget::Steam(42)),true),None);
+        assert_eq!(proof.admit((12,19),Some(steam),Some(MenuTarget::Steam(14)),true),None);
         proof.secondary=true;
-        assert_eq!(proof.admit((12,19),Some(steam),Some(42),false),Some(42));
-        assert_eq!(proof.admit((13,20),Some(steam),Some(42),false),None);
+        assert_eq!(proof.admit((12,19),Some(steam),Some(MenuTarget::Steam(42)),false),Some(MenuTarget::Steam(42)));
+        assert_eq!(proof.admit((13,20),Some(steam),Some(MenuTarget::Steam(42)),false),None);
+    }
+
+    #[test]
+    fn m29p_mixed_shortcut_actions_and_membership_never_alias_steam() {
+        let rect=egui::Rect::from_min_size(egui::pos2(12.0,12.0),egui::vec2(120.0,180.0));
+        let body=rect.expand(10.0);
+        let same_numeric=Id::new(42_u32);
+        let shortcut=MenuTarget::Shortcut(same_numeric);
+        let focus=Id::new(("typed-shortcut",42));
+        let card=MenuCard::presented(focus,shortcut,rect,body,Some(rect)).unwrap();
+        let proof=MenuPaint{stamp:(12,19),card,secondary:false};
+        assert_eq!(proof.admit((12,19),Some(focus),Some(shortcut),true),Some(shortcut));
+        assert_eq!(proof.admit((12,19),Some(focus),Some(MenuTarget::Steam(42)),true),None);
+        assert_eq!(proof.admit((12,20),Some(focus),Some(shortcut),true),None);
+        assert_eq!(proof.admit((12,19),Some(Id::new(("other-source",42))),Some(shortcut),true),None);
+        assert!(MenuCard::presented(focus,shortcut,rect.translate(egui::vec2(0.0,1.0)),body,Some(rect)).is_none());
     }
 
     #[test]
@@ -803,7 +851,7 @@ mod tests{
         use egui::{Event, TouchDeviceId, TouchId, TouchPhase, pos2, vec2, Rect};
         let hit = Rect::from_min_size(pos2(20.0, 20.0), vec2(90.0, 140.0));
         let body = hit.expand(15.0);
-        let card = MenuCard::presented(Id::new("steam-10"), 10, hit, body, Some(hit)).unwrap();
+        let card = MenuCard::presented(Id::new("steam-10"), MenuTarget::Steam(10), hit, body, Some(hit)).unwrap();
         let touch = |phase, pos| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1),
             phase, pos, force: None };
         let start = touch(TouchPhase::Start, hit.center());
@@ -817,10 +865,10 @@ mod tests{
         let down = down.unwrap();
         assert!(menu_touch_edges(card, Some((card, down)), &[]).0.is_some());
         assert!(menu_touch_edges(card, Some((card, down)), &[end.clone()]).1);
-        let other = MenuCard::presented(Id::new("steam-11"), 11, hit, body, Some(hit)).unwrap();
+        let other = MenuCard::presented(Id::new("steam-11"), MenuTarget::Steam(11), hit, body, Some(hit)).unwrap();
         assert!(!menu_touch_edges(other, Some((card, down)), &[end.clone()]).1);
         let moved = hit.translate(vec2(0.0, 2.0));
-        let reordered = MenuCard::presented(card.focus, card.app, moved, body, Some(moved)).unwrap();
+        let reordered = MenuCard::presented(card.focus, card.target, moved, body, Some(moved)).unwrap();
         assert!(!menu_touch_edges(reordered, Some((card, down)), &[end.clone()]).1);
         let (now, released) = menu_touch_edges(card, Some((card, down)),
             &[touch(TouchPhase::Move, hit.center() + vec2(0.0, 20.0))]);

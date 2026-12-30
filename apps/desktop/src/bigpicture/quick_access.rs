@@ -19594,7 +19594,8 @@ pub(super) fn help_chord_model(
         || matches!(page, super::Page::Search | super::Page::Chat(_)) || page.library_field();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let page_keyboard = page_keyboard
-        && !(matches!(page, super::Page::LocalCollections(..)) && bp.local_groups.deleting());
+        && !(matches!(page, super::Page::LocalCollections(..)) && bp.local_groups.deleting())
+        && !(matches!(page,super::Page::LocalCollectionEdit(..)) && !bp.local_groups.typed_keyboard_allowed());
     // Use the real Odin keyboard owner resolver, without opening a layer or
     // enabling its QA/demo bypass. Multiple and idle gameplay are not owners.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

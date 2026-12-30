@@ -1100,6 +1100,37 @@ pub(crate) struct DynamicFilterReturn {
     draft: FilterDraft,
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MixedShortcutTicket {
+    pub scope: FilterScope,
+    pub collection: CollectionKey,
+    pub member: client::collections::local::Member,
+    pub key: Id,
+    pub generation: u64,
+    pub login:u64,
+    pub opened_stamp:(u64,u64),
+}
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl MixedShortcutTicket {
+    pub(crate) fn target<'a>(&self, model: &'a LibraryModel) -> Option<&'a LibraryShortcutItem> {
+        use crate::bigpicture::collections::CollectionMemberRoute;
+        if model.filter_scope != Some(self.scope) || model.active_tab != LibraryTab::Collections
+            || model.drilled_collection.as_ref().map(|(k,_)|k) != Some(&self.collection)
+            || model.typed_members.generation != Some(self.generation) || self.login==0 || model.typed_members.login!=self.login
+            || self.collection.owner() != self.scope.owner
+        { return None; }
+        let focus = Id::unique(("bp-lib-mixed-catalog-card", &self.collection, &self.member));
+        if !model.typed_members.contains_visible_member(focus,&self.member,self.scope.owner,
+            CollectionMemberRoute::Shortcut(self.key), &model.games,&model.shortcuts) { return None; }
+        // Use exact owner and unique current key, but do NOT widen the
+        // normal Non-Steam-tab drawer predicate or import authority.
+        let mut rows=model.shortcuts.iter().filter(|r|r.owner==self.scope.owner && r.focus_id==self.key);
+        let row=rows.next()?;
+        (rows.next().is_none() && !row.needs_import).then_some(row)
+    }
+}
+
 /// Pure user intent returned by [`draw`] and [`draw_filter_drawer`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LibraryAction {
@@ -1109,6 +1140,14 @@ pub(crate) enum LibraryAction {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     OpenCollectionMember { collection: CollectionKey, member: client::collections::local::Member },
     GameOptions(AppId),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    OpenMixedShortcutOptions(MixedShortcutTicket),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    MixedShortcutCommand { ticket: MixedShortcutTicket, command: Box<LibraryAction> },
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    EditMixedMembership(MixedShortcutTicket),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    EditRootCollection { scope: FilterScope, key: CollectionKey, generation: u64, login:u64 },
     OpenCollection(CollectionKey, String),
     ExitCollection,
     OpenLocalCollectionsManager,
@@ -1336,6 +1375,8 @@ pub(crate) struct LibraryFilterDrawerState {
     filter_draft: Option<FilterSession>,
     shortcut_draft: Option<(FilterScope,u64,ShortcutView,ShortcutView)>,
     shortcut_options_anchor: Option<(Id, Option<ShortcutStop>)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    mixed_shortcut: Option<MixedShortcutTicket>,
     dir: Option<Dir>,
     press: bool,
 }
@@ -1372,6 +1413,8 @@ impl LibraryFilterDrawerState {
             filter_draft: None,
             shortcut_draft: None,
             shortcut_options_anchor: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            mixed_shortcut: None,
             dir: None,
             press: false,
         }
@@ -1464,7 +1507,14 @@ impl LibraryFilterDrawerState {
         self.gap16=Default::default();self.scroll=Scroller::default();self.filter_draft=None;
         self.shortcut_draft=None;
         self.shortcut_options_anchor=None;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.mixed_shortcut=None; }
         self.batch_filter_draft=None; self.filter_batch.clear(); self.w08_touch=W08Touch::default();
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn bind_mixed_shortcut(&mut self, ticket: MixedShortcutTicket) {
+        self.mixed_shortcut=Some(ticket);
     }
 
     pub(crate) fn bind_collection_scope(&mut self, collection: Option<&CollectionKey>) {
@@ -2002,7 +2052,7 @@ fn drawer_clear_filters_id() -> Id {
     Id::unique("bp-steam-lib-drawer-clear")
 }
 
-pub(super) fn collection_card_id(key: &CollectionKey) -> Id {
+pub(crate) fn collection_card_id(key: &CollectionKey) -> Id {
     Id::unique(("bp-steam-lib-collection-v2", key))
 }
 
@@ -2859,12 +2909,26 @@ pub(crate) fn draw(
         let requested = !moving_before_grid && !bp.focus.moved && before_grid == bp.focus.current
             && (page_options || keyboard_options);
         mixed_collection::painted_options_card(bp, ui, model, requested)
-            .map(LibraryAction::GameOptions)
-            .or_else(|| (page_options && !bp.focus.moved).then_some(LibraryAction::LibraryOptions))
+            .or_else(|| (page_options && !bp.focus.moved && !model.typed_members.has_focus(bp.focus.current)).then_some(LibraryAction::LibraryOptions))
     });
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let mixed_options: Option<Option<LibraryAction>> = None;
-    let options = if let Some(options) = mixed_options {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let root_edit = if model.active_tab==LibraryTab::Collections && model.drilled_collection.is_none() {
+        let proof_id=root_edit_proof_id(bp,ui);
+        let proof=ui.data(|d|d.get_temp::<RootEditProof>(proof_id));
+        proof.and_then(|p| {
+            if p.stamp!=(ui.ctx().cumulative_frame_nr(),ui.ctx().cumulative_pass_nr())
+                || p.scope.owner!=f.app.state.steam_id || p.login!=f.app.state.launch_epoch
+                || ui.ctx().will_discard() || bp.focus.moved {return None;}
+            if p.secondary {bp.focus.current=Some(p.focus);bp.focus.by_pointer=true;}
+            else if !(page_options||keyboard_options) || moving_before_grid || before_grid!=Some(p.focus) || bp.focus.current!=Some(p.focus) {return None;}
+            Some(LibraryAction::EditRootCollection{scope:p.scope,key:p.key,generation:p.generation,login:p.login})
+        })
+    }else{None};
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let root_edit:Option<LibraryAction>=None;
+    let options = if root_edit.is_some() {root_edit} else if let Some(options) = mixed_options {
         options
     } else if page_options && !bp.focus.moved {
         let game = if ordinary_game_gallery(model.active_tab) {
@@ -3312,6 +3376,27 @@ fn draw_inner(
                     (draw_hidden_root_entry(bp,ui,root,&mut activation,content_left,result.0,content_w,
                         body,s,action.is_none() && result.1.is_none()),result.1)
                 } else { result };
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    let candidate=activation.root_secondary.or(bp.focus.current);
+                    let proof=candidate.and_then(|focus|{
+                        let scope=model.filter_scope?;
+                        let card=cards.iter().find(|card|collection_card_id(&card.key)==focus)?;
+                        let CollectionKey::LocalGroup{owner,id}=&card.key else{return None;};
+                        if *owner!=scope.owner || !activation.active || !activation.resting || bp.focus.moved
+                            || result.1.is_some() || ui.ctx().will_discard(){return None;}
+                        let rect=*activation.paint.current.complete.get(&focus)?;
+                        if !body.contains_rect(rect) || activation.paint.previous.complete.get(&focus)!=Some(&rect){return None;}
+                        let login=input.family_state?.launch_epoch;
+                        if login==0{return None;}
+                        Some(RootEditProof{scope,key:card.key.clone(),generation:bp.local_groups.group_generation(*owner,*id)?,
+                            login,stamp:(ui.ctx().cumulative_frame_nr(),ui.ctx().cumulative_pass_nr()),focus,
+                            secondary:activation.root_secondary==Some(focus)})
+                    });
+                    let proof_id=root_edit_proof_id(bp,ui);
+                    ui.data_mut(|d|{let id=proof_id;d.remove::<RootEditProof>(id);
+                        if let Some(proof)=proof{d.insert_temp(id,proof);} });
+                }
                 activation.finish(ui);
                 follow_root_collection_order(bp, ui, cards, body);
                 if recovered.is_some() && recovered == bp.focus.current
@@ -3853,12 +3938,32 @@ impl EmptyClearSelection {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone)]
+struct RootEditProof { scope:FilterScope, key:CollectionKey, generation:u64, login:u64,
+    stamp:(u64,u64), focus:Id, secondary:bool }
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn root_edit_proof_id(bp:&BigPicture,ui:&Ui)->Id {
+    Id::unique(("root-local-collection-edit",bp.in_game(),ui.ctx().viewport_id()))
+}
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn take_root_edit_receipt(bp:&BigPicture,ui:&Ui,scope:FilterScope,key:&CollectionKey,generation:u64,login:u64)->bool {
+    let id=root_edit_proof_id(bp,ui);
+    let stamp=(ui.ctx().cumulative_frame_nr(),ui.ctx().cumulative_pass_nr());
+    if ui.ctx().will_discard(){return false;}
+    let proof=ui.data_mut(|d|{let p=d.get_temp::<RootEditProof>(id);d.remove::<RootEditProof>(id);p});
+    proof.is_some_and(|p|p.scope==scope && &p.key==key && p.generation==generation && p.login==login
+        && p.stamp==stamp && Some(p.focus)==bp.focus.current)
+}
+
 #[derive(Clone, Default)]
 struct CardPaintHistory {
     previous: CardPaintFrame,
     current: CardPaintFrame,
     pointer: Option<(Id, Rect)>,
     consumed: Option<u64>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    root_contact:Option<(Id,Rect,crate::bigpicture::RecordingContactDown)>,
 }
 
 impl CardPaintHistory {
@@ -3875,6 +3980,8 @@ impl CardPaintHistory {
         } else {
             self.previous = CardPaintFrame::default();
             self.pointer = None;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {self.root_contact=None;}
         }
         self.current = CardPaintFrame { epoch, ..Default::default() };
     }
@@ -3905,6 +4012,10 @@ pub(super) struct LibraryCardActivation {
     down: bool,
     pointer_busy: bool,
     paint: CardPaintHistory,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    root_edit:bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    root_secondary:Option<Id>,
 }
 
 impl LibraryCardActivation {
@@ -3920,11 +4031,15 @@ impl LibraryCardActivation {
             _ => "bp-library-card-input",
         };
         let key = Id::unique((slot, bp.in_game(), ui.ctx().viewport_id()));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let local_revision = if model.active_tab==LibraryTab::Collections {bp.local_groups.revision()}else{0};
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let local_revision = 0u64;
         let scope = Id::new((
             source, model.filter_scope, bp.page_since.to_bits(), bp.page_focus_epoch,
             (model.active_tab, input.shelf.is_some()), model.drilled_collection.as_ref().map(|(key, _)| key),
             (&model.search_query, model.search_open),
-            (model.shortcut_revision, (source == "non-steam").then_some(model.shortcut_view)),
+            (model.shortcut_revision, (source == "non-steam").then_some(model.shortcut_view), local_revision),
             model.import_scope.map(|scope| (scope.parent, scope.login, scope.viewport)),
             input.family_state.map(|state| state.launch_epoch),
             input.hidden_root.map(|root| root.scope),
@@ -3966,8 +4081,15 @@ impl LibraryCardActivation {
         if !active || !resting || ambiguous || press.is_some() {
             history.pointer = None;
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !active || !resting || ambiguous {history.root_contact=None;}
         Self { key, frame, owner: model.filter_scope.map(|scope| scope.owner), active, manual,
-            paging, resting, press, release, down, pointer_busy, paint: history }
+            paging, resting, press, release, down, pointer_busy, paint: history,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            root_edit:matches!(source,"collections"|"responsive-collections"),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            root_secondary:None,
+        }
     }
 
     pub(super) fn accepts_owner(&self, owner: u64) -> bool {
@@ -3997,6 +4119,27 @@ impl LibraryCardActivation {
                 x_ok && y_ok
             };
         let ready = self.paint.visible(id, rect, self.active && self.resting && full);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.root_edit {
+            let prior=self.paint.root_contact.filter(|(old,shown,_)|*old==id && *shown==rect);
+            let start=ui.input(|i|i.raw.events.iter().any(|event|match event {
+                egui::Event::PointerButton{pos,button:egui::PointerButton::Secondary,pressed:true,..}
+                | egui::Event::Touch{pos,phase:egui::TouchPhase::Start,..}=>rect.contains(*pos),
+                _=>false,
+            }));
+            if ready && clip.contains_rect(rect) && (prior.is_some()||start) {
+                let (down,released)=ui.input(|i|crate::bigpicture::collections::membership_menu_contact(&i.raw.events,rect,prior.map(|(_,_,d)|d)));
+                self.paint.root_contact=down.map(|d|(id,rect,d));
+                if hit.response.as_ref().is_some_and(|r|r.enabled()&&r.secondary_clicked()) && (released||down.is_some()){
+                    self.root_secondary=Some(id);
+                    self.paint.root_contact=None;
+                    return false;
+                }
+            } else if self.paint.root_contact.is_some_and(|(old,_,_)|old==id) {
+                self.paint.root_contact=None;
+            }
+        }
+
         if ready && self.press.is_some_and(|p| visible.contains(p))
             && hit.response.as_ref().is_some_and(|r| r.enabled())
         {
@@ -5476,6 +5619,48 @@ pub(super) fn format_recent_calendar_date(year: i64, month: u32, day: u32, inclu
     pattern.replace("{day}", &day.to_string())
         .replace("{month}", months[(month - 1) as usize])
         .replace("{year}", &year.to_string())
+}
+
+/// Read-only historical surfaces share the ordinary Library calendar and
+/// localization. A single date value supplies both the year band and label.
+pub(crate) fn historical_local_date(unix: u64) -> (i64, u32, u32) {
+    historical_date_with(unix, local_recent_day)
+}
+
+fn historical_date_with(unix: u64, local: impl FnOnce(u64) -> Option<RecentCalendarDay>) -> (i64, u32, u32) {
+    if let Some(RecentCalendarDay { year, month, day }) = local(unix) {
+        (i64::from(year), u32::from(month), u32::from(day))
+    } else {
+        ui::calendar_date(unix)
+    }
+}
+
+pub(crate) fn historical_date_label(date: (i64, u32, u32)) -> String {
+    format_recent_calendar_date(date.0, date.1, date.2, true)
+}
+
+pub(crate) fn historical_year_label(year: i64) -> String {
+    if i18n::language() == i18n::Lang::SimplifiedChinese { format!("{year}年") }
+    else { year.to_string() }
+}
+
+#[cfg(test)]
+#[test]
+fn m29p_historical_local_date_boundaries_and_utc_fallback() {
+    fn offset(unix: u64, seconds: i64) -> Option<RecentCalendarDay> {
+        let (year, month, day) = ui::calendar_date(unix.checked_add_signed(seconds)?);
+        Some(RecentCalendarDay { year: i32::try_from(year).ok()?,month:month as u8,day:day as u8 })
+    }
+    let new_year = 1_735_689_600;
+    assert_eq!(historical_date_with(new_year-12_600, |t|offset(t,28_800)), (2025,1,1));
+    assert_eq!(historical_date_with(new_year+10_800, |t|offset(t,-28_800)), (2024,12,31));
+    assert_eq!(historical_date_with(new_year-12_600, |_|None),(2024,12,31));
+    let leap_midnight = 1_709_164_800; // 2024-02-29 00:00 UTC
+    assert_eq!(historical_date_with(leap_midnight, |t|offset(t,-3_600)),(2024,2,28));
+    assert_eq!(historical_date_with(leap_midnight, |t|offset(t,3_600)),(2024,2,29));
+    // Historical offset (DST) belongs to the supplied timestamp, not now.
+    assert_ne!(historical_date_with(new_year-3_600, |t|offset(t,0)),
+        historical_date_with(new_year-3_600, |t|offset(t,7_200)));
 }
 
 fn format_recent_card_date(unix: u64, today: Option<RecentCalendarDay>) -> std::borrow::Cow<'static, str> {
@@ -8380,6 +8565,7 @@ enum ShortcutOptionsRow {
     ClearCover { owner: u64, key: Id },
     Stop { owner: u64, key: Id, launch_id: u64 },
     Stopping { owner: u64, key: Id },
+    Membership { owner: u64, key: Id },
     Cancel,
 }
 
@@ -8393,19 +8579,33 @@ fn draw_w08_nonsteam(
 ) -> (Option<LibraryAction>, bool) {
     if state.view != LibraryOverlayView::Options || !primitives::rect_is_finite(screen)
         || !screen.is_positive() { return (None, true); }
-    let import = model.import_scope.filter(|scope| scope.parent.owner == view.owner)
-        .and_then(|_| library_import_action(model, super::super::shortcuts::ImportOrigin::Toolbar));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mixed = state.mixed_shortcut.clone();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let mixed = false;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let is_mixed = mixed.is_some();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let is_mixed = mixed;
+    let import = (!is_mixed).then(|| model.import_scope.filter(|scope| scope.parent.owner == view.owner)
+        .and_then(|_| library_import_action(model, super::super::shortcuts::ImportOrigin::Toolbar))).flatten();
     use ShortcutOptionsRow as Row;
     let opening = !state.gap16.started;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let resolved = if let Some(ticket) = &mixed {
+        let Some(target) = ticket.target(model) else { return (None,true); };
+        Some(target)
+    } else { shortcut_options_target(&model.shortcuts, view) };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let resolved = shortcut_options_target(&model.shortcuts, view);
     if opening {
-        state.shortcut_options_anchor = shortcut_options_target(&model.shortcuts, view)
-            .map(|item| (item.focus_id, item.stop));
+        state.shortcut_options_anchor = resolved.map(|item| (item.focus_id, item.stop));
     }
-    // The overlay owns this opener after its first paint. Revalidation on
-    // every paint may hide a retired action, never follow a later launch.
+    // Keep original exact stop witness and never follow replacement launch.
     let target = state.shortcut_options_anchor.and_then(|(key, stop)| {
-        shortcut_options_target(&model.shortcuts, W08View { shortcut_opener: Some(key), ..view })
-            .filter(|row| same_shortcut_options_stop(stop, row.stop))
+        if is_mixed { resolved.filter(|row| row.focus_id == key && same_shortcut_options_stop(stop,row.stop)) }
+        else { shortcut_options_target(&model.shortcuts, W08View { shortcut_opener: Some(key), ..view })
+            .filter(|row| same_shortcut_options_stop(stop,row.stop)) }
     });
     let mut entries = Vec::with_capacity(7);
     if let Some(item) = target {
@@ -8432,14 +8632,23 @@ fn draw_w08_nonsteam(
             }
         }
     }
-    let import_available = import.is_some();
-    entries.extend([
-        (Row::Search, t!("Search"), Some(LibraryAction::OpenSearch), true, SpButtonKind::Neutral),
-        (Row::Filters, t!("Filters"), Some(LibraryAction::ToggleFilterDrawer), true, SpButtonKind::Neutral),
-        (Row::Sort, t!("Sort by"), Some(LibraryAction::OpenSort), true, SpButtonKind::Neutral),
-        (Row::Import, t!("Import from Steam"), import, import_available, SpButtonKind::Neutral),
-        (Row::Cancel, t!("Cancel"), None, true, SpButtonKind::Neutral),
-    ]);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let (Some(ticket),Some(item))=(&mixed,target) && model.typed_members.manual {
+        entries.push((Row::Membership{owner:item.owner,key:item.focus_id},t!("Local collections"),
+            Some(LibraryAction::EditMixedMembership(ticket.clone())),true,SpButtonKind::Neutral));
+    }
+    if is_mixed {
+        entries.push((Row::Cancel,t!("Cancel"),None,true,SpButtonKind::Neutral));
+    } else {
+        let import_available = import.is_some();
+        entries.extend([
+            (Row::Search, t!("Search"), Some(LibraryAction::OpenSearch), true, SpButtonKind::Neutral),
+            (Row::Filters, t!("Filters"), Some(LibraryAction::ToggleFilterDrawer), true, SpButtonKind::Neutral),
+            (Row::Sort, t!("Sort by"), Some(LibraryAction::OpenSort), true, SpButtonKind::Neutral),
+            (Row::Import, t!("Import from Steam"), import, import_available, SpButtonKind::Neutral),
+            (Row::Cancel, t!("Cancel"), None, true, SpButtonKind::Neutral),
+        ]);
+    }
     let title = t!("Options");
     let s = primitives::sanitize_scale(scale);
     let row_h = paint::row_height(46.0, s);
@@ -8493,6 +8702,10 @@ fn draw_w08_nonsteam(
     }
     state.focus.end(&ids, initial);
     menu::scroll_body_with_follow(&body, &state.focus, &mut state.scroll, clip, content, 0.0, true, !touch.blocks_tap);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let (Some(ticket), Some(command)) = (mixed, chosen.as_ref().and_then(|a|a.clone())) {
+        return (Some(LibraryAction::MixedShortcutCommand {ticket,command:Box::new(command)}),true);
+    }
     match chosen { Some(action) => (action, true), None => (None, false) }
 }
 
@@ -8648,7 +8861,16 @@ pub(crate) fn draw_library_overlay(
     state.stage_filters = false;
     let steam_facets = uses_steam_facets(model.active_tab);
     if steam_facets && state.shortcut_draft.is_some() { return state.finish_filter(false); }
-    let (action, close) = if model.active_tab == LibraryTab::NonSteam {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mixed_options = state.mixed_shortcut.is_some();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let mixed_options = false;
+    let (action, close) = if mixed_options {
+        let view = W08View { owner:scope.owner, frame:ui.ctx().cumulative_frame_nr(),
+            tab:model.active_tab,ready:false,shortcut_scope:model.shortcut_view.scope,
+            shortcut_alphabetical:false,shortcut_opener:None };
+        draw_w08_nonsteam(state,ui,screen,scale,model,view)
+    } else if model.active_tab == LibraryTab::NonSteam {
         if state.view == LibraryOverlayView::Options {
             let view = w08_live_view(ui, model).filter(|view| view.owner == scope.owner)
                 .unwrap_or(W08View { owner: scope.owner, frame: ui.ctx().cumulative_frame_nr(),

@@ -108,11 +108,27 @@ enum RenameStep {
 // A mutation ticket belongs to one login, page visit and original Shelf card.
 // Keep the optimistic Shelf snapshot's generation and original value; the
 // existing locked Shelf::apply still compares the full on-disk snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CollectionEditOrigin {
+    Root { key: u64, generation: u64, login: u64 },
+    Shortcut { group: u64, key: Id, member: Member, generation: u64, login: u64 },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum EditSubject { Steam(AppId), Root(u64), Shortcut(Id) }
+impl EditSubject {
+    fn valid(self) -> bool { !matches!(self, Self::Steam(0) | Self::Root(0)) }
+    fn permits_delete(self,key:u64)->bool { match self { Self::Steam(id)=>id!=0,Self::Root(root)=>root==key,Self::Shortcut(_)=>false } }
+}
+impl CollectionEditOrigin {
+    fn subject(&self)->EditSubject {
+        match self { Self::Root{key,..}=>EditSubject::Root(*key),Self::Shortcut{key,..}=>EditSubject::Shortcut(*key) }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MembershipVisit {
     owner: SteamId,
     login: u64,
-    app: AppId,
+    subject: EditSubject,
     visit: u64,
 }
 
@@ -125,16 +141,26 @@ struct MembershipTarget {
 }
 
 impl MembershipTarget {
+    #[cfg(test)]
     fn confirmed_edit(self, live: MembershipVisit, shelf: &Shelf) -> Option<Edit<'static>> {
-        if self.visit != live || live.owner == 0 || live.login == 0 || live.app == 0
-            || self.generation != shelf.generation() || shelf.title_rule(self.key).is_some() || shelf.facet_rule(self.key).is_some()
-        {
-            return None;
-        }
-        let (_, group) = shelf.groups().iter().enumerate().find(|(i, _)| shelf.id(*i) == self.key)?;
-        (group.games.contains(&live.app) == self.member)
-            .then_some(Edit::Set(self.key, live.app, !self.member))
+        self.confirmed_subject(live,shelf,None)
     }
+    fn confirmed_subject(self, live: MembershipVisit, shelf: &Shelf, shortcut: Option<&Member>) -> Option<Edit<'static>> {
+        if self.visit != live || live.owner == 0 || live.login == 0 || !live.subject.valid()
+            || self.generation != shelf.generation() || shelf.title_rule(self.key).is_some() || shelf.facet_rule(self.key).is_some()
+        { return None; }
+        let (_, group) = shelf.groups().iter().enumerate().find(|(i, _)| shelf.id(*i) == self.key)?;
+        match live.subject {
+            EditSubject::Steam(app) => (group.games.contains(&app) == self.member).then_some(Edit::Set(self.key,app,!self.member)),
+            EditSubject::Shortcut(_) => {
+                let member=shortcut.filter(|m|matches!(m,Member::Shortcut{..}) && m.valid(live.owner))?;
+                (shelf.members(self.key).ok()?.contains(member)==self.member)
+                    .then_some(Edit::SetShortcut(self.key,member.clone(),!self.member))
+            }
+            EditSubject::Root(_) => None,
+        }
+    }
+
 }
 
 // A destructive confirmation owns the exact collection snapshot which opened
@@ -150,7 +176,7 @@ struct DeletionTarget {
 
 impl DeletionTarget {
     fn capture(visit: MembershipVisit, key: u64, shelf: &Shelf) -> Option<Self> {
-        if visit.login == 0 || visit.app == 0 { return None; }
+        if visit.login == 0 || !visit.subject.permits_delete(key) { return None; }
         shelf.rename_target(visit.owner, key).ok()?;
         let (_, group) = shelf.groups().iter().enumerate().find(|(i, _)| shelf.id(*i) == key)?;
         Some(Self {
@@ -168,7 +194,7 @@ impl DeletionTarget {
         // egui's pointer capture and the controller focus share this identity.
         // Include the actual snapshot/visit so a late release cannot confirm
         // even if the same numeric group key occupies the same rectangle.
-        base.with((self.visit.owner, self.visit.login, self.visit.app, self.visit.visit,
+        base.with((self.visit.owner, self.visit.login, self.visit.subject, self.visit.visit,
             self.key, self.generation, &self.name, &self.members))
     }
 }
@@ -198,7 +224,7 @@ struct MembershipInput {
 // The menu can be a physical secondary button or egui's synthesized long
 // touch. Keep it separate from primary membership toggles: only the exact
 // original contact on the exact presented card may open Options.
-fn membership_menu_contact(
+pub(crate) fn membership_menu_contact(
     events: &[egui::Event], rect: Rect, prior: Option<super::RecordingContactDown>,
 ) -> (Option<super::RecordingContactDown>, bool) {
     use egui::{Event, PointerButton};
@@ -365,6 +391,20 @@ impl Local {
     }
 
     pub(super) fn deleting(&self) -> bool { matches!(self.mode, Mode::Delete(_)) }
+    pub(super) fn typed_keyboard_allowed(&self)->bool { matches!(self.mode,Mode::Rename(_)|Mode::Rules(_)) }
+
+    pub(crate) fn group_generation(&self, owner: SteamId, key: u64) -> Option<u64> {
+        if owner == 0 || self.owner != owner { return None; }
+        let shelf = self.shelf.as_ref()?;
+        shelf.members(key).ok()?;
+        Some(shelf.generation())
+    }
+
+    pub(crate) fn manual_group_generation(&self, owner: SteamId, key: u64) -> Option<u64> {
+        let generation = self.group_generation(owner,key)?;
+        let shelf = self.shelf.as_ref()?;
+        (shelf.title_rule(key).is_none() && shelf.facet_rule(key).is_none()).then_some(generation)
+    }
 
     pub(super) const fn revision(&self) -> u64 { self.revision }
 
@@ -414,7 +454,7 @@ impl Local {
     }
 
     fn begin_rename(&mut self, owner: SteamId, visit: u64, key: u64, name: &str) -> bool {
-        if self.owner != owner { return false; }
+        if self.owner != owner || self.edit_visit.is_some_and(|v|matches!(v.subject,EditSubject::Root(root) if root!=key)|matches!(v.subject,EditSubject::Shortcut(_))) { return false; }
         let Some(target) = self.shelf.as_ref().and_then(|shelf| shelf.rename_target(owner, key).ok())
             else { return false; };
         self.rename_editor = Some(RenameEditor {
@@ -687,7 +727,7 @@ pub(super) fn reset(bp: &mut BigPicture) {
     bp.library_cache = None;
     bp.library_query.clear();
     bp.library_search_open = false;
-    if bp.stack.iter().any(|p| matches!(p, Page::LocalCollections(..) | Page::DeviceCollections(..))) {
+    if bp.stack.iter().any(|p| matches!(p, Page::LocalCollections(..) | Page::LocalCollectionEdit(..) | Page::DeviceCollections(..))) {
         bp.stack.clear();
         bp.tab = super::Tab::Library;
     }
@@ -1260,15 +1300,23 @@ fn drain_blocked_d01(focus: &mut super::focus::Focus, ready: bool) {
     }
 }
 
-fn membership_visit(bp: &BigPicture, f: &Frame, owner: SteamId, app: AppId) -> MembershipVisit {
-    MembershipVisit { owner, login: f.app.state.launch_epoch, app, visit: bp.page_focus_epoch }
+fn membership_visit(bp: &BigPicture, f: &Frame, owner: SteamId, subject: EditSubject) -> MembershipVisit {
+    MembershipVisit { owner, login: f.app.state.launch_epoch, subject, visit: bp.page_focus_epoch }
 }
 
 fn membership_surface(bp: &BigPicture, ui: &Ui, f: &Frame, visit: MembershipVisit) -> bool {
-    bp.active && !f.app.demo && !f.app.exiting && visit.login != 0
+    bp.active && !bp.in_game() && !f.app.demo && !f.app.exiting && visit.login != 0
         && super::identity::viewer(&f.app.state) == Some(visit.owner)
         && bp.local_groups.owner == visit.owner
-        && bp.page_focus_frame_current(&Page::LocalCollections(visit.owner, visit.app), visit.visit)
+        && {
+            let page = bp.page();
+            let subject_matches=match &page {
+                Page::LocalCollections(owner,app)=>*owner==visit.owner && visit.subject==EditSubject::Steam(*app),
+                Page::LocalCollectionEdit(owner,origin)=>*owner==visit.owner && visit.subject==origin.subject(),
+                _=>false,
+            };
+            subject_matches && bp.page_focus_frame_current(&page,visit.visit)
+        }
         && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
         && bp.library_filter_drawer.is_none() && !bp.osk_open() && !bp.pin_modal_open()
         && !bp.launch_dialog && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
@@ -1379,17 +1427,58 @@ fn begin_local_collection_keyboard(bp: &mut BigPicture, caret: usize, ctx: &egui
     ctx.request_repaint();
 }
 
-pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId, app: AppId) -> f32 {
-    if f.app.demo || app == 0 || super::identity::viewer(&f.app.state) != Some(owner) {
+pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,owner:SteamId,app:AppId)->f32 {
+    edit_page(bp,ui,f,top,owner,EditSubject::Steam(app),None)
+}
+pub(super) fn local_edit_page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,owner:SteamId,origin:CollectionEditOrigin)->f32 {
+    edit_page(bp,ui,f,top,owner,origin.subject(),Some(origin))
+}
+fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId, subject:EditSubject, origin:Option<CollectionEditOrigin>) -> f32 {
+    if f.app.demo || !subject.valid() || super::identity::viewer(&f.app.state) != Some(owner) || f.app.state.launch_epoch==0 {
         reset(bp);
         return 0.0;
     }
-    let visit = membership_visit(bp, f, owner, app);
+    // Root and shortcut subjects are never converted to Steam AppIDs.
+    let root_key=match subject {EditSubject::Root(key)=>Some(key),_=>None};
+    let steam_app=match subject {EditSubject::Steam(id)=>Some(id),_=>None};
+    let shortcut=match &origin {
+        Some(CollectionEditOrigin::Shortcut{key,member,..})=>{
+            let Some(row)=current_typed_shortcut(f,owner,*key,member) else {
+                if preview_ui_active(ui) {bp.back(f.now);}
+                return 0.0;
+            };
+            Some(row)
+        }
+        _=>None,
+    };
+    let visit = membership_visit(bp, f, owner, subject);
+    if origin.as_ref().is_some_and(|source|match source { CollectionEditOrigin::Root{login,..}|CollectionEditOrigin::Shortcut{login,..}=>*login!=visit.login }) {
+        if preview_ui_active(ui){bp.back(f.now);}return 0.0;
+    }
+    let entering=bp.local_groups.edit_visit!=Some(visit);
     let scope_changed = bp.local_groups.bind_edit_visit(visit);
     bp.local_groups.refresh(owner);
-    // The lazy owner rebind can replace Local on the first paint.
     bp.local_groups.edit_visit = Some(visit);
-    if scope_changed {
+    if entering {
+        if let Some(source)=&origin {
+            let (key,generation,manual)=match source {
+                CollectionEditOrigin::Root{key,generation,login} if *login==visit.login=>(*key,*generation,false),
+                CollectionEditOrigin::Shortcut{group,generation,login,..} if *login==visit.login=>(*group,*generation,true),
+                _=>{if preview_ui_active(ui){bp.back(f.now);}return 0.0;}
+            };
+            let current=if manual {bp.local_groups.manual_group_generation(owner,key)}
+                else {bp.local_groups.group_generation(owner,key)};
+            if current!=Some(generation) {
+                if preview_ui_active(ui) {bp.back(f.now);}
+                return 0.0;
+            }
+            if root_key.is_some() {bp.local_groups.mode=Mode::Options(key);}
+        }
+    } else if root_key.is_some() && bp.local_groups.mode==Mode::Browse {
+        if preview_ui_active(ui) {bp.back(f.now);}
+        return 0.0;
+    }
+    if scope_changed || entering && origin.is_some() {
         bp.library_search_open = false;
         bp.osk.reset_focus();
         if preview_ui_active(ui) {
@@ -1400,9 +1489,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         }
         ui.ctx().request_repaint();
     }
+
+    if let Some(CollectionEditOrigin::Shortcut{group,..})=&origin
+        && bp.local_groups.manual_group_generation(owner,*group).is_none(){
+        if preview_ui_active(ui){bp.back(f.now);}return 0.0;
+    }
     let mode = bp.local_groups.mode;
     let s = f.s;
     let steam_skin = f.is_steam_skin();
+    if !steam_skin && origin.is_some() { return 0.0; }
     if !steam_skin {
         bp.local_groups.membership_input.clear();
     }
@@ -1416,7 +1511,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         ui.ctx().request_repaint();
         return 0.0;
     }
-    let item = |code: u8, key: u64| Id::unique(("local-membership", owner, app, code, key));
+    let item = |code: u8, key: u64| Id::unique(("local-membership", owner, subject, code, key));
     if !steam_skin && preview_ui_active(ui) {
         // Same durable-key fallback as the Steam grid, including the last
         // group deleted while the previous editor was open.
@@ -1430,7 +1525,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         }
     }
 
-    let game = collection_titles(f.app)(app).to_string();
+    let game = steam_app.map(|id|collection_titles(f.app)(id).to_string())
+        .or_else(||shortcut.as_ref().map(|(_,title)|title.clone())).unwrap_or_else(||t!("Local collections").into());
     let mut y = top + 20.0 * s;
 
     if steam_skin {
@@ -1488,7 +1584,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let card_w = super::steam_ui::modals::confirm_card_width(f.view, vs);
             let card_h = (220.0 * vs).min(f.view.height());
             let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
-            let identity = collection_d01_identity(Id::new((owner,app,bp.page_focus_epoch,"collection-error")), card, f.view, ui.clip_rect(), vs);
+            let identity = collection_d01_identity(Id::new((owner,subject,bp.page_focus_epoch,"collection-error")), card, f.view, ui.clip_rect(), vs);
             let active = ui.is_enabled() && !bp.library_search_open;
             let (card,_,entrance) = zoo::paint_d01_entrance_gated(ui,f.view,card,vs,active,identity,true,1.0);
             let ready = entrance.confirmation_allowed();
@@ -1520,13 +1616,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             .groups()
             .iter()
             .enumerate()
+            .filter(|(i,_)| {
+                let shelf=bp.local_groups.shelf.as_ref().expect("checked");
+                let key=shelf.id(*i);
+                root_key.is_none_or(|root|key==root) && (shortcut.is_none() || (shelf.title_rule(key).is_none() && shelf.facet_rule(key).is_none()))
+            })
             .map(|(i, g)| {
                 let collage: Vec<AppId> = g.games.iter().copied().take(4).collect();
                 (
                     bp.local_groups.shelf.as_ref().expect("checked").id(i),
                     g.name.clone(),
                     bp.local_groups.shelf.as_ref().expect("checked").member_count(bp.local_groups.shelf.as_ref().expect("checked").id(i)).unwrap_or(g.games.len()),
-                    g.games.contains(&app),
+                    steam_app.is_some_and(|app|g.games.contains(&app)) || shortcut.as_ref().is_some_and(|(member,_)|bp.local_groups.shelf.as_ref().and_then(|s|s.members(s.id(i)).ok()).is_some_and(|members|members.contains(member))),
                     collage,
                 )
             })
@@ -1546,7 +1647,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         let open_opts_key = browse && !restoring && options_key && !f.y
             && !bp.focus.moved && bp.focus.last_dir.is_none() && !f.lb && !f.rb;
         let mut grid_open = browse && !restoring;
-        if grid_open && f.y && !bp.focus.moved {
+        if steam_app.is_some() && grid_open && f.y && !bp.focus.moved {
             bp.osk.caret = draft.chars().count();
             bp.library_search_open = true;
             bp.osk.reset_focus();
@@ -1590,6 +1691,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             ui.ctx().request_repaint();
         }
 
+        if steam_app.is_some() {
         // Slot 0: `+ New collection` square tile (`item(1, 0)`).
         let new_tile_r = Rect::from_min_size(pos2(left, y), vec2(tile_side, tile_side));
         if grid_open {
@@ -1603,7 +1705,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             item(1, 0),
             new_tile_r,
             &format!("{}  {}", icons::PLUS, t!("New collection")),
-            &format!("{game} #{app}"),
+            &game,
             &[],
             false,
             false,
@@ -1619,10 +1721,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             ui.ctx().request_repaint();
         }
 
+        }
+        if steam_app.is_none() && grid_open {bp.preferred=groups.first().map(|g|item(4,g.0));}
         for (idx, (key, name, count, member, collage)) in groups.iter().enumerate() {
             let facet = bp.local_groups.shelf.as_ref().is_some_and(|s| s.facet_rule(*key).is_some());
             let dynamic = facet || bp.local_groups.shelf.as_ref().is_some_and(|s| s.title_rule(*key).is_some());
-            let slot = idx + 1;
+            let slot = idx + usize::from(steam_app.is_some());
             let col = slot % cols;
             let row_idx = slot / cols;
             let tx = left + col as f32 * (tile_side + gap);
@@ -1654,7 +1758,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             });
             let controller_options = tile_hit.focused && open_opts_key && !pointer_busy;
             let options_requested = secondary_or_hold || controller_options
-                || (dynamic && tile_hit.activated && !bp.focus.moved);
+                || ((dynamic || root_key.is_some()) && tile_hit.activated && !bp.focus.moved);
             let target = MembershipTarget { visit, key: *key, member: *member, generation };
             let card = MembershipCard { target, rect: tile_r, clip: card_clip };
             let response = tile_hit.response.as_ref();
@@ -1684,7 +1788,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 })
             } else { (false, false) };
             if grid_open && first_draw && settled && options_requested
-                && (menu_proof || (dynamic && primary_proof))
+                && (menu_proof || ((dynamic || root_key.is_some()) && primary_proof))
             {
                 bp.local_groups.mode = Mode::Options(*key);
                 bp.focus.current = Some(item(collection_options_entry(facet, dynamic), *key));
@@ -1701,7 +1805,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 // Reveal but do not replay the edge after the scroll settles.
                 bp.focus.redirect_direction(id);
                 ui.ctx().request_repaint();
-            } else if grid_open && !dynamic && first_draw && !secondary_or_hold {
+            } else if grid_open && !dynamic && root_key.is_none() && first_draw && !secondary_or_hold {
                 if primary_proof && membership.is_none() {
                     membership = Some(target);
                 } else if controller && tile_hit.activated && !pointer_busy && !directional
@@ -1721,7 +1825,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         } else if first_draw {
             bp.local_groups.membership_input.retain_frame(frame);
         }
-        let total_slots = groups.len() + 1;
+        let total_slots = groups.len() + usize::from(steam_app.is_some());
         let total_rows = total_slots.div_ceil(cols);
         y += total_rows as f32 * (tile_side + gap);
 
@@ -1737,7 +1841,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 let menu_w = (300.0 * vs).min((screen.width() - 32.0 * vs).max(screen.width() * 0.75));
                 let card_h = header_h + row_h * 5.0 + div_h * 3.0;
                 let card = Rect::from_center_size(screen.center(), vec2(menu_w, card_h));
-                let identity = collection_d01_identity(Id::new((owner,visit.login,app,visit.visit,key,*member,generation,bp.local_groups.revision,"collection-options")), card, screen, ui.clip_rect(), vs);
+                let identity = collection_d01_identity(Id::new((owner,visit.login,subject,visit.visit,key,*member,generation,bp.local_groups.revision,"collection-options")), card, screen, ui.clip_rect(), vs);
                 let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,screen,card,vs,ui.is_enabled() && !bp.library_search_open,identity,true,1.0);
                 let ready = entrance.confirmation_allowed();
                 let clip = card.intersect(screen).intersect(ui.clip_rect());
@@ -1768,10 +1872,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 let dynamic = facet || bp.local_groups.shelf.as_ref().is_some_and(|s| s.title_rule(key).is_some());
                 let rule_label = format!("{} · {}", t!("Local"), t!("Dynamic collections"));
                 let rows_spec = [
-                    (11u8, toggle_lbl, true, !dynamic),
-                    (12u8, rule_label.as_str(), false, !facet),
-                    (5u8, t!("Rename local collection"), false, true),
-                    (6u8, t!("Delete local collection"), true, true),
+                    (11u8, toggle_lbl, true, !dynamic && root_key.is_none()),
+                    (12u8, rule_label.as_str(), false, shortcut.is_none() && !facet && (root_key.is_none() || dynamic)),
+                    (5u8, t!("Rename local collection"), false, shortcut.is_none()),
+                    (6u8, t!("Delete local collection"), true, shortcut.is_none()),
                     (0u8, t!("Cancel"), false, true),
                 ];
                 let mut my = head_r.bottom() + div_h;
@@ -1780,7 +1884,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 let mut intent = None;
                 for (code, label, div_after, enabled) in rows_spec {
                     let rid = item(code, key);
-                    if code == collection_options_entry(facet, dynamic) {
+                    if code == if root_key.is_some() {5} else {collection_options_entry(facet, dynamic)} {
                         bp.preferred = Some(rid);
                     }
                     let r = Rect::from_min_size(pos2(card.left(), my), vec2(card.width(), row_h));
@@ -1815,11 +1919,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 // arrive in the same frame, before any affirmative transition.
                 if !close_opts {
                     match intent {
-                        Some(11) if !dynamic && first_draw && !back_key && !options_key && !f.y && !repeated_confirm => {
+                        Some(11) if root_key.is_none() && !dynamic && first_draw && !back_key && !options_key && !f.y && !repeated_confirm => {
                             membership = Some(MembershipTarget { visit, key, member: *member, generation });
                             close_opts = true;
                         }
-                        Some(12) if !facet && preview_ui_active(ui) => {
+                        Some(12) if shortcut.is_none() && !facet && (root_key.is_none() || dynamic) && preview_ui_active(ui) => {
                             let draft = bp.local_groups.shelf.as_ref().and_then(|s| s.title_rule(key))
                                 .map(|r| r.query().to_owned()).unwrap_or_default();
                             bp.local_groups.rule_editor = Some(RuleEditor::new(owner, bp.page_focus_epoch, key));
@@ -1831,7 +1935,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                             bp.osk.reset_focus();
                             ui.ctx().request_repaint();
                         }
-                        Some(5) if bp.local_groups.begin_rename(owner, bp.page_focus_epoch, key, name) => {
+                        Some(5) if shortcut.is_none() && bp.local_groups.begin_rename(owner, bp.page_focus_epoch, key, name) => {
                             bp.osk.caret = name.chars().count();
                             bp.focus.current = Some(item(1, 0));
                             bp.focus.by_pointer = false;
@@ -1839,7 +1943,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                             bp.osk.reset_focus();
                             ui.ctx().request_repaint();
                         }
-                        Some(6) if first_draw && !back_key && !repeated_confirm
+                        Some(6) if shortcut.is_none() && first_draw && !back_key && !repeated_confirm
                             && membership_surface(bp, ui, f, visit)
                             && bp.local_groups.begin_delete(visit, key) => {
                             bp.focus.current = Some(item(0, 0));
@@ -1870,7 +1974,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let screen = ui.max_rect();
             let target_exists = bp.local_groups.deletion_edit(visit, key).is_some();
             let ticket_generation = bp.local_groups.delete_target.as_ref().map(|target| target.generation);
-            let identity = collection_d01_identity(Id::new((owner,visit.login,app,bp.page_focus_epoch,key,target_exists,ticket_generation,bp.local_groups.revision,"collection-delete")), card, screen, ui.clip_rect(), vs);
+            let identity = collection_d01_identity(Id::new((owner,visit.login,subject,bp.page_focus_epoch,key,target_exists,ticket_generation,bp.local_groups.revision,"collection-delete")), card, screen, ui.clip_rect(), vs);
             let active = ui.is_enabled() && !bp.library_search_open;
             let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,screen,card,vs,active,identity,true,1.0);
             let ready = entrance.confirmation_allowed();
@@ -1956,7 +2060,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 .or_else(|| (!valid_target).then(|| message(Error::Stale)));
             let rule_preview = ready_review.map(|r| (r.members.len(), r.added, r.removed));
             let shelf_generation = bp.local_groups.shelf.as_ref().map(Shelf::generation);
-            let identity = collection_d01_identity(Id::new((owner,app,bp.page_focus_epoch,edit_target,valid_target,shelf_generation,draft.trim().is_empty(),rule_mode,rule_preview,rename_read_only,rename_pending,"collection-editor")), card, screen, ui.clip_rect(), vs);
+            let identity = collection_d01_identity(Id::new((owner,subject,bp.page_focus_epoch,edit_target,valid_target,shelf_generation,draft.trim().is_empty(),rule_mode,rule_preview,rename_read_only,rename_pending,"collection-editor")), card, screen, ui.clip_rect(), vs);
             let active = ui.is_enabled() && !bp.library_search_open && (!rule_mode || preview_ui_active(ui));
             let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,screen,card,vs,active,identity,!bp.library_search_open,1.0);
             let ready = entrance.confirmation_allowed();
@@ -2074,7 +2178,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                     } else if nonempty && !bp.library_search_open && !field_requested
                         && collection_d01_positive(ui, ready, save_hit.activated, card, save_r, clip.intersect(screen))
                     {
-                        edit = Some(Edit::Create(&draft, app));
+                        if let Some(app)=steam_app { edit = Some(Edit::Create(&draft, app)); }
                     }
                 }
                 // An outside/Cancel gesture wins over a simultaneous field or Save
@@ -2102,9 +2206,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             // OSK/options/back boundary wins over an earlier card activation.
             if !back_key && bp.local_groups.mode == Mode::Browse && bp.local_groups.draft.is_empty()
                 && membership_surface(bp, ui, f, visit)
-                && let Some(shelf) = bp.local_groups.shelf.as_ref()
             {
-                edit = target.confirmed_edit(membership_visit(bp, f, owner, app), shelf);
+                let fresh=match &origin {
+                    Some(CollectionEditOrigin::Shortcut{key,member,..})=>current_typed_shortcut(f,owner,*key,member).map(|(m,_)|m),
+                    _=>None,
+                };
+                if let Some(shelf)=bp.local_groups.shelf.as_ref() {
+                    edit=target.confirmed_subject(membership_visit(bp,f,owner,subject),shelf,fresh.as_ref());
+                }
             }
             bp.local_groups.membership_input.clear();
         }
@@ -2114,7 +2223,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             return (y - top + 32.0 * vs).max(f.view.height());
         }
         if let Some(edit) = edit {
-            let toggle = matches!(edit, Edit::Set(..));
+            let toggle = matches!(edit, Edit::Set(..) | Edit::SetShortcut(..));
             let deleted_key = match &edit {
                 Edit::Delete(id) => Some(bp.local_groups.key(*id)),
                 _ => None,
@@ -2141,6 +2250,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                             bp.focus.suppress_drawer_pointer();
                             bp.focus.current = None;
                             bp.focus.by_pointer = false;
+                            if root_key.is_some() && deleted_key.is_some() {
+                                if let Some(neighbor)=target {
+                                    let key=super::steam_ui::library::CollectionKey::LocalGroup{owner,id:neighbor};
+                                    bp.memory.insert(Page::Tab(super::Tab::Library).key(),super::steam_ui::library::collection_card_id(&key));
+                                }
+                            }
                             if let Some(key) = &deleted_key {
                                 clear_deleted_filter(&mut bp.library_filter, key);
                             }
@@ -2164,6 +2279,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         return (y - top + 32.0 * vs).max(f.view.height());
     }
 
+    let Some(app)=steam_app else{return 0.0;};
     let title = format!("{} · {} #{}", t!("Local collections"), game, app);
     heading(ui, f, &mut y, &title);
     if let Mode::Delete(key) | Mode::Rename(key) = mode {
@@ -3289,6 +3405,51 @@ pub(crate) fn collection_catalog(f: &mut Frame, owner: SteamId) -> Option<Vec<Co
     }).flatten()
 }
 
+pub(crate) fn manual_collection_catalog(f:&mut Frame,owner:SteamId)->Option<Vec<CollectionCatalogRow>> {
+    let login=f.app.state.launch_epoch;
+    if f.app.demo || login==0 || super::identity::viewer(&f.app.state)!=Some(owner){return None;}
+    super::screens::with_library(f.app,f.actions,|lib,ctx|{
+        let hidden=verified_collection_visibility((owner,login),super::identity::viewer(ctx.state),
+            ctx.state.launch_epoch,lib.managed_hidden(owner,ctx.state.steam_id))?;
+        lib.bp_shortcut_count_for(owner)?;
+        let apps=ctx.state.apps.as_ref()?;
+        let mut rows=Vec::new();
+        for (&id,app) in apps {
+            if id==0 || app.app_id!=id || !matches!(app.kind.as_str(),"game"|"demo"|"")
+                || !usable_title(&app.name) || hidden.contains(&id) || !lib.visible_to_plugins(id){continue;}
+            rows.push(CollectionCatalogRow{owner,login,member:Member::Steam(id),title:app.name.clone(),
+                route:CollectionMemberRoute::Steam(id),facts:catalog_facet_facts(app)});
+        }
+        for row in lib.collection_shortcut_members(owner) {
+            if row.member.valid(owner) && usable_title(&row.title) && !hidden.contains(&row.member.app_id()){
+                rows.push(CollectionCatalogRow{owner,login,member:row.member,title:row.title,
+                    route:CollectionMemberRoute::Shortcut(row.key),facts:Default::default()});
+            }
+        }
+        // The exact member and the real route must both be unique; never
+        // collapse different sources just because they share an AppId.
+        let mut members=BTreeMap::new();
+        let mut routes=BTreeMap::new();
+        for row in &rows {
+            *members.entry(row.member.clone()).or_insert(0usize)+=1;
+            *routes.entry(collection_route_index_key(row.route)).or_insert(0usize)+=1;
+        }
+        rows.retain(|row|members.get(&row.member)==Some(&1)
+            && routes.get(&collection_route_index_key(row.route))==Some(&1));
+        rows.sort_by(|a,b|a.title.to_lowercase().cmp(&b.title.to_lowercase()).then(a.member.cmp(&b.member)));
+        Some(rows)
+    }).flatten()
+}
+
+fn current_typed_shortcut(f:&mut Frame, owner:SteamId,key:Id,expected:&Member)->Option<(Member,String)> {
+    if !matches!(expected,Member::Shortcut{..}) || !expected.valid(owner) {return None;}
+    let row=super::shortcuts::scoped_shortcut_row(f,owner,key)?;
+    let _=row; // Existing secure shortcut detail gate must still resolve one route.
+    let catalog=manual_collection_catalog(f,owner)?;
+    let resolved=resolve_collection_member(owner,expected,&catalog)?;
+    (resolved.route==CollectionMemberRoute::Shortcut(key)).then_some((resolved.member,resolved.title))
+}
+
 fn insert_create_candidate(rows: &mut std::collections::BTreeMap<AppId, Option<CollectionCatalogRow>>, row: CollectionCatalogRow) {
     // Ambiguous same-number rows cannot be committed as one inferred member.
     rows.entry(row.member.app_id()).and_modify(|old| *old = None).or_insert(Some(row));
@@ -4283,7 +4444,7 @@ mod tests {
     fn member_card(key: u64) -> MembershipCard {
         MembershipCard {
             target: MembershipTarget {
-                visit: MembershipVisit { owner: 41, login: 5, app: 7, visit: 8 },
+                visit: MembershipVisit { owner: 41, login: 5, subject: EditSubject::Steam(7), visit: 8 },
                 key,
                 member: false,
                 generation: 4,
@@ -4360,7 +4521,7 @@ mod tests {
             MembershipCard { target: MembershipTarget { visit: MembershipVisit {
                 login: 6, ..card.target.visit }, ..card.target }, ..card },
             MembershipCard { target: MembershipTarget { visit: MembershipVisit {
-                app: 9, ..card.target.visit }, ..card.target }, ..card },
+                subject: EditSubject::Steam(9), ..card.target.visit }, ..card.target }, ..card },
             MembershipCard { target: MembershipTarget { visit: MembershipVisit {
                 visit: 9, ..card.target.visit }, ..card.target }, ..card },
         ] {
@@ -4432,6 +4593,38 @@ mod tests {
     }
 
     #[test]
+    fn m29p_empty_local_group_edit_from_root_without_game_authority() {
+        let shelf:Shelf=serde_json::from_str(r#"{"owner":41,"generation":4,"ids":[1,2],"groups":[{"name":"Empty","games":[]},{"name":"Dynamic","games":[]}],"title_rules":{"2":"game"}}"#).unwrap();
+        let visit=MembershipVisit{owner:41,login:5,subject:EditSubject::Root(1),visit:8};
+        let mut local=Local{owner:41,edit_visit:Some(visit),shelf:Some(shelf),..Default::default()};
+        assert_eq!(local.group_generation(41,1),Some(4));
+        assert!(local.begin_rename(41,8,1,"Empty"));
+        assert!(local.cancel());
+        assert!(local.begin_delete(visit,1));
+        assert!(matches!(local.deletion_edit(visit,1),Some(Edit::Delete(1))));
+        assert!(local.deletion_edit(MembershipVisit{login:6,..visit},1).is_none());
+        assert!(local.deletion_edit(visit,2).is_none());
+        assert!(local.cancel());
+        let target=MembershipTarget{visit,key:1,member:false,generation:4};
+        assert!(target.confirmed_subject(visit,local.shelf.as_ref().unwrap(),None).is_none());
+        assert!(DeletionTarget::capture(visit,2,local.shelf.as_ref().unwrap()).is_none());
+    }
+
+    #[test]
+    fn m29p_shortcut_membership_checks_exact_typed_subject_and_generation() {
+        let shelf:Shelf=serde_json::from_str(r#"{"owner":41,"generation":4,"ids":[1,2],"groups":[{"name":"Manual","games":[7]},{"name":"Dynamic","games":[]}],"title_rules":{"2":"game"}}"#).unwrap();
+        let visit=MembershipVisit{owner:41,login:5,subject:EditSubject::Shortcut(Id::new("typed-shortcut")),visit:8};
+        let member=Member::Shortcut{owner:41,app_id:7,source:local::ShortcutSource::UserImport,entity:"a".repeat(64)};
+        let target=MembershipTarget{visit,key:1,member:false,generation:4};
+        assert!(matches!(target.confirmed_subject(visit,&shelf,Some(&member)),Some(Edit::SetShortcut(1,m,true)) if m==member));
+        assert!(target.confirmed_subject(visit,&shelf,Some(&Member::Steam(7))).is_none());
+        assert!(target.confirmed_subject(MembershipVisit{login:6,..visit},&shelf,Some(&member)).is_none());
+        assert!(MembershipTarget{generation:3,..target}.confirmed_subject(visit,&shelf,Some(&member)).is_none());
+        assert!(MembershipTarget{key:2,..target}.confirmed_subject(visit,&shelf,Some(&member)).is_none());
+        assert!(DeletionTarget::capture(visit,1,&shelf).is_none());
+    }
+
+    #[test]
     fn w34_collection_confirmed_edit_rejects_stale_value_generation_and_dynamic_group() {
         let shelf: Shelf = serde_json::from_str(
             r#"{"owner":41,"generation":4,"ids":[1,2],"groups":[{"name":"One","games":[7]},{"name":"Two","games":[]}],"title_rules":{"2":"game"}}"#,
@@ -4461,7 +4654,7 @@ mod tests {
         for changed in [
             MembershipVisit { login: visit.login + 1, ..visit },
             MembershipVisit { owner: visit.owner + 1, ..visit },
-            MembershipVisit { app: visit.app + 1, ..visit },
+            MembershipVisit { subject: EditSubject::Steam(8), ..visit },
             MembershipVisit { visit: visit.visit + 1, ..visit },
         ] {
             assert!(local.deletion_edit(changed, 1).is_none());
@@ -4629,7 +4822,7 @@ mod tests {
     #[test]
     fn w38_edit_return_waits_and_never_falls_back_to_a_reused_position() {
         let mut local = Local { owner: 41, mode: Mode::Delete(73), ..Default::default() };
-        let visit = MembershipVisit { owner: 41, login: 2, app: 7, visit: 3 };
+        let visit = MembershipVisit { owner: 41, login: 2, subject: EditSubject::Steam(7), visit: 3 };
         assert!(!local.bind_edit_visit(visit));
         assert!(local.cancel());
         assert_eq!(local.take_group_return(false, [73, 14]), None);
@@ -4654,7 +4847,7 @@ mod tests {
         let shelf: Shelf = serde_json::from_str(
             r#"{"owner":41,"ids":[11,73,14,82],"groups":[{"name":"Ａ冒険","games":[]},{"name":"消失组","games":[]},{"name":"周末收藏","games":[]},{"name":"Long title","games":[]}]}"#,
         ).unwrap();
-        let visit = MembershipVisit { owner: 41, login: 2, app: 7, visit: 3 };
+        let visit = MembershipVisit { owner: 41, login: 2, subject: EditSubject::Steam(7), visit: 3 };
         for mode in [Mode::Rules(73), Mode::Options(73), Mode::Rename(73), Mode::Delete(73)] {
             let mut local = Local { owner: 41, mode, shelf: Some(shelf.clone()), ..Default::default() };
             assert!(!local.bind_edit_visit(visit));

@@ -292,6 +292,8 @@ pub(crate) enum Page {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     LocalCollections(SteamId, AppId),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    LocalCollectionEdit(SteamId, collections::CollectionEditOrigin),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     DeviceCollections(SteamId, Option<usize>),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Workshop(SteamId, AppId, Option<u64>),
@@ -467,7 +469,7 @@ fn launcher_pinyin_search_field(page: &Page, library_open: bool, status_typing: 
 impl Page {
     fn library_field(&self) -> bool {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if matches!(self, Self::LocalCollections(..)) { return true; }
+        if matches!(self, Self::LocalCollections(..) | Self::LocalCollectionEdit(..)) { return true; }
         self == &Self::Tab(Tab::Library)
     }
 
@@ -3664,6 +3666,8 @@ impl BigPicture {
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Page::LocalCollections(..) if self.local_groups.deleting() => false,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Page::LocalCollectionEdit(..) if !self.local_groups.typed_keyboard_allowed() => false,
                 p if p.library_field() => {
                     self.library_search_open = true;
                     self.osk.reset_focus();
@@ -4496,7 +4500,7 @@ impl BigPicture {
             return;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if matches!(self.page(), Page::LocalCollections(..)) && self.local_groups.cancel() {
+        if matches!(self.page(), Page::LocalCollections(..) | Page::LocalCollectionEdit(..)) && self.local_groups.cancel() {
             self.library_search_open = false;
             self.osk.reset_focus();
             self.focus.current = None;
@@ -11631,7 +11635,7 @@ impl BigPicture {
         let native_chat_back = chat && self.is_steam_skin();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let collection_page = self.is_steam_skin() && !self.in_game()
-            && matches!(page, Page::DeviceCollections(..) | Page::LocalCollections(..));
+            && matches!(page, Page::DeviceCollections(..) | Page::LocalCollections(..) | Page::LocalCollectionEdit(..));
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let collection_page = false;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -15974,6 +15978,8 @@ fn typing_target_id(bp: &BigPicture, page: &Page) -> Option<Id> {
         Page::Chat(target) => Some(Id::unique(("bp-osk-chat", target))),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::LocalCollections(owner, app) if bp.library_search_open => Some(Id::unique(("local-name", owner, app))),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Page::LocalCollectionEdit(owner, origin) if bp.library_search_open && bp.local_groups.typed_keyboard_allowed() => Some(Id::unique(("typed-local-name", owner, format!("{origin:?}")))),
         Page::Tab(Tab::Library) if bp.library_search_open => Some(Id::unique("bp-osk-lib")),
         _ => bp.profile.active_target_id(page),
     }
@@ -15985,7 +15991,7 @@ fn split_osk_field<'a>(bp: &'a mut BigPicture, page: &Page) -> Option<(&'a mut o
         return Some((&mut bp.osk, field));
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if matches!(page, Page::LocalCollections(..)) && bp.library_search_open {
+    if (matches!(page, Page::LocalCollections(..)) || (matches!(page,Page::LocalCollectionEdit(..)) && bp.local_groups.typed_keyboard_allowed())) && bp.library_search_open {
         return Some((&mut bp.osk, &mut bp.local_groups.draft));
     }
     if let Page::GameManage(id) = page {
@@ -22163,7 +22169,7 @@ mod qa_state {
             Page::GameLanguage(..) => "GameLanguage",
             Page::HiddenGames(..) => "HiddenGames",
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            Page::LocalCollections(..) => "LocalCollections",
+            Page::LocalCollections(..) | Page::LocalCollectionEdit(..) => "LocalCollections",
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Page::DeviceCollections(..) => "DeviceCollections",
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
