@@ -230,6 +230,12 @@ pub(crate) struct PluginHealth {
 }
 
 impl PluginHealth {
+    /// The quarantine reason is a current state receipt. Sliding-window
+    /// counters may have expired independently; they are history only.
+    pub(crate) fn current_quarantine_notice(self) -> Option<&'static str> {
+        if self.quarantined { self.notice } else { None }
+    }
+
     /// Returns `true` when the plugin is allowed to load or open.
     #[cfg(test)]
     pub(crate) const fn can_load(self) -> bool {
@@ -487,6 +493,24 @@ mod tests {
         );
         assert!(guard.is_quarantined("Crashy"));
         assert!(!guard.can_load("Crashy"));
+    }
+
+    #[test]
+    fn w52_quarantine_notice_is_current_even_when_history_expires() {
+        let mut guard = HealthGuard::new();
+        let now = Instant::now();
+        for i in 0..MIN_TIMEOUT_OBSERVATIONS {
+            guard.record_rpc_timeout_at("Synthetic", now + Duration::from_secs(12 * i as u64));
+        }
+        let late = now + Duration::from_secs(600);
+        let current = guard.health_at("Synthetic", late);
+        assert!(current.quarantined);
+        assert_eq!(current.rpc_timeouts_in_window, 0);
+        assert_eq!(current.current_quarantine_notice(), Some(RPC_QUARANTINE_NOTICE_KEY));
+        assert!(guard.on_user_retry("Synthetic"));
+        let reset = guard.health_at("Synthetic", late);
+        assert!(!reset.quarantined);
+        assert_eq!(reset.current_quarantine_notice(), None);
     }
 
     #[test]
