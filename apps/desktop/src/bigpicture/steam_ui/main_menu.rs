@@ -1289,6 +1289,20 @@ pub(crate) fn draw_with_shortcut(
         right_ui.painter().vline(right.left(), right.y_range(), egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8));
         let anchor = header_y.min(right.bottom() - height + pad_y).max(right.top() + pad_y);
         let mut y = anchor - scroll_pos;
+        // Closing retires Resume and Controller together. Their old screen positions
+        // now belong to other commands; restore the live Details row before painting
+        // so the highlight and scroll follow the same ID, without spending the old A.
+        if model.running_game.as_ref().is_some_and(|game| game.closing)
+            && focus.current.is_some_and(|id| {
+                id == main_menu_item_id("resume-game") || id == main_menu_item_id("controller")
+            })
+            && let Some((details, _)) = rows.iter().find(|(row, _)| {
+                matches!(row.target, MainMenuTarget::GameDetails(_))
+            })
+        {
+            focus.take_press();
+            focus.redirect_direction(details.id);
+        }
         for (row,h) in &rows {
             let rect = Rect::from_min_size(pos2(right.left(), y), vec2(right.width(), *h));
             if paint_menu_row(&right_ui, Some(&mut *focus), row, MenuPane::RunningControls, rect, clip, s, active, None,
@@ -1312,8 +1326,7 @@ pub(crate) fn draw_with_shortcut(
             focus.moved=true;
             activated=None;
         } else if focus.current.is_some_and(|id| !focus.exists(id)) {
-            // A vanished row (e.g. Resume or Controller on Closing) must not
-            // spend a queued press on the replacement first row.
+            // Other vanished rows cannot spend their queued press on a fallback.
             focus.take_press();
             activated = None;
         }
@@ -2255,6 +2268,62 @@ mod tests {
             assert_eq!(current, Some(main_menu_item_id("stop")));
             assert!(pos > 0.0, "expected scrolling at s={s}");
             assert!(bounds.contains_rect(rect.expect("visible closing stop row")), "s={s}");
+        }
+    }
+
+    #[test]
+    fn m28li_closing_paints_details_for_retired_controls_but_keeps_a_surviving_row() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
+        for s in [1.42_f32, 1.50] {
+            for (from, to, fresh_target) in [
+                ("controller", "game", MainMenuTarget::GameDetails(42)),
+                ("resume-game", "game", MainMenuTarget::GameDetails(42)),
+                ("running-achievements", "running-achievements", MainMenuTarget::Achievements(42)),
+            ] {
+                let ctx = egui::Context::default();
+                paint::set_reduced_motion_ctx(&ctx, true);
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
+                let mut focus = Focus::default();
+                focus.current = Some(main_menu_item_id(from));
+                let mut scroll = Scroller::default();
+                let mut selection = MainMenuSelection::default();
+                let mut frame = |closing: bool, press| {
+                    let model = MainMenuModel {
+                        running_game: Some(MainMenuRunningGame {
+                            app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true,
+                            can_resume: !closing, closing, guides: Ok(None), achievement_notice: None,
+                            notes_available: false, recording_available: false, recording: None,
+                            can_switch_windows: false,
+                        }),
+                        ..sample_idle_model(MainMenuRoute::Library)
+                    };
+                    let mut result = (None, false);
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), ..Default::default()
+                    }, |ui| {
+                        focus.begin_drawer(ui, None, press, |_| false, true);
+                        result = draw(&mut focus, &mut scroll, &mut selection, MainMenuScope::default(),
+                            ui, screen, s, 1.0, 0.0, false, true, true, true, &model, None);
+                    });
+                    out.textures_delta.clear();
+                    assert!(!result.1, "closing cannot dismiss the menu");
+                    assert_eq!(focus.exists(main_menu_item_id("controller")), !closing);
+                    assert_eq!(focus.exists(main_menu_item_id("resume-game")), !closing);
+                    let rect = focus.focused().expect("registered running-row focus").0;
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                        egui::Shape::Rect(ink) if ink.rect == rect && ink.fill == SpPalette::FOCUS_BG
+                            && shape.clip_rect.contains_rect(rect)
+                    )), "the same pass must paint the actual focus row ({from}, closing={closing}, s={s})");
+                    (result.0, focus.current)
+                };
+                let old = Some(main_menu_item_id(from));
+                let next = Some(main_menu_item_id(to));
+                assert_eq!(frame(false, false), (None, old));
+                assert_eq!(frame(false, false), (None, old));
+                assert_eq!(frame(true, true), (None, next), "no stale A at {s} from {from}");
+                assert_eq!(frame(true, false), (None, next));
+                assert_eq!(frame(true, true), (Some(fresh_target), next));
+            }
         }
     }
 
