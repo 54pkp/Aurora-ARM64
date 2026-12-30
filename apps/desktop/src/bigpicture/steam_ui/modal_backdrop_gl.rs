@@ -219,6 +219,35 @@ fn capture_strategy(qam: bool, samples: i32) -> Option<Capture> {
     }
 }
 
+fn root_color_attachment(wanted: u32, embedded: bool) -> u32 {
+    if embedded {
+        glow::BACK
+    } else {
+        match wanted {
+            glow::FRONT => glow::FRONT_LEFT,
+            glow::BACK => glow::BACK_LEFT,
+            exact => exact,
+        }
+    }
+}
+
+/// Keep a single display-space brightness mapping across GL Copy, GL Blit, and
+/// software blur: reject sRGB default attachments whenever hardware write
+/// encoding (GLES3 or desktop `FRAMEBUFFER_SRGB`) or blit linearization would
+/// double-encode or shift blurred luminance.
+fn root_color_encoding_permits_blur(
+    embedded: bool,
+    framebuffer_srgb_enabled: bool,
+    blitting: bool,
+    encoding: Option<u32>,
+) -> bool {
+    if blitting || embedded || framebuffer_srgb_enabled {
+        encoding == Some(glow::LINEAR)
+    } else {
+        true
+    }
+}
+
 fn same_draw_read_buffer(draw: u32, read: u32, qam: bool, embedded: bool) -> Option<u32> {
     if draw == glow::NONE {
         return None;
@@ -524,8 +553,18 @@ pub(crate) fn paint_launcher_qam_backdrop(
     shared::paint_launcher_qam_backdrop_with_footer(
         p, bounds, panel_left, footer, scale, extent, |rect, blur| {
             let is_footer = rect == footer;
-            let mark = same_frame_callback(p, Surface::BackgroundGlass, blur,
-                !is_footer && extent >= 0.999, Some((rect, is_footer && body_marker)));
+            let side = if is_footer {
+                body_marker.then_some((rect, true))
+            } else {
+                Some((rect, false))
+            };
+            let mark = same_frame_callback(
+                p,
+                Surface::BackgroundGlass,
+                blur,
+                !is_footer && extent >= 0.999,
+                side,
+            );
             if !is_footer {
                 body_marker = mark.is_some();
             }
@@ -544,7 +583,7 @@ pub(crate) fn paint_launcher_side_drawer_blur(
     scale: f32,
     extent: f32,
 ) -> bool {
-    paint_launcher_side_glass_marker(p, exposed, blur_css_px, scale, extent, false)
+    paint_launcher_side_glass_marker(p, exposed, blur_css_px, scale, extent, Some(false))
 }
 
 /// If this pass already emitted a body marker, a later footer must use its
@@ -560,7 +599,22 @@ pub(crate) fn paint_launcher_side_drawer_footer_blur(
     extent: f32,
     body_marker: bool,
 ) {
-    paint_launcher_side_glass_marker(p, footer, blur_css_px, scale, extent, body_marker);
+    let clipped = footer.intersect(p.clip_rect());
+    if shared::has_live_glass_veil(p.ctx(), clipped) {
+        if body_marker {
+            let key = Id::unique(("steam-side-glass-last-marker", p.layer_id(), p.ctx().viewport_id()));
+            p.ctx().data_mut(|d| { d.remove::<SideMarker>(key); });
+        }
+        return;
+    }
+    paint_launcher_side_glass_marker(
+        p,
+        footer,
+        blur_css_px,
+        scale,
+        extent,
+        body_marker.then_some(true),
+    );
 }
 
 fn paint_launcher_side_glass_marker(
@@ -569,12 +623,12 @@ fn paint_launcher_side_glass_marker(
     blur_css_px: f32,
     scale: f32,
     extent: f32,
-    require_paired_source: bool,
+    side_pair_mode: Option<bool>,
 ) -> bool {
     let mut submitted = false;
     shared::paint_background_glass_blur(p, exposed, blur_css_px, scale, extent, |blur| {
-        let marker = same_frame_callback(p, Surface::BackgroundGlass, blur, extent >= 0.999,
-            Some((exposed.intersect(p.clip_rect()), require_paired_source)));
+        let side = side_pair_mode.map(|require_pair| (exposed.intersect(p.clip_rect()), require_pair));
+        let marker = same_frame_callback(p, Surface::BackgroundGlass, blur, extent >= 0.999, side);
         submitted = marker.is_some();
         marker
     });
@@ -606,17 +660,18 @@ struct SideMarker {
 }
 
 /// Physical mapping is part of the sample receipt, not the texture
-/// allocation key. A scale change can keep the same physical texture size.
+/// allocation key. A scale or sRGB-write change can keep the same texture size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RenderMapping {
     size: [u32; 2],
     ppp_bits: u32,
     root_draw_buffer: u32,
+    framebuffer_srgb: bool,
 }
 
 impl RenderMapping {
-    fn new(size: [u32; 2], ppp: f32, root_draw_buffer: u32) -> Self {
-        Self { size, ppp_bits: ppp.to_bits(), root_draw_buffer }
+    fn new(size: [u32; 2], ppp: f32, root_draw_buffer: u32, framebuffer_srgb: bool) -> Self {
+        Self { size, ppp_bits: ppp.to_bits(), root_draw_buffer, framebuffer_srgb }
     }
 }
 
@@ -989,13 +1044,15 @@ impl Resources {
         [x, y, w, h]: [i32; 4],
         strategy: Capture,
         qam: bool,
+        framebuffer_srgb: bool,
     ) -> Result<bool, Pass> {
         unsafe {
             // Root's selected draw buffer may differ from the default read
             // selector. Never sample FRONT just because it happens to be bound.
+            let embedded = gl.version().is_embedded;
             let previous = gl.get_parameter_i32(glow::READ_BUFFER) as u32;
             let draw = gl.get_parameter_i32(glow::DRAW_BUFFER0) as u32;
-            let wanted = same_draw_read_buffer(draw, previous, qam, gl.version().is_embedded)
+            let wanted = same_draw_read_buffer(draw, previous, qam, embedded)
                 .ok_or(Pass::ReadBuffer)?;
             let changed = wanted != previous;
             if changed {
@@ -1005,7 +1062,32 @@ impl Resources {
                 if gl.get_error() != glow::NO_ERROR {
                     return Err(Pass::ReadBuffer);
                 }
+                let attachment = root_color_attachment(wanted, embedded);
+                let mut cached_encoding: Option<Option<u32>> = None;
+                let mut query_encoding = || -> Option<u32> {
+                    *cached_encoding.get_or_insert_with(|| {
+                        let value = gl.get_framebuffer_attachment_parameter_i32(
+                            glow::READ_FRAMEBUFFER,
+                            attachment,
+                            glow::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING,
+                        ) as u32;
+                        (gl.get_error() == glow::NO_ERROR).then_some(value)
+                    })
+                };
                 if strategy != Capture::BlitOnly {
+                    // On GLES3 (always sRGB-encoding on sRGB default attachments)
+                    // or desktop GL with FRAMEBUFFER_SRGB active, writing RGBA8
+                    // back to an sRGB root would double-encode luminance.
+                    if (embedded || framebuffer_srgb)
+                        && !root_color_encoding_permits_blur(
+                            embedded,
+                            framebuffer_srgb,
+                            false,
+                            query_encoding(),
+                        )
+                    {
+                        return Err(Pass::ColorEncoding);
+                    }
                     gl.bind_texture(glow::TEXTURE_2D, Some(source));
                     gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, x, y, x, y, w, h);
                     if gl.get_error() == glow::NO_ERROR {
@@ -1017,21 +1099,12 @@ impl Resources {
                 }
                 // A blit can linearize sRGB. Only use this path when the
                 // default attachment reports a linear encoding.
-                let attachment = if gl.version().is_embedded {
-                    glow::BACK
-                } else {
-                    match wanted {
-                        glow::FRONT => glow::FRONT_LEFT,
-                        glow::BACK => glow::BACK_LEFT,
-                        exact => exact,
-                    }
-                };
-                let encoding = gl.get_framebuffer_attachment_parameter_i32(
-                    glow::READ_FRAMEBUFFER,
-                    attachment,
-                    glow::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING,
-                ) as u32;
-                if gl.get_error() != glow::NO_ERROR || encoding != glow::LINEAR {
+                if !root_color_encoding_permits_blur(
+                    embedded,
+                    framebuffer_srgb,
+                    true,
+                    query_encoding(),
+                ) {
                     return Err(Pass::ColorEncoding);
                 }
                 // Normalize opaque/default GLES color or resolve supported
@@ -1178,8 +1251,13 @@ impl Resources {
         mut probe: Option<&mut FrameProbe>,
     ) -> Pass {
         unsafe {
-            let mapping = RenderMapping::new(info.screen_size_px, info.pixels_per_point,
-                gl.get_parameter_i32(glow::DRAW_BUFFER0) as u32);
+            let framebuffer_srgb = !gl.version().is_embedded && gl.is_enabled(glow::FRAMEBUFFER_SRGB);
+            let mapping = RenderMapping::new(
+                info.screen_size_px,
+                info.pixels_per_point,
+                gl.get_parameter_i32(glow::DRAW_BUFFER0) as u32,
+                framebuffer_srgb,
+            );
             let [Ok(w), Ok(h)] = info.screen_size_px.map(i32::try_from) else {
                 return Pass::Bounds;
             };
@@ -1277,7 +1355,9 @@ impl Resources {
                     _ => None,
                 };
                 let capture = if paired.is_some() { [0, 0, w, h] } else { input };
-                let blitted = match Self::copy_underlay(gl, source, fbo, capture, strategy, qam) {
+                let blitted = match Self::copy_underlay(
+                    gl, source, fbo, capture, strategy, qam, framebuffer_srgb,
+                ) {
                     Ok(blitted) => blitted,
                     Err(pass) => return pass,
                 };
@@ -1445,11 +1525,13 @@ impl Cache {
             if draw.is_some() {
                 return Pass::WrongTarget;
             }
+            let color_mask = gl.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK);
             let unit = gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
             gl.active_texture(glow::TEXTURE0);
             let bound_texture = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
             let pass = r.draw(gl, info, kernel, qam, source_role, saved_root, probe);
-            // Restore framebuffer and texture state on early failures as well.
+            // Restore framebuffer, color mask and texture state on early failures as well.
+            gl.color_mask(color_mask[0], color_mask[1], color_mask[2], color_mask[3]);
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, draw);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, read);
             gl.bind_texture(glow::TEXTURE_2D, bound_texture);
@@ -1541,7 +1623,7 @@ mod tests {
         let old = ctx.data(|d| d.get_temp::<State>(key(false))).unwrap();
         let pair = Arc::new(AtomicBool::new(true));
         old.lock().unwrap().resources = Some(Resources {
-            side_source: Some(SavedSideSource { pair, mapping: RenderMapping::new([80, 60], 1.0, glow::BACK),
+            side_source: Some(SavedSideSource { pair, mapping: RenderMapping::new([80, 60], 1.0, glow::BACK, false),
                 blitted: false }),
             ..Default::default()
         });
@@ -1814,7 +1896,7 @@ mod tests {
     fn w39_side_capture_source_is_single_use_and_cannot_cross_pair() {
         let a = Arc::new(AtomicBool::new(true));
         let b = Arc::new(AtomicBool::new(true));
-        let mapping = RenderMapping::new([1920, 1080], 1.0, glow::BACK);
+        let mapping = RenderMapping::new([1920, 1080], 1.0, glow::BACK, false);
         let save = |pair: &Arc<AtomicBool>, blitted| Some(SavedSideSource { pair: pair.clone(), mapping, blitted });
         let mut source = save(&a, false);
         assert_eq!(take_side_source(&SideCapture::Footer(a.clone()), mapping, &mut source), Ok(Some(false)));
@@ -1830,11 +1912,12 @@ mod tests {
     #[test]
     fn w41_same_size_new_ppp_and_wrong_root_never_reuse_paired_capture() {
         let pair = Arc::new(AtomicBool::new(true));
-        let original = RenderMapping::new([1920, 1080], 1.0, glow::BACK);
+        let original = RenderMapping::new([1920, 1080], 1.0, glow::BACK, false);
         for mapping in [
-            RenderMapping::new([1920, 1080], 1.25, glow::BACK),
-            RenderMapping::new([1920, 1080], 1.0, glow::FRONT),
-            RenderMapping::new([1280, 720], 1.0, glow::BACK),
+            RenderMapping::new([1920, 1080], 1.25, glow::BACK, false),
+            RenderMapping::new([1920, 1080], 1.0, glow::FRONT, false),
+            RenderMapping::new([1280, 720], 1.0, glow::BACK, false),
+            RenderMapping::new([1920, 1080], 1.0, glow::BACK, true),
         ] {
             let mut source = Some(SavedSideSource { pair: pair.clone(), mapping: original, blitted: false });
             assert_eq!(take_side_source(&SideCapture::Footer(pair.clone()), mapping, &mut source), Err(()));
@@ -2099,5 +2182,108 @@ mod tests {
         assert_eq!(capture_strategy(true, 4), Some(Capture::BlitOnly));
         assert_eq!(capture_strategy(false, 0), Some(Capture::CopyOnly));
         assert_eq!(capture_strategy(false, 4), None);
+    }
+
+    #[test]
+    fn m28j_gl_color_encoding_fence_keeps_single_luminance_across_copy_blit_and_srgb() {
+        assert_eq!(root_color_attachment(glow::BACK, true), glow::BACK);
+        assert_eq!(root_color_attachment(glow::FRONT, true), glow::BACK);
+        assert_eq!(root_color_attachment(glow::BACK, false), glow::BACK_LEFT);
+        assert_eq!(root_color_attachment(glow::FRONT, false), glow::FRONT_LEFT);
+        assert_eq!(root_color_attachment(glow::BACK_RIGHT, false), glow::BACK_RIGHT);
+
+        // GLES3: both Copy and Blit must require LINEAR to prevent hardware double-gamma.
+        for blitting in [false, true] {
+            assert!(root_color_encoding_permits_blur(true, false, blitting, Some(glow::LINEAR)));
+            assert!(!root_color_encoding_permits_blur(true, false, blitting, Some(glow::SRGB)));
+            assert!(!root_color_encoding_permits_blur(true, false, blitting, None));
+        }
+        // Desktop GL with FRAMEBUFFER_SRGB enabled: both Copy and Blit require LINEAR.
+        for blitting in [false, true] {
+            assert!(root_color_encoding_permits_blur(false, true, blitting, Some(glow::LINEAR)));
+            assert!(!root_color_encoding_permits_blur(false, true, blitting, Some(glow::SRGB)));
+            assert!(!root_color_encoding_permits_blur(false, true, blitting, None));
+        }
+        // Desktop GL with FRAMEBUFFER_SRGB disabled: raw Copy matches software on both encodings,
+        // while Blit still requires LINEAR so the driver cannot linearize sRGB into RGBA8.
+        assert!(root_color_encoding_permits_blur(false, false, false, Some(glow::LINEAR)));
+        assert!(root_color_encoding_permits_blur(false, false, false, Some(glow::SRGB)));
+        assert!(root_color_encoding_permits_blur(false, false, true, Some(glow::LINEAR)));
+        assert!(!root_color_encoding_permits_blur(false, false, true, Some(glow::SRGB)));
+        assert!(!root_color_encoding_permits_blur(false, false, true, None));
+    }
+
+    #[test]
+    fn m28j_root_preset_and_nested_dialog_share_one_d01_veil_and_clean_switch_footer() {
+        use egui::{Color32, RawInput, Shape, pos2};
+        let root = Rect::from_min_max(pos2(0.0, 0.0), pos2(320.0, 200.0));
+        let body = Rect::from_min_max(pos2(0.0, 20.0), pos2(320.0, 170.0));
+        let footer = Rect::from_min_max(pos2(0.0, 170.0), root.max);
+        let d01 = Color32::from_black_alpha(217);
+
+        for has_glow in [false, true] {
+            for reserved in [false, true] {
+                let ctx = Context::default();
+                let _owner = PowerBackdrop::new(&ctx, has_glow);
+
+                // Preset first, then nested dialog + Power modal in the same pass:
+                // strictly one D01 veil and one blur callback (when Glow is present).
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(root), ..Default::default() }, |ui| {
+                    let p = ui.painter().with_clip_rect(root);
+                    if reserved {
+                        reserve_qam_preset_glass(&p, root);
+                    }
+                    assert!(paint_root_qam_preset_backdrop(&p, root, body, 1.42));
+                    paint_dialog_backdrop(&p, body, 1.42, 1.0);
+                    paint_power_backdrop(&p, body, 1.42, 1.0, true);
+                });
+                assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+                    Shape::Rect(r) if r.fill == d01)).count(), 1);
+                assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+                    Shape::Callback(_))).count(), usize::from(has_glow));
+                out.textures_delta.clear();
+
+                // Dialog first on full root, then preset in the same pass: preset leaves
+                // its slots as Noop so nothing double-darkens or reblurs.
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(root), ..Default::default() }, |ui| {
+                    let p = ui.painter().with_clip_rect(root);
+                    if reserved {
+                        reserve_qam_preset_glass(&p, root);
+                    }
+                    paint_dialog_backdrop(&p, root, 1.42, 1.0);
+                    assert!(paint_root_qam_preset_backdrop(&p, root, body, 1.42));
+                });
+                assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+                    Shape::Rect(r) if r.fill == d01)).count(), 1);
+                assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+                    Shape::Callback(_))).count(), usize::from(has_glow));
+                out.textures_delta.clear();
+            }
+        }
+
+        // Narrow QAM with zero exposed body emits an independent footer blur without
+        // leaving a dangling SideMarker; a footer already veiled in this pass skips
+        // redundant side-drawer footer blur and leaves body's pair flag unset.
+        let ctx = Context::default();
+        let _owner = PowerBackdrop::new(&ctx, true);
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(root), ..Default::default() }, |ui| {
+            let p = ui.painter().with_clip_rect(root);
+            paint_launcher_qam_backdrop(&p, body, 0.0, 1.0, 1.0, true);
+            let key = Id::unique(("steam-side-glass-last-marker", p.layer_id(), ctx.viewport_id()));
+            assert!(ctx.data(|d| d.get_temp::<SideMarker>(key)).is_none());
+            let left_body = Rect::from_min_max(pos2(90.0, 20.0), pos2(320.0, 170.0));
+            let marked = paint_launcher_side_drawer_blur(&p, left_body, 8.0, 1.0, 1.0);
+            assert!(marked);
+            let prior = ctx.data(|d| d.get_temp::<SideMarker>(key)).unwrap();
+            paint_launcher_side_drawer_footer_blur(&p, footer, 8.0, 1.0, 1.0, marked);
+            assert!(!prior.pair.load(Ordering::Acquire));
+            assert!(ctx.data(|d| d.get_temp::<SideMarker>(key)).is_none());
+        });
+        let cb_rects: Vec<Rect> = out.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Callback(m) => Some(m.rect),
+            _ => None,
+        }).collect();
+        assert_eq!(cb_rects, vec![footer, Rect::from_min_max(pos2(90.0, 20.0), pos2(320.0, 170.0))]);
+        out.textures_delta.clear();
     }
 }
