@@ -428,7 +428,7 @@ fn native_region_row(saved: String, regions: Vec<(String, String)>, scope: Downl
     let catalog = native_region_catalog(regions);
     let selected = catalog.iter().position(|(id, _)| *id == saved);
     let label = t!("Download region");
-    let value = selected.map_or_else(|| saved.clone(), |index| catalog[index].1.clone());
+    let value = selected.map_or_else(|| t!("Not verified").to_owned(), |index| catalog[index].1.clone());
     if !scope.region_ready() || (catalog.len() == 1 && selected == Some(0)) {
         return unavailable_download_choice("dl-region", label, status.label(), value);
     }
@@ -459,7 +459,7 @@ fn append_missing_download_rows(out: &mut Vec<Row>, known: Option<&DownloadSetti
     let display = |value: Option<String>| value.unwrap_or_else(|| t!("Unavailable").into());
     let ignored = || act(|_, _, _| {});
     let region = known.map(|s| {
-        if s.region == "auto" { t!("Automatic (recommended)").to_owned() } else { s.region.clone() }
+        if s.region == "auto" { t!("Automatic (recommended)").to_owned() } else { t!("Not verified").to_owned() }
     });
     out.push(toggle_enabled("dl-while-playing", t!("Allow downloads while playing"), why,
         known.is_some_and(|s| s.while_playing), false, ignored()));
@@ -1152,6 +1152,17 @@ mod extension_availability_tests {
         }
         for invalid in ["2097.151", "819200.001"] {
             assert_eq!(DownloadRateUnit::Kilobits.parse(invalid, en), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn w53_region_unknown_selection_never_exposes_saved_id() {
+        for saved in ["41","host:fixture.example.com"] {
+            let cfg=DownloadSettings{region:saved.into(),..Default::default()};
+            let mut rows=Vec::new();
+            append_missing_download_rows(&mut rows,Some(&cfg),None);
+            assert!(rows.iter().any(|row|matches!(row,Row::Choice{key,value,..}
+                if key=="dl-region" && value==t!("Not verified") && value!=saved)));
         }
     }
 

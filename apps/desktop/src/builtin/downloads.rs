@@ -319,6 +319,7 @@ struct ReconnectSweep {
     generation: Option<u64>,
     in_flight: Option<(model::AppId, u64)>,
     pending: std::collections::VecDeque<u64>,
+    issued: std::collections::BTreeSet<u64>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     last_check: Option<std::time::Instant>,
 }
@@ -360,7 +361,19 @@ impl ReconnectSweep {
     }
 
     fn remember(&mut self, ticket: u64) {
-        if !self.pending.contains(&ticket) { self.pending.push_back(ticket); }
+        if !self.issued.contains(&ticket) && !self.pending.contains(&ticket) { self.pending.push_back(ticket); }
+    }
+
+    fn logged_in(&mut self, owner:u64, generation:Option<u64>) {
+        if owner==0 || self.last!=Some((owner,client::Link::Online)) || self.online!=Some(owner)
+            || self.generation.is_none() || self.generation!=generation { *self=Self::default(); }
+    }
+
+    fn next_ticket(&mut self, admitted:impl Fn(u64)->bool)->Option<u64> {
+        while let Some(ticket)=self.pending.pop_front() {
+            if admitted(ticket)&&self.issued.insert(ticket){return Some(ticket);}
+        }
+        None
     }
 }
 
@@ -1535,6 +1548,10 @@ pub struct Downloads {
     dragging: Option<model::AppId>,
     /// Requested order, retained only until an engine snapshot supersedes it.
     pending_order: Option<Vec<model::AppId>>,
+    #[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+    pending_native_reorder: Option<((u64,u64),std::time::Instant,Box<dyn FnMut()->std::task::Poll<Option<client::DownloadReorderOutcome>>+Send>)>,
+    #[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+    native_drag_witness: Option<client::DownloadReorderWitness>,
     /// Cached sorted indices for "Up next" and "Recently updated" on the Downloads page.
     page_cache: PageListCache,
 }
@@ -2337,6 +2354,49 @@ fn reorder_queue(queue: &[model::AppId], mv: QueueMove) -> Option<Vec<model::App
     (order != queue).then_some(order)
 }
 
+#[cfg(any(test,all(target_os = "linux",target_arch = "aarch64")))]
+fn checked_move_pair(queue:&[model::AppId],order:&[model::AppId],mv:QueueMove)
+    ->Option<(model::AppId,model::AppId)> {
+    let app=match mv{
+        QueueMove::Up(i)|QueueMove::Down(i)|QueueMove::Front(i)=>queue.get(i).copied(),
+        QueueMove::DragTo{app_id,..}=>Some(app_id),
+    }?;
+    let index=order.iter().position(|id|*id==app)?;
+    let target=*queue.get(index)?;
+    (app!=target).then_some((app,target))
+}
+
+#[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+fn finish_native_reorder(pending:&mut Option<Vec<model::AppId>>,result:Option<client::DownloadReorderOutcome>)->bool {
+    *pending=None;
+    result!=Some(client::DownloadReorderOutcome::Applied)
+}
+
+#[test]
+fn w53_desktop_checked_move_keeps_original_app_and_target() {
+    let queue=[11,22,33,44];
+    for (mv,pair) in [
+        (QueueMove::Up(2),(33,22)),(QueueMove::Down(1),(22,33)),
+        (QueueMove::Front(3),(44,11)),
+        (QueueMove::DragTo{app_id:11,index:3},(11,44)),
+    ]{
+        let order=reorder_queue(&queue,mv).unwrap();
+        assert_eq!(checked_move_pair(&queue,&order,mv),Some(pair));
+    }
+    assert!(reorder_queue(&queue,QueueMove::DragTo{app_id:11,index:0}).is_none());
+}
+
+#[cfg(all(test,target_os = "linux",target_arch = "aarch64"))]
+#[test]
+fn w53_native_reorder_terminal_ack_clears_pending_on_applied_or_rejected() {
+    use client::DownloadReorderOutcome::*;
+    for (outcome,rejected) in [(Some(Applied),false),(Some(Stale),true),(Some(Unavailable),true),(None,true)]{
+        let mut pending=Some(vec![22,11]);
+        assert_eq!(finish_native_reorder(&mut pending,outcome),rejected);
+        assert!(pending.is_none());
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TransferControls {
     can_pause: bool,
@@ -2558,6 +2618,10 @@ impl Downloads {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             queue_revision: 0,
             throughput: Default::default(), cancel_review: None, dragging: None, pending_order: None,
+            #[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+            pending_native_reorder: None,
+            #[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+            native_drag_witness: None,
             page_cache: PageListCache::default() }
     }
 
@@ -2933,6 +2997,33 @@ impl Downloads {
         self.queue_revision = self.queue_revision.wrapping_add(1);
         self.pending_order = None;
         self.dragging = None;
+        self.native_drag_witness=None;
+    }
+
+    #[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+    fn poll_native_reorder(&mut self, ctx:&mut Ctx) {
+        use std::task::Poll;
+        let Some((scope,started,poll))=self.pending_native_reorder.as_mut() else {return;};
+        if native_queue_scope(ctx.state)!=Some(*scope) || !ctx.state.online() {
+            self.pending_native_reorder=None;
+            self.pending_order=None;
+            return;
+        }
+        if started.elapsed()>=std::time::Duration::from_secs(30) {
+            self.pending_native_reorder=None;
+            self.pending_order=None;
+            ctx.toast(t!("Worker readback timed out; effect unconfirmed"));
+            return;
+        }
+        match poll() {
+            Poll::Pending=>{},
+            Poll::Ready(result)=>{
+                self.pending_native_reorder=None;
+                if finish_native_reorder(&mut self.pending_order,result) {
+                    ctx.toast(t!("Unavailable"));
+                }
+            }
+        }
     }
 
     fn desktop_rate_scope(&self, state: &client::State) -> Option<DesktopRateScope> {
@@ -3043,9 +3134,16 @@ impl Extension for Downloads {
         vec![PageSpec::new("downloads", "Downloads", icons::DOWNLOAD).hidden().order(900)]
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn tick(&mut self, ctx: &mut Ctx) {
-        self.retry_after_reconnect(ctx);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            self.retry_after_reconnect(ctx);
+            self.poll_native_reorder(ctx);
+        }
+        if self.host_region_status()==Some(PreferenceRequest::WaitingForCatalog) {
+            self.observe_preference_scope(ctx.state);
+            self.probe_saved_host(ctx);
+        }
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
@@ -3076,7 +3174,11 @@ impl Extension for Downloads {
                     self.reconnect.link(owner, *link, held.worker(), held.reconnect_generation(),
                         held.rows.iter().filter_map(|r| r.reconnect_ticket()));
                 }
-                client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
+                client::Event::LoggedIn { steam_id, account } => {
+                    if account=="demo" {self.reconnect=Default::default();}
+                    else {self.reconnect.logged_in(*steam_id,ctx.state.held.reconnect_generation());}
+                }
+                client::Event::LoggedOut { .. }
                 | client::Event::LoginFailed(_) | client::Event::LoginCancelled
                 | client::Event::ConnectionError { .. } => self.reconnect = Default::default(),
                 _ => {}
@@ -3113,6 +3215,8 @@ impl Extension for Downloads {
                 self.reset_preference_requests();
                 self.pending_order = None;
                 self.dragging = None;
+                #[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+                {self.pending_native_reorder=None;self.native_drag_witness=None;}
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             client::Event::DownloadQueue(_) => {
@@ -3131,6 +3235,8 @@ impl Extension for Downloads {
             }
             _ => {}
         }
+        #[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+        self.poll_native_reorder(ctx);
         self.sync_limits(ctx);
     }
 
@@ -3352,17 +3458,12 @@ impl Downloads {
         self.sync_limits(ctx);
         // Do not replay a new failure from this attempt or a human review
         // ticket. Busy rows may be retried; one cannot starve another.
-        while let Some(key) = self.reconnect.pending.pop_front() {
-            // This exact frozen, idle transfer receipt is required at dispatch
-            // too; manual pauses/paused failures never have a reconnect ticket.
-            if held.admits_reconnect(generation, key) &&
-                held.rows.iter().any(|row| row.reconnect_ticket() == Some(key))
-            {
-                self.reconnect.pending.push_back(key);
-                ctx.send(client::Command::HeldDownload { ticket: key, visit: held.visit(),
-                    action: client::download::held::Action::Reconnect { generation } });
-                break;
-            }
+        if let Some(key)=self.reconnect.next_ticket(|key|held.admits_reconnect(generation,key)
+            && held.rows.iter().any(|row|row.reconnect_ticket()==Some(key))) {
+            // The actor validates this exact frozen ticket; never replay the
+            // same generation/ticket from another quiet five-second tick.
+            ctx.send(client::Command::HeldDownload{ticket:key,visit:held.visit(),
+                action:client::download::held::Action::Reconnect{generation}});
         }
     }
 
@@ -3400,6 +3501,21 @@ impl Downloads {
                 Some(PreferenceRequest::RegionUnavailable),
             Some(_) => None,
         }
+    }
+
+    fn reserve_saved_host_probe(&mut self,state:&client::State,now:std::time::Instant)
+        -> Option<(RegionProbeScope,u64)> {
+        if self.host_region_status()!=Some(PreferenceRequest::WaitingForCatalog){return None;}
+        let scope=region_probe_scope(state)?;
+        let request=self.region_probe.begin(scope,false,now)?;
+        self.regions=None;
+        Some((scope,request))
+    }
+
+    fn probe_saved_host(&mut self, ctx:&Ctx)->bool {
+        let Some((scope,request_id))=self.reserve_saved_host_probe(ctx.state,std::time::Instant::now()) else {return false;};
+        ctx.send(client::Command::ProbeRegions{owner:scope.0,epoch:scope.1,request_id});
+        true
     }
 
     fn request_region_probe(&mut self, ctx: &Ctx, force: bool) -> bool {
@@ -3486,24 +3602,28 @@ impl Downloads {
     }
 
     /// Explicit retry of the current choice, never a stale captured settings value.
-    pub(crate) fn tv_retry_preferences(&mut self, ctx: &Ctx) {
+    pub(crate) fn tv_retry_preferences(&mut self, ctx: &mut Ctx) {
         self.observe_preference_scope(ctx.state);
         if self.preferences.owner.is_none()
-            || self.preferences.retry_at.is_some_and(|at| at.elapsed().as_secs() < 2)
-        { return; }
-        let now = std::time::Instant::now();
-        self.preferences.retry_at = Some(now);
-        if self.preferences.region_receipt.as_ref().is_none_or(|a| a.can_retry(now)) {
-            self.preferences.region = None;
-            self.preferences.region_receipt = None;
-        }
-        if self.preferences.limits_receipt.as_ref().is_none_or(|a| a.can_retry(now)) {
-            self.preferences.limits = None;
-            self.preferences.limits_receipt = None;
-        }
+            || self.preferences.retry_at.is_some_and(|at|at.elapsed().as_secs()<2) {return;}
+        let now=std::time::Instant::now();
+        let mut attempted=false;
         if self.host_region_status().is_some() {
-            self.tv_refresh_regions(ctx);
+            if self.tv_refresh_regions(ctx) {
+                self.preferences.region=None;self.preferences.region_receipt=None;attempted=true;
+            } else if !self.region_probe.cooldown_elapsed(now) {
+                let left=self.region_probe.last_attempt.and_then(|at|now.checked_duration_since(at))
+                    .map_or(REGION_PROBE_INTERVAL,|age|REGION_PROBE_INTERVAL.saturating_sub(age));
+                let secs=left.as_secs()+u64::from(left.subsec_nanos()!=0);
+                ctx.toast(format!("{} ({secs}s)",t!("Refresh available shortly")));
+            }
+        } else if self.preferences.region_receipt.as_ref().is_none_or(|a|a.can_retry(now)) {
+            self.preferences.region=None;self.preferences.region_receipt=None;attempted=true;
         }
+        if self.preferences.limits_receipt.as_ref().is_none_or(|a|a.can_retry(now)) {
+            self.preferences.limits=None;self.preferences.limits_receipt=None;attempted=true;
+        }
+        if attempted {self.preferences.retry_at=Some(now);}
         self.sync_limits(ctx);
     }
 
@@ -3515,6 +3635,7 @@ impl Downloads {
         if self.preferences.owner.is_none() || (client::STANDALONE_ARM && self.preferences.epoch == 0) {
             return;
         }
+        self.probe_saved_host(ctx);
         if self.preferences.region.as_deref() != Some(self.settings.region.as_str())
             && self.host_region_status().is_none()
         {
@@ -3614,8 +3735,6 @@ impl Downloads {
                     let layout = layout.id_salt((visit.control_key(d, ctx.state.held.worker()),
                         self.throughput.revision, d.phase as u8));
                     ui.scope_builder(layout, |ui| {
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        let send = |cmd| { visit.send(cmd, |cmd| ctx.send(cmd)); };
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         let send = |cmd| ctx.send(cmd);
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3639,10 +3758,26 @@ impl Downloads {
                         }
                         if controls.can_resume {
                             if w::icon_button(ui, t, ui::icons::PLAY, t!("Resume"), false, 0).clicked() {
-                                send(client::Command::ResumeDownload { app_id: d.app_id });
+                                #[cfg(not(all(target_os = "linux",target_arch = "aarch64")))]
+                                send(client::Command::ResumeDownload { app_id:d.app_id });
+                                #[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+                                if !self.native_queue_frame(ctx.state).and_then(|f|f.current)
+                                    .filter(|j|j.app==d.app_id&&j.resumable)
+                                    .is_some_and(|j|visit.with_current(||ctx.try_manual_download(j.owner,j.login_epoch,
+                                        (j.app,j.job),d,client::ManualDownloadDirection::Resume))==Some(true)) {
+                                    ctx.toast(t!("Unavailable"));
+                                }
                             }
                         } else if controls.can_pause && w::icon_button(ui, t, "\u{E39E}", t!("Pause"), false, 0).clicked() {
-                            send(client::Command::PauseDownload { app_id: d.app_id });
+                            #[cfg(not(all(target_os = "linux",target_arch = "aarch64")))]
+                            send(client::Command::PauseDownload { app_id:d.app_id });
+                            #[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+                            if !self.native_queue_frame(ctx.state).and_then(|f|f.current)
+                                .filter(|j|j.app==d.app_id&&j.pausable)
+                                .is_some_and(|j|visit.with_current(||ctx.try_manual_download(j.owner,j.login_epoch,
+                                    (j.app,j.job),d,client::ManualDownloadDirection::Pause))==Some(true)) {
+                                ctx.toast(t!("Unavailable"));
+                            }
                         }
                     });
                 });
@@ -3767,10 +3902,31 @@ impl Downloads {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         visit: &held_ui::Visit,
     ) {
-        let engine = queued_apps(&ctx.state.download_queue, running);
+        #[cfg(not(all(target_os = "linux",target_arch = "aarch64")))]
+        let engine=queued_apps(&ctx.state.download_queue,running);
+        #[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+        let frame=self.native_queue_frame(ctx.state);
+        #[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+        let engine=frame.as_ref().filter(|f|f.queue_published).map(|f|f.upcoming.clone()).unwrap_or_default();
+        #[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+        let native_witness=frame.as_ref().and_then(|f|client::DownloadReorderWitness::capture(
+            ctx.state,f.queue_published,&f.upcoming,f.worker));
+        #[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+        let reorder_enabled=ctx.state.online()&&native_witness.is_some()&&self.pending_native_reorder.is_none();
+        #[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+        if self.dragging.is_some() && (!reorder_enabled || self.native_drag_witness!=native_witness) {
+            self.dragging=None;self.native_drag_witness=None;
+        }
+        #[cfg(not(all(target_os = "linux",target_arch = "aarch64")))]
+        let reorder_enabled=true;
         // Render the authoritative engine order even during an unconfirmed request.
         let queue = reconcile_pending_order(&mut self.pending_order, engine);
-        if self.pending_order.is_some() {
+        #[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+        let waiting=self.pending_native_reorder.is_some();
+        #[cfg(not(all(target_os = "linux",target_arch = "aarch64")))]
+        let waiting=self.pending_order.is_some();
+        if waiting {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             ui.label(w::text(t!("Reorder requested; waiting for engine"), 12.5, t.text_faint));
         }
         if self.dragging.is_some_and(|d| !queue.contains(&d)) {
@@ -3778,19 +3934,25 @@ impl Downloads {
         }
         let n = queue.len();
         let mut rects = Vec::with_capacity(n);
-        let mut moved: Option<Vec<model::AppId>> = None;
+        let mut moved: Option<QueueMove> = None;
         for (i, &id) in queue.iter().enumerate() {
             let name = ctx.state.app_name(id).unwrap_or_default().to_string();
             let dragged = self.dragging == Some(id);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let key = ("queued", visit.id, self.queue_revision, id, i);
+            let key = ("queued",visit.id,self.queue_revision,
+                native_queue_scope(ctx.state),ctx.state.held.worker(),
+                ctx.state.held.queued_target().and_then(|target| match target {
+                    client::download::held::CancelTarget::Queued{revision}=>Some(revision),_=>None,
+                }),id,i);
             let item = |ui: &mut Ui| {
                 let handle = ui
                     .add(egui::Label::new(w::text(icons::DOTS, 18.0, if dragged { t.accent } else { t.text_faint })).sense(Sense::drag()))
                     .on_hover_cursor(egui::CursorIcon::Grab)
                     .on_hover_text(t!("Drag to change the order"));
-                if handle.drag_started_by(egui::PointerButton::Primary) {
+                if reorder_enabled && handle.drag_started_by(egui::PointerButton::Primary) {
                     self.dragging = Some(id);
+                    #[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+                    {self.native_drag_witness=native_witness.clone();}
                 }
                 let (r, _) = ui.allocate_exact_size(vec2(92.0, 43.0), Sense::hover());
                 w::image_or_skeleton(ui, t, r, &art::header(id), t.corner_small());
@@ -3801,14 +3963,14 @@ impl Downloads {
                         self.cancel_review = DesktopCancelReview::current(ctx.state, id, CancelRow::Queued, ui.ctx().cumulative_frame_nr());
                         return;
                     }
-                    if ui.add_enabled_ui(i + 1 < n, |ui| w::icon_button(ui, t, icons::CARET_DOWN, t!("Move down"), false, 0)).inner.clicked() {
-                        moved = reorder_queue(&queue, QueueMove::Down(i));
+                    if ui.add_enabled_ui(reorder_enabled && i + 1 < n, |ui| w::icon_button(ui, t, icons::CARET_DOWN, t!("Move down"), false, 0)).inner.clicked() {
+                        moved=Some(QueueMove::Down(i));
                     }
-                    if ui.add_enabled_ui(i > 0, |ui| w::icon_button(ui, t, icons::CARET_UP, t!("Move up"), false, 0)).inner.clicked() {
-                        moved = reorder_queue(&queue, QueueMove::Up(i));
+                    if ui.add_enabled_ui(reorder_enabled && i > 0, |ui| w::icon_button(ui, t, icons::CARET_UP, t!("Move up"), false, 0)).inner.clicked() {
+                        moved=Some(QueueMove::Up(i));
                     }
-                    if i > 0 && w::icon_button(ui, t, icons::LIGHTNING, t!("Download next"), false, 0).clicked() {
-                        moved = reorder_queue(&queue, QueueMove::Front(i));
+                    if reorder_enabled && i > 0 && w::icon_button(ui, t, icons::LIGHTNING, t!("Download next"), false, 0).clicked() {
+                        moved=Some(QueueMove::Front(i));
                     }
                 });
             };
@@ -3837,7 +3999,7 @@ impl Downloads {
                     ui.painter().hline(first.1.left()..=first.1.right(), y, egui::Stroke::new(2.0, t.accent));
                 }
                 if ui.input(|i| i.pointer.primary_released()) {
-                    moved = reorder_queue(&queue, QueueMove::DragTo { app_id: d, index: at });
+                    if reorder_enabled {moved=Some(QueueMove::DragTo{app_id:d,index:at});}
                     self.dragging = None;
                 }
             }
@@ -3845,13 +4007,25 @@ impl Downloads {
                 self.dragging = None;
             }
         }
-        if let Some(order) = moved {
-            let cmd = client::Command::ReorderDownloads(order.clone());
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !visit.send(cmd, |cmd| ctx.send(cmd)) { return; }
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            ctx.send(cmd);
-            self.pending_order = Some(order);
+        #[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+        if self.dragging.is_none(){self.native_drag_witness=None;}
+        if let Some(mv)=moved && let Some(order)=reorder_queue(&queue,mv) {
+            #[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+            {
+                let pair=checked_move_pair(&queue,&order,mv);
+                let receipt=native_witness.zip(frame).zip(pair).and_then(|((w,f),(app,target))|
+                    visit.with_current(||ctx.try_reorder_downloads(w,app,target,f.queue_published,&f.upcoming,f.worker)).flatten());
+                if let Some(receipt)=receipt && let Some(scope)=native_queue_scope(ctx.state) {
+                    self.pending_native_reorder=Some((scope,std::time::Instant::now(),receipt));
+                    self.pending_order=Some(order);
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                } else {ctx.toast(t!("Unavailable"));}
+            }
+            #[cfg(not(all(target_os = "linux",target_arch = "aarch64")))]
+            {
+                ctx.send(client::Command::ReorderDownloads(order.clone()));
+                self.pending_order=Some(order);
+            }
         }
     }
 
@@ -4356,6 +4530,13 @@ pub(crate) mod held_ui {
 
         // True only means we invoked the nonblocking sender in this visit.
         // Only an engine event can confirm a queue change.
+        pub(super) fn with_current<T>(&self,call:impl FnOnce()->T)->Option<T>{
+            if !self.seen.focused || self.seen.owner==0 {return None;}
+            if let (Some(input),Some(stamp))=(&self.input,self.seen.stamp) {
+                input.if_current(stamp,call)
+            } else {Some(call())}
+        }
+
         pub(crate) fn send(&self, cmd: client::Command, enqueue: impl FnOnce(client::Command)) -> bool {
             if !self.seen.focused || self.seen.owner == 0 { return false; }
             if let (Some(input), Some(stamp)) = (&self.input, self.seen.stamp) {
@@ -4759,6 +4940,28 @@ mod download_policy_tests {
         assert_eq!(sweep.in_flight, Some((17, 31)));
         sweep.remember(7); sweep.remember(9); sweep.remember(7);
         assert_eq!(sweep.pending.into_iter().collect::<Vec<_>>(), vec![7, 9]);
+    }
+
+    #[test]
+    fn w53_reconnect_login_retains_exact_generation_and_ticket_once() {
+        use client::Link;
+        let loss=Link::Reconnecting{attempt:1,retry_in:2};
+        let mut sweep=ReconnectSweep::default();
+        sweep.link(9,Link::Online,None,None,[]);
+        sweep.link(9,loss,None,None,[]);
+        sweep.link(9,Link::Online,None,Some(71),[5,5,6]);
+        sweep.logged_in(9,Some(71));
+        assert_eq!(sweep.next_ticket(|_|true),Some(5));
+        sweep.remember(5);
+        assert_eq!(sweep.next_ticket(|_|true),Some(6));
+        assert_eq!(sweep.next_ticket(|_|true),None);
+        sweep.logged_in(9,Some(72));
+        assert!(sweep.generation.is_none());
+        sweep.link(9,Link::Online,None,None,[]);
+        sweep.link(9,loss,None,None,[]);
+        sweep.link(9,Link::Online,None,Some(73),[7]);
+        sweep.logged_in(8,Some(73));
+        assert!(sweep.pending.is_empty());
     }
 
     #[test]
@@ -5389,6 +5592,31 @@ mod download_policy_tests {
         let rebuilt = recreated.begin(scope, true, later).unwrap();
         assert!(rebuilt > retry, "a rebuilt extension must not reuse request IDs");
         assert!(!recreated.accept(Some(scope), &receipt(7, 4, retry), later));
+    }
+
+    #[test]
+    fn w53_saved_host_background_probe_respects_scope_budget_and_catalog() {
+        use std::time::{Duration,Instant};
+        let mut page=Downloads::new(Default::default());
+        page.settings.region="host:cache1-fra.steamcontent.com".into();
+        let mut state=client::State::default();
+        state.steam_id=7;state.phase=client::state::Phase::LoggedIn;
+        state.link=client::Link::Online;state.launch_epoch=4;
+        page.observe_preference_scope(&state);
+        let now=Instant::now();
+        let (scope,request_id)=page.reserve_saved_host_probe(&state,now).unwrap();
+        assert_eq!(scope,(7,4));
+        assert!(page.reserve_saved_host_probe(&state,now+Duration::from_secs(1)).is_none());
+        assert!(!page.region_probe.cooldown_elapsed(now+Duration::from_secs(59)));
+        let receipt=client::RegionProbeReceipt{owner:7,epoch:4,request_id,
+            stage:client::RegionProbeStage::Catalog,regions:vec![model::DownloadRegion{
+                cell_id:0,host:"cache1-fra.steamcontent.com".into(),name:"Synthetic region".into(),..Default::default()}]};
+        assert!(page.accept_region_receipt(&state,&receipt,now+Duration::from_secs(1)));
+        assert_eq!(page.host_region_status(),None);
+        state.launch_epoch=5;page.observe_preference_scope(&state);
+        assert!(page.reserve_saved_host_probe(&state,now+Duration::from_secs(59)).is_none());
+        assert!(page.reserve_saved_host_probe(&state,now+Duration::from_secs(60)).is_some());
+        assert!(!page.accept_region_receipt(&state,&receipt,now+Duration::from_secs(60)));
     }
 
     #[test]

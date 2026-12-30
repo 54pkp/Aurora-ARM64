@@ -1409,21 +1409,24 @@ pub fn detect_display_ppi(is_steam_deck: bool) -> Option<f32> {
 pub fn local_clock_hm() -> (String, u64) {
     #[cfg(target_os = "linux")]
     {
-        let unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let t = unix as libc::time_t;
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
-        if ok {
-            let h = tm.tm_hour.clamp(0, 23);
-            let m = tm.tm_min.clamp(0, 59);
-            let s = tm.tm_sec.clamp(0, 59) as u64;
-            return (format!("{h:02}:{m:02}"), (60 - s).max(1));
+        unsafe extern "C" { fn tzset(); }
+        // Same read-only cache refresh and missing-zone guard as the actor.
+        if std::env::var_os("TZ").is_none() && std::fs::metadata("/etc/localtime").is_err() {
+            return ("--:--".into(),60);
         }
-        // A failed conversion is not evidence of a local UTC timezone.
-        return ("--:--".into(), 60);
+        // SAFETY: libc refreshes its own cache, no host or environment writes.
+        unsafe { tzset(); }
+        let sample=(|| {
+            let unix=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+            let t=libc::time_t::try_from(unix).ok()?;
+            let mut tm=std::mem::MaybeUninit::<libc::tm>::uninit();
+            let tm=unsafe {
+                if libc::localtime_r(&t,tm.as_mut_ptr()).is_null(){return None;}
+                tm.assume_init()
+            };
+            Some((tm.tm_hour,tm.tm_min,tm.tm_sec))
+        })();
+        return linux_clock_sample(sample);
     }
     #[cfg(windows)]
     {
@@ -1457,6 +1460,31 @@ pub fn local_clock_hm() -> (String, u64) {
         let s = secs_in_day % 60;
         (format!("{h:02}:{m:02}"), (60 - s).max(1))
     }
+}
+
+#[cfg(any(target_os = "linux",test))]
+fn linux_clock_sample(sample:Option<(i32,i32,i32)>)->(String,u64) {
+    if let Some((h,m,s))=sample && (0..24).contains(&h) && (0..60).contains(&m)
+        && (0..=60).contains(&s) {
+        return (format!("{h:02}:{m:02}"),60-s.min(59) as u64);
+    }
+    ("--:--".into(),60)
+}
+
+#[test]
+fn w53_linux_schedule_clock_unknown_and_cross_midnight_readback() {
+    use crate::builtin::downloads::{admits_update,next_update_check};
+    let window=(22,6);
+    let (before,wait)=linux_clock_sample(Some((23,59,59)));
+    assert!(admits_update(Some(window),&before));
+    assert_eq!(next_update_check(window,&before,wait),Some(1));
+    let (after,wait)=linux_clock_sample(Some((6,0,0)));
+    assert!(!admits_update(Some(window),&after));
+    assert_eq!(next_update_check(window,&after,wait),Some(3600));
+    let (unknown,wait)=linux_clock_sample(None);
+    assert_eq!((&unknown[..],wait),("--:--",60));
+    assert!(!admits_update(Some(window),&unknown));
+    assert!(next_update_check(window,&unknown,wait).is_none());
 }
 
 /// Parse an `HH:MM` clock string into minute of day (`0..1440`).
