@@ -254,15 +254,21 @@ fn selected_mode(view: NetworkShareView) -> Option<usize> {
 fn pending_action(view: NetworkShareView) -> Option<&'static str> {
     if view.pending.is_some_and(|desired| desired != view.mode) {
         Some(CANCEL)
-    } else if view.pending.is_none() && (view.failed.is_some() || selected_mode(view).is_none()) {
+    } else if view.pending.is_none() && retry_target(view).is_some() {
         Some(RETRY)
     } else {
         None
     }
 }
 
-fn retry_target(view: NetworkShareView) -> u8 {
-    if selected_mode(view).is_some() { view.failed.unwrap_or(view.mode) } else { view.mode }
+fn retry_target(view: NetworkShareView) -> Option<u8> {
+    if selected_mode(view).is_some() {
+        view.failed.filter(|&mode| network_share_valid(mode))
+    } else {
+        // The cached mode is not the live baseline. The dropdown still
+        // offers Never, but retry must not silently republish a broader mode.
+        (view.mode == NEVER).then_some(NEVER)
+    }
 }
 
 fn retired_pending_action(previous: Option<Shown>, current: Option<Shown>) -> Option<&'static str> {
@@ -381,9 +387,9 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
         rows.push(action_row(CANCEL, "", t!("Cancel"), act(move |bp, f, ctx| {
             accept_choice(bp, f, ctx, shown, CANCEL, shown.view.mode);
         })));
-    } else if pending_action(view) == Some(RETRY) {
+    } else if pending_action(view) == Some(RETRY) && let Some(desired) = retry_target(view) {
         rows.push(action_row(RETRY, "", t!("Try again"), act(move |bp, f, ctx| {
-            accept_choice(bp, f, ctx, shown, RETRY, retry_target(shown.view));
+            accept_choice(bp, f, ctx, shown, RETRY, desired);
         })));
     }
 }
@@ -560,13 +566,14 @@ mod tests {
             assert_eq!(mode_pick(unavailable, ChoiceChange::Pick(0)), Some(NEVER));
             assert_eq!(mode_pick(unavailable, ChoiceChange::Pick(1)), None);
             assert_eq!(mode_pick(unavailable, ChoiceChange::Step(1)), None);
-            assert_eq!(retry_target(unavailable), mode);
+            assert_eq!(retry_target(unavailable), (mode == NEVER).then_some(NEVER));
+            assert_eq!(pending_action(unavailable), (mode == NEVER).then_some(RETRY));
             assert!(note(Some(unavailable)).ends_with(t!("Failed")));
         }
         let reopened = NetworkShareView { mode: NEVER, published: true, failed: Some(3), ..Default::default() };
         assert_eq!(offered_modes(reopened), &MODES);
-        assert_eq!(retry_target(reopened), 3);
-        assert!(network_share_requires_confirmation(reopened.mode, retry_target(reopened)));
+        assert_eq!(retry_target(reopened), Some(3));
+        assert!(network_share_requires_confirmation(reopened.mode, retry_target(reopened).unwrap()));
     }
 
     #[test]
