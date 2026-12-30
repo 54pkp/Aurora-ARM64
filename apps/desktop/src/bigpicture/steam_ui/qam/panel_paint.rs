@@ -91,6 +91,11 @@ pub(super) fn performance_toggle_columns(
 pub const SLIDER_ROW_HEIGHT_CSS: f32 = 44.0;
 /// Standard toggle row height (`42.5 CSS px`).
 pub const TOGGLE_ROW_HEIGHT_CSS: f32 = 42.5;
+/// Additional Bluetooth navigation is a live extension, not part of the
+/// stock off-state measurements. Its full-width links use their own compact
+/// height, and the expanded Quick Settings sections reserve less empty space.
+pub(super) const QUICK_BT_NAV_ROW_HEIGHT_CSS: f32 = 36.0;
+pub(super) const QUICK_EXPANDED_SECTION_GAP_CSS: f32 = 12.0;
 /// Full-width action button height (`40 CSS px`, `20 CSS px` gap -> `60 CSS px` pitch).
 pub const ACTION_BUTTON_HEIGHT_CSS: f32 = 40.0;
 pub const ACTION_BUTTON_GAP_CSS: f32 = 20.0;
