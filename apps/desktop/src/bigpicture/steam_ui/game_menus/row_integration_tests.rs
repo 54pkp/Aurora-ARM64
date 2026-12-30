@@ -159,3 +159,219 @@ fn w52_gear_root_chevrons_and_manage_disabled_text_share_actual_row_geometry() {
         });
     }
 }
+
+#[test]
+fn m28e_properties_language_card_transitions_and_picker_scroll_focus_isolation() {
+    use super::{
+        GamePropertiesTab, PropertiesDropdownInput, PropertyLanguageAccess,
+        begin_complete_property_row, paint_property_language_entry,
+        property_language_compact_caption, property_language_entry_height,
+        property_language_readout, property_language_row_ready,
+        property_language_single_choice, property_language_well_width,
+        reconcile_property_focus, show_properties_adaptive_picker,
+    };
+    use crate::bigpicture::{
+        focus::{Dir, Focus},
+        game_language::{self, LanguageHold},
+        steam_skin::SpPalette,
+        steam_ui::{gap5_geometry::Menu, primitives::SpDropdownOutcome},
+    };
+    use egui::{Color32, Id};
+    use i18n::t;
+
+    let one = [String::from("schinese")];
+    let two = [String::from("schinese"), String::from("japanese")];
+    assert!(property_language_single_choice("", Some(&one)));
+    assert!(!property_language_single_choice("", Some(&two)));
+
+    // 1. Multi-frame & multi-scale card transitions:
+    //    single-choice (ReadOnly) -> newly added unsynced language (Pending)
+    //    -> installed vs pending-download (Deferred) -> foreign AppID switch.
+    for scale in [1.0_f32, 1.42, 1.5] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let width = 1007.0 * scale.min(1.42);
+        let expected_well = property_language_well_width(width, scale);
+        let row_42 = Id::unique(("bp-manage-language", 42_u32));
+        let row_43 = Id::unique(("bp-manage-language", 43_u32));
+        let mut focus = Focus::default();
+
+        // Single-choice read-only: stale focus on language_row must rebase to General.
+        focus.current = Some(row_42);
+        let mut active_tab = GamePropertiesTab::General;
+        let tabs = [GamePropertiesTab::General, GamePropertiesTab::Updates];
+        assert!(reconcile_property_focus(
+            &mut focus,
+            &mut active_tab,
+            &tabs,
+            row_42,
+            PropertyLanguageAccess::ReadOnly,
+        ));
+        assert_eq!(focus.current, Some(GamePropertiesTab::General.id()));
+
+        let single_caption = property_language_readout(
+            PropertyLanguageAccess::ReadOnly,
+            "",
+            Some("schinese"),
+            None,
+            Some(&one),
+            None,
+        );
+        assert_eq!(single_caption, game_language::label("schinese"));
+
+        let unsynced_caption = property_language_readout(
+            PropertyLanguageAccess::Select,
+            "japanese",
+            Some("schinese"),
+            None,
+            Some(&two),
+            Some(true),
+        );
+        assert!(unsynced_caption.contains(game_language::label("japanese")));
+        assert!(unsynced_caption.contains(t!("Pending")));
+        assert!(!unsynced_caption.contains(t!("Installed")));
+
+        let installed_caption = property_language_compact_caption(
+            PropertyLanguageAccess::Select,
+            "",
+            Some("japanese"),
+            None,
+            Some(&two),
+            Some(true),
+        );
+        assert_eq!(installed_caption, game_language::label("japanese"));
+
+        let states = [
+            (
+                row_42,
+                None,
+                single_caption.as_str(),
+                Some("Read only / Language options: 1"),
+                PropertyLanguageAccess::ReadOnly,
+                false,
+            ),
+            (
+                row_42,
+                Some(Id::new(("m28e-app42-unsynced", scale.to_bits()))),
+                unsynced_caption.as_str(),
+                None,
+                PropertyLanguageAccess::Select,
+                false,
+            ),
+            (
+                row_42,
+                Some(Id::new(("m28e-app42-unsynced", scale.to_bits()))),
+                unsynced_caption.as_str(),
+                None,
+                PropertyLanguageAccess::Select,
+                true,
+            ),
+            (
+                row_42,
+                Some(Id::new(("m28e-app42-installed", scale.to_bits()))),
+                installed_caption.as_str(),
+                None,
+                PropertyLanguageAccess::Select,
+                false,
+            ),
+            (
+                row_42,
+                None,
+                unsynced_caption.as_str(),
+                Some(LanguageHold::Downloading.notice()),
+                PropertyLanguageAccess::Deferred(LanguageHold::Downloading),
+                false,
+            ),
+            // Switching to a different AppID (43) must not inherit App 42's readiness.
+            (
+                row_43,
+                Some(Id::new(("m28e-app43-installed", scale.to_bits()))),
+                installed_caption.as_str(),
+                None,
+                PropertyLanguageAccess::Select,
+                false,
+            ),
+        ];
+
+        for (row_id, scope, caption, detail, access, expect_activate) in states {
+            let mut activated = false;
+            let mut painted = false;
+            focus.current = Some(row_id);
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+                |ui| {
+                    focus.begin(ui, None, true);
+                    let h = property_language_entry_height(ui.painter(), width, scale, caption, detail);
+                    let rect = Rect::from_min_size(pos2(308.0, 173.0), vec2(width, h));
+                    let ready = property_language_row_ready(ui.ctx(), scope, rect, screen, &mut painted);
+                    let gesture = begin_complete_property_row(ui, &mut focus, row_id, rect, screen, scope);
+                    let hit = paint_property_language_entry(
+                        ui, &mut focus, row_id, rect, screen, caption, detail, scale, access, ready,
+                    );
+                    activated = gesture.accept(ui, row_id, hit);
+                    assert_eq!(focus.exists(row_id), access == PropertyLanguageAccess::Select);
+                },
+            );
+            out.textures_delta.clear();
+            assert_eq!(activated, expect_activate, "scale={scale} access={access:?} caption={caption}");
+            assert_eq!(painted, scope.is_some());
+            assert!(
+                out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(well)
+                    if (well.fill == Color32::from_rgb(0x44, 0x46, 0x4d) || well.fill == SpPalette::FOCUS_BG)
+                        && (well.rect.width() - expected_well).abs() < 0.05)),
+                "language well width must stay stable across card transitions at scale {scale}"
+            );
+        }
+    }
+
+    // 2. Adaptive language picker: long-list D-pad scroll & option replacement
+    //    (e.g., newly added language arriving mid-session) must never fire a stale press.
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+    let mut focus = Focus::default();
+    let mut input = PropertiesDropdownInput::default();
+    let base_options = [
+        "Keep game language",
+        "Simplified Chinese / Installed",
+        "English / Update required",
+        "Japanese / Pending",
+        "French / Pending",
+        "German / Pending",
+        "Spanish (Spain) / Pending",
+        "Russian / Pending",
+        "Korean / Pending",
+        "Language options",
+    ];
+    let sig_v1 = Id::new("m28e-lang-picker-v1");
+    let sig_v2 = Id::new("m28e-lang-picker-v2");
+
+    // Frame 1: initial open blocks activation and focuses selected item (1).
+    let mut step = |sig: Id, opts: &[&str], dir: Option<Dir>, press: bool| {
+        let mut outcome = SpDropdownOutcome::Open;
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() },
+            |ui| {
+                focus.begin(ui, dir, press);
+                outcome = show_properties_adaptive_picker(
+                    ui, &mut focus, view, sig, Menu::Language, opts, Some(1), 1.42, "Language", &mut input,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        outcome
+    };
+    assert_eq!(step(sig_v1, &base_options, None, true), SpDropdownOutcome::Open);
+    assert_eq!(focus.current, Some(sig_v1.with(1_usize)));
+    // Scroll down several items to exercise scrolling & focus tracking.
+    for expected in 2..=6_usize {
+        assert_eq!(step(sig_v1, &base_options, Some(Dir::Down), false), SpDropdownOutcome::Open);
+        assert_eq!(focus.current, Some(sig_v1.with(expected)));
+    }
+    // Option list changes (newly added language arrives): held press must NOT select.
+    let mut updated_options = base_options.to_vec();
+    updated_options.insert(3, "Italian / Pending");
+    assert_eq!(step(sig_v2, &updated_options, None, true), SpDropdownOutcome::Open);
+    assert_eq!(focus.current, Some(sig_v2.with(1_usize)));
+}
