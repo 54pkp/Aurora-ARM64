@@ -201,7 +201,6 @@ impl OdinRefreshRate {
     }
 
     /// Map a discrete refresh rate in Hz (`60` or `120`) to [`OdinRefreshRate`].
-    #[cfg(any(test, target_os = "linux"))]
     pub(crate) const fn from_hz(hz: u32) -> Option<Self> {
         match hz {
             59..=61 => Some(Self::Hz60),
@@ -211,7 +210,6 @@ impl OdinRefreshRate {
     }
 
     /// Map a Sway millihertz refresh value (e.g. `60000`, `120000`) to [`OdinRefreshRate`].
-    #[cfg(any(test, target_os = "linux"))]
     pub(crate) const fn from_mhz(mhz: u32) -> Option<Self> {
         Self::from_hz(mhz.saturating_add(500) / 1000)
     }
@@ -1047,6 +1045,15 @@ impl SwayPanelReadback {
         if unique_at(previous)? != self.current { return None; }
         unique_at(rate)
     }
+
+    /// Extract a verifiable internal panel scope whose current timing is
+    /// uniquely restorable in the same raw geometry. Returns `None` while
+    /// `DSI-1` is absent, inactive, unpowered, duplicated, or unverifiable.
+    fn verifiable_scope(outputs: &Value) -> Option<SwayPanelScope> {
+        let readback = Self::from_outputs(outputs)?;
+        readback.transaction_rate()?;
+        readback.scope
+    }
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -1338,19 +1345,63 @@ struct ActiveRefreshRequest {
     generation: u64,
 }
 
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingPanelResume {
+    app: Option<u32>,
+    target: OdinRefreshRate,
+    generation: u64,
+    attempted_ticket: Option<u64>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RefreshAttemptOutcome {
+    Applied(OdinRefreshRate),
+    Superseded,
+    Failed {
+        target: OdinRefreshRate,
+        observed_scope: Option<SwayPanelScope>,
+        panel_absent: bool,
+    },
+}
+
 // At most one worker (including its wait for the manual writer) and one
 // replaceable pending context. No queue of threads waiting REFRESH_APPLY_LOCK.
+// A failed latest target binds to at most one attempt per distinct verifiable
+// DSI-1 return epoch; never loop-retry on the same ticket or continuous scope.
 #[cfg(any(test, target_os = "linux"))]
 #[derive(Default)]
 struct ActiveRefreshQueue {
     latest: Option<ActiveRefreshRequest>,
+    latest_ticket: Option<u64>,
+    in_flight: Option<ActiveRefreshRequest>,
+    in_flight_ticket: Option<u64>,
     running: bool,
+    pending_resume: Option<PendingPanelResume>,
+    panel_scope: Option<SwayPanelScope>,
+    panel_ticket: u64,
 }
 
 #[cfg(any(test, target_os = "linux"))]
 impl ActiveRefreshQueue {
     fn submit(&mut self, request: ActiveRefreshRequest) {
         self.latest = Some(request);
+        self.latest_ticket = None;
+        // A newer active-game transition immediately retires any older failed
+        // context so stale undock recovery can never apply an obsolete target.
+        self.pending_resume = None;
+    }
+    fn submit_resume(&mut self, request: ActiveRefreshRequest, ticket: u64) {
+        self.latest = Some(request);
+        self.latest_ticket = Some(ticket);
+        if let Some(pending) = self.pending_resume.as_mut() {
+            pending.attempted_ticket = Some(ticket);
+            pending.generation = request.generation;
+        }
+    }
+    fn clear_pending_resume(&mut self) {
+        self.pending_resume = None;
     }
     fn reserve_worker(&mut self) -> bool {
         if self.running || self.latest.is_none() { return false; }
@@ -1358,27 +1409,160 @@ impl ActiveRefreshQueue {
         true
     }
     fn next(&mut self) -> Option<ActiveRefreshRequest> {
-        if let Some(request) = self.latest.take() { return Some(request); }
+        if let Some(request) = self.latest.take() {
+            self.in_flight = Some(request);
+            self.in_flight_ticket = self.latest_ticket.take();
+            return Some(request);
+        }
+        self.in_flight = None;
+        self.in_flight_ticket = None;
         self.running = false;
         None
     }
-    fn spawn_failed(&mut self) { self.running = false; }
+    fn spawn_failed(&mut self) {
+        self.running = false;
+        self.in_flight = None;
+        self.in_flight_ticket = None;
+    }
+    /// Advance the verifiable internal-panel return epoch only when `DSI-1`
+    /// transitions from absent/unverified to verified or changes its exact
+    /// Sway scope. Repeated observations of the same continuous scope reuse
+    /// the same ticket and never trigger another write.
+    fn observe_panel_scope(&mut self, observed: Option<SwayPanelScope>) -> Option<u64> {
+        let Some(scope) = observed else {
+            self.panel_scope = None;
+            return None;
+        };
+        if self.panel_scope.as_ref() != Some(&scope) {
+            self.panel_scope = Some(scope);
+            self.panel_ticket = self.panel_ticket.wrapping_add(1);
+            if self.panel_ticket == 0 {
+                self.panel_ticket = 1;
+            }
+        }
+        Some(self.panel_ticket)
+    }
+    fn finish_attempt(&mut self, request: ActiveRefreshRequest, outcome: RefreshAttemptOutcome) {
+        let ticket = if self.in_flight == Some(request) {
+            self.in_flight = None;
+            self.in_flight_ticket.take()
+        } else {
+            None
+        };
+        if self.latest.is_some() {
+            return;
+        }
+        match outcome {
+            RefreshAttemptOutcome::Applied(_) | RefreshAttemptOutcome::Superseded => {
+                if self.pending_resume.is_some_and(|pending| pending.generation <= request.generation) {
+                    self.pending_resume = None;
+                }
+            }
+            RefreshAttemptOutcome::Failed { target, observed_scope, panel_absent } => {
+                let attempted_ticket = if let Some(scope) = observed_scope {
+                    // DSI-1 was present on this exact scope: bind to its ticket so
+                    // observing the same scope again never loops.
+                    self.observe_panel_scope(Some(scope)).or(ticket)
+                } else if panel_absent {
+                    // DSI-1 was absent or lost mid-attempt: retire presence so a
+                    // genuine future return mints a fresh ticket, while retaining
+                    // any already-attempted ticket so that ticket cannot replay.
+                    self.panel_scope = None;
+                    ticket
+                } else {
+                    // Deferred without proving panel absence (e.g. resolution lease
+                    // held): keep current panel_scope so the same ticket never loops.
+                    ticket.or((self.panel_ticket != 0).then_some(self.panel_ticket))
+                };
+                self.pending_resume = Some(PendingPanelResume {
+                    app: request.app,
+                    target,
+                    generation: request.generation,
+                    attempted_ticket,
+                });
+            }
+        }
+    }
+    fn queue_resume_for_ticket(
+        &mut self,
+        active_app: Option<u32>,
+        expected_target: OdinRefreshRate,
+        ticket: u64,
+        next_generation: impl FnOnce() -> u64,
+    ) -> Option<ActiveRefreshRequest> {
+        if ticket == 0 || self.latest.is_some() || self.in_flight.is_some() {
+            return None;
+        }
+        let pending = self.pending_resume?;
+        if pending.app != active_app || pending.target != expected_target {
+            return None;
+        }
+        if pending.attempted_ticket == Some(ticket) {
+            return None;
+        }
+        let request = ActiveRefreshRequest {
+            app: active_app,
+            generation: next_generation(),
+        };
+        self.submit_resume(request, ticket);
+        Some(request)
+    }
 }
 
 #[cfg(target_os = "linux")]
-static ACTIVE_REFRESH_QUEUE: Mutex<ActiveRefreshQueue> =
-    Mutex::new(ActiveRefreshQueue { latest: None, running: false });
+static ACTIVE_REFRESH_QUEUE: Mutex<ActiveRefreshQueue> = Mutex::new(ActiveRefreshQueue {
+    latest: None,
+    latest_ticket: None,
+    in_flight: None,
+    in_flight_ticket: None,
+    running: false,
+    pending_resume: None,
+    panel_scope: None,
+    panel_ticket: 0,
+});
+
+#[cfg(target_os = "linux")]
+static LAST_AUTO_REFRESH_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn last_auto_refresh_at() -> Option<std::time::Instant> {
+    *LAST_AUTO_REFRESH_AT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn auto_refresh_running() -> bool {
+    ACTIVE_REFRESH_QUEUE.lock().is_ok_and(|queue| queue.running)
+}
+
+#[cfg(test)]
+fn drain_active_refresh_queue(queue: &Mutex<ActiveRefreshQueue>, mut reconcile: impl FnMut(ActiveRefreshRequest)) {
+    drain_active_refresh_queue_with_outcomes(queue, |request| {
+        reconcile(request);
+        RefreshAttemptOutcome::Superseded
+    });
+}
 
 #[cfg(any(test, target_os = "linux"))]
-fn drain_active_refresh_queue(queue: &Mutex<ActiveRefreshQueue>, mut reconcile: impl FnMut(ActiveRefreshRequest)) {
+fn drain_active_refresh_queue_with_outcomes(
+    queue: &Mutex<ActiveRefreshQueue>,
+    mut reconcile: impl FnMut(ActiveRefreshRequest) -> RefreshAttemptOutcome,
+) {
+    let mut completed: Option<(ActiveRefreshRequest, RefreshAttemptOutcome)> = None;
     loop {
-        // Retire the worker atomically with observing an empty queue. The
-        // submitter can then reserve a new one; no lost transition at exit.
-        let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+        // Record the prior outcome and retire the worker atomically with
+        // observing an empty queue. No lost transition or stale retry at exit.
+        let next = {
+            let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((done, outcome)) = completed.take() {
+                guard.finish_attempt(done, outcome);
+            }
+            guard.next()
+        };
         let Some(request) = next else { return; };
         // Never hold the queue lock during a compositor read, writer wait or
         // store access. A new game can replace the pending context at any time.
-        reconcile(request);
+        let outcome = reconcile(request);
+        completed = Some((request, outcome));
     }
 }
 
@@ -1718,6 +1902,12 @@ impl BoundRefresh {
     fn probe_mhz(&self) -> Option<u32> {
         Some(self.sway_sample(self.path.as_ref()?, &|| true)?.current.mhz)
     }
+    fn confirmed_scope(&self) -> Option<SwayPanelScope> {
+        if self.sway_scope.retired.get() {
+            return None;
+        }
+        self.sway_scope.first.get().and_then(|scope| scope.clone())
+    }
     fn probe(&self) -> Option<OdinRefreshRate> {
         self.probe_current(&|| true)
     }
@@ -1826,6 +2016,18 @@ pub(crate) fn apply_and_persist_refresh_global_checked(
         .lock()
         .map_err(|_| PanelRefreshError::StoreLockPoisoned)?;
     store.commit_verified(candidate);
+    #[cfg(target_os = "linux")]
+    {
+        let mut queue = ACTIVE_REFRESH_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if apply_hardware {
+            ACTIVE_REFRESH_GENERATION.fetch_add(1, Ordering::AcqRel);
+            queue.clear_pending_resume();
+        } else if let Some(pending) = queue.pending_resume.as_mut()
+            && pending.app == store.last_active_app
+        {
+            pending.target = store.effective_rate(store.last_active_app);
+        }
+    }
     Ok(receipt)
 }
 
@@ -2042,18 +2244,32 @@ fn reconcile_refresh_target(
 }
 
 #[cfg(target_os = "linux")]
-fn reconcile_active_refresh_request(request: ActiveRefreshRequest) {
+fn reconcile_active_refresh_request(request: ActiveRefreshRequest) -> RefreshAttemptOutcome {
     // Serialize with manual QAM switches; the actual request may have been
     // replaced while awaiting an in-flight command, so check again at entry.
     let active_app = request.app;
     let current = || ACTIVE_REFRESH_GENERATION.load(Ordering::Acquire) == request.generation
         && Some(client::pads::active_game_app_id()).filter(|id| *id != 0) == active_app;
+    let initial_rate = {
+        let store = PanelRefreshStore::global().lock().unwrap_or_else(|e| e.into_inner());
+        if store.last_active_app != active_app {
+            return RefreshAttemptOutcome::Superseded;
+        }
+        store.effective_rate(active_app)
+    };
     // Preserve the current game's 60/120 policy. The existing single worker
     // waits without holding the writer/store while the guardian retires its
     // preview, rechecking generation. No unbounded waiter/new worker.
     let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let _writer = loop {
-        if !current() || std::time::Instant::now() >= until { return; }
+        if !current() { return RefreshAttemptOutcome::Superseded; }
+        if std::time::Instant::now() >= until {
+            return RefreshAttemptOutcome::Failed {
+                target: initial_rate,
+                observed_scope: None,
+                panel_absent: false,
+            };
+        }
         if !poll_internal_resolution_lease() {
             let writer = REFRESH_APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             if !internal_resolution_leased() { break writer; }
@@ -2061,22 +2277,64 @@ fn reconcile_active_refresh_request(request: ActiveRefreshRequest) {
         }
         std::thread::sleep(std::time::Duration::from_millis(40));
     };
-    if !current() { return; }
+    if !current() { return RefreshAttemptOutcome::Superseded; }
     let rate = {
         let store = PanelRefreshStore::global().lock().unwrap_or_else(|e| e.into_inner());
-        if store.last_active_app != active_app { return; }
+        if store.last_active_app != active_app {
+            return RefreshAttemptOutcome::Superseded;
+        }
         store.effective_rate(active_app)
     };
     let still_current = || current() && PanelRefreshStore::global().lock().is_ok_and(|store|
         store.effective_rate(store.last_active_app) == rate && store.last_active_app == active_app);
-    if !still_current() { return; }
-    let Some(endpoint) = BoundRefresh::open() else { return; };
+    if !still_current() { return RefreshAttemptOutcome::Superseded; }
+    let Some(endpoint) = BoundRefresh::open() else {
+        return RefreshAttemptOutcome::Failed {
+            target: rate,
+            observed_scope: None,
+            panel_absent: true,
+        };
+    };
     match reconcile_refresh_target(
         rate, |next| endpoint.apply_current(next, &still_current),
         || endpoint.probe_current(&still_current), &still_current,
     ) {
-        Ok(_) => tracing::info!(target_hz = rate.as_hz(), "panel refresh confirmed"),
-        Err(err) => tracing::warn!(%err, "panel refresh failed"),
+        Ok(applied) => {
+            *LAST_AUTO_REFRESH_AT.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(std::time::Instant::now());
+            tracing::info!(target_hz = applied.as_hz(), "panel refresh confirmed");
+            RefreshAttemptOutcome::Applied(applied)
+        }
+        Err(err) => {
+            tracing::warn!(%err, "panel refresh failed");
+            if !still_current() {
+                RefreshAttemptOutcome::Superseded
+            } else {
+                let observed_scope = endpoint.confirmed_scope();
+                let panel_absent = observed_scope.is_none();
+                RefreshAttemptOutcome::Failed {
+                    target: rate,
+                    observed_scope,
+                    panel_absent,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_active_refresh_worker() {
+    if let Err(err) = std::thread::Builder::new()
+        .name("aurora-panel-refresh".to_owned())
+        .spawn(|| {
+            drain_active_refresh_queue_with_outcomes(
+                &ACTIVE_REFRESH_QUEUE,
+                reconcile_active_refresh_request,
+            )
+        })
+    {
+        ACTIVE_REFRESH_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).spawn_failed();
+        tracing::warn!(%err, "could not start panel refresh worker");
     }
 }
 
@@ -2113,12 +2371,47 @@ pub(crate) fn reconcile_active_game_refresh_background(active_app: Option<u32>) 
         // even when this observation is the same active game.
         queue.reserve_worker()
     };
-    if spawn && let Err(err) = std::thread::Builder::new()
-        .name("aurora-panel-refresh".to_owned())
-        .spawn(|| drain_active_refresh_queue(&ACTIVE_REFRESH_QUEUE, reconcile_active_refresh_request))
+    if spawn {
+        spawn_active_refresh_worker();
+    }
+}
+
+/// Observe read-only Sway `GET_OUTPUTS` telemetry to bind a previously failed
+/// active-game or idle refresh target to at most one bounded reconcile on a
+/// verifiable `DSI-1` return epoch. Never writes external outputs, DPMS, or
+/// saved preferences, and never loops on the same ticket.
+#[cfg(target_os = "linux")]
+pub(crate) fn observe_panel_outputs_background(outputs: Option<&Value>) {
+    if client::store::preview_root().is_some()
+        || std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1")
     {
-        ACTIVE_REFRESH_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).spawn_failed();
-        tracing::warn!(%err, "could not start panel refresh worker");
+        return;
+    }
+    let observed_scope = outputs.and_then(SwayPanelReadback::verifiable_scope);
+    let spawn = {
+        let Ok(store) = PanelRefreshStore::global().lock() else { return; };
+        let active_app = Some(client::pads::active_game_app_id()).filter(|id| *id != 0);
+        let mut queue = ACTIVE_REFRESH_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = queue.observe_panel_scope(observed_scope);
+        if let Some(ticket) = ticket
+            && store.last_active_app == active_app
+        {
+            let expected = store.effective_rate(active_app);
+            if let Some(request) = queue.queue_resume_for_ticket(active_app, expected, ticket, || {
+                ACTIVE_REFRESH_GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+            }) {
+                tracing::info!(
+                    active_app = ?request.app,
+                    target_hz = expected.as_hz(),
+                    return_ticket = ticket,
+                    "panel refresh undock resume queued"
+                );
+            }
+        }
+        queue.reserve_worker()
+    };
+    if spawn {
+        spawn_active_refresh_worker();
     }
 }
 
@@ -2378,12 +2671,32 @@ mod tests {
 
         let docked = json!([panel(10, "90", &fast), {"id":11,"name":"DP-1","active":true}]);
         assert!(SwayPanelReadback::from_outputs(&docked).is_none());
+        assert!(SwayPanelReadback::verifiable_scope(&docked).is_none());
         let legacy = json!([{"name":"DSI-1","active":true,
             "current_mode":{"width":1080,"height":1920,"refresh":120000}}]);
         let fence = SwayRefreshFence::default();
         let read_only = fence.accept(SwayPanelReadback::from_outputs(&legacy)).unwrap();
         assert!(read_only.refresh_target(OdinRefreshRate::Hz60).is_none());
+        assert!(SwayPanelReadback::verifiable_scope(&legacy).is_none());
         assert!(fence.accept(read(panel(10, "90", &fast))).is_none());
+
+        // Verifiable scope tracks exact transform/geometry/id across undock
+        // return and re-enumeration without minting duplicate tickets for the
+        // same continuous DSI-1 observation.
+        let mut tracker = ActiveRefreshQueue::default();
+        let s10_90 = SwayPanelReadback::verifiable_scope(&json!([panel(10, "90", &fast)])).unwrap();
+        let t1 = tracker.observe_panel_scope(Some(s10_90.clone())).unwrap();
+        assert_eq!(tracker.observe_panel_scope(Some(s10_90.clone())), Some(t1));
+        let s10_normal = SwayPanelReadback::verifiable_scope(&json!([panel(10, "normal", &fast)])).unwrap();
+        let t2 = tracker.observe_panel_scope(Some(s10_normal)).unwrap();
+        assert_ne!(t1, t2);
+        assert_eq!(tracker.observe_panel_scope(None), None);
+        let s11_90 = SwayPanelReadback::verifiable_scope(&json!([panel(11, "90", &fast)])).unwrap();
+        let t3 = tracker.observe_panel_scope(Some(s11_90)).unwrap();
+        assert_ne!(t2, t3);
+        let s11_recheck = SwayPanelReadback::from_outputs(&json!([panel(11, "90", &fast)])).unwrap();
+        assert_eq!(s11_recheck.refresh_target(OdinRefreshRate::Hz60).unwrap().command(),
+            "output DSI-1 mode 720x1280@59.940Hz");
     }
 
     #[test]
@@ -2754,6 +3067,307 @@ mod w21_refresh_tests {
         assert_eq!(q.next(), Some(exit));
         assert_eq!(q.next(), None);
         assert!(!q.running);
+        drop(q);
+
+        // Outcome-preserving drain retains only the latest failed context and
+        // binds it to at most one attempt per verifiable DSI-1 return ticket.
+        let outcome_queue = Mutex::new(ActiveRefreshQueue::default());
+        {
+            let mut oq = outcome_queue.lock().unwrap();
+            oq.submit(a);
+            assert!(oq.reserve_worker());
+        }
+        drain_active_refresh_queue_with_outcomes(&outcome_queue, |req| {
+            if req == a {
+                let mut oq = outcome_queue.lock().unwrap();
+                oq.submit(b);
+                oq.submit(exit);
+                RefreshAttemptOutcome::Superseded
+            } else {
+                RefreshAttemptOutcome::Failed {
+                    target: OdinRefreshRate::Hz120,
+                    observed_scope: None,
+                    panel_absent: true,
+                }
+            }
+        });
+        let mut oq = outcome_queue.lock().unwrap();
+        assert_eq!(
+            oq.pending_resume,
+            Some(PendingPanelResume {
+                app: None,
+                target: OdinRefreshRate::Hz120,
+                generation: exit.generation,
+                attempted_ticket: None,
+            })
+        );
+        // Stale A/B contexts cannot claim exit's pending resume.
+        assert!(oq.queue_resume_for_ticket(Some(24), OdinRefreshRate::Hz60, 1, || 4).is_none());
+        assert!(oq.queue_resume_for_ticket(Some(25), OdinRefreshRate::Hz60, 1, || 4).is_none());
+        let resumed = oq.queue_resume_for_ticket(None, OdinRefreshRate::Hz120, 1, || 4).unwrap();
+        assert_eq!(resumed, ActiveRefreshRequest { app: None, generation: 4 });
+        // Same ticket cannot queue a second time while pending or after consumption.
+        assert!(oq.queue_resume_for_ticket(None, OdinRefreshRate::Hz120, 1, || 5).is_none());
+    }
+
+    #[test]
+    fn w53_panel_refresh_undock_resume_sequences_and_stale_guard() {
+        use serde_json::json;
+        use std::cell::{Cell, RefCell};
+        use OdinRefreshRate::{Hz60, Hz120};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("panel_refresh.json");
+        let mut store = PanelRefreshStore::load_or_init_from_path(path.clone(), || Some(Hz120));
+        store.set_baseline(Hz120).unwrap();
+        store.set_game_override(42, Hz60).unwrap();
+        let saved_before = read_config_from_path(&path).unwrap();
+
+        let mode = |refresh: u32| json!({"width": 1080, "height": 1920, "refresh": refresh});
+        let dsi_outputs = |id: u64, refresh: u32| {
+            json!([{
+                "id": id,
+                "name": "DSI-1",
+                "active": true,
+                "power": true,
+                "non_desktop": false,
+                "transform": "90",
+                "current_mode": mode(refresh),
+                "modes": [mode(60_090), mode(120_088)]
+            }])
+        };
+        let external_only = json!([{
+            "id": 99,
+            "name": "DP-1",
+            "active": true,
+            "power": true,
+            "non_desktop": false,
+            "transform": "normal",
+            "current_mode": {"width": 3840, "height": 2160, "refresh": 59_940},
+            "modes": [{"width": 3840, "height": 2160, "refresh": 59_940}]
+        }]);
+
+        let queue = Mutex::new(ActiveRefreshQueue::default());
+        let gen_seq = Cell::new(0u64);
+        let next_gen = || {
+            let g = gen_seq.get() + 1;
+            gen_seq.set(g);
+            g
+        };
+        let live_outputs = RefCell::new(external_only.clone());
+        let active_app = Cell::new(None::<u32>);
+        let reject_apply = Cell::new(false);
+        let lease_held = Cell::new(false);
+        let writes: RefCell<Vec<(Option<u32>, String)>> = RefCell::new(Vec::new());
+
+        let run_worker = |store_ref: &PanelRefreshStore| {
+            let should_run = queue.lock().unwrap().reserve_worker();
+            if !should_run { return; }
+            drain_active_refresh_queue_with_outcomes(&queue, |req| {
+                let target = store_ref.effective_rate(req.app);
+                let still_current = || {
+                    req.generation == gen_seq.get()
+                        && active_app.get() == req.app
+                        && store_ref.last_active_app == req.app
+                        && store_ref.effective_rate(req.app) == target
+                };
+                if !still_current() {
+                    return RefreshAttemptOutcome::Superseded;
+                }
+                if lease_held.get() {
+                    return RefreshAttemptOutcome::Failed {
+                        target,
+                        observed_scope: None,
+                        panel_absent: false,
+                    };
+                }
+                let fence = SwayRefreshFence::default();
+                let sample = || fence.accept(SwayPanelReadback::from_outputs(&live_outputs.borrow()));
+                let result = reconcile_refresh_target(
+                    target,
+                    |next_rate| {
+                        let live = sample().ok_or("panel compositor/mode identity changed")?;
+                        let timing = live.refresh_target(next_rate)
+                            .ok_or("exact same-geometry panel timing unavailable")?;
+                        let cmd = timing.command();
+                        assert!(cmd.starts_with("output DSI-1 mode "));
+                        assert!(!cmd.contains("DP-1") && !cmd.contains("dpms") && !cmd.contains("power"));
+                        writes.borrow_mut().push((req.app, cmd));
+                        if reject_apply.get() {
+                            return Err("synthetic compositor rejection");
+                        }
+                        let id = live.scope.as_ref().map_or(10, |s| s.id);
+                        *live_outputs.borrow_mut() = dsi_outputs(id, timing.mhz);
+                        Ok(())
+                    },
+                    || sample()?.transaction_rate(),
+                    still_current,
+                );
+                match result {
+                    Ok(applied) => RefreshAttemptOutcome::Applied(applied),
+                    Err(_) if !still_current() => RefreshAttemptOutcome::Superseded,
+                    Err(_) => {
+                        let observed_scope = if fence.retired.get() {
+                            None
+                        } else {
+                            fence.first.get().and_then(|scope| scope.clone())
+                        };
+                        let panel_absent = observed_scope.is_none();
+                        RefreshAttemptOutcome::Failed { target, observed_scope, panel_absent }
+                    }
+                }
+            });
+        };
+
+        let observe_outputs = |store_ref: &PanelRefreshStore, outputs: &Value| {
+            let scope = SwayPanelReadback::verifiable_scope(outputs);
+            let mut q = queue.lock().unwrap();
+            let ticket = q.observe_panel_scope(scope);
+            if let Some(ticket) = ticket
+                && store_ref.last_active_app == active_app.get()
+            {
+                let expected = store_ref.effective_rate(active_app.get());
+                let _ = q.queue_resume_for_ticket(active_app.get(), expected, ticket, &next_gen);
+            }
+            drop(q);
+            run_worker(store_ref);
+        };
+
+        // Sequence 1: Game A (60 Hz override) starts while external-only (no DSI-1) ->
+        // fails with zero writes -> same A, healthy DSI-1 returns at 120.088 Hz ->
+        // resumes ONCE and switches to 60.090 Hz without touching DP-1/DPMS/disk.
+        active_app.set(Some(42));
+        let expected_a = store.observe_active_game(Some(42)).expect("A transition");
+        assert_eq!(expected_a, Hz60);
+        queue.lock().unwrap().submit(ActiveRefreshRequest { app: Some(42), generation: next_gen() });
+        run_worker(&store);
+        assert!(writes.borrow().is_empty(), "external-only must issue zero writes");
+        assert!(queue.lock().unwrap().pending_resume.is_some());
+        // Repeated same-app frames while still external-only do nothing.
+        assert_eq!(store.observe_active_game(Some(42)), None);
+        observe_outputs(&store, &external_only);
+        assert!(writes.borrow().is_empty());
+
+        // Unplug external: healthy DSI-1 returns at old 120.088 Hz.
+        *live_outputs.borrow_mut() = dsi_outputs(10, 120_088);
+        observe_outputs(&store, &dsi_outputs(10, 120_088));
+        assert_eq!(
+            *writes.borrow(),
+            [(Some(42), "output DSI-1 mode 1080x1920@60.090Hz".to_owned())]
+        );
+        assert_eq!(observed_native_panel_mhz(&live_outputs.borrow()), Some(60_090));
+        assert!(queue.lock().unwrap().pending_resume.is_none());
+
+        // Sequence 3a: Repeated observation of the same DSI-1 ticket issues zero extra writes.
+        for _ in 0..4 {
+            observe_outputs(&store, &dsi_outputs(10, 60_090));
+        }
+        assert_eq!(writes.borrow().len(), 1);
+
+        // Sequence 2: Game A exits while external-only (no DSI-1) -> baseline 120 Hz
+        // fails with zero writes -> idle DSI-1 returns still at old 60.090 Hz ->
+        // resumes ONCE and restores 120.088 Hz baseline.
+        *live_outputs.borrow_mut() = external_only.clone();
+        observe_outputs(&store, &external_only);
+        active_app.set(None);
+        let expected_idle = store.observe_active_game(None).expect("exit transition");
+        assert_eq!(expected_idle, Hz120);
+        queue.lock().unwrap().submit(ActiveRefreshRequest { app: None, generation: next_gen() });
+        run_worker(&store);
+        assert_eq!(writes.borrow().len(), 1);
+
+        // Resolution lease held during first return blocks write, then cleared on next return.
+        *live_outputs.borrow_mut() = dsi_outputs(11, 60_090);
+        lease_held.set(true);
+        observe_outputs(&store, &dsi_outputs(11, 60_090));
+        assert_eq!(writes.borrow().len(), 1, "resolution lease must block panel write");
+        lease_held.set(false);
+        // Same ticket 11 was already attempted during lease hold; observing same ticket does not loop.
+        observe_outputs(&store, &dsi_outputs(11, 60_090));
+        assert_eq!(writes.borrow().len(), 1);
+        // A genuine new verifiable DSI-1 return epoch (id 12) resumes once and restores 120.088 Hz.
+        *live_outputs.borrow_mut() = dsi_outputs(12, 60_090);
+        observe_outputs(&store, &dsi_outputs(12, 60_090));
+        assert_eq!(
+            *writes.borrow(),
+            [
+                (Some(42), "output DSI-1 mode 1080x1920@60.090Hz".to_owned()),
+                (None, "output DSI-1 mode 1080x1920@120.088Hz".to_owned()),
+            ]
+        );
+        assert_eq!(observed_native_panel_mhz(&live_outputs.borrow()), Some(120_088));
+
+        // Sequence 3b: Apply failure while DSI-1 is present binds attempted_ticket
+        // to that scope so repeated polls of the same ticket NEVER retry-loop.
+        *live_outputs.borrow_mut() = external_only.clone();
+        observe_outputs(&store, &external_only);
+        active_app.set(Some(42));
+        assert_eq!(store.observe_active_game(Some(42)), Some(Hz60));
+        queue.lock().unwrap().submit(ActiveRefreshRequest { app: Some(42), generation: next_gen() });
+        run_worker(&store);
+        assert_eq!(writes.borrow().len(), 2);
+
+        reject_apply.set(true);
+        *live_outputs.borrow_mut() = dsi_outputs(13, 120_088);
+        observe_outputs(&store, &dsi_outputs(13, 120_088));
+        assert_eq!(writes.borrow().len(), 3, "exactly one attempt on return ticket");
+        for _ in 0..5 {
+            observe_outputs(&store, &dsi_outputs(13, 120_088));
+        }
+        assert_eq!(writes.borrow().len(), 3, "same ticket must never loop-retry after failure");
+        reject_apply.set(false);
+
+        // Sequence 4: During wait, A -> B (B uses 120 Hz baseline) and stale recovery for A arrives.
+        // A must get ZERO writes; only B's target runs on a fresh DSI-1 return.
+        *live_outputs.borrow_mut() = external_only.clone();
+        observe_outputs(&store, &external_only);
+        writes.borrow_mut().clear();
+        active_app.set(Some(42));
+        let _ = store.observe_active_game(None);
+        let _ = store.observe_active_game(Some(42));
+        queue.lock().unwrap().submit(ActiveRefreshRequest { app: Some(42), generation: next_gen() });
+        run_worker(&store);
+        assert!(writes.borrow().is_empty());
+
+        // Switch A -> B (unconfigured game 99 -> baseline 120 Hz) before DSI-1 returns.
+        active_app.set(Some(99));
+        assert_eq!(store.observe_active_game(Some(99)), Some(Hz120));
+        queue.lock().unwrap().submit(ActiveRefreshRequest { app: Some(99), generation: next_gen() });
+        run_worker(&store);
+        assert!(writes.borrow().is_empty());
+
+        // Stale recovery for A with any ticket is refused; zero writes for A.
+        let stale_ticket = queue
+            .lock()
+            .unwrap()
+            .observe_panel_scope(SwayPanelReadback::verifiable_scope(&dsi_outputs(14, 60_090)))
+            .unwrap();
+        assert!(
+            queue
+                .lock()
+                .unwrap()
+                .queue_resume_for_ticket(Some(42), Hz60, stale_ticket, &next_gen)
+                .is_none(),
+            "stale recovery for A after A->B must be refused"
+        );
+        assert!(writes.borrow().is_empty());
+
+        // Now B's genuine DSI-1 return (at old 60.090 Hz) reconciles B's 120 Hz target ONCE.
+        *live_outputs.borrow_mut() = dsi_outputs(14, 60_090);
+        {
+            let mut q = queue.lock().unwrap();
+            let req = q
+                .queue_resume_for_ticket(Some(99), Hz120, stale_ticket, &next_gen)
+                .expect("B resumes once on fresh return ticket");
+            assert_eq!(req.app, Some(99));
+        }
+        run_worker(&store);
+        assert_eq!(
+            *writes.borrow(),
+            [(Some(99), "output DSI-1 mode 1080x1920@120.088Hz".to_owned())]
+        );
+        assert!(writes.borrow().iter().all(|(app, _)| *app != Some(42)));
+        assert_eq!(read_config_from_path(&path).unwrap(), saved_before, "undock resume never rewrites panel_refresh.json");
     }
 
     #[test]
