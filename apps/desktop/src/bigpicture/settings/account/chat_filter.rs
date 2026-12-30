@@ -541,10 +541,11 @@ pub(in crate::bigpicture::settings) fn rows(bp:&mut BigPicture,f:&mut Frame,ctx:
     prepare_scope(bp,ctx,origin);
     let origin=origin?;
     let review=bp.settings.chat_filter.current.as_mut()?;
-    let observed=status(&mut review.visit,origin,&f.app.state);
-    let readback=if let ChatPolicyStatus::Reported(values)=observed{
-        review.visit.review(&f.app.state).filter(|r|r.values()==values)
-    }else{None};
+    let (observed, readback) = if origin.ready() {
+        review.visit.status_and_review(&f.app.state)
+    } else {
+        (status(&mut review.visit, origin, &f.app.state), None)
+    };
     let mut focus = None;
     if let Some(draft) = review.draft.filter(|d| Some(d.review) != readback) {
         // Expiry/hint retires the proof, not the user's same-visit intent.
