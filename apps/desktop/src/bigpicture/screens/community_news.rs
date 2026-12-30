@@ -123,6 +123,7 @@ struct NewsSession {
     post_position: Option<(SteamId, AppId, u64, u32)>,
     list_visit: Option<(SteamId,AppId,u64)>,
     auto_started: Option<(SteamId, AppId, u64)>,
+    headline_window: Option<(AppId, HeadlineWindow)>,
 }
 
 impl NewsSession {
@@ -213,6 +214,11 @@ impl NewsSession {
         Some(target)
     }
 
+    fn headline_window(&self, app: AppId) -> HeadlineWindow {
+        self.headline_window.filter(|(current, _)| *current == app)
+            .map_or(HeadlineWindow::All, |(_, window)| window)
+    }
+
     fn auto_request(&mut self, owner: SteamId, app: AppId, visit: u64, read: &client::hub::NewsRead) -> bool {
         let key = Some((owner, app, visit));
         if self.auto_started == key {
@@ -238,6 +244,81 @@ impl NewsSession {
             && !self.stale_wait
             && (self.in_flight.is_none() || self.in_flight == Some((owner, app)))
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum HeadlineWindow {
+    #[default]
+    All,
+    Week,
+    Month,
+}
+
+impl HeadlineWindow {
+    fn next(self) -> Self {
+        match self { Self::All => Self::Week, Self::Week => Self::Month, Self::Month => Self::All }
+    }
+
+    fn label(self) -> &'static str {
+        match self { Self::All => t!("All time"), Self::Week => t!("Week"), Self::Month => t!("Month") }
+    }
+
+    fn seconds(self) -> Option<u64> {
+        match self { Self::All => None, Self::Week => Some(7 * 86_400), Self::Month => Some(30 * 86_400) }
+    }
+
+    fn contains(self, now: u64, publication: u64) -> bool {
+        self.seconds().is_none_or(|seconds| valid_publication(publication)
+            && now.checked_sub(publication).is_some_and(|age| age <= seconds))
+    }
+
+    fn next_boundary(self, now: u64, publication: u64) -> Option<u64> {
+        let seconds = self.seconds()?;
+        if now == 0 || !valid_publication(publication) { return None; }
+        if publication > now { return Some(publication - now); }
+        (seconds + 1).checked_sub(now - publication).filter(|delay| *delay != 0)
+    }
+}
+
+fn valid_publication(unix: u64) -> bool {
+    // The source is Steam rtime32. Missing or out-of-domain dates are not
+    // displayed or counted as recent, but remain readable in All time.
+    unix != 0 && u32::try_from(unix).is_ok()
+}
+
+fn publication_date(unix: u64) -> Option<String> {
+    valid_publication(unix).then(|| ui::date(unix))
+}
+
+fn can_retry_article_locale(read: &client::hub::NewsRead) -> bool {
+    read.can_retry() && read.result.as_deref().is_some_and(Result::is_err)
+        && !region_denied(read.result.as_deref())
+}
+
+fn article_retry_id(route: Id, language: &str) -> Id {
+    route.with(("retry-locale", language))
+}
+
+fn article_route(owner: SteamId, app: AppId, gid: u64, login: u64, news_scope: u64,
+    visit: u64, viewport: egui::ViewportId) -> Id {
+    Id::new(("community-article-flow", owner, app, gid, login, news_scope, visit, viewport))
+}
+
+fn reader_action(
+    ctx: &egui::Context, key: Id, scope: Id, id: Id, rect: Rect, visible: bool, hit: &Hit,
+    moving: bool,
+) -> bool {
+    // Use the same two-frame geometry/contact fence as the actual headline
+    // rows. A newly exposed control cannot inherit press/release from its old
+    // rectangle, language, viewport or reader visit.
+    if !visible { return false; }
+    let prior = ctx.data(|d| d.get_temp::<ReaderRowsPaint>(key));
+    let mut painted = ReaderRowsPaint::new(scope, ctx.cumulative_frame_nr());
+    let (down, held, released) = reader_pointer_edges(ctx);
+    let (stable, pointer) = painted.record(prior.as_ref(), id, rect, down, held, released);
+    ctx.data_mut(|d| d.insert_temp(key, painted));
+    hit.activated && stable && !moving
+        && (hit.response.as_ref().is_none_or(|response| !response.clicked()) || pointer)
 }
 
 fn offline_title(link: &client::Link) -> &'static str {
@@ -1423,6 +1504,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         session = NewsSession { owner, login, news_scope, language, online,
             post_anchor: session.post_anchor, post_position: session.post_position,
             post_return: session.post_return, list_visit: session.list_visit,
+            headline_window: session.headline_window,
             ..Default::default() };
     }
     session.observe(owner, online);
@@ -1432,7 +1514,6 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         View::Games(_) | View::Feed {..} => None,
     };
     session.sync_active_app(owner, active_app);
-
     let s = f.s;
     super::paint_steam_viewport_bg(ui, f, top);
     let steam_skin = super::is_steam_skin(ui.ctx());
@@ -1454,6 +1535,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         && bp.menu.is_none()
         && bp.quick_access.is_none()
         && super::super::handoff::focused(ui.ctx());
+    if active && session.headline_window.is_some_and(|(app, _)| Some(app) != active_app) {
+        session.headline_window = None;
+    }
     if let View::Article { app, gid, login: opened_login, news_scope: opened_scope, language: opened_lang, .. } = &view {
         if *opened_login != login || *opened_scope != news_scope {
             // This is not a language-only transition. Retire the old reader.
@@ -1466,17 +1550,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             session.list_visit = None;
             session.post_return = None;
         }
-        // No selectable links in the text reader. Keep the fallback tab
-        // from looking like the target of a controller press.
-        bp.focus.hide_ring();
         let Some(column) = article_column(f.view, f.pad, s) else {
             return 0.0;
         };
         let left = column.left();
         let width = column.width();
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(column));
-        let route = Id::new(("community-article-flow", owner, app, gid, login, news_scope,
-            bp.page_focus_epoch, ui.ctx().viewport_id()));
+        let route = article_route(owner, *app, *gid, login, news_scope,
+            bp.page_focus_epoch, ui.ctx().viewport_id());
         let pause_key = route.with("locale-read-position");
         let changing_language = opened_lang.as_ref() != language;
         let mut read = f.app.state.hub.news_read(owner, *app, language, NEWS_LIST, false);
@@ -1492,7 +1573,6 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         } else {
             session.finish_request(owner, *app);
         }
-        ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
         let region = read.region || region_denied(read.result.as_deref());
         let published = read.result.as_deref().and_then(|answer| answer.as_ref().ok());
         let current = published.and_then(|rows| current_article(rows, *gid));
@@ -1509,8 +1589,45 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             } else {
                 t!("Article unavailable")
             };
-            paint::wrapped(&painter, pos2(left, f.view.top() + 20.0 * s), label,
+            let status = paint::wrapped(&painter, pos2(left, f.view.top() + 20.0 * s), label,
                 w::font(22.0 * s), c_text, width, usize::MAX);
+            if online && changing_language && !region {
+                if active && let Some(delay) = read.retry_wait {
+                    ui.ctx().request_repaint_after(delay.min(std::time::Duration::from_secs(60)));
+                }
+                if can_retry_article_locale(&read) {
+                    let id = article_retry_id(route, language);
+                    let key = Id::new("community-article-retry-paint");
+                    let rect = Rect::from_min_size(pos2(left, status.bottom() + 14.0 * s),
+                        vec2(width, (56.0 * s).max(44.0)));
+                    let shown = active && news_row_fully_visible(rect,
+                        painter.clip_rect().intersect(ui.ctx().content_rect()));
+                    if shown {
+                        let fresh = ui.ctx().data(|d| d.get_temp::<ReaderRowsPaint>(key))
+                            .is_none_or(|old| old.scope != id
+                                || old.frame.checked_add(1) != Some(ui.ctx().cumulative_frame_nr()));
+                        bp.preferred = Some(id);
+                        if fresh && bp.focus.last_dir.is_none() {
+                            reveal_news_anchor(bp, id);
+                        }
+                    }
+                    let hit = compact_row(bp, ui, f, id, rect, icons::REFRESH, t!("Retry"), "");
+                    let moving = bp.focus.moved || bp.focus.last_dir.is_some();
+                    if reader_action(ui.ctx(), key, id, id, rect, shown, &hit, moving) {
+                        session.start_request(owner, *app);
+                        if request(f, owner, *app, true) {
+                            ui.ctx().request_repaint();
+                        } else {
+                            session.finish_request(owner, *app);
+                        }
+                    }
+                } else {
+                    bp.focus.hide_ring();
+                }
+            } else {
+                bp.focus.hide_ring();
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
             // Status is pinned to the viewport; its short height must not
             // clamp a genuine position. Do not apply new gestures to hidden text.
             let scroll = bp.scroller("page");
@@ -1521,6 +1638,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             }
             return f.view.height() + scroll.pos.max(scroll.target).max(0.0);
         }
+        // The body contains no selectable links, including after recovery.
+        bp.focus.hide_ring();
+        ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
         let article = localized.as_ref().unwrap_or(&view);
         if active {
             if let Some(held) = ui.ctx().data_mut(|d| {
@@ -1549,7 +1669,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         let title_g=reader_galley(&painter,title,w::font_bold(32.0*s),c_text,width);
         flow.text(scope.with("title"),y-top,title_g.clone());
         painter.galley(pos2(left,y),title_g.clone(),c_text);
-        y+=title_g.size().y+24.0*s;
+        y += title_g.size().y;
+        if let Some(date) = publication_date(*time) {
+            y += 6.0 * s;
+            let g = reader_galley(&painter, &date, w::font(18.0 * s), c_dim, width);
+            flow.parallel_text(scope.with(("publication-date", date.as_str())),
+                scope.with("publication-date"), y - top, g.clone());
+            painter.galley(pos2(left, y), g.clone(), c_dim);
+            y += g.size().y;
+        }
+        y += 24.0 * s;
         if !online {
             let g=reader_galley(&painter,t!("Offline. Showing cached news only."),w::font(19.0*s),c_dim,width);
             flow.text(scope.with("offline"),y-top,g.clone());
@@ -1618,7 +1747,6 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             y = r.bottom() + 14.0 * s;
         }
     }
-    let first = y;
     // Navigation has already arrived at the list. A declined request must
     // leave this visit on its real failure/retry UI, not strand it in Games.
     let headline_read = if let View::Headlines(app) = &view {
@@ -1643,7 +1771,33 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     }
 
     let visit=bp.page_focus_epoch;
-    let row_scope=Id::new(("community-news-rows",owner,login,news_scope,language,visit,ui.ctx().viewport_id()));
+    let headline_window = active_app.map_or(HeadlineWindow::All, |app| session.headline_window(app));
+    let row_scope=Id::new(("community-news-rows",owner,login,news_scope,language,visit,ui.ctx().viewport_id(),headline_window));
+    let mut window_id = None;
+    let mut window_changed = false;
+    if let View::Headlines(app) = &view
+        && headline_read.as_ref().is_some_and(|read| !read.region
+            && read.result.as_deref().is_some_and(Result::is_ok))
+    {
+        let id = Id::new(("community-headline-window", owner, *app, login, news_scope, visit, ui.ctx().viewport_id()));
+        window_id = Some(id);
+        let rect = Rect::from_min_size(pos2(left,y), vec2(width,(56.0*s).max(44.0)));
+        let shown = active && news_row_fully_visible(rect,ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect()));
+        let hit = compact_row(bp,ui,f,id,rect,icons::REFRESH,t!("Change filter"),headline_window.label());
+        let moving = bp.focus.moved || bp.focus.last_dir.is_some();
+        // The control's geometry survives changes to the list. Its witness
+        // still changes with language or the actual rendered option.
+        let scope = id.with((language,headline_window));
+        if reader_action(ui.ctx(),Id::new("community-headline-window-paint"),scope,id,rect,shown,&hit,moving) {
+            session.headline_window = Some((*app,headline_window.next()));
+            session.post_return = None;
+            session.post_position = None;
+            window_changed = true;
+            ui.ctx().request_repaint();
+        }
+        y = rect.bottom() + (10.0*s).max(6.0);
+    }
+    let first = y;
     let rows_key=Id::new("community-news-rows-paint");
     let prior=ui.ctx().data(|d|d.get_temp::<ReaderRowsPaint>(rows_key));
     let mut painted=ReaderRowsPaint::new(row_scope,ui.ctx().cumulative_frame_nr());
@@ -1657,6 +1811,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         session.post_position=None;
         session.list_visit=None;
     }
+    let mut return_filtered_height = None;
     let mut next: Option<(View, Option<AppId>, Option<u64>)> = None;
     let mut fetch = None;
     let mut go_back_for: Option<AppId> = None;
@@ -1799,8 +1954,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 .map(|(_,_,_,gid,_)|gid).or_else(||session.post_anchor
                     .filter(|(o,a,gid,_)|(*o,*a)==(owner,app)&&bp.focus.current==Some(post_row_id(owner,app,*gid)))
                     .map(|(_,_,gid,_)|gid));
-            let posts = headline_rows_preferring(&read,preferred);
+            let mut posts = headline_rows_preferring(&read,preferred);
+            let has_source = !posts.is_empty();
+            if headline_window != HeadlineWindow::All {
+                let clock = super::now_unix();
+                if active && let Some(delay) = posts.iter()
+                    .filter_map(|(_, post)| headline_window.next_boundary(clock, post.time)).min()
+                {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(delay));
+                }
+                posts.retain(|(_, post)| headline_window.contains(clock, post.time));
+            }
             let has_valid = !posts.is_empty();
+            let filtered_empty = has_source && !has_valid;
             if !has_valid && wait.is_some() {
                 let loading_id = Id::unique(("pending-news", owner, app));
                 bp.preferred = Some(loading_id);
@@ -1827,7 +1993,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                     for (gid, post) in posts {
                         let title_preview = sanitize_title(&article_title(&post.title));
                         let title = if title_preview.is_empty() { t!("News") } else { &title_preview };
-                        let date = if post.time == 0 { String::new() } else { ui::date(post.time) };
+                        let date = publication_date(post.time).unwrap_or_default();
                         let row_id=post_row_id(owner,app,gid);
                         let gap=if returning==Some(row_id){return_gap}else{None};
                         let (focused, activated, viewport_gap) =
@@ -1835,7 +2001,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                         if focused {
                             focused_post = Some((app, gid, adjacent_gid(&gids, gid)));
                         }
-                        if activated && !(online && f.y) {
+                        if activated && !window_changed && !(online && f.y) {
                             focused_post = Some((app, gid, adjacent_gid(&gids, gid)));
                             session.remember_post_position(owner,app,gid,viewport_gap);
                             next = Some((View::article(app, gid, post, login, news_scope, language), Some(app), Some(gid)));
@@ -1843,7 +2009,27 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                         }
                     }
                 }
-                if let Some((label, body_text, can_retry)) =
+                if filtered_empty {
+                    // A valid feed with no rows in this window is not a
+                    // failed/empty fetch. The existing filter stays actionable.
+                    let label = paint::wrapped(ui.painter(), pos2(left, first), t!("No results"),
+                        w::font(22.0 * s), c_text, width, 2);
+                    if let Some(id) = window_id {
+                        bp.preferred = Some(id);
+                        if active && !abandon && session.post_anchor.is_some_and(|(o,a,gid,_)|
+                            (o,a)==(owner,app) && bp.focus.current==Some(post_row_id(owner,app,gid)))
+                        {
+                            reveal_news_anchor(bp,id);
+                        }
+                    }
+                    if active {
+                        session.post_return = None;
+                        session.post_position = None;
+                    }
+                    // The short state still keeps the control in reach when
+                    // a previously long window collapses to an empty one.
+                    return_filtered_height = Some(label.bottom() - top + 24.0 * s);
+                } else if let Some((label, body_text, can_retry)) =
                     headline_empty_state(online, &f.app.state.link, cached, has_valid)
                 {
                     let can_retry = can_retry && read.can_retry();
@@ -1865,7 +2051,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                     }
                 }
             }
-            if online && active && f.y && !bp.focus.moved
+            if online && active && f.y && !bp.focus.moved && !window_changed
                 && read.can_retry() && !region_denied(cached)
             {
                 fetch = Some(app);
@@ -1913,12 +2099,124 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         }
         bp.open(Page::CommunityNews(owner, view), f.now);
     }
-    (y - top).max(height)
+    return_filtered_height.unwrap_or(y - top).max(height)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m29e_article_locale_retry_needs_fresh_control_and_exact_scoped_failure() {
+        use client::hub::{Cache, NewsFailure, Request, Response};
+
+        let (owner, app, gid, login, visit) = (7, 42, 80, 4, 2);
+        let mut cache = Cache::default();
+        let scope = cache.news_scope();
+        let read = |cache: &Cache| cache.news_read(owner, app, "french", NEWS_LIST, false);
+        let Request::ScopedNews(first) =
+            cache.request_news(owner, app, "french", NEWS_LIST, false).unwrap() else { panic!() };
+        assert!(!can_retry_article_locale(&read(&cache)));
+        cache.apply(&Response::ScopedNews { ticket: first.clone(), result: Err(NewsFailure {
+            message: "transient".into(), region: false, retry_after: None,
+        }) });
+        assert!(can_retry_article_locale(&read(&cache)));
+        assert!(!can_retry_article_locale(&cache.news_read(owner, app, "english", NEWS_LIST, false)));
+        assert!(!can_retry_article_locale(&cache.news_read(owner + 1, app, "french", NEWS_LIST, false)));
+        let mut denied = read(&cache);
+        denied.retry_wait = Some(std::time::Duration::from_secs(1));
+        assert!(!can_retry_article_locale(&denied));
+        denied.retry_wait = None;
+        denied.result = Some(Arc::new(Err("HTTP 451".into())));
+        assert!(!can_retry_article_locale(&denied));
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(340.0, 240.0));
+        let rect = Rect::from_min_size(pos2(18.0, 68.0), vec2(300.0, 52.0));
+        let mut bp = BigPicture::default();
+        let route = article_route(owner, app, gid, login, scope, visit, egui::ViewportId::ROOT);
+        let retry_id = article_retry_id(route, "french");
+        let paint_key = Id::new("community-article-retry-paint");
+        let mut attempts = 0;
+        let mut ticket = None;
+        for (n, lang, clipped) in [(0, "french", false), (1, "english", false), (2, "french", true),
+            (3, "french", false), (4, "french", false), (5, "french", false)]
+        {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let id = article_retry_id(route, lang);
+                bp.focus.current = Some(id);
+                bp.focus.begin(ui, None, true);
+                let clip = if clipped { Rect::from_min_max(screen.min, pos2(340.0, 100.0)) } else { screen };
+                let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+                let present = id == retry_id && can_retry_article_locale(&read(&cache))
+                    && news_row_fully_visible(rect, clip);
+                let accepted = reader_action(&ctx, paint_key, id, id, rect, present, &hit, bp.focus.moved);
+                assert_eq!(accepted, n == 4);
+                if accepted {
+                    attempts += 1;
+                    ticket = cache.request_news(owner, app, lang, NEWS_LIST, true);
+                }
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(attempts, 1);
+        let Some(Request::ScopedNews(retry)) = ticket else { panic!("expected same-scope retry") };
+        assert_eq!((retry.owner, retry.app, retry.language.as_str(), retry.scope),
+            (owner, app, "french", scope));
+        assert_ne!(retry.attempt, first.attempt);
+        assert!(!can_retry_article_locale(&read(&cache)));
+        let post = News { id: gid.to_string(), time: 1_767_225_600, ..Default::default() };
+        cache.apply(&Response::ScopedNews { ticket: first, result: Ok(vec![post.clone()]) });
+        assert!(read(&cache).wait.is_some());
+        cache.apply(&Response::ScopedNews { ticket: retry, result: Ok(vec![post]) });
+        assert!(!can_retry_article_locale(&read(&cache)));
+        cache.retire_news();
+        assert!(!can_retry_article_locale(&read(&cache)));
+    }
+
+    #[test]
+    fn m29e_publication_uses_the_frozen_timestamp_and_localized_ui_date() {
+        let publication = 1_767_225_600;
+        let news = News { id: "80".into(), title: "Post".into(), time: publication,
+            ..Default::default() };
+        let View::Article { time, .. } = View::article(42, 80, &news, 4, 2, "french")
+            else { panic!("expected frozen article") };
+        assert_eq!(publication_date(time), Some(ui::date(publication)));
+        assert_eq!(publication_date(0), None);
+        assert_eq!(publication_date(u64::from(u32::MAX) + 1), None);
+    }
+
+    #[test]
+    fn m29e_news_time_windows_preserve_exact_visible_opener_and_filtered_empty() {
+        let now = 1_767_225_600;
+        let day = 86_400;
+        let (owner, app, visit) = (7, 42, 2);
+        let create = |gid: u64, time| News { id: gid.to_string(), title: gid.to_string(),
+            time, ..Default::default() };
+        let rows = vec![create(10, now - 31*day), create(20, now - 7*day),
+            create(30, now + 1), create(40, 0), create(50, now - 30*day)];
+        let ids = |window: HeadlineWindow, clock| items(&rows)
+            .filter(|(_, row)| window.contains(clock, row.time)).map(|(gid, _)| gid).collect::<Vec<_>>();
+        assert_eq!(ids(HeadlineWindow::All, now), vec![10,20,30,40,50]);
+        assert_eq!(ids(HeadlineWindow::Week, now), vec![20]);
+        assert_eq!(ids(HeadlineWindow::Month, now), vec![20,50]);
+        assert_eq!(ids(HeadlineWindow::Week, now+1), vec![30]);
+        assert!(ids(HeadlineWindow::Week,0).is_empty());
+        assert_eq!(HeadlineWindow::Week.next_boundary(now, now - 7*day),Some(1));
+        assert_eq!(HeadlineWindow::Week.next_boundary(now+1, now - 7*day),None);
+        assert_eq!(HeadlineWindow::Week.next_boundary(now, now+4),Some(4));
+
+        let mut session = NewsSession { post_anchor: Some((owner,app,20,Some(50))),
+            headline_window: Some((app,HeadlineWindow::Week)), ..Default::default() };
+        let opener = post_row_id(owner,app,20);
+        session.remember_post_position(owner, app, 20, 82.0);
+        session.retain_post_return(owner,app,visit,Some(opener),false,true);
+        assert_eq!(session.resolve_return(owner,app,visit,&ids(HeadlineWindow::Week,0),true),None);
+        assert_eq!(session.resolve_return(owner,app,visit,&ids(HeadlineWindow::Week,now),false),Some(opener));
+        assert_eq!(session.take_return_position(owner,app,opener),Some(82.0));
+        assert_eq!(session.headline_window(app),HeadlineWindow::Week);
+        assert_eq!(session.headline_window(app+1),HeadlineWindow::All);
+    }
 
     #[test]
     fn community_news_back_restores_each_level_without_replacing_article() {
