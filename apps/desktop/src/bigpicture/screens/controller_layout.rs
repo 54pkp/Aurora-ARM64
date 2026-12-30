@@ -4087,7 +4087,7 @@ impl OverviewCatalogOrigin {
 
 /// A focus/scroll return only; never authorizes a layout save.
 struct CatalogOpener {
-    choice: BindingChoice,
+    item: Item,
     visit: Visit,
     login: (u64, u64),
     tab: usize,
@@ -5051,6 +5051,7 @@ impl Picker {
     }
 
     fn retire_device_inputs(&mut self) {
+        self.retire_catalog_device_preview();
         self.displayed = None;
         self.displayed_request = None;
         self.catalog_search.finish(false);
@@ -7738,7 +7739,11 @@ fn draw_steam_choose_config(
         opener.current(scope, catalog_login(f)) && picker.return_template == Some(opener.template));
     let personal_restored = picker.return_personal_catalog.take().filter(|opener|
         opener.current(scope, catalog_login(f), picker.catalog_search.revision));
-    let restore_scroll = restored.as_ref().map(|opener| (opener.tab, opener.scroll))
+    let (restored_row, catalog_scroll) = restored.as_ref()
+        .map_or((None, 0.0), |opener| opener.return_position(&picker.selection.items));
+    // A removed, ambiguous or replaced record returns to the tab header,
+    // not to the scroll position and focus of a different row.
+    let restore_scroll = restored.as_ref().map(|opener| (opener.tab, catalog_scroll))
         .or_else(|| template_restored.as_ref().map(|opener| (0, opener.scroll)))
         .or_else(|| personal_restored.as_ref().map(|opener| (opener.tab, opener.scroll)));
     let top = if let Some((tab, position)) = restore_scroll {
@@ -8017,7 +8022,7 @@ fn draw_steam_choose_config(
             let rect = cfg_paint::choose_config_card_rect(ui.painter(),&probe,y,&label,&value,None);
             let cid = Id::unique(("bp-steam-choose-cat", scope.owner, id, picker.epoch, revision,
                 active_tab, community_browse::choice_key(&item.choice)));
-            if (restored.as_ref().is_some_and(|opener| opener.choice == item.choice)
+            if (restored_row == Some(idx)
                 || personal_restored.as_ref().is_some_and(|opener|
                     opener.target == PersonalReturnTarget::Catalog(item.choice.clone())))
                 && picker.selection.items.iter().filter(|row| row.choice == item.choice).count() == 1
@@ -8177,7 +8182,7 @@ fn draw_steam_choose_config(
         picker.return_from_undo = false;
         if exact_catalog_index(&picker.selection.items, &selected).is_some_and(|index| picker.selection.select(index)) {
             picker.catalog_opener = picker.selection.preview.as_ref().map(|item| CatalogOpener {
-                choice: item.choice.clone(),
+                item: item.clone(),
                 visit: scope,
                 login: catalog_login(f),
                 tab: active_tab,
@@ -11304,7 +11309,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             if let Some(record) = result {
                                 if let Some(opener) = picker.catalog_opener.take() {
                                     picker.personal_catalog_opener = Some(PersonalCatalogOpener {
-                                        target: PersonalReturnTarget::Catalog(opener.choice), visit: opener.visit,
+                                        target: PersonalReturnTarget::Catalog(opener.item.choice), visit: opener.visit,
                                         login: opener.login, tab: opener.tab, search_revision: picker.catalog_search.revision,
                                         scroll: opener.scroll,
                                     });
@@ -14641,12 +14646,12 @@ mod tests {
         replaced.5 = Some(4);
         assert!(!review.matches(visit, login, &first.choice, Some(&replaced)));
         assert!(!review.matches(Visit { opened: 10, ..visit }, login, &first.choice, Some(&review.device)));
-        let mut picker = Picker { view: View::CachedCommunity, catalog_opener: Some(CatalogOpener { choice:first.choice.clone(), visit, login, tab:3, scroll:240.0 }),
+        let mut picker = Picker { view: View::CachedCommunity, catalog_opener: Some(CatalogOpener { item:first.clone(), visit, login, tab:3, scroll:240.0 }),
             community_review: Some(review), ..Default::default() };
         assert!(picker.back() && picker.catalog_refresh_pending);
         assert!(picker.community_review.is_none());
         let opener = picker.return_catalog.take().unwrap();
-        assert_eq!(opener.choice, first.choice);
+        assert_eq!(opener.item.choice, first.choice);
         assert!(opener.current(visit, login));
         assert_eq!((opener.tab, opener.scroll), (3, 240.0));
     }
@@ -15043,7 +15048,8 @@ mod tests {
     }
 
     fn test_catalog_opener(choice: BindingChoice) -> CatalogOpener {
-        CatalogOpener { choice, visit: Visit { owner: 7, game: 42, opened: 3 },
+        CatalogOpener { item: Item { choice, title: "Same title".into(), kind: "fixture".into() },
+            visit: Visit { owner: 7, game: 42, opened: 3 },
             login: (8, 9), tab: 1, scroll: 240.0 }
     }
 
@@ -15075,7 +15081,7 @@ mod tests {
         assert!(p.selection.preview.is_none() && p.selection.undo.is_none());
         assert!(p.back() && p.view == View::Templates);
         let opener = p.return_catalog.take().unwrap();
-        assert_eq!(opener.choice, chosen);
+        assert_eq!(opener.item.choice, chosen);
         assert_eq!((opener.tab, opener.scroll), (1, 240.0));
         assert_eq!(p.catalog_search.query, "same");
         assert!(opener.current(visit, (8, 9)));
@@ -15132,7 +15138,7 @@ mod tests {
         assert!(!p.cached_preview_matches(Some(&changed)));
         assert!(p.back() && p.view == View::Templates && p.catalog_refresh_pending);
         assert!(p.document.is_none() && p.preview_origin.is_none());
-        assert_eq!(p.return_catalog.map(|opener| opener.choice), Some(choice));
+        assert_eq!(p.return_catalog.map(|opener| opener.item.choice), Some(choice));
     }
 
     #[test]
@@ -15208,7 +15214,7 @@ mod tests {
         assert!(p.cached_community_preview(visit, login).is_none() && p.selection.preview.is_none());
         assert!(p.back() && p.view == View::Templates && p.catalog_refresh_pending);
         let opener = p.return_catalog.as_ref().unwrap();
-        assert_eq!((&opener.choice, opener.tab, opener.scroll), (&choice, 3, 240.0));
+        assert_eq!((&opener.item.choice, opener.tab, opener.scroll), (&choice, 3, 240.0));
         assert!(opener.current(visit, login) && !opener.current(Visit { game: 43, ..visit }, login));
     }
 
@@ -15247,7 +15253,7 @@ mod tests {
         p.pending = Some(rx);
         assert!(p.back() && p.view == View::Templates);
         assert_eq!(p.choose_tab, 3);
-        assert_eq!(p.return_catalog.map(|opener| opener.choice), Some(BindingChoice::Community(41)));
+        assert_eq!(p.return_catalog.map(|opener| opener.item.choice), Some(BindingChoice::Community(41)));
         assert!(tx.send(Reply::Checked(true)).is_err());
     }
 
