@@ -986,11 +986,20 @@ pub struct ActionLayerEngine {
     action_sets: BTreeMap<ActionSetId, ActionSet>,
     active_set: Option<ActionSetId>,
     layer_stack: ActionLayerStack,
-    runtimes: BTreeMap<InputId, (BindingOwner, ActionBinding, ActivatorRuntime)>,
+    runtimes: BTreeMap<InputId, RoutedActivator>,
     last_active_actions: BTreeSet<ActionId>,
     last_physical_inputs: BTreeSet<InputId>,
     blocked_until_up: BTreeSet<InputId>,
     seed_reconnect_barrier: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RoutedActivator {
+    owner: BindingOwner,
+    binding: ActionBinding,
+    machine: ActivatorRuntime,
+    wait_for_neutral: bool,
+    active: bool,
 }
 
 impl ActionLayerEngine {
@@ -1158,7 +1167,7 @@ impl ActionLayerEngine {
         } else {
             self.blocked_until_up.retain(|input| pressed_inputs.contains(input));
         }
-        self.last_physical_inputs.clone_from(pressed_inputs);
+        let physical_inputs = pressed_inputs;
         let admitted;
         let pressed_inputs = if self.blocked_until_up.is_empty() {
             pressed_inputs
@@ -1190,16 +1199,24 @@ impl ActionLayerEngine {
                     let needs_reset = self
                         .runtimes
                         .get(&input)
-                        .is_none_or(|(prev_owner, prev_binding, _)| prev_owner != &owner || prev_binding != &binding);
+                        .is_none_or(|r| r.owner != owner || r.binding != binding);
+                    let down = pressed_inputs.contains(&input);
                     if needs_reset {
-                        let runtime = ActivatorRuntime::new(binding.activator);
-                        self.runtimes.insert(input.clone(), (owner, binding.clone(), runtime));
+                        // Continuous mappings follow a held control, but a release/double tap
+                        // must start with a down edge owned by THIS binding. A release in the
+                        // next frame must not arm the base just exposed by lifting a modifier.
+                        let edge_only = matches!(binding.activator,
+                            ActivatorKind::ReleasePress | ActivatorKind::DoublePress { .. });
+                        self.runtimes.insert(input.clone(), RoutedActivator {
+                            owner, machine: ActivatorRuntime::new(binding.activator),
+                            wait_for_neutral: edge_only && down && self.last_physical_inputs.contains(&input),
+                            binding, active: false,
+                        });
                     }
-                    let is_down = pressed_inputs.contains(&input);
-                    if let Some((_, _, runtime)) = self.runtimes.get_mut(&input)
-                        && runtime.tick(is_down, now_ms)
-                    {
-                        active_actions.insert(binding.action);
+                    if let Some(r) = self.runtimes.get_mut(&input) {
+                        r.wait_for_neutral &= down;
+                        r.active = !r.wait_for_neutral && r.machine.tick(down, now_ms);
+                        if r.active { active_actions.insert(r.binding.action.clone()); }
                     }
                 }
                 None => {
@@ -1208,15 +1225,18 @@ impl ActionLayerEngine {
             }
         }
 
+        self.last_physical_inputs.clone_from(physical_inputs);
         self.last_active_actions = active_actions.clone();
         active_actions
     }
 
     fn retire_removed_layer_runtimes(&mut self) {
         let stack = &self.layer_stack;
-        self.runtimes.retain(|_, (owner, _, _)| {
-            owner.layer.as_deref().is_none_or(|layer| stack.contains(layer))
-        });
+        self.runtimes.retain(|_, r| r.owner.layer.as_deref().is_none_or(|layer| stack.contains(layer)));
+        // Report withdrawal immediately, even between ticks. Another held input
+        // can legitimately still own the same logical action.
+        self.last_active_actions = self.runtimes.values().filter(|r| r.active)
+            .map(|r| r.binding.action.clone()).collect();
     }
 
     fn retire_current_inputs(&mut self) {
@@ -1818,6 +1838,27 @@ mod tests {
         assert_eq!(bank.tick(42, 0, programs, down, lb, 1510).mask(), a | x);
         assert_eq!(bank.tick(42, 0, programs, [true, false, false, false], lb, 1511).mask(), a);
         assert_eq!(bank.tick(42, 0, programs, up, lb, 1512).mask(), 0);
+    }
+
+    #[test]
+    fn release_of_hold_layer_never_arms_exposed_edge_only_binding() {
+        let mut engine = ActionLayerEngine::new();
+        engine.register_action_set(ActionSet::new("Play")
+            .with_binding("a", ActionBinding::new("BaseRelease", ActivatorKind::ReleasePress))
+            .with_binding("b", ActionBinding::new("Double", ActivatorKind::DoublePress { window_ms: 80 }))
+            .with_binding("x", ActionBinding::regular("Shared"))
+            .with_layer(ActionLayer::new("Hold")
+                .with_binding("a", ActionBinding::regular("Temporary"))
+                .with_binding("b", ActionBinding::regular("Shared"))));
+        assert!(engine.push_layer("Hold"));
+        assert_eq!(engine.tick(&inputs(&["a","b","x"]), 1), actions(&["Temporary","Shared"]));
+        assert!(engine.remove_layer("Hold"));
+        assert_eq!(engine.active_actions(), &actions(&["Shared"])); // x still owns it
+        assert_eq!(engine.tick(&inputs(&["a","b","x"]), 2), actions(&["Shared"]));
+        assert!(engine.tick(&inputs(&[]), 3).is_empty()); // no unowned BaseRelease
+        assert!(engine.tick(&inputs(&["a","b"]), 4).is_empty()); // first real tap
+        assert_eq!(engine.tick(&inputs(&[]), 5), actions(&["BaseRelease"]));
+        assert_eq!(engine.tick(&inputs(&["b"]), 6), actions(&["Double"]));
     }
 
     #[test]

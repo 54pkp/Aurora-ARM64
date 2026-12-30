@@ -32,6 +32,9 @@ const SINGLE_PACKET_PREBUFFER: usize = PREBUFFER * FRAME;
 // most one maximum-duration Opus packet. Reserve once on playable ingress.
 const DECODE_CAPACITY: usize = FRAME - 1 + MAX_DECODED;
 const MAX_QUEUE: usize = 15;
+// Packet count bounds memory, not time: six 60 ms packets can arrive in
+// one delayed batch. Do not let that one member trail the live room.
+const MAX_QUEUE_SAMPLES: usize = MAX_QUEUE * FRAME;
 // The packet count only bounds delay for continuous 20 ms traffic. A lone
 // prebuffer packet could otherwise survive an arbitrarily long speech gap.
 const MAX_PLAYOUT_AGE: Duration = Duration::from_millis(MAX_QUEUE as u64 * 20);
@@ -53,6 +56,8 @@ fn sane_gain(g: f32) -> f32 {
 struct QueuedPacket {
     arrived: Instant,
     payload: Vec<u8>,
+    // Scheduling hint only. The real decoder still decides whether PCM exists.
+    playout_samples: usize,
     long_candidate: bool,
 }
 
@@ -160,12 +165,14 @@ impl Speaker {
         }
         // Cache the bounded duration hint at admitted ingress, never on
         // every output tick. Readiness still requires a successful decode.
-        let long_candidate = packet_sample_count(p).is_some_and(|n| n >= SINGLE_PACKET_PREBUFFER);
+        let playout_samples = packet_sample_count(p).unwrap_or(FRAME);
+        let long_candidate = playout_samples >= SINGLE_PACKET_PREBUFFER;
         self.queue.insert(
             seq,
             QueuedPacket {
                 arrived,
                 payload: p.to_vec(),
+                playout_samples,
                 long_candidate,
             },
         );
@@ -176,7 +183,12 @@ impl Speaker {
             // already discarded stream still has no need for PCM storage.
             self.decoded.reserve_exact(DECODE_CAPACITY - self.decoded.len());
         }
-        if self.queue.len() > MAX_QUEUE {
+        // Sum only on a bounded, potentially over-budget queue. Reorders
+        // and duplicates never consume a second reservation for the same seq.
+        if self.queue.len() > MAX_QUEUE
+            || (self.queue.len() > MAX_QUEUE_SAMPLES / MAX_DECODED
+                && self.queue.values().map(|p| p.playout_samples).sum::<usize>() > MAX_QUEUE_SAMPLES)
+        {
             self.skip_backlog(None);
         }
     }
@@ -201,12 +213,25 @@ impl Speaker {
     // Retire PCM and predictor immediately. Rebuild only on a real pull,
     // never repeatedly during an ingress burst with stalled output.
     fn skip_backlog(&mut self, stale: Option<u64>) {
-        while let Some((&seq, _)) = self.queue.first_key_value() {
-            if self.queue.len() <= KEEP_AFTER_SKIP && stale.is_none_or(|last| seq > last) {
+        // Keep a contiguous newest suffix by sequence, not insertion order.
+        // Aim for four ordinary ticks, but preserve the two-packet prebuffer
+        // for variable lengths (at most 2 * 120 ms). Never retain an expired
+        // prefix just to satisfy that minimum.
+        let mut keep = 0;
+        let mut samples = 0;
+        for (&seq, p) in self.queue.iter().rev().take(KEEP_AFTER_SKIP) {
+            if stale.is_some_and(|last| seq <= last)
+                || (keep >= PREBUFFER && samples + p.playout_samples > KEEP_AFTER_SKIP * FRAME)
+            {
                 break;
             }
-            self.queue.pop_first();
-            self.retire_sequence(seq);
+            samples += p.playout_samples;
+            keep += 1;
+        }
+        while self.queue.len() > keep {
+            if let Some((seq, _)) = self.queue.pop_first() {
+                self.retire_sequence(seq);
+            }
         }
         self.next = None;
         self.last_audible_mix = None;
@@ -278,6 +303,7 @@ impl Speaker {
                     tracing::debug!("voice: {e}");
                 }
                 packet.long_candidate = false;
+                packet.playout_samples = FRAME;
                 self.queue.insert(next, packet);
                 self.next = None;
                 self.clear_decode_state();
@@ -946,6 +972,50 @@ mod tests {
         assert_eq!(out, expected);
         assert_eq!(m.speakers[&7].played_through, Some(11));
         assert!(m.speakers[&7].queue.contains_key(&12));
+    }
+
+    #[test]
+    fn w52_long_packet_burst_catches_up_only_its_member_before_age_timeout() {
+        let [long, ordinary] = fixture_opus_sequence([3 * FRAME, FRAME]);
+        let now = Instant::now();
+        let mut mix = Mixer::new(1.0);
+        let mut fresh = Mixer::new(1.0);
+        for m in [&mut mix, &mut fresh] {
+            m.set_gain(7, 0.75);
+            m.push_or_discard(8, 40, &ordinary, Some(now));
+            m.push_or_discard(8, 41, &ordinary, Some(now));
+        }
+        // Five long packets hit exactly 300 ms. The early out-of-order seq
+        // 14 triggers the cut, but it isn't newer than the retained 15.
+        for seq in [10, 11, 12, 13, 15] {
+            mix.push_or_discard(7, seq, &long, Some(now));
+        }
+        mix.push_or_discard(7, 15, &long, Some(now)); // not a sixth reservation
+        assert_eq!(mix.speakers[&7].queue.len(), 5);
+        assert_eq!(mix.speakers[&7].played_through, None);
+        mix.push_or_discard(7, 14, &long, Some(now));
+        assert_eq!(mix.speakers[&7].played_through, Some(13));
+        assert_eq!(mix.speakers[&7].queue.keys().copied().collect::<Vec<_>>(), [14, 15]);
+        assert!(mix.speakers[&7].decoder.is_none());
+        assert!(mix.speakers[&7].decoded.is_empty());
+        assert_eq!(mix.speakers[&8].queue.len(), 2);
+        for seq in [13, 12] { mix.push_or_discard(7, seq, &long, Some(now)); }
+        for seq in [14, 15] { fresh.push_or_discard(7, seq, &long, Some(now)); }
+        let mut out = [0.0; FRAME];
+        let mut expected = [0.0; FRAME];
+        for tick in 0..6 {
+            let at = now + Duration::from_millis(20 * tick);
+            mix.pull_at(&mut out, at);
+            fresh.pull_at(&mut expected, at);
+            assert_eq!(out, expected);
+            assert!(out.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
+        }
+        assert_eq!(mix.speakers[&7].played_through, Some(15));
+        mix.retain(&[8]);
+        fresh.retain(&[8]);
+        mix.pull_at(&mut out, now + Duration::from_millis(120));
+        fresh.pull_at(&mut expected, now + Duration::from_millis(120));
+        assert_eq!(out, expected);
     }
 
     #[test]

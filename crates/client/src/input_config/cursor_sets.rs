@@ -155,7 +155,7 @@ type CursorScope=(u64,u64,AppId,u64);
 type CursorReader=std::sync::Arc<dyn Fn()->Option<(bool,Duration)>+Send+Sync>;
 #[derive(Clone,PartialEq,Eq)]
 struct RouteKey {
-    owner:u64, login:u64, app:AppId, instance:u64, pid:u32, rev:u64, digest:String,
+    owner:u64, login:u64, app:AppId, activation:u64, instance:u64, pid:u32, rev:u64, digest:String,
     endpoint:NativeEndpoint, slot:u8, connection:u32,
 }
 struct CursorDemand { route:RouteKey, launch:Weak<StagedActionLaunch>, seen:Instant, options:CursorActionSets }
@@ -167,7 +167,23 @@ struct LocalCursor { next:u64, demand:Option<CursorDemand>, sample:Option<Sample
 fn cursor_runtime()->&'static Mutex<LocalCursor>{
     static BOOK:OnceLock<Mutex<LocalCursor>>=OnceLock::new(); BOOK.get_or_init(Default::default)
 }
+// A still-running background game can keep submitting valid IPC requests.
+// Its launch is not permission to displace the current foreground cursor route.
+fn cursor_activation(app:AppId)->Option<u64>{
+    let epoch=ACTIVE_ACTIVATION.load(Acquire);
+    (app!=0 && active_game_app_id()==app && ACTIVE_ACTIVATION.load(Acquire)==epoch).then_some(epoch)
+}
 impl LocalCursor{
+    fn publish(&mut self, sample:Sample, active:Option<u64>){
+        let Some(d)=self.demand.as_ref() else{return};
+        if active==Some(d.route.activation) &&
+            (d.route.owner,d.route.login,d.route.app,d.route.pid)==
+            (sample.scope.0,sample.scope.1,sample.scope.2,sample.peer.0) && (sample.read)().is_some(){
+            self.sample=Some(sample);
+        }
+        // A late/expired producer has no right to clear its successor. Every use
+        // of the retained sample independently rechecks its owner and deadline.
+    }
     fn clear_sample(&mut self){self.sample=None;self.offer=None;}
     fn answer(&mut self,route:&RouteKey,delivered:Option<u64>,now:Instant)->Option<crate::ipc::protocol::CursorSetPolicy>{
         let result=self.current_policy(route,delivered,now);
@@ -202,7 +218,7 @@ impl ActionSetSummary {
     /// Cheap demand test for the existing bare-game compositor owner. No I/O.
     pub fn local_cursor_wanted(owner:u64,login:u64,app:AppId)->bool{
         cursor_runtime().try_lock().ok().is_some_and(|b|b.demand.as_ref().is_some_and(|d|
-            (d.route.owner,d.route.login,d.route.app)==(owner,login,app) &&
+            (d.route.owner,d.route.login,d.route.app)==(owner,login,app) && cursor_activation(app)==Some(d.route.activation) &&
             fresh(d.seen,Instant::now(),Duration::from_millis(300)) &&
             d.launch.upgrade().is_some_and(|l|l.live.load(Acquire))))
     }
@@ -212,9 +228,7 @@ impl ActionSetSummary {
     pub fn publish_local_cursor_sample(scope:(u64,u64,AppId,u64),peer:(u32,u64),target:(u32,u32,u32),
         lifetime:Arc<()>,read:Arc<dyn Fn()->Option<(bool,Duration)>+Send+Sync>){
         let Ok(mut b)=cursor_runtime().lock() else{return;};
-        if !b.demand.as_ref().is_some_and(|d|(d.route.owner,d.route.login,d.route.app,d.route.pid)==
-            (scope.0,scope.1,scope.2,peer.0)) || read().is_none(){b.clear_sample();return;}
-        b.sample=Some(Sample{scope,peer,target,lifetime,read});
+        b.publish(Sample{scope,peer,target,lifetime,read},cursor_activation(scope.2));
     }
     /// UI truth: None means no current attributable, actually delivered local
     /// map. This is never Native Steam Input state or a saved layout selection.
@@ -222,7 +236,7 @@ impl ActionSetSummary {
         revision:u64,digest:&str)->Option<String>{
         let b=cursor_runtime().try_lock().ok()?;let o=b.offer.as_ref()?;let d=b.demand.as_ref()?;
         let s=b.sample.as_ref()?;
-        if !o.delivered || o.scope!=(owner,login,app,playing) || &o.route.endpoint!=endpoint || o.route.rev!=revision ||
+        if !o.delivered || cursor_activation(app)!=Some(o.route.activation) || o.scope!=(owner,login,app,playing) || &o.route.endpoint!=endpoint || o.route.rev!=revision ||
             o.route.digest!=digest || d.route!=o.route || o.end<=Instant::now() || s.scope!=o.scope || s.target!=o.target ||
             s.peer!=o.peer || !Arc::ptr_eq(&s.lifetime,&o.lifetime) || (s.read)()?.0!=o.side{return None;}
         let l=d.launch.upgrade()?;let p=l.proof.upgrade()?;
@@ -242,8 +256,11 @@ impl LaunchLayout {
         let proof=self.candidate()?;let launch=self.action_launch.as_ref()?;
         if original!=instance || digest!=q.digest || !matches!(&proof.choice,BindingChoice::Custom(_)){return None;}
         let endpoint=crate::pads::cursor_route_endpoint(q.device,q.slot,q.connection)?;
-        let route=RouteKey{owner,login,app,instance,pid,rev:q.revision,digest,endpoint,slot:q.slot,connection:q.connection};
         let now=Instant::now();let mut b=cursor_runtime().lock().ok()?;
+        // Check inside the book lock, before clearing another demand or fulfilling
+        // this one. Returning to the same app is a new activation, not an ACK.
+        let activation=cursor_activation(app)?;
+        let route=RouteKey{owner,login,app,activation,instance,pid,rev:q.revision,digest,endpoint,slot:q.slot,connection:q.connection};
         if !b.demand.as_ref().is_some_and(|d|d.route==route && d.launch.ptr_eq(&Arc::downgrade(launch)) &&
             fresh(d.seen,now,Duration::from_millis(300))){
             b.clear_sample();b.demand=None;
@@ -264,7 +281,7 @@ mod w52_cursor_scope_tests {
 
     // No client, filesystem, socket, device, or global receipt is needed.
     fn route_fixture(now:Instant)->(RouteKey,LocalCursor) {
-        let route=RouteKey { owner:1,login:2,app:3,instance:40,pid:100,rev:5,digest:"a".repeat(64),
+        let route=RouteKey { owner:1,login:2,app:3,activation:12,instance:40,pid:100,rev:5,digest:"a".repeat(64),
             endpoint:crate::pads::cursor_fixture_endpoint(9),slot:0,connection:10 };
         let sample=Sample { scope:(1,2,3,4), peer:(100,200), target:(7,8,9),lifetime:Arc::new(()),
             read:Arc::new(||Some((true,Duration::from_millis(25)))) };
@@ -315,7 +332,7 @@ mod w52_cursor_scope_tests {
         assert_ne!(b.answer(&r,Some(last),after).unwrap().serial,last);
         assert!(!b.offer.as_ref().unwrap().delivered);
         for other in [RouteKey{owner:10,..r.clone()},RouteKey{login:20,..r.clone()},RouteKey{app:30,..r.clone()},
-            RouteKey{instance:41,..r.clone()},RouteKey{rev:6,..r.clone()},RouteKey{digest:"b".repeat(64),..r.clone()},
+            RouteKey{activation:13,..r.clone()},RouteKey{instance:41,..r.clone()},RouteKey{rev:6,..r.clone()},RouteKey{digest:"b".repeat(64),..r.clone()},
             RouteKey{endpoint:crate::pads::cursor_fixture_endpoint(11),..r.clone()},RouteKey{connection:11,..r.clone()}] {
             assert!(b.answer(&other,Some(last),after).is_none());
             assert!(b.offer.is_none());
@@ -324,6 +341,27 @@ mod w52_cursor_scope_tests {
         assert!(b.answer(&r,None,after).is_none());
         b.clear_sample();
         assert!(b.answer(&r,None,after).is_none());
+    }
+
+    #[test]
+    fn stale_game_or_expired_hold_cannot_clear_or_replace_new_game_cursor_sample() {
+        let now=Instant::now();
+        let (r,mut b)=route_fixture(now);
+        let issued=b.answer(&r,None,now).unwrap().serial;
+        let sample=|app,read:CursorReader| Sample{scope:(1,2,app,4),peer:(100,200),
+            target:(7,8,9),lifetime:Arc::new(()),read};
+        // An old game sharing a PID, a sample for a newer activation before its
+        // new demand arrives, and an expired callback cannot erase this offer.
+        for (app,epoch,valid) in [(99,None,true),(3,Some(13),true),(3,Some(12),false)] {
+            b.publish(sample(app,Arc::new(move||valid.then_some((false,Duration::from_millis(20))))),epoch);
+            let live=b.answer(&r,Some(issued),now).unwrap();
+            assert_eq!((live.serial,live.visible),(issued,true));
+            assert!(b.offer.as_ref().unwrap().delivered);
+        }
+        b.publish(sample(3,Arc::new(||Some((false,Duration::from_millis(20))))),Some(12));
+        let next=b.answer(&r,Some(issued),now).unwrap();
+        assert!(!next.visible);assert_ne!(next.serial,issued);
+        assert!(!b.offer.as_ref().unwrap().delivered); // old ACK cannot claim new mapping
     }
 
     #[test]
