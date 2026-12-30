@@ -139,6 +139,30 @@ pub fn replay(mut observe: impl FnMut(&'static str, &State, &Event)) {
     );
 }
 
+/// A fixed, non-network search roster trace sharing the chat test publisher.
+/// No caller-supplied identity, relationship or packet can mint a witness.
+pub fn replay_search_roster(mut observe: impl FnMut(&'static str, &State)) {
+    let mut state = State::default();
+    let mut book = FriendRequestBook::default();
+    let mut friends = HashMap::new();
+    let mut emit = |stage, event| {
+        state.apply(&event);
+        observe(stage, &state);
+    };
+    login(&mut emit, 7);
+    let empty = CMsgClientFriendsList { bincremental: Some(false), ..Default::default() };
+    roster(&mut emit, &mut book, &mut friends, 7, empty, "empty-raw", "empty-typed");
+    roster(&mut emit, &mut book, &mut friends, 7, packet(true, false),
+        "added-raw", "added-typed");
+    emit("offline", Event::Link(Link::Offline));
+    login(&mut emit, 8);
+    roster(&mut emit, &mut book, &mut friends, 8, packet(true, true),
+        "reconnect-raw", "reconnect-typed");
+    roster(&mut emit, &mut book, &mut friends, 8, packet(false, false),
+        "removed-raw", "removed-typed");
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1694,11 +1694,9 @@ fn cached_idle_rows(owner: &Owner, ui: &Ui, f: &Frame, visibility: LibraryVisibi
 }
 
 fn friends_source_ready(state: &client::State) -> bool {
-    // The default empty map is indistinguishable from a not-yet-loaded list.
-    state.steam_id != 0
-        && state.phase == client::state::Phase::LoggedIn
-        && state.online()
-        && !state.friends.is_empty()
+    // Only a current actor-published roster distinguishes authenticated
+    // empty from an unknown or retired population snapshot.
+    state.steam_id != 0 && state.friend_request_roster_ready()
 }
 
 #[cfg(test)]
@@ -1724,6 +1722,22 @@ fn idle_library_counts(owner: &Owner, ui: &Ui, f: &mut Frame) -> Option<IdleLibr
         apps_revision, local_revision, visibility, counts,
     }));
     Some(counts)
+}
+
+// Partial is evidence for visible positive counts only. A zero requires a
+// complete source, independently for each category and the unified library.
+fn filtered_library_counts(
+    rows: &Projection<LibraryHits>, partition: Option<&LibraryPartition>,
+) -> (Option<usize>, Option<usize>, Option<usize>) {
+    match (rows, partition) {
+        (Projection::Empty, _) => (Some(0), Some(0), Some(0)),
+        (Projection::Ready(_) | Projection::Partial(_, _), Some(p)) => {
+            let complete = matches!(rows, Projection::Ready(_));
+            let witnessed = |n| (complete || n > 0).then_some(n);
+            (witnessed(p.hits.len()), witnessed(p.games.len()), witnessed(p.tools.len()))
+        }
+        _ => (None, None, None),
+    }
 }
 
 fn merge_library_count(steam: Option<usize>, shortcuts: Option<usize>) -> Option<usize> {
@@ -1911,10 +1925,13 @@ fn search_friend_selection(state: &client::State, raw_query: &str, allow_idle: b
     let mut matches: Vec<_> = state.friend_refs().into_iter().filter_map(|(id, persona)| {
         let name = borrowed_friend_name(id, persona);
         let aliases = friend_aliases(persona);
-        if !q.is_empty() && !q.matches(name.as_ref())
-            && !aliases.iter().flatten().any(|alias| q.matches(alias))
-        {
-            return None;
+        if !q.is_empty() {
+            // Each term can use a different alias, but only for this peer.
+            let names = [name.as_ref(), aliases[0].unwrap_or_default(),
+                aliases[1].unwrap_or_default(), aliases[2].unwrap_or_default()];
+            if !q.matches_any(&names) {
+                return None;
+            }
         }
         Some(Match { lookup_id: id, steam_id: persona.map_or(id, |fr| fr.steam_id),
             name, aliases: if q.is_empty() { [None; 3] } else { aliases } })
@@ -3761,13 +3778,8 @@ impl Entry {
             partition_key, &lib_rows,
             |id, title| is_tool_app(&f.app.state, id, title),
         );
-        let (lib_count, game_count, tool_count) = if let Some(p) = &lib_partition {
-            (Some(p.hits.len()), Some(p.games.len()), Some(p.tools.len()))
-        } else if matches!(&lib_rows, Projection::Empty) {
-            (Some(0), Some(0), Some(0))
-        } else {
-            (None, None, None)
-        };
+        let (lib_count, game_count, tool_count) =
+            filtered_library_counts(&lib_rows, lib_partition.as_deref());
         counts_changed |= self.visit.set_source_count(Source::Library, lib_count);
         let games_with_shortcuts = merge_library_count(game_count, shortcut_count);
         if self.ext.library_games_count != games_with_shortcuts || self.ext.tools_count != tool_count {
@@ -5930,27 +5942,40 @@ mod tests {
         assert!(search_friend_selection(&state, "no match", false).ids.is_empty());
         assert_eq!(search_friend_selection(&state, "Alpha", false).ids, new.ids);
         assert_eq!(search_friend_selection(&state, "Alpha", false).motion, new.motion);
+
+        // Search admits terms across the same current identity only.
+        let persona = state.personas.get_mut(&12).unwrap();
+        persona.name = "Beta".into();
+        assert_eq!(search_friend_selection(&state, "Alpha Beta", false).ids, [12]);
+        state.personas.get_mut(&12).unwrap().nickname = None;
+        assert!(search_friend_selection(&state, "Alpha Beta", false).ids.is_empty());
     }
 
     #[test]
     fn w52_friend_projection_exact_live_owner_and_unknown_empty() {
-        let mut state = client::State::default();
-        let (_, who) = w19_friend_visit(42);
-        assert!(current_friend_selection(&state, &who, "", true).is_none());
-        state.apply(&client::Event::Link(client::Link::Online));
-        state.apply(&client::Event::LoggedIn { steam_id: 42, account: "fixture".into() });
-        assert!(current_friend_selection(&state, &who, "", true).is_none());
-        state.apply(&client::Event::Friends(vec![(5, model::Relationship::Blocked)]));
-        assert!(current_friend_selection(&state, &who, "", true).unwrap().ids.is_empty());
-        state.apply(&client::Event::Friends(vec![(11, model::Relationship::Friend)]));
-        let current = current_friend_selection(&state, &who, "", true).unwrap();
-        assert_eq!(current.ids, [11]);
-        assert!(current_friend_selection(&state, &Owner { demo: true, ..who.clone() }, "", true).is_none());
-        assert!(current_friend_selection(&state, &Owner { account: 43, ..who.clone() }, "", true).is_none());
-        state.apply(&client::Event::Link(client::Link::Offline));
-        assert!(current_friend_selection(&state, &who, "", true).is_none());
-        state.apply(&client::Event::LoggedIn { steam_id: 43, account: "fixture2".into() });
-        assert!(current_friend_selection(&state, &who, "", true).is_none());
+        use client::session::desktop_chat_restore_fixture::replay_search_roster;
+
+        let mut seen = Vec::new();
+        replay_search_roster(|stage, state| {
+            let (_, who) = w19_friend_visit(state.steam_id);
+            let current = current_friend_selection(state, &who, "", true);
+            match stage {
+                "empty-typed" | "removed-typed" => {
+                    assert!(current.unwrap().ids.is_empty(), "{stage}");
+                    seen.push(stage);
+                }
+                "added-typed" | "reconnect-typed" => {
+                    let actual = current.unwrap();
+                    let peer = *state.friends.keys().next().expect("one synthetic peer");
+                    assert_eq!(actual.ids, [peer], "{stage}");
+                    seen.push(stage);
+                }
+                _ => assert!(current.is_none(), "{stage}"),
+            }
+            assert!(current_friend_selection(state, &Owner { demo: true, ..who.clone() }, "", true).is_none());
+            assert!(current_friend_selection(state, &Owner { account: 43, ..who }, "", true).is_none());
+        });
+        assert_eq!(seen, ["empty-typed", "added-typed", "reconnect-typed", "removed-typed"]);
     }
 
     #[test]
@@ -6040,17 +6065,76 @@ mod search_idle_count_tests {
 
     #[test]
     fn idle_friends_count_only_loaded_accepted_current_account_relationships() {
+        use client::session::desktop_chat_restore_fixture::replay_search_roster;
+
         let mut state = client::State::default();
         state.apply(&client::Event::Link(client::Link::Online));
         state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
-        assert_eq!(count_idle_friends(&state), None);
-        state.apply(&client::Event::Friends(vec![
-            (11, model::Relationship::Friend),
-            (22, model::Relationship::Blocked),
-        ]));
-        assert_eq!(count_idle_friends(&state), Some(1));
-        state.apply(&client::Event::LoggedIn { steam_id: 8, account: "fixture2".into() });
-        assert_eq!(count_idle_friends(&state), None);
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 11 });
+        state.apply(&client::Event::Friends(vec![(22, model::Relationship::Blocked)]));
+        assert_eq!(count_idle_friends(&state), None, "raw nonempty is not a receipt");
+
+        let mut seen = Vec::new();
+        replay_search_roster(|stage, state| {
+            let count = match stage {
+                "empty-typed" | "removed-typed" => Some(0),
+                "added-typed" | "reconnect-typed" => Some(1),
+                _ => None,
+            };
+            assert_eq!(count_idle_friends(state), count, "{stage}");
+            if count.is_some() {
+                seen.push(stage);
+            }
+        });
+        assert_eq!(seen, ["empty-typed", "added-typed", "reconnect-typed", "removed-typed"]);
+    }
+
+    #[test]
+    fn m29r_search_partial_library_categories_never_certify_zero() {
+        let mut visit = Visit::default();
+        let mut ext = SearchTabExt::default();
+        // Same producer inputs, partition and header functions as the
+        // native entry. The two positive rows have different IDs/titles.
+        let game = (11, String::from("Caf\u{e9}"), true);
+        let tool = (22, String::from("Espa\u{f1}ol"), true);
+        for (revision, rows, expected) in [
+            (1, Projection::Partial(Arc::new(vec![game.clone()]), PartialStatus::Loading),
+                [Some(1), Some(1), Some(0), None, None]),
+            (2, Projection::Partial(Arc::new(vec![tool.clone()]), PartialStatus::Offline),
+                [Some(1), None, Some(0), None, Some(1)]),
+            (3, Projection::Ready(Arc::new(vec![game.clone()])),
+                [Some(1), Some(1), Some(0), None, Some(0)]),
+            (4, Projection::Ready(Arc::new(vec![tool.clone()])),
+                [Some(1), Some(0), Some(0), None, Some(1)]),
+            (5, Projection::Empty, [None, Some(0), Some(0), None, Some(0)]),
+        ] {
+            let key = LibraryPartitionKey::new(&visit, 42, 7, revision,
+                matches!(&rows, Projection::Ready(_) | Projection::Empty));
+            let partition = ext.current_library_partition(key, &rows, |id, _| id == 22);
+            let (all_local, games, tools) = filtered_library_counts(&rows, partition.as_deref());
+            visit.set_source_count(Source::Library, all_local);
+            ext.library_games_count = merge_library_count(games, Some(0));
+            ext.tools_count = tools;
+            ext.friends_count = Some(0); // independent current empty roster
+            let pills = search_pill_counts(false, || unreachable!(), || ext.filtered_counts(&visit, false));
+            assert_eq!(pills, expected);
+            let values = re5_count_text(pills);
+            for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::French, i18n::Lang::Spanish] {
+                let labels = SearchTab::ALL.map(|tab| tab.label_for_lang(lang));
+                assert!(labels.iter().all(|label| !label.is_empty()));
+                for scale in [1.0, 1.25, 1.5] {
+                    let bounds = Rect::from_min_size(pos2(38.0 * scale, 52.0 * scale),
+                        vec2(1277.5 * scale, 34.0 * scale));
+                    let widths = std::array::from_fn::<_, 5, _>(|i|
+                        (30.0 + 9.0 * (labels[i].chars().count() + values[i].chars().count()) as f32) * scale);
+                    let rects = re5_pill_layout(bounds, widths, scale);
+                    assert_eq!(rects.len(), 5);
+                    assert!(rects.iter().all(|r| bounds.contains_rect(*r)));
+                }
+            }
+            assert_eq!(values[1] == "\u{2014}", expected[1].is_none());
+            assert_eq!(values[4] == "\u{2014}", expected[4].is_none());
+        }
     }
 
     #[test]
