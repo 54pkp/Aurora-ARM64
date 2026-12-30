@@ -1715,17 +1715,48 @@ fn ordinary_volume_label(label: &str, position: f64, draft: Option<RailDraft>,
 fn ordinary_time_label(timeline: RailRange, draft: Option<RailDraft>,
     fits: impl Fn(&str) -> bool) -> String
 {
-    let current = playback_readback_ms(timeline.position, timeline.duration);
-    let end = playback_readback_ms(timeline.duration, timeline.duration);
+    timeline_time_label(timeline, draft, playback_readback_ms, false, fits)
+}
+
+// Selection seek uses integer microseconds, while export bounds use integer
+// milliseconds. The actual playable tail may be less than one millisecond:
+// never label that genuine nonzero seek window as a zero-length clip.
+fn selection_readback_time(seconds: f64, duration: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 || !duration.is_finite() || duration <= 0.0 {
+        return playback_readback_ms(seconds, duration);
+    }
+    let us = (seconds.min(duration) * 1e6).round() as u64;
+    let duration_us = (duration * 1e6).round() as u64;
+    if us % 1000 != 0 || duration_us % 1000 != 0 {
+        format!("{}{:03}", format_trim_ms(us / 1000), us % 1000)
+    } else {
+        playback_readback_ms(seconds, duration)
+    }
+}
+
+fn selection_time_label(timeline: RailRange, draft: Option<RailDraft>,
+    fits: impl Fn(&str) -> bool) -> String
+{
+    timeline_time_label(timeline, draft, selection_readback_time, true, fits)
+}
+
+fn timeline_time_label(timeline: RailRange, draft: Option<RailDraft>,
+    format_time: impl Fn(f64, f64) -> String, preserve_current: bool, fits: impl Fn(&str) -> bool) -> String
+{
+    let current = format_time(timeline.position, timeline.duration);
+    let end = format_time(timeline.duration, timeline.duration);
     let shown = format!("{current} / {end}");
     if let Some(draft) = draft {
         // The endpoint can be drawn as a duration, not picked as a frame.
         // Use the same interior projection as the eventual seek command.
         return rail_draft_label(&shown,
-            playback_readback_ms(timeline.seek_position(draft.target), timeline.duration),
+            format_time(timeline.seek_position(draft.target), timeline.duration),
             draft.input, fits);
     }
     if fits(&shown) { return shown; }
+    // Selection bounds remain visible in the separate header. At narrow
+    // zoom preserve the actual precise cursor before a coarse two-end label.
+    if preserve_current && fits(&current) { return current; }
 
     // These strings already use the same corrected milliseconds as the
     // actual PTS readback. Drop display precision only, never seek precision.
@@ -2153,7 +2184,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             rail, axis, clip, scale, proof, timeline, Some(window),
         );
         let readback = timeline.map_or_else(|| "–:– / –:–".into(), |timeline|
-            ordinary_time_label(timeline, s.seek_draft, |text| rail_label_fits(&painter, rail, scale, text)));
+            selection_time_label(timeline, s.seek_draft, |text| rail_label_fits(&painter, rail, scale, text)));
         draw_seek_rail(&painter, rail, rail, scale, &readback, timeline, s.seek_draft, seek_focus, f.t.text);
         let mut chosen = seek.map(PlaybackAction::Seek);
         for (i,(slot,label,enabled,intent)) in controls.into_iter().enumerate() {
@@ -3236,6 +3267,32 @@ mod tests{
             assert!(selection_seek_target(range, f64::NAN).is_none());
             assert!(selection_timeline(range, at(end_us)).is_none());
         }
+    }
+
+    #[test]
+    fn m28g_selection_submillisecond_tail_labels_exact_playable_window_and_seek() {
+        let range=ClipTrimRangeMs {start_ms:29_999,end_ms:30_000};
+        let version=Version(1,2,3,4,5);
+        let mut witness=None;
+        let rail=selection_readback(&mut witness,version,range,29.999,Some(29.999_5)).unwrap();
+        assert_eq!((rail.position,rail.duration),(0.0,0.000_5));
+        assert_eq!(selection_time_label(rail,None,|_|true),"00:00.000000 / 00:00.000500");
+        let seek=selection_position_request(PlaybackAction::Seek(rail.duration),ButtonIntent::Replay,rail).unwrap();
+        assert!(!seek.1);
+        let target=selection_seek_target(range,seek.0).unwrap();
+        assert_eq!((target*1e6).round() as u64,29_999_499);
+        assert_eq!(selection_readback_time(seek.0,rail.duration),"00:00.000499");
+        // The smaller playable decoder tail cannot rewrite the ms export key.
+        assert_eq!(range.duration_ms(),1);
+        let next=selection_readback(&mut witness,version,range,target,None).unwrap();
+        assert_eq!(selection_time_label(next,None,|_|true),"00:00.000499 / 00:00.000500");
+        assert!(selection_timeline(range,30.0).is_none());
+        let changed=selection_readback(&mut witness,Version(1,2,3,4,6),range,29.999,None).unwrap();
+        assert_eq!(selection_time_label(changed,None,|_|true),"00:00.000 / 00:00.001");
+        assert!(witness.is_none());
+        let wide=RailRange::from_readback(1.000_499,2.0).unwrap();
+        assert_eq!(selection_time_label(wide,None,|text|text.len()<=13),"00:01.000499");
+        assert_eq!(ordinary_time_label(wide,None,|text|text.len()<=13),"00:01 / 00:02");
     }
 
     #[test]
