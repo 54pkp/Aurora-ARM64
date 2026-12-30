@@ -48,14 +48,17 @@ impl DrawerPress {
     }
 }
 
+fn unique_registered(items: &[Item], id: Id) -> Option<&Item> {
+    let mut matching = items.iter().filter(|item| item.id == id);
+    let item = matching.next()?;
+    matching.next().is_none().then_some(item)
+}
+
 // Speech is stricter than logical D-pad focus: no clipped, disabled,
 // duplicate or merely revealed row may be published.
 fn reader_visible_registered(items: &[Item], id: Id) -> bool {
-    let mut matching = items.iter().filter(|item| item.id == id);
-    let Some(item) = matching.next() else { return false };
-    matching.next().is_none() && item.pointer_rect == Some(item.rect)
+    unique_registered(items, id).is_some_and(|item| item.pointer_rect == Some(item.rect))
 }
-
 #[test]
 fn w50_reader_requires_unique_complete_visible_registration() {
     let id = Id::new("reader-fixture-focus");
@@ -83,7 +86,7 @@ pub struct Focus {
     last_steppable: Vec<Id>,
     press: bool,
     input_frame: Option<(u64, egui::ViewportId, u64)>,
-    reader_pass: Option<(u64, egui::ViewportId, u64)>,
+    registration_pass: Option<(u64, egui::ViewportId, u64)>,
     activation_claimed: bool,
     pointer_return_fence: bool,
     pointer_moved: bool,
@@ -159,7 +162,7 @@ impl Default for Focus {
             last_steppable: Vec::new(),
             press: false,
             input_frame: None,
-            reader_pass: None,
+            registration_pass: None,
             activation_claimed: false,
             pointer_return_fence: false,
             pointer_moved: false,
@@ -273,7 +276,7 @@ impl Focus {
         let frame = ctx.cumulative_frame_nr();
         let owner = input_context_id(ctx);
         let viewport = ctx.viewport_id();
-        self.reader_pass = Some((owner, viewport, ctx.cumulative_pass_nr()));
+        self.registration_pass = Some((owner, viewport, ctx.cumulative_pass_nr()));
         let changed_scope = self.input_frame.is_some_and(|(old, view, _)|
             old != owner || view != viewport);
         // A different surface may reuse the logical opener, but not old hit
@@ -496,7 +499,7 @@ impl Focus {
     /// Freeze focus state while an overlay drawer owns input: clears transient
     /// input and the current frame's item buffer without discarding `current` or `last`.
     pub fn pause_frame(&mut self) {
-        self.reader_pass = None;
+        self.registration_pass = None;
         self.drawer_press = None;
         // Only the transition from an active pass may publish its geometry.
         // A disabled background is still painted on successive overlay frames;
@@ -928,14 +931,28 @@ impl Focus {
         self.items.iter().find(|i| i.id == c).map(|i| (i.rect, i.place))
     }
 
+    fn registration_is_current(&self, ctx: &egui::Context) -> bool {
+        !self.paused
+            && self.registration_pass == Some((input_context_id(ctx), ctx.viewport_id(), ctx.cumulative_pass_nr()))
+    }
+
     /// The final focus must be registered in this actual paint pass and
     /// fully inside its enabled visible clip. Repeated IDs are ambiguous.
     pub(super) fn reader_visible_focus(&self, ctx: &egui::Context) -> Option<Id> {
-        if self.paused || self.reader_pass != Some((input_context_id(ctx), ctx.viewport_id(), ctx.cumulative_pass_nr())) {
+        if !self.registration_is_current(ctx) {
             return None;
         }
         let id = self.current?;
         reader_visible_registered(&self.items, id).then_some(id)
+    }
+
+    /// Unlike speech, the lens can anchor to the actual painted intersection
+    /// of a clipped row, but not to disabled, duplicate or stale geometry.
+    pub(super) fn magnifier_focus_rect(&self, ctx: &egui::Context) -> Option<Rect> {
+        if !self.registration_is_current(ctx) {
+            return None;
+        }
+        unique_registered(&self.items, self.current?)?.pointer_rect
     }
 
     /// Paint the ring around the current visual bounds, clipped to its region.

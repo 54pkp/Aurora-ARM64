@@ -103,10 +103,17 @@ fn reason_label(reason: Reason) -> &'static str {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage { Offer, Reasons(u8), Confirm(Choice), Rechecking, Result, Hidden }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Intent { Agree, Disagree, Ignore, Toggle(usize), ReviewReasons, ReviewDraft, Confirm, Retry, Close }
+enum Intent {
+    Agree, Disagree, Ignore, Later, Toggle(usize), ReviewReasons, ReviewDraft,
+    Confirm, EditReasons, Retry, Close,
+}
 fn choice_for_reasons(bits: u8) -> Choice {
     Choice::Disagree(Reasons::selected(REASONS.into_iter().enumerate()
         .filter(|(index, _)| bits & (1 << *index) != 0).map(|(_, reason)| reason)))
+}
+fn bits_for_reasons(reasons: Reasons) -> u8 {
+    REASONS.into_iter().enumerate().filter(|(_, reason)| reasons.contains(*reason))
+        .fold(0, |bits, (index, _)| bits | (1 << index))
 }
 fn selected_choice_text(choice: Choice) -> String {
     match choice {
@@ -210,7 +217,11 @@ impl DetailVisit {
     }
     fn poll(&mut self, state: &client::State, ctx: &egui::Context) {
         let Some(view) = self.view.as_mut() else { return; };
-        self.event = view.poll(state, self.scope.app);
+        let event = view.poll(state, self.scope.app);
+        self.project_event(event, ctx);
+    }
+    fn project_event(&mut self, event: Event, ctx: &egui::Context) {
+        self.event = event;
         match self.event {
             Event::Ready(seen) if !self.offered && self.host.accepts(seen) => {
                 self.offered = true;
@@ -241,6 +252,39 @@ impl DetailVisit {
             _ => {}
         }
     }
+    fn poll_detail(&mut self, bp: &mut BigPicture, state: &client::State, ctx: &egui::Context) {
+        self.update_detail_rows(bp, |visit| visit.poll(state, ctx));
+    }
+
+    fn update_detail_rows(&mut self, bp: &mut BigPicture, update: impl FnOnce(&mut Self)) {
+        let before = self.controls();
+        let stage = self.stage;
+        let event = self.event;
+        let revision = self.revision;
+        // Preserve an actual, fully visible feedback row, not a parent/rail
+        // focus or a positive-but-clipped row whose press had no witness.
+        let focused = before.iter().enumerate().find_map(|(index, (_, _, action))| {
+            let id = self.action_row_id(index, *action);
+            (bp.focus.current == Some(id) && self.current_rows.iter().any(|row| row.id == id))
+                .then_some(*action)
+        });
+        update(self);
+        let after = self.controls();
+        let receipt_changed = stage == Stage::Result && self.stage == Stage::Result && event != self.event;
+        if before != after || self.revision != revision || receipt_changed {
+            if self.revision == revision { self.retire_rows(); }
+            if let Some(action) = focused {
+                let index = after.iter().position(|(_, _, next)| *next == action)
+                    .or_else(|| (stage == Stage::Rechecking && self.stage == Stage::Offer).then_some(0))
+                    .or_else(|| after.iter().position(|(_, _, next)| *next == Intent::Close));
+                let target = index.and_then(|i| after.get(i)
+                    .map(|(_, _, next)| self.action_row_id(i, *next)))
+                    .or(self.opener).unwrap_or_else(|| DetailTab::Activity.id());
+                retire_feedback_press(bp, Some(target));
+            }
+        }
+    }
+
     fn row_id(&self, index: usize) -> Id {
         let tag = match self.host { Host::Detail => "detail-compat-feedback", Host::Properties => "properties-compat-feedback" };
         Id::new((tag, self.scope.visit, self.revision, index))
@@ -289,9 +333,7 @@ impl DetailVisit {
             (Stage::Offer, Intent::Ignore) => self.begin_review(state, Choice::Ignore),
             (Stage::Offer, Intent::Disagree) => {
                 let prior = match self.draft {
-                    Some(Choice::Disagree(reasons)) => REASONS.into_iter().enumerate()
-                        .filter(|(_, reason)| reasons.contains(*reason))
-                        .fold(0u8, |bits, (index, _)| bits | (1 << index)),
+                    Some(Choice::Disagree(reasons)) => bits_for_reasons(reasons),
                     _ => 0,
                 };
                 self.set_stage(Stage::Reasons(prior));
@@ -319,7 +361,10 @@ impl DetailVisit {
                 let mut choices = Vec::new();
                 if self.draft.is_some() { choices.push((t!("Review"), None, Intent::ReviewDraft)); }
                 choices.extend([(t!("Agree"), None, Intent::Agree), (t!("Disagree"), None, Intent::Disagree)]);
-                if self.host == Host::Detail { choices.push((t!("Ignore"), None, Intent::Ignore)); }
+                if self.host == Host::Detail {
+                    choices.push((t!("Ignore"), None, Intent::Ignore));
+                    choices.push((t!("Later"), None, Intent::Later));
+                }
                 choices
             }
             Stage::Reasons(bits) => {
@@ -328,6 +373,9 @@ impl DetailVisit {
                 rows.push((t!("Review"), None, Intent::ReviewReasons));
                 rows
             }
+            Stage::Confirm(Choice::Disagree(_)) => vec![
+                (t!("Confirm"), None, Intent::Confirm), (t!("Back"), None, Intent::EditReasons),
+            ],
             Stage::Confirm(_) => vec![(t!("Confirm"), None, Intent::Confirm)],
             Stage::Result if can_recheck(self.stage, self.event) => vec![(t!("Retry"), None, Intent::Retry)],
             Stage::Result | Stage::Rechecking => Vec::new(),
@@ -463,12 +511,33 @@ fn close(bp: &mut BigPicture, visit: &mut DetailVisit) {
     }
     restore(bp, visit);
 }
+// The View keeps its live read, but the old one-use Review is dropped.
+// Re-entering the confirmation must mint a new proof from the current View.
+fn edit_reasons(bp: &mut BigPicture, visit: &mut DetailVisit) -> bool {
+    let Stage::Confirm(Choice::Disagree(reasons)) = visit.stage else { return false; };
+    visit.review = None;
+    visit.draft = None;
+    visit.set_stage(Stage::Reasons(bits_for_reasons(reasons)));
+    retire_feedback_press(bp, Some(visit.action_row_id(REASONS.len(), Intent::ReviewReasons)));
+    true
+}
+fn handle_detail_exit(bp: &mut BigPicture, visit: &mut DetailVisit, intent: Intent) -> bool {
+    match intent {
+        Intent::Close => close(bp, visit),
+        Intent::Later if visit.stage == Stage::Offer => close(bp, visit),
+        _ => return false,
+    }
+    true
+}
 pub(in crate::bigpicture) fn consume_back(bp: &mut BigPicture) -> bool {
     if matches!(bp.page(), Page::GameManage(_)) { return consume_properties_back(bp); }
     let Some(mut visit) = bp.detail_compat_feedback.take() else { return false; };
     let owns = uncovered(bp) && bp.page() == Page::Game(visit.scope.app)
-        && bp.page_focus_epoch == visit.scope.visit && visit.visible && visit.stage != Stage::Hidden;
-    if owns { close(bp, &mut visit); }
+        && bp.steam_detail_tab == DetailTab::Activity
+        && bp.page_focus_epoch == visit.scope.visit && visit.visible && visit.stage != Stage::Hidden
+        && (visit.stage != Stage::Offer
+            || bp.focus.current.is_some_and(|id| visit.current_rows.iter().any(|row| row.id == id)));
+    if owns && !edit_reasons(bp, &mut visit) { close(bp, &mut visit); }
     bp.detail_compat_feedback = Some(visit);
     owns
 }
@@ -502,12 +571,13 @@ pub(super) fn prepare(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, app: AppI
         bp.detail_compat_feedback = Some(DetailVisit::new(scope, view));
         f.app.client.send(command);
     }
-    if let Some(visit) = bp.detail_compat_feedback.as_mut() {
+    if let Some(mut visit) = bp.detail_compat_feedback.take() {
         if !candidate || !ui.is_enabled() || !ui.is_visible() || ui.opacity() < 0.99 {
             visit.withdraw();
         } else {
-            visit.poll(&f.app.state, ui.ctx());
+            visit.poll_detail(bp, &f.app.state, ui.ctx());
         }
+        bp.detail_compat_feedback = Some(visit);
     }
 }
 /// Only the live detail host calls this after painting all competing actions.
@@ -527,10 +597,9 @@ pub(super) fn finish(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, allow: boo
         && let Some(intent) = intent
     {
         let revision = visit.revision;
-        visit.poll(&f.app.state, ui.ctx());
-        if visit.revision == revision {
-            if intent == Intent::Close { close(bp, &mut visit); }
-            else { apply_current_intent(bp, f, &mut visit, intent, revision); }
+        visit.poll_detail(bp, &f.app.state, ui.ctx());
+        if visit.revision == revision && !handle_detail_exit(bp, &mut visit, intent) {
+            apply_current_intent(bp, f, &mut visit, intent, revision);
         }
         ui.ctx().request_repaint();
     }
@@ -538,6 +607,10 @@ pub(super) fn finish(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, allow: boo
 }
 
 fn apply_current_intent(bp: &mut BigPicture, f: &mut Frame<'_>, visit: &mut DetailVisit, intent: Intent, revision: u64) {
+    if intent == Intent::EditReasons {
+        edit_reasons(bp, visit);
+        return;
+    }
     let command = if intent == Intent::Retry {
         // Only reached after the host's exact-live scope and freshly painted
         // input checks, and a fresh poll of the terminal event.
@@ -778,7 +851,7 @@ fn consume_properties_back(bp: &mut BigPicture) -> bool {
         && bp.page() == Page::GameManage(visit.flow.scope.app) && bp.page_focus_epoch == visit.flow.scope.visit
         && bp.manage.property_tab == GamePropertiesTab::Feedback && visit.flow.visible
         && matches!(visit.flow.stage, Stage::Reasons(_) | Stage::Confirm(_) | Stage::Rechecking | Stage::Result);
-    if owns {
+    if owns && !edit_reasons(bp, &mut visit.flow) {
         visit.withdraw();
         retire_feedback_press(bp, Some(GamePropertiesTab::Feedback.id()));
     }
@@ -805,6 +878,153 @@ mod tests {
         drop(opening); // All tests discard the real read command; no network.
         let flow = DetailVisit::for_host(scope, view, Host::Properties);
         (bp, state, PropertiesVisit { flow, eligible: true, selected: true, blocked: false, unverified: false })
+    }
+
+
+    fn detail_fixture() -> (BigPicture, client::State, DetailVisit) {
+        let (mut bp, state, visit) = property_fixture();
+        bp.stack.pop();
+        bp.stack.push(Page::Game(42));
+        bp.steam_detail_tab = DetailTab::Activity;
+        let mut flow = visit.flow;
+        flow.host = Host::Detail;
+        flow.event = Event::Ready(State { prompt: Some(true), eligible: Some(true), existing: None });
+        flow.offered = true;
+        flow.set_stage(Stage::Offer);
+        (bp, state, flow)
+    }
+
+    fn witnessed(id: Id) -> RowProof {
+        RowProof { id, rect: Rect::from_min_size(pos2(20.0, 120.0), vec2(240.0, 48.0)) }
+    }
+
+    #[test]
+    fn w53_detail_feedback_back_uses_current_row_or_editor_ownership() {
+        let (mut bp, _, mut flow) = detail_fixture();
+        let offer = flow.action_row_id(0, Intent::Agree);
+        // Some other row is fully visible, but the focused offer row is clipped.
+        flow.current_rows = vec![witnessed(flow.action_row_id(1, Intent::Disagree))];
+        flow.visible = true;
+        flow.opener = Some(DetailTab::Activity.id());
+        bp.detail_compat_feedback = Some(flow);
+        bp.focus.current = Some(DetailTab::Activity.id());
+        assert!(!consume_back(&mut bp), "the passive offer is not a parent-page Back owner");
+        assert_eq!(bp.focus.current, Some(DetailTab::Activity.id()));
+        bp.focus.current = Some(offer);
+        assert!(!consume_back(&mut bp), "another visible row cannot own a clipped row's Back");
+
+        let visit = bp.detail_compat_feedback.as_mut().unwrap();
+        visit.set_stage(Stage::Reasons(1));
+        visit.intent = Some(Intent::ReviewReasons);
+        assert!(consume_back(&mut bp));
+        let closed = bp.detail_compat_feedback.as_ref().unwrap();
+        assert!(closed.stage == Stage::Hidden && closed.intent.is_none() && closed.view.is_none());
+        assert!(!consume_back(&mut bp));
+
+        let (mut direct, _, mut offer_flow) = detail_fixture();
+        direct.stack.insert(0, Page::Tab(crate::bigpicture::Tab::Library));
+        let offer = offer_flow.action_row_id(0, Intent::Agree);
+        offer_flow.current_rows = vec![witnessed(offer)];
+        offer_flow.visible = true;
+        direct.detail_compat_feedback = Some(offer_flow);
+        direct.focus.current = Some(offer);
+        assert!(consume_back(&mut direct), "a fully visible focused offer can dismiss itself");
+        direct.back(0.0);
+        assert!(direct.page() == Page::Tab(crate::bigpicture::Tab::Library));
+
+        let (mut passive, _, mut offer_flow) = detail_fixture();
+        passive.stack.insert(0, Page::Tab(crate::bigpicture::Tab::Library));
+        offer_flow.current_rows = vec![witnessed(offer_flow.action_row_id(0, Intent::Agree))];
+        offer_flow.visible = true;
+        passive.detail_compat_feedback = Some(offer_flow);
+        passive.focus.current = Some(DetailTab::Activity.id());
+        passive.back(0.0);
+        assert!(passive.page() == Page::Tab(crate::bigpicture::Tab::Library));
+    }
+
+    #[test]
+    fn w53_feedback_review_back_preserves_only_local_reason_draft() {
+        let choice = choice_for_reasons(0b0_1100);
+        let (mut bp, state, mut flow) = detail_fixture();
+        assert!(flow.controls().iter().any(|(_, _, action)| *action == Intent::Later));
+        assert!(flow.controls().iter().any(|(_, _, action)| *action == Intent::Ignore));
+        assert!(flow.apply(&state, Intent::Ignore).is_none(), "a projected event cannot mint a real review");
+        assert!(handle_detail_exit(&mut bp, &mut flow, Intent::Later));
+        assert!(flow.view.is_none() && flow.review.is_none() && flow.stage == Stage::Hidden);
+
+        for host in [Host::Detail, Host::Properties] {
+            let (mut bp, mut state, mut props) = property_fixture();
+            props.flow.host = host;
+            if host == Host::Detail {
+                bp.stack.pop();
+                bp.stack.push(Page::Game(42));
+                bp.steam_detail_tab = DetailTab::Activity;
+            }
+            let v = &mut props.flow;
+            v.event = Event::Ready(State { prompt: Some(true), eligible: Some(true), existing: None });
+            v.visible = true;
+            v.set_stage(Stage::Confirm(choice));
+            let old_confirm = v.action_row_id(0, Intent::Confirm);
+            v.intent = Some(Intent::Confirm);
+            assert!(v.controls().iter().any(|(_, _, action)| *action == Intent::EditReasons));
+            assert!(edit_reasons(&mut bp, v), "the explicit edit action preserves choices");
+            assert!(v.stage == Stage::Reasons(0b0_1100) && v.view.is_some() && v.draft.is_none());
+            assert_ne!(v.action_row_id(0, Intent::Confirm), old_confirm);
+
+            v.set_stage(Stage::Confirm(choice));
+            v.intent = Some(Intent::Confirm);
+            match host {
+                Host::Detail => bp.detail_compat_feedback = Some(props.flow),
+                Host::Properties => bp.properties_compat_feedback = Some(props),
+            }
+            assert!(consume_back(&mut bp), "this same editor also owns B/Esc on review");
+            let v = match host {
+                Host::Detail => bp.detail_compat_feedback.as_mut().unwrap(),
+                Host::Properties => &mut bp.properties_compat_feedback.as_mut().unwrap().flow,
+            };
+            assert!(v.stage == Stage::Reasons(0b0_1100) && v.view.is_some());
+            assert!(v.review.is_none() && v.draft.is_none() && v.intent.is_none() && v.presented.is_none());
+            assert_eq!(bp.focus.current, Some(v.action_row_id(REASONS.len(), Intent::ReviewReasons)));
+            assert!(v.apply(&state, Intent::Confirm).is_none());
+            assert!(v.apply(&state, Intent::ReviewReasons).is_none());
+            assert!(v.review.is_none(), "the real View has no verified response");
+            state.steam_id = 2;
+            v.poll(&state, &egui::Context::default());
+            assert!(v.draft.is_none() && v.review.is_none() && v.stage != Stage::Reasons(0b0_1100));
+        }
+    }
+
+    #[test]
+    fn w53_detail_feedback_async_retry_keeps_close_focus_without_replay() {
+        let context = egui::Context::default();
+        let confirmed = State { prompt: None, eligible: Some(true), existing: Some(Opinion::Agree) };
+        for (outcome, close_index) in [
+            (Event::Failed(Error::Rejected(15)), 1),
+            (Event::Failed(Error::Busy), 1),
+            (Event::Failed(Error::Unverified), 0),
+            (Event::ConfirmedOpinion(confirmed), 0),
+        ] {
+            for keep_outside in [false, true] {
+                let (mut bp, state, mut flow) = detail_fixture();
+                flow.set_stage(Stage::Result);
+                flow.event = Event::Submitting;
+                let close = flow.action_row_id(0, Intent::Close);
+                let outside = DetailTab::Activity.id();
+                bp.focus.current = Some(if keep_outside { outside } else { close });
+                flow.current_rows = vec![witnessed(close)];
+                flow.presented = Some(Presented { frame: 9, rows: flow.current_rows.clone() });
+                flow.intent = Some(Intent::Close);
+                flow.update_detail_rows(&mut bp, |v| v.project_event(outcome, &context));
+                let expected = flow.action_row_id(close_index, Intent::Close);
+                assert_ne!(close, expected, "the prior press must not survive a receipt");
+                assert_eq!(bp.focus.current, Some(if keep_outside { outside } else { expected }));
+                assert!(flow.intent.is_none() && flow.presented.is_none());
+                let scaled = RowProof { id: expected, rect: witnessed(expected).rect.expand(24.0) };
+                assert!(!continuing(flow.presented.as_ref(), 10, &[scaled]));
+                assert_eq!(flow.controls().iter().any(|(_, _, i)| *i == Intent::Retry), close_index == 1);
+                assert!(flow.apply(&state, Intent::Confirm).is_none());
+            }
+        }
     }
 
     #[test]

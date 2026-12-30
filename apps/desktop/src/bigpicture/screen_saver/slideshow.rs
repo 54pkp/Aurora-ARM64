@@ -9,11 +9,19 @@ const FADE: Duration = Duration::from_millis(300);
 const PROBE_STEP: Duration = Duration::from_millis(400);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1600);
 const PROBE_BUDGET: Duration = Duration::from_secs(6);
+const AUTO_PROBE_BACKOFF: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Candidate {
     pub app: AppId,
     pub uri: String,
+    source: String,
+}
+
+impl Candidate {
+    fn same_art(&self, other: &Self) -> bool {
+        self.app == other.app && self.source == other.source
+    }
 }
 
 /// The saver uses the same current-account personal history categories as
@@ -47,7 +55,7 @@ pub(super) fn candidate(app: AppId, source: &str, pixels: Vec2) -> Option<Candid
         || !pixels.x.is_finite() || !pixels.y.is_finite() || pixels.x <= 0.0 || pixels.y <= 0.0
     { return None; }
     let size = egui::vec2(pixels.x.clamp(1.0, 2048.0), pixels.y.clamp(1.0, 1536.0));
-    Some(Candidate { app, uri: format!("{}{}",
+    Some(Candidate { app, source: source.to_owned(), uri: format!("{}{}",
         crate::image_cache::CACHED_ART_PREFIX, ui::widgets::sized_url(source, size, false)) })
 }
 
@@ -90,18 +98,33 @@ impl Slideshow {
         *self = Self::new(Vec::new(), now);
     }
 
-    pub(super) fn reconcile_sources(&mut self, next: Vec<Candidate>, now: Instant) {
-        if self.sources == next { return; }
-        if self.current.as_ref().is_some_and(|art| !next.contains(&art.candidate)) {
+    pub(super) fn needs_variant_output_proof(&self, next: &[Candidate]) -> bool {
+        self.current.iter().chain(self.outgoing.iter()).any(|art| {
+            !next.contains(&art.candidate)
+                && next.iter().any(|choice| choice.same_art(&art.candidate))
+        })
+    }
+
+    pub(super) fn reconcile_sources(&mut self, next: Vec<Candidate>, now: Instant, output_proven: bool) {
+        let allowed = |art: &Art| next.contains(&art.candidate)
+            || (output_proven && next.iter().any(|choice| choice.same_art(&art.candidate)));
+        let retire_current = self.current.as_ref().is_some_and(|art| !allowed(art));
+        let retire_outgoing = self.outgoing.as_ref().is_some_and(|art| !allowed(art));
+        if retire_current {
             self.current = None;
             self.outgoing = None;
             self.switch_at = now;
-        }
-        if self.outgoing.as_ref().is_some_and(|art| !next.contains(&art.candidate)) {
+        } else if retire_outgoing {
             self.outgoing = None;
         }
+        // Re-evaluate authority even on identical next variants: the live
+        // output proof can disappear while a previous bucket is retained.
+        if self.sources == next && !retire_current { return; }
+        let replacement = self.current.as_ref().and_then(|art| next.iter().position(|choice|
+            choice.same_art(&art.candidate) && *choice != art.candidate));
         self.sources = next;
-        self.cursor = 0;
+        self.cursor = replacement.unwrap_or(0);
+        if replacement.is_some() { self.switch_at = now; }
         self.reset_round(now);
     }
 
@@ -133,7 +156,15 @@ impl Slideshow {
         now.saturating_duration_since(*self.probe_started.get_or_insert(now)) < PROBE_TIMEOUT
     }
 
-    pub fn tick(&mut self, ctx: &Context, now: Instant, reduced: bool) {
+    pub fn tick(&mut self, ctx: &Context, now: Instant, reduced: bool, automatic: bool) {
+        self.tick_with(ctx, now, reduced, automatic, |uri| {
+            ctx.try_load_texture(uri, TextureOptions::LINEAR, SizeHint::default()).ok()
+        });
+    }
+
+    fn tick_with(&mut self, ctx: &Context, now: Instant, reduced: bool, automatic: bool,
+        try_load: impl FnOnce(&str) -> Option<TexturePoll>,
+    ) {
         // Do not pin an evicted texture or blindly repaint its stale ID.
         if self.current.as_ref().is_some_and(|a| !a.retained(ctx)) {
             self.current = None;
@@ -158,6 +189,14 @@ impl Slideshow {
         }
         if self.sources.is_empty() { self.exhausted = true; return; }
         if !self.round_has_budget(now) {
+            if automatic && !self.has_art() && self.attempted < self.sources.len() {
+                // Yield before continuing the same authorized round. Keep
+                // both the visited count and a pending candidate's timeout.
+                self.round_at = None;
+                self.probe_due = now + AUTO_PROBE_BACKOFF;
+                ctx.request_repaint_after(AUTO_PROBE_BACKOFF);
+                return;
+            }
             self.exhausted = true;
             if self.has_art() {
                 self.switch_at = now + HOLD;
@@ -166,25 +205,27 @@ impl Slideshow {
             return;
         }
         let choice = self.sources[self.cursor].clone();
-        if self.current.as_ref().is_some_and(|art| art.candidate.app == choice.app) {
+        let replacement = self.current.as_ref().is_some_and(|art|
+            art.candidate.same_art(&choice) && art.candidate.uri != choice.uri);
+        if !replacement && self.current.as_ref().is_some_and(|art| art.candidate.app == choice.app) {
             self.advance(now);
             ctx.request_repaint_after(PROBE_STEP);
             return;
         }
-        match ctx.try_load_texture(&choice.uri, TextureOptions::LINEAR, SizeHint::default()) {
-            Ok(TexturePoll::Ready { texture }) if texture.size.x.is_finite()
+        match try_load(&choice.uri) {
+            Some(TexturePoll::Ready { texture }) if texture.size.x.is_finite()
                 && texture.size.y.is_finite() && texture.size.x > 0.0 && texture.size.y > 0.0
                 && crate::image_cache::retain_linear_still_for_pass(ctx, &choice.uri, texture.id) =>
             {
                 let old = self.current.replace(Art { candidate: choice, texture });
-                self.outgoing = if reduced { None } else { old };
+                self.outgoing = if reduced || replacement { None } else { old };
                 self.changed_at = now;
                 self.switch_at = now + HOLD;
                 self.advance(now);
                 self.reset_round(now + HOLD);
                 ctx.request_repaint_after(if self.outgoing.is_some() { Duration::from_millis(33) } else { HOLD });
             }
-            Ok(TexturePoll::Pending { .. }) if self.candidate_can_wait(now) => {
+            Some(TexturePoll::Pending { .. }) if self.candidate_can_wait(now) => {
                 self.probe_due = now + PROBE_STEP;
                 ctx.request_repaint_after(PROBE_STEP);
             }
@@ -349,9 +390,9 @@ mod tests {
     #[test]
     fn w52_saver_art_reconciliation_drops_disallowed_presented_and_pending_candidates() {
         let now = Instant::now();
-        let a = Candidate { app: 1, uri: "fixture:a".into() };
-        let b = Candidate { app: 2, uri: "fixture:b".into() };
-        let c = Candidate { app: 3, uri: "fixture:c".into() };
+        let a = Candidate { app: 1, uri: "fixture:a".into(), source: "fixture:a".into() };
+        let b = Candidate { app: 2, uri: "fixture:b".into(), source: "fixture:b".into() };
+        let c = Candidate { app: 3, uri: "fixture:c".into(), source: "fixture:c".into() };
         let mut slides = Slideshow::new(vec![a.clone(), b.clone(), c.clone()], now);
         let art = |candidate, id| Art { candidate,
             texture: SizedTexture { id: egui::TextureId::Managed(id), size: Vec2::splat(2.0) } };
@@ -360,17 +401,122 @@ mod tests {
         slides.cursor = 2;
         slides.probe_started = Some(now);
 
-        slides.reconcile_sources(vec![a.clone()], now);
+        slides.reconcile_sources(vec![a.clone()], now, true);
         assert!(slides.outgoing.is_none());
         assert!(slides.probe_started.is_none());
         assert_eq!(slides.sources[slides.cursor], a);
         assert!(slides.has_art(), "the still-eligible art is not dropped");
-        slides.reconcile_sources(vec![b], now);
+        slides.reconcile_sources(vec![b], now, true);
         assert!(!slides.has_art(), "the retired current frame cannot crossfade out");
         assert!(slides.outgoing.is_none());
         slides.retire_art(now);
         assert!(slides.sources.is_empty());
         assert!(slides.probe_started.is_none());
+    }
+
+    #[test]
+    fn w53_saver_resize_reuses_live_authorized_art_until_new_bucket_ready() {
+        let ctx = Context::default();
+        let now = Instant::now();
+        let source = "https://fixture.invalid/hero.jpg";
+        let old = candidate(7, source, egui::vec2(1280.0, 720.0)).unwrap();
+        let resized = candidate(7, source, egui::vec2(1920.0, 1080.0)).unwrap();
+        let changed = candidate(7, "https://fixture.invalid/header.jpg",
+            egui::vec2(1920.0, 1080.0)).unwrap();
+        assert_ne!(old.uri, resized.uri);
+        let alloc = |c: &Candidate| ctx.load_texture(&c.uri,
+            egui::ColorImage::filled([4, 2], Color32::WHITE), TextureOptions::LINEAR);
+        let old_handle = alloc(&old);
+        let response = |id| TexturePoll::Ready {
+            texture: SizedTexture { id, size: egui::vec2(4.0, 2.0) }
+        };
+        let mut slides = Slideshow::new(vec![old.clone()], now);
+        slides.tick_with(&ctx, now, false, true, |_| Some(response(old_handle.id())));
+        assert!(slides.needs_variant_output_proof(&[resized.clone()]));
+        let resized_at = now + PROBE_STEP;
+        slides.reconcile_sources(vec![resized.clone()], resized_at, true);
+        slides.tick_with(&ctx, resized_at, false, true, |uri| {
+            assert_eq!(uri, resized.uri.as_str());
+            Some(TexturePoll::Pending { size: None })
+        });
+        assert_eq!(slides.current.as_ref().unwrap().texture.id, old_handle.id());
+
+        let mut lost_proof = slides.clone();
+        lost_proof.reconcile_sources(vec![resized.clone()], resized_at, false);
+        assert!(!lost_proof.has_art());
+        let mut revoked = slides.clone();
+        revoked.reconcile_sources(vec![changed], resized_at, true);
+        assert!(!revoked.has_art(), "same app does not authorize another artwork URI");
+
+        let new_handle = alloc(&resized);
+        let mut stale = slides.clone();
+        stale.current.as_mut().unwrap().texture.id = new_handle.id();
+        stale.tick_with(&ctx, resized_at + PROBE_STEP, false, true, |_| None);
+        assert!(!stale.has_art(), "a texture owned by another URI is not retained");
+
+        slides.tick_with(&ctx, resized_at + PROBE_STEP, false, true,
+            |_| Some(response(new_handle.id())));
+        assert_eq!(slides.current.as_ref().unwrap().texture.id, new_handle.id());
+        assert!(slides.outgoing.is_none(), "new bucket does not crossfade the same art");
+    }
+
+    #[test]
+    fn w53_saver_auto_probe_reaches_last_authorized_cached_variant() {
+        let ctx = Context::default();
+        let now = Instant::now();
+        let candidates: Vec<_> = (1..=16).map(|app| {
+            candidate(app, &format!("https://fixture.invalid/{app}.jpg"),
+                egui::vec2(1280.0, 720.0)).unwrap()
+        }).collect();
+        let tail = &candidates[15].uri;
+        let handle = ctx.load_texture(tail, egui::ColorImage::filled([2, 2], Color32::WHITE),
+            TextureOptions::LINEAR);
+        let mut automatic = Slideshow::new(candidates.clone(), now);
+        let mut preview = Slideshow::new(candidates.clone(), now);
+        let mut with_pending = Slideshow::new(candidates.clone(), now);
+        for (index, candidate) in candidates.iter().take(15).enumerate() {
+            let at = now + PROBE_STEP * index as u32;
+            let miss = |uri: &str| { assert_eq!(uri, candidate.uri.as_str()); None };
+            automatic.tick_with(&ctx, at, false, true, miss);
+            preview.tick_with(&ctx, at, false, false, miss);
+            if index < 14 {
+                with_pending.tick_with(&ctx, at, false, true, miss);
+            } else {
+                with_pending.tick_with(&ctx, at, false, true, |_| {
+                    Some(TexturePoll::Pending { size: None })
+                });
+            }
+        }
+        let boundary = now + PROBE_BUDGET;
+        automatic.tick_with(&ctx, boundary, false, true, |_| panic!("budget must yield"));
+        preview.tick_with(&ctx, boundary, false, false, |_| panic!("preview stays bounded"));
+        assert!(!automatic.exhausted_without_art());
+        assert!(preview.exhausted_without_art());
+        assert_eq!(automatic.attempted, 15);
+        with_pending.tick_with(&ctx, boundary, false, true, |_| panic!("budget must yield"));
+        assert_eq!(with_pending.attempted, 14);
+        assert_eq!(with_pending.probe_started, Some(now + PROBE_STEP * 14));
+        with_pending.tick_with(&ctx, boundary + AUTO_PROBE_BACKOFF + PROBE_STEP, false, true,
+            |_| Some(TexturePoll::Pending { size: None }));
+        assert_eq!(with_pending.attempted, 15, "split cannot restart the candidate timeout");
+        with_pending.tick_with(&ctx, boundary + AUTO_PROBE_BACKOFF + PROBE_STEP * 2, false, true,
+            |uri| {
+                assert_eq!(uri, tail.as_str());
+                Some(TexturePoll::Ready {
+                    texture: SizedTexture { id: handle.id(), size: Vec2::splat(2.0) }
+                })
+            });
+        assert_eq!(with_pending.current.as_ref().unwrap().candidate.app, 16);
+        automatic.tick_with(&ctx, boundary + AUTO_PROBE_BACKOFF, false, true, |uri| {
+            assert_eq!(uri, tail.as_str());
+            Some(TexturePoll::Ready {
+                texture: SizedTexture { id: handle.id(), size: Vec2::splat(2.0) }
+            })
+        });
+        assert_eq!(automatic.current.as_ref().unwrap().candidate.app, 16);
+        automatic.retire_art(boundary + AUTO_PROBE_BACKOFF);
+        assert!(!automatic.has_art());
+        assert!(automatic.sources.is_empty());
     }
 
     #[test]
@@ -399,6 +545,7 @@ mod tests {
         let sources = [7, 8].into_iter().map(|app| Candidate {
             app,
             uri: String::new(), // Clock-only fixture; never passed to a loader.
+            source: String::new(),
         }).collect();
         let mut state = Slideshow::new(sources, now);
         state.reset_round(now + HOLD);

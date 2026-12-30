@@ -294,6 +294,7 @@ struct Saver {
     source_switch_at:Option<Instant>,
     shot_wait_since:Option<Instant>,
     preview_first_draw:Option<Instant>,
+    preview_aperture_since: Option<Instant>,
     exhausted: bool,
     preview_armed: Option<Instant>,
     preview_ticket: Option<PreviewRequest>,
@@ -333,6 +334,11 @@ impl WakeFence {
 impl Saver {
     fn pending_preview_back(&self, press: Press) -> bool {
         self.started.is_none() && self.preview_ticket.is_some() && press == Press::B
+    }
+
+    fn preview_budget_start(&self) -> Option<Instant> {
+        [self.preview_first_draw, self.started, self.preview_aperture_since]
+            .into_iter().flatten().min()
     }
 
     fn owns_visible_or_draining_input(&self) -> bool {
@@ -412,8 +418,8 @@ impl Saver {
     }
 
     fn full_cover(rect:egui::Rect,clip:egui::Rect)->bool {
-        // The art painter can return true for a partial intersection. Only
-        // the actual whole root paint region permits a quiet link sample.
+        // A partial intersection cannot replace ordinary ROOT or create
+        // a new wake-input owner; the quiet sample needs the same cover.
         slideshow::paint_clip(rect,clip)==Some(rect)
     }
 
@@ -427,11 +433,11 @@ impl Saver {
     ) -> bool {
         // A pass that will be discarded can draw without ever presenting
         // a cover. Only a retained paint may acquire wake-input ownership.
-        if discarded {
+        if discarded || !full_cover {
             return false;
         }
         self.started.get_or_insert(now);
-        self.settled_draw_frame = (kind == Kind::Automatic && full_cover).then_some(frame);
+        self.settled_draw_frame = (kind == Kind::Automatic).then_some(frame);
         true
     }
 
@@ -450,6 +456,7 @@ impl Saver {
         self.source_switch_at=None;
         self.shot_wait_since=None;
         self.preview_first_draw=None;
+        self.preview_aperture_since = None;
         self.prefer_shots=false;
         self.started = None;
         self.settled_draw_frame = None;
@@ -1160,8 +1167,8 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
         super::system::SystemStatus::retire_saver_power_origin(&ctx);
         None
     };
-    let timeout = saver.preview_first_draw.or(saver.started).is_some_and(|t| kind == Kind::Preview
-        && now.checked_duration_since(t).is_none_or(|elapsed| elapsed >= PREVIEW_LIMIT));
+    let timeout = kind == Kind::Preview && saver.preview_budget_start()
+        .is_some_and(|t| now.checked_duration_since(t).is_none_or(|elapsed| elapsed >= PREVIEW_LIMIT));
     let scope_lost = saver.scope_lost(current);
     let automatic_reset = !scope_lost && current.is_some_and(|s| s.kind == Kind::Automatic
         && saver.automatic_interval_lost(now, idle, s.minutes));
@@ -1245,6 +1252,7 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
         retire_shot_media();
         saver.source_switch_at=None;saver.prefer_shots=allow_shots;
         saver.shot_wait_since=None;saver.preview_first_draw=None;
+        saver.preview_aperture_since = None;
         saver.preview_ticket = Some(ticket);
         saver.exhausted = false;
         saver.slides = None;
@@ -1283,6 +1291,9 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
     // Re-evaluate hidden/ownership and availability immediately before any
     // paint; pending art and scope changes never grant input ownership.
     let rect = ui.max_rect();
+    let full_cover = ui.is_visible() && Saver::full_cover(rect, ui.clip_rect());
+    let discarded = ctx.will_discard();
+    let can_cover = full_cover && !discarded;
     if current.kind == Kind::Preview && slideshow::paint_clip(rect, ui.clip_rect()).is_none() {
         finish_preview_return(&mut saver, PreviewStatus::NotAllowed, app, &ctx, ui.is_enabled() && ui.is_visible());
         saver.retire_cover(now);
@@ -1321,7 +1332,12 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
     }
     if let Ok(candidates) = next {
         if let Some(art) = saver.slides.as_mut() {
-            art.reconcile_sources(candidates, now);
+            // A cached older size can be lent only to this still-authorized
+            // ROOT with fresh passive output evidence; it grants no lease.
+            let output_proven = !art.needs_variant_output_proof(&candidates)
+                || crate::odin_sway::feedback::live_display_feedback(wake_epoch)
+                    .output_flip.is_some();
+            art.reconcile_sources(candidates, now, output_proven);
         } else if ready {
             saver.preview_armed = None;
             saver.slides = Some(slideshow::Slideshow::new(candidates, now));
@@ -1336,35 +1352,40 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
         saver.prefer_shots=!saver.prefer_shots;saver.source_switch_at=Some(now+slideshow::HOLD);
     }
     let art_ready=saver.slides.as_mut().is_some_and(|slides|{
-        slides.tick(&ctx,now,reduced);slides.has_art()
+        slides.tick(&ctx, now, reduced, current.kind == Kind::Automatic);
+        slides.has_art()
     });
-    let paint_shots=(saver.prefer_shots||!art_ready)&&!ctx.will_discard();
+    let paint_shots = (saver.prefer_shots || !art_ready) && can_cover;
     let shot = if allow_shots {
         poll_owned_shots(app, ui, current, rect, now, paint_shots, visible.as_ref())
     } else {
         retire_shot_media();
         ShotPaint::Off
     };
-    let drawn=shot==ShotPaint::Drawn||
-        saver.slides.as_ref().is_some_and(|slides|slides.paint(ui,rect,now,reduced));
+    let drawn = can_cover && (shot == ShotPaint::Drawn
+        || saver.slides.as_ref().is_some_and(|slides| slides.paint(ui, rect, now, reduced)));
+    let owns_root = drawn && saver.retain_draw(frame, now, current.kind, full_cover, discarded);
     if drawn&&allow_shots&&saver.source_switch_at.is_none(){
         saver.source_switch_at=Some(now+slideshow::HOLD);
     }
     if let Some(at)=saver.source_switch_at{ctx.request_repaint_after(at.saturating_duration_since(now));}
-    if drawn {
-        if saver.retain_draw(
-            frame, now, current.kind, Saver::full_cover(rect, ui.clip_rect()), ctx.will_discard(),
-        ) {
-            if current.kind==Kind::Preview&&allow_shots{
-                saver.preview_first_draw.get_or_insert(now);
-            }
-            saver.shot_wait_since=None;
-            if let Some(ticket) = saver.preview_ticket { report_preview(ticket, PreviewStatus::Started); }
+    if owns_root {
+        if current.kind == Kind::Preview {
+            saver.preview_first_draw.get_or_insert(now);
         }
+        saver.shot_wait_since = None;
+        if let Some(ticket) = saver.preview_ticket { report_preview(ticket, PreviewStatus::Started); }
         // A caller skipping normal drawing must not postpone security/power
         // observation until the next slideshow transition.
         ctx.request_repaint_after(SAFETY_RECHECK);
-    } else {
+    } else if !discarded {
+        // Let ordinary ROOT draw. A retained partial pass has no cover.
+        // Do not make an old preview's maximum lifetime start over on resize.
+        if !can_cover && current.kind == Kind::Preview
+            && (art_ready || shot == ShotPaint::Ready) {
+            saver.preview_aperture_since.get_or_insert(now);
+            ctx.request_repaint_after(SAFETY_RECHECK);
+        }
         saver.started = None;
         saver.settled_draw_frame = None;
         if saver.slides.as_ref().is_some_and(|s| s.exhausted_without_art())
@@ -1389,15 +1410,20 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
                 if let Some(ticket)=saver.preview_ticket{report_preview(ticket,PreviewStatus::Loading);}
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
-        } else if current.kind == Kind::Preview && (was_active
+        } else if can_cover && current.kind == Kind::Preview && (was_active
             || saver.slides.as_ref().is_some_and(|slides| slides.has_art())) {
             saver.slides = None;
             retire_shot_media();
             finish_preview_return(&mut saver, PreviewStatus::Revoked,app,&ctx, ui.is_enabled() && ui.is_visible());
         }
     }
+    if current.kind == Kind::Preview {
+        if let Some(start) = saver.preview_budget_start() {
+            ctx.request_repaint_after(PREVIEW_LIMIT.saturating_sub(now.saturating_duration_since(start)));
+        }
+    }
     ctx.data_mut(|d| d.insert_temp(state_id(), saver));
-    drawn
+    owns_root
 }
 
 #[cfg(test)]
@@ -1907,6 +1933,36 @@ mod tests {
         assert!(!saver.retain_draw(13, visible, Kind::Automatic, true, true));
         assert_eq!(saver.settled_draw_frame, Some(12), "discard is not a new quiet-sample witness");
         assert!(saver.consume_confirm_edge(true), "retain the previous visible cover's wake ownership");
+    }
+
+    #[test]
+    fn w53_saver_partial_first_cover_leaves_root_input_unowned() {
+        let now = Instant::now();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 100.0));
+        let partial = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+        assert_eq!(slideshow::paint_clip(rect, partial), Some(partial));
+        for kind in [Kind::Automatic, Kind::Preview] {
+            let mut saver = Saver::default();
+            assert!(!saver.retain_draw(1, now, kind, Saver::full_cover(rect, partial), false));
+            assert!(!saver.retain_draw(1, now, kind, true, true));
+            assert!(!saver.consume_confirm_edge(true));
+            assert!(!saver.owns_visible_or_draining_input());
+            assert!(saver.started.is_none());
+            if kind == Kind::Preview {
+                saver.preview_aperture_since = Some(now);
+            }
+            let later = now + Duration::from_secs(5);
+            assert!(saver.retain_draw(2, later, kind, Saver::full_cover(rect, rect), false));
+            if kind == Kind::Preview {
+                saver.preview_first_draw = Some(later);
+                assert_eq!(saver.preview_budget_start(), Some(now));
+            }
+            assert!(saver.consume_confirm_edge(true));
+            assert!(saver.fence.swallow(2, true));
+            assert!(saver.fence.swallow(2, false));
+            assert!(saver.fence.swallow(3, false));
+            assert!(!saver.fence.swallow(4, false));
+        }
     }
 
     #[test]

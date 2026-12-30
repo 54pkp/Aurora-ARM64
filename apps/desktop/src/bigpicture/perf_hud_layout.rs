@@ -820,13 +820,32 @@ fn format_proc_metric(percent: Option<f32>, temp_c: Option<f32>) -> String {
     format!("{} {}", format_percent(percent), format_temp_c(temp_c))
 }
 
-fn format_battery_compact(snapshot: &PerfHudSnapshot, pack: PackReadout) -> String {
-    let metrics = pack.text().unwrap_or_else(|| MISSING_METRIC.to_owned());
-    format!("{} {metrics}", format_percent(snapshot.battery_percent))
+/// A live projection is indivisible: never pair the current ETA with the
+/// snapshot's older direction, percentage or terminal measurement.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct HudBatteryValues {
+    pub(crate) percent: Option<f32>,
+    pub(crate) pack: PackReadout,
+    pub(crate) eta_mins: Option<u32>,
+    pub(crate) eta_charging: Option<bool>,
 }
 
-fn format_battery_full(snapshot: &PerfHudSnapshot, pack: PackReadout, locale: HudLocale) -> String {
-    format!("{} ({})", format_battery_compact(snapshot, pack), format_eta(snapshot.battery_eta_mins, locale))
+impl HudBatteryValues {
+    fn from_snapshot(snapshot: &PerfHudSnapshot, pack: PackReadout) -> Self {
+        Self { percent: snapshot.battery_percent, pack, eta_mins: snapshot.battery_eta_mins, eta_charging: None }
+    }
+
+    fn format_compact(self) -> String {
+        let metrics = self.pack.text().unwrap_or_else(|| MISSING_METRIC.to_owned());
+        format!("{} {metrics}", format_percent(self.percent))
+    }
+
+    fn format_full(self, locale: HudLocale) -> String {
+        let flow = match self.eta_charging {
+            Some(true) => "↑", Some(false) => "↓", None => "",
+        };
+        format!("{} ({flow}{})", self.format_compact(), format_eta(self.eta_mins, locale))
+    }
 }
 
 // Both actual power-flow glyphs are accounted for in the invisible floor.
@@ -834,16 +853,16 @@ fn format_battery_full(snapshot: &PerfHudSnapshot, pack: PackReadout, locale: Hu
 // sampled value or a placeholder printed after withdrawal of a reading.
 const BATTERY_VALUE_FLOOR:&str="100% ↑↓250.0\u{00a0}W · 150.0\u{00a0}°C";
 
-fn battery_segment(snapshot:&PerfHudSnapshot,pack:PackReadout,locale:HudLocale,label:&str,full:bool)->HudSegment {
-    let tone=battery_tone(snapshot.battery_percent);
+fn battery_segment(battery: HudBatteryValues, locale: HudLocale, label: &str, full: bool) -> HudSegment {
+    let tone = battery_tone(battery.percent);
     let segment = if full{
         // Measurements above this ordinary ETA floor still win at actual
         // glyph width. Localized hour/minute tokens use the real format.
-        let eta=format_eta(Some(snapshot.battery_eta_mins.unwrap_or(0).max(99*60+59)),locale);
-        HudSegment::new(label,format_battery_full(snapshot,pack,locale),tone)
-            .stable_value_width(format!("{BATTERY_VALUE_FLOOR} ({eta})"))
+        let eta=format_eta(Some(battery.eta_mins.unwrap_or(0).max(99*60+59)),locale);
+        HudSegment::new(label,battery.format_full(locale),tone)
+            .stable_value_width(format!("{BATTERY_VALUE_FLOOR} (↑{eta})"))
     }else{
-        HudSegment::new(label,format_battery_compact(snapshot,pack),tone)
+        HudSegment::new(label,battery.format_compact(),tone)
             .stable_value_width(BATTERY_VALUE_FLOOR)
     };
     segment.gameplay_reading()
@@ -925,6 +944,7 @@ fn layout_with_pack(
     }
 
     let l = labels_for(locale);
+    let battery = rates.live_battery.unwrap_or_else(|| HudBatteryValues::from_snapshot(snapshot, pack));
     let raw_scale = viewport.height() / 1080.0;
     let scale = if raw_scale.is_finite() {
         raw_scale.clamp(0.65, 2.0)
@@ -1048,7 +1068,7 @@ fn layout_with_pack(
             segs.push(ft_seg());
             segs.push(cpu_seg());
             segs.push(gpu_seg());
-            segs.push(battery_segment(snapshot,pack,locale,l.battery,false));
+            segs.push(battery_segment(battery,locale,l.battery,false));
 
             let panel = anchor_corner_rect(viewport, vec2(viewport.width(), (36.0 * scale).round()),
                 margin, HudCorner::TopLeft);
@@ -1077,7 +1097,7 @@ fn layout_with_pack(
             rows.push(HudRow::single(gpu_seg()));
             rows.extend(cpu_clock_row());
             rows.extend(sensor_row());
-            rows.push(HudRow::single(battery_segment(snapshot,pack,locale,l.battery,true)));
+            rows.push(HudRow::single(battery_segment(battery,locale,l.battery,true)));
 
             let spark_h = if has_frametime_history { (38.0 * scale).round() } else { 0.0 };
             let spark_gap = if has_frametime_history { (6.0 * scale).round() } else { 0.0 };
@@ -1124,7 +1144,7 @@ fn layout_with_pack(
                 format_memory_mib(snapshot.vram_used_mib, snapshot.vram_total_mib),
                 if snapshot.vram_used_mib.is_some() { MetricTone::Normal } else { MetricTone::Muted },
             )));
-            rows.push(HudRow::single(battery_segment(snapshot,pack,locale,l.battery,true)));
+            rows.push(HudRow::single(battery_segment(battery,locale,l.battery,true)));
             let scanout_val = format_scanout_mode(snapshot.scanout_mode.as_deref());
             let scanout_tone = if scanout_val == MISSING_METRIC {
                 MetricTone::Muted
@@ -1374,6 +1394,7 @@ fn managed_standalone_observation(
 /// long text remain borrowed from the original measured snapshot.
 #[derive(Clone, Copy)]
 struct HudRates {
+    live_battery: Option<HudBatteryValues>,
     native_fps: Option<f32>,
     framegen_output_fps: Option<f32>,
     generated_frames: Option<u64>,
@@ -1405,6 +1426,7 @@ impl HudRates {
                 cpu_percent: snapshot.cpu_percent,
                 gpu_percent: snapshot.gpu_percent,
                 host_sensors: snapshot.host_sensors,
+                live_battery: None,
                 ram_mib: (snapshot.ram_used_mib, snapshot.ram_total_mib),
             }
         } else {
@@ -1417,9 +1439,32 @@ impl HudRates {
                 cpu_percent: snapshot.cpu_percent,
                 gpu_percent: snapshot.gpu_percent,
                 host_sensors: snapshot.host_sensors,
+                live_battery: None,
                 ram_mib: (snapshot.ram_used_mib, snapshot.ram_total_mib),
             }
         }
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn with_host_battery(
+        mut self, level: PerfOverlayLevel, managed_game: bool, snapshot: &PerfHudSnapshot,
+        read: impl FnOnce() -> Option<(HudBatteryValues, std::time::Duration)>,
+    ) -> (Self, Option<std::time::Duration>) {
+        if level < PerfOverlayLevel::HorizontalBar || snapshot.pack != PackReadout::default()
+            || snapshot.battery_eta_mins.is_some() {
+            return (self, None);
+        }
+        let Some((mut battery, remaining)) = read() else { return (self, None) };
+        if remaining.is_zero() { return (self, None); }
+        if !managed_game || level < PerfOverlayLevel::DetailVertical {
+            battery.eta_mins = None;
+            battery.eta_charging = None;
+        }
+        let shown = battery.percent.is_some() || battery.pack.system_power_watts.is_some()
+            || battery.pack.terminal_watts.is_some() || battery.pack.temp_tenths_c.is_some()
+            || battery.eta_mins.is_some();
+        self.live_battery = Some(battery);
+        (self, shown.then_some(remaining))
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1514,27 +1559,23 @@ fn paint_perf_hud_with_observation_and_menu(
         }
         rates
     };
-    // Production overlay snapshots carry the battery percent but not its terminal
-    // measurement. Reuse the Odin background refresh; never read sysfs in a frame.
+    // Hook and passive managed HUD use the same worker receipt. Only repaint
+    // at its original expiry; no second lookup, synchronous probe or polling.
     #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
-    let live = (level >= PerfOverlayLevel::HorizontalBar && snapshot.pack == PackReadout::default())
-        .then(super::system::SystemStatus::latest_hud_pack_readout).flatten();
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
-    let live: Option<(PackReadout, std::time::Duration)> = None;
-    // A resident HUD must withdraw an expired numeric sample even when
-    // there is no input or a subsequent worker result. This is a one-shot
-    // repaint at the original ticket boundary, not a telemetry poll.
-    if let Some((pack, remaining)) = live.filter(|(pack, _)| *pack != PackReadout::default()) {
-        let _ = pack;
-        ctx.request_repaint_after(remaining);
-    }
+    let rates = {
+        let (rates, remaining) = rates.with_host_battery(
+            level, managed_game, snapshot, super::system::SystemStatus::latest_hud_pack_readout,
+        );
+        if let Some(remaining) = remaining { ctx.request_repaint_after(remaining); }
+        rates
+    };
     // A display-only approximate FT never feeds the L4 range/plot. Actual
     // successful-present data, if available, wins over this scalar estimate.
     let estimate = (managed_game && level != PerfOverlayLevel::FpsOnly)
         .then(|| window_interval_ms(rates.native_fps)).flatten();
     let viewport = native.map_or_else(|| ctx.content_rect(), |scope| ctx.content_rect().intersect(scope.clip));
     let mut layout = layout_with_pack(
-        level, snapshot, live.map(|(pack, _)| pack).unwrap_or(snapshot.pack),
+        level, snapshot, snapshot.pack,
         viewport, corner, locale, rates, estimate,
     )?;
     // Use this paint's passive text receipt or real ROOT chrome, not an old
@@ -2638,6 +2679,42 @@ mod tests {
     }
 
     #[test]
+    fn hud_battery_level_gate_keeps_direction_and_expiry_on_the_same_ticket() {
+        use std::time::Duration;
+        let snapshot = PerfHudSnapshot { battery_percent: Some(91.0), ..Default::default() };
+        let base = HudRates::from_snapshot(&snapshot, None);
+        for level in [PerfOverlayLevel::Off, PerfOverlayLevel::FpsOnly] {
+            let (rates, expiry) = base.with_host_battery(level, true, &snapshot, || panic!("L1 may not read"));
+            assert!(rates.live_battery.is_none() && expiry.is_none());
+        }
+        for (charging, minutes) in [(false, 38), (true, 19)] {
+            let battery = HudBatteryValues {
+                percent: Some(42.0), pack: PackReadout::new(Some(12_000), Some(315), Some(charging), Some(charging)),
+                eta_mins: Some(minutes), eta_charging: Some(charging),
+            };
+            for level in [PerfOverlayLevel::HorizontalBar, PerfOverlayLevel::DetailVertical, PerfOverlayLevel::FullVertical] {
+                let (rates, expiry) = base.with_host_battery(level, true, &snapshot,
+                    || Some((battery, Duration::from_secs(3))));
+                assert_eq!(expiry, Some(Duration::from_secs(3)));
+                for locale in [HudLocale::En, HudLocale::ZhCn] {
+                    let layout = layout_with_pack(level, &snapshot, snapshot.pack, viewport_1080p(),
+                        HudCorner::TopLeft, locale, rates, None).unwrap();
+                    let text = flat_text(&layout);
+                    let eta = format!("({}{})", if charging { "↑" } else { "↓" }, format_eta(Some(minutes), locale));
+                    assert!(text.contains("42%") && !text.contains("91%") && text.contains("31.5"), "{text}");
+                    assert_eq!(text.contains(&eta), level >= PerfOverlayLevel::DetailVertical, "{text}");
+                }
+            }
+        }
+        let held = PerfHudSnapshot { pack: PackReadout::new(Some(1200), None, Some(false), Some(false)), ..Default::default() };
+        let (rates, expiry) = base.with_host_battery(PerfOverlayLevel::FullVertical, true, &held,
+            || panic!("cannot complete a partial snapshot from another ticket"));
+        assert!(rates.live_battery.is_none() && expiry.is_none());
+        let (rates, expiry) = base.with_host_battery(PerfOverlayLevel::FullVertical, true, &snapshot, || None);
+        assert!(rates.live_battery.is_none() && expiry.is_none());
+    }
+
+    #[test]
     fn w51_invalid_preferred_power_keeps_valid_terminal_and_temperature() {
         let pack = PackReadout { system_power_watts: Some(f32::NAN),
             terminal_watts: Some(12.5), temp_tenths_c: Some(310), charging: Some(false),
@@ -3523,8 +3600,9 @@ mod tests {
                         let geometry=(layout.panel_rect,layout.sparkline_rect,rows);
                         if let Some(prior)=&previous{assert_eq!(prior,&geometry,"{level:?} {locale:?} {ppp}");}
                         previous=Some(geometry);
-                        let expected=if level==PerfOverlayLevel::HorizontalBar{format_battery_compact(&snap,pack)}
-                            else{format_battery_full(&snap,pack,locale)};
+                        let battery=HudBatteryValues::from_snapshot(&snap,pack);
+                        let expected=if level==PerfOverlayLevel::HorizontalBar{battery.format_compact()}
+                            else{battery.format_full(locale)};
                         let mut ink=Vec::new();
                         let mut painted=Vec::new();
                         for shape in &out.shapes {
