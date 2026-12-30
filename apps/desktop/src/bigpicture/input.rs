@@ -459,7 +459,7 @@ impl super::BigPicture {
         } else if let Some(rx) = &self.pad {
             rx.try_iter().for_each(drop);
         }
-        self.discard_root_input();
+        self.discard_root_input(Some(ctx));
         self.invalidate_pad_test();
         self.odin.invalidate_input(preparing);
     }
@@ -468,7 +468,7 @@ impl super::BigPicture {
     // another frame. The independent in-game layer keeps its own focus.
     pub(crate) fn discard_hidden_input(&mut self) {
         pad_voice::arm(None);
-        self.discard_root_input();
+        self.discard_root_input(None);
         if let Some(rx) = &self.pad {
             for event in rx.try_iter() {
                 if let PadEvent::Connected(n) = event {
@@ -518,7 +518,7 @@ impl super::BigPicture {
         detached
     }
 
-    fn discard_root_input(&mut self) {
+    fn discard_root_input(&mut self, ctx: Option<&egui::Context>) {
         reset_voice_ptt();
         drop(self.quick_access.take());
         self.menu = None;
@@ -539,8 +539,11 @@ impl super::BigPicture {
         self.osk.alt = false;
         self.osk.shift = false;
         self.osk.focus.pause_frame();
-        self.osk.set_confirm_down(false);
+        self.osk.cancel_confirm();
         self.osk.update_touchpads(Default::default(), false);
+        if let Some(ctx) = ctx {
+            super::observe_quick_chat_confirm_down(ctx, false);
+        }
     }
 }
 
@@ -1281,6 +1284,7 @@ pub(super) fn clear_quicktest_frame_input(bp: &mut super::BigPicture, ctx: &egui
     bp.osk.cancel_confirm();
     bp.osk.set_launcher_osk_x_down(false);
     bp.osk.update_touchpads(Default::default(), false);
+    super::observe_quick_chat_confirm_down(ctx, false);
     ctx.stop_dragging();
     ctx.input_mut(|i| {
         i.events.retain(|e| matches!(e, egui::Event::WindowFocused(_)));
@@ -2942,6 +2946,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
     let mut touches = PadTouches::default();
     let mut confirm = ConfirmHold::default();
     let mut osk_x_hold = OskXHold::default();
+    let mut revoked_confirm = false;
+    let mut revoked_touches = false;
     let mut revoked_osk_x = false;
     let mut sheet_sent = false;
     let mut presses = Vec::new();
@@ -2990,7 +2996,9 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 }
                 presses.clear();
                 connected = None;
+                revoked_touches |= touches.owner.is_some();
                 touches = PadTouches::default();
+                revoked_confirm |= confirm.owner.is_some();
                 confirm = ConfirmHold::default();
                 revoked_osk_x |= osk_x_hold.cancel();
                 publish_guide_family(&ctx, 0);
@@ -3037,8 +3045,10 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 for state in held.values_mut() {
                     state.rebaseline(state.last_raw);
                 }
+                revoked_confirm |= confirm.owner.is_some();
                 confirm = ConfirmHold::default();
                 revoked_osk_x |= osk_x_hold.cancel();
+                revoked_touches |= touches.owner.is_some();
                 touches = PadTouches::default();
             }
             current & 1 == 0
@@ -3049,19 +3059,31 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
         // retirement can overtake this entire batch; the old epoch stays on
         // its events and is rejected at the real drain.
         let quicktest_batch = quicktest_release.as_ref().map(|release| release.lock().begin_batch_with_fallback());
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some((_, pending, fallback)) = &quicktest_batch {
-            rebaseline_quicktest_sources(&mut held, pending, frame.as_ref().ok());
-            let mut retired = rebaseline_quicktest_fallbacks(&mut held, &mut fallback_fences, fallback,
-                client::pads::fallback_quicktest_current);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let mut retired = {
+                rebaseline_quicktest_sources(&mut held, pending, frame.as_ref().ok());
+                rebaseline_quicktest_fallbacks(&mut held, &mut fallback_fences, fallback,
+                    client::pads::fallback_quicktest_current)
+            };
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let mut retired = {
+                let _ = fallback;
+                std::collections::BTreeSet::new()
+            };
             retired.extend(pending.iter().copied());
             if !retired.is_empty() {
                 reader_view.retire();
                 if confirm.owner.is_some_and(|(id, _, _)| retired.contains(&id)) {
+                    revoked_confirm = true;
                     confirm = ConfirmHold::default();
                 }
                 if touches.owner.is_some_and(|id| retired.contains(&id)) {
-                    touches = PadTouches::default();
+                    revoked_touches = true;
+                    touches = PadTouches {
+                        blocked: !cfg!(all(target_os = "linux", target_arch = "aarch64")),
+                        ..Default::default()
+                    };
                 }
                 if osk_x_hold.owner.is_some_and(|id| retired.contains(&id)) {
                     revoked_osk_x |= osk_x_hold.cancel();
@@ -3135,6 +3157,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             ok
         };
         let send = |e| send_event(e, None, None);
+        if std::mem::take(&mut revoked_confirm) && !send(PadEvent::ConfirmDown(false, None, Instant::now())) { return; }
+        if std::mem::take(&mut revoked_touches) && !send(PadEvent::CancelTouchpads) { return; }
         if std::mem::take(&mut revoked_osk_x) && !send(PadEvent::CancelOskXHold) { return; }
         if let Some(revoked) = revoked_force_quit.take() {
             if !send(PadEvent::ForceQuitWitness(revoked)) { return; }
@@ -3175,8 +3199,14 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                                 && state.last_raw.fallback_quicktest.is_none_or(|old| !old.same_source(stamp))
                             {
                                 *state = HeldDirections::baseline(*sample);
-                                if confirm.owner.is_some_and(|(id, _, _)| id == sample.id) { confirm = ConfirmHold::default(); }
-                                if touches.owner == Some(sample.id) { touches = PadTouches::default(); }
+                                if confirm.owner.is_some_and(|(id, _, _)| id == sample.id) {
+                                    confirm = ConfirmHold::default();
+                                    if !send(PadEvent::ConfirmDown(false, None, Instant::now())) { return; }
+                                }
+                                if touches.owner == Some(sample.id) {
+                                    touches = PadTouches::default();
+                                    if !send(PadEvent::CancelTouchpads) { return; }
+                                }
                                 if osk_x_hold.owner == Some(sample.id) && osk_x_hold.cancel()
                                     && !send(PadEvent::CancelOskXHold) { return; }
                                 if force_quit.active.as_ref().is_some_and(|(ticket, _, _, _)| ticket.source == sample.id)
@@ -3476,6 +3506,181 @@ fn w52_quicktest_epoch_rejects_retired_delayed_actions_and_keeps_fresh_batch() {
     assert_ne!(next, newer);
     assert_eq!(sources, [11].into_iter().collect::<std::collections::BTreeSet<_>>());
     assert!(gate.lock().begin_batch().1.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn m29h_focus_loss_sleep_and_quicktest_emit_confirm_and_touch_cancel() {
+    let confirm_bit = if swapped_ab() { BTN_B } else { BTN_A };
+    let finger = client::TouchpadFinger { down: true, click: true, x: 0.5, y: 0.5 };
+    let make_pad = |id, buttons, touch| {
+        let mut pad = client::LauncherPadSample { id, buttons, ..Default::default() };
+        if touch { pad.touchpads[0] = finger; }
+        pad
+    };
+    let make_frame = |pad| LauncherPadFrame { connected: 1, pads: vec![pad] };
+
+    // 1. QuickTest source retirement cancels held confirm & touchpad on the
+    // new epoch without re-arming while the retired source stays held.
+    {
+        let ctx = egui::Context::default();
+        let gate = QuickTestRelease::default();
+        ctx.data_mut(|d| d.insert_temp(quicktest_release_key(), gate.clone()));
+        let (send, frames) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let wrap = |frame: LauncherPadFrame| -> SampleFrame {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { (InputStamp::default(), frame) }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            { frame }
+        };
+        let reader_ctx = ctx.clone();
+        let reader = std::thread::spawn(move || read_pads(frames, tx, reader_ctx));
+        send.send(wrap(make_frame(make_pad(11, 0, false)))).unwrap();
+        send.send(wrap(make_frame(make_pad(11, confirm_bit, true)))).unwrap();
+        let (mut saw_confirm, mut saw_touch) = (false, false);
+        while !(saw_confirm && saw_touch) {
+            let ev = rx.recv_timeout(Duration::from_secs(5)).expect("initial confirm/touchpad");
+            match quicktest_current_event(&ctx, ev).expect("current quicktest epoch") {
+                PadEvent::ConfirmDown(true, Some(_), _) => saw_confirm = true,
+                PadEvent::Touchpads(pads) if pads[0].down => saw_touch = true,
+                _ => {}
+            }
+        }
+        gate.lock().retire(Some(11));
+        send.send(wrap(make_frame(make_pad(11, confirm_bit, true)))).unwrap();
+        let (mut cancelled_confirm, mut cancelled_touch) = (false, false);
+        while !(cancelled_confirm && cancelled_touch) {
+            let ev = rx.recv_timeout(Duration::from_secs(5)).expect("quicktest cancel events");
+            let inner = quicktest_current_event(&ctx, ev).expect("new quicktest epoch admits cancel");
+            match inner {
+                PadEvent::ConfirmDown(false, None, _) => cancelled_confirm = true,
+                PadEvent::CancelTouchpads => cancelled_touch = true,
+                PadEvent::ConfirmDown(true, _, _) => panic!("retired source must not re-arm confirm"),
+                PadEvent::Touchpads(pads) if pads[0].down || pads[0].click => {
+                    panic!("retired source must not re-arm touchpad while still held");
+                }
+                _ => {}
+            }
+        }
+        drop(send);
+        reader.join().unwrap();
+        for ev in rx.try_iter() {
+            let Some(inner) = quicktest_current_event(&ctx, ev) else { continue; };
+            assert!(
+                !matches!(inner, PadEvent::ConfirmDown(..) | PadEvent::CancelTouchpads),
+                "unexpected post-cancel event after quicktest retirement"
+            );
+            assert!(
+                !matches!(inner, PadEvent::Touchpads(pads) if pads[0].down || pads[0].click),
+                "unexpected held touchpad after quicktest retirement"
+            );
+        }
+    }
+
+    // 2. Focus loss (focus.stamp() != seen_focus) and sleep/output-gate
+    // transitions emit ConfirmDown(false, None, _) and CancelTouchpads.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        // 2a. Focus loss while confirm + touchpad are held.
+        let ctx = egui::Context::default();
+        let focus = PadFocus::default();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, focus.clone()));
+        let (send, frames) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let reader_ctx = ctx.clone();
+        let reader = std::thread::spawn(move || read_pads(frames, tx, reader_ctx));
+        send.send((InputStamp::default(), make_frame(make_pad(7, 0, false)))).unwrap();
+        send.send((InputStamp::default(), make_frame(make_pad(7, confirm_bit, true)))).unwrap();
+        let (mut saw_confirm, mut saw_touch) = (false, false);
+        while !(saw_confirm && saw_touch) {
+            match rx.recv_timeout(Duration::from_secs(5)).expect("focus initial confirm/touch") {
+                PadEvent::ConfirmDown(true, Some(_), _) => saw_confirm = true,
+                PadEvent::Touchpads(pads) if pads[0].down => saw_touch = true,
+                _ => {}
+            }
+        }
+        assert!(focus.set(false));
+        send.send((InputStamp::default(), make_frame(make_pad(7, confirm_bit, true)))).unwrap();
+        let (mut cancelled_confirm, mut cancelled_touch) = (false, false);
+        while !(cancelled_confirm && cancelled_touch) {
+            match rx.recv_timeout(Duration::from_secs(5)).expect("focus-loss cancel events") {
+                PadEvent::ConfirmDown(false, None, _) => cancelled_confirm = true,
+                PadEvent::CancelTouchpads => cancelled_touch = true,
+                PadEvent::ConfirmDown(false, Some(_), _) => {
+                    panic!("focus loss must emit cancellation (tap=None), not a short tap");
+                }
+                _ => {}
+            }
+        }
+        assert!(focus.set(true));
+        send.send((InputStamp::default(), make_frame(make_pad(7, confirm_bit, true)))).unwrap();
+        send.send((InputStamp::default(), make_frame(make_pad(7, 0, false)))).unwrap();
+        drop(send);
+        reader.join().unwrap();
+        for ev in rx.try_iter() {
+            assert!(
+                !matches!(ev, PadEvent::ConfirmDown(..) | PadEvent::CancelTouchpads),
+                "still-held pad across focus loss/refocus must not re-arm or double-cancel"
+            );
+            assert!(
+                !matches!(ev, PadEvent::Touchpads(pads) if pads[0].down || pads[0].click),
+                "still-held touchpad across focus loss/refocus must stay masked"
+            );
+        }
+
+        // 2b. Sleep / resume output gate transition while confirm + touchpad are held.
+        use crate::odin_resume::Action;
+        let ctx = egui::Context::default();
+        let (input, publish) = Input::test_pair();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, input.clone()));
+        Input::install_output_gate(&ctx);
+        let gate = Input::output_gate(&ctx).unwrap();
+        let (send, frames) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let reader_ctx = ctx.clone();
+        let reader = std::thread::spawn(move || read_pads(frames, tx, reader_ctx));
+        send.send((gate.capture(&input), make_frame(make_pad(9, 0, false)))).unwrap();
+        send.send((gate.capture(&input), make_frame(make_pad(9, confirm_bit, true)))).unwrap();
+        let (mut saw_confirm, mut saw_touch) = (false, false);
+        while !(saw_confirm && saw_touch) {
+            match rx.recv_timeout(Duration::from_secs(5)).expect("sleep initial confirm/touch") {
+                PadEvent::ConfirmDown(true, Some(_), _) => saw_confirm = true,
+                PadEvent::Touchpads(pads) if pads[0].down => saw_touch = true,
+                _ => {}
+            }
+        }
+        publish(Action::PrepareForSleep);
+        send.send((gate.capture(&input), make_frame(make_pad(9, confirm_bit, true)))).unwrap();
+        publish(Action::Resume);
+        Input::output_cleanup(&ctx, input.stamp());
+        Input::output_witness(&ctx, input.stamp(), true, false);
+        let ready = gate.capture(&input);
+        send.send((ready, make_frame(make_pad(9, confirm_bit, true)))).unwrap();
+        let (mut cancelled_confirm, mut cancelled_touch) = (false, false);
+        while !(cancelled_confirm && cancelled_touch) {
+            match rx.recv_timeout(Duration::from_secs(5)).expect("sleep-resume cancel events") {
+                PadEvent::ConfirmDown(false, None, _) => cancelled_confirm = true,
+                PadEvent::CancelTouchpads => cancelled_touch = true,
+                PadEvent::ConfirmDown(false, Some(_), _) => {
+                    panic!("sleep transition must emit cancellation (tap=None), not a short tap");
+                }
+                _ => {}
+            }
+        }
+        drop(send);
+        reader.join().unwrap();
+        for ev in rx.try_iter() {
+            assert!(
+                !matches!(ev, PadEvent::ConfirmDown(..) | PadEvent::CancelTouchpads),
+                "still-held pad across sleep/resume must not re-arm or double-cancel"
+            );
+            assert!(
+                !matches!(ev, PadEvent::Touchpads(pads) if pads[0].down || pads[0].click),
+                "still-held touchpad across sleep/resume must stay masked"
+            );
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
