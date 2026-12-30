@@ -1027,6 +1027,82 @@ pub(super) mod rail {
         }
     }
 
+    /// Only the static Settings categories already admitted by
+    /// `BigPicture::public_reader_scope` may expose their fixed localized
+    /// enum title on the left rail. Unadmitted pages, placeholders and
+    /// arbitrary strings never enter the reader arbiter.
+    fn reader_public_rail_label(
+        section: usize,
+        category: steam_skin_settings::SteamSettingsCategory,
+        lang: i18n::Lang,
+    ) -> Option<&'static str> {
+        match (section, category) {
+            (DISPLAY, steam_skin_settings::SteamSettingsCategory::Display)
+            | (ACCESSIBILITY, steam_skin_settings::SteamSettingsCategory::Accessibility)
+            | (NOTIFICATIONS, steam_skin_settings::SteamSettingsCategory::Notifications) => {
+                Some(category.title(lang))
+            }
+            _ => None,
+        }
+    }
+
+    fn rail_reader_host_allowed(
+        bp: &BigPicture,
+        ctx: &egui::Context,
+        demo: bool,
+        exiting: bool,
+        overlay_visible: bool,
+    ) -> bool {
+        ctx.viewport_id() == egui::ViewportId::ROOT
+            && bp.active
+            && !bp.in_game()
+            && !demo
+            && !exiting
+            && !overlay_visible
+            && listed_dropdown_root(bp)
+            && !bp.is_lock_screen_active()
+            && !bp.launch_modal_owns_input()
+            && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
+            && !settings_dropdown_open(bp)
+            && !settings_dropdown_closed_this_frame(bp, ctx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn offer_public_rail_reader_label(
+        bp: &BigPicture,
+        nav_child: &Ui,
+        painter_clip: Rect,
+        id: Id,
+        section: usize,
+        category: steam_skin_settings::SteamSettingsCategory,
+        lang: i18n::Lang,
+        rect: Rect,
+        hit_clip: Rect,
+        focused: bool,
+        selected: bool,
+        host_allowed: bool,
+    ) {
+        if !host_allowed || !focused || !selected || !nav_child.is_enabled() || !nav_child.is_visible() {
+            return;
+        }
+        let ctx = nav_child.ctx();
+        if ctx.viewport_id() != egui::ViewportId::ROOT {
+            return;
+        }
+        let finite = rect.is_positive()
+            && rect.min.x.is_finite() && rect.min.y.is_finite()
+            && rect.max.x.is_finite() && rect.max.y.is_finite();
+        let visible = rect.intersect(hit_clip).intersect(nav_child.clip_rect());
+        if !finite || visible != rect || !painter_clip.contains_rect(rect)
+            || bp.focus.reader_visible_focus(ctx) != Some(id)
+        {
+            return;
+        }
+        if let Some(label) = reader_public_rail_label(section, category, lang) {
+            crate::bigpicture::focus::offer_reader_label(ctx, id, true, label);
+        }
+    }
+
 
     #[cfg(test)]
     mod launcher_fit_tests {
@@ -1123,6 +1199,7 @@ pub(super) mod rail {
 
         #[test]
         fn w52_settings_rail_fit_clipped_neighbor_has_no_pointer_but_remains_a_dpad_target() {
+            use crate::bigpicture::focus::reader as focus_reader;
             let ctx = egui::Context::default();
             let mut focus = Focus::default();
             let keyboard = nav_id(KEYBOARD);
@@ -1156,6 +1233,331 @@ pub(super) mod rail {
             assert_eq!(frame(vec![], None, all), (true, false, true));
             frame(vec![button(true)], None, all);
             assert_eq!(frame(vec![button(false)], None, all), (true, true, true));
+
+            // Clipped neighbor focus also stays silent for the Reader until the
+            // full row fits; unadmitted categories never speak even when revealed.
+            let scope = focus_reader::Scope {
+                owner: 7, login: 1, visit: 2, layer: focus_reader::Layer::Page,
+            };
+            let mut bp = BigPicture { active: true, ..Default::default() };
+            bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+            bp.stack = vec![Page::Settings];
+            for (section, expected_after_reveal) in [
+                (ACCESSIBILITY, Some(section_to_steam_category(ACCESSIBILITY).title(i18n::Lang::English))),
+                (APPEARANCE, None),
+            ] {
+                let reader_ctx = egui::Context::default();
+                let first_id = nav_id(KEYBOARD);
+                let target_id = nav_id(section);
+                bp.settings.section = section;
+                bp.focus = Focus::default();
+                bp.focus.current = Some(first_id);
+                let mut run_pass = |dir: Option<Dir>, visible_clip: Rect| {
+                    let mut effect = focus_reader::Effect::None;
+                    let mut out = reader_ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+                        |ui| {
+                            focus_reader::begin(ui.ctx(), true);
+                            focus_reader::begin_layer(ui.ctx(), Some(scope));
+                            bp.focus.begin(ui, dir, false);
+                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(visible_clip));
+                            child.set_clip_rect(visible_clip);
+                            let clip_first = launcher_hit_clip(first, visible_clip);
+                            bp.focus.item(&child, first_id, first, clip_first, Place::Bar);
+                            let clip_partial = launcher_hit_clip(partial, visible_clip);
+                            let hit = bp.focus.item(&child, target_id, partial, clip_partial, Place::Bar);
+                            let allowed = rail_reader_host_allowed(&bp, child.ctx(), false, false, false);
+                            offer_public_rail_reader_label(
+                                &bp, &child, child.painter().clip_rect(), target_id, section,
+                                section_to_steam_category(section), i18n::Lang::English,
+                                partial, clip_partial, hit.focused, true, allowed,
+                            );
+                            bp.focus.end(&[first_id], first_id);
+                            let _ = focus_reader::select_public(
+                                ui.ctx(), Some(scope), bp.focus.current,
+                                bp.focus.reader_visible_focus(ui.ctx()),
+                            );
+                            effect = focus_reader::end(ui.ctx(), true);
+                        },
+                    );
+                    out.textures_delta.clear();
+                    effect
+                };
+                assert_eq!(run_pass(None, clip), focus_reader::Effect::None);
+                // D-pad lands on clipped neighbor: logical focus moves, no speech.
+                assert_eq!(run_pass(Some(Dir::Down), clip), focus_reader::Effect::None);
+                assert_eq!(bp.focus.current, Some(target_id));
+                assert!(bp.focus.reader_visible_focus(&reader_ctx).is_none());
+                // After full reveal, only admitted categories announce.
+                let revealed = run_pass(None, all);
+                match expected_after_reveal {
+                    Some(label) => assert_eq!(revealed, focus_reader::Effect::Speak(label.to_owned())),
+                    None => assert_eq!(revealed, focus_reader::Effect::None),
+                }
+            }
+        }
+
+        #[test]
+        fn m29v_reader_announces_live_settings_rail_without_body_fallback() {
+            use crate::bigpicture::focus::reader as focus_reader;
+            use crate::bigpicture::quick_access::{QuickAccess, Section as QamSection};
+            use i18n::Lang;
+
+            let view = Rect::from_min_max(pos2(0.0, 83.0), pos2(1920.0, 994.0));
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+
+            for lang in [Lang::English, Lang::SimplifiedChinese, Lang::French] {
+                for manual_scale in [0.85_f32, 1.25_f32] {
+                    let ctx = egui::Context::default();
+                    let s = 1.38 * manual_scale;
+                    let layout = steam_settings_paint_layout(view, s, true, None);
+                    let nav_h = layout.rail_row_height(1.0);
+                    let (slots, extent) = steam_theme_nav::layout_launcher_rail_rows(
+                        steam_theme_nav::launcher_rail_entries(), nav_h, layout.rail_scale,
+                    );
+                    let mut bp = BigPicture { active: true, ..Default::default() };
+                    bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                    bp.stack = vec![Page::Settings];
+                    bp.settings.section = ACCESSIBILITY;
+                    let mut prefs = bp.settings.accessibility_cfg.reader_settings();
+                    prefs.enabled = true;
+                    bp.settings.accessibility_cfg.set_reader_settings(prefs);
+                    bp.settings.accessibility_cfg.ui_text_scale_pct = 150;
+                    let initial_cfg = bp.settings.accessibility_cfg.clone();
+
+                    let scope = focus_reader::Scope {
+                        owner: 42, login: 3, visit: 1, layer: focus_reader::Layer::Page,
+                    };
+                    let acc_body_id = Id::unique(("bp-set-row", ACCESSIBILITY, "disp-reader-volume"));
+                    let acc_body_label = "Reader Volume 80%";
+                    let disp_body_id = Id::unique(("bp-set-row", DISPLAY, "gen-scale"));
+                    let disp_body_label = "Interface size 125%";
+                    let body_rect = Rect::from_min_size(
+                        pos2(layout.content_x, layout.rows_top),
+                        vec2(layout.content_w.min(600.0), 64.0 * s),
+                    );
+
+                    // Helper running one retained pass with both real rail slot registration
+                    // and real body accessibility label map (proving no body fallback on rail).
+                    // Returns (final_effect, discarded_pass0_effect).
+                    let run_frame = |bp: &mut BigPicture,
+                                     nav_clip: Rect,
+                                     body_target: (Id, &str),
+                                     discard_first_pass: bool,
+                                     fake_pause: bool,
+                                     override_scope: Option<focus_reader::Scope>,
+                                     qam_cover: bool|
+                     -> (focus_reader::Effect, Option<focus_reader::Effect>) {
+                        let mut effect = focus_reader::Effect::None;
+                        let mut discarded = None;
+                        let mut out = ctx.run_ui(
+                            egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+                            |ui| {
+                                let pass_idx = ui.ctx().current_pass_index();
+                                if discard_first_pass && pass_idx == 0 {
+                                    ui.ctx().request_discard("synthetic provisional settings pass");
+                                }
+                                let frame_nr = ui.ctx().cumulative_frame_nr();
+                                let pass_nr = ui.ctx().cumulative_pass_nr();
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(
+                                        Id::new(("w50-reader-accessibility-labels", ui.ctx().viewport_id())),
+                                        (frame_nr, pass_nr, vec![(body_target.0, body_target.1.to_owned())]),
+                                    );
+                                });
+                                focus_reader::begin(ui.ctx(), true);
+                                focus_reader::begin_layer(ui.ctx(), Some(scope));
+
+                                if fake_pause {
+                                    bp.focus.pause_frame();
+                                } else {
+                                    bp.focus.begin(ui, None, false);
+                                }
+
+                                let (nav_top, nav_view) = launcher_rail_view(nav_clip, nav_h, layout.rail_scale);
+                                let sc = bp.scroller("nav");
+                                if let Some(slot) = slots.iter().find(|slot| slot.entry.section() == Some(bp.settings.section)) {
+                                    sc.reveal(slot.top, slot.top + slot.height, nav_view, 16.0 * s);
+                                    sc.clamp(extent + 40.0 * s, nav_view);
+                                    sc.pos = sc.target;
+                                }
+                                let nav_pos = sc.pos;
+
+                                let mut nav_child = ui.new_child(egui::UiBuilder::new().max_rect(layout.list));
+                                nav_child.set_clip_rect(nav_clip);
+                                let np = nav_child.painter().clone();
+                                let host_allowed = nav_clip.is_positive()
+                                    && rail_reader_host_allowed(bp, nav_child.ctx(), false, false, false);
+                                for slot in &slots {
+                                    let r = crate::bigpicture::steam_ui::settings_paint::rail_row(
+                                        layout.rail, nav_top + (slot.top - nav_pos), slot.height,
+                                    );
+                                    let Some(i) = slot.entry.section() else {
+                                        continue; // Divider / Unavailable placeholders never register
+                                    };
+                                    let id = nav_id(i);
+                                    let hit_clip = launcher_hit_clip(r, nav_clip);
+                                    let hit = bp.focus.item(&nav_child, id, r, hit_clip, Place::Bar);
+                                    let cat = section_to_steam_category(i);
+                                    offer_public_rail_reader_label(
+                                        bp, &nav_child, np.clip_rect(), id, i, cat, lang,
+                                        r, hit_clip, hit.focused, bp.settings.section == i, host_allowed,
+                                    );
+                                }
+                                // Register body control via standard Focus::item -> offer_accessibility bridge.
+                                bp.focus.item(ui, body_target.0, body_rect, view, Place::Page);
+                                bp.focus.end(&[nav_id(bp.settings.section)], nav_id(bp.settings.section));
+
+                                if qam_cover {
+                                    let qam_scope = focus_reader::Scope {
+                                        layer: focus_reader::Layer::Qam, ..scope
+                                    };
+                                    focus_reader::begin_layer(ui.ctx(), Some(qam_scope));
+                                    let _ = focus_reader::select_public(ui.ctx(), Some(qam_scope), None, None);
+                                } else {
+                                    let final_scope = override_scope.or(Some(scope));
+                                    let _ = focus_reader::select_public(
+                                        ui.ctx(), final_scope, bp.focus.current,
+                                        bp.focus.reader_visible_focus(ui.ctx()),
+                                    );
+                                }
+                                let pass_effect = focus_reader::end(ui.ctx(), true);
+                                if discard_first_pass && pass_idx == 0 {
+                                    discarded = Some(pass_effect);
+                                } else {
+                                    effect = pass_effect;
+                                }
+                            },
+                        );
+                        out.textures_delta.clear();
+                        (effect, discarded)
+                    };
+
+                    // 1. Body value speaks first (Accessibility slider).
+                    bp.focus.current = Some(acc_body_id);
+                    assert_eq!(
+                        run_frame(&mut bp, layout.list, (acc_body_id, acc_body_label), false, false, None, false).0,
+                        focus_reader::Effect::Speak(acc_body_label.to_owned()),
+                        "lang={lang:?} scale={manual_scale}"
+                    );
+
+                    // 2. Left to Accessibility rail -> speaks fixed localized category name, not body label.
+                    bp.focus.current = Some(nav_id(ACCESSIBILITY));
+                    let acc_title = section_to_steam_category(ACCESSIBILITY).title(lang).to_owned();
+                    assert_eq!(
+                        run_frame(&mut bp, layout.list, (acc_body_id, acc_body_label), false, false, None, false).0,
+                        focus_reader::Effect::Speak(acc_title.clone()),
+                        "lang={lang:?} scale={manual_scale}"
+                    );
+
+                    // 3. Admitted rail rows Display & Notifications announce their localized enum titles.
+                    bp.settings.section = DISPLAY;
+                    bp.focus.current = Some(nav_id(DISPLAY));
+                    let disp_title = section_to_steam_category(DISPLAY).title(lang).to_owned();
+                    assert_eq!(
+                        run_frame(&mut bp, layout.list, (disp_body_id, disp_body_label), false, false, None, false).0,
+                        focus_reader::Effect::Speak(disp_title.clone()),
+                        "lang={lang:?} scale={manual_scale}"
+                    );
+
+                    bp.settings.section = NOTIFICATIONS;
+                    bp.focus.current = Some(nav_id(NOTIFICATIONS));
+                    let notif_title = section_to_steam_category(NOTIFICATIONS).title(lang).to_owned();
+                    assert_eq!(
+                        run_frame(&mut bp, layout.list, (disp_body_id, disp_body_label), false, false, None, false).0,
+                        focus_reader::Effect::Speak(notif_title),
+                        "lang={lang:?} scale={manual_scale}"
+                    );
+
+                    // 4. Right into Display body value -> speaks right-side value again.
+                    bp.settings.section = DISPLAY;
+                    bp.focus.current = Some(disp_body_id);
+                    assert_eq!(
+                        run_frame(&mut bp, layout.list, (disp_body_id, disp_body_label), false, false, None, false).0,
+                        focus_reader::Effect::Speak(disp_body_label.to_owned()),
+                        "lang={lang:?} scale={manual_scale}"
+                    );
+
+                    // 5. Return to Display rail, then verify container clipping cancels speech.
+                    bp.focus.current = Some(nav_id(DISPLAY));
+                    assert_eq!(
+                        run_frame(&mut bp, layout.list, (disp_body_id, disp_body_label), false, false, None, false).0,
+                        focus_reader::Effect::Speak(disp_title.clone()),
+                    );
+                    let clipped_rail = Rect::from_min_size(layout.list.min, vec2(layout.list.width(), (nav_h * 0.5).max(1.0)));
+                    assert!(matches!(
+                        run_frame(&mut bp, clipped_rail, (disp_body_id, disp_body_label), false, false, None, false).0,
+                        focus_reader::Effect::Cancel | focus_reader::Effect::CancelClipped
+                    ));
+
+                    // 6. Provisional/discarded pass never speaks; final retained pass speaks.
+                    let (retained_after_discard, pass0_discarded) =
+                        run_frame(&mut bp, layout.list, (disp_body_id, disp_body_label), true, false, None, false);
+                    assert_eq!(pass0_discarded, Some(focus_reader::Effect::None));
+                    assert!(matches!(
+                        retained_after_discard,
+                        focus_reader::Effect::Speak(ref spoken)
+                            | focus_reader::Effect::RecoverClipped(ref spoken)
+                            if spoken == &disp_title
+                    ));
+
+                    // 7. QAM cover revokes live Display rail speech.
+                    bp.quick_access = Some(QuickAccess::new(1.0, QamSection::System));
+                    assert_eq!(
+                        run_frame(&mut bp, layout.list, (disp_body_id, disp_body_label), false, false, None, true).0,
+                        focus_reader::Effect::Cancel,
+                    );
+                    bp.quick_access = None;
+
+                    // 8. Re-establish Accessibility rail, then verify PIN restriction revokes speech.
+                    bp.settings.section = ACCESSIBILITY;
+                    bp.focus.current = Some(nav_id(ACCESSIBILITY));
+                    assert_eq!(
+                        run_frame(&mut bp, layout.list, (acc_body_id, acc_body_label), false, false, None, false).0,
+                        focus_reader::Effect::Speak(acc_title.clone()),
+                    );
+                    let pin = family_pin::PinCode::from_digits("1234").expect("valid pin");
+                    bp.pin_controller_mut().set_pin(&pin);
+                    bp.pin_controller_mut().lock();
+                    assert!(bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings));
+                    assert_eq!(
+                        run_frame(&mut bp, layout.list, (acc_body_id, acc_body_label), false, false, None, false).0,
+                        focus_reader::Effect::Cancel,
+                    );
+                    bp.pin_controller = None;
+
+                    // 9. Paused / fake in-page focus never speaks and revokes prior speech.
+                    assert_eq!(
+                        run_frame(&mut bp, layout.list, (acc_body_id, acc_body_label), false, false, None, false).0,
+                        focus_reader::Effect::Speak(acc_title.clone()),
+                    );
+                    assert!(matches!(
+                        run_frame(&mut bp, layout.list, (acc_body_id, acc_body_label), false, true, None, false).0,
+                        focus_reader::Effect::Cancel | focus_reader::Effect::CancelClipped
+                    ));
+
+                    // 10. Account / login generation change revokes speech.
+                    assert!(matches!(
+                        run_frame(&mut bp, layout.list, (acc_body_id, acc_body_label), false, false, None, false).0,
+                        focus_reader::Effect::Speak(ref spoken)
+                            | focus_reader::Effect::RecoverClipped(ref spoken)
+                            if spoken == &acc_title
+                    ));
+                    let rotated_account = focus_reader::Scope { owner: 99, login: 4, ..scope };
+                    assert_eq!(
+                        run_frame(&mut bp, layout.list, (acc_body_id, acc_body_label), false, false, Some(rotated_account), false).0,
+                        focus_reader::Effect::Cancel,
+                    );
+
+                    // 11. Unadmitted categories never produce a rail label.
+                    for unadmitted in [SYSTEM, INTERNET, STORAGE, BLUETOOTH, POWER, AUDIO, CONTROLLER, KEYBOARD, APPEARANCE, SECURITY, FRIENDS_CHAT, DOWNLOADS] {
+                        assert!(reader_public_rail_label(unadmitted, section_to_steam_category(unadmitted), lang).is_none());
+                    }
+
+                    // 12. Pure rail navigation never mutates accessibility configuration.
+                    assert_eq!(bp.settings.accessibility_cfg, initial_cfg);
+                }
+            }
         }
     }
 
@@ -1247,6 +1649,15 @@ pub(super) mod rail {
         let mut nav_child = ui.new_child(egui::UiBuilder::new().max_rect(nav_area));
         nav_child.set_clip_rect(nav_clip);
         let np = nav_child.painter().clone();
+        let rail_reader_allowed = reference_rail_icons
+            && nav_active
+            && rail_reader_host_allowed(
+                bp,
+                nav_child.ctx(),
+                f.app.demo,
+                f.app.exiting,
+                f.app.overlay.is_visible(),
+            );
         let mut enter_rows = false;
         for slot in nav_slots {
             let r = crate::bigpicture::steam_ui::settings_paint::rail_row(
@@ -1265,12 +1676,13 @@ pub(super) mod rail {
                 continue; // paint-only; no navigation ID, hit target or action
             };
             let (icon, label) = &list[i];
+            let id = nav_id(i);
             let hit_clip = if reference_rail_icons {
                 if nav_active { launcher_hit_clip(r, nav_clip) } else { Rect::NOTHING }
             } else {
                 nav_clip
             };
-            let hit = bp.focus.item(&nav_child, nav_id(i), r, hit_clip, Place::Bar);
+            let hit = bp.focus.item(&nav_child, id, r, hit_clip, Place::Bar);
             if hit.focused && bp.settings.section != i {
                 bp.settings.section = i;
                 bp.settings.reset_themes_navigation();
@@ -1289,11 +1701,12 @@ pub(super) mod rail {
             let on = bp.settings.section == i;
             if steam_skin {
                 let cat = section_to_steam_category(i);
+                let lang = i18n::language();
                 steam_skin_settings::paint_settings_rail_row_with_reference(
                     &np,
                     r,
                     cat,
-                    i18n::language(),
+                    lang,
                     steam_skin_settings::SettingsRailRowState {
                         selected: on,
                         focused: hit.focused,
@@ -1302,6 +1715,20 @@ pub(super) mod rail {
                     nav_scale,
                     f.view.width(),
                     steam_layout.is_some_and(|layout| layout.calibrated_rail),
+                );
+                offer_public_rail_reader_label(
+                    bp,
+                    &nav_child,
+                    np.clip_rect(),
+                    id,
+                    i,
+                    cat,
+                    lang,
+                    r,
+                    hit_clip,
+                    hit.focused,
+                    on,
+                    rail_reader_allowed,
                 );
             } else {
                 let fill = if on {
