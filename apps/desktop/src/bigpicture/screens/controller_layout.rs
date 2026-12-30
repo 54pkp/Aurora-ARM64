@@ -8941,6 +8941,73 @@ fn summary_commands(labels: Vec<String>) -> String {
 }
 type SummaryRowData = (String, cfg_paint::ConfiguratorIcon, Option<cfg_paint::ConfiguratorIcon>, bool);
 
+fn summary_action_label(action: &str) -> String {
+    if action.eq_ignore_ascii_case("Unassigned") {
+        t!("Unbound").to_owned()
+    } else {
+        summary_caption(action)
+    }
+}
+
+fn summary_legacy_outputs(outputs: &[client::Output]) -> String {
+    summary_commands(outputs.iter().map(|out| match out {
+        client::Output::Unassigned => t!("Unbound").to_owned(),
+        client::Output::Pad(c) => c.name().to_owned(),
+        client::Output::Native(_, a) => summary_caption(a),
+        other => summary_caption(&other.display_label()),
+    }).collect())
+}
+
+fn summary_parent_set<'a>(
+    doc: &'a Preview,
+    set: &client::ActionSetSummary,
+) -> Option<&'a client::ActionSetSummary> {
+    if !set.is_layer || !doc.action_sets.iter().any(|s| s.is_layer && s.name == set.name) {
+        return None;
+    }
+    let parent_name = doc.document.editable_action_layers().ok()
+        .and_then(|rows| rows.into_iter().find(|(key, _, _)| key == &set.name).map(|(_, _, p)| p));
+    if let Some(name) = parent_name {
+        return doc.action_sets.iter().find(|s| !s.is_layer && s.name == name);
+    }
+    doc.action_sets.iter().find(|s| !s.is_layer)
+}
+
+fn summary_legacy_for_set(
+    doc: &Preview,
+    set: &client::ActionSetSummary,
+) -> Option<BTreeMap<client::Control, Vec<client::Output>>> {
+    if !set.is_layer {
+        return doc.document.legacy_map_for_set(Some(&set.name), &[]).map(|m| m.0);
+    }
+    if !doc.action_sets.iter().any(|s| s.is_layer && s.name == set.name) {
+        return None;
+    }
+    let parent = doc.document.editable_action_layers().ok()
+        .and_then(|rows| rows.into_iter().find(|(key, _, _)| key == &set.name).map(|(_, _, p)| p));
+    doc.document.legacy_map_for_set(parent.as_deref(), &[set.name.as_str()]).map(|m| m.0)
+}
+
+fn effective_trackpad_set<'a>(
+    doc: Option<&'a Preview>,
+    set: Option<&'a client::ActionSetSummary>,
+    left: bool,
+) -> Option<&'a client::ActionSetSummary> {
+    let source = if left { "left_trackpad" } else { "right_trackpad" };
+    let has_source = |s: &client::ActionSetSummary| {
+        s.bindings.iter().any(|(group, _, _)| group.eq_ignore_ascii_case(source))
+    };
+    match set {
+        Some(s) if has_source(s) => Some(s),
+        Some(s) if s.is_layer => doc
+            .and_then(|d| summary_parent_set(d, s))
+            .filter(|p| has_source(p))
+            .or(Some(s)),
+        Some(s) => Some(s),
+        None => doc.and_then(|d| d.action_sets.iter().find(|s| !s.is_layer && has_source(s))),
+    }
+}
+
 fn summary_trackpad(set: Option<&client::ActionSetSummary>, left: bool) -> (String, Vec<SummaryRowData>) {
     use cfg_paint::ConfiguratorIcon as I;
     let source = if left { "left_trackpad" } else { "right_trackpad" };
@@ -8949,7 +9016,7 @@ fn summary_trackpad(set: Option<&client::ActionSetSummary>, left: bool) -> (Stri
     for (_, input, actions) in set.into_iter().flat_map(|set| &set.bindings)
         .filter(|(group, _, _)| group.eq_ignore_ascii_case(source))
     {
-        let label = summary_commands(actions.iter().map(|action| summary_caption(action)).collect());
+        let label = summary_commands(actions.iter().map(|action| summary_action_label(action)).collect());
         let icon = match input.to_ascii_lowercase().as_str() {
             "click" => if left { I::TrackpadClickLeft } else { I::TrackpadClickRight },
             "touch" => if left { I::TrackpadTouchLeft } else { I::TrackpadTouchRight },
@@ -8969,22 +9036,48 @@ fn summary_trackpad(set: Option<&client::ActionSetSummary>, left: bool) -> (Stri
     }
     (notes.join(" / "), rows)
 }
-fn summary_control(doc: Option<&Preview>, set: Option<&client::ActionSetSummary>, c: client::Control) -> String {
+
+fn summary_control_in_bindings(set: &client::ActionSetSummary, c: client::Control) -> Vec<String> {
+    let (source, input) = c.steam();
+    set.bindings.iter().filter(|(group, field, _)|
+        group.eq_ignore_ascii_case(source) && (field.eq_ignore_ascii_case(input)
+            || (input.is_empty() && c.vector() && matches!(field.as_str(), "joystick_move" | "mouse_joystick" | "absolute_mouse" | "relative_mouse"))))
+        .flat_map(|(_, _, actions)| actions.iter().map(|a| summary_action_label(a))).collect()
+}
+
+fn summary_control_with_legacy(
+    doc: Option<&Preview>,
+    set: Option<&client::ActionSetSummary>,
+    set_legacy: Option<&BTreeMap<client::Control, Vec<client::Output>>>,
+    c: client::Control,
+) -> String {
     if let Some(set) = set {
-        let (source,input) = c.steam();
-        let actions: Vec<_> = set.bindings.iter().filter(|(group,field,_)|
-            group.eq_ignore_ascii_case(source) && (field.eq_ignore_ascii_case(input)
-                || (input.is_empty() && c.vector() && matches!(field.as_str(),"joystick_move"|"mouse_joystick"|"absolute_mouse"|"relative_mouse"))))
-            .flat_map(|(_,_,actions)|actions.iter().map(|a|summary_caption(a))).collect();
-        return summary_commands(actions);
+        let actions = summary_control_in_bindings(set, c);
+        if !actions.is_empty() {
+            return summary_commands(actions);
+        }
+        if let Some(outputs) = set_legacy.and_then(|m| m.get(&c)) {
+            return summary_legacy_outputs(outputs);
+        }
+        let (source, _) = c.steam();
+        if set.is_layer
+            && !set.bindings.iter().any(|(group, _, _)| group.eq_ignore_ascii_case(source))
+            && let Some(parent) = doc.and_then(|d| summary_parent_set(d, set))
+        {
+            let inherited = summary_control_in_bindings(parent, c);
+            if !inherited.is_empty() {
+                return summary_commands(inherited);
+            }
+        }
+        return t!("Unknown").to_owned();
     }
-    let Some(outputs) = doc.and_then(|d|d.legacy.get(&c)) else {return t!("Unknown").to_owned();};
-    summary_commands(outputs.iter().map(|out| match out {
-        client::Output::Unassigned => t!("Unbound").to_owned(),
-        client::Output::Pad(c) => c.name().to_owned(),
-        client::Output::Native(_,a) => summary_caption(a),
-        other => summary_caption(&other.display_label()),
-    }).collect())
+    let Some(outputs) = doc.and_then(|d| d.legacy.get(&c)) else { return t!("Unknown").to_owned(); };
+    summary_legacy_outputs(outputs)
+}
+
+fn summary_control(doc: Option<&Preview>, set: Option<&client::ActionSetSummary>, c: client::Control) -> String {
+    let set_legacy = doc.zip(set).and_then(|(d, s)| summary_legacy_for_set(d, s));
+    summary_control_with_legacy(doc, set, set_legacy.as_ref(), c)
 }
 fn summary_device(kind: Option<&str>, observed: paint::GlyphFamily) -> (cfg_paint::SummaryDeviceKind,paint::GlyphFamily,bool) {
     use cfg_paint::SummaryDeviceKind as D;
@@ -9077,7 +9170,8 @@ fn draw_steam_summary_preview(
     else { t!("Automatic mapping not resolved").to_owned() };
     let title_str = summary_caption(&format!("{title_str} · {mode}{}",if approximate {format!(" · {}",t!("Generic controller outline"))} else {String::new()}));
     let map = picker.document.as_ref();
-    let label = |control| summary_control(map,set,control);
+    let set_legacy = map.zip(set).and_then(|(d, s)| summary_legacy_for_set(d, s));
+    let label = |control| summary_control_with_legacy(map, set, set_legacy.as_ref(), control);
     use client::Control as C;
     let mk = |spec: &[(C,Icon,Option<Icon>,bool)]| -> Vec<(String,Icon,Option<Icon>,bool)> {
         spec.iter().map(|&(c,icon,secondary,tall)| (label(c),icon,secondary,tall)).collect()
@@ -9112,8 +9206,8 @@ fn draw_steam_summary_preview(
     let bottom_cols = if deck {
         vec![dpad_group,left_group,Group {heading:t!("Gyro"),mode_label:Some(&gmode),rows:&[]},right_group,face_group]
     } else { vec![left_group,dpad_group,right_group,face_group] };
-    let (lp, lp_labels) = summary_trackpad(set, true);
-    let (rp, rp_labels) = summary_trackpad(set, false);
+    let (lp, lp_labels) = summary_trackpad(effective_trackpad_set(map, set, true), true);
+    let (rp, rp_labels) = summary_trackpad(effective_trackpad_set(map, set, false), false);
     let lpad_rows = summary_rows(&lp_labels);
     let rpad_rows = summary_rows(&rp_labels);
     let trackpads = deck.then_some([
@@ -9265,7 +9359,7 @@ fn personal_set_review_lines(doc: &Preview) -> Vec<String> {
             summary_caption(if set.title.is_empty() { &set.name } else { &set.title })));
         for (group, input, actions) in &set.bindings {
             rows.push(format!("{} · {} → {}", summary_caption(group), summary_caption(input),
-                summary_commands(actions.iter().map(|action| summary_caption(action)).collect())));
+                summary_commands(actions.iter().map(|action| summary_action_label(action)).collect())));
         }
     }
     rows
@@ -18200,5 +18294,209 @@ fn m29ye_trigger_curve_override_roundtrip_preserves_unrelated_inheritance(){
         assert_eq!(shown_curve(final_store.games.get(&app)),Inherit);
         assert_eq!(final_store.get(app).active_action_set,original.get(app).active_action_set);
         assert_eq!(final_store.get(app).stick_deadzone_pct,original.get(app).stick_deadzone_pct);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_per_set_preview_legacy_modes_layer_inheritance_locales_and_scales() {
+    use cfg_paint::{
+        ConfiguratorIcon as Icon, SummaryCalloutGroup as Group, SummaryDeviceKind as Device,
+        SummaryFlow,
+    };
+    use client::{Control as C, Output};
+
+    let vdf = r##""controller_mappings"
+{
+	"version"		"3"
+	"controller_type"		"controller_neptune"
+	"actions" { "InGame" { "title" "In-Game" } "Menu" { "title" "Menu" } }
+	"group" { "id" "0" "mode" "four_buttons" "inputs" {
+		"button_a" { "activators" { "Full_Press" { "bindings" { "binding" "pad A, , " } } } }
+		"button_b" { "activators" { "Full_Press" { "bindings" { "binding" "unassigned, , " } } } }
+		"button_x" { "activators" { "Full_Press" { "bindings" { "binding" "key_press KEY_SPACE, , " } } } }
+	} }
+	"group" { "id" "1" "mode" "joystick_move" }
+	"group" { "id" "2" "mode" "relative_mouse" }
+	"group" { "id" "3" "mode" "mouse_joystick" }
+	"group" { "id" "4" "mode" "joystick_move" "settings" { "output_joystick" "1" } }
+	"group" { "id" "5" "mode" "absolute_mouse" "inputs" {
+		"click" { "activators" { "Full_Press" { "bindings" { "binding" "mouse_button LEFT, , " } } } }
+	} }
+	"group" { "id" "6" "mode" "joystick_move" "gameactions" { "Menu" "Move" } }
+	"group" { "id" "7" "mode" "absolute_mouse" "gameactions" { "Menu" "Cursor" } }
+	"preset" { "id" "0" "name" "InGame" "group_source_bindings" {
+		"0" "button_diamond active"
+		"1" "left_joystick active"
+		"2" "right_joystick active"
+		"3" "gyro active"
+		"4" "left_trackpad active"
+		"5" "right_trackpad active"
+	} }
+	"preset" { "id" "1" "name" "Menu" "group_source_bindings" {
+		"6" "left_joystick active"
+		"4" "right_joystick active"
+		"7" "right_trackpad active"
+	} }
+}"##;
+    let mut doc = LayoutDocument::parse(vdf).unwrap();
+    let layer_key = doc.add_authored_layer("InGame", "Aim Layer").unwrap();
+    doc.set_authored_ordinary_binding("InGame", Some(&layer_key), C::A, Some(&Output::Unassigned)).unwrap();
+    doc.set_authored_ordinary_binding("InGame", Some(&layer_key), C::LB, Some(&Output::Pad(C::RB))).unwrap();
+    let preview = Preview::new(doc);
+    assert_eq!(preview.action_sets.len(), 3);
+
+    let locales = [
+        (i18n::Lang::English, "Unbound"),
+        (i18n::Lang::SimplifiedChinese, "未绑定"),
+        (i18n::Lang::French, "Non attribué"),
+        (i18n::Lang::Russian, "Не назначено"),
+        (i18n::Lang::Spanish, "Sin asignar"),
+    ];
+
+    for (lang, expected_unbound) in locales {
+        crate::builtin::with_language(lang, || {
+            assert_eq!(t!("Unbound"), expected_unbound);
+
+            // summary_set = 0 (Default preset)
+            assert_eq!(summary_control(Some(&preview), None, C::LeftStick), "Left stick");
+            assert_eq!(summary_control(Some(&preview), None, C::RightStick), "Relative Mouse");
+            assert_eq!(summary_control(Some(&preview), None, C::Gyro), "Relative Mouse");
+            assert_eq!(summary_control(Some(&preview), None, C::A), "A");
+            assert_eq!(summary_control(Some(&preview), None, C::B), expected_unbound);
+            assert_eq!(summary_control(Some(&preview), None, C::X), "Key: Space");
+
+            // summary_set = 1 (InGame legacy set)
+            let s1 = &preview.action_sets[0];
+            assert_eq!(summary_control(Some(&preview), Some(s1), C::LeftStick), "Pad: Left stick");
+            assert_eq!(summary_control(Some(&preview), Some(s1), C::RightStick), "Relative Mouse");
+            assert_eq!(summary_control(Some(&preview), Some(s1), C::Gyro), "Relative Mouse");
+            assert_eq!(summary_control(Some(&preview), Some(s1), C::A), "Pad: A");
+            assert_eq!(summary_control(Some(&preview), Some(s1), C::B), expected_unbound);
+            assert_eq!(summary_control(Some(&preview), Some(s1), C::X), "Key: Space");
+            let (lp1, _) = summary_trackpad(effective_trackpad_set(Some(&preview), Some(s1), true), true);
+            let (rp1, rp1_rows) = summary_trackpad(effective_trackpad_set(Some(&preview), Some(s1), false), false);
+            assert!(lp1.contains("Pad: Right stick"));
+            assert!(rp1.contains("Relative Mouse"));
+            assert_eq!(rp1_rows.len(), 1);
+            assert_eq!(rp1_rows[0].0, "Mouse: Left");
+
+            // summary_set = 2 (Menu set with native gameactions + legacy right stick)
+            let s2 = &preview.action_sets[1];
+            assert_eq!(summary_control(Some(&preview), Some(s2), C::LeftStick), "Move");
+            assert_eq!(summary_control(Some(&preview), Some(s2), C::RightStick), "Pad: Right stick");
+            let (rp2, _) = summary_trackpad(effective_trackpad_set(Some(&preview), Some(s2), false), false);
+            assert!(rp2.contains("Cursor"));
+
+            // summary_set = 3 (Aim Layer inheriting parent InGame + local overrides)
+            let s3 = &preview.action_sets[2];
+            assert!(s3.is_layer);
+            assert_eq!(summary_control(Some(&preview), Some(s3), C::A), expected_unbound);
+            assert_eq!(summary_control(Some(&preview), Some(s3), C::LB), "Pad: RB");
+            assert_eq!(summary_control(Some(&preview), Some(s3), C::LeftStick), "Left stick");
+            assert_eq!(summary_control(Some(&preview), Some(s3), C::RightStick), "Relative Mouse");
+            assert_eq!(summary_control(Some(&preview), Some(s3), C::Gyro), "Relative Mouse");
+            assert_eq!(summary_control(Some(&preview), Some(s3), C::B), expected_unbound);
+            assert_eq!(summary_control(Some(&preview), Some(s3), C::X), "Key: Space");
+            let (lp3, _) = summary_trackpad(effective_trackpad_set(Some(&preview), Some(s3), true), true);
+            let (rp3, rp3_rows) = summary_trackpad(effective_trackpad_set(Some(&preview), Some(s3), false), false);
+            assert!(lp3.contains("Pad: Right stick"));
+            assert!(rp3.contains("Relative Mouse"));
+            assert_eq!(rp3_rows.len(), 1);
+            assert_eq!(rp3_rows[0].0, "Mouse: Left");
+
+            // Synthetic headless summary render across 100% / 125% / 150% and summary_set = 0/1/2/3.
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+            for scale in [1.0_f32, 1.25, 1.5] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                for summary_set in [0usize, 1, 2, 3] {
+                    let set = summary_set.checked_sub(1).and_then(|i| preview.action_sets.get(i));
+                    let set_legacy = set.and_then(|s| summary_legacy_for_set(&preview, s));
+                    let label = |c| summary_control_with_legacy(Some(&preview), set, set_legacy.as_ref(), c);
+                    let left = vec![(label(C::LB), Icon::Glyph(SteamGlyph::Lb), None, false)];
+                    let right = vec![(label(C::RB), Icon::Glyph(SteamGlyph::Rb), None, false)];
+                    let face = vec![
+                        (label(C::A), Icon::Glyph(SteamGlyph::FaceConfirm), None, false),
+                        (label(C::B), Icon::Glyph(SteamGlyph::FaceBack), None, false),
+                        (label(C::X), Icon::Glyph(SteamGlyph::FaceX), None, false),
+                        (label(C::Y), Icon::Glyph(SteamGlyph::FaceY), None, false),
+                    ];
+                    let lmode = label(C::LeftStick);
+                    let rmode = label(C::RightStick);
+                    let gmode = label(C::Gyro);
+                    let left_rows = summary_rows(&left);
+                    let right_rows = summary_rows(&right);
+                    let face_rows = summary_rows(&face);
+                    let bottom_cols = vec![
+                        Group { heading: t!("Left Stick"), mode_label: Some(&lmode), rows: &[] },
+                        Group { heading: t!("Gyro"), mode_label: Some(&gmode), rows: &[] },
+                        Group { heading: t!("Right Stick"), mode_label: Some(&rmode), rows: &[] },
+                        Group { heading: t!("Buttons"), mode_label: None, rows: &face_rows },
+                    ];
+                    let (lp, lp_data) = summary_trackpad(effective_trackpad_set(Some(&preview), set, true), true);
+                    let (rp, rp_data) = summary_trackpad(effective_trackpad_set(Some(&preview), set, false), false);
+                    let lpad_rows = summary_rows(&lp_data);
+                    let rpad_rows = summary_rows(&rp_data);
+                    let trackpads = Some([
+                        Group { heading: t!("Left Trackpad"), mode_label: (!lp.is_empty()).then_some(lp.as_str()), rows: &lpad_rows },
+                        Group { heading: t!("Right Trackpad"), mode_label: (!rp.is_empty()).then_some(rp.as_str()), rows: &rpad_rows },
+                    ]);
+
+                    let mut out = ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                        |ui| {
+                            let layout = cfg_paint::paint_summary_flow(
+                                ui.painter(),
+                                screen,
+                                scale,
+                                Device::SteamDeck,
+                                Some("Per-Set Preview"),
+                                paint::GlyphFamily::SteamDeck,
+                                &left_rows,
+                                &right_rows,
+                                &bottom_cols,
+                                Some(SummaryFlow { clip: screen, right_header_space: 40.0 * scale, trackpads }),
+                            );
+                            assert!(layout.content_bottom > screen.top());
+                        },
+                    );
+                    textures.finish(&mut out);
+
+                    let texts: Vec<&str> = out.shapes.iter().filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                        _ => None,
+                    }).collect();
+                    assert!(!texts.iter().any(|txt| txt.contains("Unassigned")), "raw Unassigned leaked: {texts:?}");
+                    match summary_set {
+                        0 => {
+                            assert!(texts.iter().any(|txt| txt.contains(expected_unbound)));
+                            assert!(texts.iter().any(|txt| txt.contains("Key: Space")));
+                            assert!(texts.iter().any(|txt| txt.contains("Relative Mouse")));
+                        }
+                        1 => {
+                            assert!(texts.iter().any(|txt| txt.contains(expected_unbound)));
+                            assert!(texts.iter().any(|txt| txt.contains("Pad: Left stick")));
+                            assert!(texts.iter().any(|txt| txt.contains("Relative Mouse")));
+                            assert!(texts.iter().any(|txt| txt.contains("Mouse: Left")));
+                        }
+                        2 => {
+                            assert!(texts.iter().any(|txt| txt.contains("Move")));
+                            assert!(texts.iter().any(|txt| txt.contains("Cursor")));
+                            assert!(texts.iter().any(|txt| txt.contains("Pad: Right stick")));
+                        }
+                        3 => {
+                            assert!(texts.iter().any(|txt| txt.contains(expected_unbound)));
+                            assert!(texts.iter().any(|txt| txt.contains("Pad: RB")));
+                            assert!(texts.iter().any(|txt| txt.contains("Key: Space")));
+                            assert!(texts.iter().any(|txt| txt.contains("Left stick")));
+                            assert!(texts.iter().any(|txt| txt.contains("Relative Mouse")));
+                            assert!(texts.iter().any(|txt| txt.contains("Mouse: Left")));
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        });
     }
 }
