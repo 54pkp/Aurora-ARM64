@@ -430,6 +430,215 @@ mod duplex_tests {
         assert!(!dsp.noise(&mut next));
         assert_eq!(next, dry);
     }
+
+    fn speech_like<const N: usize>(seed: u32, amplitude: f32, freqs: [f32; 3]) -> [f32; N] {
+        let noise = sequence::<N>(seed, amplitude * 0.25);
+        let phase = (seed % 997) as f32 / 997.0 * std::f32::consts::TAU;
+        std::array::from_fn(|i| {
+            let t = i as f32 / SAMPLE_RATE as f32;
+            let env = 0.65 + 0.35 * (std::f32::consts::TAU * 37.0 * t + phase).sin();
+            let tonal = 0.55 * (std::f32::consts::TAU * freqs[0] * t + phase).sin()
+                + 0.30 * (std::f32::consts::TAU * freqs[1] * t + 1.7 * phase).sin()
+                + 0.15 * (std::f32::consts::TAU * freqs[2] * t + 2.3 * phase).sin();
+            (tonal * amplitude * env + noise[i]).clamp(-1.0, 1.0)
+        })
+    }
+
+    fn echo_path(r: &[f32; PLAYED_WINDOW], g1: f32, d1: usize, g2: f32, d2: usize) -> [f32; FRAME] {
+        std::array::from_fn(|i| {
+            g1 * r[i + echo::TAPS - 1 - d1] + g2 * r[i + echo::TAPS - 1 - d2]
+        })
+    }
+
+    #[test]
+    fn w52_m27l_echo_freezes_on_quiet_and_midframe_double_talk_without_tap_drift() {
+        let mut dsp = DuplexFilters::default();
+        for k in 0..8 {
+            let r = sequence(32_147 + 71 * k, 0.27);
+            assert!(dsp.echo(&mut echo_of(&r), &r));
+        }
+
+        // Quiet local voice during loud far-end playback must stay intact
+        // instead of entering NLMS adaptation and dragging the echo taps.
+        let r = sequence(728_591, 0.27);
+        let echo = echo_of(&r);
+        let quiet_near = speech_like::<FRAME>(940_321, 0.05, [210.0, 430.0, 890.0]);
+        let mut quiet_double = std::array::from_fn(|i| echo[i] + quiet_near[i]);
+        assert!(dsp.echo(&mut quiet_double, &r));
+        let quiet_snr = 10.0 * (pow(&quiet_near) / error(&quiet_double, &quiet_near)).log10();
+        assert!(quiet_snr > 25.0, "quiet double-talk SNR {quiet_snr:.2} dB");
+
+        // Late-frame local speech onset (final 100 samples = 2.08 ms of a 20 ms
+        // frame) must freeze adaptation so neither onset nor next-frame ERLE degrades.
+        let onset = 860;
+        let tail_voice = speech_like::<FRAME>(940_777, 0.18, [210.0, 430.0, 890.0]);
+        let late_near: [f32; FRAME] = std::array::from_fn(|i| if i >= onset { tail_voice[i] } else { 0.0 });
+        let mut late_double = std::array::from_fn(|i| echo[i] + late_near[i]);
+        assert!(dsp.echo(&mut late_double, &r));
+        let onset_snr = 10.0 * (pow(&late_near[onset..]) / error(&late_double[onset..], &late_near[onset..])).log10();
+        assert!(onset_snr > 25.0, "mid-frame onset double-talk SNR {onset_snr:.2} dB");
+
+        // Verify taps did not drift on the immediately following frame.
+        let r_next = sequence(828_591, 0.27);
+        let bg = sequence::<FRAME>(73_412, 0.004);
+        let mut next_echo = std::array::from_fn(|i| echo_of(&r_next)[i] + bg[i]);
+        let before = pow(&next_echo);
+        assert!(dsp.echo(&mut next_echo, &r_next));
+        let next_erle = 10.0 * (before / pow(&next_echo)).log10();
+        assert!(next_erle > 25.0, "post-double-talk ERLE {next_erle:.2} dB");
+        assert!(next_echo.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+    }
+
+    #[test]
+    fn w52_m27l_echo_handles_far_end_sudden_stop_tail_and_never_corrupts_near_only() {
+        let mut dsp = DuplexFilters::default();
+        for k in 0..8 {
+            let r = sequence(32_147 + 71 * k, 0.27);
+            assert!(dsp.echo(&mut echo_of(&r), &r));
+        }
+
+        // Far-end suddenly stops mid-frame or right at the frame boundary (tail only).
+        for stop_at in [95usize, 160, 320, 600] {
+            let full = sequence::<PLAYED_WINDOW>(728_591, 0.27);
+            let stopped: [f32; PLAYED_WINDOW] =
+                std::array::from_fn(|i| if i < stop_at { full[i] } else { 0.0 });
+            let echo = echo_of(&stopped);
+            let bg = sequence::<FRAME>(73_412, 0.006);
+            let mut tail_only = std::array::from_fn(|i| echo[i] + bg[i]);
+            assert!(dsp.echo(&mut tail_only, &stopped));
+            let tail_snr = 10.0 * (pow(&bg) / error(&tail_only, &bg)).log10();
+            assert!(tail_snr > 25.0, "stop={stop_at} echo tail residual SNR {tail_snr:.2} dB");
+
+            let near = speech_like::<FRAME>(940_321, 0.18, [210.0, 430.0, 890.0]);
+            let mut double = std::array::from_fn(|i| echo[i] + near[i] + bg[i]);
+            assert!(dsp.echo(&mut double, &stopped));
+            let near_bg: [f32; FRAME] = std::array::from_fn(|i| near[i] + bg[i]);
+            let dt_snr = 10.0 * (pow(&near_bg) / error(&double, &near_bg)).log10();
+            assert!(dt_snr > 25.0, "stop={stop_at} double-talk SNR {dt_snr:.2} dB");
+        }
+
+        // Pure local speech with no echo must remain untouched byte-for-byte
+        // during far-end stop tails and speech-like far-end playback.
+        for k in 0..40u32 {
+            let full = sequence::<PLAYED_WINDOW>(10_000 + 97 * k, 0.27);
+            let tail_ref: [f32; PLAYED_WINDOW] =
+                std::array::from_fn(|i| if i < 95 { full[i] } else { 0.0 });
+            let near = speech_like::<FRAME>(50_000 + 131 * k, 0.20, [235.0, 470.0, 940.0]);
+            let mut dry_tail = near;
+            assert!(!dsp.echo(&mut dry_tail, &tail_ref), "tail false hit k={k}");
+            assert_eq!(dry_tail, near);
+
+            let far_speech = speech_like::<PLAYED_WINDOW>(10_000 + 97 * k, 0.25, [190.0, 380.0, 760.0]);
+            let mut dry_speech = near;
+            assert!(!dsp.echo(&mut dry_speech, &far_speech), "speech false hit k={k}");
+            assert_eq!(dry_speech, near);
+        }
+
+        // Even a cold canceller must not mistake independent same-pitch local speech for echo.
+        let mut cold = DuplexFilters::default();
+        let far_same = speech_like::<PLAYED_WINDOW>(1_111, 0.25, [220.0, 440.0, 880.0]);
+        let near_same = speech_like::<FRAME>(2_222, 0.20, [220.0, 440.0, 880.0]);
+        let mut dry_same = near_same;
+        assert!(!cold.echo(&mut dry_same, &far_same));
+        assert_eq!(dry_same, near_same);
+    }
+
+    #[test]
+    fn w52_m27l_echo_clears_stale_path_after_mute_or_stop_and_rebuilds_cleanly() {
+        let mut dsp = DuplexFilters::default();
+        for k in 0..8 {
+            let r = sequence(32_147 + 71 * k, 0.27);
+            assert!(dsp.echo(&mut echo_of(&r), &r));
+        }
+        for k in 0..12 {
+            dsp.noise(&mut sequence(18_201 + 57 * k, 0.025));
+        }
+
+        // A 20 ms digital mute straddling a frame boundary resets both echo and noise.
+        let r1 = sequence(77_701, 0.27);
+        let mut tail_mute = echo_of(&r1);
+        tail_mute[460..].fill(0.0);
+        let _ = dsp.echo(&mut tail_mute, &r1);
+        let _ = dsp.noise(&mut tail_mute);
+
+        let r2 = sequence(77_702, 0.27);
+        let voice = speech_like::<FRAME>(55_501, 0.18, [210.0, 430.0, 890.0]);
+        let mut unmuted: [f32; FRAME] = std::array::from_fn(|i| {
+            if i < 500 { 0.0 } else { (echo_of(&r2)[i] + voice[i]).clamp(-1.0, 1.0) }
+        });
+        let mut fresh_unmuted = unmuted;
+        let mut fresh = DuplexFilters::default();
+        assert_eq!(dsp.echo(&mut unmuted, &r2), fresh.echo(&mut fresh_unmuted, &r2));
+        assert_eq!(unmuted, fresh_unmuted);
+        assert_eq!(dsp.noise(&mut unmuted), fresh.noise(&mut fresh_unmuted));
+        assert_eq!(unmuted, fresh_unmuted);
+
+        // Retrain path A, then abruptly stop far-end for 1 frame and switch to path B:
+        // stale path A taps must not inject an anti-echo burst on frame 0 of path B.
+        for k in 0..8 {
+            let r = sequence(32_147 + 71 * k, 0.27);
+            assert!(dsp.echo(&mut echo_of(&r), &r));
+        }
+        let mut passthrough = voice;
+        assert!(!dsp.echo(&mut passthrough, &[0.0; PLAYED_WINDOW]));
+        assert_eq!(passthrough, voice);
+
+        let r_b0 = sequence(99_999, 0.27);
+        let mut m_b0 = echo_path(&r_b0, -0.50, 22, 0.10, 48);
+        let in_peak = m_b0.iter().fold(0.0f32, |p, v| p.max(v.abs()));
+        let in_pow = pow(&m_b0);
+        assert!(dsp.echo(&mut m_b0, &r_b0));
+        let out_peak = m_b0.iter().fold(0.0f32, |p, v| p.max(v.abs()));
+        assert!(out_peak <= in_peak * 1.05, "path-switch transient peak {out_peak} > {in_peak}");
+        assert!(pow(&m_b0) < in_pow);
+
+        // Sustained far-end stop clears old taps and rebuilds cleanly when reference resumes.
+        for k in 0..8u32 {
+            let mut local = speech_like::<FRAME>(90_000 + k, 0.12, [215.0, 430.0, 860.0]);
+            let dry = local;
+            assert!(!dsp.echo(&mut local, &[0.0; PLAYED_WINDOW]));
+            assert_eq!(local, dry);
+        }
+        for k in 0..5u32 {
+            let r = sequence(101_000 + 73 * k, 0.27);
+            let mut m = echo_path(&r, -0.50, 22, 0.10, 48);
+            assert!(dsp.echo(&mut m, &r));
+        }
+        let r_check = sequence(105_001, 0.27);
+        let bg = sequence::<FRAME>(73_412, 0.005);
+        let mut rebuilt = std::array::from_fn(|i| echo_path(&r_check, -0.50, 22, 0.10, 48)[i] + bg[i]);
+        let before = pow(&rebuilt);
+        assert!(dsp.echo(&mut rebuilt, &r_check));
+        let erle = 10.0 * (before / pow(&rebuilt)).log10();
+        assert!(erle > 20.0, "rebuilt path ERLE {erle:.2} dB");
+
+        // Full 48 kHz chain (Echo -> Noise -> InputProcessor) stays finite and bounded
+        // under clipped double-talk and mute/unmute transitions.
+        let mut input = InputProcessor::default();
+        input.configure(InputProcessingConfig {
+            noise_gate: NoiseGateLevel::Off,
+            auto_gain_control: true,
+        });
+        let hot_ref = sequence(12_345, 0.95);
+        let hot_echo = echo_path(&hot_ref, -0.50, 22, 0.10, 48);
+        let hot_near = speech_like::<FRAME>(54_321, 0.85, [210.0, 430.0, 890.0]);
+        let mut hot = std::array::from_fn(|i| (hot_echo[i] + hot_near[i]).clamp(-1.0, 1.0));
+        let _ = dsp.echo(&mut hot, &hot_ref);
+        let _ = dsp.noise(&mut hot);
+        input.process(&mut hot, 1.0);
+        assert!(hot.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+
+        // Mute via manual gain 0.0 and unmute with high fader boost stays bounded.
+        let mut muted = hot;
+        input.process(&mut muted, 0.0);
+        assert_eq!(muted, [0.0; FRAME]);
+        dsp.clear_echo();
+        let mut resumed = std::array::from_fn(|i| (hot_echo[i] + hot_near[i]).clamp(-1.0, 1.0));
+        let _ = dsp.echo(&mut resumed, &hot_ref);
+        let _ = dsp.noise(&mut resumed);
+        input.process(&mut resumed, 4.0);
+        assert!(resumed.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+    }
 }
 
 #[cfg(test)]

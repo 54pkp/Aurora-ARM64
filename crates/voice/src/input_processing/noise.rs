@@ -28,6 +28,7 @@ pub(crate) struct Noise {
     learned: bool,
     priming: u8,
     last_power: f32,
+    trailing_zeros: usize,
 }
 impl Default for Noise {
     fn default() -> Self {
@@ -37,6 +38,7 @@ impl Default for Noise {
             learned: false,
             priming: 0,
             last_power: 0.0,
+            trailing_zeros: 0,
         }
     }
 }
@@ -52,10 +54,16 @@ impl Noise {
         // A full digital dropout is not a new noise measurement. Do not
         // attenuate the next source with the previous source's learned floor;
         // ordinary quiet, nonzero frames still use the existing thresholds.
-        if mic.iter().all(|&x| x == 0.0) {
+        let leading_zeros = mic.iter().take_while(|&&x| x == 0.0).count();
+        if leading_zeros == FRAME {
             *self = Self::default();
             return false;
         }
+        let trailing_zeros = mic.iter().rev().take_while(|&&x| x == 0.0).count();
+        if self.trailing_zeros.saturating_add(leading_zeros) >= FRAME {
+            *self = Self::default();
+        }
+        self.trailing_zeros = trailing_zeros;
         const _: () = assert!(FRAME % N == 0);
         let table = basis();
         let mut bands = [0.0; FRAME];

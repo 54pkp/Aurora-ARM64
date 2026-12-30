@@ -7,19 +7,219 @@ use crate::codec::FRAME;
 pub(crate) const TAPS: usize = 96;
 pub(crate) const WINDOW: usize = FRAME + TAPS - 1;
 const SILENT_RUN: usize = 32;
+const SILENT_REF_RESET: u8 = 6;
+const SUBBLOCK: usize = 96;
+const PREEMPH: f32 = 0.9;
+
 pub(crate) struct Echo {
     taps: [f32; TAPS],
     learned: bool,
+    silent_ref_frames: u8,
+    trailing_mic_zeros: usize,
 }
 impl Default for Echo {
     fn default() -> Self {
         Self {
             taps: [0.0; TAPS],
             learned: false,
+            silent_ref_frames: 0,
+            trailing_mic_zeros: 0,
         }
     }
 }
 impl Echo {
+    fn energy(s: &[f32]) -> f32 {
+        s.iter().map(|v| v * v).sum()
+    }
+
+    fn prediction(taps: &[f32; TAPS], window: &[f32]) -> f32 {
+        taps.iter().zip(window.iter().rev()).map(|(w, x)| w * x).sum()
+    }
+
+    fn max_lag_corr(
+        signal: &[f32; FRAME],
+        reference: &[f32; WINDOW],
+        active: &[bool; FRAME],
+        require_consistent: bool,
+    ) -> f32 {
+        let ed: f32 = (0..FRAME)
+            .step_by(4)
+            .filter(|&i| active[i])
+            .map(|i| signal[i] * signal[i])
+            .sum();
+        if ed < 1e-8 {
+            return 0.0;
+        }
+        let mut strongest: f32 = 0.0;
+        let mut best_lag = 0usize;
+        for lag in 0..TAPS {
+            let start = TAPS - 1 - lag;
+            let (mut dx, mut xx, mut cnt) = (0.0f32, 0.0f32, 0usize);
+            for i in (0..FRAME).step_by(4) {
+                if !active[i] {
+                    continue;
+                }
+                let x = reference[start + i];
+                if x != 0.0 {
+                    cnt += 1;
+                }
+                dx += signal[i] * x;
+                xx += x * x;
+            }
+            if xx < 1e-5 || cnt < 8 {
+                continue;
+            }
+            let c = dx * dx / (ed * xx + 1e-12);
+            if c > strongest {
+                strongest = c;
+                best_lag = lag;
+            }
+        }
+        if !require_consistent || strongest < 0.62 {
+            return strongest;
+        }
+
+        // Verify the winning lag across two equal-reference-energy halves and
+        // in a pre-emphasized domain so independent same-pitch voices or brief
+        // tail overlaps cannot masquerade as an acoustic echo path.
+        let start = TAPS - 1 - best_lag;
+        let total_xx: f32 = (0..FRAME)
+            .step_by(4)
+            .filter(|&i| active[i])
+            .map(|i| {
+                let x = reference[start + i];
+                x * x
+            })
+            .sum();
+        let half_target = 0.5 * total_xx;
+        let mut acc_xx = 0.0f32;
+        let (mut dx1, mut xx1, mut ed1) = (0.0f32, 0.0f32, 0.0f32);
+        let (mut dx2, mut xx2, mut ed2) = (0.0f32, 0.0f32, 0.0f32);
+        let (mut dx_hp, mut xx_hp, mut ed_hp) = (0.0f32, 0.0f32, 0.0f32);
+        for i in (0..FRAME).step_by(4) {
+            if !active[i] {
+                continue;
+            }
+            let d = signal[i];
+            let x = reference[start + i];
+            if acc_xx < half_target {
+                dx1 += d * x;
+                xx1 += x * x;
+                ed1 += d * d;
+                acc_xx += x * x;
+            } else {
+                dx2 += d * x;
+                xx2 += x * x;
+                ed2 += d * d;
+            }
+            if i > 0 && active[i - 1] {
+                let dh = d - PREEMPH * signal[i - 1];
+                let xh = x - PREEMPH * reference[start + i - 1];
+                dx_hp += dh * xh;
+                xx_hp += xh * xh;
+                ed_hp += dh * dh;
+            }
+        }
+        if xx1 < 1e-6 || xx2 < 1e-6 {
+            return 0.0;
+        }
+        let g1 = dx1 / xx1;
+        let g2 = dx2 / xx2;
+        if g1 * g2 <= 0.0 || !(0.45..=2.25).contains(&(g1 / g2)) {
+            return 0.0;
+        }
+        let c1 = dx1 * dx1 / (ed1 * xx1 + 1e-12);
+        let c2 = dx2 * dx2 / (ed2 * xx2 + 1e-12);
+        if c1.min(c2) < 0.35 {
+            return 0.0;
+        }
+        if ed_hp > 1e-8 && xx_hp > 1e-6 {
+            let c_hp = dx_hp * dx_hp / (ed_hp * xx_hp + 1e-12);
+            if dx_hp * (dx1 + dx2) <= 0.0 || c_hp < 0.40 {
+                return 0.0;
+            }
+        }
+        strongest
+    }
+
+    fn estimate_agrees(
+        mic: &[f32; FRAME],
+        estimate: &[f32; FRAME],
+        active: &[bool; FRAME],
+    ) -> Option<(f32, f32)> {
+        let (mut ep, mut em_sup, mut dot, mut sup_count) = (0.0f32, 0.0f32, 0.0f32, 0usize);
+        for i in 0..FRAME {
+            let p = estimate[i];
+            if active[i] && p.abs() > 1e-6 {
+                ep += p * p;
+                em_sup += mic[i] * mic[i];
+                dot += mic[i] * p;
+                sup_count += 1;
+            }
+        }
+        if ep <= 1e-7 || dot <= 0.0 || sup_count < 8 {
+            return None;
+        }
+        // Strictly require >0.5 so frozen subtraction always reduces energy.
+        let ratio = dot / ep;
+        if !(0.58..=1.50).contains(&ratio) {
+            return None;
+        }
+        let loc_coh = dot * dot / (em_sup * ep + 1e-12);
+        if loc_coh < 0.12 {
+            return None;
+        }
+
+        // Split-half consistency across the active echo support rejects chance
+        // correlations on pure near-end speech and short far-end stop tails.
+        let half_target = 0.5 * ep;
+        let (mut acc, mut ep1, mut dot1, mut ep2, mut dot2) =
+            (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for i in 0..FRAME {
+            let p = estimate[i];
+            if active[i] && p.abs() > 1e-6 {
+                let p2 = p * p;
+                if acc < half_target {
+                    ep1 += p2;
+                    dot1 += mic[i] * p;
+                    acc += p2;
+                } else {
+                    ep2 += p2;
+                    dot2 += mic[i] * p;
+                }
+            }
+        }
+        if ep1 <= 1e-8 || ep2 <= 1e-8 {
+            return None;
+        }
+        let (r1, r2) = (dot1 / ep1, dot2 / ep2);
+        if !(0.25..=2.0).contains(&r1) || !(0.25..=2.0).contains(&r2) {
+            return None;
+        }
+
+        let (mut ep_hp, mut em_hp, mut dot_hp) = (0.0f32, 0.0f32, 0.0f32);
+        for i in 1..FRAME {
+            if active[i]
+                && active[i - 1]
+                && (estimate[i].abs() > 1e-6 || estimate[i - 1].abs() > 1e-6)
+            {
+                let ph = estimate[i] - PREEMPH * estimate[i - 1];
+                let mh = mic[i] - PREEMPH * mic[i - 1];
+                ep_hp += ph * ph;
+                em_hp += mh * mh;
+                dot_hp += mh * ph;
+            }
+        }
+        if ep_hp > 1e-7 {
+            let rhp = dot_hp / ep_hp;
+            let coh_hp = dot_hp * dot_hp / (em_hp * ep_hp + 1e-12);
+            if !(0.45..=1.65).contains(&rhp) || coh_hp < 0.08 {
+                return None;
+            }
+        }
+        Some((ep, dot))
+    }
+
     pub(super) fn process(&mut self, mic: &mut [f32; FRAME], reference: &[f32; WINDOW]) -> bool {
         // Reject the entire block, not just bad samples. The caller also
         // validates owner, permit, contiguous timing and output epoch.
@@ -31,15 +231,30 @@ impl Echo {
             *self = Self::default();
             return false;
         }
-        let energy = |s: &[f32]| s.iter().map(|v| v * v).sum::<f32>();
-        let em = energy(mic);
+        let leading_zeros = mic.iter().take_while(|&&v| v == 0.0).count();
+        let trailing_zeros = mic.iter().rev().take_while(|&&v| v == 0.0).count();
+        if self.trailing_mic_zeros.saturating_add(leading_zeros) >= FRAME {
+            // A full frame of continuous digital silence across a frame edge
+            // acts like mute/unmute: drop stale path taps before active audio.
+            *self = Self::default();
+        }
+
+        let em = Self::energy(mic);
         if em < 1e-8 {
             *self = Self::default();
             return false;
         }
-        if energy(reference) < 1e-5 {
+        self.trailing_mic_zeros = trailing_zeros;
+
+        if Self::energy(reference) < 1e-5 {
+            self.silent_ref_frames = self.silent_ref_frames.saturating_add(1);
+            if self.silent_ref_frames >= SILENT_REF_RESET {
+                self.taps.fill(0.0);
+                self.learned = false;
+            }
             return false;
         }
+        self.silent_ref_frames = 0;
 
         // An aligned reference can still contain a tail during a silent mic
         // run. Don't emit a negative copy or train on those samples, even if
@@ -60,70 +275,108 @@ impl Echo {
             }
         }
         let mut estimate = [0.0; FRAME];
-        let prediction = |taps: &[f32; TAPS], window: &[f32]| {
-            taps.iter()
-                .zip(window.iter().rev())
-                .map(|(w, x)| w * x)
-                .sum::<f32>()
-        };
         if self.learned {
             for (i, p) in estimate.iter_mut().enumerate() {
                 if active[i] {
-                    *p = prediction(&self.taps, &reference[i..i + TAPS]);
+                    *p = Self::prediction(&self.taps, &reference[i..i + TAPS]);
                 }
             }
         }
-        let ep = energy(&estimate);
-        let dot = mic.iter().zip(&estimate).map(|(x, p)| x * p).sum::<f32>();
-        let agrees = ep > 1e-7 && dot > 0.0 && (0.40..=1.65).contains(&(dot / ep));
-        let coherent = agrees && dot * dot > 0.89 * em * ep;
-        // During double talk subtract only the previously learned echo path.
-        // Do not fit the independent local speaker. With no correlated
-        // component at all, leave the near end byte-for-byte unchanged.
-        if agrees && !coherent {
-            for (d, p) in mic.iter_mut().zip(&estimate) {
-                *d = (*d - *p).clamp(-1.0, 1.0);
+        let agreed = if self.learned {
+            Self::estimate_agrees(mic, &estimate, &active)
+        } else {
+            None
+        };
+        let coherent = agreed.is_some_and(|(ep, dot)| dot * dot > 0.89 * em * ep);
+
+        // During double talk, weak near-end speech, late-frame local onset, or
+        // already-converged tails, freeze coefficients and subtract only the
+        // learned echo path when the residual is uncorrelated with reference.
+        if let Some((ep, _)) = agreed {
+            let mut residual = [0.0; FRAME];
+            for i in 0..FRAME {
+                if active[i] {
+                    residual[i] = mic[i] - estimate[i];
+                }
             }
-            return true;
-        }
-        if !coherent {
-            // Even a cold filter has to see a strong signed lag correlation
-            // before it can adapt. This avoids learning uncorrelated speech.
-            let mut strongest: f32 = 0.0;
-            let ed: f32 = mic.iter().step_by(4).map(|x| x * x).sum();
-            for lag in 0..TAPS {
-                let start = TAPS - 1 - lag;
-                let (mut dx, mut xx) = (0.0, 0.0);
-                for i in (0..FRAME).step_by(4) {
-                    if !active[i] {
-                        continue;
+            let er = Self::energy(&residual);
+            let need_adapt = coherent
+                && er > 1e-6 * ep
+                && Self::max_lag_corr(&residual, reference, &active, false) >= 0.35;
+            if !need_adapt {
+                let mut out_e = 0.0f32;
+                for i in 0..FRAME {
+                    if active[i] {
+                        let v = (mic[i] - estimate[i]).clamp(-1.0, 1.0);
+                        out_e += v * v;
                     }
-                    let x = reference[start + i];
-                    dx += mic[i] * x;
-                    xx += x * x;
                 }
-                strongest = strongest.max(dx * dx / (ed * xx + 1e-12));
-            }
-            if strongest < 0.62 {
+                if out_e < em {
+                    for i in 0..FRAME {
+                        if active[i] {
+                            mic[i] = (mic[i] - estimate[i]).clamp(-1.0, 1.0);
+                        }
+                    }
+                    return true;
+                }
                 return false;
             }
+        } else if Self::max_lag_corr(mic, reference, &active, true) < 0.62 {
+            return false;
         }
+
+        // Adapt on trial copies so diverging updates never corrupt taps or mic.
+        // If learned taps disagreed (path change), start cleanly from zero
+        // rather than emitting stale anti-echo transients into the new path.
+        let was_learned = agreed.is_some();
+        let mut next_taps = if was_learned { self.taps } else { [0.0; TAPS] };
+        let mut trial = *mic;
         let mut changed = false;
-        for (i, d) in mic.iter_mut().enumerate() {
-            if !active[i] {
-                continue;
+        for blk in (0..FRAME).step_by(SUBBLOCK) {
+            let end = (blk + SUBBLOCK).min(FRAME);
+            let mut freeze_blk = false;
+            if was_learned {
+                let (mut bp, mut bdot, mut bm) = (0.0f32, 0.0f32, 0.0f32);
+                for i in blk..end {
+                    if active[i] {
+                        let p = Self::prediction(&next_taps, &reference[i..i + TAPS]);
+                        bp += p * p;
+                        bdot += trial[i] * p;
+                        bm += trial[i] * trial[i];
+                    }
+                }
+                if bp > 1e-7 && bdot * bdot < 0.85 * bm * bp {
+                    freeze_blk = true;
+                }
             }
-            let window = &reference[i..i + TAPS];
-            let pred = prediction(&self.taps, window);
-            let err = *d - pred;
-            let rate = 0.36 * err / (0.002 + energy(window));
-            for (w, x) in self.taps.iter_mut().zip(window.iter().rev()) {
-                *w = (*w + rate * x).clamp(-1.75, 1.75);
+            for i in blk..end {
+                if !active[i] {
+                    continue;
+                }
+                let window = &reference[i..i + TAPS];
+                let pred = Self::prediction(&next_taps, window);
+                let err = trial[i] - pred;
+                if !freeze_blk {
+                    let ew = Self::energy(window);
+                    if ew >= 1e-4 {
+                        let rate = 0.36 * err / (0.005 + ew);
+                        for (w, x) in next_taps.iter_mut().zip(window.iter().rev()) {
+                            *w = (*w + rate * x).clamp(-1.75, 1.75);
+                        }
+                    }
+                }
+                changed |= pred.abs() > 1e-6;
+                trial[i] = err.clamp(-1.0, 1.0);
             }
-            changed |= pred.abs() > 1e-6;
-            *d = err.clamp(-1.0, 1.0);
         }
-        self.learned = changed;
-        changed
+        let tap_l2 = Self::energy(&next_taps);
+        let trial_e = Self::energy(&trial);
+        if !changed || !tap_l2.is_finite() || tap_l2 > 4.0 || !trial_e.is_finite() || trial_e >= em {
+            return false;
+        }
+        self.taps = next_taps;
+        self.learned = true;
+        *mic = trial;
+        true
     }
 }
