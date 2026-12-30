@@ -1551,8 +1551,7 @@ fn paint_perf_hud_with_observation_and_menu(
         |scope| scope.layer,
     );
     let painter = ctx.layer_painter(layer).with_clip_rect(viewport.intersect(layout.panel_rect));
-    paint_layout_contents(&painter, &layout, snapshot);
-    Some(layout)
+    paint_layout_contents(&painter, &layout, snapshot).then_some(layout)
 }
 
 /// Inline preview for the covered native QAM. It shares real HUD layout and
@@ -1571,10 +1570,7 @@ pub(super) fn paint_qam_layout_preview(
     reflow_hud_rows(painter.ctx(), &mut layout, viewport, corner);
     if !fit_short_hud_rows(painter.ctx(), &mut layout) { return None; }
     let clip = painter.clip_rect().intersect(layout.panel_rect);
-    if clip.is_positive() {
-        paint_layout_contents(&painter.with_clip_rect(clip), &layout, &snapshot);
-    }
-    Some(layout)
+    paint_layout_contents(&painter.with_clip_rect(clip), &layout, &snapshot).then_some(layout)
 }
 
 /// Convenience wrapper for [`paint_perf_hud`] using the active `i18n::language()`.
@@ -1902,13 +1898,16 @@ fn paint_hud_galley(p: &egui::Painter, x: f32, y: f32, g: std::sync::Arc<egui::G
     p.galley(pos2(x, y - ink.height() * 0.5) - ink.min.to_vec2(), g, color);
 }
 
-fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHudSnapshot) {
+fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHudSnapshot) -> bool {
+    if !p.clip_rect().intersect(layout.panel_rect).is_positive() {
+        return false;
+    }
     let scale = layout.scale;
-    let radius = CornerRadius::same((8.0 * scale).clamp(4.0, 14.0) as u8);
-    let bg = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
-    let border = Color32::from_rgba_unmultiplied(255, 255, 255, 32);
-    p.rect_filled(layout.panel_rect, radius, bg);
-    p.rect_stroke(layout.panel_rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
+    // Retain the same z-order without drawing an empty plate or issuing a
+    // draw witness when a very short/narrow output cannot paint a reading.
+    let background = p.add(Shape::Noop);
+    let outline = p.add(Shape::Noop);
+    let mut has_reading = false;
 
     let bar = layout.level == PerfOverlayLevel::HorizontalBar;
     let label_color = HUD_LABEL_COLOR;
@@ -2041,40 +2040,40 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
                     x + value_cell_width - width
                 };
                 paint_hud_galley(&clipped, value_x, cy, value, color);
+                has_reading = true;
                 end = Some(value_x + width);
             }
         }
     }
 
-    if let Some(plot_rect) = layout.sparkline_rect {
-        paint_sparkline(p, plot_rect, &snapshot.frametime_history, scale);
+    let has_plot = layout.sparkline_rect.is_some_and(|plot_rect| {
+        paint_sparkline(p, plot_rect, &snapshot.frametime_history, scale)
+    });
+    if !has_reading && !has_plot {
+        return false;
     }
+    let radius = CornerRadius::same((8.0 * scale).clamp(4.0, 14.0) as u8);
+    let bg = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+    let border = Color32::from_rgba_unmultiplied(255, 255, 255, 32);
+    p.set(background, Shape::rect_filled(layout.panel_rect, radius, bg));
+    p.set(outline, Shape::rect_stroke(
+        layout.panel_rect, radius, Stroke::new(1.0, border), StrokeKind::Inside,
+    ));
+    true
 }
 
-fn paint_sparkline(p: &egui::Painter, plot_rect: Rect, history: &FrametimeRing, scale: f32) {
+fn paint_sparkline(p: &egui::Painter, plot_rect: Rect, history: &FrametimeRing, scale: f32) -> bool {
     if !plot_rect.is_positive()
         || !plot_rect.min.x.is_finite()
         || !plot_rect.min.y.is_finite()
         || !plot_rect.max.x.is_finite()
         || !plot_rect.max.y.is_finite()
+        || !p.clip_rect().intersect(plot_rect).is_positive()
+        || history.is_empty()
     {
-        return;
+        return false;
     }
     let scale = if scale.is_finite() { scale.clamp(0.5, 3.0) } else { 1.0 };
-    let plot_radius = CornerRadius::same((4.0 * scale).clamp(2.0, 6.0) as u8);
-    p.rect_filled(plot_rect, plot_radius, Color32::from_rgba_unmultiplied(6, 9, 13, 190));
-    p.rect_stroke(
-        plot_rect,
-        plot_radius,
-        Stroke::new(1.0, Color32::from_white_alpha(24)),
-        StrokeKind::Inside,
-    );
-
-    // The reference line must not look like a flat measurement when the
-    // current producer has no admitted frame intervals.
-    if history.is_empty() {
-        return;
-    }
     // The clip is a last line of defence, not our drawable centreline box.
     // A fixed one-point inset clipped the first/last sample and the top
     // of an over-ceiling marker. Reserve the largest ink radius and the
@@ -2086,7 +2085,15 @@ fn paint_sparkline(p: &egui::Painter, plot_rect: Rect, history: &FrametimeRing, 
     let stroke_radius = if history.samples.len() == 1 { sample_radius } else { line_width * 0.5 };
     let inset = (peak_radius.max(stroke_radius) + hud_raster_guard(p.pixels_per_point())).max(1.0);
     let plot = plot_rect.shrink(inset);
-    if !plot.is_positive() { return; }
+    if !plot.is_positive() { return false; }
+    let plot_radius = CornerRadius::same((4.0 * scale).clamp(2.0, 6.0) as u8);
+    p.rect_filled(plot_rect, plot_radius, Color32::from_rgba_unmultiplied(6, 9, 13, 190));
+    p.rect_stroke(
+        plot_rect,
+        plot_radius,
+        Stroke::new(1.0, Color32::from_white_alpha(24)),
+        StrokeKind::Inside,
+    );
     let bounds = history.sparkline_bounds();
     let span = (bounds.max_ms - bounds.min_ms).max(1.0);
     if bounds.guide_ms < bounds.max_ms {
@@ -2113,6 +2120,7 @@ fn paint_sparkline(p: &egui::Painter, plot_rect: Rect, history: &FrametimeRing, 
     for point in clipped_peaks {
         p.circle_filled(point, peak_radius, Color32::from_rgb(255, 184, 104));
     }
+    true
 }
 
 #[cfg(test)]
@@ -3895,6 +3903,146 @@ mod tests {
     }
 
     #[test]
+    fn m27r_managed_hud_drawer_turnover_restores_the_panel_and_never_owns_touch() {
+        use super::super::steam_skin_overlay::{InGameOverlaySpec, paint_ingame_overlay_drawer};
+        use super::super::steam_ui::qam::panel_paint::{compute_steam_qam_layout, paint_qam_shell};
+
+        let ctx = egui::Context::default();
+        let snap = sample_snapshot();
+        let fill = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+        let corner = HudCorner::TopRight;
+        let launch = (42, 7);
+        // A confirmed manual text factor is independent of the native output
+        // scale; the Auto pass receives no manual text-factor receipt.
+        for (ppp, text_factor) in [(1.0, Some(1.0)), (1.5, Some(1.5)), (1.42, None)] {
+            for physical in [vec2(1440.0, 1080.0), vec2(1080.0, 1440.0)] {
+                let viewport = Rect::from_min_size(pos2(7.25, 11.5), physical / ppp);
+                for level in PerfOverlayLevel::ALL.into_iter().filter(|level| level.is_visible()) {
+                    let mut baseline = None;
+                    for (step, drawer) in [0, 1, 2, 1, 0, 0, 0].into_iter().enumerate() {
+                        let mut raw = egui::RawInput {
+                            screen_rect: Some(viewport),
+                            ..Default::default()
+                        };
+                        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap()
+                            .native_pixels_per_point = Some(ppp);
+                        if matches!(step, 5 | 6) {
+                            let point = baseline.as_ref().map(Rect::center).unwrap();
+                            let pressed = step == 5;
+                            raw.events.extend([
+                                egui::Event::Touch {
+                                    device_id: egui::TouchDeviceId(1), id: egui::TouchId(2),
+                                    phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                                    pos: point, force: None,
+                                },
+                                egui::Event::PointerMoved(point),
+                                egui::Event::PointerButton {
+                                    pos: point, button: egui::PointerButton::Primary, pressed,
+                                    modifiers: egui::Modifiers::NONE,
+                                },
+                            ]);
+                        }
+                        let mut panel = None;
+                        let mut clicked = false;
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            let bounds = ui.ctx().content_rect().intersect(ui.clip_rect());
+                            // Exercise actual activation beneath HUD paint, not
+                            // only hover or absence of a named Area.
+                            clicked = ui.interact(bounds, Id::unique("m27r-hud-underlay"),
+                                egui::Sense::click()).clicked();
+                            if let Some(factor) = text_factor {
+                                super::super::level_hud::publish_native_passive_text_factor(ui.ctx(), factor);
+                            }
+                            let occupied = match drawer {
+                                1 => {
+                                    let qam = compute_steam_qam_layout(bounds, 0.0, 0.0, ppp, 1.0, true);
+                                    paint_qam_shell(ui.painter(), &qam, ppp);
+                                    [Some(qam.panel_rect.intersect(qam.bounds)), None]
+                                }
+                                2 => {
+                                    let strip = Rect::from_min_max(bounds.min,
+                                        pos2(bounds.right(), bounds.top() + 42.0));
+                                    ui.painter().rect_filled(strip, 0, Color32::BLUE);
+                                    let region = Rect::from_min_max(strip.left_bottom(), bounds.max);
+                                    let spec = InGameOverlaySpec::new("Synthetic game".to_owned(), "1:03".to_owned());
+                                    let left = paint_ingame_overlay_drawer(ui.painter(), region, &spec);
+                                    [Some(strip), Some(left.panel_rect.intersect(region))]
+                                }
+                                _ => [None; 2],
+                            };
+                            let painted = paint_perf_hud_for_managed_game_avoiding_menu(
+                                ui.ctx(), level, &snap, corner, launch, occupied,
+                            );
+                            if let Some(layout) = painted {
+                                assert!(bounds.expand(0.001).contains_rect(layout.panel_rect));
+                                assert!(occupied.into_iter().flatten().all(|r|
+                                    !r.intersect(layout.panel_rect).is_positive()));
+                                assert_eq!(layout.text_factor, text_factor.unwrap_or(1.0));
+                                assert_eq!(layout.level, level);
+                                assert!(layout.rows.iter().flat_map(|row| &row.segments).any(|segment| segment.value == format_fps(snap.native_fps)));
+                                panel = Some(layout.panel_rect);
+                            }
+                        });
+                        out.textures_delta.clear();
+                        let plates: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                            Shape::Rect(r) if r.fill == fill => Some((r.rect, s.clip_rect)),
+                            _ => None,
+                        }).collect();
+                        assert_eq!(plates, panel.into_iter().map(|r| (r, r)).collect::<Vec<_>>());
+                        if step == 0 {
+                            assert!(panel.is_some());
+                            baseline = panel;
+                        } else if drawer == 0 {
+                            assert_eq!(panel, baseline, "closed drawer must release its exact prior budget");
+                        } else if drawer == 1 && level == PerfOverlayLevel::FpsOnly {
+                            assert!(panel.is_some() && panel != baseline, "right QAM leaves a safe side for L1");
+                        }
+                        assert_eq!(clicked, step == 6, "one release activates the underlying target");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m27r_managed_hud_impossible_width_has_no_empty_plate_and_recovers_next_pass() {
+        let ctx = egui::Context::default();
+        let snapshot = PerfHudSnapshot { native_fps: Some(60.0), ..Default::default() };
+        let fill = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+        for level in PerfOverlayLevel::ALL.into_iter().filter(|level| level.is_visible()) {
+            let mut baseline = None;
+            for width in [960.0, 8.0, 960.0] {
+                let viewport = Rect::from_min_size(pos2(5.25, 9.5), vec2(width, 240.0));
+                let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap()
+                    .native_pixels_per_point = Some(1.5);
+                let mut panel = None;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    super::super::level_hud::publish_native_passive_text_factor(ui.ctx(), 1.5);
+                    panel = paint_perf_hud_for_managed_game(
+                        ui.ctx(), level, &snapshot, HudCorner::TopLeft, (42, 7),
+                    ).map(|layout| layout.panel_rect);
+                });
+                out.textures_delta.clear();
+                let plates: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.fill == fill => Some(r.rect),
+                    _ => None,
+                }).collect();
+                assert_eq!(plates.as_slice(), panel.as_slice());
+                if width == 8.0 {
+                    assert!(panel.is_none());
+                    assert!(!out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(_))));
+                } else if baseline.is_none() {
+                    assert!(panel.is_some());
+                    baseline = panel;
+                } else {
+                    assert_eq!(panel, baseline);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w52_relocated_scaled_hud_respects_real_safe_margin_and_ink() {
         let ctx=egui::Context::default();
         let viewport=Rect::from_min_size(pos2(21.25,14.5),vec2(900.0,620.0));
@@ -4142,7 +4290,9 @@ mod tests {
                         ..Default::default()
                     };
                     raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
-                    let mut out = ctx.run_ui(raw, |ui| paint_sparkline(ui.painter(), plot, &history, scale));
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        assert!(paint_sparkline(ui.painter(), plot, &history, scale));
+                    });
                     assert!((out.pixels_per_point - ppp).abs() < 0.001);
                     let raster = 0.5 / ppp;
                     let mut peaks = 0;
