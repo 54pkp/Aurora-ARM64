@@ -2,7 +2,7 @@
 use super::super::host::*;
 use super::Visit;
 use crate::app::MenuChordView;
-use crate::bigpicture::input::menu_chords::{self, Draft, DraftEdge, EditScope, Which};
+use crate::bigpicture::input::menu_chords::{self, Draft, DraftEdge, EditScope, FixedAction, Which};
 
 const GUIDE: &str = "w50-menu-chord-guide";
 const QUICK: &str = "w50-menu-chord-quick";
@@ -19,6 +19,25 @@ fn title(which: Which) -> &'static str {
 fn value(chord: Option<&menu_chords::Chord>) -> String {
     chord.map_or_else(|| t!("Not bound").into(), |key| key.label())
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConflictTarget { Fixed(FixedAction), Menu(Which) }
+
+fn conflict_target(draft: &Draft) -> Option<ConflictTarget> {
+    if let Some(action)=draft.reserved { return Some(ConflictTarget::Fixed(action)); }
+    let other=match draft.which {Which::Guide=>Which::Quick,Which::Quick=>Which::Guide};
+    (draft.conflict && draft.value.is_some() && draft.initial.get(other)==draft.value.as_ref())
+        .then_some(ConflictTarget::Menu(other))
+}
+
+fn conflict_caption(target: ConflictTarget) -> String {
+    let owner=match target {
+        ConflictTarget::Fixed(FixedAction::Screenshot)=>format!("{} (F12)",t!("Screenshot")),
+        ConflictTarget::Fixed(FixedAction::ExitBigPicture)=>format!("{} (Shift+Ctrl+B / Shift+Esc)",t!("Exit Big Picture")),
+        ConflictTarget::Menu(which)=>title(which).to_owned(),
+    };
+    format!("{} · {}",t!("Shortcut already in use"),owner)
+}
+
 fn edit_scope(visit: Visit) -> EditScope {
     EditScope { owner: visit.owner, visit: visit.visit, opened: visit.opened, viewport: visit.viewport }
 }
@@ -26,9 +45,15 @@ pub(super) fn card_value(app: &crate::app::SteamApp, key: &str) -> Option<(Strin
     let which = which(key)?;
     let scope = (!app.demo && !app.exiting).then(|| crate::app::ScreenshotUiScope::current(&app.state)).flatten();
     let view = app.prefs.menu_chord_view(scope);
-    let label = value(view.pair.get(which));
+    let chord=view.pair.get(which);
+    let label = value(chord);
     let text = if view.pending { format!("{} · {}", label, t!("Pending")) }
-        else if view.failed { format!("{} · {}",label,t!("Failed")) } else { label };
+        else if view.failed { format!("{} · {}",label,t!("Failed")) }
+        else if chord.and_then(menu_chords::Chord::fixed_conflict).is_some() {
+            // The compact original 160x40 card keeps the binding legible;
+            // opening it explains the exact owning fixed action.
+            format!("{} · {}",label,t!("Shortcut already in use"))
+        } else { label };
     Some((text, scope.is_some() && !view.pending))
 }
 
@@ -51,11 +76,13 @@ struct ConfirmationView {
     which: Which,
     opened: u64,
     pair: Option<menu_chords::MenuChords>,
+    conflict: Option<ConflictTarget>,
 }
 
 impl ConfirmationView {
     fn from_draft(draft: &Draft) -> Self {
-        Self { scope: draft.scope, which: draft.which, opened: draft.frame, pair: draft.replacement() }
+        Self { scope: draft.scope, which: draft.which, opened: draft.frame,
+            pair: draft.replacement(), conflict: conflict_target(draft) }
     }
 
     fn confirmed(&self, draft: &Draft, stable: bool, edited: bool, confirm: bool)
@@ -195,7 +222,9 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
             let text = value(draft.value.as_ref());
             ui.add_sized(vec2(ui.available_width(), (44.0*scale).max(36.0)),
                 egui::Label::new(egui::RichText::new(text).size(20.0*scale).strong()).wrap());
-            if draft.conflict {
+            if let Some(target)=conflict_target(&draft) {
+                ui.colored_label(Color32::from_rgb(255,181,100), conflict_caption(target));
+            } else if draft.conflict {
                 ui.colored_label(Color32::from_rgb(255,181,100), t!("Shortcut already in use"));
             } else if draft.invalid {
                 ui.colored_label(Color32::from_rgb(255,181,100), t!("Invalid shortcut"));
@@ -287,6 +316,28 @@ mod tests {
         Draft::new(EditScope { owner: crate::app::ScreenshotUiScope::synthetic(1001, 2, Some(3)),
             visit: 4, opened: 5, viewport: egui::ViewportId::ROOT },
             Which::Guide, menu_chords::MenuChords::default(), 6)
+    }
+
+    #[test]
+    fn w52_hotkey_cross_action_feedback_requires_clear_or_explicit_other_binding_change() {
+        let mut draft=synthetic_draft();
+        let original=draft.initial.clone();
+        draft.update(original.get(Which::Quick).cloned());
+        assert_eq!(conflict_target(&draft),Some(ConflictTarget::Menu(Which::Quick)));
+        assert!(conflict_caption(conflict_target(&draft).unwrap()).contains(title(Which::Quick)));
+        assert!(ConfirmationView::from_draft(&draft).pair.is_none());
+        draft.reserved=Some(FixedAction::Screenshot);
+        draft.conflict=true;
+        assert_eq!(conflict_target(&draft),Some(ConflictTarget::Fixed(FixedAction::Screenshot)));
+        assert!(conflict_caption(conflict_target(&draft).unwrap()).contains(t!("Screenshot")));
+        assert!(ConfirmationView::from_draft(&draft).confirmed(&draft,true,false,true).is_none());
+        draft.update(None);
+        let cleared=ConfirmationView::from_draft(&draft).confirmed(&draft,true,false,true).unwrap();
+        assert!(cleared.get(Which::Guide).is_none());
+        assert_eq!(cleared.get(Which::Quick),original.get(Which::Quick));
+        draft.reset();
+        assert_eq!(ConfirmationView::from_draft(&draft).pair,Some(original));
+        assert_eq!(conflict_target(&draft),None);
     }
 
     #[test]
