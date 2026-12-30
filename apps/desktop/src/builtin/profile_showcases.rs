@@ -88,18 +88,79 @@ fn title_of(s: &Showcase) -> String {
     }
 }
 
+enum ShowcaseReadout<'a> {
+    Hidden,
+    Pending,
+    Failed { can_retry: bool },
+    Ready(&'a [Showcase]),
+}
+
+fn can_retry_showcases(error: &str) -> bool {
+    // These are denial/auth outcomes, not transient read failures. Never
+    // display the raw backend detail (it may contain private information).
+    error != "private"
+        && !error.starts_with("Access denied")
+        && !error.starts_with("The Steam session expired.")
+}
+
+fn showcase_readout(
+    result: Option<&Result<Vec<Showcase>, String>>,
+    pending: bool,
+    live: bool,
+) -> ShowcaseReadout<'_> {
+    match result {
+        Some(Ok(list)) => ShowcaseReadout::Ready(list),
+        _ if pending && live => ShowcaseReadout::Pending,
+        Some(Err(error)) => ShowcaseReadout::Failed {
+            can_retry: live && can_retry_showcases(error),
+        },
+        None => ShowcaseReadout::Hidden,
+    }
+}
+
 impl Profile {
-    /// Every showcase on the profile, each in its own panel.
-    pub(super) fn showcases(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId) {
-        if super::profile_session_live(ctx.state) && !ctx.state.showcases.contains_key(&id) && self.showcase_requested.insert(id) {
+    fn request_showcases(&mut self, ctx: &Ctx, id: SteamId, retry: bool) {
+        if !super::profile_session_live(ctx.state) {
+            return;
+        }
+        let permitted = match ctx.state.showcases.get(&id) {
+            None => !retry,
+            Some(Err(error)) => retry && can_retry_showcases(error),
+            Some(Ok(_)) => false,
+        };
+        if permitted && self.showcase_requested.insert(id) {
             ctx.send(Command::LoadShowcases { steam_id: id, language: i18n::language().steam_name().into() });
         }
-        let list = match ctx.state.showcases.get(&id) {
-            Some(Ok(list)) => list.clone(),
-            Some(Err(_)) => return,
-            None if !super::profile_session_live(ctx.state)
-                || !self.page_read_waiting(ctx.state, id) => return,
-            None => {
+    }
+
+    /// Every showcase on the profile, each in its own panel.
+    pub(super) fn showcases(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId) {
+        self.request_showcases(ctx, id, false);
+        let list = match showcase_readout(
+            ctx.state.showcases.get(&id),
+            self.showcase_requested.contains(&id),
+            super::profile_session_live(ctx.state),
+        ) {
+            ShowcaseReadout::Ready(list) => list.to_vec(),
+            ShowcaseReadout::Hidden => return,
+            ShowcaseReadout::Failed { can_retry } => {
+                let mut retry = false;
+                panel(ui, t, |ui| {
+                    super::section_title(ui, t, t!("Showcase"));
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(w::text(t!("Unavailable"), 13.5, t.text_dim)).wrap());
+                    if can_retry {
+                        ui.add_space(6.0);
+                        retry = w::button(ui, t, Some(icons::REFRESH), t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked();
+                    }
+                });
+                ui.add_space(4.0);
+                if retry {
+                    self.request_showcases(ctx, id, true);
+                }
+                return;
+            }
+            ShowcaseReadout::Pending => {
                 panel(ui, t, |ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 120.0), Sense::hover());
                     w::skeleton(ui, t, r, t.corner_small());
@@ -748,6 +809,11 @@ fn files(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, s: &Showcase) {
     }
 }
 
+fn matches_showcase_badge(slot: &model::ShowcaseSlot, url: &str) -> bool {
+    (slot.app_id != 0 && super::card_set_of(url).is_some_and(|(app, _)| app == slot.app_id))
+        || (slot.badge_id != 0 && super::edit::community_badge_id(url) == Some(slot.badge_id))
+}
+
 fn badge_collector(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, s: &Showcase) {
     let Some(Ok(b)) = ctx.state.badges.get(&id).cloned() else { return };
     // The badges the owner picked (by game or badge id), else the first ones.
@@ -755,9 +821,7 @@ fn badge_collector(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, s: &Showc
         .slots
         .iter()
         .filter_map(|x| {
-            b.items.iter().find(|badge| {
-                (x.app_id != 0 && badge.url.contains(&format!("/gamecards/{}", x.app_id))) || (x.badge_id != 0 && badge.url.trim_end_matches('/').ends_with(&format!("/badges/{}", x.badge_id)))
-            })
+            b.items.iter().find(|badge| matches_showcase_badge(x, &badge.url))
         })
         .collect();
     let shown: Vec<&model::Badge> = if picked.is_empty() { b.items.iter().take(6).collect() } else { picked };
@@ -775,20 +839,55 @@ fn badge_collector(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, s: &Showc
     });
 }
 
+const COLLECTOR_GAP: f32 = 6.0;
+
+fn collector_cards_layout(width: f32, count: usize) -> GridLayout {
+    let mut grid = responsive_grid(width, count.min(4), 110.0, COLLECTOR_GAP);
+    grid.cell_w = grid.cell_w.min(184.0);
+    grid
+}
+
+fn draw_collector_cards(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, apps: &[AppId]) {
+    let width = ui.available_width();
+    if apps.is_empty() || width < 1.0 {
+        return;
+    }
+    let grid = collector_cards_layout(width, apps.len());
+    let size = header_size_for_width(grid.cell_w, 184.0);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = COLLECTOR_GAP;
+        for row in apps.chunks(grid.cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = COLLECTOR_GAP;
+                for &app in row {
+                    game_header(ui, t, ctx, app, size);
+                }
+            });
+        }
+    });
+}
+
 fn game_collector(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, s: &Showcase) {
     let count = ctx.state.player_games.get(&id).and_then(|g| g.as_ref().ok()).map(|g| g.len());
-    ui.horizontal(|ui| {
-        if let Some(n) = count {
-            stat(ui, t, &n.to_string(), t!("Games Owned"), t.text);
-            ui.add_space(20.0);
+    let apps: Vec<_> = s.slots.iter().map(|x| x.app_id).filter(|a| *a != 0).take(4).collect();
+    match count {
+        Some(n) if ui.available_width() >= COMPACT_STACK_W => {
+            ui.horizontal_top(|ui| {
+                stat(ui, t, &n.to_string(), t!("Games Owned"), t.text);
+                ui.add_space(20.0);
+                draw_collector_cards(ui, t, ctx, &apps);
+            });
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            for app in s.slots.iter().map(|x| x.app_id).filter(|a| *a != 0).take(4) {
-                game_header(ui, t, ctx, app, vec2(184.0, 69.0));
+        count => {
+            if let Some(n) = count {
+                stat(ui, t, &n.to_string(), t!("Games Owned"), t.text);
+                if !apps.is_empty() {
+                    ui.add_space(COLLECTOR_GAP);
+                }
             }
-        });
-    });
+            draw_collector_cards(ui, t, ctx, &apps);
+        }
+    }
 }
 
 fn review(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, s: &Showcase) {
@@ -827,6 +926,115 @@ fn review(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, s: &Showcase) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn showcase_pending_survives_page_result_and_retries_only_after_its_own_error() {
+        use extensions::Extension;
+
+        const VIEWER: SteamId = 76561198000000000;
+        const TARGET: SteamId = 76561198000000001;
+        let mut profile = Profile::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: VIEWER, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: VIEWER, epoch: 1 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        let local = local::LocalState::default();
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let egui = egui::Context::default();
+        ui::install_fonts(&egui);
+
+        let mut frame = |profile: &mut Profile, state: &client::State, event: Option<&client::Event>, retry: bool| {
+            let mut ctx = Ctx::new(state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            if let Some(event) = event {
+                profile.on_event(event, &mut ctx);
+            }
+            let mut output = egui.run_ui(egui::RawInput::default(), |ui| {
+                profile.showcases(ui, &theme, &mut ctx, TARGET);
+            });
+            output.textures_delta.clear();
+            if retry {
+                profile.request_showcases(&ctx, TARGET, true);
+            }
+        };
+        let read = |profile: &Profile, state: &client::State| {
+            match showcase_readout(state.showcases.get(&TARGET), profile.showcase_requested.contains(&TARGET),
+                super::super::profile_session_live(state))
+            {
+                ShowcaseReadout::Hidden => "hidden",
+                ShowcaseReadout::Pending => "pending",
+                ShowcaseReadout::Failed { can_retry: true } => "retryable",
+                ShowcaseReadout::Failed { can_retry: false } => "blocked",
+                ShowcaseReadout::Ready(_) => "ready",
+            }
+        };
+
+        frame(&mut profile, &state, None, false);
+        assert!(matches!(rx.try_recv(), Ok(Command::LoadShowcases { steam_id: TARGET, .. })));
+        let page = client::Event::ProfilePage { steam_id: TARGET, result: Ok(model::ProfilePage::default()) };
+        state.apply(&page);
+        frame(&mut profile, &state, Some(&page), false);
+        assert_eq!(read(&profile, &state), "pending");
+        assert!(rx.try_recv().is_err());
+
+        let failed = client::Event::Showcases { steam_id: TARGET, result: Err("request timed out".into()) };
+        state.apply(&failed);
+        frame(&mut profile, &state, Some(&failed), false);
+        assert_eq!(read(&profile, &state), "retryable");
+        assert!(rx.try_recv().is_err(), "a render must not auto-retry");
+        frame(&mut profile, &state, None, true);
+        assert!(matches!(rx.try_recv(), Ok(Command::LoadShowcases { steam_id: TARGET, .. })));
+        assert_eq!(read(&profile, &state), "pending");
+        frame(&mut profile, &state, None, true);
+        assert!(rx.try_recv().is_err(), "only one outstanding read for this profile");
+
+        let private = client::Event::Showcases { steam_id: TARGET, result: Err("private".into()) };
+        state.apply(&private);
+        frame(&mut profile, &state, Some(&private), true);
+        assert_eq!(read(&profile, &state), "blocked");
+        assert!(rx.try_recv().is_err());
+        assert!(!can_retry_showcases("Access denied (saved login may have been revoked)"));
+
+        state.apply(&failed);
+        let offline = client::Event::Link(client::Link::Offline);
+        state.apply(&offline);
+        frame(&mut profile, &state, Some(&offline), true);
+        assert_ne!(read(&profile, &state), "pending");
+        assert!(rx.try_recv().is_err());
+
+        let ready = client::Event::Showcases { steam_id: TARGET, result: Ok(Vec::new()) };
+        state.apply(&ready);
+        frame(&mut profile, &state, Some(&ready), true);
+        assert_eq!(read(&profile, &state), "ready");
+        assert!(rx.try_recv().is_err(), "empty success is not another failure");
+    }
+
+    #[test]
+    fn collector_badge_requires_exact_ids_and_accepts_query_links() {
+        let badge = model::ShowcaseSlot { badge_id: 24, ..Default::default() };
+        assert!(matches_showcase_badge(&badge, "https://steamcommunity.com/id/fixture/badges/24/?lang=english"));
+        assert!(matches_showcase_badge(&badge, "https://steamcommunity.com/id/fixture/badges/24?lang=english"));
+        assert!(!matches_showcase_badge(&badge, "https://steamcommunity.com/id/fixture/badges/240/?lang=english"));
+        let game = model::ShowcaseSlot { app_id: 57, ..Default::default() };
+        assert!(matches_showcase_badge(&game, "https://steamcommunity.com/id/fixture/gamecards/57/?border=1"));
+        assert!(!matches_showcase_badge(&game, "https://steamcommunity.com/id/fixture/gamecards/570/"));
+    }
+
+    #[test]
+    fn collector_cards_fit_a_narrow_column_or_remaining_desktop_row() {
+        for width in [1.0_f32, 92.0, 104.75, 164.0, 225.9, 226.0, 319.5, 464.0, 780.0] {
+            let grid = collector_cards_layout(width, 4);
+            let total = grid.cell_w * grid.cols as f32 + COLLECTOR_GAP * (grid.cols - 1) as f32;
+            assert!(grid.cell_w >= 1.0 && grid.cell_w <= 184.0 && total <= width);
+            assert_eq!(header_size_for_width(grid.cell_w, 184.0).x, grid.cell_w);
+        }
+        assert_eq!(collector_cards_layout(164.0, 4), GridLayout { cols: 1, cell_w: 164.0 });
+        assert_eq!(collector_cards_layout(226.0, 4), GridLayout { cols: 2, cell_w: 110.0 });
+        assert_eq!(collector_cards_layout(780.0, 4), GridLayout { cols: 4, cell_w: 184.0 });
+    }
 
     #[test]
     fn compact_showcase_grids_fit_the_profile_column_and_keep_desktop_columns() {
