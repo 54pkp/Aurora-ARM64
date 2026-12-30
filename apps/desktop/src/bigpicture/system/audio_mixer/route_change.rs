@@ -70,4 +70,40 @@ mod tests {
         assert!(lost_proven_track(&old, &[a.clone(), a.clone(), b.clone()]));
         assert!(!lost_proven_track(&old, &[a,b]));
     }
+
+    #[test]
+    fn w53_m29f_route_change_retires_container_identity_and_multidevice_loss() {
+        let tagged = |id: &str, app: &str| {
+            let raw = format!(
+                "Sink Input #{id}\nSink: 9\nProperties:\n\t\tapplication.id = \"{app}\"\n"
+            );
+            super::super::parse_pactl_list_sink_inputs(&raw)[0].app_identity.clone()
+        };
+        let mut a = track("41", 73, 9, 501);
+        a.app_identity = tagged("41", "org.fixture.A");
+        let b = track("42", 74, 11, 502);
+        let old = [a.clone(), b.clone()];
+
+        let mut handoff = a.clone();
+        handoff.app_identity = tagged("41", "org.fixture.B");
+        assert!(lost_proven_track(&old, &[handoff, b.clone()]));
+
+        let mut cleared_identity = a.clone();
+        cleared_identity.app_identity = Default::default();
+        assert!(lost_proven_track(&old, &[cleared_identity, b.clone()]));
+
+        let mut lost_gain = a.clone();
+        lost_gain.pulse_receipt.as_mut().unwrap().observed_gain = false;
+        assert!(lost_proven_track(&old, &[lost_gain, b.clone()]));
+
+        let mut lost_mute = a.clone();
+        lost_mute.pulse_receipt.as_mut().unwrap().observed_mute = None;
+        assert!(lost_proven_track(&old, &[lost_mute, b.clone()]));
+
+        // Second device track replaced on its sink while first track is untouched.
+        let replaced_peer = track("42", 74, 11, 602);
+        assert!(lost_proven_track(&old, &[a.clone(), replaced_peer]));
+
+        assert!(!lost_proven_track(&old, &[b, a]));
+    }
 }

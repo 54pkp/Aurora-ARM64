@@ -644,10 +644,13 @@ impl QamPulseRoute {
         now.checked_duration_since(self.sampled_at).is_some_and(|age| age < QAM_PULSE_ROUTE_VALID)
     }
 
-    fn same_identity(&self, newer: &Self) -> bool {
+    fn same_devices(&self, newer: &Self) -> bool {
         self.peer == newer.peer && self.server == newer.server && self.epoch == newer.epoch
             && self.current == newer.current && self.sinks == newer.sinks
-            && self.fresh(newer.sampled_at)
+    }
+
+    fn same_identity(&self, newer: &Self) -> bool {
+        self.same_devices(newer) && self.fresh(newer.sampled_at)
     }
 
     fn endpoint(&self, target: &Target) -> Option<&QamPulseSink> {
@@ -3924,9 +3927,6 @@ impl State {
             let same_route = self.report.audio.as_ref().zip(actual.as_ref())
                 .is_some_and(|(old, new)| old.current == new.current && old.outputs == new.outputs)
                 || (self.report.audio.is_none() && actual.is_none());
-            if track_inventory_changed || changed_settings_identity {
-                self.retire_track_route(now);
-            }
             // Separate from QAM route ownership: an observed port/serial/server
             // replacement retires the old Settings graph even if its legacy
             // Pulse target happens to reuse an index.
@@ -3940,6 +3940,15 @@ impl State {
                 proof.fresh(now) && proof.epoch == host::settings_output_epoch()
                     && actual.as_ref().is_some_and(|audio| audio.current.target == proof.current)
             });
+            // Retire per-app track routes when a previously proved multi-device
+            // QAM Pulse witness changes any sink/server/port identity or is lost,
+            // even when legacy output indices stay unchanged.
+            let qam_identity_invalidated = observed_qam && self.report.qam_pulse.as_ref().is_some_and(|old| {
+                qam.as_ref().is_none_or(|new| !old.same_devices(new))
+            });
+            if track_inventory_changed || changed_settings_identity || qam_identity_invalidated {
+                self.retire_track_route(now);
+            }
             let changed_qam_identity = observed_qam && match (self.report.qam_pulse.as_ref(), qam.as_ref()) {
                 (Some(old), Some(new)) => !old.same_identity(new),
                 (None, None) => false,
@@ -7524,7 +7533,9 @@ mod w52_m24f_track_route_tests {
             let start = Instant::now();
             let (mut state, scope, original) = state_with_mixer(start);
             let endpoint = QamMixerEndpoint::Track {
-                id: "41".into(), original: original.streams[0].pulse_receipt.unwrap(),
+                id: "41".into(),
+                original: original.streams[0].pulse_receipt.unwrap(),
+                app_identity: original.streams[0].app_identity.clone(),
             };
             let intent = Intent::mixer_probe_fixture(Publication {
                 owner: Some(scope), backend: original.stream_backend.unwrap(), streams: &original.streams,
@@ -7590,7 +7601,9 @@ mod w52_m24f_track_route_tests {
             owner: Some(scope), backend: original.stream_backend.unwrap(), streams: &original.streams,
         }, change);
         let endpoint = QamMixerEndpoint::Track {
-            id: "41".into(), original: original.streams[0].pulse_receipt.unwrap(),
+            id: "41".into(),
+            original: original.streams[0].pulse_receipt.unwrap(),
+            app_identity: original.streams[0].app_identity.clone(),
         };
         assert!(state.admit_qam_mixer(
             MixerRequest::QamStreamVolume { intent, max_safe_volume_pct: 100 },
@@ -7658,6 +7671,124 @@ mod w52_m24f_track_route_tests {
         state.complete_mixer(&read, None, Some(snapshot.clone()), Some(later), None);
         assert_eq!(state.cached_at(later).controls.app_streams, snapshot.streams);
         assert!(state.cached_at(later).controls.qam_mixer_receipt().unwrap().is_rejected_stale());
+    }
+
+    #[test]
+    fn w53_m29f_multidevice_real_identity_and_container_handoff_retire_track_route() {
+        use audio_mixer::{SettingsAudioKind, SettingsAudioServer, SettingsAudioTarget};
+        let now = Instant::now();
+        let (mut state, scope, mut original) = state_with_mixer(now);
+        let audio = state.report.audio.as_ref().unwrap().clone();
+        let tagged = |app: &str| {
+            let raw = format!(
+                "Sink Input #41\nSink: 9\nProperties:\n\t\tapplication.id = \"{app}\"\n"
+            );
+            audio_mixer::parse_pactl_list_sink_inputs(&raw)[0].app_identity.clone()
+        };
+        original.streams[0].app_identity = tagged("org.fixture.ContainerA");
+        state.report.mixer = Some(original.clone());
+        let painted = state.cached_at(now).controls.track_route_revision();
+        let change = TrackChange::Mute { was: false, set: true };
+        let intent = Intent::mixer_probe_fixture(Publication {
+            owner: Some(scope), backend: original.stream_backend.unwrap(), streams: &original.streams,
+        }, change);
+        let endpoint = QamMixerEndpoint::Track {
+            id: "41".into(),
+            original: original.streams[0].pulse_receipt.unwrap(),
+            app_identity: original.streams[0].app_identity.clone(),
+        };
+        assert!(state.admit_qam_mixer(
+            MixerRequest::QamStreamVolume { intent, max_safe_volume_pct: 100 },
+            endpoint, change, (Some(25), Some(false)), now, now,
+        ).accepted_request_id().is_some());
+        let job = state.next_fast();
+        let ticket = job.qam_mixer_ticket.as_ref().unwrap();
+
+        let epoch = host::settings_output_epoch();
+        let server = SettingsAudioServer { cookie: 13, socket_device: 11, socket_inode: 12 };
+        let make_proof = |serial_bt: u64, serial_spk: u64, sampled_at: Instant| QamPulseRoute {
+            peer: "unix:/fixture/pulse/native".into(),
+            server,
+            epoch,
+            sampled_at,
+            current: audio.current.target.clone(),
+            sinks: vec![
+                QamPulseSink {
+                    identity: SettingsAudioTarget {
+                        server, kind: SettingsAudioKind::Output, index: 9,
+                        serial: serial_spk, name: "synthetic-internal".into(),
+                    },
+                    active_port: None, selectable_ports: vec![],
+                },
+                QamPulseSink {
+                    identity: SettingsAudioTarget {
+                        server, kind: SettingsAudioKind::Output, index: 17,
+                        serial: serial_bt, name: "synthetic-bluetooth".into(),
+                    },
+                    active_port: None, selectable_ports: vec![],
+                },
+            ],
+        };
+        let qam_read = Job {
+            read_audio: true, qam_pulse_invocation: Some(state.qam_invocation_generation),
+            ..Default::default()
+        };
+        // Initial multi-device proof and unchanged periodic refresh keep the route.
+        state.complete_job(qam_read.clone(), Report {
+            audio: Some(audio.clone()), qam_pulse: Some(make_proof(31, 41, Instant::now())),
+            ..Default::default()
+        }, None);
+        assert_eq!(state.mixer_track_revision, painted);
+        assert!(job.track_route_live(ticket));
+        state.complete_job(qam_read.clone(), Report {
+            audio: Some(audio.clone()), qam_pulse: Some(make_proof(31, 41, Instant::now())),
+            ..Default::default()
+        }, None);
+        assert_eq!(state.mixer_track_revision, painted);
+        assert!(job.track_route_live(ticket));
+
+        // Same legacy indices/names, but one device's real serial changed:
+        // must retire per-app track route and pending ticket immediately.
+        state.complete_job(qam_read.clone(), Report {
+            audio: Some(audio.clone()), qam_pulse: Some(make_proof(32, 41, Instant::now())),
+            ..Default::default()
+        }, None);
+        assert_ne!(state.mixer_track_revision, painted);
+        assert!(!job.track_route_live(ticket));
+        assert!(state.qam_mixer_receipt.as_ref().unwrap().is_rejected_stale());
+        assert!(state.drawn_track_sample(painted, Instant::now()).is_none());
+
+        // Fresh sample after retirement, then loss of multi-device witness retires again.
+        let recovered_at = state.mixer_track_floor.unwrap() + Duration::from_millis(1);
+        let read_mixer = Job { read_mixer: true, ..Default::default() };
+        state.complete_mixer(&read_mixer, None, Some(original.clone()), Some(recovered_at), None);
+        let rev_after_serial = state.cached_at(recovered_at).controls.track_route_revision();
+        assert!(state.drawn_track_sample(rev_after_serial, recovered_at).is_some());
+        state.complete_job(qam_read, Report {
+            audio: Some(audio), qam_pulse: None, ..Default::default()
+        }, None);
+        assert_ne!(state.mixer_track_revision, rev_after_serial);
+        assert!(state.drawn_track_sample(rev_after_serial, recovered_at).is_none());
+
+        // Unpainted container identity handoff (A -> B -> A) retires old draw revision.
+        let after_loss = state.mixer_track_floor.unwrap().max(recovered_at) + Duration::from_millis(1);
+        state.complete_mixer(&read_mixer, None, Some(original.clone()), Some(after_loss), None);
+        let rev_a = state.cached_at(after_loss).controls.track_route_revision();
+        let mut container_b = original.clone();
+        container_b.streams[0].app_identity = tagged("org.fixture.ContainerB");
+        state.complete_mixer(&read_mixer, None, Some(container_b), Some(after_loss + Duration::from_millis(1)), None);
+        let rev_b = state.mixer_track_revision;
+        assert_ne!(rev_b, rev_a);
+        let returned_at = after_loss + Duration::from_millis(2);
+        state.complete_mixer(&read_mixer, None, Some(original.clone()), Some(returned_at), None);
+        let shown = state.cached_at(returned_at);
+        assert_ne!(shown.controls.track_route_revision(), rev_a);
+        assert_ne!(shown.controls.track_route_revision(), rev_b);
+        assert!(state.drawn_track_sample(rev_a, returned_at).is_none());
+        assert!(state.drawn_track_sample(shown.controls.track_route_revision(), returned_at).is_some());
+        assert_eq!(shown.controls.app_streams, original.streams);
+        assert_eq!(shown.volume_percent, Some(71));
+        assert_eq!(shown.mic_volume_percent, Some(31));
     }
 }
 
