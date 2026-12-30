@@ -3169,17 +3169,42 @@ fn voice_reader_label(state: &State, view: View, expected: VoiceCallScope,
 // sample, an open room or a recovered output is not microphone permission.
 pub(super) fn self_speaking(state: &State, scope: VoiceCallScope, call: &Call) -> bool {
     let mut me = call.people.iter().filter(|p| p.steam_id == scope.session.account);
+    let Some(local) = me.next() else { return false };
     call.phase == CallPhase::InCall && call_scope(state) == Some(scope) && !call.muted
-        && me.next().is_some_and(|p| p.talking) && me.next().is_none()
-        && speaking_input(state, scope, call)
+        && local.talking && me.next().is_none() && speaking_input(state, scope, call, local)
 }
 
-fn speaking_input(state: &State, scope: VoiceCallScope, call: &Call) -> bool {
+fn ptt_speech_current(state: &State, scope: VoiceCallScope, person: &model::voice::Participant,
+    held: impl FnOnce(&str, client::voice::ptt::PadCall, u64) -> bool) -> bool
+{
+    use client::voice::ptt::{PadCall, PadTarget};
+    let settings = &state.voice_settings;
+    if !settings.push_to_talk {
+        // Settings may arrive before the corresponding new activity sample.
+        return person.local_ptt_activity.is_none();
+    }
+    let Some(activity) = person.local_ptt_activity else { return false };
+    if activity.call != scope || activity.key != settings.push_to_talk_key.as_str()
+        || settings.readback.capture != Some((scope, activity.capture_revision))
+        || !client::voice::ptt_config_valid(settings)
+    {
+        return false;
+    }
+    let target = match scope.target {
+        CallTarget::Friend(friend) => PadTarget::Friend(friend),
+        CallTarget::Room { group, room } => PadTarget::Room { group, room },
+    };
+    held(activity.key, PadCall { owner: scope.session.account, epoch: scope.session.epoch,
+        generation: scope.generation, target }, activity.key_epoch)
+}
+
+fn speaking_input(state: &State, scope: VoiceCallScope, call: &Call, person: &model::voice::Participant) -> bool {
     // Friendship/room withdrawal can arrive before the voice State update.
     // A retained participant sample and capture route do not outlive that grant.
     microphone_permission_current(state, scope)
         && call.mic_problem.is_none() && audible_gain(state.voice_settings.input_volume)
         && activity_route_current(state, scope, true)
+        && ptt_speech_current(state, scope, person, client::voice::ptt::activity_is_current)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3201,7 +3226,7 @@ fn participant_activity(state: &State, scope: VoiceCallScope, call: &Call,
     if if own { call.muted } else { person.muted } { Muted }
     else if (own && microphone_fault(call)) || (!own && person.no_mic) { NoMic }
     else if person.talking
-        && if own { speaking_input(state, scope, call) }
+        && if own { speaking_input(state, scope, call, person) }
         else { person.stream_revision != 0 && !call.deaf && call.speaker_problem.is_none()
             && !state.voice_settings.muted_for_me(person.steam_id)
             && audible_gain(state.voice_settings.output_volume)
@@ -4690,6 +4715,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn m25f_old_ptt_lamp_cannot_cross_release_repress_or_setting_change() {
+        use model::voice::VoicePttActivity;
+        for target in [CallTarget::Friend(9), w36_room()] {
+            let (mut state, session, scope, _) = w40_mic_state(target);
+            state.voice_settings.readback.capture = Some((scope, 8));
+            let proof = VoicePttActivity { call: scope, capture_revision: 8, key: "V", key_epoch: 3 };
+            let mut local = model::voice::Participant {
+                steam_id: session.account, talking: true, local_ptt_activity: Some(proof),
+                ..Default::default()
+            };
+            let live = |s: &State, person: &model::voice::Participant, current| {
+                ptt_speech_current(s, scope, person, |key, call, epoch|
+                    key == "V" && call.owner == session.account && call.epoch == session.epoch
+                        && call.generation == scope.generation && current == Some(epoch))
+            };
+            assert!(live(&state, &local, Some(3)));
+            assert!(!live(&state, &local, None), "release or focus retirement");
+            assert!(!live(&state, &local, Some(5)), "new physical press cannot relight old speech");
+            local.local_ptt_activity = Some(VoicePttActivity { key_epoch: 5, ..proof });
+            assert!(live(&state, &local, Some(5)));
+            state.voice_settings.readback.capture = Some((scope, 9));
+            assert!(!live(&state, &local, Some(5)), "old capture revision");
+            state.voice_settings.readback.capture = Some((scope, 8));
+            state.voice_settings.push_to_talk_key = "Mouse4".into();
+            assert!(!live(&state, &local, Some(5)), "rebind");
+            state.voice_settings.push_to_talk = false;
+            assert!(!live(&state, &local, Some(5)), "old PTT sample is not open mic");
+            local.local_ptt_activity = None;
+            assert!(live(&state, &local, None), "new open-mic sample needs no PTT edge");
+            state.voice_settings.push_to_talk = true;
+            state.voice_settings.push_to_talk_key = "V".into();
+            assert!(!live(&state, &local, Some(5)), "missing actor evidence");
+            let next = VoiceCallScope { generation: scope.generation + 1, ..scope };
+            local.local_ptt_activity = Some(VoicePttActivity { call: next, ..proof });
+            assert!(!live(&state, &local, Some(3)), "another call's evidence is rejected");
+        }
+    }
+
+    #[test]
     fn m25f_local_activity_retires_when_voice_target_withdraws_before_state() {
         for target in [CallTarget::Friend(9), w36_room()] {
             let (mut state, session, scope, _) = w40_mic_state(target);
@@ -4836,6 +4900,7 @@ mod tests {
     #[test]
     fn w52_voice_friend_readout_zero_capture_or_reconnect_masks_old_activity() {
         let (mut state, session, scope, _) = w40_mic_state(CallTarget::Friend(9));
+        state.voice_settings.push_to_talk = false;
         let mut old = model::voice::Participant {
             steam_id: session.account, talking: true, ..Default::default()
         };
@@ -6320,6 +6385,7 @@ mod tests {
     fn w52_voice_input_switch_retires_old_grant_before_muted_state_arrives() {
         for target in [CallTarget::Friend(9), w36_room()] {
             let (mut state, session, call, view) = w40_mic_state(target);
+            state.voice_settings.push_to_talk = false;
             let ticket = VoiceSettingsTicket { session, call: Some(call), revision: 5, request: 2 };
             let own = model::voice::Participant { steam_id: session.account, talking: true,
                 ..Default::default() };
@@ -6647,6 +6713,7 @@ mod tests {
         use CallPlaybackReadout::*;
         for target in [CallTarget::Friend(9), w36_room()] {
             let (mut state, session, call, view)=w40_mic_state(target);
+            state.voice_settings.push_to_talk=false;
             state.phase=client::state::Phase::LoggedIn;
             state.account="synthetic".into();
             let mut settings=state.voice_settings.clone();

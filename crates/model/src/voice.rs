@@ -85,6 +85,16 @@ pub enum CallPhase {
     Reconnecting,
 }
 
+/// Transient local speech evidence from the actor's validated PTT sample.
+/// None of these fields is a permission to open or transmit microphone audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoicePttActivity {
+    pub call: VoiceCallScope,
+    pub capture_revision: u64,
+    pub key: &'static str,
+    pub key_epoch: u64,
+}
+
 /// Someone in a call.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Participant {
@@ -92,6 +102,8 @@ pub struct Participant {
     /// Current actor-issued member stream binding; zero until verified.
     pub stream_revision: u64,
     pub talking: bool,
+    /// Only the local participant can carry this sample; remote activity is independent.
+    pub local_ptt_activity: Option<VoicePttActivity>,
     /// They muted their microphone.
     pub muted: bool,
     /// They turned their sound off.

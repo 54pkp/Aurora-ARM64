@@ -15,7 +15,7 @@
 
 use model::voice::{
     Call, CallEnd, CallPhase, CallTarget, Participant, VoiceCallScope, VoiceInviteTicket, VoiceOp, VoiceSessionScope,
-    VoiceSettings, VoiceState,
+    VoicePttActivity, VoiceSettings, VoiceState,
 };
 use model::{SteamId, account_to_steam_id, steam_id_to_account};
 use std::collections::{BTreeMap, BTreeSet};
@@ -367,6 +367,7 @@ impl Machine {
         let me = self.me;
         if let Some(local) = self.active.as_mut().and_then(|a| a.people.get_mut(&me)) {
             local.talking = false;
+            local.local_ptt_activity = None;
         }
     }
 
@@ -712,7 +713,26 @@ impl Machine {
             return false;
         }
         let local_talking = local && local_may_talk && a.no_mic.is_none();
+        let ptt_activity = if local_talking && self.settings.push_to_talk && current.key_epoch != 0 {
+            let key = voice::ptt::KEYS.iter().copied()
+                .find(|key| *key == self.settings.push_to_talk_key.as_str());
+            let capture = self.settings.readback.capture
+                .filter(|(owner, _)| *owner == scope);
+            key.zip(capture).map(|(key, (_, capture_revision))| VoicePttActivity {
+                call: scope, capture_revision, key, key_epoch: current.key_epoch,
+            })
+        } else {
+            None
+        };
+        // The actor mode and engine key generation can change independently.
+        // An inconsistent sample cannot relabel PTT speech as open mic.
+        let local_talking = local_talking && if self.settings.push_to_talk {
+            ptt_activity.is_some()
+        } else {
+            current.key_epoch == 0
+        };
         for p in a.people.values_mut() {
+            p.local_ptt_activity = if p.steam_id == me { ptt_activity } else { None };
             p.talking = if p.steam_id == me { local_talking } else {
                 receive_audible && a.streams.get(&p.steam_id).is_some_and(|&(ssrc, revision)| {
                     p.stream_revision == revision && active_set.contains(&(p.steam_id, revision, ssrc))
@@ -735,7 +755,10 @@ impl Machine {
                 // after MediaLost; do not mislabel it as an unavailable device.
                 if !a.media_lost {
                     a.no_mic = Some(why);
-                    if let Some(local) = a.people.get_mut(&me) { local.talking = false; }
+                    if let Some(local) = a.people.get_mut(&me) {
+                        local.talking = false;
+                        local.local_ptt_activity = None;
+                    }
                     self.send_status(out);
                 }
             }
@@ -1549,7 +1572,7 @@ mod tests {
     }
 
     const TEST_TALK_GENERATION: TalkingGeneration = TalkingGeneration {
-        capture_generation: 2, key_epoch: 3, receive_revision: 4, capture_live: true,
+        capture_generation: 2, key_epoch: 0, receive_revision: 4, capture_live: true,
     };
 
     fn scoped_talking(m: &mut Machine, call: VoiceCallScope, roster: Vec<(u64,u64,u32)>,
@@ -1888,6 +1911,37 @@ mod tests {
         assert!(marked(&m, FRIEND) && marked(&m, ME_ID));
         assert!(m.apply_current_talking(call, sample(resumed, vec![], false), resumed));
         assert!(!marked(&m, FRIEND) && !marked(&m, ME_ID));
+    }
+
+    #[test]
+    fn m25f_actor_publishes_only_exact_local_ptt_sample_and_revokes_on_mute() {
+        let mut m = scoped_machine();
+        in_room(&mut m);
+        let call = m.call_scope().unwrap();
+        m.settings.push_to_talk = true;
+        m.settings.push_to_talk_key = "V".into();
+        m.settings.readback.capture = Some((call, 8));
+        m.grant_microphone(call);
+        let actual = TalkingGeneration { key_epoch: 3, ..TEST_TALK_GENERATION };
+        let next = TalkingGeneration { key_epoch: 5, ..actual };
+        let sample = |generation| EngineEvent::TalkingScoped {
+            generation, active: vec![], roster: vec![], me: true,
+        };
+        let receipt = |m: &Machine| m.state().call.unwrap().people.into_iter()
+            .find(|person| person.steam_id == ME_ID).unwrap().local_ptt_activity;
+        assert!(m.apply_current_talking(call, sample(actual), actual));
+        assert_eq!(receipt(&m), Some(VoicePttActivity {
+            call, capture_revision: 8, key: "V", key_epoch: 3,
+        }));
+        assert!(!m.apply_current_talking(call, sample(actual), next));
+        assert_eq!(receipt(&m).unwrap().key_epoch, 3);
+        assert!(m.apply_current_talking(call, sample(next), next));
+        assert_eq!(receipt(&m).unwrap().key_epoch, 5);
+        op(&mut m, VoiceOp::SetMuted(true));
+        assert_eq!(receipt(&m), None);
+        assert!(m.apply_current_talking(call, sample(next), next));
+        assert!(!marked(&m, ME_ID));
+        assert_eq!(receipt(&m), None);
     }
 
     #[test]
