@@ -259,7 +259,7 @@ pub(crate) fn paint_host_cap(
     swapped_ab: bool,
     scale: f32,
 ) {
-    paint_host_cap_with_shine(p, rect, cap, colors, focused, touched, family, swapped_ab, scale, None);
+    paint_host_cap_with_shine(p, rect, cap, colors, focused, touched, family, swapped_ab, scale, None, true);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -274,6 +274,7 @@ pub(crate) fn paint_host_cap_with_shine(
     swapped_ab: bool,
     scale: f32,
     shine_elapsed: Option<f64>,
+    show_badge: bool,
 ) {
     if !rect_is_finite(rect) || !rect.is_positive() {
         return;
@@ -425,11 +426,13 @@ pub(crate) fn paint_host_cap_with_shine(
         SteamOskActionPlacement::Centered
     };
     let mut badge_w = 0.0;
-    let mut painted_badge = false;
+    // Keep the original label placement and reserve even when only badge
+    // ink is suppressed, e.g. when a native trigger belongs to a touchpad.
+    let mut reserved_badge = false;
     if let Some((glyph, family)) = cap.badge.zip(family)
         && rect.width() >= 34.0 * s
     {
-        painted_badge = true;
+        reserved_badge = true;
         let box_rect = if ordinary_reference && action_placement != SteamOskActionPlacement::Centered {
             steam_osk_badge_rect(rect, action_placement, s)
         } else {
@@ -446,7 +449,7 @@ pub(crate) fn paint_host_cap_with_shine(
             .intersect(rect)
         };
         let badge_clip = clip.intersect(box_rect);
-        if badge_clip.is_positive() {
+        if show_badge && badge_clip.is_positive() {
             let badge_p = p.with_clip_rect(badge_clip);
             let glyph = remap_face(glyph, family, swapped_ab);
             if !ordinary_reference || !super::glyphs::paint_official_osk_badge(&badge_p, box_rect, glyph, family, focused) {
@@ -493,7 +496,7 @@ pub(crate) fn paint_host_cap_with_shine(
     let (anchor, align, text_area, max_w) =
         if ordinary_reference && action_placement != SteamOskActionPlacement::Centered {
             let (anchor, align, text_area) =
-                steam_osk_label_anchor(rect, action_placement, painted_badge, s);
+                steam_osk_label_anchor(rect, action_placement, reserved_badge, s);
             let avail_w = match action_placement {
                 SteamOskActionPlacement::LeftModifier => text_area.right() - anchor.x,
                 SteamOskActionPlacement::RightModifier => anchor.x - text_area.left(),

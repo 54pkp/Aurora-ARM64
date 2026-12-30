@@ -5899,7 +5899,7 @@ fn draw_overlay_pass(
     // The legacy LT modifier is applied before cap generation. A real
     // trigger with a live corresponding contact must instead wait for the
     // *current* visible cap map; never select against last_caps.
-    let deferred_triggers = if is_steam_skin(ui.ctx()) && state.prefs.trigger_clicks {
+    let (deferred_triggers, legacy_trigger_badges) = if steam_skin && state.prefs.trigger_clicks {
         let frame = (ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr());
         let (defer, consume) = state.trigger_click.plan(
             frame, ui.ctx().current_pass_index() == 0,
@@ -5908,8 +5908,8 @@ fn draw_overlay_pass(
         );
         if consume[0] { input.lt = false; }
         if consume[1] { input.rt = false; }
-        defer
-    } else { [false; 2] };
+        (defer, state.trigger_click.shortcut_badges(frame))
+    } else { ([false; 2], [true; 2]) };
     if state.extended_popup.is_none()
         && state.steam_extra_page == SteamExtraPage::Keyboard
         && (input.lt || input.l3)
@@ -5997,7 +5997,7 @@ fn draw_overlay_pass(
             }
             draw_panel(
                 state, panel_ui, t, effective_s, screen, panel, dock_top, key_h, master_h, gap, pad_y, steam_metrics,
-                now, go_label, input, shortcut, deferred_triggers, armed, physical_draft, native_extended_competing, passive_offset, assets, picked, scratch,
+                now, go_label, input, shortcut, deferred_triggers, legacy_trigger_badges, armed, physical_draft, native_extended_competing, passive_offset, assets, picked, scratch,
             )
         })
         .inner
@@ -6242,7 +6242,7 @@ fn paint_theme_preview_state(
         child.set_clip_rect(clip);
         let actions = draw_panel(state, &mut child, t, s, source, panel, false,
             g.key, g.utility, g.row_gap, g.top, Some(g), 0.0, t!("Done"),
-            OskInput::default(), None, [false; 2], false, false, false, None, None,
+            OskInput::default(), None, [false; 2], [true; 2], false, false, false, None, None,
             &mut picked, &mut scratch);
         debug_assert!(actions.is_empty() && picked.is_none());
     };
@@ -6431,6 +6431,7 @@ fn draw_panel(
     input: OskInput,
     mut shortcut: Option<OverlayAction>,
     deferred_triggers: [bool; 2],
+    legacy_trigger_badges: [bool; 2],
     armed: bool,
     // The same frame sampled at draw_overlay before controller dispatch.
     physical_draft: bool,
@@ -6731,7 +6732,7 @@ fn draw_panel(
                 };
                 let id = Id::unique(("bp-osk-pinyin", i));
                 let rect = hit_cells[i];
-                let (hit, down) = paint_key_cap_with_face(state, &panel_ui, t, &osk_colors, custom_palette, s, cap_scope, id, rect, cells[i], label, sec, None, style, now);
+                let (hit, down) = paint_key_cap_with_face(state, &panel_ui, t, &osk_colors, custom_palette, s, cap_scope, id, rect, cells[i], label, sec, None, true, style, now);
                 if hit { op_triggered = Some((id, op)); }
                 if down { pointer_down_cap = Some(id); }
                 caps.push(RenderedCap { id, rect, op, secondary_op: None, secondary_label: None, extended_base: None });
@@ -6893,7 +6894,17 @@ fn draw_panel(
         } else {
             s
         };
-        let (activated, ptr_down) = paint_key_cap(state, &panel_ui, t, &osk_colors, custom_palette, paint_scale, cap_scope, id, rect, primary, secondary, badge, style, now);
+        // A routed contact suppresses only the stale legend ink, not the
+        // cap's style, geometry, reserved caption space, or action.
+        let show_badge = match badge {
+            Some("L2") => legacy_trigger_badges[0],
+            Some("R2") => legacy_trigger_badges[1],
+            _ => true,
+        };
+        let (activated, ptr_down) = paint_key_cap_with_face(
+            state, &panel_ui, t, &osk_colors, custom_palette, paint_scale, cap_scope,
+            id, rect, rect, primary, secondary, badge, show_badge, style, now,
+        );
         if activated {
             op_triggered = Some((id, op));
         }
@@ -9250,7 +9261,7 @@ fn paint_key_cap(
     now: f64,
 ) -> (bool, bool) {
     paint_key_cap_with_face(state, ui, t, osk_colors, custom_palette, s, cap_scope, id, rect, rect,
-                            primary, secondary, badge, style, now)
+                            primary, secondary, badge, true, style, now)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9268,6 +9279,7 @@ fn paint_key_cap_with_face(
     primary: &str,
     secondary: Option<&str>,
     badge: Option<&str>,
+    show_badge: bool,
     style: CapStyle,
     now: f64,
 ) -> (bool, bool) {
@@ -9396,12 +9408,17 @@ fn paint_key_cap_with_face(
         {
             steam_osk::paint_host_cap_with_shine(
                 &painter, shown, cap, &effective_colors, hit.focused, ptr_down,
-                family, swapped, s, Some(elapsed),
+                family, swapped, s, Some(elapsed), show_badge,
             );
             ui.ctx().request_repaint_after(delay);
-        } else {
+        } else if show_badge {
             steam_osk::paint_host_cap(
                 &painter, shown, cap, &effective_colors, hit.focused, ptr_down, family, swapped, s,
+            );
+        } else {
+            steam_osk::paint_host_cap_with_shine(
+                &painter, shown, cap, &effective_colors, hit.focused, ptr_down,
+                family, swapped, s, None, false,
             );
         }
         return (activated, ptr_down);
@@ -12004,6 +12021,98 @@ mod tests {
         let before = state.shift;
         assert!(frame(&mut state,2.6,input(Press::Lt,false)).is_empty());
         assert_ne!(state.shift,before);
+
+        // Inspect the actual renderer, not routing booleans. On the default
+        // Steam caps the two contained meshes are the SD trigger face/letters.
+        fn trigger_mesh_count(shapes: &[egui::epaint::ClippedShape], cap: Rect) -> usize {
+            fn count(shape: &egui::Shape, clip: Rect, cap: Rect) -> usize {
+                match shape {
+                    egui::Shape::Vec(children) => children.iter().map(|s| count(s, clip, cap)).sum(),
+                    egui::Shape::Mesh(mesh) => {
+                        let bounds = mesh.calc_bounds();
+                        (bounds.is_positive() && cap.contains_rect(bounds) && clip.contains_rect(bounds)) as usize
+                    }
+                    _ => 0,
+                }
+            }
+            shapes.iter().map(|s| count(&s.shape, s.clip_rect, cap)).sum()
+        }
+        let keys = [
+            Id::unique(("bp-osk-k", 3usize, 0usize)),
+            Id::unique(("bp-osk-k", 3usize, 11usize)),
+            submit_key_id(),
+        ];
+        for scale in [1.0, 1.5] {
+            let ctx = m5_steam_context();
+            let mut state = OskState::default();
+            state.allow_pinyin(false);
+            state.nav_sounds = false;
+            state.hover_haptics = false;
+            let frame = |state: &mut OskState, now, input| {
+                w41_steam_synthetic_frame(&ctx, state, scale, now, vec![], input)
+            };
+            let _opening = frame(&mut state, 3.0, OskInput::default());
+            let (actions, shapes) = frame(&mut state, 3.4, OskInput::default());
+            assert!(actions.is_empty());
+            let baseline = keys.map(|key| w41_cap_rect(&state, key));
+            let badges = |state: &OskState, shapes: &[egui::epaint::ClippedShape],
+                          expected: [usize; 3]| {
+                let rects = keys.map(|key| w41_cap_rect(state, key));
+                assert_eq!(rects, baseline, "shortcut legends must not move hit rectangles");
+                assert_eq!(rects.map(|r| trigger_mesh_count(shapes, r)), expected, "scale {scale}");
+            };
+            badges(&state, &shapes, [2, 2, 2]);
+
+            let neutral = client::TouchpadFinger::default();
+            state.update_touchpads([contact, neutral], true);
+            let (actions, shapes) = frame(&mut state, 3.5, input(Press::Lt, false));
+            badges(&state, &shapes, [0, 0, 2]);
+            assert!(matches!(actions.as_slice(), [OverlayAction::Char(_)]));
+            let (actions, shapes) = frame(&mut state, 3.6, input(Press::Rt, false));
+            badges(&state, &shapes, [0, 0, 2]);
+            assert_eq!(actions, [OverlayAction::Submit]);
+
+            state.update_touchpads([contact; 2], true);
+            let mut both = input(Press::Lt, false);
+            both.handle_press(Press::Rt, false);
+            let (actions, shapes) = frame(&mut state, 3.7, both);
+            badges(&state, &shapes, [0, 0, 0]);
+            assert!(matches!(actions.as_slice(), [OverlayAction::Char(_), OverlayAction::Char(_)]));
+
+            state.update_touchpads([neutral, contact], true);
+            let (actions, shapes) = frame(&mut state, 3.8, input(Press::Lt, false));
+            badges(&state, &shapes, [0, 0, 0]);
+            assert!(actions.is_empty());
+            let (actions, shapes) = frame(&mut state, 3.9, input(Press::Rt, false));
+            badges(&state, &shapes, [2, 2, 0]);
+            assert!(matches!(actions.as_slice(), [OverlayAction::Char(_)]));
+
+            state.update_touchpads([neutral; 2], true);
+            let (actions, shapes) = frame(&mut state, 4.0, input(Press::Rt, false));
+            badges(&state, &shapes, [2, 2, 0]);
+            assert!(actions.is_empty());
+            let (actions, shapes) = frame(&mut state, 4.1, input(Press::Rt, false));
+            badges(&state, &shapes, [2, 2, 2]);
+            assert_eq!(actions, [OverlayAction::Submit]);
+
+            // A cancelled producer batch may carry a late trigger even
+            // though no fingers are down. Never label it as a shortcut.
+            state.update_touchpads([neutral; 2], false);
+            let (actions, shapes) = frame(&mut state, 4.2, input(Press::Rt, false));
+            badges(&state, &shapes, [0, 0, 0]);
+            assert!(actions.is_empty());
+            let (actions, shapes) = frame(&mut state, 4.3, OskInput::default());
+            badges(&state, &shapes, [2, 2, 2]);
+            assert!(actions.is_empty());
+
+            let mut prefs = state.prefs.clone();
+            prefs.trigger_clicks = false;
+            state.apply_preferences(prefs);
+            state.update_touchpads([contact; 2], true);
+            let (actions, shapes) = frame(&mut state, 4.4, input(Press::Rt, false));
+            badges(&state, &shapes, [2, 2, 2]);
+            assert_eq!(actions, [OverlayAction::Submit]);
+        }
     }
 
     #[test]
