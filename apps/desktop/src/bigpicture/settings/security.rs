@@ -9,6 +9,74 @@ impl SettingsState {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FamilyPinActions {
+    Set,
+    Manage,
+    Unlock,
+}
+
+impl FamilyPinActions {
+    fn from_state(configured: bool, state: family_pin::PinLockState) -> Self {
+        match (configured, state) {
+            (false, _) => Self::Set,
+            (true, family_pin::PinLockState::Unlocked) => Self::Manage,
+            (true, _) => Self::Unlock,
+        }
+    }
+
+    fn return_row(self, section: usize, prefix: &str, requested: Id) -> Id {
+        let [set, lock, unlock, remove] = ["set", "lock", "unlock", "remove"]
+            .map(|suffix| family_pin_row_id(section, prefix, suffix));
+        if ![set, lock, unlock, remove].contains(&requested) {
+            // Other openers (e.g. the wake policy toggle) keep their stable ID.
+            return requested;
+        }
+        match self {
+            Self::Set => set,
+            Self::Manage if [set, lock, remove].contains(&requested) => requested,
+            Self::Manage => lock,
+            Self::Unlock => unlock,
+        }
+    }
+}
+
+fn family_pin_row_id(section: usize, prefix: &str, suffix: &str) -> Id {
+    Id::unique(("bp-set-row", section, format!("{prefix}-{suffix}").as_str()))
+}
+
+impl BigPicture {
+    pub(in crate::bigpicture) fn restore_family_pin_focus(
+        &mut self, section: usize, requested: Id, ctrl: &family_pin::PinLockController,
+    ) -> bool {
+        self.restore_family_pin_focus_for(section, requested, PinWitness::observe(ctrl))
+    }
+
+    fn restore_family_pin_focus_for(
+        &mut self, section: usize, requested: Id, witness: PinWitness,
+    ) -> bool {
+        if self.page() != Page::Settings || witness.mandatory
+            || !personal_pin_scope_current(self.pin_session_scope)
+        {
+            return false;
+        }
+        let row = match section {
+            ACCOUNT | SECURITY => {
+                let prefix = if section == ACCOUNT { "acct-pin" } else { "sec-pin" };
+                FamilyPinActions::from_state(witness.configured, witness.state)
+                    .return_row(section, prefix, requested)
+            }
+            _ => requested,
+        };
+        if !self.settings.restore_pin_row(section, row) {
+            return false;
+        }
+        self.focus.current = Some(row);
+        self.focus.by_pointer = false;
+        true
+    }
+}
+
 fn remember_family_entry(bp: &mut BigPicture) {
     let row = Id::unique(("bp-set-row", bp.settings.section, "family-manage"));
     bp.focus.current = Some(row);
@@ -432,10 +500,25 @@ fn family_change(change: FamilyChange, origin: SettingsOrigin, witness: PinWitne
         ctrl.bind_session_owner(Some(owner));
         ctrl.tick(net_diag::current_unix_secs().unwrap_or(0));
         if !witness.current(ctrl) { stale_security(f, ctx); return; }
-        if let Some(notice) = apply_family_change(ctrl, change, family_pin::PinLockController::save_to_disk) {
+        if let Some(notice) = apply_family_settings_change(bp, change, origin, family_pin::PinLockController::save_to_disk) {
             f.actions.push(notice);
         }
     })
+}
+
+fn apply_family_settings_change(
+    bp: &mut BigPicture, change: FamilyChange, origin: SettingsOrigin,
+    save: impl FnOnce(&family_pin::PinLockController) -> std::io::Result<()>,
+) -> Option<Action> {
+    let ctrl = bp.pin_controller_mut();
+    let notice = apply_family_change(ctrl, change, save);
+    if matches!(change, FamilyChange::Lock) {
+        let after = PinWitness::observe(ctrl);
+        let prefix = if origin.section == ACCOUNT { "acct-pin" } else { "sec-pin" };
+        let previous = family_pin_row_id(origin.section, prefix, "lock");
+        bp.restore_family_pin_focus_for(origin.section, previous, after);
+    }
+    notice
 }
 
 // Presentation only: an untrusted clock cannot justify a numeric countdown.
@@ -522,49 +605,49 @@ fn family_pin_rows_at(bp: &mut BigPicture, key_prefix: &str, now_secs: Option<u6
         return rows;
     }
 
-    if !pin_configured {
-        rows.push(Row::Button {
+    match FamilyPinActions::from_state(pin_configured, pin_state) {
+        FamilyPinActions::Set => rows.push(Row::Button {
             key: format!("{key_prefix}-set"),
             icon: icons::KEY,
             label: t!("Set Family View PIN").into(),
             danger: false,
             checked: false,
             act: pin_row_action(key_prefix, "set", "set", crate::bigpicture::pin_modal::PinModalPurpose::ConfigureNew, origin, witness),
-        });
-    } else if matches!(pin_state, family_pin::PinLockState::Unlocked) {
-        rows.push(Row::Button {
-            key: format!("{key_prefix}-lock"),
-            icon: icons::LOCK,
-            label: t!("Lock Family View").into(),
-            danger: false,
-            checked: false,
-            act: family_change(FamilyChange::Lock, origin, witness),
-        });
-        rows.push(Row::Button {
-            key: format!("{key_prefix}-set"),
-            icon: icons::KEY,
-            label: t!("Set Family View PIN").into(),
-            danger: false,
-            checked: false,
-            act: pin_row_action(key_prefix, "set", "set", crate::bigpicture::pin_modal::PinModalPurpose::ConfigureNew, origin, witness),
-        });
-        rows.push(Row::Button {
-            key: format!("{key_prefix}-remove"),
-            icon: icons::TRASH,
-            label: t!("Remove PIN").into(),
-            danger: true,
-            checked: false,
-            act: pin_row_action(key_prefix, "remove", "set", crate::bigpicture::pin_modal::PinModalPurpose::VerifyToDisable, origin, witness),
-        });
-    } else {
-        rows.push(Row::Button {
+        }),
+        FamilyPinActions::Manage => {
+            rows.push(Row::Button {
+                key: format!("{key_prefix}-lock"),
+                icon: icons::LOCK,
+                label: t!("Lock Family View").into(),
+                danger: false,
+                checked: false,
+                act: family_change(FamilyChange::Lock, origin, witness),
+            });
+            rows.push(Row::Button {
+                key: format!("{key_prefix}-set"),
+                icon: icons::KEY,
+                label: t!("Set Family View PIN").into(),
+                danger: false,
+                checked: false,
+                act: pin_row_action(key_prefix, "set", "set", crate::bigpicture::pin_modal::PinModalPurpose::ConfigureNew, origin, witness),
+            });
+            rows.push(Row::Button {
+                key: format!("{key_prefix}-remove"),
+                icon: icons::TRASH,
+                label: t!("Remove PIN").into(),
+                danger: true,
+                checked: false,
+                act: pin_row_action(key_prefix, "remove", "set", crate::bigpicture::pin_modal::PinModalPurpose::VerifyToDisable, origin, witness),
+            });
+        }
+        FamilyPinActions::Unlock => rows.push(Row::Button {
             key: format!("{key_prefix}-unlock"),
             icon: icons::LOCK_SIMPLE,
             label: t!("Unlock Family View").into(),
             danger: false,
             checked: false,
             act: pin_row_action(key_prefix, "unlock", "lock", crate::bigpicture::pin_modal::PinModalPurpose::Unlock, origin, witness),
-        });
+        }),
     }
 
     rows.extend([
@@ -622,6 +705,85 @@ mod persistence_tests {
         assert_eq!(ctrl.state(), family_pin::PinLockState::Locked);
         assert!(!ctrl.can_access_surface(family_pin::RestrictedSurface::Store));
         assert!(!ctrl.can_access_surface(family_pin::RestrictedSurface::Settings));
+    }
+
+    #[test]
+    fn m29r_pin_family_settings_recovers_visible_rows_after_relock() {
+        use crate::bigpicture::pin_modal::{PinLockModal, PinModalOutcome, PinModalPurpose};
+        use family_pin::{PinCode, PinLockState};
+
+        let scope = family_pin::PinSessionScope::new(Some(7), 3);
+        let previous = PERSONAL_PRESENTATION.with(|slot| std::mem::replace(
+            &mut *slot.borrow_mut(), PersonalPresentation { scope, ..Default::default() }));
+        let mut bp = BigPicture { active: true, pin_session_scope: scope, ..Default::default() };
+        let scratch = tempfile::tempdir().unwrap();
+        let blocker = scratch.path().join("not-a-directory");
+        std::fs::write(&blocker, b"fixture").unwrap();
+
+        for (section, prefix) in [(ACCOUNT, "acct-pin"), (SECURITY, "sec-pin")] {
+            bp.open_settings_at(section, 0.5);
+            bp.pin_session_scope = scope;
+            let row = |suffix| family_pin_row_id(section, prefix, suffix);
+            let unlock = row("unlock");
+            let mut ctrl = family_pin::PinLockController::unconfigured();
+            ctrl.bind_session_owner(scope.map(|scope| scope.owner));
+            ctrl.set_pin(&PinCode::from_digits("2468").unwrap());
+            assert_eq!(ctrl.state(), PinLockState::Unlocked);
+            let assert_live_focus = |bp: &mut BigPicture, expected: Id| {
+                assert_eq!(bp.focus.current, Some(expected));
+                assert_eq!(bp.settings.last_focus, Some(expected));
+                assert!(!bp.focus.by_pointer);
+                let rows = family_pin_rows_at(bp, prefix, Some(100));
+                assert!(rows.iter().any(|entry| matches!(entry, Row::Button { key, .. }
+                    if Id::unique(("bp-set-row", section, key.as_str())) == expected)));
+            };
+
+            for (purpose, opener) in [
+                (PinModalPurpose::VerifyToDisable, row("remove")),
+                (PinModalPurpose::ConfigureNew, row("set")),
+            ] {
+                let mut attempt = ctrl.clone();
+                bp.pin_controller = Some(attempt.clone());
+                let mut modal = PinLockModal::open(purpose, 100);
+                modal.remember_settings_row(7, section, opener, row("set"));
+                assert!(bp.restore_family_pin_focus(section, opener, &attempt));
+                assert_live_focus(&mut bp, opener);
+                bp.focus.by_pointer = true;
+
+                if purpose == PinModalPurpose::ConfigureNew {
+                    modal.set_persist_path(blocker.join("family_pin.json"));
+                }
+                let passes = if purpose == PinModalPurpose::ConfigureNew { 2 } else { 1 };
+                for _ in 0..passes {
+                    for _ in 0..family_pin::MIN_PIN_LEN {
+                        assert!(modal.push_digit(9, &attempt, 100));
+                    }
+                    assert_eq!(modal.submit(&mut attempt, 100), PinModalOutcome::Pending);
+                }
+                assert_eq!(attempt.state(), PinLockState::Locked);
+                assert!(attempt.is_configured());
+                if purpose == PinModalPurpose::VerifyToDisable {
+                    assert_eq!(attempt.failed_attempts(), 1);
+                }
+                assert_eq!(modal.handle_back(), PinModalOutcome::Cancelled);
+                bp.pin_controller = Some(attempt.clone());
+                assert!(bp.restore_family_pin_focus(section, opener, &attempt));
+                assert_live_focus(&mut bp, unlock);
+            }
+
+            bp.pin_controller = Some(ctrl.clone());
+            assert!(bp.restore_family_pin_focus(section, row("lock"), &ctrl));
+            let origin = SettingsOrigin::capture(&bp);
+            assert_session_only(apply_family_settings_change(&mut bp, FamilyChange::Lock, origin, failed_save));
+            assert_eq!(bp.pin_controller_mut().state(), PinLockState::Locked);
+            assert_live_focus(&mut bp, unlock);
+
+            ctrl.clear_pin();
+            bp.pin_controller = Some(ctrl.clone());
+            assert!(bp.restore_family_pin_focus(section, unlock, &ctrl));
+            assert_live_focus(&mut bp, row("set"));
+        }
+        PERSONAL_PRESENTATION.with(|slot| *slot.borrow_mut() = previous);
     }
 
     #[test]

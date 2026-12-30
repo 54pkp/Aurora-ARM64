@@ -14,7 +14,7 @@ use ui::{icons, widgets as w};
 
 use super::super::focus::{Focus, Hit, Place, Scroller};
 use super::super::paint::GlyphFamily;
-use super::super::pin_modal::{KeypadCell, PinInputMode, PinModalPurpose, PinPointerAim};
+use super::super::pin_modal::{KeypadCell, PinInputMode, PinModalPurpose, PinPointerAim, pin_cancel_label};
 use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use super::super::system::family_pin::{MAX_PIN_LEN, MIN_PIN_LEN, PinInputKey};
 use super::super::system::power::PowerAction;
@@ -2178,6 +2178,7 @@ pub(crate) fn pin_error_shake_offset_px(elapsed_secs: f32, reduced_motion: bool)
 
 #[derive(Clone, Debug)]
 pub(crate) struct PinModalViewSpec<'a> {
+    pub mandatory: bool,
     pub purpose: PinModalPurpose,
     pub confirm_second_stage: bool,
     pub input_mode: PinInputMode,
@@ -2836,7 +2837,7 @@ pub(crate) fn draw_pin_modal_in(
                             w::font_bold(20.0 * key_text_scale), ink),
                         KeypadCell::Backspace => paint_pin_label(&p, rect, icons::ARROW_LEFT,
                             w::font(18.0 * key_text_scale), ink),
-                        KeypadCell::Cancel => paint_pin_label(&p, rect, t!("Cancel"),
+                        KeypadCell::Cancel => paint_pin_label(&p, rect, pin_cancel_label(spec.mandatory),
                             w::font_bold((SpTypography::FIELD_LABEL * key_text_scale).max(10.0)), ink),
                         KeypadCell::SwitchMode | KeypadCell::Confirm => {}
                     }
@@ -2925,7 +2926,7 @@ pub(crate) fn draw_pin_modal_in(
                 let ink = pin_cell_ink(focused, enabled);
                 let label = match cell {
                     KeypadCell::Backspace => icons::ARROW_LEFT,
-                    _ => t!("Cancel"),
+                    _ => pin_cancel_label(spec.mandatory),
                 };
                 paint_pin_label(&p, rect, label, w::font_bold((SpTypography::FIELD_LABEL * key_text_scale).max(10.0)), ink);
             }
@@ -8198,7 +8199,7 @@ mod tests {
                         screen_rect: Some(screen), focused: true, ..Default::default()
                     }, |ui| {
                         let spec = PinModalViewSpec {
-                            purpose, confirm_second_stage: stage, input_mode: mode,
+                            mandatory: false, purpose, confirm_second_stage: stage, input_mode: mode,
                             entered_len: 0, focused_cell: KeypadCell::Cancel, locked_out: false,
                             feedback: None, error_shake_elapsed_secs: None, family: GlyphFamily::SteamDeck,
                         };
@@ -8323,7 +8324,7 @@ mod tests {
             crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, reduced);
             let _gl = super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
             let animated = !reduced && !zoo::motion_low_power();
-            let spec = PinModalViewSpec { purpose: PinModalPurpose::ConfigureNew,
+            let spec = PinModalViewSpec { mandatory: false, purpose: PinModalPurpose::ConfigureNew,
                 confirm_second_stage: false, input_mode: PinInputMode::Numeric, entered_len: 4,
                 focused_cell: KeypadCell::Confirm, locked_out: false, feedback: None,
                 error_shake_elapsed_secs: None, family: GlyphFamily::SteamDeck };
@@ -8381,6 +8382,7 @@ mod tests {
         let bounds = screen();
         let spec = uninstall_confirm_spec(42, "Fixture", "72 MB", "fixture-copy".to_owned(), false);
         let pin = PinModalViewSpec {
+            mandatory: false,
             purpose: PinModalPurpose::Unlock, confirm_second_stage: false,
             input_mode: PinInputMode::Numeric, entered_len: 0,
             focused_cell: KeypadCell::Digit(5), locked_out: false,
@@ -8434,6 +8436,7 @@ mod tests {
         // This fixture asserts exact settled geometry/ink; MT36 has its own clock regression.
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
         let numeric = PinModalViewSpec {
+            mandatory: false,
             purpose: PinModalPurpose::Unlock,
             confirm_second_stage: false,
             input_mode: PinInputMode::Numeric,
@@ -8536,6 +8539,7 @@ mod tests {
                 // This fixture asserts exact settled geometry/ink; MT36 has its own clock regression.
                 crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
                 let spec = PinModalViewSpec {
+                    mandatory: false,
                     purpose: PinModalPurpose::Unlock,
                     confirm_second_stage: false,
                     input_mode: mode,
@@ -8589,6 +8593,7 @@ mod tests {
             (KeypadCell::Confirm, pos2(640.0, 607.0), SpPalette::GREYNEUTRAL_5),
         ] {
             let spec = PinModalViewSpec {
+                mandatory: false,
                 purpose: PinModalPurpose::Unlock, confirm_second_stage: false,
                 input_mode: PinInputMode::Numeric, entered_len: 4, focused_cell: cell,
                 locked_out: true, feedback: None, error_shake_elapsed_secs: None,
@@ -8657,6 +8662,7 @@ mod tests {
         };
         let frame = |scale, second_stage, events| {
             let spec = PinModalViewSpec {
+                mandatory: false,
                 purpose: PinModalPurpose::ConfigureNew, confirm_second_stage: second_stage,
                 input_mode: PinInputMode::Numeric, entered_len: MIN_PIN_LEN,
                 focused_cell: KeypadCell::Confirm, locked_out: false, feedback: None,
@@ -8704,6 +8710,7 @@ mod tests {
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), focused: true,
                     ..Default::default() }, |ui| {
                     let spec = PinModalViewSpec {
+                        mandatory: false,
                         purpose: PinModalPurpose::ConfigureNew, confirm_second_stage: false,
                         input_mode: PinInputMode::Numeric, entered_len: MIN_PIN_LEN,
                         focused_cell: KeypadCell::Confirm, locked_out: false,
@@ -8785,6 +8792,7 @@ mod tests {
             // This fixture asserts exact settled geometry/ink; MT36 has its own clock regression.
             crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
             let spec = PinModalViewSpec {
+                mandatory: false,
                 purpose: PinModalPurpose::Unlock,
                 confirm_second_stage: false,
                 input_mode: PinInputMode::Numeric,
@@ -9742,6 +9750,7 @@ mod tests {
         // 5. Quick-PIN Backspace/Cancel row aligns flush with Switch Mode, 2x4 grid,
         // and Confirm CTA (fixes prior 100 CSS px leftward shift on 1280x800 / 1080p).
         let pin_spec = PinModalViewSpec {
+            mandatory: false,
             purpose: PinModalPurpose::Unlock,
             confirm_second_stage: false,
             input_mode: PinInputMode::QuickPin,
