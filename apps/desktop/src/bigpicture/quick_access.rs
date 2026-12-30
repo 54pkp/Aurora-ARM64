@@ -378,6 +378,38 @@ pub(super) mod steam_offline_switch {
                 .then_some(pending.request.id)
         }
 
+        fn retire_link_presentation(&mut self) {
+            self.review = None;
+            self.unconfirmed = None;
+            self.online_failure = None;
+            // Do not clear offline_uncertain: an unkeyed late offline receipt
+            // may still be ambiguous within this exact source lifetime.
+        }
+
+        /// Every admitted link-kind change invalidates the old visible
+        /// confirmation and refusal, even if the next event restores the same
+        /// paint snapshot before a frame is drawn. Keep only the actual
+        /// in-flight GoOnline receipt across recovery/new transport; reaching
+        /// Online is evidence against a stale refusal, not an operation ACK.
+        fn admitted_link(&mut self, live: Option<&Login>, before: client::Link,
+            next: client::Link, now: Instant) -> Option<u64>
+        {
+            let accepted_offline = self.offline_link(live, before, next, now);
+            if std::mem::discriminant(&before) != std::mem::discriminant(&next) {
+                self.retire_link_presentation();
+                if let Some(p) = self.pending.as_mut().filter(|p| !p.request.offline) {
+                    if next == client::Link::Online {
+                        p.observed_online = true;
+                    } else if before == client::Link::Online && p.observed_online {
+                        // A later loss retires the old attempt's presentation;
+                        // a delayed success/refusal cannot settle a fresh loss.
+                        self.pending = None;
+                    }
+                }
+            }
+            accepted_offline
+        }
+
         // actual is the paint snapshot used by the existing GoOnline receipt.
         // Review clocks are viewport-local; the wait bound is process-monotonic.
         fn observe(&mut self, live: Option<&Login>, actual: Option<bool>, now: Instant) -> Option<u64> {
@@ -387,9 +419,8 @@ pub(super) mod steam_offline_switch {
             if self.unconfirmed.as_ref().is_some_and(|r| !live.is_some_and(|l| r.still_owned(l))) {
                 self.unconfirmed = None;
             }
-            if self.online_failure.as_ref().is_some_and(|(r, result)| {
-                !live.is_some_and(|l| r.login.current_for(l))
-                    || (actual == Some(false) && *result == GoOnlineResult::AuthenticationRequired)
+            if self.online_failure.as_ref().is_some_and(|(r, _)| {
+                !live.is_some_and(|l| r.login.current_for(l)) || actual != Some(true)
             }) {
                 self.online_failure = None;
             }
@@ -433,9 +464,9 @@ pub(super) mod steam_offline_switch {
                     }
                 }
                 Some(result) => {
-                    // An already restored link must not pick up an old auth refusal.
-                    if p.request.login.current_for(live)
-                        && !(p.observed_online && result == GoOnlineResult::AuthenticationRequired)
+                    // An already restored link must not pick up any old
+                    // refusal or replacement, regardless of the receipt type.
+                    if p.request.login.current_for(live) && !p.observed_online
                     {
                         self.online_failure = self.pending.take().map(|p| (p.request, result));
                     } else {
@@ -451,7 +482,8 @@ pub(super) mod steam_offline_switch {
             // This is a UI wait bound, not an actor result. A real terminal
             // refusal bypasses it above. No late result can confirm another click.
             if now >= p.deadline {
-                self.unconfirmed = self.pending.take().map(|p| p.request);
+                let expired = self.pending.take();
+                self.unconfirmed = expired.filter(|p| !p.observed_online).map(|p| p.request);
             }
             None
         }
@@ -492,12 +524,16 @@ pub(super) mod steam_offline_switch {
     ) -> bool {
         let live = eligible.then(|| Login::from_state(state, generation)).flatten();
         SWITCH.with(|slot| {
-            slot.borrow_mut().offline_link(live.as_ref(), state.link, next, Instant::now()).is_some()
+            slot.borrow_mut().admitted_link(live.as_ref(), state.link, next, Instant::now()).is_some()
         })
     }
 
     pub(crate) fn retire_offline_choice() {
-        SWITCH.with(|slot| slot.borrow_mut().retire_offline());
+        SWITCH.with(|slot| {
+            let mut transition = slot.borrow_mut();
+            transition.retire_offline();
+            transition.retire_link_presentation();
+        });
     }
 
     /// Settle an already-issued GoOnline reply even when only the root header
@@ -1075,6 +1111,90 @@ pub(super) mod steam_offline_switch {
             assert_eq!(tx.observe(Some(&new_transport.login), Some(true), now), None);
             assert!(tx.pending.is_none());
             assert_eq!(tx.sign_in_guidance(&new_transport, Some(true)), None);
+        }
+
+        #[test]
+        fn w52_m26s_link_round_trip_retires_old_review_and_relogin_guidance_before_paint() {
+            let state = state(7, Link::Offline, 30);
+            let s = scope(&state, Surface::Internet, 1, 1);
+            let now = Instant::now();
+            let mut tx = Transition::default();
+            assert!(tx.arm(s.clone(), Some(true), 1.0));
+            let _ = tx.admitted_link(Some(&s.login), Link::Offline, Link::Online, now);
+            let _ = tx.admitted_link(Some(&s.login), Link::Online, Link::Offline, now);
+            assert!(tx.review.is_none());
+            assert_eq!(tx.take(&s, Some(true), 1.1, now, true), None);
+            for result in [GoOnlineResult::AuthenticationRequired,
+                GoOnlineResult::FailedStillOffline, GoOnlineResult::Replaced] {
+                let _ = issue(&mut tx, &s, Link::Offline, now);
+                let request = tx.pending.take().unwrap().request;
+                tx.online_failure = Some((request, result));
+                let _ = tx.admitted_link(Some(&s.login), Link::Offline, Link::Online, now);
+                let _ = tx.admitted_link(Some(&s.login), Link::Online, Link::Offline, now);
+                assert!(tx.online_failure.is_none() && tx.sign_in_guidance(&s, Some(true)).is_none());
+                assert_eq!(tx.connection_activity(Some(&s.login), Link::Offline, now), None);
+            }
+            let _ = issue(&mut tx, &s, Link::Offline, now);
+            tx.unconfirmed = tx.pending.take().map(|pending| pending.request);
+            let _ = tx.admitted_link(Some(&s.login), Link::Offline, Link::Online, now);
+            let _ = tx.admitted_link(Some(&s.login), Link::Online, Link::Offline, now);
+            assert!(tx.unconfirmed.is_none());
+            // A manual offline snapshot is unchanged by a repeat observation.
+            assert!(tx.arm(s.clone(), Some(true), 2.0));
+            let _ = tx.admitted_link(Some(&s.login), Link::Offline, Link::Offline, now);
+            assert!(tx.review.is_some());
+
+            let mut tx = Transition::default();
+            assert!(tx.arm(s.clone(), Some(false), 3.0));
+            let reconnecting = Link::Reconnecting { attempt: 1, retry_in: 1 };
+            let _ = tx.admitted_link(Some(&s.login), Link::Online, reconnecting, now);
+            let _ = tx.admitted_link(Some(&s.login), reconnecting, Link::Online, now);
+            assert_eq!(tx.take(&s, Some(false), 3.1, now, true), None);
+            // An explicit manual Offline admit still receives only the real
+            // current Link observation; the new retirement is not a send.
+            let offline_id = issue(&mut tx, &s, Link::Online, now);
+            assert_eq!(tx.admitted_link(Some(&s.login), Link::Online, Link::Offline, now),
+                Some(offline_id));
+            assert!(tx.pending.is_none());
+        }
+
+        #[test]
+        fn w52_m26s_recovery_only_accepts_exact_receipt_and_retires_a_late_refusal() {
+            let mut state = state(7, Link::Offline, 30);
+            let s = scope(&state, Surface::QuickAccess, 1, 1);
+            let now = Instant::now();
+            for result in [GoOnlineResult::AuthenticationRequired,
+                GoOnlineResult::FailedStillOffline, GoOnlineResult::Replaced] {
+                let mut tx = Transition::default();
+                let _ = issue(&mut tx, &s, Link::Offline, now);
+                let ticket = tx.pending.as_ref().unwrap().request.online_ticket();
+                let (reply, rx) = tokio::sync::oneshot::channel();
+                tx.pending.as_mut().unwrap().reply = Some(rx);
+                let _ = tx.admitted_link(Some(&s.login), Link::Offline, Link::Online, now);
+                assert!(tx.pending.is_some(), "bare link is not an ACK");
+                reply.send(GoOnlineReceipt { ticket, result }).unwrap();
+                assert_eq!(tx.observe(Some(&s.login), Some(false), now), None);
+                assert!(tx.pending.is_none() && tx.online_failure.is_none());
+            }
+            let mut tx = Transition::default();
+            let id = issue(&mut tx, &s, Link::Offline, now);
+            let ticket = tx.pending.as_ref().unwrap().request.online_ticket();
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.pending.as_mut().unwrap().reply = Some(rx);
+            let _ = tx.admitted_link(Some(&s.login), Link::Offline, Link::Online, now);
+            assert_eq!(tx.observe(Some(&s.login), Some(false), now), None);
+            reply.send(GoOnlineReceipt { ticket, result: GoOnlineResult::Authenticated { transport: 31 } }).unwrap();
+            state.apply(&Event::Link(Link::Online));
+            state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+            state.apply(&Event::LaunchEpoch { owner: 7, epoch: 31 });
+            let live = scope_at_generation(&state, Surface::QuickAccess, 1, 1, 2);
+            assert_eq!(tx.observe(Some(&live.login), Some(false), now), Some(id));
+            assert_eq!(tx.observe(Some(&live.login), Some(false), now), None);
+            let mut tx = Transition::default();
+            let _ = issue(&mut tx, &s, Link::Offline, now);
+            let _ = tx.admitted_link(Some(&s.login), Link::Offline, Link::Online, now);
+            let _ = tx.admitted_link(Some(&s.login), Link::Online, Link::Offline, now);
+            assert!(tx.pending.is_none() && tx.unconfirmed.is_none());
         }
 
         #[test]
