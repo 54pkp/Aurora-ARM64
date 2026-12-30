@@ -4,25 +4,21 @@ use super::*;
 use model::voice::{VoiceDuplexReadback, VoiceDuplexScope};
 use std::time::{Duration, Instant, SystemTime};
 
-fn observed_at(state: &State, now: Instant, wall: SystemTime) -> Option<VoiceDuplexReadback> {
+// Independent of the sample clocks: an outstanding edit belongs to the
+// exact, still-admitted input, not to a particular meter frame. An output
+// switch is not an input revocation. No operation is issued here.
+fn current_capture(state: &State, scope: VoiceDuplexScope) -> bool {
     let rb = &state.voice_settings.readback;
-    let read = rb.duplex?;
-    let call = call_scope(state)?;
-    if read.scope.call != call || read.scope.stream == 0 || read.scope.stream != rb.duplex_stream
-        || rb.capture != Some((call, read.scope.capture))
-        || rb.session != Some(call.session)
-        || !microphone_permission_current(state, call)
-        || rb.input_device.verified_route.as_ref().is_none_or(|(owner,id)| *owner != call || id.is_empty())
-        // Output switching does not revoke the independently verified input.
-        || call_device_change_pending(state, call, true)
-        || !read.fresh_at(now, wall)
-    { return None; }
-    if !activity_route_current(state, call, true) { return None; }
-    Some(read)
+    scope.stream != 0 && rb.duplex_stream == scope.stream
+        && rb.capture == Some((scope.call, scope.capture))
+        && rb.duplex.is_none_or(|r| r.scope == scope)
+        && microphone_permission_current(state, scope.call)
+        && activity_route_current(state, scope.call, true)
 }
 
-fn observed(state: &State) -> Option<VoiceDuplexReadback> {
-    observed_at(state, Instant::now(), SystemTime::now())
+fn observed_at(state: &State, now: Instant, wall: SystemTime) -> Option<VoiceDuplexReadback> {
+    let read = state.voice_settings.readback.duplex?;
+    (current_capture(state, read.scope) && read.fresh_at(now, wall)).then_some(read)
 }
 
 fn selected(read: VoiceDuplexReadback, echo: bool) -> bool {
@@ -84,26 +80,26 @@ pub(super) fn note_request(ctx: &egui::Context, view: View, visit: u64, ticket: 
         PendingEdit { view, visit, ticket, scope, since: now }));
 }
 
-fn pending_feedback(ui: &Ui, controls: &Controls, state: &State, read: Option<VoiceDuplexReadback>,
+fn pending_feedback(ctx: &egui::Context, view: View, visit: u64, state: &State,
     now: f64) -> (Option<&'static str>, bool) {
     let key = voice_id("duplex-request");
-    let Some(p) = ui.ctx().data(|d| d.get_temp::<PendingEdit>(key))
+    let Some(p) = ctx.data(|d| d.get_temp::<PendingEdit>(key))
         else { return (None, false); };
-    if p.view != controls.view || p.visit != controls.visit || session_scope(state) != Some(p.ticket.session)
+    if p.view != view || p.visit != visit || session_scope(state) != Some(p.ticket.session)
         || call_scope(state) != p.ticket.call
         || state.voice_settings.readback.receipt.as_ref().is_some_and(|r| r.ticket == p.ticket)
     {
-        ui.ctx().data_mut(|d| d.remove::<PendingEdit>(key));
+        ctx.data_mut(|d| d.remove::<PendingEdit>(key));
         return (None, false);
     }
-    if read.is_none_or(|r| r.scope != p.scope) {
-        // Retire the old gesture instead of re-sending it on a new capture.
-        ui.ctx().data_mut(|d| d.remove::<PendingEdit>(key));
+    if !current_capture(state, p.scope) {
+        // Retire on actual revocation/replacement, never on sample age.
+        ctx.data_mut(|d| d.remove::<PendingEdit>(key));
         return (Some(t!("Voice settings changed. Review and try again.")), false);
     }
     let label = request_label(now, p.since);
     let waiting = label != t!("Not confirmed");
-    if waiting { ui.ctx().request_repaint_after(Duration::from_millis(100)); }
+    if waiting { ctx.request_repaint_after(Duration::from_millis(100)); }
     (Some(label), waiting)
 }
 
@@ -121,8 +117,14 @@ fn detail(read: VoiceDuplexReadback, echo: bool, reference_current: bool) -> Opt
 
 pub(super) fn rows(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel,
     controls: &mut Controls, state: &State, base: Option<SettingsBaseline>, enabled: bool, now: f64) {
-    let read = observed(state);
-    let (feedback, waiting) = pending_feedback(ui, controls, state, read, now);
+    rows_at(bp, ui, panel, controls, state, base, enabled, now, (Instant::now(), SystemTime::now()));
+}
+
+fn rows_at(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel,
+    controls: &mut Controls, state: &State, base: Option<SettingsBaseline>, enabled: bool, now: f64,
+    clocks: (Instant, SystemTime)) {
+    let read = observed_at(state, clocks.0, clocks.1);
+    let (feedback, waiting) = pending_feedback(ui.ctx(), controls.view, controls.visit, state, now);
     if let Some(message) = feedback { panel.text(ui, message, false); }
     if read.is_some() {
         // Bound the visible lifetime even if the actor stalls, suspends or
@@ -198,9 +200,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn w52_duplex_ui_press_uses_only_same_current_capture_and_route() {
-        let r = sample();
+    fn friend_fixture(r: VoiceDuplexReadback) -> State {
         let call = r.scope.call;
         let mut s = State::default();
         s.phase = client::state::Phase::LoggedIn;
@@ -216,6 +216,14 @@ mod tests {
         s.voice_settings.readback.duplex_stream = r.scope.stream;
         s.voice_settings.readback.duplex = Some(r);
         s.voice_settings.readback.input_device.verified_route = Some((call,"fixture-mic".into()));
+        s
+    }
+
+    #[test]
+    fn w52_duplex_ui_press_uses_only_same_current_capture_and_route() {
+        let r = sample();
+        let call = r.scope.call;
+        let mut s = friend_fixture(r);
         let allowed = |s: &State, scope| change_allowed_at(s, true, false, scope, r.sampled_at, r.sampled_wall);
         assert!(allowed(&s, r.scope));
         assert!(!change_allowed_at(&s, true, true, r.scope, r.sampled_at, r.sampled_wall));
@@ -321,12 +329,9 @@ mod tests {
             let change = VoiceSettingsChange::NoiseSuppression { enabled: false, scope: read.scope };
             let request = VoiceSettingsTicket { request: 2, ..ticket };
             note_request(&ctx, view, 7, request, &change, 1.0);
-            let make_controls = |frame| Controls { view, session: Some(call.session), room_lease: None,
-                frame, visit: 7, key: Id::NULL, pending: None, device_picker: None,
-                requests: VoiceRequests::default(), ptt_transition: false, block_panel: false, intent: None, enabled: true };
             let mut feedback = (None, false);
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                feedback = pending_feedback(ui, &make_controls(ui.ctx().cumulative_frame_nr()), &state, seen(&state), 1.1);
+                feedback = pending_feedback(ui.ctx(), view, 7, &state, 1.1);
             });
             textures.finish(&mut output);
             assert_eq!(feedback, (Some(t!("Waiting for confirmation")), true));
@@ -335,11 +340,127 @@ mod tests {
             assert!(seen(&state).is_none());
             assert!(!change_allowed_at(&state, false, false, read.scope, read.sampled_at, read.sampled_wall));
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let next = pending_feedback(ui, &make_controls(ui.ctx().cumulative_frame_nr()), &state, seen(&state), 1.2);
+                let next = pending_feedback(ui.ctx(), view, 7, &state, 1.2);
                 if next.0.is_some() { feedback = next; }
             });
             textures.finish(&mut output);
             assert_eq!(feedback, (Some(t!("Voice settings changed. Review and try again.")), false));
+        }
+    }
+
+    #[test]
+    fn w53_duplex_same_stream_stale_sample_keeps_pending_ticket() {
+        let r = sample();
+        let call = r.scope.call;
+        let view = View::Friend(Some(3));
+        let visit = 7;
+        let ticket = VoiceSettingsTicket { session: call.session, call: Some(call), revision: 1, request: 1 };
+        let change = VoiceSettingsChange::NoiseSuppression { enabled: false, scope: r.scope };
+        let mut state = friend_fixture(r);
+        state.link = client::Link::Online;
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::default();
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0));
+        let stored = || ctx.data(|d| d.get_temp::<PendingEdit>(voice_id("duplex-request")))
+            .map(|p| (p.ticket, p.since));
+        // Paint the actual rows with deterministic monotonic/wall clocks.
+        // Count registered settings operations, not navigable read-only cards.
+        let mut render = |state: &State, now: f64, mono: u64, wall: u64| {
+            let mut actions = 0;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, true);
+                let frame = ui.ctx().cumulative_frame_nr();
+                let surface = VoiceSurface { view, visit, session: Some(call.session), call: Some(call),
+                    call_presentation: Some((CallPhase::InCall, false)), room_lease: None, review: None };
+                let mut panel = Panel { reader_offer: None, left: 10.0, width: 520.0, y: 20.0, scale: 1.0,
+                    input_blocked: false, clip, gate: VoiceGate::new(None, surface, frame, true, false),
+                    touch_scroll: false, scroll_key: String::new(), member_manual_scroll: false,
+                    member_scroll_in_flight: false, group_member_focus: None };
+                let mut controls = Controls { view, session: Some(call.session), room_lease: None, frame, visit,
+                    key: Id::NULL, pending: None, device_picker: None, requests: VoiceRequests::default(),
+                    ptt_transition: false, block_panel: false, intent: None, enabled: true };
+                rows_at(&mut bp, ui, &mut panel, &mut controls, state, SettingsBaseline::observed(state),
+                    true, now, (r.sampled_at + Duration::from_millis(mono), r.sampled_wall + Duration::from_millis(wall)));
+                actions = panel.gate.next.rows.values().filter(|row| row.settings.is_some()).count();
+                assert!(controls.intent.is_none(), "observing a sample or receipt must not re-send a request");
+            });
+            textures.finish(&mut output);
+            let labels: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()), _ => None,
+            }).collect();
+            (actions, labels)
+        };
+        let has = |labels: &[String], label: &str| labels.iter().any(|l| l == label);
+        let (actions, _) = render(&state, 1.0, 0, 0);
+        assert_eq!(actions, 2);
+        note_request(&ctx, view, visit, ticket, &change, 1.0);
+        for (mono, wall) in [(120, 120), (60, 85)] {
+            let (actions, labels) = render(&state, 1.15, mono, wall);
+            assert_eq!(actions, 0);
+            assert!(has(&labels, t!("Waiting for confirmation")) && has(&labels, t!("Unavailable")));
+            assert!(!has(&labels, t!("Active")) && !has(&labels, t!("Voice settings changed. Review and try again.")));
+            assert_eq!(stored(), Some((ticket, 1.0)));
+        }
+        let fresh = VoiceDuplexReadback { sampled_at: r.sampled_at + Duration::from_millis(160),
+            sampled_wall: r.sampled_wall + Duration::from_millis(160), ..r };
+        state.voice_settings.readback.duplex = None;
+        assert_eq!(render(&state, 1.16, 160, 160).0, 0);
+        assert_eq!(stored(), Some((ticket, 1.0)));
+        state.voice_settings.readback.duplex = Some(fresh);
+        let unrelated = VoiceSettingsTicket { request: 2, ..ticket };
+        let receipt = |ticket| model::voice::VoiceSettingsReceipt {
+            ticket, change: change.clone(), outcome: VoiceSettingsOutcome::SelectedForCapture,
+        };
+        state.voice_settings.readback.receipt = Some(receipt(unrelated));
+        let (actions, labels) = render(&state, 1.17, 170, 170);
+        assert_eq!(actions, 0, "same-generation recovery still owns the outstanding request");
+        assert!(has(&labels, t!("Active")) && has(&labels, t!("Waiting for confirmation")));
+        assert_eq!(stored(), Some((ticket, 1.0)));
+        // Quiet frames cannot move the original deadline. Even a stale
+        // sample never enables an action on expiry.
+        let deadline = 1.0 + REQUEST_UNCONFIRMED_SECONDS;
+        let (actions, labels) = render(&state, deadline, 400, 400);
+        assert_eq!(actions, 0);
+        assert!(has(&labels, t!("Not confirmed")) && !has(&labels, t!("Active")));
+        state.voice_settings.readback.receipt = Some(receipt(ticket));
+        let (_, labels) = render(&state, deadline + 0.1, 400, 400);
+        assert_eq!(stored(), None);
+        assert!(!has(&labels, t!("Not confirmed")) && !has(&labels, t!("Waiting for confirmation")));
+
+        note_request(&ctx, view, visit, unrelated, &change, deadline + 0.2);
+        let (_, labels) = render(&state, deadline + 0.3, 400, 400);
+        assert!(has(&labels, t!("Waiting for confirmation")), "late old receipt cannot retire a later gesture");
+        assert_eq!(stored(), Some((unrelated, deadline + 0.2)));
+    }
+
+    #[test]
+    fn w53_duplex_pending_scope_boundaries_still_retire() {
+        let r = sample();
+        let call = r.scope.call;
+        let ticket = VoiceSettingsTicket { session: call.session, call: Some(call), revision: 1, request: 2 };
+        let change = VoiceSettingsChange::NoiseSuppression { enabled: false, scope: r.scope };
+        let view = View::Friend(Some(3));
+        for boundary in 0..7 {
+            let mut state = friend_fixture(r);
+            let ctx = egui::Context::default();
+            note_request(&ctx, view, 7, ticket, &change, 1.0);
+            let mut visible = view;
+            let mut visit = 7;
+            match boundary {
+                0 => visible = View::Group(11),
+                1 => visit = 8,
+                2 => state.voice_session_scope = None,
+                3 => state.voice_call_scope = None,
+                4 => state.voice_settings.readback.capture = Some((call, r.scope.capture + 1)),
+                5 => state.voice_settings.readback.duplex_stream += 1,
+                _ => state.voice.call.as_mut().unwrap().muted = true,
+            }
+            let feedback = pending_feedback(&ctx, visible, visit, &state, 1.2);
+            let expected = (boundary >= 4).then_some(t!("Voice settings changed. Review and try again."));
+            assert_eq!(feedback, (expected, false), "boundary {boundary}");
+            assert_eq!(pending_feedback(&ctx, visible, visit, &state, 1.3), (None, false));
+            assert!(ctx.data(|d| d.get_temp::<PendingEdit>(voice_id("duplex-request"))).is_none());
         }
     }
 

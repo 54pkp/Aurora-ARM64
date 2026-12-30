@@ -4329,6 +4329,41 @@ fn retired_local_mic_row(previous: Option<[Id; 3]>, current: [(Id, bool); 3], fo
         && !current.into_iter().any(|(row, enabled)| row == id && enabled))
 }
 
+// Scope is checked before either sample. The snapshot used to paint the rows
+// must not borrow a level or a start affordance from a retiring worker.
+#[derive(Clone, Copy)]
+struct LocalMicFrame {
+    running: bool,
+    level: Option<u8>,
+    may_start: bool,
+}
+
+fn local_mic_frame(status: Option<client::voice::local_monitor::Readback>) -> LocalMicFrame {
+    use client::voice::local_monitor::Phase;
+    let running = status.is_some_and(|r| !r.released && matches!(r.phase, Phase::Starting | Phase::Running));
+    LocalMicFrame {
+        running,
+        level: status.filter(|r| !r.released && r.phase == Phase::Running).and_then(|r| r.level),
+        // This is only a presentation gate. can_start/start must still
+        // verify the live scope, gesture and process-wide release fence.
+        may_start: !running && status.is_none_or(|r| r.released),
+    }
+}
+
+fn local_mic_next_repaint(
+    painted: Option<client::voice::local_monitor::Readback>,
+    latest: Option<client::voice::local_monitor::Readback>,
+) -> Option<std::time::Duration> {
+    use std::time::Duration;
+    if painted != latest {
+        Some(Duration::ZERO)
+    } else if latest.is_some_and(|r| !r.released) {
+        Some(Duration::from_millis(40))
+    } else {
+        None
+    }
+}
+
 fn local_mic_test_rows(bp: &mut BigPicture, ui: &mut Ui, f: &Frame,
     panel: &mut Panel, controls: &Controls, enabled: bool) {
     use client::voice::local_monitor as local;
@@ -4341,8 +4376,7 @@ fn local_mic_test_rows(bp: &mut BigPicture, ui: &mut Ui, f: &Frame,
     let scope = visible.then(|| bp.local_mic_test_scope(&*f.app, ui.ctx())).flatten();
     if scope.is_none() { local::revoke_all(); }
     let status = scope.as_ref().and_then(local::readback);
-    let running = status.is_some_and(|r| matches!(r.phase, local::Phase::Starting | local::Phase::Running));
-    let level = status.and_then(|r| r.level);
+    let LocalMicFrame { running, level, may_start } = local_mic_frame(status);
     // Actual sample measurement only; no fake zero while starting/unavailable.
     let level_label = level.map_or_else(|| t!("Unknown").to_string(), |n| format!("{n}%"));
     panel.stage_text(ui, &format!("{}: {}", t!("Microphone level"), level_label), false);
@@ -4368,8 +4402,8 @@ fn local_mic_test_rows(bp: &mut BigPicture, ui: &mut Ui, f: &Frame,
         scope.as_ref().map(local::Scope::presentation_revision), kind));
     // Ordinary guarded rows consume the actual touch/gamepad action and
     // require a same-visible-row witness, never an inherited focus/release.
-    let start_level = !running && scope.as_ref().is_some_and(|s| local::can_start(s, false));
-    let start_monitor = !running && scope.as_ref().is_some_and(|s| local::can_start(s, true));
+    let start_level = may_start && scope.as_ref().is_some_and(|s| local::can_start(s, false));
+    let start_monitor = may_start && scope.as_ref().is_some_and(|s| local::can_start(s, true));
     if visible && !ui.ctx().will_discard() {
         let rows = [(row("start"), start_level), (row("monitor"), start_monitor), (row("stop"), running)];
         let key = voice_id("local-mic-test-presented-rows");
@@ -4429,13 +4463,48 @@ fn local_mic_test_rows(bp: &mut BigPicture, ui: &mut Ui, f: &Frame,
     // Renew access only when this section really occupies visible geometry.
     let section = Rect::from_min_max(pos2(panel.left, top), pos2(panel.left + panel.width, panel.y));
     if let Some(scope) = scope.as_ref().filter(|_| section.intersect(panel.clip).is_positive()) {
-        let latest = local::observe(scope);
-        if latest.is_some_and(|r| !r.released) {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+        // A terminal/retiring frame may observe release but never renews
+        // a lease. The worker does not wake egui when it finishes.
+        let latest = if running { local::observe(scope) } else { local::readback(scope) };
+        if let Some(delay) = local_mic_next_repaint(status, latest) {
+            ui.ctx().request_repaint_after(delay);
         }
     } else {
         local::revoke_all();
     }
+}
+
+#[test]
+fn local_mic_release_edge_repaints_once() {
+    use client::voice::local_monitor::{Phase, Readback};
+    use std::time::Duration;
+    let live = Readback { phase: Phase::Running, level: Some(72), monitoring: true, released: false };
+    let retiring = Readback { phase: Phase::Stopped, level: None, monitoring: false, released: false };
+    let done = Readback { released: true, ..retiring };
+    let poll = Some(Duration::from_millis(40));
+    let immediate = Some(Duration::ZERO);
+
+    assert_eq!(local_mic_frame(Some(live)).level, Some(72));
+    assert!(!local_mic_frame(Some(live)).may_start);
+    assert_eq!(local_mic_next_repaint(Some(live), Some(live)), poll);
+    assert_eq!(local_mic_next_repaint(Some(live), Some(Readback { level: Some(0), ..live })), immediate);
+    assert_eq!(local_mic_next_repaint(Some(retiring), Some(retiring)), poll);
+    assert!(!local_mic_frame(Some(retiring)).may_start);
+
+    // Covers explicit stop/expiry inside this paint and hot-unplug. The
+    // following unchanged frame has neither a stale meter nor a timer.
+    for last in [done, Readback { phase: Phase::Unavailable, ..done }] {
+        assert_eq!(local_mic_next_repaint(Some(live), Some(last)), immediate);
+        assert_eq!(local_mic_next_repaint(Some(retiring), Some(last)), immediate);
+        let painted = local_mic_frame(Some(last));
+        assert!(!painted.running && painted.level.is_none() && painted.may_start);
+        assert_eq!(local_mic_next_repaint(Some(last), Some(last)), None);
+    }
+    // Scope loss (room/session/device): never reuse the previous level.
+    assert_eq!(local_mic_next_repaint(Some(live), None), immediate);
+    assert_eq!(local_mic_next_repaint(Some(retiring), None), immediate);
+    assert!(local_mic_frame(None).level.is_none() && !local_mic_frame(None).running);
+    assert_eq!(local_mic_next_repaint(None, None), None);
 }
 
 #[test]
