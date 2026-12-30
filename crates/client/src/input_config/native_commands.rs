@@ -4,6 +4,31 @@ use super::{NativeSource, NativeTarget};
 use serde::{Deserialize, Serialize, de::{self, MapAccess, Visitor}};
 use std::{collections::BTreeMap, fmt};
 
+// A program is scoped to a raw preset key and position, never its caption or
+// a filtered UI row. VDF field lookup is ASCII case-insensitive and preserves
+// duplicates; do not skip a differently spelled or malformed preset.
+pub(super) fn unique_program_preset_at(doc: &super::LayoutDocument, key: &str, index: usize) -> bool {
+    let mappings = doc.mappings();
+    for (_, raw) in mappings.iter().filter(|(field, _)| field.eq_ignore_ascii_case("action_layers")) {
+        let Some(layers) = raw.as_obj() else { return false; };
+        if layers.iter().any(|(layer, _)| layer.eq_ignore_ascii_case(key)) { return false; }
+    }
+    let mut found = false;
+    for (position, (_, raw)) in mappings.iter()
+        .filter(|(field, _)| field.eq_ignore_ascii_case("preset")).enumerate()
+    {
+        let Some(preset) = raw.as_obj() else { return false; };
+        let mut names = preset.iter().filter(|(field, _)| field.eq_ignore_ascii_case("name"));
+        let Some(name) = names.next().and_then(|(_, value)| value.as_str()) else { return false; };
+        if names.next().is_some() || name.is_empty() { return false; }
+        if name.eq_ignore_ascii_case(key) {
+            if found || position != index || name != key { return false; }
+            found = true;
+        }
+    }
+    found
+}
+
 pub const MAX_NATIVE_COMMANDS: usize = 4;
 pub const MAX_NATIVE_SUBCOMMANDS: usize = 3;
 
@@ -102,6 +127,36 @@ pub enum NativeCommandEdit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn m26o_native_scope_rejects_shadow_preset_and_layer_aliases_at_original_index() {
+        use crate::input_config::{ActionProof, BindingChoice, LayoutDocument, independently_scoped_identity,
+            selected_display_document};
+        let selected = |before: &str, after: &str| {
+            let text = format!(r#""controller_mappings" {{
+                {before} "preset" {{ "name" "Foot" "id" "0" }} {after}
+            }}"#);
+            let (document, sets, digest) = selected_display_document(LayoutDocument::parse(&text).unwrap());
+            let i = sets.iter().position(|s| s.name == "Foot").unwrap();
+            let proof = ActionProof { gyro_layers: Default::default(), app: 42, account: 7,
+                revision: 0, choice: BindingChoice::Auto, document, digest, sets,
+                steam_root: Default::default(), install_dir: Default::default() };
+            independently_scoped_identity(&proof, &serde_json::json!({"id": "fixture"}), i)
+        };
+        assert!(selected("", "").is_some());
+        assert!(selected(r#""preset" { "name" "Wheel" }"#, "").is_some());
+        assert!(selected("", r#""Preset" { "name" "Wheel" }"#).is_some());
+        for (before, after) in [
+            (r#""Preset" { "name" "Wheel" }"#, ""),
+            ("", r#""Preset" { "name" "Foot" }"#),
+            ("", r#""preset" { "name" "foot" }"#),
+            ("", r#""preset" { "name" "Wheel" "NAME" "Foot" }"#),
+            (r#""preset" "not an object""#, ""),
+            ("", r#""action_layers" {} "Action_Layers" { "foot" {} }"#),
+        ] {
+            assert!(selected(before, after).is_none(), "{before} / {after}");
+        }
+    }
+
     #[test]
     fn w52_native_command_decode_rejects_unknown_target_limits_and_duplicate_ids() {
         let command = NativeCommand { id: 1, target: NativeTarget::A,

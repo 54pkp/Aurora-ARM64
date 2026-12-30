@@ -101,4 +101,132 @@ mod tests {
         assert_eq!(doc.legacy_map_for_set(Some("Walk"),&[&key]).unwrap().0.get(&Control::A),Some(&vec![Output::Pad(Control::Y)]));
         assert!(doc.legacy_map_for_set(Some("Walk"),&[]).unwrap().0.get(&Control::A).is_none());
     }
+
+    #[test]
+    fn m26o_private_layer_cancel_and_roundtrip_preserve_sibling_press_and_release() {
+        use std::cell::Cell;
+
+        let mut doc = LayoutDocument::parse(r#""controller_mappings" {
+            "actions" { "Foot" { "title" "Play" } "Wheel" { "title" "Play" } }
+            "preset" { "id" "1" "name" "Wheel" "group_source_bindings" { "5" "button_diamond active" } }
+            "preset" { "id" "0" "name" "Foot" }
+            "group" { "id" "5" "inputs" { "button_a" { "activators" {
+                "Full_Press" { "bindings" { "binding" "xinput_button A" "binding" "xinput_button LB" } }
+                "Release_Press" { "bindings" { "binding" "xinput_button B" } }
+            } } } }
+        }"#).unwrap();
+        let layer = doc.add_authored_layer("Foot", "Overlay").unwrap();
+        let choice = BindingChoice::Custom(LayoutId("12345678901234567890123456789012".into()));
+        let selections = Mutex::new(Selections::default());
+        selections.lock().unwrap().choices.insert(42, choice.clone());
+        let original = doc.write();
+        let digest = layout_sha256(&doc);
+        let raw = RefCell::new(original.clone());
+        let writes = Cell::new(0);
+        let proposed = Output::Pad(Control::Y);
+        let apply = |parent: &str, key: Option<&str>, cancel_at_publish: bool| {
+            let seen = Cell::new(false);
+            ActionSetSummary::edit_custom_set_cas(&selections, 7, 42, 0, &choice, &digest,
+                || !cancel_at_publish || !seen.replace(true),
+                || Ok(raw.borrow().clone()), |before, after| {
+                    assert_eq!(raw.borrow().as_str(), before);
+                    *raw.borrow_mut() = std::str::from_utf8(after).unwrap().to_string();
+                    writes.set(writes.get() + 1);
+                    Ok(())
+                }, |d| {
+                    d.set_authored_ordinary_binding(parent, key, Control::A, Some(&proposed))?;
+                    Ok(key.unwrap_or(parent).to_string())
+                })
+        };
+
+        // Same caption, different stable key; neither a sibling's layer nor
+        // an imported Full + Release row is editable by the ordinary picker.
+        assert!(apply("Wheel", Some(&layer), false).is_err());
+        assert!(apply("Wheel", None, false).is_err());
+        assert!(apply("Foot", Some(&layer), true).is_err());
+        assert_eq!(*raw.borrow(), original);
+        assert_eq!(writes.get(), 0);
+
+        let (revision, new_digest, key) = apply("Foot", Some(&layer), false).unwrap();
+        assert_eq!(revision, 1);
+        assert_eq!(key, layer);
+        assert_eq!(writes.get(), 1);
+        let decoded = LayoutDocument::parse(&raw.borrow()).unwrap();
+        assert_eq!(layout_sha256(&decoded), new_digest);
+        assert_eq!(decoded.mappings().get("group"), doc.mappings().get("group"));
+        let input = decoded.mappings().path(&["group", "inputs", "button_a"]).unwrap();
+        assert_eq!(input.obj("activators").unwrap().iter().map(|(kind, _)| kind).collect::<Vec<_>>(),
+            vec!["Full_Press", "Release_Press"]);
+        assert_eq!(vdf::controller::commands(input).collect::<Vec<_>>(),
+            vec!["xinput_button A", "xinput_button LB", "xinput_button B"]);
+        assert_eq!(decoded.legacy_map_for_set(Some("Foot"), &[&layer]).unwrap().0[&Control::A],
+            vec![Output::Pad(Control::Y)]);
+        assert_eq!(decoded.legacy_map_for_set(Some("Foot"), &[]), doc.legacy_map_for_set(Some("Foot"), &[]));
+        assert_eq!(decoded.legacy_map_for_set(Some("Wheel"), &[&layer]), doc.legacy_map_for_set(Some("Wheel"), &[]));
+        assert!(apply("Foot", Some(&layer), false).is_err());
+        assert_eq!(writes.get(), 1);
+    }
+
+    #[test]
+    fn m26o_reordered_equal_titles_keep_rear_release_and_chord_scoped_after_reload() {
+        use crate::pads::action_layers::{R5Button, R5Press, R5Program};
+        use R5BankOverride::{Inherit, Program};
+
+        let foot = r#""preset" { "id" "0" "name" "Foot" }"#;
+        let wheel = r#""preset" { "id" "1" "name" "Wheel" }"#;
+        let proof = |a: &str, b: &str| {
+            let doc = LayoutDocument::parse(&format!(r#""controller_mappings" {{
+                "actions" {{ "Foot" {{ "title" "Play" }} "Wheel" {{ "title" "Play" }} }}
+                {a} {b}
+            }}"#)).unwrap();
+            let (document, sets, digest) = selected_display_document(doc);
+            assert_eq!(sets[0].title, sets[1].title);
+            ActionProof { gyro_layers: OnceLock::new(), app: 42, account: 7, revision: 0,
+                choice: BindingChoice::Auto, document, digest, sets,
+                steam_root: PathBuf::new(), install_dir: PathBuf::from("fixture-game") }
+        };
+        let device = serde_json::json!({"backend":"SDL3","id":"fixture-pad","generation":1,
+            "epoch":"test","vendor":1,"product":2});
+        let scope = |p: &ActionProof, index| {
+            let selected = independently_scoped_identity(p, &device, index).unwrap();
+            let mut exact = scoped_native_base(76561197960265735, 1, 42, &p.choice, &p.digest,
+                &p.install_dir, &device).unwrap();
+            exact["set"] = selected["set"].clone();
+            exact["index"] = selected["index"].clone();
+            exact
+        };
+        let old = proof(foot, wheel);
+        let swapped = proof(wheel, foot);
+        let old_foot = scope(&old, 0);
+        let old_wheel = scope(&old, 1);
+        let new_foot = scope(&swapped, 1);
+        let new_wheel = scope(&swapped, 0);
+        let release = R5Program { main: R5Button::X, press: R5Press::Release, ..Default::default() };
+        let long = R5Program { main: R5Button::B, sub: R5Button::RB, press: R5Press::Long,
+            delay_ms: 75, ..Default::default() };
+        let chord = R5Program { main: R5Button::Y, sub: R5Button::LB, press: R5Press::ChordLb,
+            delay_ms: 100, ..Default::default() };
+        let defaults = RearPrograms { r4: Some(long), r5: Some(release), ..Default::default() };
+        let mut cfg = GameControllerRuntimeConfig::default();
+        for bank in [&old_foot, &old_wheel] {
+            assert!(RearProgramGroup::set(42, &mut cfg.rear_program_groups, bank, RearPrograms::default(), defaults));
+        }
+        assert!(RearProgramGroup::set_r5(42, &mut cfg.rear_program_groups, &old_foot, Inherit, Program(chord)));
+        let bytes = serde_json::to_vec(&cfg).unwrap();
+        let mut loaded: GameControllerRuntimeConfig = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(loaded.rear_program_groups, cfg.rear_program_groups);
+        let live = |c: &GameControllerRuntimeConfig, s| c.with_rear_scope(42, Some(s)).active_rear_programs();
+        assert_eq!(live(&loaded, &old_foot), RearPrograms { r5: Some(chord), ..defaults });
+        assert_eq!(live(&loaded, &old_wheel), defaults);
+        for bank in [&new_foot, &new_wheel] {
+            assert_eq!(live(&loaded, bank), RearPrograms::default());
+            assert!(!RearProgramGroup::set_r5(42, &mut loaded.rear_program_groups, bank, Program(chord), Inherit));
+        }
+        assert_eq!(serde_json::to_vec(&loaded).unwrap(), bytes);
+        assert!(RearProgramGroup::set_r5(42, &mut loaded.rear_program_groups, &old_foot, Program(chord), Inherit));
+        let restored: GameControllerRuntimeConfig = serde_json::from_slice(&serde_json::to_vec(&loaded).unwrap()).unwrap();
+        assert_eq!(live(&restored, &old_foot), defaults);
+        assert_eq!(live(&restored, &old_wheel), defaults);
+    }
+
 }
