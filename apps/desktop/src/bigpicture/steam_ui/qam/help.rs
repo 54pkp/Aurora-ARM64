@@ -59,20 +59,24 @@ fn face_badge(role: paint::FaceAction) -> SteamGlyph {
     }
 }
 
+impl HelpModel {
+    // Family identifies the physical labels; swap_ab selects which physical
+    // position the input router treats as Confirm. A Nintendo East is A.
+    pub(crate) fn face_roles(&self) -> (paint::FaceAction, paint::FaceAction) {
+        if self.swap_ab {
+            (paint::FaceAction::Back, paint::FaceAction::Confirm)
+        } else {
+            (paint::FaceAction::Confirm, paint::FaceAction::Back)
+        }
+    }
+    pub(crate) fn can_review_force_quit(&self) -> bool {
+        // On ARM64 swapped Cancel is the physical South consumed by QAM.
+        self.open_game_menu && !(self.swap_ab && self.physical_south_quick_access)
+    }
+}
+
 fn rows(model: &HelpModel) -> [Row; 7] {
-    // The current Nintendo fallback already applies the legacy swapped
-    // face labels. Families identified independently keep their native labels
-    // and require switching the two face glyphs, not rewriting the layout.
-    let swap_glyphs = model.swap_ab && model.family != GlyphFamily::Nintendo;
-    let (confirm, back) = if swap_glyphs {
-        (paint::FaceAction::Back, paint::FaceAction::Confirm)
-    } else {
-        (paint::FaceAction::Confirm, paint::FaceAction::Back)
-    };
-    // On the ARM64 physical override, swapped Cancel is the same South bit
-    // consumed by Quick Access. Do not advertise an unreachable long hold.
-    let can_review_force_quit =
-        model.open_game_menu && !(model.swap_ab && model.physical_south_quick_access);
+    let (confirm, back) = model.face_roles();
     [
         Row {
             key: "help-chord-0",
@@ -122,7 +126,7 @@ fn rows(model: &HelpModel) -> [Row; 7] {
             // Guide+Back does not open the ordinary menu or quit immediately.
             // Keep the already localized name used by the global chord sheet.
             label: t!("Force quit current game"),
-            enabled: can_review_force_quit,
+            enabled: model.can_review_force_quit(),
             hold_ms: Some(DEFAULT_FORCE_CLOSE_HOLD_MS),
         },
     ]
@@ -354,6 +358,12 @@ pub(crate) fn draw_help(
     // With no physical Guide combinations there is no shortcut sheet to
     // scroll or focus. Leave the real Back control in the owning page.
     if model.family == GlyphFamily::Keyboard {
+        if active && focus.current.is_some_and(|id| {
+            id == guide_row_id(SAVE_CLIP_UNAVAILABLE)
+                || rows(model).iter().any(|row| id == guide_row_id(row.key))
+        }) {
+            focus.redirect_direction(guide_row_id("help-detail-back"));
+        }
         return start_y;
     }
     let s = primitives::sanitize_scale(scale);
@@ -387,7 +397,15 @@ pub(crate) fn draw_help(
         }
     }
 
-    for row in rows(model) {
+    let current_rows = rows(model);
+    if active && current_rows.iter().any(|row| {
+        !row.enabled && row.key != SAVE_CLIP_CHORD && focus.current == Some(guide_row_id(row.key))
+    }) {
+        // A layout collision or lost page capability can also retire a
+        // focused row. Restore the real Back control instead of an orphan ID.
+        focus.redirect_direction(guide_row_id("help-detail-back"));
+    }
+    for row in current_rows {
         if !row.enabled {
             if row.key == SAVE_CLIP_CHORD {
                 // This is a read-only status, not a disabled or pretend button.
@@ -800,13 +818,33 @@ mod tests {
         assert_eq!(rows(&m)[0].glyph, SteamGlyph::FaceBack);
         assert_eq!(rows(&m)[6].glyph, SteamGlyph::FaceConfirm);
         m.family = GlyphFamily::Nintendo;
-        assert_eq!(rows(&m)[0].glyph, SteamGlyph::FaceConfirm);
-        assert_eq!(rows(&m)[6].glyph, SteamGlyph::FaceBack);
+        // Swapped Nintendo: the recognizer sees East (physical A) for quick
+        // access and South (physical B) for force-quit unless South is taken.
+        assert_eq!(rows(&m)[0].glyph, SteamGlyph::FaceBack);
+        assert_eq!(rows(&m)[6].glyph, SteamGlyph::FaceConfirm);
 
         m.physical_south_quick_access = true;
         assert!(!rows(&m)[6].enabled);
         m.swap_ab = false;
         assert!(rows(&m)[6].enabled);
+    }
+
+    #[test]
+    fn m22_help_disconnect_retires_only_shortcut_focus_to_its_back_row() {
+        let ctx = egui::Context::default();
+        let mut model = full();
+        model.family = GlyphFamily::Keyboard;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
+        let span = Rangef::new(0.0, 600.0);
+        for old in [id(0), id(6), guide_row_id(SAVE_CLIP_UNAVAILABLE), Id::unique("elsewhere")] {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut focus = Focus::default();
+                focus.current = Some(old);
+                assert_eq!(draw_help(ui, &mut focus, screen, span, 7.0, 1.0, true, Place::Page, &model), 7.0);
+                let back = guide_row_id("help-detail-back");
+                assert_eq!(focus.current, Some(if old == Id::unique("elsewhere") { old } else { back }));
+            }).textures_delta.clear();
+        }
     }
 
     #[test]

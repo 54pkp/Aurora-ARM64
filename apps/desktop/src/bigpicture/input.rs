@@ -2698,15 +2698,63 @@ fn active_glyph_code(hint: Option<client::pads::LauncherGlyphFamily>) -> u8 {
     }
 }
 
-pub(super) fn active_pad_glyph_family() -> Option<super::paint::GlyphFamily> {
+fn glyph_family_for_code(code: u8) -> Option<super::paint::GlyphFamily> {
     use super::paint::GlyphFamily::*;
-    match ACTIVE_PAD_GLYPH.load(Ordering::Relaxed) {
+    match code {
         1 => Some(Xbox),
         2 => Some(PlayStation),
         3 => Some(Nintendo),
         4 => Some(SteamDeck),
         _ => None,
     }
+}
+
+pub(super) fn active_pad_glyph_family() -> Option<super::paint::GlyphFamily> {
+    glyph_family_for_code(ACTIVE_PAD_GLYPH.load(Ordering::Relaxed))
+}
+
+fn guide_glyph_key() -> egui::Id { egui::Id::unique("root-held-guide-physical-glyph") }
+pub(super) fn held_guide_family(ctx: &egui::Context) -> Option<super::paint::GlyphFamily> {
+    ctx.data(|data| data.get_temp::<u8>(guide_glyph_key())).and_then(glyph_family_for_code)
+}
+fn publish_guide_family(ctx: &egui::Context, code: u8) {
+    let changed = ctx.data_mut(|data| {
+        let key = guide_glyph_key();
+        if data.get_temp::<u8>(key).unwrap_or(0) == code { return false; }
+        if code == 0 { data.remove::<u8>(key); } else { data.insert_temp(key, code); }
+        true
+    });
+    if changed { ctx.request_repaint_of(egui::ViewportId::ROOT); }
+}
+fn sheet_source_glyph(
+    mut owners: impl Iterator<Item=u32>, frame: &client::LauncherPadFrame,
+) -> Option<client::pads::LauncherGlyphFamily> {
+    let id = owners.next()?;
+    if owners.next().is_some() || frame.connected != frame.pads.len() { return None; }
+    let mut same = frame.pads.iter().filter(|p| p.id == id);
+    let p = same.next()?;
+    if same.next().is_some() || p.buttons & BTN_GUIDE == 0 { return None; }
+    p.glyph_family
+}
+
+#[test]
+fn m22_sheet_source_is_held_pad_not_latest_other_controller_or_hotplug() {
+    use client::pads::LauncherGlyphFamily::{Nintendo, PlayStation};
+    let mut frame = client::LauncherPadFrame::default();
+    frame.connected = 2;
+    frame.pads = vec![
+        client::LauncherPadSample { id: 11, glyph_family: Some(Nintendo), buttons: BTN_GUIDE, ..Default::default() },
+        client::LauncherPadSample { id: 22, glyph_family: Some(PlayStation), buttons: BTN_X, ..Default::default() },
+    ];
+    assert_eq!(sheet_source_glyph([11].into_iter(), &frame), Some(Nintendo));
+    assert_eq!(sheet_source_glyph([22].into_iter(), &frame), None);
+    frame.pads[1].buttons = BTN_GUIDE;
+    assert_eq!(sheet_source_glyph([11,22].into_iter(), &frame), None);
+    frame.pads.remove(0);
+    assert_eq!(sheet_source_glyph([11].into_iter(), &frame), None);
+    assert_eq!(sheet_source_glyph([22].into_iter(), &frame), None);
+    frame.connected = 1;
+    assert_eq!(sheet_source_glyph([22].into_iter(), &frame), Some(PlayStation));
 }
 
 fn observed_glyph(
@@ -2857,7 +2905,9 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 touches = PadTouches::default();
                 confirm = ConfirmHold::default();
                 revoked_osk_x |= osk_x_hold.cancel();
-                sheet_sent = false;
+                publish_guide_family(&ctx, 0);
+                // Keep the last published visibility until the normal sender
+                // can publish the first valid false for this new input epoch.
             }
             // SDL sends changes only. Remember the last raw state even while
             // paused, never assume the first frame after wake is a baseline.
@@ -2871,7 +2921,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     state.rebaseline(*p);
                     (p.id, state)
                 }));
-                sheet_sent = false;
+                publish_guide_family(&ctx, 0);
                 continue;
             }
             frame.map(|(_, raw)| raw)
@@ -3087,6 +3137,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                                 HeldDirections::baseline(*sample)
                             }
                         });
+                        let guide_was_down = state.guide_down;
                         state.fps_raw.observe(&raw_sample, &mut fps_pad_generation, active && known_pad && raw_sample.buttons & BTN_GUIDE == 0, fps_scope);
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         state.suppress_held(sample);
@@ -3112,7 +3163,11 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                                 x_presses += emitted;
                             }
                         }
-                        if active && presses.len() != before {
+                        // A bare Guide does not emit Press until its release.
+                        // Name the actual physical owner before its held sheet
+                        // opens, not the pad which last moved the launcher.
+                        let fresh_guide = !guide_was_down && state.guide_down;
+                        if active && (presses.len() != before || fresh_guide) {
                             multiple_glyph_sources |= glyph_source.replace(sample.id).is_some();
                         }
                         if !active {
@@ -3134,6 +3189,9 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                             state.guide_sheet_shown = false;
                         }
                     }
+                    // Multiple acting pads in one sample do not independently
+                    // establish whose physical button labels are on screen.
+                    if multiple_glyph_sources { glyph_owner = None; }
                     let observed = observed_glyph(&mut glyph_owner,
                         glyph_source.filter(|_| !multiple_glyph_sources), &frame.pads);
                     let glyph = active_glyph_code(observed);
@@ -3211,6 +3269,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 // End of the producer is a cancellation, never a release.
                 if let Some(witness) = force_quit.revoke() { send(PadEvent::ForceQuitWitness(witness)); }
                 if !cfg!(test) { ACTIVE_PAD_GLYPH.store(0, Ordering::Relaxed); }
+                publish_guide_family(&ctx, 0);
                 if sheet_sent {
                     send(PadEvent::GuideChordSheet(false));
                 }
@@ -3271,6 +3330,12 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             }
         }
         let any_shown = active && held.values().any(|s| s.guide_sheet_shown);
+        if any_shown || sheet_sent {
+            let source = if any_shown { sheet_source_glyph(
+                held.iter().filter_map(|(&id, state)| state.guide_sheet_shown.then_some(id)), &force_quit_raw,
+            ) } else { None };
+            publish_guide_family(&ctx, active_glyph_code(source));
+        }
         if any_shown != sheet_sent {
             sheet_sent = any_shown;
             if !send(PadEvent::GuideChordSheet(any_shown)) {
