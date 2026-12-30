@@ -662,7 +662,7 @@ pub(super) mod tests {
             bp.scroller("rows").target = 53.0;
             let initial = bp.settings.osk_prefs.position;
             let target = OskPositionMode::DockTop;
-            assert_ne!(initial, target);
+            assert_eq!(initial, OskPositionMode::AutoAvoidFocus);
             let id = Id::unique(("sp-dropdown-opt", title(), index(target)));
             let mut writes = Vec::<OskPreferences>::new();
             let viewport = Rect::from_min_size(Pos2::ZERO, vec2(436.0, 320.0));
@@ -685,14 +685,31 @@ pub(super) mod tests {
                 });
                 out.textures_delta.clear();
             };
+            // Focus and reveal Dock Top through the same pad path as Settings.
+            // At the narrow scales it starts clipped, so assigning its ID
+            // directly would leave the next A responsible only for scrolling.
+            let focus_dock_top = |bp: &mut BigPicture, writes: &mut Vec<OskPreferences>| {
+                for _ in 0..2 {
+                    drive(bp, writes, false, vec![], vec![(Press::Move(Dir::Down), false)]);
+                }
+                assert_eq!(bp.settings.osk_position_dropdown.focus.current, Some(id));
+                let hit = ctx.read_response(id).expect("revealed narrow option");
+                assert!(hit.interact_rect.is_positive() && viewport.contains_rect(hit.interact_rect));
+                let (_, fitted_scale) = super::super::dropdowns::settings_compat_picker_surface(
+                    viewport, viewport, scale,
+                ).expect("narrow position picker fits");
+                let expected_row = crate::bigpicture::paint::row_height(
+                    crate::bigpicture::steam_skin::SpMetrics::FIELD_ROW_HEIGHT, fitted_scale,
+                );
+                assert!(hit.interact_rect.height() + 0.5 >= expected_row, "Dock Top is fully visible at {scale}");
+                hit.interact_rect.center()
+            };
             let preedit = || Event::Ime(ImeEvent::Preedit { text: "ni".into(), active_range_chars: None });
             let commit = || Event::Ime(ImeEvent::Commit("\u{4f60}".into()));
             let confirm = || vec![(Press::A, false)];
             drive(&mut bp, &mut writes, true, vec![], vec![]);
             drive(&mut bp, &mut writes, false, vec![], vec![]);
-            let pos = ctx.read_response(id).expect("visible narrow option").interact_rect.center();
-            assert!(viewport.contains(pos));
-            bp.settings.osk_position_dropdown.focus.redirect_direction(id);
+            let pos = focus_dock_top(&mut bp, &mut writes);
             drive(&mut bp, &mut writes, false, vec![preedit()], confirm());
             drive(&mut bp, &mut writes, false, vec![], confirm());
             drive(&mut bp, &mut writes, false, vec![commit()], confirm());
@@ -720,7 +737,7 @@ pub(super) mod tests {
             drive(&mut bp, &mut writes, false, vec![], vec![]);
             let old_visit = bp.settings.osk_position_dropdown.opened.unwrap().visit;
             assert_eq!(old_visit, Some(KeyboardPrefsVisit::for_root(&bp, &ctx)));
-            bp.settings.osk_position_dropdown.focus.redirect_direction(id);
+            focus_dock_top(&mut bp, &mut writes);
             bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
             drive(&mut bp, &mut writes, false, vec![], confirm());
             assert!(writes.is_empty(), "A belonged to the retired visit at {scale}");
@@ -729,7 +746,7 @@ pub(super) mod tests {
 
             drive(&mut bp, &mut writes, true, vec![], vec![]);
             drive(&mut bp, &mut writes, false, vec![], vec![]);
-            bp.settings.osk_position_dropdown.focus.redirect_direction(id);
+            focus_dock_top(&mut bp, &mut writes);
             drive(&mut bp, &mut writes, false, vec![], confirm());
             assert_eq!(writes.len(), 1, "fresh A should save exactly once at {scale}");
             assert_eq!(bp.settings.osk_prefs.position, target);
@@ -1018,7 +1035,8 @@ pub(super) mod tests {
         assert_eq!(fitted(1.0), fitted(1.5));
         open_virtual_picker(&ctx, &mut picker, live);
         assert_eq!(drive(&mut picker, 1.0, None, false), Outcome::Open);
-        assert_eq!(drive(&mut picker, 1.0, Some(Dir::Down), false), Outcome::Open);
+        // Dock Top is the last row; this non-wrapping list reaches Dock Bottom with Up.
+        assert_eq!(drive(&mut picker, 1.0, Some(Dir::Up), false), Outcome::Open);
         let id = Id::unique(("sp-dropdown-opt", title(), index(target)));
         assert_eq!(picker.focus.current, Some(id));
         assert_eq!(drive(&mut picker, 1.5, None, true), Outcome::Open);
