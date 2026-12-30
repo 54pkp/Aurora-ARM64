@@ -32,6 +32,7 @@ pub struct PackagePrice {
     initial: u64,
     discount_percent: u8,
     included_apps: Vec<(AppId, String)>,
+    membership_complete: bool,
 }
 
 impl PackagePrice {
@@ -39,6 +40,7 @@ impl PackagePrice {
     pub fn initial(&self) -> u64 { self.initial }
     pub fn discount_percent(&self) -> u8 { self.discount_percent }
     pub fn included_apps(&self) -> &[(AppId,String)] { &self.included_apps }
+    pub fn membership_complete(&self) -> bool { self.membership_complete }
 
     pub(crate) fn decode(query: &PackageQuery, value: &Value) -> Option<Self> {
         let package = query.package.to_string();
@@ -60,20 +62,25 @@ impl PackagePrice {
         }
         // Individual is a distinct aggregate; do not use it or allocate a price
         // to any app. Only show finite, named, unambiguous provider members.
+        const MAX_MEMBERS: usize = 64;
         let mut included_apps = Vec::new();
-        if apps.len() <= 12 {
-            let mut seen = std::collections::HashSet::new();
-            for app in apps {
-                let Some(id) = app.get("id").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok())
-                    .filter(|&id| id != 0) else { included_apps.clear(); break; };
-                let Some(name) = app.get("name").and_then(Value::as_str).map(crate::html::text)
-                    .filter(|name| !name.trim().is_empty() && name.chars().count() <= 180)
-                    else { included_apps.clear(); break; };
-                if !seen.insert(id) { included_apps.clear(); break; }
-                included_apps.push((id,name));
+        let mut seen = std::collections::HashSet::new();
+        let mut ambiguous = std::collections::HashSet::new();
+        for app in apps.iter().take(MAX_MEMBERS) {
+            let Some(id) = app.get("id").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok())
+                .filter(|&id| id != 0) else { continue; };
+            if !seen.insert(id) {
+                ambiguous.insert(id);
+                continue;
             }
+            let Some(name) = app.get("name").and_then(Value::as_str).map(crate::html::text)
+                .filter(|name| !name.trim().is_empty() && name.chars().count() <= 180)
+                else { continue; };
+            included_apps.push((id, name));
         }
-        Some(Self { query: query.clone(), initial, discount_percent, included_apps })
+        included_apps.retain(|(id, _)| !ambiguous.contains(id));
+        let membership_complete = apps.len() == included_apps.len();
+        Some(Self { query: query.clone(), initial, discount_percent, included_apps, membership_complete })
     }
 }
 
@@ -107,12 +114,39 @@ mod tests {
         assert!(!valid_terms(u64::MAX,0,100));
     }
     #[test]
+    fn w53_package_membership_keeps_verified_rows_and_is_bounded() {
+        let mut value = fixture();
+        let rows: Vec<_> = (42..55).map(|id| json!({"id":id,"name":format!("Member {id}")})).collect();
+        value["99"]["data"]["apps"] = json!(rows);
+        let decode = |v: &Value| PackagePrice::decode(&query(), v).unwrap();
+        let complete = decode(&value);
+        assert!(complete.membership_complete());
+        assert_eq!(complete.included_apps().len(), 13);
+        value["99"]["data"]["apps"][1]["name"] = json!("");
+        let partial = decode(&value);
+        assert!(!partial.membership_complete());
+        assert_eq!(partial.included_apps().len(), 12);
+        assert!(partial.included_apps().iter().any(|(id, _)| *id == 54));
+        value["99"]["data"]["apps"][2]["id"] = json!(42);
+        let ambiguous = decode(&value);
+        assert!(!ambiguous.included_apps().iter().any(|(id, _)| *id == 42));
+        value["99"]["data"]["apps"] = json!([{"id":42}]);
+        let unavailable = decode(&value);
+        assert!(!unavailable.membership_complete() && unavailable.included_apps().is_empty());
+        value["99"]["data"]["apps"] = json!((42..120)
+            .map(|id| json!({"id":id,"name":format!("Member {id}")})).collect::<Vec<_>>());
+        let capped = decode(&value);
+        assert_eq!(capped.included_apps().len(), 64);
+        assert!(!capped.membership_complete());
+    }
+
+    #[test]
     fn m25b_package_evidence_binds_exact_envelope_app_currency_and_final() {
         let q = query(); let v = fixture();
         let p = PackagePrice::decode(&q,&v).unwrap();
         assert_eq!((p.initial,p.discount_percent),(2000,50));
         assert_eq!(p.included_apps,[(42,"Game".to_owned()),(43,"Extra".to_owned())]);
-        assert!(p.matches(&q));
+        assert!(p.matches(&q) && p.membership_complete());
         for (field, bad) in [("currency",json!("EUR")),("final",json!(999)),
             ("initial",json!(null)),("discount_percent",json!(101))] {
             let mut bad_v = v.clone(); bad_v["99"]["data"]["price"][field] = bad;

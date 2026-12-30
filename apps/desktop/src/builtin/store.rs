@@ -112,14 +112,22 @@ type Shared<T> = Arc<Mutex<Load<T>>>;
 // No raw response bytes are saved, and a view change cannot attach old results.
 type PackageQuery = store::edition_options::PackageQuery;
 type PackagePrice = store::edition_options::PackagePrice;
-type PackageResult = (PackageQuery, std::time::Instant, Option<PackagePrice>);
+type PackageResult = (PackageQuery, std::time::Instant, PackageObservation);
+#[derive(Clone)]
+pub(crate) enum PackageObservation {
+    Loading,
+    Busy,
+    Retry { since: std::time::Instant },
+    Unavailable,
+    Ready(PackagePrice),
+}
 const PACKAGE_PRICE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 const PACKAGE_PRICE_GAP: std::time::Duration = std::time::Duration::from_secs(2);
 const PACKAGE_PRICE_LIMIT: usize = 8;
 
 #[derive(Default)]
 struct PackagePriceReads {
-    scope: Option<(AppId, u64, u64)>, // app, login, visit
+    scope: Option<(model::SteamId, u64, AppId, u64, u64)>, // owner, launch, app, login, visit
     active: Option<(PackageQuery, Shared<Option<PackagePrice>>, tokio::task::AbortHandle, std::time::Instant)>,
     cache: Vec<PackageResult>,
     last_started: Option<std::time::Instant>,
@@ -135,33 +143,72 @@ impl PackagePriceReads {
         self.cache.retain(|(_, at, _)| now.duration_since(*at) < PACKAGE_PRICE_TTL);
         let result = self.active.as_ref().and_then(|(_, slot, _, started)| {
             if now.duration_since(*started) >= std::time::Duration::from_secs(4) {
-                return Some(None); // stale epoch or stalled transport: terminal miss
+                return Some(PackageObservation::Retry { since: now });
             }
             let value = slot.try_lock().ok()?;
-            package_price_outcome(&*value)
+            package_price_outcome(&value, now)
         });
         if let Some(result) = result {
             let (key, _, worker, started) = self.active.take().expect("finished package read");
             worker.abort();
             // Age from request start, never from a UI poll after a long sleep.
             if now.duration_since(started) < PACKAGE_PRICE_TTL {
-                self.cache.retain(|(old, _, _)| old != &key);
-                if self.cache.len() == PACKAGE_PRICE_LIMIT { self.cache.remove(0); }
-                self.cache.push((key,started,result));
+                self.remember(key, started, result);
             }
         }
     }
+    fn remember(&mut self, key: PackageQuery, at: std::time::Instant, result: PackageObservation) {
+        self.cache.retain(|(old, _, _)| old != &key);
+        if self.cache.len() == PACKAGE_PRICE_LIMIT { self.cache.remove(0); }
+        self.cache.push((key, at, result));
+    }
+
+    fn cached_blocking(&self, query: &PackageQuery, now: std::time::Instant) -> bool {
+        self.cache.iter().any(|(key, at, result)|
+            key == query && now.duration_since(*at) < PACKAGE_PRICE_TTL && match result {
+                PackageObservation::Ready(_) | PackageObservation::Unavailable => true,
+                PackageObservation::Retry { since } => now.duration_since(*since) < PACKAGE_PRICE_GAP,
+                PackageObservation::Busy | PackageObservation::Loading => false,
+            })
+    }
+
     fn can_start(&self, query: &PackageQuery, now: std::time::Instant) -> bool {
-        package_read_start_allowed(self.active.is_some(), self.cache.iter().any(|(key, at, _)|
-            key == query && now.duration_since(*at) < PACKAGE_PRICE_TTL), self.last_started, now)
+        package_read_start_allowed(self.active.is_some(), self.cached_blocking(query, now), self.last_started, now)
+    }
+
+    fn observe_denial(&mut self, key: PackageQuery, now: std::time::Instant) -> bool {
+        if self.active.as_ref().is_some_and(|(active, _, _, _)| active == &key)
+            || self.cached_blocking(&key, now)
+        {
+            return false;
+        }
+        self.remember(key, now, PackageObservation::Busy);
+        true
+    }
+
+    fn observations(&self, now: std::time::Instant) -> HashMap<u32, PackageObservation> {
+        let mut observed = HashMap::new();
+        for (key, at, result) in &self.cache {
+            if now.duration_since(*at) >= PACKAGE_PRICE_TTL { continue; }
+            if matches!(result, PackageObservation::Ready(value) if !value.matches(key)) { continue; }
+            observed.insert(key.package_id(), result.clone());
+        }
+        if let Some((key, _, _, _)) = &self.active {
+            observed.insert(key.package_id(), PackageObservation::Loading);
+        }
+        observed
     }
 }
 
-fn package_price_outcome<T: Clone>(value: &Load<Option<T>>) -> Option<Option<T>> {
+fn package_price_outcome(
+    value: &Load<Option<PackagePrice>>,
+    now: std::time::Instant,
+) -> Option<PackageObservation> {
     match value {
         Load::Loading => None,
-        Load::Ready(result) => Some(result.clone()),
-        Load::Failed(_) => Some(None),
+        Load::Ready(Some(result)) => Some(PackageObservation::Ready(result.clone())),
+        Load::Ready(None) => Some(PackageObservation::Unavailable),
+        Load::Failed(_) => Some(PackageObservation::Retry { since: now }),
     }
 }
 fn package_read_start_allowed(active: bool, cached: bool, last: Option<std::time::Instant>,
@@ -173,10 +220,12 @@ fn package_read_start_allowed(active: bool, cached: bool, last: Option<std::time
 #[test]
 fn m25b_failed_package_read_keeps_base_quote_and_suppresses_retry_burst() {
     use std::time::{Duration,Instant};
-    assert_eq!(package_price_outcome(&Load::Loading::<Option<u32>>), None);
-    assert_eq!(package_price_outcome(&Load::Failed::<Option<u32>>("synthetic timeout".into())), Some(None));
-    assert_eq!(package_price_outcome(&Load::Ready(Some(17u32))), Some(Some(17)));
     let start=Instant::now();
+    assert!(package_price_outcome(&Load::Loading, start).is_none());
+    assert!(matches!(package_price_outcome(&Load::Failed("synthetic timeout".into()), start),
+        Some(PackageObservation::Retry { since }) if since == start));
+    assert!(matches!(package_price_outcome(&Load::Ready(None), start),
+        Some(PackageObservation::Unavailable)));
     assert!(!package_read_start_allowed(true,false,None,start));
     assert!(!package_read_start_allowed(false,true,None,start));
     assert!(!package_read_start_allowed(false,false,Some(start),start+Duration::from_millis(1999)));
@@ -2024,7 +2073,7 @@ impl Store {
     /// accepted details slot; the UI supplies an inspection only for a fresh
     /// visible row activation. Polling/painting alone never creates a request.
     pub(crate) fn package_price_observations(&mut self, ctx: &Ctx, details: &Details,
-        login: u64, visit: u64, inspect: Option<u32>) -> HashMap<u32, PackagePrice> {
+        login: u64, visit: u64, inspect: Option<u32>) -> HashMap<u32, PackageObservation> {
         let state = ctx.state;
         let id = details.app_id;
         if id == 0 || login == 0 || state.steam_id == 0
@@ -2041,7 +2090,7 @@ impl Store {
         };
         let (market, language) = self.locale.clone();
         let query = |package| details.edition_options.package_query(id,&market,currency,&language,package);
-        let scope = (id,login,visit);
+        let scope = (state.steam_id, state.launch_epoch, id, login, visit);
         if self.package_price_reads.scope != Some(scope) {
             self.package_price_reads.retire();
             self.package_price_reads.scope = Some(scope);
@@ -2054,40 +2103,42 @@ impl Store {
             if let Some((_,_,worker,_)) = self.package_price_reads.active.take() { worker.abort(); }
         }
         self.package_price_reads.cache.retain(|(key,_,_)| query(key.package_id()).as_ref() == Some(key));
-        if let Some(key) = inspect.and_then(query)
-            && self.package_price_reads.can_start(&key,now) {
-            let api = self.api.clone();
-            let request = key.clone();
-            // Same native runtime and fetch epoch, independent of cart-title
-            // revision: this read has no commerce effects.
-            let slot = Arc::new(Mutex::new(Load::Loading));
-            let out = Arc::downgrade(&slot);
-            let epoch_ref = self.fetch_epoch.clone();
-            let epoch = epoch_ref.load(Ordering::Acquire);
-            let repaint = self.egui.clone();
-            let worker = self.rt.spawn(async move {
-                let result = api.package_price(&request).await;
-                if epoch_ref.load(Ordering::Acquire) != epoch { return; }
-                let Some(out) = out.upgrade() else { return; };
-                *out.lock().unwrap() = match result {
-                    Ok(value) => Load::Ready(value), Err(e) => Load::Failed(e.to_string()),
-                };
-                repaint.request_repaint();
-            });
-            self.package_price_reads.last_started = Some(now);
-            self.package_price_reads.active = Some((key,slot,worker.abort_handle(),now));
+        if let Some(key) = inspect.and_then(query) {
+            if self.package_price_reads.can_start(&key, now) {
+                let api = self.api.clone();
+                let request = key.clone();
+                // Same native runtime and fetch epoch, independent of cart-title
+                // revision: this read has no commerce effects.
+                let slot = Arc::new(Mutex::new(Load::Loading));
+                let out = Arc::downgrade(&slot);
+                let epoch_ref = self.fetch_epoch.clone();
+                let epoch = epoch_ref.load(Ordering::Acquire);
+                let repaint = self.egui.clone();
+                let worker = self.rt.spawn(async move {
+                    let result = api.package_price(&request).await;
+                    if epoch_ref.load(Ordering::Acquire) != epoch { return; }
+                    let Some(out) = out.upgrade() else { return; };
+                    *out.lock().unwrap() = match result {
+                        Ok(value) => Load::Ready(value), Err(e) => Load::Failed(e.to_string()),
+                    };
+                    repaint.request_repaint();
+                });
+                self.package_price_reads.last_started = Some(now);
+                self.package_price_reads.active = Some((key,slot,worker.abort_handle(),now));
+                self.egui.request_repaint();
+            } else if self.package_price_reads.observe_denial(key, now) {
+                self.egui.request_repaint();
+            }
         }
         if let Some((_,_,_,started)) = &self.package_price_reads.active {
             self.egui.request_repaint_after(std::time::Duration::from_secs(4).saturating_sub(now.duration_since(*started)));
         }
-        let mut observed = HashMap::new();
-        for (key, at, result) in &self.package_price_reads.cache {
-            if let Some(result) = result.as_ref().filter(|value| value.matches(key)) {
-                self.egui.request_repaint_after(PACKAGE_PRICE_TTL.saturating_sub(now.duration_since(*at)));
-                observed.insert(key.package_id(), result.clone());
-            }
+        // Busy/retry is a previous attempt's receipt: it does not poll for
+        // input or start a read without a fresh activation.
+        for (_, at, _) in &self.package_price_reads.cache {
+            self.egui.request_repaint_after(PACKAGE_PRICE_TTL.saturating_sub(now.duration_since(*at)));
         }
-        observed
+        self.package_price_reads.observations(now)
     }
 
     pub(crate) fn details_for(&mut self, ctx: &Ctx, id: AppId) -> Option<Arc<Details>> {
@@ -4640,6 +4691,98 @@ fn w52_native_article_real_click_review_requires_later_frame_and_reflow_retires_
     assert_eq!(frame(Some(reflowed), vec![]), (false, false, None));
 }
 
+/// Reserve the same slot before loading, never resize article flow to the
+/// decoded dimensions, and don't animate permanent loader failures.
+pub(super) fn article_image(ui: &mut Ui, t: &Theme, url: &str, width: f32, aspect: f32) {
+    let width = width.max(1.0);
+    let (slot, _) = ui.allocate_exact_size(vec2(width, width * aspect), Sense::hover());
+    if !ui.is_rect_visible(slot) {
+        return;
+    }
+    let state = store::html::valid_http_url(url).map_or(w::ImageState::Missing, |url|
+        w::paint_contain_state(ui, slot, &url, Align2::CENTER_CENTER));
+    match state {
+        w::ImageState::Ready => {}
+        w::ImageState::Loading => w::skeleton(ui, t, slot, t.corner_small()),
+        w::ImageState::Missing => w::placeholder(ui, t, slot, t!("Image unavailable"), t.corner_small()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_desktop_article_images_keep_height_and_stop_repainting_after_http_4xx() {
+    use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+    use std::sync::atomic::{AtomicU8, AtomicUsize};
+    use std::time::Duration;
+
+    const URL: &str = "https://fixture.invalid/article-image.jpg";
+    struct Loader { phase: AtomicU8, calls: AtomicUsize, texture: SizedTexture }
+    impl TextureLoader for Loader {
+        fn id(&self) -> &str { "w53-article-image-states" }
+        fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+            if w::parse_sized(uri).map_or(uri, |(url, ..)| url) != URL {
+                return Err(LoadError::NotSupported);
+            }
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            match self.phase.load(Ordering::Relaxed) {
+                0 => Ok(TexturePoll::Pending { size: None }),
+                1 => Ok(TexturePoll::Ready { texture: self.texture.clone() }),
+                2 => Err(LoadError::Loading("HTTP 404 fixture".into())),
+                _ => Err(LoadError::Loading("HTTP 410 fixture".into())),
+            }
+        }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    for zoom in [1.0,1.5] {
+        let ctx = egui::Context::default();
+        ctx.set_zoom_factor(zoom);
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let image = ctx.load_texture("synthetic article pixel",
+            egui::ColorImage::filled([2,2], Color32::RED), egui::TextureOptions::LINEAR);
+        let loader = Arc::new(Loader { phase: AtomicU8::new(0), calls: AtomicUsize::new(0),
+            texture: SizedTexture::new(image.id(), vec2(640.0,480.0)) });
+        ctx.add_texture_loader(loader.clone());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let theme = Theme::daylight();
+        let screen = Rect::from_min_size(pos2(0.0,0.0),vec2(1050.0,1200.0));
+        let mut heights = None;
+        for phase in [0,0,1,2,2,3,3] {
+            loader.phase.store(phase, Ordering::Relaxed);
+            loader.calls.store(0, Ordering::Relaxed);
+            let mut measured = (0.0,0.0);
+            let mut out=ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(screen);
+                let start=ui.cursor().min.y;
+                article_image(ui, &theme, URL, 420.0, 0.3);
+                let middle=ui.cursor().min.y;
+                blocks(ui, &theme, &[Block::Image(URL.into())], 420.0);
+                measured=(middle-start,ui.cursor().min.y-middle);
+            });
+            assert_eq!(*heights.get_or_insert(measured), measured);
+            assert_eq!(loader.calls.load(Ordering::Relaxed), 2);
+            textures.with_frame(&mut out, |frame, output| {
+                let unavailable = output.shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.job.text == t!("Image unavailable"))).count();
+                assert_eq!(unavailable, if phase >= 2 { 2 } else { 0 });
+                let painted = output.shapes.iter().any(|shape| match &shape.shape {
+                    egui::Shape::Mesh(mesh) => mesh.texture_id == image.id(),
+                    egui::Shape::Rect(rect) => rect.brush.as_ref().is_some_and(|b| b.fill_texture_id == image.id()),
+                    _ => false,
+                });
+                assert_eq!(painted, phase == 1);
+                if painted { assert!(frame.image(image.id()).is_some()); }
+                if phase >= 2 {
+                    assert_ne!(output.viewport_output[&egui::ViewportId::ROOT].repaint_delay, Duration::from_millis(33),
+                        "missing art must not schedule the loading skeleton");
+                }
+            });
+        }
+    }
+}
+
 /// Lay out store HTML / Steam BBCode blocks.
 pub fn blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], width: f32) {
     let job = |runs: &[(String, bool)], color: Color32| {
@@ -4672,9 +4815,7 @@ pub fn blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], width: f32) {
             Block::Linked { kind, runs } => linked_article_desktop(ui, t, *kind, runs, width, ordinal),
             Block::Image(url) => {
                 ui.add_space(6.0);
-                let max_w = width.min(860.0);
-                let sized = crate::sized_images::inline_url(url, max_w, 1200.0, ui.ctx().pixels_per_point());
-                ui.add(egui::Image::new(sized).max_width(max_w).corner_radius(t.corner_small()));
+                article_image(ui, t, url, width.min(860.0), 9.0 / 16.0);
                 ui.add_space(6.0);
             }
             Block::Video(id) => {

@@ -1050,11 +1050,7 @@ impl Library {
                 egui::ScrollArea::vertical().id_salt(("reader", self.news_language, app, e.gid.as_str())).auto_shrink([false, false]).show(&mut c, |ui| {
                     let wdt = ui.available_width() - 20.0;
                     if let Some(h) = &e.header {
-                        let hgt = wdt * 0.3;
-                        let (r, _) = ui.allocate_exact_size(vec2(wdt, hgt), Sense::hover());
-                        if !w::paint_contain(ui, r, h, Align2::CENTER_CENTER) {
-                            w::skeleton(ui, t, r, t.corner_small());
-                        }
+                        crate::builtin::store::article_image(ui, t, h, wdt, 0.3);
                         ui.add_space(10.0);
                     }
                     crate::builtin::store::blocks(ui, t, &e.body, wdt);

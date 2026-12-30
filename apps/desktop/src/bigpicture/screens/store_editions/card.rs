@@ -124,6 +124,37 @@ pub(super) fn layout(
     })
 }
 
+/// Draw a bounded page attached to the edition card. The existing edition
+/// header is the only activation target; the content is not a commerce UI.
+pub(super) fn paint_membership(
+    p: &Painter, at: Pos2, width: f32, s: f32, text_factor: f32, title: String,
+    lines: impl Iterator<Item = String>,
+) -> f32 {
+    let pad = (14.0 * s).min(width * 0.08);
+    let inner = (width - 2.0 * pad).max(1.0);
+    let title = text(p, &title, w::font_semibold(16.0 * s * text_factor), inner, usize::MAX);
+    let rows: Vec<_> = lines
+        .map(|line| text(p, &line, w::font(15.0 * s * text_factor), inner, usize::MAX))
+        .collect();
+    let gap = 4.0 * s;
+    let height = pad * 2.0 + title.size().y + rows.iter().map(|row| gap + row.size().y).sum::<f32>();
+    let rect = Rect::from_min_size(at, vec2(width, height));
+    let p = p.with_clip_rect(p.clip_rect().intersect(rect));
+    let pal = STEAM_STORE_PALETTE;
+    p.rect_filled(rect, bp_paint::radius(4.0 * s), pal.surface_raised);
+    let mut y = at.y + pad;
+    let h = title.size().y;
+    p.galley(pos2(at.x + pad, y) - title.rect.min.to_vec2(), title, pal.text_primary);
+    y += h;
+    for row in rows {
+        y += gap;
+        let h = row.size().y;
+        p.galley(pos2(at.x + pad, y) - row.rect.min.to_vec2(), row, pal.text_secondary);
+        y += h;
+    }
+    height
+}
+
 pub(super) fn paint(p: &Painter, row: &Layout, focused: bool, known: bool, scale: f32) {
     let pal = STEAM_STORE_PALETTE;
     let p = p.with_clip_rect(p.clip_rect().intersect(row.rect));
