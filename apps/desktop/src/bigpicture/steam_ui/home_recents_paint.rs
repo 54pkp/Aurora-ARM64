@@ -649,9 +649,74 @@ fn paint_home_library_tail(p: &Painter, shown: Rect, focused: bool, s: f32, labe
     }
 }
 
+// A previously presented game anchors only scroll geometry, never permission to open.
+// Coordinates are relative to the clipped rail rather than to a particular cover texture.
+#[derive(Clone, Copy)]
+struct RecentRailAnchor {
+    owner: Option<(SteamId, u64)>,
+    app: AppId,
+    head: AppId,
+    rank: usize,
+    left: f32,
+    width: f32,
+    view: f32,
+}
+
+impl RecentRailAnchor {
+    fn fully_visible(self) -> bool {
+        self.view.is_finite() && self.width.is_finite() && self.width > 0.0
+            && self.left.is_finite() && self.left >= -0.005
+            && self.left + self.width <= self.view + 0.005
+    }
+
+    fn restore(self, next: Self, pos: f32, max: f32) -> Option<f32> {
+        if self.app == 0 || self.app != next.app || self.owner != next.owner || !self.fully_visible()
+            || !next.left.is_finite() || !next.width.is_finite() || next.width <= 0.0
+            || !next.view.is_finite() || next.view <= 0.0 || !pos.is_finite() || !max.is_finite()
+        {
+            return None;
+        }
+        // A cover upgrade and a reorder between already-visible portraits do not move the view.
+        // A changed leading card or scale does: keep the same fractional leading margin of
+        // the focused game. Also rescue a card that moved outside the view at unchanged count.
+        if self.head == next.head && (self.width - next.width).abs() <= 0.005 && (self.view - next.view).abs() <= 0.005
+            && (self.rank == next.rank || next.fully_visible())
+        {
+            return None;
+        }
+        let room = self.view - self.width;
+        let fraction = if room > 0.005 { (self.left / room).clamp(0.0, 1.0) } else { 0.0 };
+        let wanted = fraction * (next.view - next.width).max(0.0);
+        let target = (pos + next.left - wanted).clamp(0.0, max.max(0.0));
+        ((target - pos).abs() > 0.005).then_some(target)
+    }
+}
+
 #[cfg(test)]
 mod home_recents_paint_tests {
     use super::*;
+
+    #[test]
+    fn w52_recent_viewport_preserves_position_only_for_the_same_selected_game() {
+        let old = RecentRailAnchor {
+            owner: Some((7, 3)), app: 42, head: 42, rank: 0, left: 0.0, width: 460.0, view: 800.0,
+        };
+        let portrait = RecentRailAnchor { head: 99, rank: 1, left: 472.0, width: 146.0, ..old };
+        assert_eq!(old.restore(portrait, 0.0, 1300.0), Some(472.0));
+        let center = RecentRailAnchor { rank: 2, left: 300.0, width: 200.0, ..portrait };
+        let enlarged = RecentRailAnchor { left: 700.0, width: 300.0, view: 900.0, ..center };
+        assert_eq!(center.restore(enlarged, 100.0, 1350.0), Some(500.0));
+        let gone_right = RecentRailAnchor { rank: 9, left: 950.0, ..center };
+        assert_eq!(center.restore(gone_right, 100.0, 1350.0), Some(750.0));
+        assert_eq!(center.restore(gone_right, 100.0, 640.0), Some(640.0));
+        assert_eq!(center.restore(RecentRailAnchor { rank: 3, left: 502.0, ..center }, 100.0, 1350.0),
+            None, "already-visible portraits with the same head need no viewport jump");
+        assert_eq!(center.restore(center, 100.0, 1350.0), None, "art or status refresh is not geometry");
+        assert_eq!(center.restore(RecentRailAnchor { app: 99, ..gone_right }, 100.0, 1350.0), None);
+        assert_eq!(center.restore(RecentRailAnchor { owner: Some((7, 4)), ..gone_right }, 100.0, 1350.0), None);
+        assert_eq!(RecentRailAnchor { left: -40.0, ..center }.restore(gone_right, 100.0, 1350.0),
+            None, "do not undo a deliberately clipped manual position");
+    }
 
     #[test]
     fn home_missing_cover_fallback_keeps_its_layout_across_a_scroll_edge() {
