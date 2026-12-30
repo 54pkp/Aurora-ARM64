@@ -1551,11 +1551,13 @@ impl State {
                     self.cloud.clear();
                     self.cloud_syncing.clear();
                     self.cloud_pending.clear();
+                    // These are the previous owner's UI projections, not the
+                    // transfer workers. A shared AppID is not a session key.
+                    self.downloads.clear();
+                    self.download_queue.clear();
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     {
                         self.held = Default::default();
-                        self.downloads.clear();
-                        self.download_queue.clear();
                     }
                 }
                 self.phase = Phase::LoggedIn;

@@ -2340,6 +2340,7 @@ mod w40_library_filter_tests {
     #[test]
     fn w52_context_copy_keeps_labels_in_wrapped_filter_rows() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut observations = Vec::new();
         let mut wrapped = false;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -2381,7 +2382,7 @@ mod w40_library_filter_tests {
             }
         });
         // The offline harness has no renderer consuming the generated font atlas.
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(observations.len(), i18n::Lang::ALL.len() * 4 * 3 * 6);
         assert!(wrapped, "at least one narrow localized row should wrap");
         for (lang, scale, width, label, fits) in observations {
@@ -2439,6 +2440,7 @@ mod w40_library_filter_tests {
     #[test]
     fn w49_filter_hint_requires_current_paint_scope_and_real_device() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let m=model(LibraryTab::AllGames,"");
         let mut other=model(LibraryTab::AllGames,"");
         other.filter_scope=Some(FilterScope{owner:42,visit:11,epoch:19});
@@ -2455,16 +2457,17 @@ mod w40_library_filter_tests {
             assert!(ui.data(|d| d.get_temp::<FilterHint>(key)).is_none());
             publish_filter_hint(ui,&m,false,GlyphFamily::Xbox);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
             assert_eq!(live_filter_hint(ui,&m),None);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w50_filter_intro_wraps_real_inline_keys_without_scrollbar_overlap() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
         let base="Choose which games to show in your library and collections. These filters affect all library views and collections.";
         let long="A long description with additional words describing the library and collections. The changes remain staged until Apply.";
@@ -2507,13 +2510,14 @@ mod w40_library_filter_tests {
                 assert!(!intro.galley.job.text.contains(FILTER_HINT_OBJECT));
                 let _=paint_filter_intro(ui.painter(),pos2(900.0,200.0),intro,s,MUTED);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w52_filter_intro_guides_five_locales_with_real_keycaps_and_measured_title() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
         let mut measured = Vec::new();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -2557,7 +2561,7 @@ mod w40_library_filter_tests {
                 }
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(measured.len(), 5 * 3 * 3);
         for (bold, guide, key_matches, title, intro, available, left) in measured {
             assert!(bold && guide && key_matches);
@@ -2570,6 +2574,7 @@ mod w40_library_filter_tests {
     fn w50_filter_f3_current_front_edge_only_discards_without_applying() {
         use egui::{Event,Key,Modifiers};
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,720.0));
         let m=model(LibraryTab::AllGames,"");
         let mut drawer=LibraryFilterDrawerState::new(1.0);
@@ -2577,7 +2582,7 @@ mod w40_library_filter_tests {
         let key=|pressed,repeat,modifiers| Event::Key {
             key:Key::F3,physical_key:Some(Key::F3),pressed,repeat,modifiers
         };
-        let draw=|drawer:&mut LibraryFilterDrawerState, front:bool, events:Vec<Event>| {
+        let mut draw=|drawer:&mut LibraryFilterDrawerState, front:bool, events:Vec<Event>| {
             let mut result=(None,false);
             let mut output=ctx.run_ui(egui::RawInput {
                 screen_rect:Some(screen),focused:true,events,..Default::default()
@@ -2592,7 +2597,7 @@ mod w40_library_filter_tests {
                 let step=draw_centered_live(drawer,ui,screen,1.0,&m);
                 if step.1 { result=step; }
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             result
         };
         assert_eq!(draw(&mut drawer,true,vec![key(true,false,Modifiers::NONE)]),(None,false),
@@ -2636,6 +2641,7 @@ mod w40_library_filter_tests {
 
         for scale in [1.0, 1.25, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
             let m = model(LibraryTab::AllGames, "");
             let mut drawer = LibraryFilterDrawerState::new(1.0);
@@ -2657,7 +2663,7 @@ mod w40_library_filter_tests {
                         if step.1 { result = step; }
                     },
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 result
             };
 
@@ -2725,6 +2731,7 @@ mod w40_library_filter_tests {
     fn w52_filter_pad_outer_groups_inner_children_and_back_keep_one_draft() {
         for scale in [1.0, 1.25, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let textures = std::cell::RefCell::new(crate::test_textures::FrameTextures::default());
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
             let mut m = model(LibraryTab::Installed, "");
             m.available_tags = (0..24).map(|i| format!("Synthetic {i:02} {}", "long genre ".repeat(8))).collect();
@@ -2742,10 +2749,11 @@ mod w40_library_filter_tests {
                     ui.data_mut(|d| d.insert_temp(Id::unique("bp-library-dialog-pass"),(pass,false)));
                     step=draw_centered_live(drawer,ui,screen,scale,&m);
                 });
-                out.textures_delta.clear();
-                assert_eq!(step,(None,false),"navigation and checkbox staging must not emit a host write");
-                out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
-                    if rect.fill==FOCUS && rect.rect.height()>100.0*scale))
+                textures.borrow_mut().with_frame(&mut out, |_, out| {
+                    assert_eq!(step,(None,false),"navigation and checkbox staging must not emit a host write");
+                    out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
+                        if rect.fill==FOCUS && rect.rect.height()>100.0*scale))
+                })
             };
             let go=|drawer:&mut LibraryFilterDrawerState, press:Press| {
                 assert!(!drawer.handle_press(press,clock.get()));
@@ -2861,6 +2869,7 @@ mod w40_library_filter_tests {
     #[test]
     fn w52_filter_150_percent_continuous_down_reveals_status_and_long_final_tag() {
         let ctx = egui::Context::default();
+        let textures = std::cell::RefCell::new(crate::test_textures::FrameTextures::default());
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 620.0));
         let drawer_screen = Rect::from_min_max(screen.min, pos2(screen.right(), 540.0));
         let mut m = model(LibraryTab::AllGames, "");
@@ -2884,7 +2893,7 @@ mod w40_library_filter_tests {
                 }
                 staged_only &= draw_centered_live(drawer, ui, drawer_screen, 1.5, &m) == (None, false);
             });
-            out.textures_delta.clear();
+            textures.borrow_mut().finish(&mut out);
             assert!(staged_only, "the navigation fixture must not emit a host write");
             drawn.expect("a first pass must be drawn")
         };
@@ -2940,6 +2949,7 @@ mod w40_library_filter_tests {
     #[test]
     fn w52_filter_touch_tail_stays_put_and_does_not_admit_release_or_footer() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 620.0));
         let drawer_screen = Rect::from_min_max(screen.min, pos2(screen.right(), 540.0));
         let mut m = model(LibraryTab::AllGames, "");
@@ -2948,12 +2958,12 @@ mod w40_library_filter_tests {
         drawer.bind_scope(m.filter_scope.unwrap());
         drawer.w08_controls = true;
         let now = std::cell::Cell::new(1.0);
-        let frame = |drawer: &mut LibraryFilterDrawerState, events: Vec<egui::Event>| {
+        let mut frame = |drawer: &mut LibraryFilterDrawerState, events: Vec<egui::Event>| {
             now.set(now.get() + 0.1);
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), focused: true, time: Some(now.get()), events, ..Default::default()
             }, |ui| assert_eq!(draw_centered_live(drawer, ui, drawer_screen, 1.5, &m), (None, false)));
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         };
         frame(&mut drawer, vec![]);
         frame(&mut drawer, vec![]);
@@ -2993,19 +3003,20 @@ mod w40_library_filter_tests {
     #[test]
     fn w52_filter_direct_visible_touch_enters_only_on_accepted_release() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1400.0));
         let m=model(LibraryTab::AllGames,"");
         let mut drawer=LibraryFilterDrawerState::new(1.0);
         drawer.bind_scope(m.filter_scope.unwrap());
         let clock=std::cell::Cell::new(1.0);
-        let frame=|drawer:&mut LibraryFilterDrawerState,events:Vec<egui::Event>| {
+        let mut frame=|drawer:&mut LibraryFilterDrawerState,events:Vec<egui::Event>| {
             let now=clock.get()+0.25;
             clock.set(now);
             let mut step=(None,false);
             let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),focused:true,time:Some(now),events,..Default::default()},|ui|{
                 step=draw_centered_live(drawer,ui,screen,1.0,&m);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(step,(None,false));
         };
         frame(&mut drawer,vec![]);
@@ -3036,7 +3047,8 @@ mod w40_library_filter_tests {
     }
 
     fn draw_catalog_refresh_frame(
-        ctx: &egui::Context, drawer: &mut LibraryFilterDrawerState, m: &LibraryModel,
+        ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures, drawer: &mut LibraryFilterDrawerState, m: &LibraryModel,
         screen: Rect, scale: f32, now: &mut f64,
     ) {
         *now += 0.1;
@@ -3046,7 +3058,7 @@ mod w40_library_filter_tests {
             assert_eq!(draw_centered_live(drawer, ui, screen, scale, m), (None, false),
                 "a refresh, navigation, and a staged facet produce no host action");
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -3056,6 +3068,7 @@ mod w40_library_filter_tests {
         let now_next = "Synthetic new neighbor";
         for scale in [1.0, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(540.0, 500.0));
             let mut m = model(LibraryTab::AllGames, "");
             m.available_tags = [picked, formerly_next, now_next].map(str::to_owned).to_vec();
@@ -3064,7 +3077,7 @@ mod w40_library_filter_tests {
             drawer.bind_scope(m.filter_scope.unwrap());
             let mut now = 1.0;
             let mut frame = |drawer: &mut LibraryFilterDrawerState, m: &LibraryModel| {
-                draw_catalog_refresh_frame(&ctx, drawer, m, screen, scale, &mut now);
+                draw_catalog_refresh_frame(&ctx, &mut textures, drawer, m, screen, scale, &mut now);
             };
             frame(&mut drawer, &m);
             drawer.stage_filter(LibraryAction::ToggleCategory(2));
@@ -3140,6 +3153,7 @@ mod w40_library_filter_tests {
     #[test]
     fn w52_filter_outside_release_cannot_cross_back_layers() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1400.0));
         let mut m = model(LibraryTab::AllGames, "");
         m.sort_mode = LibrarySortMode::Size;
@@ -3147,14 +3161,14 @@ mod w40_library_filter_tests {
         let mut drawer = LibraryFilterDrawerState::new(1.0);
         drawer.bind_scope(m.filter_scope.unwrap());
         let clock = std::cell::Cell::new(1.0);
-        let draw = |drawer: &mut LibraryFilterDrawerState, events| {
+        let mut draw = |drawer: &mut LibraryFilterDrawerState, events| {
             let now = clock.get() + 0.1;
             clock.set(now);
             let mut output = (None, false);
             let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events,
                 time: Some(now), focused: true, ..Default::default() },
                 |ui| output = draw_centered_live(drawer, ui, screen, 1.0, &m));
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
             output
         };
         let outside = pos2(96.0, screen.center().y);
@@ -3205,6 +3219,7 @@ mod w40_library_filter_tests {
     fn w52_filter_shrinking_tail_rebases_before_new_extent_clamp() {
         for scale in [1.0, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(460.0, 440.0));
             let mut m = model(LibraryTab::AllGames, "");
             m.available_tags = vec![
@@ -3217,7 +3232,7 @@ mod w40_library_filter_tests {
             drawer.bind_scope(m.filter_scope.unwrap());
             let mut now = 1.0;
             let mut frame = |drawer: &mut LibraryFilterDrawerState, m: &LibraryModel| {
-                draw_catalog_refresh_frame(&ctx, drawer, m, screen, scale, &mut now);
+                draw_catalog_refresh_frame(&ctx, &mut textures, drawer, m, screen, scale, &mut now);
             };
             frame(&mut drawer, &m);
             drawer.focus.current = Some(cancel_id());
@@ -3248,18 +3263,19 @@ mod w40_library_filter_tests {
     #[test]
     fn w40_library_filter_discards_draft_on_true_route_rebuild_but_not_rename() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0., 0.), vec2(1280., 720.));
         let original = model(LibraryTab::Collections, "authoritative-key-A");
         let mut drawer = LibraryFilterDrawerState::new(1.0);
         drawer.bind_scope(original.filter_scope.unwrap());
-        let draw = |m: &LibraryModel, drawer: &mut LibraryFilterDrawerState| {
+        let mut draw = |m: &LibraryModel, drawer: &mut LibraryFilterDrawerState| {
             let mut output = (None, false);
             let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
                 output = draw_centered_live(drawer, ui, screen, 1.0, m);
             });
             // No backend in the source/route fixture; explicitly retire the
             // texture deltas after drawing the actual controls.
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
             output
         };
         assert_eq!(draw(&original, &mut drawer), (None, false));
@@ -3305,6 +3321,7 @@ mod w40_library_filter_tests {
     #[test]
     fn w40_library_filter_contact_and_controller_require_a_current_painted_target() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0., 0.), vec2(640., 480.));
         let clip = Rect::from_min_max(pos2(80., 80.), pos2(540., 390.));
         let row = Rect::from_min_size(pos2(100., 130.), vec2(400., 60.));
@@ -3338,7 +3355,7 @@ mod w40_library_filter_tests {
                 if pass_zero { did = activate; }
                 focus.end(&[id], id);
             });
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
             did
         };
         assert!(!draw(1.0, row, false, vec![]));
@@ -3598,6 +3615,7 @@ mod w40_library_filter_tests {
     #[test]
     fn w47_filter_draft_actions_and_same_rect_option_reject_old_draft_or_changed_meaning() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640., 480.));
         let clip = Rect::from_min_max(pos2(80., 80.), pos2(540., 390.));
         let rect = Rect::from_min_size(pos2(100., 130.), vec2(400., 60.));
@@ -3637,7 +3655,7 @@ mod w40_library_filter_tests {
                 if first { did = ok; }
                 focus.end(&[id], id);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             did
         };
         assert!(!frame(1.0, &original, false, vec![]));
@@ -3677,6 +3695,7 @@ mod w40_library_filter_tests {
     #[test]
     fn w52_long_filter_label_uses_the_same_width_for_measure_and_paint() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut matrix = Vec::new();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             for scale in [1.0, 1.25, 1.42, 1.5] {
@@ -3700,7 +3719,7 @@ mod w40_library_filter_tests {
                 matrix.push((painted, old, h, layout));
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(matrix.len() >= 4);
         for (painted, old, h, layout) in matrix {
             assert!(painted > old, "fixture must overflow the original one-line measurement");
@@ -3753,6 +3772,7 @@ mod w40_library_filter_tests {
     #[test]
     fn w52_compat_disclosure_keeps_long_summary_inside_the_measured_button() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut checked = 0;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let title = "Use Steam Deck compatibility filters";
@@ -3772,7 +3792,7 @@ mod w40_library_filter_tests {
                 checked += 1;
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(checked >= 4);
     }
 
@@ -3858,6 +3878,7 @@ mod w40_library_filter_tests {
         let row=lookup(&refreshed,long_id);
         assert_eq!(row.label,long.trim());
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out=ctx.run_ui(egui::RawInput::default(), |ui| {
             for scale in [1.0,1.25,1.5] {
                 let viewport=Rect::from_min_size(pos2(30.0,40.0),vec2(220.0,600.0));
@@ -3867,7 +3888,7 @@ mod w40_library_filter_tests {
                 assert!(galley.size().y<h && layout.row.contains_rect(layout.label));
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -3903,6 +3924,7 @@ mod w40_library_filter_tests {
         // Drive the actual centered drawer at narrow width and 150%.
         // A stale press from the old captions cannot clear the selected English key.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(440.0, 510.0));
         let mut drawer = LibraryFilterDrawerState::new(1.0);
         drawer.bind_scope(m.filter_scope.unwrap());
@@ -3915,7 +3937,7 @@ mod w40_library_filter_tests {
                 assert_eq!(draw_centered_live_for_language(drawer, ui, screen, 1.5, &m, lang),
                     (None, false));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         };
         frame(&mut drawer, English);
         drawer.stage_filter(LibraryAction::SetFacetLanguage(Some("english".into())));
@@ -4031,11 +4053,12 @@ mod w40_library_filter_tests {
         // group with old saved "korean", switch UI language, add a new item,
         // verify focus identity survives, then toggle to clear and re-select canonical.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(440.0, 510.0));
         let mut drawer = LibraryFilterDrawerState::new(1.0);
         drawer.bind_scope(m.filter_scope.unwrap());
         let mut now = 1.0;
-        let frame = |drawer: &mut LibraryFilterDrawerState, m: &LibraryModel, lang, now: &mut f64| {
+        let mut frame = |drawer: &mut LibraryFilterDrawerState, m: &LibraryModel, lang, now: &mut f64| {
             *now += 0.1;
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(*now), focused: true, ..Default::default()
@@ -4043,7 +4066,7 @@ mod w40_library_filter_tests {
                 assert_eq!(draw_centered_live_for_language(drawer, ui, screen, 1.5, m, lang),
                     (None, false));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         };
         frame(&mut drawer, &m, SimplifiedChinese, &mut now);
         drawer.focus.current = Some(Group::Language.id());
@@ -4309,6 +4332,7 @@ mod w34_steamos_status_tests {
                 (520.0, 1.0), (520.0, 1.42), (520.0, 2.0),
             ] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let viewport = Rect::from_min_size(pos2(40.0, 40.0), vec2(width, 700.0));
                 for (mode, count) in SteamOsFilter::MODES.into_iter().zip([1, 2, 3]) {
                     assert_eq!(included_statuses(mode), count);
@@ -4328,46 +4352,46 @@ mod w34_steamos_status_tests {
                         radio = body.ctx().read_response(id);
                         focus.end(&[id], id);
                     });
-                    // No synthetic renderer owns the font atlas update. Clear before any
-                    // assertion, including the cropped-row path, not only on success.
-                    out.textures_delta.clear();
-                    assert!((ctx.pixels_per_point() - density).abs() < 0.001);
-                    assert!(!activated);
-                    assert!(row.height() > 60.0 * scale, "the long chosen label/description must wrap");
-                    let columns = SteamosRowColumns::new(width, scale);
-                    let slots = columns.icons(row, viewport);
-                    assert!(columns.text_width() > 0.0);
-                    assert!(row.left() + columns.text_right < slots[0].left());
-                    assert!(slots[0].right() < slots[1].left() && slots[1].right() < slots[2].left());
-                    assert!(slots.iter().all(|slot| row.contains_rect(*slot)));
+                    // Check retained paint with this frame uploaded, before frees.
+                    textures.with_frame(&mut out, |_, out| {
+                        assert!((ctx.pixels_per_point() - density).abs() < 0.001);
+                        assert!(!activated);
+                        assert!(row.height() > 60.0 * scale, "the long chosen label/description must wrap");
+                        let columns = SteamosRowColumns::new(width, scale);
+                        let slots = columns.icons(row, viewport);
+                        assert!(columns.text_width() > 0.0);
+                        assert!(row.left() + columns.text_right < slots[0].left());
+                        assert!(slots[0].right() < slots[1].left() && slots[1].right() < slots[2].left());
+                        assert!(slots.iter().all(|slot| row.contains_rect(*slot)));
 
-                    // Focus/navigation and scrolling own the whole measured row.
-                    // Pointer interaction and painting share the viewport clip.
-                    assert!(matches!(focus.focused(), Some((bounds, Place::Page)) if bounds == row));
-                    let visible = row.intersect(viewport);
-                    assert!(visible.is_positive());
-                    let radio = radio.expect("one visible whole-row radio");
-                    assert_eq!(radio.rect, visible);
-                    assert_eq!(radio.interact_rect, visible);
-                    saw_full_row |= visible == row;
-                    saw_overflow |= visible.bottom() < row.bottom();
+                        // Focus/navigation and scrolling own the whole measured row.
+                        // Pointer interaction and painting share the viewport clip.
+                        assert!(matches!(focus.focused(), Some((bounds, Place::Page)) if bounds == row));
+                        let visible = row.intersect(viewport);
+                        assert!(visible.is_positive());
+                        let radio = radio.expect("one visible whole-row radio");
+                        assert_eq!(radio.rect, visible);
+                        assert_eq!(radio.interact_rect, visible);
+                        saw_full_row |= visible == row;
+                        saw_overflow |= visible.bottom() < row.bottom();
 
-                    let shapes = &out.shapes;
-                    assert!(shapes.iter().any(|shape| shape.clip_rect == slots[0].intersect(visible)
-                        && matches!(&shape.shape, egui::Shape::Circle(c)
-                        if c.center.distance(slots[0].center()) < 0.01 && c.fill == COMPAT_STATUS_BLUE)));
-                    for (index, slot) in slots.into_iter().enumerate().skip(1) {
-                        let expected = status_ink(index < count, true, INK);
-                        assert!(shapes.iter().any(|shape| shape.clip_rect == slot.intersect(visible)
-                            && matches!(&shape.shape, egui::Shape::LineSegment { points, stroke }
-                            if stroke.color == expected && points.iter().all(|point| slot.contains(*point)))),
-                            "the focused question/slash mark stays in its own visible slot");
-                    }
-                    let texts: Vec<_> = shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(t)
-                        if t.galley.job.text == label || t.galley.job.text == description)).collect();
-                    assert_eq!(texts.len(), 2, "both long strings are actually painted");
-                    assert!(texts.iter().all(|shape| visible.contains_rect(shape.clip_rect)
-                        && shape.clip_rect.right() <= row.left() + columns.text_right + 0.01));
+                        let shapes = &out.shapes;
+                        assert!(shapes.iter().any(|shape| shape.clip_rect == slots[0].intersect(visible)
+                            && matches!(&shape.shape, egui::Shape::Circle(c)
+                            if c.center.distance(slots[0].center()) < 0.01 && c.fill == COMPAT_STATUS_BLUE)));
+                        for (index, slot) in slots.into_iter().enumerate().skip(1) {
+                            let expected = status_ink(index < count, true, INK);
+                            assert!(shapes.iter().any(|shape| shape.clip_rect == slot.intersect(visible)
+                                && matches!(&shape.shape, egui::Shape::LineSegment { points, stroke }
+                                if stroke.color == expected && points.iter().all(|point| slot.contains(*point)))),
+                                "the focused question/slash mark stays in its own visible slot");
+                        }
+                        let texts: Vec<_> = shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                            if t.galley.job.text == label || t.galley.job.text == description)).collect();
+                        assert_eq!(texts.len(), 2, "both long strings are actually painted");
+                        assert!(texts.iter().all(|shape| visible.contains_rect(shape.clip_rect)
+                            && shape.clip_rect.right() <= row.left() + columns.text_right + 0.01));
+                    });
                 }
             }
         }
@@ -4404,6 +4428,7 @@ mod w34_steamos_status_tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 750.0));
         for (scale, density) in [(1.0, 1.0), (1.42, 1.42), (1.5, 2.0), (1.8, 1.0)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             let min_hit = paint::MIN_HIT_TARGET_PX;
             let mut tap = SteamosRadioTap::default();
@@ -4425,7 +4450,7 @@ mod w34_steamos_status_tests {
                     response = body.ctx().read_response(id);
                     focus.end(&[id], id);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 (row, activated, response)
             };
             let pointer_event = |at, pressed| vec![egui::Event::PointerMoved(at),
@@ -4492,6 +4517,7 @@ mod w34_steamos_status_tests {
         let screen = Rect::from_min_size(Pos2::ZERO,vec2(600.0,500.0));
         for (chosen,blocked,expected) in [(false,false,1_usize),(false,true,0),(true,false,0)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             let mut row = Rect::NOTHING;
             let mut tap = SteamosRadioTap::default();
@@ -4510,7 +4536,7 @@ mod w34_steamos_status_tests {
                     response = ui.ctx().read_response(id);
                     focus.end(&[id],id);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 (row,activated,response)
             };
             let (r, initial, response) = run(vec![]);

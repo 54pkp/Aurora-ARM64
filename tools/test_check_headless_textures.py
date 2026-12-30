@@ -1,0 +1,471 @@
+"""Regression fixtures for the independent headless texture lint.
+
+No egui/GPU execution. CLI tests create only synthetic Git trees under TEMP.
+Run with python -B tools/test_check_headless_textures.py.
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+import check_headless_textures as lint
+
+
+FILE = "apps/desktop/src/fixture.rs"
+
+
+def findings(body: str):
+    return lint.scan_text(FILE, body)[0]
+
+
+def codes(body: str):
+    return [f.code for f in findings(body)]
+
+
+class TextureLintTests(unittest.TestCase):
+    def test_m28lh_saver_native_touch_wildcard_frame(self):
+        # M28LH real drop panic: screen_saver fixture discarded the output.
+        body = """fn touch() {
+          let _ = ctx.run_ui(
+            egui::RawInput { events, focused: true, ..Default::default() },
+            |ui| { saver.tick(ui.ctx()); }
+          );
+        }"""
+        found = findings(body)
+        self.assertEqual([(f.code, f.line) for f in found], [("explicit-discard", 2)])
+
+    def test_m28lh_wishlist_platform_output_is_not_a_consumer(self):
+        self.assertEqual(codes("""fn test() {
+          let mut pass = || {
+              let out=ctx.run_ui(RawInput { ..Default::default() }, |ui| {
+                  draw(ui);
+              });
+              assert!(!format!("{:?}",out.platform_output.events).is_empty());
+              (edit, focus)
+          };
+        }"""), ["unconsumed-output"])
+
+    def test_m28lh_game_menus_shapes_and_midframe(self):
+        self.assertEqual(codes("""fn fixture() {
+          let out = ctx.run_ui(Default::default(), |ui| draw(ui));
+          assert!(out.shapes.iter().any(|s| matches!(s, Shape::Rect(_))));
+          let mut good = ctx.run_ui(Default::default(), |_| {});
+          textures.finish(&mut good);
+          ctx.run_ui(Default::default(), |_| {});
+          let mut last = ctx.run_ui(Default::default(), |_| {});
+          textures.finish(&mut last);
+        }"""), ["shapes-only", "discarded-call"])
+
+    def test_m28lh_material_eviction_warmup_and_bare_clear(self):
+        found = findings("""fn material() {
+          let _ = ctx.run_ui(Default::default(), |_| {});
+          let mut out = ctx.run_ui(Default::default(), |ui| paint(ui));
+          out.textures_delta.clear();
+          assert!(out.shapes.is_empty());
+        }""")
+        self.assertEqual([(f.code, f.line) for f in found], [("explicit-discard", 2), ("bare-clear", 4)])
+
+    def test_nested_multiline_and_end_pass(self):
+        self.assertEqual(codes("""fn fixture() {
+          ctx.run_ui(
+            RawInput { events: vec![Event::Key { pressed: true }], ..Default::default() },
+            |ui| { draw(ui, || { another([1, 2]); }); }
+          )
+          .textures_delta
+          .clear();
+          ctx.end_pass();
+          let _ = ctx.end_pass();
+          let mut ok = ctx.end_pass();
+          textures.finish(&mut ok);
+        }"""), ["bare-clear", "discarded-call", "explicit-discard"])
+
+    def test_lex_comments_raw_literals_lifetimes(self):
+        body = r'''fn demo<'a>(value: &'a str) {
+          // ctx.run_ui(...); out.textures_delta.clear();
+          /* nested /* .end_pass(); */ comment */
+          let sample = r###" quote "## .run_ui(...); { [ "###;
+          let bytes = br#" .textures_delta.clear(); "#;
+          let normal = "escaped \" and ctx.end_pass();";
+          let ch = '}'; let byte = b'('; let esc = '\u{7d}';
+          let mut out = ctx.run_ui(Default::default(), |_| {});
+          textures.finish(&mut out);
+        }'''
+        found, frames = lint.scan_text(FILE, body)
+        self.assertEqual((found, frames), ([], 1))
+
+    def test_direct_shapes_and_other_output_field(self):
+        self.assertEqual(codes("""fn draw() {
+          let shapes = ctx.run_ui(Default::default(), |_| {}).shapes;
+          let events = ctx.end_pass().platform_output.events;
+          render(ctx.run_ui(Default::default(), |_| {}));
+        }"""), ["direct-field", "direct-field"])
+
+    def test_explicit_drop_and_unused_dummy(self):
+        self.assertEqual(codes("""fn test() {
+          drop(ctx.run_ui(Default::default(), |_| {}));
+          let dummy = ctx.end_pass();
+          let out = ctx.run_ui(Default::default(), |_| {});
+          drop(out);
+          let out2 = ctx.run_ui(Default::default(), |_| {});
+          let _ = out2.textures_delta;
+        }"""), ["explicit-discard", "unconsumed-output", "explicit-discard", "explicit-discard"])
+
+    def test_direct_drop_method_and_set_clear_and_non_egui_end_pass(self):
+        self.assertEqual(codes("""fn fixture() {
+          self.inner.end_pass(pass_index);
+          ctx.run_ui(Default::default(), |_| {}).drop_without_applying_deltas();
+          let out = ctx.end_pass();
+          out.drop_without_applying_deltas();
+          let _ = ctx.end_pass().textures_delta;
+          let mut next = ctx.end_pass();
+          next.textures_delta.set.clear();
+        }"""), ["explicit-discard", "explicit-discard", "explicit-discard", "bare-clear"])
+
+    def test_alias_dummy_not_consumption(self):
+        self.assertEqual(codes("""fn fixture() {
+          let out = ctx.end_pass();
+          let dummy = out;
+          let good = ctx.end_pass();
+          let mut alias = good;
+          textures.finish(&mut alias);
+        }"""), ["unconsumed-output"])
+
+    def test_all_frames_finish_shared_context_and_real_sampler(self):
+        self.assertEqual(codes("""fn test() {
+          let mut textures = FrameTextures::default();
+          let mut warm = ctx.run_ui(Default::default(), |_| {});
+          textures.finish(&mut warm);
+          for _ in 0..3 {
+              let mut out = ctx.run_ui(Default::default(), |ui| paint(ui));
+              textures.with_frame(&mut out, |frame, output| {
+                  assert!(frame.image(id).is_some());
+                  assert!(!output.shapes.is_empty());
+              });
+          }
+          let mut tail = ctx.end_pass();
+          textures.finish(&mut tail);
+          drop(tail);
+        }"""), [])
+
+    def test_actual_legacy_downloads_and_cover_sampler(self):
+        self.assertEqual(codes("""fn fixtures() {
+          let mut output = ctx.run_ui(Default::default(), |_| {});
+          let sets = std::mem::take(&mut output.textures_delta.set);
+          let frees = std::mem::take(&mut output.textures_delta.free);
+          for (id, patches) in sets { upload(id, patches); }
+          for primitive in ctx.tessellate(output.shapes, output.pixels_per_point) { raster(primitive); }
+          for id in frees { resident.remove(&id); }
+          let mut out = ctx.run_ui(Default::default(), |_| {});
+          upload(&mut out.textures_delta, &mut resident);
+          let frees = std::mem::take(&mut out.textures_delta.free);
+          assert!(!out.shapes.is_empty());
+          for id in frees { resident.remove(&id); }
+          let mut atlas_out = ctx.end_pass();
+          let atlas = Atlas::from_delta(&mut atlas_out.textures_delta);
+          assert!(atlas.pixel(1,2).is_some());
+        }"""), [])
+
+    def test_actual_renderer_return_and_transfer(self):
+        self.assertEqual(codes("""fn helper() -> egui::FullOutput {
+          let out = ctx.run_ui(Default::default(), |_| {});
+          out
+        }
+        fn helper2() -> egui::FullOutput { return ctx.end_pass(); }
+        fn helper3() -> egui::FullOutput { ctx.end_pass() }
+        fn caller() {
+          renderer.submit(ctx.run_ui(Default::default(), |_| {}));
+          let out = ctx.end_pass();
+          let packet = Frame { textures: out.textures_delta, shapes: out.shapes };
+          renderer.submit(packet);
+          let mut new = ctx.end_pass();
+          let delta = std::mem::take(&mut new.textures_delta);
+          renderer.upload(delta);
+        }"""), [])
+
+    def test_shadow_overwrite_and_field_only_delta_check(self):
+        self.assertEqual(codes("""fn test() {
+          let mut out = ctx.run_ui(Default::default(), |_| {});
+          assert!(out.textures_delta.set.is_empty());
+          let mut out = ctx.run_ui(Default::default(), |_| {});
+          tex.finish(&mut out);
+          let mut other = ctx.end_pass();
+          { let mut other = ctx.end_pass(); tex.finish(&mut other); }
+          // Outer remains unconsumed
+          assert!(other.shapes.is_empty());
+        }"""), ["unconsumed-output", "shapes-only"])
+
+    def test_partial_set_drain_is_not_full_consumer(self):
+        self.assertEqual(codes("""fn test() {
+          let mut out = ctx.end_pass();
+          let set = std::mem::take(&mut out.textures_delta.set);
+          for entry in set { upload(entry); }
+          let mut next = ctx.end_pass();
+          assert!(next.textures_delta.is_empty());
+          tex.finish(&mut next);
+        }"""), ["unconsumed-output"])
+
+    def test_comments_line_shift_preserves_fingerprint_and_duplicate_count(self):
+        base = findings('fn a() { ctx.run_ui(Default::default(), |_| {}); }')
+        current = findings('fn a() {\\n // shifted\\n ctx.run_ui(Default::default(), |_| {});\\n ctx.run_ui(Default::default(), |_| {}); }'.replace("\\n", "\n"))
+        self.assertEqual(base[0].key(), current[0].key())
+        self.assertEqual(current[0].key(), current[1].key())
+
+    def test_empty_scan_and_absolute_root_fail(self):
+        with tempfile.TemporaryDirectory(prefix="lint-empty-") as tmp:
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(lint.main(["--root", tmp]), 2)
+                self.assertEqual(lint.main(["--root", "."]), 2)
+
+    def test_cli_base_commit_only_new_violations_and_untracked(self):
+        with tempfile.TemporaryDirectory(prefix="lint-git-") as tmp:
+            root = Path(tmp)
+            f = root / FILE
+            f.parent.mkdir(parents=True)
+            old = "fn a() { ctx.run_ui(Default::default(), |_| {}); }\n"
+            f.write_text(old, encoding="utf-8")
+            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args], env=env, stderr=subprocess.STDOUT).decode().strip()
+            git("init", "-q")
+            git("add", FILE)
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
+            base = git("rev-parse", "HEAD")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root)]), 1)
+                self.assertEqual(lint.main(["--root", str(root), "--base", base]), 0)
+            self.assertIn("0 new since", out.getvalue())
+            f.write_text("// line shift\n" + old, encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(lint.main(["--root", str(root), "--base", base]), 0)
+            f.write_text(old.replace("; }", "; ctx.run_ui(Default::default(), |_| {}); }"), encoding="utf-8")
+            git("update-index", "--assume-unchanged", FILE)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root), "--base", base]), 1)
+            self.assertIn("1 new since", out.getvalue())
+            git("update-index", "--no-assume-unchanged", FILE)
+            (f.parent / "new.rs").write_text("fn b(){ ctx.end_pass(); }", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root), "--base", base]), 1)
+            self.assertIn("2 new since", out.getvalue())
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(lint.main(["--root", str(root), "--base", base[:8]]), 2)
+                self.assertEqual(lint.main(["--root", str(root), "--base", "f"*40]), 2)
+
+    def test_actual_scope_paths_and_vendor_exclusion(self):
+        with tempfile.TemporaryDirectory(prefix="lint-scope-") as tmp:
+            root = Path(tmp)
+            paths = [
+                "apps/desktop/src/a.rs", "tools/steam-ui-headless/src/b.rs",
+                "crates/ui/tests/c.rs", "tools/odin3-decky-host-check/src/d.rs",
+                "vendor/egui/src/e.rs", "apps/desktop/target/generated/src/f.rs",
+            ]
+            for path in paths:
+                p = root / path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("fn a(){ ctx.end_pass(); }", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root)]), 1)
+            self.assertIn("4 Rust files; 4 frame calls; 4 total violations", out.getvalue())
+            self.assertNotIn("vendor/egui", out.getvalue())
+
+    def test_finish_frame_with_ctx_and_mut_output_compatible(self):
+        self.assertEqual(codes("""fn test() {
+          let mut textures = FrameTextures::default();
+          let mut warm = ctx.run_ui(Default::default(), |_| {});
+          textures.finish_frame(&ctx, &mut warm);
+          let mut second = ctx.end_pass();
+          finish_frame(&ctx, &mut second);
+          let mut third = ctx.run_ui(Default::default(), |ui| paint(ui));
+          textures.with_frame(&mut third, |frame, output| {
+              assert!(frame.image(id).is_some());
+              assert!(!output.shapes.is_empty());
+          });
+          let mut fourth = ctx.end_pass();
+          textures.finish(&mut fourth);
+        }"""), [])
+
+    def test_free_clear_and_mem_take_direct_discard_variants(self):
+        self.assertEqual(codes("""fn fixture() {
+          let mut a = ctx.end_pass();
+          a.textures_delta.free.clear();
+          let mut b = ctx.end_pass();
+          b.textures_delta.set.clear();
+          ctx.run_ui(Default::default(), |_| {}).textures_delta.free.clear();
+          let mut c = ctx.end_pass();
+          let _ = std::mem::take(&mut c.textures_delta);
+          let mut d = ctx.end_pass();
+          std::mem::take(&mut d.textures_delta);
+          let mut e = ctx.end_pass();
+          drop(std::mem::take(&mut e.textures_delta));
+          let mut f = ctx.end_pass();
+          let delta = std::mem::take(&mut f.textures_delta);
+          drop(delta);
+          let mut g = ctx.end_pass();
+          let unused_delta = std::mem::take(&mut g.textures_delta);
+          let mut h = ctx.end_pass();
+          let _ = std::mem::take(&mut h.textures_delta.set);
+          let _ = std::mem::take(&mut h.textures_delta.free);
+          let mut k = ctx.end_pass();
+          let sets = std::mem::take(&mut k.textures_delta.set);
+          let frees = std::mem::take(&mut k.textures_delta.free);
+          drop(sets);
+          drop(frees);
+          let mut m = ctx.end_pass();
+          let unused_sets = std::mem::take(&mut m.textures_delta.set);
+          let unused_frees = std::mem::take(&mut m.textures_delta.free);
+          let mut n = ctx.end_pass();
+          std::mem::take(&mut n.textures_delta).clear();
+        }"""), [
+            "bare-clear",
+            "bare-clear",
+            "bare-clear",
+            "explicit-discard",
+            "explicit-discard",
+            "explicit-discard",
+            "explicit-discard",
+            "unconsumed-output",
+            "explicit-discard",
+            "explicit-discard",
+            "unconsumed-output",
+            "explicit-discard",
+        ])
+
+    def test_mem_take_legitimate_renderer_consumers_not_flagged(self):
+        self.assertEqual(codes("""fn renderer_consumers() {
+          let mut a = ctx.run_ui(Default::default(), |_| {});
+          renderer.upload(std::mem::take(&mut a.textures_delta));
+          let mut b = ctx.end_pass();
+          let delta = std::mem::take(&mut b.textures_delta);
+          if !delta.is_empty() {
+              renderer.upload(delta);
+          }
+          let mut c = ctx.end_pass();
+          let mut delta2 = std::mem::take(&mut c.textures_delta);
+          renderer.apply(&mut delta2);
+          let mut d = ctx.end_pass();
+          self.pending = std::mem::take(&mut d.textures_delta);
+          let mut e = ctx.end_pass();
+          let sets = std::mem::take(&mut e.textures_delta.set);
+          let frees = std::mem::take(&mut e.textures_delta.free);
+          renderer.apply_parts(sets, frees);
+        }"""), [])
+
+    def test_cli_changed_only_dedup_crlf_rename_hidden_untracked_and_same_fn(self):
+        with tempfile.TemporaryDirectory(prefix="lint-changed-") as tmp:
+            root = Path(tmp)
+            f1 = root / FILE
+            f2 = root / "apps/desktop/src/clean.rs"
+            f1.parent.mkdir(parents=True)
+            old1 = (
+                "fn a() {\n"
+                "    let helper = 1;\n"
+                "    let keep = helper + 2;\n"
+                "    ctx.run_ui(Default::default(), |_| {});\n"
+                "}\n"
+            )
+            old2 = "fn ok() { let mut out = ctx.end_pass(); textures.finish(&mut out); }\n"
+            f1.write_text(old1, encoding="utf-8")
+            f2.write_text(old2, encoding="utf-8")
+            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args], env=env, stderr=subprocess.STDOUT).decode().strip()
+            git("init", "-q")
+            git("add", FILE, "apps/desktop/src/clean.rs")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
+            base = git("rev-parse", "HEAD")
+
+            # Requires full --base
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(lint.main(["--root", str(root), "--changed-only"]), 2)
+                self.assertEqual(lint.main(["--root", str(root), "--changed-only", "--base", base[:8]]), 2)
+                self.assertEqual(lint.main(["--root", str(root), "--changed-only", "--base", "f" * 40]), 2)
+
+            # Identical files -> 0 changed scanned, exit 0
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root), "--base", base, "--changed-only"]), 0)
+            self.assertIn("2 files compared; 0 changed scanned; 0 frame calls; 0 new violations", out.getvalue())
+
+            # CRLF-only checkout difference -> deduplicated via blob_matches
+            f1.write_bytes(old1.replace("\n", "\r\n").encode("utf-8"))
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root), "--base", base, "--changed-only"]), 0)
+            self.assertIn("2 files compared; 0 changed scanned; 0 frame calls; 0 new violations", out.getvalue())
+
+            # Line shift only -> scanned, 0 new violations
+            f1.write_text("// shifted\n" + old1, encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root), "--base", base, "--changed-only"]), 0)
+            self.assertIn("2 files compared; 1 changed scanned; 1 frame calls; 0 new violations", out.getvalue())
+
+            # Same-function duplicate new violation with CRLF + hidden assume-unchanged
+            f1.write_bytes(
+                old1.replace(
+                    "    ctx.run_ui(Default::default(), |_| {});\n",
+                    "    ctx.run_ui(Default::default(), |_| {});\n    ctx.run_ui(Default::default(), |_| {});\n",
+                ).replace("\n", "\r\n").encode("utf-8")
+            )
+            git("update-index", "--assume-unchanged", FILE)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root), "--base", base, "--changed-only"]), 1)
+            self.assertIn("2 files compared; 1 changed scanned; 2 frame calls; 1 new violations", out.getvalue())
+            git("update-index", "--no-assume-unchanged", FILE)
+            f1.write_text(old1, encoding="utf-8")
+
+            # Untracked file with violation
+            untracked = f1.parent / "untracked.rs"
+            untracked.write_text("fn u() { ctx.end_pass(); }\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root), "--base", base, "--changed-only"]), 1)
+            self.assertIn("3 files compared; 1 changed scanned; 1 frame calls; 1 new violations", out.getvalue())
+            untracked.unlink()
+
+            # Renamed file with identical content -> 0 changed scanned, exit 0
+            git("mv", FILE, "apps/desktop/src/moved.rs")
+            moved = root / "apps/desktop/src/moved.rs"
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root), "--base", base, "--changed-only"]), 0)
+            self.assertIn("2 files compared; 0 changed scanned; 0 frame calls; 0 new violations", out.getvalue())
+
+            # Renamed file with added new violation -> 1 changed scanned, 1 new violation
+            moved.write_text(
+                old1.replace(
+                    "    ctx.run_ui(Default::default(), |_| {});\n",
+                    "    ctx.run_ui(Default::default(), |_| {});\n    ctx.end_pass();\n",
+                ),
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root), "--base", base, "--changed-only"]), 1)
+            self.assertIn("2 files compared; 1 changed scanned; 2 frame calls; 1 new violations", out.getvalue())
+
+            # Broken syntax in changed file -> exit 2 (never green)
+            moved.write_text("fn broken() { ctx.end_pass(); ", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(lint.main(["--root", str(root), "--base", base, "--changed-only"]), 2)
+
+    def test_cli_changed_only_empty_repo_and_subdir_fail(self):
+        with tempfile.TemporaryDirectory(prefix="lint-empty-git-") as tmp:
+            root = Path(tmp)
+            (root / "README.md").write_text("empty\n", encoding="utf-8")
+            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args], env=env, stderr=subprocess.STDOUT).decode().strip()
+            git("init", "-q")
+            git("add", "README.md")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "init")
+            base = git("rev-parse", "HEAD")
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(lint.main(["--root", str(root), "--base", base, "--changed-only"]), 2)
+            sub = root / "apps"
+            sub.mkdir()
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(lint.main(["--root", str(sub), "--base", base, "--changed-only"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

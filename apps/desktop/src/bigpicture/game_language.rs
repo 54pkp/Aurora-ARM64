@@ -1623,6 +1623,7 @@ mod tests {
         use super::super::focus::{Focus,Place};
         use super::super::steam_ui::modals::zoo;
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,false);
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(960.0,540.0));
         let card=Rect::from_center_size(screen.center(),vec2(500.0,220.0));
@@ -1645,7 +1646,8 @@ mod tests {
                 if !ready {focus.take_press();}
                 action=review_action(back.activated,apply);
             });
-            out.textures_delta.clear(); action
+            textures.finish(&mut out);
+            action
         };
         assert_eq!(run(1.0,true,false,identity),None);
         assert_eq!(run(1.1,true,true,identity),Some(ReviewAction::Cancel));
@@ -1925,6 +1927,7 @@ mod tests {
     fn w51_language_preview_drops_a_held_press_when_the_presented_plan_changes() {
         use super::super::focus::{Focus, Place};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 450.0));
         let rect = Rect::from_center_size(screen.center(), vec2(600.0, 80.0));
         let mut focus = Focus::default();
@@ -1941,7 +1944,7 @@ mod tests {
         };
         let mut paint = |scope, events, press| {
             let mut preview = false;
-            ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), focused: true, events, ..Default::default()
             }, |ui| {
                 focus.current = Some(row);
@@ -1949,7 +1952,8 @@ mod tests {
                 let gesture = begin_complete_property_row(ui, &mut focus, row, rect, screen, scope);
                 let hit = focus.item(ui, row, rect, screen, Place::Page);
                 preview |= gesture.accept(ui, row, hit.activated);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             preview
         };
         assert!(!paint(Some(first), vec![], false));
@@ -2386,6 +2390,7 @@ mod tests {
 
         let count_ring_shapes = |steam_skin: bool, focused_target: bool| -> usize {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             if steam_skin {
                 ctx.data_mut(|d| {
                     d.insert_temp(
@@ -2405,7 +2410,7 @@ mod tests {
                 suppress_outer_ring_if_steam(&mut bp, steam_skin, hit.focused && focused_target);
                 bp.focus.paint_ring(ui, &ui::Theme::default(), 1.0, 8.0, screen);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             output
                 .shapes
                 .iter()

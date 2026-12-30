@@ -962,6 +962,7 @@ mod tests {
         assert_ne!(id, nav.focus_id(DetailNavTarget::Activity(target)));
         for scale in [1.0, 1.42, 1.5] {
             let ctx = Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let view = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
             let area = Rect::from_min_size(pos2(24.0, 80.0), vec2(250.0, 1.0));
@@ -987,7 +988,7 @@ mod tests {
                     bp.focus.end(&[id], id);
                     assert_eq!(opened, expected);
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
             }
         }
     }
@@ -999,6 +1000,7 @@ mod tests {
         let intent = DetailNavIntent { scope: nav, target: DetailNavTarget::Comments(target) };
         let id = nav.focus_id(intent.target);
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let view = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
         let area = Rect::from_min_size(pos2(24.0, 80.0), vec2(250.0, 1.0));
@@ -1020,7 +1022,7 @@ mod tests {
                 assert_eq!(opener(&mut bp, ui, intent, snapshot, area, view, 1.42, true).1, expected);
                 bp.focus.end(&[id], id);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 

@@ -13,6 +13,8 @@ use super::system::power::{
 };
 use super::{BigPicture, Frame, Page, Tab, paint, quick_access};
 use crate::overlay::GameStopReview;
+#[cfg(test)]
+use crate::test_textures::FrameTextures;
 use client::Command;
 use egui::{Align2, Color32, Id, Rangef, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::Action;
@@ -1376,6 +1378,7 @@ mod w52_guide_pin_return_tests {
         use steam_ui::main_menu::{MainMenuModel, MainMenuRoute, MainMenuScope};
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 1000.0));
         let model = MainMenuModel {
             active_route: MainMenuRoute::Home, running_game: None, settings_update_pending: false,
@@ -1395,13 +1398,14 @@ mod w52_guide_pin_return_tests {
                 assert_eq!(menu.focus.current, Some(GuidePinRow::Store.id()));
                 assert_eq!(menu.focus.reader_visible_focus(ui.ctx()), active.then_some(GuidePinRow::Store.id()));
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 
     #[test]
     fn stale_touch_cannot_arm_on_its_own_release() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let click = |pressed| egui::Event::PointerButton {
             pos: pos2(28.0, 31.0), button: egui::PointerButton::Primary, pressed,
             modifiers: egui::Modifiers::NONE,
@@ -1414,7 +1418,7 @@ mod w52_guide_pin_return_tests {
                 let quiet = ui.input(guide_pin_controls_neutral);
                 assert_eq!(menu.guide_pin_fence.as_mut().unwrap().ready(true, quiet), expected);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 
@@ -6672,6 +6676,7 @@ fn integrated_confirmation_back_keeps_power_and_running_game_parents_separate() 
     let id = 440;
     let restart = PowerAction::Restart;
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let mut menu = Menu::new(0.0);
     menu.nav_sounds = false;
     for (origin, prompt, steam_skin, parent, row) in [
@@ -6706,7 +6711,7 @@ fn integrated_confirmation_back_keeps_power_and_running_game_parents_separate() 
             assert!(dir.is_none() && !press);
             menu.focus.begin_drawer(ui, dir, press, |_| false, true);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert_eq!(menu.view, parent);
         assert_eq!(menu.focus.current, Some(row));
     }
@@ -6876,6 +6881,7 @@ mod w52_menu_viewport_rounding_tests {
         let full = Rect::from_min_size(pos2(767.0, 308.0), vec2(386.0, height));
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let focus = Focus::default();
         let mut scroll = Scroller::default();
         scroll.pos = 0.25;
@@ -6884,7 +6890,7 @@ mod w52_menu_viewport_rounding_tests {
             let body = clipped_child(ui, full, full);
             scroll_body(&body, &focus, &mut scroll, full, height, 30.0, true);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!((scroll.pos, scroll.target), (0.0, 0.0));
         assert!(scrollbar(&out.shapes, full).is_none(), "fully visible menu paints no false thumb");
 
@@ -6900,7 +6906,7 @@ mod w52_menu_viewport_rounding_tests {
             let body = clipped_child(ui, clipped, clipped);
             scroll_body(&body, &focus, &mut scroll, clipped, height, 0.0, true);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!((scroll.pos, scroll.target), (max, max));
         assert!(scrollbar(&out.shapes, clipped).is_some());
     }
@@ -6910,6 +6916,7 @@ mod w52_menu_viewport_rounding_tests {
         let view = Rect::from_min_size(pos2(700.0, 300.0), vec2(400.0, 180.0));
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
         let last = Id::new("w52-menu-real-last-row");
@@ -6931,7 +6938,7 @@ mod w52_menu_viewport_rounding_tests {
             focus.end(&[last], last);
             scroll_body(&body, &focus, &mut scroll, view, height, 0.0, true);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(scroll.target, max);
         assert_eq!(focus.current, Some(last));
         assert!(scrollbar(&out.shapes, view).is_some());
@@ -6950,7 +6957,7 @@ mod w52_menu_viewport_rounding_tests {
             focus.end(&[last], last);
             scroll_body(&body, &focus, &mut scroll, view, height, 0.0, true);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(scroll.target, max);
         let thumb = scrollbar(&out.shapes, view).expect("real menu scrollbar");
         assert!((thumb.bottom() - view.bottom()).abs() < 0.001);
@@ -6962,7 +6969,7 @@ mod w52_menu_viewport_rounding_tests {
             let body = clipped_child(ui, view, view);
             scroll_body_with_follow(&body, &focus, &mut scroll, view, height, -60.0, true, false);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(scroll.target, max - 60.0);
         assert_eq!(focus.current, Some(last));
         assert!(scrollbar(&out.shapes, view).is_some());
@@ -7234,15 +7241,16 @@ mod tests {
     #[test]
     fn w52_guide_reopen_keeps_edge_scrim_and_parent_b_until_fresh_paint() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let theme = Theme::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let origin = Id::unique("w52-guide-page");
-        let paint = |extent: f32| {
+        let mut paint = |extent: f32| {
             let mut panel = Rect::NOTHING;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 panel = drawer_panel_on_edge(ui, &theme, screen, 400.0, 1.0, extent, "w52-guide", DrawerEdge::Left).0;
             });
-            out.textures_delta.clear(); // No renderer consumes this synthetic frame.
+            textures.finish(&mut out);
             let alpha = Color32::from_black_alpha((150.0 * extent) as u8);
             assert!(out.shapes.iter().any(|item| {
                 matches!(&item.shape, egui::Shape::Rect(shape) if shape.rect == screen && shape.fill == alpha)
@@ -7460,6 +7468,7 @@ fn offline_pad_reaches_settings_and_game_details() {
         assert!(state.phase == Phase::LoggedIn && !state.online());
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         // Bind the menu's named weights to embedded egui fonts. No font discovery.
         let mut fonts = egui::FontDefinitions::default();
         let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
@@ -7477,7 +7486,7 @@ fn offline_pad_reaches_settings_and_game_details() {
         let panel = Rect::from_min_size(screen.min, vec2(560.0 * s, size.y));
         let clip = Rect::from_min_max(pos2(0.0, 106.0 * s), menu_footer(panel, s, View::Main).right_top());
         let theme = Theme::default();
-        let draw = |bp: &mut BigPicture, menu: &mut Menu, state: &State, key: Option<Press>| {
+        let mut draw = |bp: &mut BigPicture, menu: &mut Menu, state: &State, key: Option<Press>| {
             if let Some(key) = key {
                 assert!(!bp.handle_pad_press(&ctx, key, true, state.playing.is_some()));
                 let presses = bp.drain_presses(Vec::new(), 1.0);
@@ -7508,7 +7517,7 @@ fn offline_pad_reaches_settings_and_game_details() {
                 let home = if menu.view == View::Power { menu_id("back") } else { menu.view.default_item() };
                 menu.focus.end(&[home], home);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             action
         };
 
@@ -7581,6 +7590,7 @@ fn offline_pad_reaches_settings_and_game_details() {
 #[test]
 fn main_menu_footer_keeps_exit_visible_and_selectable() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let panel = Rect::from_min_size(egui::Pos2::ZERO, vec2(560.0, 800.0));
     let mut focus = Focus::default();
     focus.current = Some(menu_id("user-header"));
@@ -7605,7 +7615,7 @@ fn main_menu_footer_keeps_exit_visible_and_selectable() {
                 assert!(footer.contains_rect(rect));
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 }
 
@@ -7733,7 +7743,7 @@ mod power_tests {
     // A native account without an actor-minted ticket draws only Back.
     // Exercise the real widgets and disclosure gate before delivering pad
     // edges; never mint a ticket or turn a missing Stop widget into authority.
-    fn focus_drawn_stop_action(menu: &mut Menu, state: &client::State, ctx: &egui::Context) {
+    fn focus_drawn_stop_action(menu: &mut Menu, state: &client::State, ctx: &egui::Context, textures: &mut FrameTextures) {
         let stop = menu.view.confirm_id().expect("Stop view");
         let back = menu_id("stop-information-back");
         let information = GameStopReview::native_ticket_required(state, 42);
@@ -7786,7 +7796,7 @@ mod power_tests {
                 }
                 menu.stop_review.as_mut().unwrap().observe(Some(review.scope), frame, now, visible, true);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
         assert!(witnessed, "require a later neutral draw with the current action");
         menu.focus.current = Some(action);
@@ -7812,7 +7822,9 @@ mod power_tests {
         seed_stop_route(&mut m, &state);
         m.reviewed = Some(review_snapshot(m.view, &state, &PowerStatus::default()).0);
         let original = m.view.confirm_id();
-        focus_drawn_stop_action(&mut m, &state, &egui::Context::default());
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        focus_drawn_stop_action(&mut m, &state, &ctx, &mut textures);
         let r = m.stop_review.as_mut().unwrap();
         r.observe(Some(r.scope), 2, 0.6, true, true);
         assert!(m.capture_pad(Press::A));
@@ -7934,6 +7946,7 @@ mod power_tests {
         state.playing_revision = 1;
         let review_state = review_snapshot(View::ConfirmStop(42), &state, &PowerStatus::default()).0;
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let open = |menu: &mut Menu, now: f64| {
             menu.set_view(View::ConfirmStop(42));
             assert_eq!(menu.focus.current, Some(menu_id("cancel")));
@@ -7946,7 +7959,7 @@ mod power_tests {
         };
         let mut m = Menu::new(0.0);
         open(&mut m, 0.0);
-        focus_drawn_stop_action(&mut m, &state, &ctx);
+        focus_drawn_stop_action(&mut m, &state, &ctx, &mut textures);
         let original = m.stop_review.unwrap();
         let paint = original.paint_scope();
         assert_ne!(paint, StopReview {
@@ -8004,7 +8017,7 @@ mod power_tests {
         m.focus.current = m.confirm_control_id();
         m.input(&[(Press::A, false)], 120.2);
         assert!(!m.press);
-        focus_drawn_stop_action(&mut m, &state, &ctx);
+        focus_drawn_stop_action(&mut m, &state, &ctx, &mut textures);
         let r = m.stop_review.as_mut().unwrap();
         assert!(r.fresh(Some(r.scope), ctx.cumulative_frame_nr()));
         assert!(m.capture_pad(Press::A));
@@ -8264,6 +8277,7 @@ mod power_tests {
     fn steam_launcher_menu_draws_and_returns_to_parent_only_on_b_or_guide() {
         use steam_ui::main_menu::{MainMenuModel, MainMenuRoute};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
         for font in [w::font_medium(18.0), w::font_semibold(21.0), w::font_bold(23.0)] {
@@ -8278,7 +8292,7 @@ mod power_tests {
             running_game: None,
             settings_update_pending: false,
         };
-        let paint = |menu: &mut Menu, now| {
+        let mut paint = |menu: &mut Menu, now| {
             let Some((extent, _)) = drawer_position(
                 now, menu.opened, menu.closing, SpMotion::MAIN_MENU_SLIDE_SECS, false,
             ) else {
@@ -8288,7 +8302,7 @@ mod power_tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 assert_eq!(menu.draw_steam_main(ui, drawer_screen, 1.0, extent, now, active, false, &model, None, None, None, Default::default(), false), None);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(!out.shapes.is_empty());
             true
         };
@@ -8591,6 +8605,7 @@ mod power_tests {
             assert!(menu.input(&[(Press::B, false)], 1.0) == Outcome::None);
 
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let model = steam_power_model(in_game, &status, false, true);
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(viewport), ..Default::default() },
@@ -8607,7 +8622,7 @@ mod power_tests {
                     assert!(intent.is_none() && !dismissed);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -8956,12 +8971,13 @@ mod power_tests {
         for scale in [1.0, 1.42, 1.5] {
             for pointer in [false, true] {
                 let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
                 let mut menu = Menu::new(0.0);
                 menu.nav_sounds = false;
                 menu.open_action_view(View::Power, true);
                 menu.guide_power_scope = Some(scope);
                 menu.focus.current = Some(menu_id("power-cancel"));
-                let frame = |menu: &mut Menu, active, press, events| {
+                let mut frame = |menu: &mut Menu, active, press, events| {
                     let mut result = ((None, false), None);
                     let mut out = ctx.run_ui(egui::RawInput {
                         screen_rect: Some(screen), events, focused: true, ..Default::default()
@@ -8974,7 +8990,7 @@ mod power_tests {
                             .map(|r| r.rect.center());
                         result = (outcome, hit);
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     result
                 };
                 let (idle, target) = frame(&mut menu, true, false, vec![]);
@@ -9301,18 +9317,19 @@ mod power_tests {
 
     // Exercise the native menu input → draw → target path; never execute the target.
     fn w26_menu_frame(
-        ctx: &egui::Context, menu: &mut Menu, model: &steam_ui::main_menu::MainMenuModel,
+        ctx: &egui::Context, textures: &mut FrameTextures, menu: &mut Menu, model: &steam_ui::main_menu::MainMenuModel,
         scope: steam_ui::main_menu::MainMenuScope, screen: Rect, scale: f32, extent: f32,
         presses: &[(Press, bool)], events: Vec<egui::Event>,
     ) -> Option<steam_ui::main_menu::MainMenuTarget> {
         let _ = menu.input(presses, 2.0);
         let active = !menu.take_frame_cancellation() && menu.closing.is_none();
         let mut picked = None;
-        ctx.run_ui(egui::RawInput {
+        let mut frame_output = ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen), events, ..Default::default()
         }, |ui| {
             picked = menu.draw_steam_main(ui, screen, scale, extent, 2.0, active, true, model, None, None, None, scope, false);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut frame_output);
         picked
     }
 
@@ -9336,6 +9353,7 @@ mod power_tests {
 
         for (scale, key) in [(1.42, Key::Enter), (1.50, Key::Space)] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0));
             let running = w26_menu_model(Some(42));
             let idle = w26_menu_model(None);
@@ -9349,7 +9367,7 @@ mod power_tests {
             };
             let mut frame = |model, scope, extent, events, other_press| {
                 let mut picked = None;
-                ctx.run_ui(egui::RawInput {
+                let mut frame_output = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), events, ..Default::default()
                 }, |ui| {
                     let mut presses: Vec<_> = crate::bigpicture::input::keyboard_root(ui.ctx(), false, false)
@@ -9359,7 +9377,8 @@ mod power_tests {
                     let active = !menu.take_frame_cancellation() && menu.closing.is_none();
                     picked = menu.draw_steam_main(ui, screen, scale, extent, 2.0, active,
                         true, model, None, None, None, scope, false);
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut frame_output);
                 (picked, menu.focus.current)
             };
             // Press during the sliding game root, then keep holding past the
@@ -9383,6 +9402,7 @@ mod power_tests {
 
         for scale in [1.42, 1.50] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0));
             let mut state = client::State::default();
             state.phase = client::state::Phase::LoggedIn;
@@ -9396,19 +9416,20 @@ mod power_tests {
             menu.nav_sounds = false;
             menu.set_view(View::RunningGame(42));
             menu.running_origin = RunningCardScope::current(&state, 42);
-            let frame = |menu: &mut Menu, state: &client::State, scope, presses: &[(Press, bool)], focused: bool| {
+            let mut frame = |menu: &mut Menu, state: &client::State, scope, presses: &[(Press, bool)], focused: bool| {
                 let model = w26_menu_model(state.playing);
                 menu.input_steam_launcher(presses, 2.0);
                 menu.retire_stale_running_card(state, true);
                 if !focused { menu.blur(); }
                 let active = !menu.take_frame_cancellation() && focused && menu.closing.is_none();
                 let mut picked = None;
-                ctx.run_ui(egui::RawInput {
+                let mut frame_output = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), focused, ..Default::default()
                 }, |ui| {
                     picked = menu.draw_steam_main(ui, screen, scale, 1.0, 2.0, active, true,
                         &model, None, None, None, scope, false);
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut frame_output);
                 picked
             };
             assert_eq!(frame(&mut menu, &state, old, &[], true), None);
@@ -9498,12 +9519,13 @@ mod power_tests {
     fn w26_menu_consumes_press_with_stick_even_when_deltas_cancel() {
         use steam_ui::main_menu::MainMenuTarget;
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let model = w26_menu_model(None);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let mut menu = Menu::new(0.0);
         menu.nav_sounds = false;
         let mut frame = |presses: &[(Press, bool)]| {
-            w26_menu_frame(&ctx, &mut menu, &model, Default::default(), screen, 1.5, 1.0, presses, vec![])
+            w26_menu_frame(&ctx, &mut textures, &mut menu, &model, Default::default(), screen, 1.5, 1.0, presses, vec![])
         };
         assert_eq!(frame(&[]), None);
         assert_eq!(frame(&[(Press::Scroll(1), false), (Press::A, false), (Press::Scroll(-1), false)]), None);
@@ -9524,11 +9546,12 @@ mod power_tests {
         let replacement = MainMenuScope { playing_revision: 41, ..scope };
         for live in [scope, replacement] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut menu = Menu::new(0.0);
             menu.nav_sounds = false;
             menu.set_view(View::RunningGame(440));
-            let frame = |menu: &mut Menu, scope, presses: &[(Press, bool)]| {
-                w26_menu_frame(&ctx, menu, &model, scope, screen, 1.5, 1.0, presses, vec![])
+            let mut frame = |menu: &mut Menu, scope, presses: &[(Press, bool)]| {
+                w26_menu_frame(&ctx, &mut textures, menu, &model, scope, screen, 1.5, 1.0, presses, vec![])
             };
 
             assert_eq!(frame(&mut menu, scope, &[]), None);
@@ -9569,6 +9592,7 @@ mod power_tests {
     #[test]
     fn w26_menu_scroll_offscreen_a_only_reveals_without_replay() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let model = w26_menu_model(None);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 360.0));
         let mut menu = Menu::new(0.0);
@@ -9576,12 +9600,12 @@ mod power_tests {
         menu.scroll.pos = 130.0;
         menu.scroll.target = 130.0;
         menu.focus.by_pointer = true;
-        assert_eq!(w26_menu_frame(&ctx, &mut menu, &model, Default::default(), screen, 1.5, 1.0,
+        assert_eq!(w26_menu_frame(&ctx, &mut textures, &mut menu, &model, Default::default(), screen, 1.5, 1.0,
             &[(Press::A, false)], vec![]), None);
         assert_eq!(menu.focus.current, Some(menu_id("home")));
         assert!(menu.scroll.target < 130.0, "the focused Home row must be revealed");
         assert!(!menu.focus.by_pointer);
-        assert_eq!(w26_menu_frame(&ctx, &mut menu, &model, Default::default(), screen, 1.5, 1.0,
+        assert_eq!(w26_menu_frame(&ctx, &mut textures, &mut menu, &model, Default::default(), screen, 1.5, 1.0,
             &[], vec![]), None);
     }
 
@@ -9589,13 +9613,14 @@ mod power_tests {
     fn w26_menu_drag_release_is_not_selection_but_a_new_same_row_tap_is() {
         use steam_ui::main_menu::{MainMenuScope, MainMenuTarget};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let model = w26_menu_model(None);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let mut menu = Menu::new(0.0);
         menu.nav_sounds = false;
         let mut scope = MainMenuScope { owner: 10, login: 20, page: 30, playing_revision: 0, account: None };
-        let frame = |menu: &mut Menu, scope, presses: &[(Press, bool)], events| {
-            w26_menu_frame(&ctx, menu, &model, scope, screen, 1.0, 1.0, presses, events)
+        let mut frame = |menu: &mut Menu, scope, presses: &[(Press, bool)], events| {
+            w26_menu_frame(&ctx, &mut textures, menu, &model, scope, screen, 1.0, 1.0, presses, events)
         };
         assert_eq!(frame(&mut menu, scope, &[], vec![]), None);
         let pos = menu.focus.focused().unwrap().0.center();
@@ -9627,6 +9652,7 @@ mod power_tests {
     fn steam_running_game_right_navigation_and_back_restore_each_focus() {
         use steam_ui::main_menu::{MainMenuModel, MainMenuRoute, MainMenuRunningGame, MainMenuTarget};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let app_id = 440;
         let model = MainMenuModel {
@@ -9639,15 +9665,16 @@ mod power_tests {
         };
         let mut menu = Menu::new(0.0);
         menu.nav_sounds = false;
-        let frame = |menu: &mut Menu, input| {
+        let mut frame = |menu: &mut Menu, input| {
             if let Some(key) = input {
                 assert!(menu.input(&[(key, false)], 2.0) == Outcome::None);
             }
             let active = !menu.take_frame_cancellation() && menu.closing.is_none();
             let mut selected = None;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut frame_output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 selected = menu.draw_steam_main(ui, screen, 1.0, 1.0, 2.0, active, true, &model, None, None, None, Default::default(), false);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut frame_output);
             selected
         };
         assert_eq!(frame(&mut menu, None), None);
@@ -9771,14 +9798,15 @@ mod power_tests {
         };
         for scale in [1.0, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut menu = Menu::new(0.0);
             menu.nav_sounds = false;
             menu.set_view(View::RunningGame(app));
-            let frame = |menu: &mut Menu, presses: &[(Press, bool)], events| {
+            let mut frame = |menu: &mut Menu, presses: &[(Press, bool)], events| {
                 let _ = menu.input(presses, 2.0);
                 let cancelled = menu.take_frame_cancellation();
                 let mut picked = None;
-                ctx.run_ui(egui::RawInput {
+                let mut frame_output = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), events, ..Default::default()
                 }, |ui| {
                     let (down, released) = ui.input(|i|
@@ -9787,7 +9815,8 @@ mod power_tests {
                     let active = !cancelled && !pointer_blocked && menu.closing.is_none();
                     picked = menu.draw_steam_main(ui, screen, scale, 1.0, 2.0, active, true,
                         &model, None, None, None, scope, false);
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut frame_output);
                 picked
             };
 
@@ -9812,6 +9841,7 @@ mod power_tests {
     fn steam_running_game_footer_paints_pad_select_and_back_on_nested_layers() {
         use super::super::steam_ui::glyphs::SteamGlyph;
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let footer = Rect::from_min_max(pos2(0.0, 680.0), screen.max);
         let mut menu = Menu::new(0.0);
@@ -9832,7 +9862,7 @@ mod power_tests {
                     ui.painter(), footer, &prompts, family, 1.0, false,
                 );
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(hit_rects.len(), 2);
             assert!(hit_rects.iter().all(|(_, rect)| rect.is_positive() && footer.contains(rect.center())));
             assert!(!out.shapes.is_empty());
@@ -9924,7 +9954,9 @@ mod power_tests {
             let (review, _) = review_snapshot(m.view, &state, &PowerStatus::default());
             m.review(&review, true);
             seed_stop_route(&mut m, &state);
-            focus_drawn_stop_action(&mut m, &state, &egui::Context::default());
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            focus_drawn_stop_action(&mut m, &state, &ctx, &mut textures);
             m
         };
         for presented in [None, Some(1)] {
@@ -10045,6 +10077,7 @@ mod power_tests {
         // geometry (397.6px list width, 68.16px row height, 2.84px group gap, 0px radius)
         // with zero power dispatch on idle frame.
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
         let model = steam_ui::modals::PowerModalModel {
@@ -10074,7 +10107,7 @@ mod power_tests {
                 assert!((signout_rect.top() - restart_rect.bottom() - 2.0 * 1.42).abs() < 0.1);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|s| matches!(&s.shape,
             egui::Shape::Rect(r) if r.corner_radius == egui::CornerRadius::ZERO
                 && (r.rect.width() - 280.0 * 1.42).abs() < 0.1)));

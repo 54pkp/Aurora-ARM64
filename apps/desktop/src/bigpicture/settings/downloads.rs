@@ -1413,6 +1413,7 @@ mod extension_availability_tests {
                 _ => None,
             });
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut bp = BigPicture::default();
             bp.open_settings_at(DOWNLOADS, 0.0);
             apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
@@ -1432,7 +1433,7 @@ mod extension_availability_tests {
                 assert_eq!(bp.page(), Page::Settings);
                 assert_eq!(bp.settings.section, DOWNLOADS);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(choice.is_none());
         }
         assert_eq!((settings.schedule_from, settings.schedule_to), (23, 6));
@@ -1677,6 +1678,7 @@ mod extension_availability_tests {
             order.iter().map(|id| (id.to_string(), caption.to_owned())).collect()
         };
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 480.0));
@@ -1713,7 +1715,7 @@ mod extension_availability_tests {
                     });
                 }
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             picked
         };
         let rows = ["41", final_id];
@@ -5710,6 +5712,7 @@ mod eject_view_tests {
             ("Expulsar unidad extraíble", "Mismo volumen", "Una aplicación todavía utiliza esta unidad extraíble. ".repeat(12), ["Cancelar", "Expulsar"]),
         ];
         let context = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&context);
         for (title, label, failure, buttons) in samples {
             for scale in [1.0, 1.25, 1.42, 1.5] {
@@ -5748,7 +5751,7 @@ mod eject_view_tests {
                             }
                         },
                     );
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                 }
             }
         }
@@ -5789,6 +5792,7 @@ mod eject_view_tests {
         });
         bp.focus.current = Some(Id::unique("bp-set-eject-confirm"));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let ticket_id = Id::unique(EJECT_TICKET);
         ctx.data_mut(|d| {
             d.insert_temp(ticket_id, EjectReview {
@@ -5806,7 +5810,7 @@ mod eject_view_tests {
             }
             assert!(!bp.settings.eject_back_pending);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let exact = Id::unique(("bp-set-row", STORAGE, "fixture-right-eject"));
         assert_eq!(bp.focus.current, Some(exact));
         assert_eq!(bp.settings.last_focus, Some(exact));
@@ -6964,6 +6968,7 @@ mod volume_snapshot_tests {
     #[test]
     fn w38_default_install_drive_stale_menu_disables_confirm_and_returns_to_the_origin() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let row = Id::unique(("bp-set-row", STORAGE, DEFAULT_INSTALL_DRIVE_ROW));
         let mut bp = BigPicture::default();
         bp.open_settings_at(STORAGE, 0.5);
@@ -6986,7 +6991,7 @@ mod volume_snapshot_tests {
                 let no_pick = bp.settings.listed_dropdown.draw(ui, ui.max_rect(), 1.0, &confirm, None).is_none();
                 result = Some((opened, stayed, closed, input_block, no_pick));
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             assert_eq!(result, Some((true, true, true, true, true)));
             assert!(!bp.settings.listed_dropdown.is_open());
             assert_eq!(bp.focus.current, Some(row));
@@ -8165,7 +8170,7 @@ fn w52_storage_detail_touch_drag_does_not_activate_a_row() {
                 clicked |= ui.interact(row, id.with("row"), egui::Sense::click()).clicked();
             },
         );
-        textures.with_frame(&mut output, |frame, output| {
+        let retiring = textures.with_frame(&mut output, |frame, output| {
             for primitive in ctx.tessellate(output.shapes.clone(), output.pixels_per_point) {
                 if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
                     assert!(frame.image(mesh.texture_id).is_some(), "mesh used an unbound texture");
@@ -8175,7 +8180,9 @@ fn w52_storage_detail_touch_drag_does_not_activate_a_row() {
             for &id in &output.textures_delta.free {
                 assert!(retiring.insert(id) && frame.image(id).is_some(), "free before upload");
             }
+            retiring
         });
+        for id in retiring { assert!(textures.image(id).is_none(), "retired texture still resident"); }
         (motion, clicked)
     };
 

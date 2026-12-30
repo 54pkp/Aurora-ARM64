@@ -17531,6 +17531,32 @@ fn wishlist_group_rows(rows:&[WishlistRow], members:&[AppId])->Vec<WishlistRow> 
     rows.iter().filter(|row| members.binary_search(&row.app_id).is_ok()).cloned().collect()
 }
 
+fn wishlist_group_control_id(
+    scope: WishlistGroupsScope,
+    watch_view: Option<u64>,
+    ready_request: Option<u64>,
+    is_loading: bool,
+    refused: bool,
+) -> Id {
+    private_ui_id((scope, watch_view, ready_request, is_loading, refused))
+}
+
+fn wishlist_group_ready_projection_id(
+    scope: WishlistGroupsScope,
+    group_id: u64,
+    request_id: u64,
+) -> Id {
+    private_ui_id((scope, group_id, request_id, true))
+}
+
+fn wishlist_group_pending_projection_id(
+    scope: WishlistGroupsScope,
+    group_id: u64,
+    watch_view: Option<u64>,
+) -> Id {
+    private_ui_id((scope, group_id, watch_view, false))
+}
+
 pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     use client::wishlist::{WishlistFilter, WishlistSort};
     use super::steam_skin_store_extra as ssse;
@@ -17740,7 +17766,7 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
                 .map(|rows|(snapshot.request_id(),rows)),
             _=>None,
         };
-        let control=Id::unique((group.scope,watches,ready.map(|(v,_)|v),is_loading,group.refused));
+        let control=wishlist_group_control_id(group.scope,watches,ready.map(|(v,_)|v),is_loading,group.refused);
         let armed=group.painted.is_some_and(|(old,version)|old.checked_add(1)==Some(frame)&&version==control)
             && ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard();
         let group_chip=|bp:&mut BigPicture, label:&str, key:&str, x:&mut f32, y:&mut f32|{
@@ -17797,7 +17823,7 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
                 && let Some(apps)=snapshot.member_app_ids(&f.app.state,id)
             {
                 selected_rows=Some(wishlist_group_rows(&all_rows,apps));
-                group_projection=Id::unique((group.scope,id,snapshot.request_id(),true));
+                group_projection=wishlist_group_ready_projection_id(group.scope,id,snapshot.request_id());
                 let name=row.name_for_current_visual_ui();
                 let duplicate_group=rows.iter().filter(|other|other.name_for_current_visual_ui().trim()==name.trim());
                 let total=duplicate_group.clone().count();
@@ -17806,7 +17832,7 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
                     format!("{position}/{total}  {name}  ({})",apps.len())
                 } else {format!("{name}  ({})",apps.len())});
             } else {
-                group_projection=Id::unique((group.scope,id,group.watch.as_ref().map(|w|w.view_id()),false));
+                group_projection=wishlist_group_pending_projection_id(group.scope,id,group.watch.as_ref().map(|w|w.view_id()));
                 group_unknown=Some(status.unwrap_or_else(||t!("Wishlist categories are unavailable.")));
             }
         } else if let Some(status)=status {
@@ -19060,7 +19086,7 @@ fn offline_store_detail<T>(visible: Option<bool>, cached: impl FnOnce() -> Optio
 }
 
 fn store_detail_action_focus_id(scope: impl std::hash::Hash, generation: u64, scale: f32, width: f32) -> Id {
-    Id::unique(("bp-sa-main", scope, generation, scale.to_bits(), width.to_bits()))
+    private_ui_id(("bp-sa-main", scope, generation, scale.to_bits(), width.to_bits()))
 }
 
 #[test]
@@ -19074,6 +19100,29 @@ fn m28v_store_detail_focus_does_not_follow_replaced_payload_or_scale() {
     assert_ne!(initial, id_at(8, 1.5, 1920.0, 13));
     assert_ne!(initial, id_at(8, 1.0, 900.0, 13));
     assert_ne!(initial.with("gift"), id_at(8, 1.0, 1920.0, 14).with("gift"));
+}
+
+#[test]
+fn m29yb_store_detail_action_focus_id_accepts_non_debug_scope_without_exposing_private_values() {
+    #[derive(Clone, Copy, Hash)]
+    struct OpaqueScope {
+        owner: u64,
+        epoch: u64,
+    }
+    let scope = OpaqueScope { owner: 76561198000000042, epoch: 9 };
+    let first = store_detail_action_focus_id(scope, 8, 1.0, 1920.0);
+    assert_eq!(first, store_detail_action_focus_id(scope, 8, 1.0, 1920.0));
+    assert_ne!(
+        first,
+        store_detail_action_focus_id(OpaqueScope { owner: 76561198000000043, ..scope }, 8, 1.0, 1920.0),
+    );
+    assert_ne!(
+        first,
+        store_detail_action_focus_id(OpaqueScope { epoch: 10, ..scope }, 8, 1.0, 1920.0),
+    );
+    let rendered = format!("{:?}", PrivateUiIdSource(("bp-sa-main", scope, 8_u64, 1.0_f32.to_bits(), 1920.0_f32.to_bits())));
+    assert_eq!(rendered, "<private UI identity>");
+    assert!(!rendered.contains("76561198000000042"));
 }
 
 // Product action identities are scoped to the exact accepted detail and
@@ -34523,6 +34572,51 @@ mod steam_skin_screens_tests {
         assert_eq!(wishlist_next_group(&[5,6,9],Some(9),false),Some(5));
         assert_eq!(wishlist_next_group(&[9,5,6],Some(9),true),Some(6));
         assert_eq!(wishlist_next_group(&[],Some(9),false),None);
+    }
+
+    #[test]
+    fn m29yb_wishlist_group_ids_isolate_scope_without_debug_leak() {
+        let base = WishlistGroupsScope {
+            owner: 76561198000000042,
+            epoch: 3,
+            login: 11,
+            connection: 17,
+            entered_at: 100,
+            page_epoch: 5,
+        };
+        let control = wishlist_group_control_id(base, Some(1), Some(2), false, false);
+        assert_eq!(control, wishlist_group_control_id(base, Some(1), Some(2), false, false));
+        assert_ne!(control, wishlist_group_control_id(base, Some(2), Some(2), false, false));
+        assert_ne!(control, wishlist_group_control_id(base, Some(1), Some(3), false, false));
+        assert_ne!(control, wishlist_group_control_id(base, Some(1), Some(2), true, false));
+        assert_ne!(control, wishlist_group_control_id(base, Some(1), Some(2), false, true));
+
+        let ready = wishlist_group_ready_projection_id(base, 9, 44);
+        assert_eq!(ready, wishlist_group_ready_projection_id(base, 9, 44));
+        assert_ne!(ready, wishlist_group_ready_projection_id(base, 10, 44));
+        assert_ne!(ready, wishlist_group_ready_projection_id(base, 9, 45));
+
+        let pending = wishlist_group_pending_projection_id(base, 9, Some(44));
+        assert_eq!(pending, wishlist_group_pending_projection_id(base, 9, Some(44)));
+        assert_ne!(pending, wishlist_group_pending_projection_id(base, 9, None));
+        assert_ne!(pending, ready);
+
+        for other in [
+            WishlistGroupsScope { owner: base.owner + 1, ..base },
+            WishlistGroupsScope { epoch: base.epoch + 1, ..base },
+            WishlistGroupsScope { login: base.login + 1, ..base },
+            WishlistGroupsScope { connection: base.connection + 1, ..base },
+            WishlistGroupsScope { entered_at: base.entered_at + 1, ..base },
+            WishlistGroupsScope { page_epoch: base.page_epoch + 1, ..base },
+        ] {
+            assert_ne!(control, wishlist_group_control_id(other, Some(1), Some(2), false, false));
+            assert_ne!(ready, wishlist_group_ready_projection_id(other, 9, 44));
+            assert_ne!(pending, wishlist_group_pending_projection_id(other, 9, Some(44)));
+        }
+
+        let rendered = format!("{:?}", PrivateUiIdSource((base, Some(1_u64), Some(2_u64), false, false)));
+        assert_eq!(rendered, "<private UI identity>");
+        assert!(!rendered.contains("76561198000000042"));
     }
 
     #[test]

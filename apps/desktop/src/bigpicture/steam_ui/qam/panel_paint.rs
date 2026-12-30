@@ -2005,6 +2005,7 @@ fn w52_soundtrack_cover_geometry_is_square_and_never_owns_transport() {
 #[test]
 fn w52_soundtrack_cover_paints_only_current_synthetic_texture_and_clips() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let old = ctx.load_texture(
         "old album red block", egui::ColorImage::filled([8, 16], Color32::RED),
         egui::TextureOptions::NEAREST);
@@ -2027,18 +2028,25 @@ fn w52_soundtrack_cover_paints_only_current_synthetic_texture_and_clips() {
                     "Synthetic track", Some("Synthetic album"), texture, false,
                     [SoundtrackControlVisual { glyph: ">", available: true, focused: false }; 3], scale);
             });
-            out.textures_delta.clear();
-            let mut ids = Vec::new();
-            for clipped in out.shapes {
-                if let Shape::Mesh(mesh) = clipped.shape
-                    && (mesh.texture_id == old.id() || mesh.texture_id == new.id())
-                {
-                    assert_eq!(clipped.clip_rect, clip.intersect(layout.title));
-                    assert!(mesh.vertices.iter().all(|vertex| art.expand(0.001).contains(vertex.pos)));
-                    ids.push(mesh.texture_id);
+            textures.with_frame(&mut out, |frame, out| {
+                let mut ids = Vec::new();
+                for clipped in &out.shapes {
+                    if let Shape::Mesh(mesh) = &clipped.shape
+                        && (mesh.texture_id == old.id() || mesh.texture_id == new.id())
+                    {
+                        assert_eq!(clipped.clip_rect, clip.intersect(layout.title));
+                        assert!(mesh.vertices.iter().all(|vertex| art.expand(0.001).contains(vertex.pos)));
+                        ids.push(mesh.texture_id);
+                    }
                 }
-            }
-            assert_eq!(ids, wanted.into_iter().collect::<Vec<_>>());
+                assert_eq!(ids, wanted.into_iter().collect::<Vec<_>>());
+                if let Some(id) = wanted {
+                    let image = frame.image(id).expect("selected album texture uploaded");
+                    let (size, ink) = if id == old.id() { ([8, 16], Color32::RED) } else { ([16, 8], Color32::BLUE) };
+                    assert_eq!(image.size, size);
+                    assert!(image.pixels.iter().all(|pixel| *pixel == ink));
+                }
+            });
         }
     }
 }
@@ -3769,6 +3777,7 @@ mod tests {
     #[test]
     fn w52_qam_slider_pop_paints_and_hits_within_one_logical_lane() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(32.0, 14.0), vec2(800.0, 600.0));
         for s in [0.85_f32, 1.0, 1.25, 1.42, 1.5] {
             for units in [24.0, 68.0, 300.0] {
@@ -3802,7 +3811,7 @@ mod tests {
                             g,
                         ),
                     );
-                    output.textures_delta.clear();
+                    textures.finish(&mut output);
                     assert!(output.shapes.iter().any(|clipped| {
                         matches!(&clipped.shape, Shape::Circle(c)
                             if c.fill == QamPalette::WHITE && c.center == center
@@ -3817,6 +3826,7 @@ mod tests {
     #[test]
     fn w52_qam_compact_switch_keeps_copy_and_overshoot_out_of_its_neighbor() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(32.0, 14.0), vec2(800.0, 600.0));
         let label = "Wireless power saving on this exceptionally small panel";
         for s in [0.85_f32, 1.0, 1.25, 1.42, 1.5] {
@@ -3836,7 +3846,7 @@ mod tests {
                             true, false, s, Some((thumb, rail)),
                         ),
                     );
-                    output.textures_delta.clear();
+                    textures.finish(&mut output);
                     let mut has_copy = false;
                     let mut has_face = false;
                     let mut has_thumb = false;
@@ -3870,6 +3880,7 @@ mod tests {
     #[test]
     fn w41_qam_unknown_night_mode_keeps_pill_without_either_thumb() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0));
         for scale in [1.42_f32, 1.42 * 1.25, 1.42 * 1.50] {
             let row = Rect::from_min_size(pos2(100.0, 100.0), vec2(660.0, TOGGLE_ROW_HEIGHT_CSS * scale));
@@ -3890,7 +3901,7 @@ mod tests {
                             "Night mode", true, scale),
                     },
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let mut pill = false;
                 let mut thumbs = Vec::new();
                 for shape in &out.shapes {
@@ -3917,6 +3928,7 @@ mod tests {
     #[test]
     fn w06_battery_summary_fixture_diagnostics_do_not_move_or_paint_ink() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let pane = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 100.0));
         let row = Rect::from_min_size(pos2(0.0, 15.0), vec2(300.0, 60.0));
         let mut previous = None;
@@ -3928,7 +3940,7 @@ mod tests {
                     false, true, "Full", detail, false, 1.0,
                 ),
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let text: Vec<_> = out.shapes.iter().filter_map(|item| match &item.shape {
                 Shape::Text(t) => Some((t.galley.text(), t.pos)),
                 _ => None,
@@ -3947,6 +3959,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         for (dpr, text_pct) in [(1.0, 100), (1.25, 125), (REFERENCE_DPR, 100), (1.5, 150)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
             input.viewports.entry(egui::ViewportId::ROOT).or_default()
                 .native_pixels_per_point = Some(dpr);
@@ -3968,7 +3981,7 @@ mod tests {
                     cases.push((label, row, span));
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(cases.len(), 6);
             for (index, (label, row, span)) in cases.into_iter().enumerate() {
                 let (shape, clip) = out.shapes.iter().find_map(|item| match &item.shape {
@@ -4021,6 +4034,7 @@ mod tests {
     fn w52_qam_audio_ink_distinguishes_volume_from_mute_and_missing_readback() {
         use QamRowIcon::*;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         let cases = [
             (VolumeSpeaker, 0.35, VolumeSpeaker, 2, 0, 0),
@@ -4055,7 +4069,7 @@ mod tests {
                                 g,
                             ),
                         );
-                        output.textures_delta.clear();
+                        textures.finish(&mut output);
                         let shapes = output.shapes.iter()
                             .filter(|painted| painted.clip_rect == icon_rect);
                         let mut paths = 0;
@@ -4090,6 +4104,7 @@ mod tests {
     #[test]
     fn w52_qam_night_keeps_a_real_open_crescent_and_stays_left_of_the_switch() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         for s in [1.0_f32, 1.25, 1.42, 1.5] {
             // Narrower than the stock 300 CSS row, with the icon column still present.
@@ -4112,7 +4127,7 @@ mod tests {
                         }
                     },
                 );
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 let painted = output.shapes.iter().find(|painted| matches!(&painted.shape, Shape::Mesh(_)))
                     .expect("crescent mesh");
                 let Shape::Mesh(mesh) = &painted.shape else { unreachable!() };
@@ -4134,6 +4149,7 @@ mod tests {
     #[test]
     fn w52_qam_rail_badges_never_share_ink_with_the_focus_pop_or_another_slot() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         for (w, h) in [(29.0, 24.0), (68.0, 90.0)] {
             let slot = Rect::from_min_size(pos2(18.0, 21.0), vec2(w, h));
@@ -4166,7 +4182,7 @@ mod tests {
                                 slot, icon, true, true, dot, count, s, pop,
                             ),
                         );
-                        output.textures_delta.clear();
+                        textures.finish(&mut output);
                         let has_marker = output.shapes.iter().any(|painted| match &painted.shape {
                             Shape::Circle(c) => dot && c.fill == QamPalette::PLUGIN_DOT_ORANGE,
                             Shape::Rect(r) => !dot && r.rect == marker && r.fill == QamPalette::ACCENT_BLUE,
@@ -4327,6 +4343,7 @@ mod tests {
                 ([1918.0, 1080.0], true, false),
             ] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ctx.set_pixels_per_point(ppp);
                 let screen = Rect::from_min_size(pos2(7.0, 11.0), vec2(physical[0] / ppp, physical[1] / ppp));
                 for zoom in [1.0_f32, 1.25, 1.5] {
@@ -4335,7 +4352,7 @@ mod tests {
                         state.is_ingame = game;
                         state.extent = extent;
                         let s = REFERENCE_DPR * zoom / ppp;
-                        ctx.run_ui(egui::RawInput {
+                        let mut out = ctx.run_ui(egui::RawInput {
                             screen_rect: Some(screen), ..Default::default()
                         }, |ui| {
                             assert!((ui.ctx().pixels_per_point() - ppp).abs() < 0.001);
@@ -4347,7 +4364,8 @@ mod tests {
                             assert!(((screen.right() - g.panel_rect.left()) * ppp - width * extent).abs() < 0.02);
                             assert_eq!(g.content_pane.left(), g.rail_rect.right());
                             assert_eq!(g.exposed_backdrop.right(), g.panel_rect.left());
-                        }).textures_delta.clear();
+                        });
+                        textures.finish(&mut out);
                     }
                 }
             }
@@ -4357,6 +4375,7 @@ mod tests {
     #[test]
     fn w52_qam_shell_waits_for_visible_divider_pixel_and_bounds_header() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         for (extent, has_panel, has_divider, has_header) in [
             (0.0, false, false, false),
@@ -4379,7 +4398,7 @@ mod tests {
                 paint_qam_shell(&p, &g, 2.13);
                 paint_qam_header(&p, &g, "Quick Settings", 2.13);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let mut panel = false;
             let mut divider = false;
             let mut header = false;
@@ -4409,11 +4428,12 @@ mod tests {
         let dpr = 1.42_f32;
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0 / dpr, 1080.0 / dpr));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut res = None;
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             res = Some(paint_qam_overlay(ui.painter(), screen, 1.0, &golden_quick_settings(&extra)));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let res = res.unwrap();
         // Core 8 rows (brightness, volume, mic, 4 toggles, auto-scale) fit completely cleanly.
         assert_eq!(res.visible_rows, 8);
@@ -4443,7 +4463,7 @@ mod tests {
         let mut out2 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             scrolled_res = Some(paint_qam_overlay(ui.painter(), screen, 1.0, &scrolled_state));
         });
-        out2.textures_delta.clear();
+        textures.finish(&mut out2);
         let refresh = out2.shapes.iter().find_map(|e| match &e.shape {
             Shape::Text(t) if t.galley.text() == "刷新设备" => Some(Rect::from_min_size(t.pos, t.galley.size())),
             _ => None,
@@ -4455,6 +4475,7 @@ mod tests {
     #[test]
     fn quick_settings_performance_soundtrack_help_render_cleanly_at_all_scales() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         for (w, h, s) in [(1280.0, 720.0, 1.0), (1352.11, 760.56, 1.0), (1920.0, 1080.0, 1.5), (640.0, 480.0, 0.85)] {
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
             let perf = QamOverlayState {
@@ -4587,14 +4608,14 @@ mod tests {
                     assert!(res.geometry.panel_rect.width() <= screen.width() * 0.90 + 0.01);
                     assert!(res.visible_rows >= 1);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert!(!out.shapes.is_empty());
             }
             let mut dd_out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let r = paint_qam_dropdown_overlay(ui.painter(), screen, &["节能", "均衡", "性能", "取消"], 1, true, s);
                 assert!(r.is_positive() && r.width() <= screen.width() * 0.90 + 0.01);
             });
-            dd_out.textures_delta.clear();
+            textures.finish(&mut dd_out);
             assert!(!dd_out.shapes.is_empty());
         }
     }

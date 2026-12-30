@@ -1279,7 +1279,7 @@ mod bound_library_strip_tests {
                 None,
             );
         });
-        out.textures_delta.clear(); // This assertion reads shapes, not a rendered frame.
+        crate::test_textures::FrameTextures::default().finish(&mut out);
         let surfaces = out.shapes.iter().filter(|shape| {
             matches!(&shape.shape, egui::Shape::Rect(r)
                 if r.fill == SpPalette::SURFACE_TRANSLUCENT_15 && r.rect.top() > 400.0)
@@ -1591,7 +1591,7 @@ mod controller_bridge_tests {
         }, |ui| {
             paint_controller_layout_shell_diagnostic(ui.painter(), view, 1.0, Lang::English);
         });
-        out.textures_delta.clear();
+        crate::test_textures::FrameTextures::default().finish(&mut out);
         let labels: Vec<_> = out.shapes.iter().filter_map(|clipped| match &clipped.shape {
             egui::Shape::Text(text) => Some(text.galley.text()),
             _ => None,

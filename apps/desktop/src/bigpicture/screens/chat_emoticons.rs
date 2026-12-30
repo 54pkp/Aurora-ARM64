@@ -1812,6 +1812,7 @@ pub(super) fn draw_tray(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     #[test]
     fn group_emoji_variants_back_keeps_long_draft_and_original_entry() {
@@ -1916,10 +1917,12 @@ mod tests {
             bp.drafts.text = "你\nni\u{30c}好".into();
             bp.osk.caret = 4; // between i and its combining caron
             let ctx = egui::Context::default();
-            ctx.run_ui(Default::default(), |ui| {
+            let mut textures = FrameTextures::default();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 bp.drafts.observe_reader(ui.ctx(), &state, 1, bp.page_focus_epoch, target, true);
-            }).textures_delta.clear();
-            ctx.run_ui(Default::default(), |ui| {
+            });
+            textures.finish(&mut out);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 let frame = ui.ctx().cumulative_frame_nr();
                 bp.drafts.observe_reader(ui.ctx(), &state, 1, bp.page_focus_epoch, target, true);
                 let pick = PickerEdit::new(&bp, &state, target, frame, 1);
@@ -1937,8 +1940,9 @@ mod tests {
                 bp.drafts.observe_reader(ui.ctx(), &state, 1, bp.page_focus_epoch, target, true);
                 assert!(!pick.apply(&mut bp, &state, frame, false, "😀"));
                 assert_eq!(bp.drafts.text, "你\nni\u{30c}好");
-            }).textures_delta.clear();
-            ctx.run_ui(Default::default(), |ui| {
+            });
+            textures.finish(&mut out);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 let frame = ui.ctx().cumulative_frame_nr();
                 bp.drafts.observe_reader(ui.ctx(), &state, 1, bp.page_focus_epoch, target, true);
                 let stale_login = PickerEdit::new(&bp, &state, target, frame, 7);
@@ -1962,7 +1966,8 @@ mod tests {
                 assert!(bp.drafts.reader_edge_retired());
                 bp.drafts.request(target);
                 assert!(bp.drafts.take_send(1, target, true, false).is_none());
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -1994,11 +1999,13 @@ mod tests {
             bp.osk.sync_target(Id::unique(("bp-osk-chat", target)), &bp.drafts.text);
             bp.osk.caret = 4;
             let ctx = egui::Context::default();
-            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            let mut textures = FrameTextures::default();
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 bp.drafts.observe_reader(ui.ctx(), &state, 1, bp.page_focus_epoch, target, true);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             // Pick an emoticon while scrolled up reading history.
-            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 let frame = ui.ctx().cumulative_frame_nr();
                 bp.drafts.observe_reader(ui.ctx(), &state, 1, bp.page_focus_epoch, target, true);
                 bp.drafts.render_connected(target, true);
@@ -2008,22 +2015,24 @@ mod tests {
                 assert_eq!(bp.drafts.text, "合成回复😀");
                 assert!(!bp.chat_follow, "inserting an emoticon must not steal reading position");
                 assert_eq!(bp.focus.current, Some(super::super::chat_input_id()));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             // Neutral release frame must request repaint to settle editor/Pinyin admission.
             let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 bp.drafts.observe_reader(ui.ctx(), &state, 1, bp.page_focus_epoch, target, true);
                 bp.drafts.render_connected(target, true);
                 assert!(!bp.drafts.accepts_editor_input_for(&state, target));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero()));
             // Next settled frame: composer and Pinyin candidate bar are reachable again.
-            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 bp.drafts.observe_reader(ui.ctx(), &state, 1, bp.page_focus_epoch, target, true);
                 bp.drafts.render_connected(target, true);
                 assert!(bp.drafts.accepts_editor_input_for(&state, target));
                 assert!(!bp.chat_follow);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -2508,6 +2517,7 @@ mod tests {
     fn steam_skin_emoticon_cell_suppresses_outer_ring_only_when_steam_and_focused() {
         let count_ring_shapes = |steam_skin: bool, focused_target: bool| -> usize {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             if steam_skin {
                 ctx.data_mut(|d| {
                     d.insert_temp(
@@ -2528,7 +2538,7 @@ mod tests {
                 apply_cell_focus_ring(&mut bp, cell, 1.0, steam_skin, hit.focused && focused_target);
                 bp.focus.paint_ring(ui, &ui::Theme::default(), 1.0, 10.0, screen);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             output
                 .shapes
                 .iter()
@@ -2817,6 +2827,7 @@ mod tests {
     fn w52_quick_emote_scale_native_touch_selects_one_final_cell() {
         use egui::{Event, TouchPhase};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let scope = Id::new("synthetic-friend-visit");
         let other_scope = Id::new("synthetic-other-visit");
         let steam = PickerItem::Emoticon { name: "synthetic_long_steam_name".into() };
@@ -2862,7 +2873,7 @@ mod tests {
                     assert!(!chosen_cell(Some(id), b, true, false).1);
                 }
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 
@@ -2892,6 +2903,7 @@ mod tests {
     fn w52_picker_wheel_visits_long_collection_by_finite_pages() {
         use egui::{Event, Modifiers, MouseWheelSource as Source, MouseWheelUnit, TouchPhase};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let wheel = |y, x, source, phase, modifiers| Event::MouseWheel {
             unit: MouseWheelUnit::Line, delta: vec2(x, y), source, phase, modifiers,
         };
@@ -2926,7 +2938,7 @@ mod tests {
                 { index = dest; }
                 assert_eq!(index, expected);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
         assert_eq!(tray_wheel_index(0, 0, 6, true), None);
         assert_eq!(tray_wheel_index(0, 2, 0, true), None);

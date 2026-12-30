@@ -539,10 +539,12 @@ pub(super) fn paint_main_menu_bottom_shadow(p: &Painter, panel: Rect, s: f32) {
 #[cfg(test)]
 mod dark_tint_tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     #[test]
     fn w41_squeezed_running_title_keeps_icon_visible_text_and_caret() {
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let title="A very long synthetic running title ".repeat(32);
         let scale=2.85; // 1.9 baseline times 150% accessibility
         assert_eq!(menu_content_geometry_scale(240.0*scale,scale),scale);
@@ -554,7 +556,7 @@ mod dark_tint_tests {
                     &title,icons::CARET_RIGHT,icons::PLAY,false,true,true,true,1.0,false,1.1,
                     |r|{icon=Some(r);true});
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let icon=icon.expect("running icon");
             assert!(rect.contains_rect(icon));
             let mut title_clip=None;
@@ -580,6 +582,7 @@ mod dark_tint_tests {
     #[test]
     fn m28c_long_running_title_preserves_gap_before_caret_at_142_and_150() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let title = "超长运行游戏名称 Super Long Running Game Title ".repeat(16);
         for s in [1.42_f32, 1.50_f32] {
             for title_kind in [MenuTitle::SteamGame, MenuTitle::Shortcut] {
@@ -598,7 +601,7 @@ mod dark_tint_tests {
                             |r| { icon = Some(r); true },
                         );
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let icon = icon.expect("running icon");
                     let title_clip = out.shapes.iter().find_map(|sh| match &sh.shape {
                         Shape::Text(t) if t.galley.job.text == title => Some(sh.clip_rect),
@@ -621,6 +624,7 @@ mod dark_tint_tests {
     #[test]
     fn w41_squeezed_running_controls_wrap_within_the_actual_row() {
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let title="Exceptionally long synthetic control label ".repeat(30);
         let scale=2.85;
         for width in [120.0,160.0] {
@@ -631,7 +635,7 @@ mod dark_tint_tests {
                     &title,"",icons::GEAR,false,false,false,true,1.0,false,1.1,
                     |r|{icon=Some(r);true});
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let icon=icon.expect("control icon");
             assert!(rect.contains_rect(icon));
             let (text,clip)=out.shapes.iter().find_map(|sh|match &sh.shape {
@@ -676,6 +680,7 @@ mod dark_tint_tests {
     #[test]
     fn official_main_menu_mask_reuses_cpu_cache_and_preserves_tint_and_placement() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let rect = Rect::from_center_size(pos2(40.0, 40.0), vec2(20.0, 30.0));
         let mut before = None;
         for fg in [Color32::WHITE, Color32::BLACK] {
@@ -688,7 +693,7 @@ mod dark_tint_tests {
                     before = Some(runs);
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let mesh = out.shapes.iter().find_map(|s| match &s.shape {
                 Shape::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color == fg) => Some(mesh),
                 _ => None,
@@ -706,12 +711,13 @@ mod dark_tint_tests {
         let ancestor = Rect::from_min_max(pos2(10.0, 30.0), pos2(790.0, 570.0));
         for (extent, alpha) in [(1.0, 179), (0.5, 89), (2.0, 179), (0.0, 0), (-1.0, 0), (f32::NAN, 0)] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let p = ui.painter().with_clip_rect(ancestor);
                 paint_launcher_dark_tint(&p, body, extent);
                 paint_launcher_dark_tint(&p, Rect::NOTHING, extent);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             let fills: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
                 egui::Shape::Rect(r) if r.rect == body => Some((r.fill, s.clip_rect)),
                 _ => None,
@@ -727,6 +733,7 @@ mod dark_tint_tests {
     #[test]
     fn main_menu_row_never_paints_counts_and_only_settings_accepts_pending_mark() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
         let row = Rect::from_min_size(pos2(0.0, 100.0), vec2(240.0, 48.0) * 1.42);
         for (icon, mark, label, expected) in [
@@ -744,7 +751,7 @@ mod dark_tint_tests {
                         false
                     });
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let gear = gear.expect("icon layout");
             let upper_right = Rect::from_min_max(pos2(gear.center().x, gear.top()), pos2(gear.right(), gear.center().y));
             assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
@@ -774,6 +781,7 @@ mod dark_tint_tests {
     #[test]
     fn m25a_home_active_marker_does_not_follow_library_keyboard_or_touch_focus() {
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         for s in [1.0,1.42,1.5] {
             let home=Rect::from_min_size(pos2(10.0,20.0),vec2(240.0*s,48.0*s));
             let library=home.translate(vec2(0.0,home.height()));
@@ -783,7 +791,8 @@ mod dark_tint_tests {
                     false,true,false,false,0.0,false,1.1,|_|false);
                 paint_main_menu_row_face(ui.painter(),library,MenuPane::Root,s,"Library","",icons::BOOKS,
                     false,false,false,true,0.0,false,1.1,|_|false);
-            });out.textures_delta.clear();
+            });
+            textures.finish(&mut out);
             let marks:Vec<_>=out.shapes.iter().filter_map(|shape|match &shape.shape {
                 Shape::Rect(r) if r.fill==SpPalette::BLUE_8=>Some(r.rect),_=>None,
             }).collect();
@@ -797,6 +806,7 @@ mod dark_tint_tests {
     #[test]
     fn root_rows_use_sharp_focus_distinct_active_vs_inactive_surface_and_filled_icons() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let row = Rect::from_min_size(pos2(0.0, 200.0), vec2(240.0, 48.0));
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
         // 1. Active + focused row ("Home") uses sharp r=0 + 20% white + 5px blue pill + filled house.
@@ -806,7 +816,7 @@ mod dark_tint_tests {
                 false, true, false, true, 0.0, false, 1.1, |_| false,
             );
         });
-        active_out.textures_delta.clear();
+        textures.finish(&mut active_out);
         assert!(active_out.shapes.iter().any(|s| matches!(&s.shape,
             Shape::Rect(r) if r.rect == row && r.corner_radius == CornerRadius::ZERO
                 && r.fill == SpPalette::SURFACE_TRANSLUCENT_20)));
@@ -829,7 +839,7 @@ mod dark_tint_tests {
                 false, false, false, true, 0.0, false, 1.1, |_| false,
             );
         });
-        settings_out.textures_delta.clear();
+        textures.finish(&mut settings_out);
         assert!(settings_out.shapes.iter().any(|s| matches!(&s.shape,
             Shape::Rect(r) if r.rect == row && r.corner_radius == CornerRadius::ZERO
                 && r.fill == Color32::from_rgba_unmultiplied(255, 255, 255, 26))));
@@ -855,7 +865,7 @@ mod dark_tint_tests {
                     false, idx == 0, false, idx == 0, 0.0, false, if idx == 0 { 1.1 } else { 1.0 }, |_| false,
                 );
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(
                 !out.shapes.iter().any(|s| matches!(&s.shape,
                     Shape::Text(t) if t.galley.job.text == glyph)),
@@ -876,7 +886,7 @@ mod dark_tint_tests {
                 false, false, false, true, 0.0, false, 1.0, |_| false,
             );
         });
-        running_out.textures_delta.clear();
+        textures.finish(&mut running_out);
         assert!(running_out.shapes.iter().any(|s| matches!(&s.shape,
             Shape::Rect(r) if r.rect == row && r.corner_radius == CornerRadius::same(8))));
         assert!(!running_out.shapes.iter().any(|s| matches!(&s.shape,

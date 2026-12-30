@@ -1484,12 +1484,17 @@ mod admission_tests {
 
         // Drain initialization repaints; thereafter the only timed repaint
         // comes from loading the visible cover, with no worker or real I/O.
-        for _ in 0..3 { ctx.run_ui(Default::default(), |_| {}).textures_delta.clear(); }
-        let visible_poll = || {
-            let out = ctx.run_ui(Default::default(), |ui| {
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(Default::default(), |_| {});
+            textures.finish(&mut output);
+        }
+        let mut visible_poll = || {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 assert!(matches!(loader.load(ui.ctx(), &uri, SizeHint::default()),
                     Ok(ImagePoll::Pending { .. })));
             });
+            textures.finish(&mut out);
             let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
             assert!(delay > Duration::ZERO && delay <= PENDING_REPAINT, "pending cover wake: {delay:?}");
         };

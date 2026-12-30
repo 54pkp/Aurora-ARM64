@@ -1311,6 +1311,7 @@ mod tests {
         use crate::bigpicture::steam_ui::controller::controller_calibration_paint::controller_deep_bridge::stacked_property_controller;
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for scale in [0.85, 1.0, 1.25, 1.5] {
                 let title = "Long localized game title ".repeat(40);
@@ -1331,7 +1332,7 @@ mod tests {
                 assert_eq!(selector_hit_rect(row, field, row), row);
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -1364,6 +1365,7 @@ mod tests {
     #[test]
     fn w51_sort_name_field_stays_reachable_under_wrapped_copy() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for scale in [0.85, 1.0, 1.25, 1.5] {
                 for width in [320.0, 640.0, 1000.0] {
@@ -1378,12 +1380,13 @@ mod tests {
                 }
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
     fn w52_sort_name_caret_uses_the_visible_scrolled_text() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for s in [1.0, 1.25, 1.5] {
                 let clip = Rect::from_min_size(pos2(20.0, 24.0), vec2(410.0, 250.0));
@@ -1408,7 +1411,7 @@ mod tests {
                 assert_eq!(ed.draft, name);
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     fn ime_editor(scope: Binding, text: &str) -> Editor {
@@ -1416,12 +1419,18 @@ mod tests {
             egui::ViewportId::ROOT)
     }
 
-    fn sort_ime_frame(ctx: &egui::Context, ed: &mut Editor, events: Vec<egui::Event>) -> SortNameEnter {
-        sort_ime_frame_and_reservation(ctx, ed, events).0
+    fn sort_ime_frame(
+        ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
+        ed: &mut Editor,
+        events: Vec<egui::Event>,
+    ) -> SortNameEnter {
+        sort_ime_frame_and_reservation(ctx, textures, ed, events).0
     }
 
     fn sort_ime_frame_and_reservation(
         ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
         ed: &mut Editor,
         events: Vec<egui::Event>,
     ) -> (SortNameEnter, bool) {
@@ -1435,7 +1444,7 @@ mod tests {
             result = (sort_name_enter(enter, false, false, edit_frame, &ed.native_ime.preedit), enter);
             ed.native_ime.offered = Some(ui.ctx().cumulative_frame_nr());
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         result
     }
 
@@ -1464,29 +1473,30 @@ mod tests {
         assert_eq!(sort_name_enter(true, false, false, false, &SortNamePreedit::None), Apply);
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut ed = ime_editor((7, 3, 42, 1, 0), "排序");
-        assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![]), Ignore);
+        assert_eq!(sort_ime_frame(&ctx, &mut textures, &mut ed, vec![]), Ignore);
         assert_eq!(
-            sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_preedit("ni"), sort_enter(true)]),
+            sort_ime_frame_and_reservation(&ctx, &mut textures, &mut ed, vec![sort_preedit("ni"), sort_enter(true)]),
             (Ignore, true),
         );
         assert_eq!(ed.draft, "排序");
         assert_eq!(ed.preview().0.as_ref(), "排序ni");
-        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(true)]), (Ignore, false));
-        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(false)]), (Ignore, false));
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut textures, &mut ed, vec![sort_enter(true)]), (Ignore, false));
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut textures, &mut ed, vec![sort_enter(false)]), (Ignore, false));
         // An independent Enter while the existing candidate is still live is
         // reserved but may not Apply, even without another Preedit event.
-        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(true)]), (Ignore, true));
-        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(false)]), (Ignore, false));
-        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut textures, &mut ed, vec![sort_enter(true)]), (Ignore, true));
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut textures, &mut ed, vec![sort_enter(false)]), (Ignore, false));
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut textures, &mut ed, vec![
             sort_preedit(""), egui::Event::Ime(egui::ImeEvent::Commit("你👩‍💻e\u{301}".into())),
             sort_enter(true),
         ]), (Ignore, true));
         assert_eq!(ed.draft, "排序你👩‍💻e\u{301}");
         assert!(ed.native_ime.preview.is_empty());
-        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(true)]), (Ignore, false));
-        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(false)]), (Ignore, false));
-        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(true)]), (Apply, true));
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut textures, &mut ed, vec![sort_enter(true)]), (Ignore, false));
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut textures, &mut ed, vec![sort_enter(false)]), (Ignore, false));
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut textures, &mut ed, vec![sort_enter(true)]), (Apply, true));
     }
 
     #[test]
@@ -1494,13 +1504,14 @@ mod tests {
         use SortNameEnter::{Apply, None as Ignore};
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut ed = ime_editor((7, 3, 42, 1, 0), "Draft");
-        assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![]), Ignore);
-        assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("ni")]), Ignore);
+        assert_eq!(sort_ime_frame(&ctx, &mut textures, &mut ed, vec![]), Ignore);
+        assert_eq!(sort_ime_frame(&ctx, &mut textures, &mut ed, vec![sort_preedit("ni")]), Ignore);
         assert_eq!(ed.draft, "Draft");
         // The key may precede the platform commit in the native event batch.
         assert_eq!(
-            sort_ime_frame_and_reservation(&ctx, &mut ed, vec![
+            sort_ime_frame_and_reservation(&ctx, &mut textures, &mut ed, vec![
                 sort_enter(true),
                 sort_preedit(""),
                 egui::Event::Ime(egui::ImeEvent::Commit("\u{306b}".into())),
@@ -1509,12 +1520,12 @@ mod tests {
         );
         assert_eq!(ed.draft, "Draft\u{306b}");
         assert!(ed.native_ime.preview.is_empty());
-        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(true)]), (Ignore, false));
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut textures, &mut ed, vec![sort_enter(true)]), (Ignore, false));
         assert_eq!(
-            sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(false), sort_enter(true)]),
+            sort_ime_frame_and_reservation(&ctx, &mut textures, &mut ed, vec![sort_enter(false), sort_enter(true)]),
             (Apply, true),
         );
-        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(true)]), (Ignore, false));
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut textures, &mut ed, vec![sort_enter(true)]), (Ignore, false));
         assert_eq!(ed.draft, "Draft\u{306b}");
     }
 
@@ -1525,19 +1536,20 @@ mod tests {
             text: text.into(), active_range_chars,
         });
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut ed = ime_editor((7, 3, 42, 1, 0), "甲乙");
         ed.keyboard.caret = 1;
-        sort_ime_frame(&ctx, &mut ed, vec![]);
+        sort_ime_frame(&ctx, &mut textures, &mut ed, vec![]);
         let word = "中文👩‍💻好";
         // Scalar indices 3..4 are inside the joined emoji. The selection
         // is projected past the existing 甲, not over the whole preedit.
-        sort_ime_frame(&ctx, &mut ed, vec![pre(word, Some(3..4))]);
+        sort_ime_frame(&ctx, &mut textures, &mut ed, vec![pre(word, Some(3..4))]);
         assert_eq!(ed.preview(), (std::borrow::Cow::Borrowed("甲中文👩‍💻好乙"), 6, Some(3..6)));
         // The filtered tab still counts in the platform's scalar indices.
         // A collapsed cursor snaps forward, with no selection.
-        sort_ime_frame(&ctx, &mut ed, vec![pre("文\t👩‍💻", Some(4..4))]);
+        sort_ime_frame(&ctx, &mut textures, &mut ed, vec![pre("文\t👩‍💻", Some(4..4))]);
         assert_eq!(ed.preview(), (std::borrow::Cow::Borrowed("甲文👩‍💻乙"), 5, None));
-        sort_ime_frame(&ctx, &mut ed, vec![pre("字", Some(usize::MAX..usize::MAX))]);
+        sort_ime_frame(&ctx, &mut textures, &mut ed, vec![pre("字", Some(usize::MAX..usize::MAX))]);
         assert_eq!(ed.preview(), (std::borrow::Cow::Borrowed("甲字乙"), 2, None));
         assert_eq!(ed.draft, "甲乙");
         assert_eq!(ed.keyboard.caret, 1);
@@ -1547,11 +1559,12 @@ mod tests {
     fn w52_sort_name_long_preview_does_not_display_half_a_candidate() {
         use egui::{Event, ImeEvent};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut ed = ime_editor((7, 3, 42, 1, 0), "既有标题");
         // The opening layout policy legitimately retires a pre-setup
         // selection. Select after the first settled/armed editor frame, as
         // a real user would; do not undo that lifecycle reset in production.
-        sort_ime_frame(&ctx, &mut ed, vec![]);
+        sort_ime_frame(&ctx, &mut textures, &mut ed, vec![]);
         ed.keyboard.selected_all = true;
         assert!(ed.keyboard.selected_all);
         let prefix = "界".repeat(MAX_CHARS - 1);
@@ -1560,12 +1573,12 @@ mod tests {
             let pre = Event::Ime(ImeEvent::Preedit {
                 text: word.clone(), active_range_chars: Some(MAX_CHARS - 1..usize::MAX),
             });
-            sort_ime_frame(&ctx, &mut ed, vec![pre]);
+            sort_ime_frame(&ctx, &mut textures, &mut ed, vec![pre]);
             let (visible, caret, selected) = ed.preview();
             assert!(ed.keyboard.selected_all);
             assert_eq!(visible.as_ref(), prefix.as_str());
             assert_eq!((caret, selected), (MAX_CHARS - 1, None));
-            sort_ime_frame(&ctx, &mut ed, vec![Event::Ime(ImeEvent::Commit(word))]);
+            sort_ime_frame(&ctx, &mut textures, &mut ed, vec![Event::Ime(ImeEvent::Commit(word))]);
             assert_eq!(ed.draft, "既有标题");
             assert!(ed.invalid);
             assert!(ed.keyboard.selected_all);
@@ -1576,13 +1589,14 @@ mod tests {
     fn m22u_sort_name_preview_uses_remaining_room_without_clipping_committed_suffix() {
         use egui::{Event, ImeEvent};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let committed = "界".repeat(MAX_CHARS - 2);
         let mut ed = ime_editor((7, 3, 42, 1, 0), &committed);
-        sort_ime_frame(&ctx, &mut ed, vec![]);
+        sort_ime_frame(&ctx, &mut textures, &mut ed, vec![]);
         ed.keyboard.caret = 64;
         for suffix in ["e\u{301}", "\u{1f469}\u{200d}\u{1f4bb}", "\u{1f1ef}\u{1f1f5}"] {
             let candidate = format!("A{suffix}");
-            sort_ime_frame(&ctx, &mut ed, vec![Event::Ime(ImeEvent::Preedit {
+            sort_ime_frame(&ctx, &mut textures, &mut ed, vec![Event::Ime(ImeEvent::Preedit {
                 text: candidate.clone(), active_range_chars: Some(1..usize::MAX),
             })]);
             let (visible, caret, selected) = ed.preview();
@@ -1591,7 +1605,7 @@ mod tests {
             assert_eq!(visible.chars().count(), MAX_CHARS - 1);
             assert_eq!((caret, selected), (65, None));
             assert_eq!(ed.draft, committed);
-            sort_ime_frame(&ctx, &mut ed, vec![Event::Ime(ImeEvent::Commit(candidate))]);
+            sort_ime_frame(&ctx, &mut textures, &mut ed, vec![Event::Ime(ImeEvent::Commit(candidate))]);
             assert!(ed.invalid);
             assert_eq!(ed.draft, committed);
             assert_eq!(ed.keyboard.caret, 64);
@@ -1602,11 +1616,12 @@ mod tests {
         let ri_draft = format!("{}\u{1f1ef}", "界".repeat(MAX_CHARS - 3));
         let mut ri = ime_editor((7, 3, 44, 1, 0), &ri_draft);
         let ri_ctx = egui::Context::default();
-        sort_ime_frame(&ri_ctx, &mut ri, vec![]);
+        let mut ri_textures = crate::test_textures::FrameTextures::default();
+        sort_ime_frame(&ri_ctx, &mut ri_textures, &mut ri, vec![]);
         let flags = "\u{1f1f5}\u{1f1fa}\u{1f1f8}";
-        sort_ime_frame(&ri_ctx, &mut ri, vec![sort_preedit(flags)]);
+        sort_ime_frame(&ri_ctx, &mut ri_textures, &mut ri, vec![sort_preedit(flags)]);
         assert_eq!(ri.preview(), (std::borrow::Cow::Borrowed(ri_draft.as_str()), MAX_CHARS - 2, None));
-        sort_ime_frame(&ri_ctx, &mut ri, vec![Event::Ime(ImeEvent::Commit(flags.into()))]);
+        sort_ime_frame(&ri_ctx, &mut ri_textures, &mut ri, vec![Event::Ime(ImeEvent::Commit(flags.into()))]);
         assert!(ri.invalid);
         assert_eq!(ri.draft, ri_draft);
         // Full existing text remains untouched; a zero-room IME candidate
@@ -1614,20 +1629,21 @@ mod tests {
         let full = "界".repeat(MAX_CHARS);
         let mut ed = ime_editor((7, 3, 43, 1, 0), &full);
         let ctx = egui::Context::default();
-        sort_ime_frame(&ctx, &mut ed, vec![]);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        sort_ime_frame(&ctx, &mut textures, &mut ed, vec![]);
         ed.keyboard.caret = 64;
-        sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("字")]);
+        sort_ime_frame(&ctx, &mut textures, &mut ed, vec![sort_preedit("字")]);
         assert_eq!(ed.preview(), (std::borrow::Cow::Borrowed(full.as_str()), 64, None));
-        sort_ime_frame(&ctx, &mut ed, vec![Event::Ime(ImeEvent::Commit("字".into()))]);
+        sort_ime_frame(&ctx, &mut textures, &mut ed, vec![Event::Ime(ImeEvent::Commit("字".into()))]);
         assert!(ed.invalid);
         assert_eq!(ed.draft, full);
         // A current explicit select-all still has the entire replacement
         // budget; preview is independent of saved data until confirmation.
         ed.keyboard.selected_all = true;
-        sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("字")]);
+        sort_ime_frame(&ctx, &mut textures, &mut ed, vec![sort_preedit("字")]);
         assert_eq!(ed.preview().0.as_ref(), "字");
         assert_eq!(ed.draft, full);
-        sort_ime_frame(&ctx, &mut ed, vec![Event::Ime(ImeEvent::Commit("字".into()))]);
+        sort_ime_frame(&ctx, &mut textures, &mut ed, vec![Event::Ime(ImeEvent::Commit("字".into()))]);
         assert!(!ed.invalid);
         assert_eq!(ed.draft, "字");
     }
@@ -1636,30 +1652,32 @@ mod tests {
     fn w52_sort_name_candidate_enter_in_clear_commit_gap_does_not_apply() {
         use egui::{Event, ImeEvent};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut ed = ime_editor((7, 3, 42, 1, 0), "旧名");
-        sort_ime_frame(&ctx, &mut ed, vec![]);
-        sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("zi")]);
-        sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("")]);
-        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(true)]),
+        sort_ime_frame(&ctx, &mut textures, &mut ed, vec![]);
+        sort_ime_frame(&ctx, &mut textures, &mut ed, vec![sort_preedit("zi")]);
+        sort_ime_frame(&ctx, &mut textures, &mut ed, vec![sort_preedit("")]);
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut textures, &mut ed, vec![sort_enter(true)]),
             (SortNameEnter::None, true));
         assert_eq!(ed.draft, "旧名");
-        assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![
+        assert_eq!(sort_ime_frame(&ctx, &mut textures, &mut ed, vec![
             Event::Ime(ImeEvent::Commit("字".into())), sort_enter(false),
         ]), SortNameEnter::None);
         assert_eq!(ed.draft, "旧名字");
-        assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![sort_enter(true)]), SortNameEnter::Apply);
+        assert_eq!(sort_ime_frame(&ctx, &mut textures, &mut ed, vec![sort_enter(true)]), SortNameEnter::Apply);
     }
 
     #[test]
     fn w52_sort_name_back_retires_preedit_and_late_commit_cannot_edit_successor() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         bp.open(Page::GameManage(42), 1.0);
         bp.manage.property_tab = GamePropertiesTab::Customization;
         let scope = binding(&bp, Some(7), 3).unwrap();
         let mut ed = ime_editor(scope, "原名称");
-        sort_ime_frame(&ctx, &mut ed, vec![]);
-        sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("jiu")]);
+        sort_ime_frame(&ctx, &mut textures, &mut ed, vec![]);
+        sort_ime_frame(&ctx, &mut textures, &mut ed, vec![sort_preedit("jiu")]);
         assert_eq!(ed.native_ime.preview, "jiu");
 
         let h: Handle = Arc::new(Mutex::new(Some(ed)));
@@ -1674,17 +1692,17 @@ mod tests {
             assert!(consume_private_beta_editor_back(&mut bp, ui.ctx(), Some(7), 3));
             assert_eq!(bp.focus.current, Some(field_id(scope)));
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert!(h.lock().unwrap().is_none());
 
         let mut next = ime_editor(scope, "原名称");
-        sort_ime_frame(&ctx, &mut next, vec![]);
-        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut next, vec![
+        sort_ime_frame(&ctx, &mut textures, &mut next, vec![]);
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut textures, &mut next, vec![
             egui::Event::Ime(egui::ImeEvent::Commit("旧".into())), sort_enter(true),
         ]), (SortNameEnter::None, true));
         assert_eq!(next.draft, "原名称");
-        sort_ime_frame(&ctx, &mut next, vec![sort_preedit("xin")]);
-        sort_ime_frame(&ctx, &mut next, vec![egui::Event::Ime(egui::ImeEvent::Commit("新".into()))]);
+        sort_ime_frame(&ctx, &mut textures, &mut next, vec![sort_preedit("xin")]);
+        sort_ime_frame(&ctx, &mut textures, &mut next, vec![egui::Event::Ime(egui::ImeEvent::Commit("新".into()))]);
         assert_eq!(next.draft, "原名称新");
     }
 
@@ -1693,14 +1711,15 @@ mod tests {
         use egui::{Event, ImeEvent, Key, Modifiers};
         for clear_in_edit_batch in [false, true] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut ed = ime_editor((7, 3, 42, 1, 0), "甲乙");
-            sort_ime_frame(&ctx, &mut ed, vec![]);
-            sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("jiu")]);
+            sort_ime_frame(&ctx, &mut textures, &mut ed, vec![]);
+            sort_ime_frame(&ctx, &mut textures, &mut ed, vec![sort_preedit("jiu")]);
             let mut edit = Vec::new();
             if clear_in_edit_batch {
                 edit.push(sort_preedit(""));
             } else {
-                sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("")]);
+                sort_ime_frame(&ctx, &mut textures, &mut ed, vec![sort_preedit("")]);
                 assert_eq!(ed.native_ime.preedit, SortNamePreedit::Cleared);
             }
             edit.push(Event::Key {
@@ -1710,17 +1729,17 @@ mod tests {
                 repeat: false,
                 modifiers: Modifiers::NONE,
             });
-            sort_ime_frame(&ctx, &mut ed, edit);
+            sort_ime_frame(&ctx, &mut textures, &mut ed, edit);
             assert_eq!(ed.keyboard.caret, 1);
             assert_eq!(ed.native_ime.preedit, SortNamePreedit::None);
-            assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![
+            assert_eq!(sort_ime_frame(&ctx, &mut textures, &mut ed, vec![
                 Event::Ime(ImeEvent::Commit("旧".into())),
                 Event::Text("X".into()),
                 sort_enter(true),
             ]), SortNameEnter::None);
             assert_eq!(ed.draft, "甲X乙");
-            sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("xin")]);
-            sort_ime_frame(&ctx, &mut ed, vec![
+            sort_ime_frame(&ctx, &mut textures, &mut ed, vec![sort_preedit("xin")]);
+            sort_ime_frame(&ctx, &mut textures, &mut ed, vec![
                 sort_preedit(""), Event::Ime(ImeEvent::Commit("新".into())),
                 Event::Text("duplicate".into()),
             ]);
@@ -1734,13 +1753,14 @@ mod tests {
         for switch_app in [false, true] {
             for commit_first in [false, true] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut ed = ime_editor((7, 3, 42, 1, 0), "甲");
-                sort_ime_frame(&ctx, &mut ed, vec![]);
-                sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("jiu")]);
-                sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("")]);
+                sort_ime_frame(&ctx, &mut textures, &mut ed, vec![]);
+                sort_ime_frame(&ctx, &mut textures, &mut ed, vec![sort_preedit("jiu")]);
+                sort_ime_frame(&ctx, &mut textures, &mut ed, vec![sort_preedit("")]);
                 if switch_app {
                     ed = ime_editor((7, 3, 43, 2, 1), "乙");
-                    sort_ime_frame(&ctx, &mut ed, vec![]);
+                    sort_ime_frame(&ctx, &mut textures, &mut ed, vec![]);
                 }
                 let mut events = vec![
                     Event::Ime(ImeEvent::Commit("旧".into())), Event::Text("X".into()),
@@ -1748,7 +1768,7 @@ mod tests {
                 if !commit_first {
                     events.reverse();
                 }
-                assert_eq!(sort_ime_frame(&ctx, &mut ed, events), SortNameEnter::None);
+                assert_eq!(sort_ime_frame(&ctx, &mut textures, &mut ed, events), SortNameEnter::None);
                 assert_eq!(ed.draft, if switch_app { "乙X" } else { "甲X" });
             }
         }
@@ -1757,6 +1777,7 @@ mod tests {
     #[test]
     fn w52_sort_name_whole_grapheme_and_scrolled_caret_do_not_cross_clips() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let scope = (7, 3, 42, 1, 0);
             let text = "Очень длинное название игры ".repeat(4) + "e\u{301} 👩‍💻";
@@ -1800,7 +1821,7 @@ mod tests {
             assert!(!ed.invalid);
             assert_eq!(ed.draft, full + "e\u{301}");
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -1857,6 +1878,7 @@ mod tests {
     #[test]
     fn w52_sort_name_pad_back_and_touch_escape_restore_original_input_visit() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp=BigPicture::default();
         bp.open(Page::GameManage(42),1.0);
         bp.manage.property_tab=GamePropertiesTab::Customization;
@@ -1878,7 +1900,7 @@ mod tests {
             assert_eq!(bp.focus.current,Some(field_id(scope)));
             assert!(private_beta_input_fenced(ui.ctx()));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(h.lock().unwrap().is_none());
         let mut next=Editor::new(scope,base,20,egui::ViewportId::ROOT);
         assert!(next.draft.is_empty());
@@ -1897,7 +1919,7 @@ mod tests {
             assert_eq!(bp.focus.current,Some(field_id(scope)));
             assert!(private_beta_input_fenced(ui.ctx()));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         bp.open(Page::GameManage(43),2.0);
         bp.manage.property_tab=GamePropertiesTab::Customization;
         let successor=binding(&bp,Some(7),3).unwrap();

@@ -1804,6 +1804,7 @@ mod tests {
     fn w52_saver_native_touch_only_stays_busy_until_release() {
         use egui::{Modifiers, PointerButton, TouchPhase};
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let point = egui::pos2(30.0, 40.0);
         let touch = |phase| Event::Touch {
             device_id: egui::TouchDeviceId(7),
@@ -1815,12 +1816,13 @@ mod tests {
         let mut fence = WakeFence::default();
         fence.begin();
         let mut frame = |events: Vec<Event>, native_held, blocked| {
-            let _ = ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| {
                 let (edge, held) = inputs(ui.ctx());
                 assert_eq!(held, native_held);
                 assert_eq!(fence.swallow(ui.ctx().cumulative_frame_nr(), edge || held), blocked);
                 assert!(!ui.ctx().input(|i| i.pointer.any_down()), "no synthetic pointer hold");
             });
+            textures.finish(&mut out);
         };
         // A native contact need not have an accompanying pointer press.
         frame(vec![touch(TouchPhase::Start)], true, true);
@@ -1840,7 +1842,8 @@ mod tests {
     fn w52_saver_drains_mapped_and_raw_edges_but_preserves_lifecycle() {
         use egui::ImeEvent;
         let ctx = Context::default();
-        let _ = ctx.run_ui(
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut out = ctx.run_ui(
             egui::RawInput {
                 focused: true,
                 events: vec![
@@ -1860,6 +1863,7 @@ mod tests {
                 })));
             },
         );
+        textures.finish(&mut out);
     }
 
     #[test]
