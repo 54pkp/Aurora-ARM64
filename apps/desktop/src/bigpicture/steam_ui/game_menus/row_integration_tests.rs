@@ -218,7 +218,7 @@ fn m28e_properties_language_card_transitions_and_picker_scroll_focus_isolation()
             Some(&one),
             None,
         );
-        assert_eq!(single_caption, game_language::label("schinese"));
+        assert_eq!(single_caption, game_language::label("schinese").as_ref());
 
         let unsynced_caption = property_language_readout(
             PropertyLanguageAccess::Select,
@@ -228,7 +228,7 @@ fn m28e_properties_language_card_transitions_and_picker_scroll_focus_isolation()
             Some(&two),
             Some(true),
         );
-        assert!(unsynced_caption.contains(game_language::label("japanese")));
+        assert!(unsynced_caption.contains(game_language::label("japanese").as_ref()));
         assert!(unsynced_caption.contains(t!("Pending")));
         assert!(!unsynced_caption.contains(t!("Installed")));
 
@@ -240,7 +240,7 @@ fn m28e_properties_language_card_transitions_and_picker_scroll_focus_isolation()
             Some(&two),
             Some(true),
         );
-        assert_eq!(installed_caption, game_language::label("japanese"));
+        assert_eq!(installed_caption, game_language::label("japanese").as_ref());
 
         let states = [
             (

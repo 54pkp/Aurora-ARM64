@@ -10,48 +10,23 @@ use client::game_language::{ContentPhase, choices, in_game_only};
 use egui::{Align2, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
 use model::{AppId, InstallState, InstalledGame, OwnedApp};
+use std::borrow::Cow;
 use std::path::PathBuf;
 use ui::{icons, widgets as w};
 
-pub(crate) fn label(key: &str) -> &str {
-    match key {
-        "arabic" => t!("Arabic"),
-        "bulgarian" => t!("Bulgarian"),
-        "schinese" => t!("Simplified Chinese"),
-        "tchinese" => t!("Traditional Chinese"),
-        "czech" => t!("Czech"),
-        "danish" => t!("Danish"),
-        "dutch" => t!("Dutch"),
-        "english" => t!("English"),
-        "finnish" => t!("Finnish"),
-        "french" => t!("French"),
-        "german" => t!("German"),
-        "greek" => t!("Greek"),
-        "hungarian" => t!("Hungarian"),
-        "indonesian" => t!("Indonesian"),
-        "italian" => t!("Italian"),
-        "japanese" => t!("Japanese"),
-        "koreana" => t!("Korean"),
-        "malay" => t!("Malay"),
-        "norwegian" => t!("Norwegian"),
-        "polish" => t!("Polish"),
-        "portuguese" => t!("Portuguese (Portugal)"),
-        "brazilian" => t!("Portuguese (Brazil)"),
-        "romanian" => t!("Romanian"),
-        "russian" => t!("Russian"),
-        "spanish" => t!("Spanish (Spain)"),
-        "latam" => t!("Spanish (Latin America)"),
-        "swedish" => t!("Swedish"),
-        "thai" => t!("Thai"),
-        "turkish" => t!("Turkish"),
-        "ukrainian" => t!("Ukrainian"),
-        "vietnamese" => t!("Vietnamese"),
-        "catalan" => t!("Catalan"),
-        "irish" => t!("Irish"),
-        "persian" => t!("Persian"),
-        "welsh" => t!("Welsh"),
-        _ => key,
-    }
+pub(crate) fn label(key: &str) -> Cow<'_, str> {
+    label_for_language(i18n::language(), key)
+}
+
+fn label_for_language(ui_language: i18n::Lang, key: &str) -> Cow<'_, str> {
+    i18n::library_language_name(ui_language, key)
+}
+
+fn in_game_language_names(ui_language: i18n::Lang, keys: &[String]) -> String {
+    keys.iter()
+        .map(|key| label_for_language(ui_language, key))
+        .collect::<Vec<_>>()
+        .join("  ·  ")
 }
 
 /// Capture exactly the selected installation and currently mounted branch.
@@ -566,7 +541,7 @@ pub(super) fn choice_epoch(bp: &BigPicture, f: &Frame<'_>, id: AppId) -> Id {
     let build = choice_epoch_build(&bp.manage, id);
     Id::new((
         preference_scope(f, id), f.app.state.online(), f.app.state.has_current_catalog_license(id),
-        copy.map(|g| (g.app_id, &g.library, &g.install_dir)),
+        copy.map(|g| (g.app_id, &g.library, &g.install_dir, std::mem::discriminant(&g.state))),
         build,
         receipt.map(|(r, platform)| (&r.mounted, &r.depots, &r.platform, platform)),
     ))
@@ -661,6 +636,10 @@ fn readiness(bp: &BigPicture, ui: &Ui, visit: Id, rows: Id, empty: bool) -> (boo
     result
 }
 
+fn ui_presentation_stamp(lang: i18n::Lang, text_pct: u8) -> (u8, u8) {
+    (lang as u8, text_pct)
+}
+
 fn deliberate_activate(ready: bool, activated: bool, moved: bool, already_focused: bool, clicked: bool) -> bool {
     ready && activated && !moved && (already_focused || clicked)
 }
@@ -734,7 +713,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     let readbacks: Vec<_> = std::iter::once("").chain(options.iter().map(String::as_str))
         .map(|code| choice_readback(bp, f, id, code, mounted.as_deref())).collect();
     let epoch = choice_epoch(bp, f, id);
-    let rows = visit.with((&options, &saved, has_owned, busy, target, geometry, job.status, epoch, &readbacks));
+    let ui_stamp = ui_presentation_stamp(
+        i18n::language(),
+        super::steam_ui::settings_paint::native_text_scale_pct(ui.ctx()),
+    );
+    let rows = visit.with((&options, &saved, has_owned, busy, target, geometry, job.status, epoch, &readbacks, ui_stamp));
     let (ready, initial_load) = readiness(bp, ui, visit, rows, options.is_empty());
     if initial_load
         && current_in_options
@@ -791,7 +774,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         && let Some(code) = std::iter::once("").chain(options.iter().map(String::as_str)).nth(index)
         && let Some((state, _)) = readbacks.get(index).filter(|(state, _)| state.selectable())
     {
-        let name = if code.is_empty() { t!("Keep game language") } else { label(code) };
+        let name = if code.is_empty() {
+            Cow::Borrowed(t!("Keep game language"))
+        } else {
+            label(code)
+        };
         let apply = format!("{}: {name}", t!("Apply"));
         let mut accepted = None;
         // The follow-up is a separate pair of input targets. Returning with B
@@ -889,25 +876,25 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
             bp.preferred = Some(row);
         }
         let title = if code.is_empty() {
-            t!("Keep game language")
+            Cow::Borrowed(t!("Keep game language"))
         } else {
             label(code)
         };
         let state = readbacks[index].0;
         let status = if code.is_empty() {
-            mounted.as_deref().map(label).unwrap_or("")
+            mounted.as_deref().map(label).unwrap_or(Cow::Borrowed(""))
         } else if let Some(status) = job.status.filter(|_| selected && state != ChoiceReadback::Installed) {
-            i18n::tr(status)
+            Cow::Borrowed(i18n::tr(status))
         } else {
-            state.label()
+            Cow::Borrowed(state.label())
         };
-        let row_h = if steam_skin { lang_row_height(ui.painter(), width, s, title, status) }
+        let row_h = if steam_skin { lang_row_height(ui.painter(), width, s, &title, &status) }
             else { (54.0 * s).max(44.0) };
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         let icon = if selected { icons::CHECK } else { icons::GLOBE };
         let gesture = begin_complete_property_row(ui, &mut bp.focus, row, rect, clip,
             preference.map(|scope| rows.with((scope, code))));
-        let hit = lang_row(bp, ui, f, row, rect, icon, title, status, selected);
+        let hit = lang_row(bp, ui, f, row, rect, icon, &title, &status, selected);
         if gesture.accept(ui, row, hit.activated) && ready && !selected && !consumed
             && preference.is_some() && state.selectable() && !ui.ctx().will_discard()
         {
@@ -934,7 +921,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
             width,
             t!("Check the game settings for these languages. They cannot be selected here."),
         );
-        let names = extras.iter().map(|id| label(id)).collect::<Vec<_>>().join("  ·  ");
+        let names = in_game_language_names(i18n::language(), &extras);
         paragraph_at(ui, f, left, &mut y, width, &names);
         // Last selectable item may be a screenful above the store-only notes.
         // Keep the notes reachable by D-pad without pretending they toggle.
@@ -1318,7 +1305,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         update.installed_build.to_string(),
     ];
     if let Some(lang) = &update.previous {
-        old.push(label(lang).to_owned());
+        old.push(label(lang).into_owned());
     }
     let old_line = old.join("  ·  ");
     let new = format!(
@@ -1343,9 +1330,13 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     let eligible = !retired && f.app.state.has_current_catalog_license(update.id)
         && update.can_download(online, scope, current.as_ref().ok());
     let hold = current.err().and_then(ReviewChange::hold);
-    // A catalog title refresh is visible immediately; never accept input left
-    // over from the preceding title or a no-longer-applicable review.
-    let rows = review.with((&title, eligible));
+    // A catalog title refresh or UI locale/text-scale switch is visible
+    // immediately; never accept input left over from the preceding layout.
+    let ui_stamp = ui_presentation_stamp(
+        i18n::language(),
+        super::steam_ui::settings_paint::native_text_scale_pct(ui.ctx()),
+    );
+    let rows = review.with((&title, eligible, ui_stamp));
     let (can_act, _) = readiness(bp, ui, visit, rows, false);
     let cancel = Id::unique(("language-cancel", id));
     bp.preferred = Some(cancel);
@@ -1553,9 +1544,43 @@ mod tests {
 
     #[test]
     fn game_language_missing_preference_identifies_only_known_languages() {
-        assert!(missing_language_notice("tchinese").starts_with(label("tchinese")));
-        assert!(missing_language_notice("schinese").starts_with(label("schinese")));
+        assert!(missing_language_notice("tchinese").starts_with(label("tchinese").as_ref()));
+        assert!(missing_language_notice("schinese").starts_with(label("schinese").as_ref()));
         assert!(!missing_language_notice("custom_pack").contains("custom_pack"));
+    }
+
+    #[test]
+    fn m29d_properties_in_game_language_names_are_localized() {
+        let keys = [
+            "hindi", "hebrew", "serbian", "slovak", "estonian",
+            "sc_schinese", "pt-br", "es-419", "korean",
+        ];
+        let app = OwnedApp {
+            supported_languages: keys.iter().map(|key| (*key).to_owned()).collect(),
+            ..Default::default()
+        };
+        let extras = in_game_only(&app);
+        assert_eq!(extras, keys);
+        let cases = [
+            (i18n::Lang::English, ["Hindi", "Hebrew", "Serbian", "Slovak", "Estonian", "Simplified Chinese", "Portuguese (Brazil)", "Spanish (Latin America)", "Korean"]),
+            (i18n::Lang::French, ["Hindi", "Hébreu", "Serbe", "Slovaque", "Estonien", "Chinois simplifié", "Portugais (Brésil)", "Espagnol (Amérique latine)", "Coréen"]),
+            (i18n::Lang::Spanish, ["Hindi", "Hebreo", "Serbio", "Eslovaco", "Estonio", "Chino simplificado", "Portugués (Brasil)", "Español (Latinoamérica)", "Coreano"]),
+            (i18n::Lang::Russian, ["Хинди", "Иврит", "Сербский", "Словацкий", "Эстонский", "Китайский (упрощённый)", "Португальский (Бразилия)", "Испанский (Латинская Америка)", "Корейский"]),
+            (i18n::Lang::SimplifiedChinese, ["印地语", "希伯来语", "塞尔维亚语", "斯洛伐克语", "爱沙尼亚语", "简体中文", "葡萄牙语（巴西）", "西班牙语（拉丁美洲）", "韩语"]),
+        ];
+        for (locale, expected) in cases {
+            assert_eq!(in_game_language_names(locale, &extras), expected.join("  ·  "));
+            for (key, name) in keys.into_iter().zip(expected) {
+                assert_ne!(name, key);
+                assert_eq!(label_for_language(locale, key), name);
+            }
+            for (alias, canonical) in [
+                ("sc_schinese", "schinese"), ("pt-br", "brazilian"),
+                ("es-419", "latam"), ("korean", "koreana"),
+            ] {
+                assert_eq!(label_for_language(locale, alias), label_for_language(locale, canonical));
+            }
+        }
     }
 
     #[test]
@@ -2225,5 +2250,33 @@ mod tests {
             Some(&(1002, "public".to_owned()))
         );
         assert_eq!(choice_epoch_build(&manage, 43), None);
+    }
+
+    #[test]
+    fn m28u_locale_switch_and_text_scale_invalidate_staged_review_and_readiness() {
+        let visit = Id::unique(("language-list-locale-switch", 42_u32));
+        let base = visit.with(("schinese", "public"));
+        let en_100 = base.with(ui_presentation_stamp(i18n::Lang::English, 100));
+        let zh_100 = base.with(ui_presentation_stamp(i18n::Lang::SimplifiedChinese, 100));
+        let zh_125 = base.with(ui_presentation_stamp(i18n::Lang::SimplifiedChinese, 125));
+        assert_ne!(en_100, zh_100);
+        assert_ne!(zh_100, zh_125);
+
+        let before = Shown { frame: 20, visit, rows: en_100, empty: false };
+        let steady = Shown { frame: 21, visit, rows: en_100, empty: false };
+        assert_eq!(steady.follows(Some(before)), (true, false));
+
+        // Switching UI language between English and Simplified Chinese or
+        // changing text scale resets readiness and drops any staged review.
+        let staged = PreferenceReview::stage(en_100, 2, 21);
+        assert_eq!(staged.confirmed(en_100, 22), Some(2));
+        let switched = Shown { frame: 22, visit, rows: zh_100, empty: false };
+        assert_eq!(switched.follows(Some(steady)), (false, false));
+        assert_eq!(staged.index(zh_100), None);
+        assert_eq!(staged.confirmed(zh_100, 22), None);
+
+        let scaled = Shown { frame: 23, visit, rows: zh_125, empty: false };
+        assert_eq!(scaled.follows(Some(switched)), (false, false));
+        assert_eq!(PreferenceReview::stage(zh_100, 2, 22).confirmed(zh_125, 23), None);
     }
 }
