@@ -1,6 +1,7 @@
 //! Production F3 sheet for the ordinary All Games and Installed grids. The
 //! real tab and facets decide selection; geometry uses responsive design units.
 use super::*;
+mod language_names;
 
 const INK: Color32 = Color32::from_rgb(196, 199, 201);
 const MUTED: Color32 = Color32::from_rgb(150, 157, 164);
@@ -483,6 +484,24 @@ fn ready_filter_label(lang: i18n::Lang) -> &'static str {
     library_filter_catalog_or(t!("Ready to launch|library-filter", @lang lang), EN, fallback)
 }
 
+fn effective_genre_choices<'a>(available: &'a [String], active: Option<&'a str>) -> Vec<(&'a str, bool)> {
+    use crate::bigpicture::search_rank::cmp_normalized;
+    let mut rows = Vec::<(&str, bool)>::with_capacity(MAX_VISIBLE_DRAWER_TAGS);
+    for label in available.iter().take(MAX_VISIBLE_DRAWER_TAGS).map(String::as_str) {
+        if label.trim().is_empty() || rows.iter().any(|(known, _)| cmp_normalized(known, label).is_eq()) {
+            continue;
+        }
+        rows.push((label, active.is_some_and(|chosen| cmp_normalized(chosen, label).is_eq())));
+    }
+    // Keep an active filter removable even when the refreshed list has lost it
+    // or empty results leave no discovered choices.
+    if let Some(chosen) = active && !rows.iter().any(|(_, checked)| *checked) {
+        if rows.len() == MAX_VISIBLE_DRAWER_TAGS { rows.pop(); }
+        rows.push((chosen, true));
+    }
+    rows
+}
+
 fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choice> {
     let mut rows = Vec::new();
     let mut add = |id: Id, label: &str, checked: bool, action| {
@@ -569,47 +588,23 @@ fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choi
             );
         }
         Group::Language => {
-            add(
-                Id::unique("gap16-all-languages"),
-                t!("All languages"),
-                selection.language.as_deref().is_none_or(|v| v.trim().is_empty()),
-                LibraryAction::SetFacetLanguage(None),
-            );
-            let mut languages = m.gap16_languages.clone();
-            super::retain_selected_facet(&mut languages, selection.language.as_deref());
-            for lang in unique_language_choices(&languages) {
-                let chosen = selection.language.as_deref()
-                    .is_some_and(|active| active.trim().eq_ignore_ascii_case(lang));
-                let label = i18n::Lang::ALL
-                    .into_iter()
-                    .find(|l| l.steam_name().eq_ignore_ascii_case(lang))
-                    .map_or(lang, |l| l.native_name());
-                add(
-                    Id::unique(("gap16-language", lang.to_ascii_lowercase())),
-                    label,
-                    chosen,
-                    LibraryAction::SetFacetLanguage((!chosen).then(|| lang.to_owned())),
-                );
-            }
+            rows.extend(language_names::choices(m,selection,i18n::language()));
         }
         Group::Genre => {
+            // As in the grid predicate, whitespace is not an active tag and
+            // equivalent tag spellings represent one actual restriction.
+            let active = selection.tag.as_deref().filter(|tag| !tag.trim().is_empty());
             add(
                 Id::unique("gap16-all-genres"),
                 t!("All"),
-                selection.tag.is_none(),
+                active.is_none(),
                 LibraryAction::ToggleTag(None),
             );
-            for tag in super::drawer_tags(&m.available_tags, selection.tag.as_deref()) {
-                let on = selection
-                    .tag
-                    .as_deref()
-                    .is_some_and(|v| v.eq_ignore_ascii_case(tag));
-                add(
-                    drawer_tag_id(tag),
-                    tag,
-                    on,
-                    LibraryAction::ToggleTag((!on).then(|| tag.to_owned())),
-                );
+            for (tag, on) in effective_genre_choices(&m.available_tags, active) {
+                // An equivalent refreshed label must keep the selected row's
+                // focus identity. Its action is still only "remove this tag".
+                let key = if on { active.unwrap_or(tag) } else { tag };
+                add(drawer_tag_id(key), tag, on, LibraryAction::ToggleTag((!on).then(|| tag.to_owned())));
             }
         }
     }
@@ -1597,6 +1592,10 @@ fn draw_checkbox(state: &mut LibraryFilterDrawerState, body: &Ui, p: &Painter,
 // already been filtered by COMMITTED settings, so it cannot prove a preview
 // result total for the pending draft (especially offline).
 fn pending_facet_count(draft: &FilterDraft, sort: LibrarySortMode) -> usize {
+    filter_for_draft(draft, sort).active_filter_count()
+}
+
+fn filter_for_draft(draft: &FilterDraft, sort: LibrarySortMode) -> crate::bigpicture::screens::library_search::LibraryFilterState {
     crate::bigpicture::screens::library_search::LibraryFilterState {
         extra: draft.gap16_facets.clone(),
         deck_verified_only: draft.deck_filter == DeckFilter::Verified,
@@ -1607,7 +1606,7 @@ fn pending_facet_count(draft: &FilterDraft, sort: LibrarySortMode) -> usize {
         install_scope: draft.install_scope,
         genre_tag: draft.selected_tag.clone(),
         sort_mode: sort,
-    }.active_filter_count()
+    }
 }
 
 // A transparent, measured inline object participates in the SAME text wrap
@@ -3362,6 +3361,145 @@ mod w40_library_filter_tests {
         assert_eq!(m.sort_mode, LibrarySortMode::Size);
     }
 
+
+
+    #[test]
+    fn w52_m24k_mixed_filters_reorder_empty_remove_clear_and_keep_sort() {
+        use crate::bigpicture::screens::library_search::{LibraryFacetEntry, LibrarySortKey};
+
+        let long = "Édition internationale avec sous-titres et options localisées ".repeat(6);
+        let equivalent = format!("  {}  ", long.trim().to_uppercase().replace(' ', "  "));
+        let mut m = model(LibraryTab::AllGames, "");
+        m.sort_mode = LibrarySortMode::Recent;
+        m.available_tags = vec![long.clone(), "Other".into()];
+        let synthetic = [
+            (1, "Alpha", 10, Some(2), &[2][..], long.as_str()),
+            (2, "Beta", 20, Some(2), &[2][..], long.as_str()),
+            (3, "Unknown", 30, None, &[2, 29][..], long.as_str()),
+            (4, "Unsupported", 40, Some(1), &[2, 29][..], long.as_str()),
+            (5, "Other genre", 50, Some(2), &[2, 29][..], "Other"),
+        ];
+        let sort = m.sort_mode;
+        let project = |draft: &FilterDraft| {
+            let filter = filter_for_draft(draft, sort);
+            let mut rows: Vec<_> = synthetic.iter().filter_map(|&(app_id, title, last_played, steamos, categories, tag)| {
+                (filter.extra.catalog_matches(categories, &[])
+                    && filter.matches(&LibraryFacetEntry {
+                        deck_compat: Some(3), steamos_compat: steamos, genres_and_tags: &[tag],
+                        ..Default::default()
+                    })).then_some(LibrarySortKey { app_id, title, last_played, ..Default::default() })
+            }).collect();
+            rows.sort_by(|a,b| filter.sort_mode.cmp_entries(a,b));
+            rows.iter().map(|r| r.app_id).collect::<Vec<_>>()
+        };
+        // These actions are the ones emitted by the real choice rows. The
+        // fixture supplies catalogue facts, not a simulated facet predicate.
+        let choose = |state: &mut LibraryFilterDrawerState, model: &LibraryModel, group, id| {
+            let draft = state.draft_for_live(model, None).unwrap();
+            let mut config = FilterValues::from_model(model, None);
+            config.categories = draft.gap16_facets.categories.iter().copied().collect();
+            config.tag = draft.selected_tag;
+            let action = choices(group, model, &config).into_iter()
+                .find(|row| row.id == id).unwrap().action.unwrap();
+            state.stage_filter(action);
+        };
+        let begin = |model: &LibraryModel| {
+            let mut drawer = LibraryFilterDrawerState::new(1.0);
+            drawer.bind_scope(model.filter_scope.unwrap());
+            drawer.draft_for_live(model, None).unwrap();
+            drawer
+        };
+        let take_apply = |drawer: &mut LibraryFilterDrawerState| {
+            let (Some(LibraryAction::ApplyFilters(draft)), true) = drawer.finish_filter(true)
+                else { panic!("expected one exact filter transaction") };
+            assert_eq!(drawer.finish_filter(true), (None, true));
+            draft
+        };
+        let category = |n: u32| Id::unique(("gap16-category", n));
+        let id = drawer_tag_id(&long);
+        let mut drawer = begin(&m);
+        choose(&mut drawer, &m, Group::Features, category(29));
+        choose(&mut drawer, &m, Group::Mode, category(2));
+        choose(&mut drawer, &m, Group::Genre, id);
+        drawer.stage_filter(LibraryAction::SetSteamOsFilter(SteamOsFilter::Compatible));
+
+        // Refresh the order and spelling while a long tag is selected.
+        m.available_tags = vec!["Other".into(), equivalent.clone(), long.clone()];
+        let draft = drawer.draft_for_live(&m, None).unwrap();
+        let selected = FilterValues { tag: draft.selected_tag.clone(), ..FilterValues::from_model(&m, None) };
+        let genre = choices(Group::Genre, &m, &selected);
+        assert_eq!(genre.len(), 3, "All, Other and exactly one equivalent active tag");
+        assert_eq!(genre[2].id, id, "refresh cannot relocate focus to an alias identity");
+        assert_eq!(genre[2].label, equivalent);
+        assert!(genre[2].checked);
+        assert_eq!(genre[2].action, Some(LibraryAction::ToggleTag(None)));
+        assert_eq!(pending_facet_count(&draft, m.sort_mode), 4);
+        assert!(project(&draft).is_empty(), "verified Deck alone is not a positive SteamOS result");
+        assert_eq!(project(&FilterDraft::from_model(&m)), [5, 4, 3, 2, 1], "draft is not live");
+
+        let applied = take_apply(&mut drawer);
+        m.gap16_facets.clone_from(&applied.gap16_facets);
+        m.selected_tag.clone_from(&applied.selected_tag);
+        m.steamos_filter = applied.steamos_filter;
+        m.active_filter_count = pending_facet_count(&applied, m.sort_mode);
+        m.available_tags.clear();
+        let mut drawer = begin(&m);
+        choose(&mut drawer, &m, Group::Mode, category(2));
+        choose(&mut drawer, &m, Group::Mode, category(2));
+        assert!(!drawer.draft_dirty(), "same selected set in a new activation order isn't a change");
+        choose(&mut drawer, &m, Group::Features, category(29));
+        let fewer = drawer.draft_for_live(&m, None).unwrap();
+        assert_eq!(pending_facet_count(&fewer, m.sort_mode), 3);
+        assert_eq!(project(&fewer), [2, 1], "one removal restores only supported entries in current sort");
+        assert!(project(&FilterDraft::from_model(&m)).is_empty());
+        let mut bp = BigPicture::default();
+        bp.toggle_library_filter_drawer(1.9);
+        bp.library_filter_drawer = Some(drawer);
+        // An empty committed projection cannot retain the old scrolled page.
+        // As in the host frame, clamp the page scroller independently of the drawer.
+        let page = bp.scroller("page");
+        page.pos = 560.0;
+        page.target = 560.0;
+        page.clamp(0.0, 500.0);
+        let press_back = |bp: &mut BigPicture, now| {
+            let drawer = bp.library_filter_drawer.as_mut().unwrap();
+            assert!(drawer.handle_press(Press::B, now), "outer Back is an actual cancel");
+            assert!(!drawer.draft_dirty());
+            bp.close_library_filter_drawer();
+        };
+        press_back(&mut bp, 2.0);
+        assert!(project(&FilterDraft::from_model(&m)).is_empty());
+        assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (0.0, 0.0));
+
+        let mut drawer = begin(&m);
+        choose(&mut drawer, &m, Group::Features, category(29));
+        let reduced = take_apply(&mut drawer);
+        m.gap16_facets.clone_from(&reduced.gap16_facets);
+        m.active_filter_count = pending_facet_count(&reduced, m.sort_mode);
+        assert_eq!(project(&FilterDraft::from_model(&m)), [2, 1]);
+        let mut drawer = begin(&m);
+        drawer.stage_filter(LibraryAction::ClearFilters);
+        bp.toggle_library_filter_drawer(2.9);
+        bp.library_filter_drawer = Some(drawer);
+        // The surviving result layout still has room to scroll. Closing a
+        // draft-only clear must not reset or borrow the independent sheet offset.
+        let page = bp.scroller("page");
+        page.pos = 48.0;
+        page.target = 48.0;
+        page.clamp(600.0, 500.0);
+        bp.library_filter_drawer.as_mut().unwrap().scroll.pos = 220.0;
+        press_back(&mut bp, 3.0);
+        assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (48.0, 48.0));
+        assert_eq!(project(&FilterDraft::from_model(&m)), [2, 1]);
+
+        let mut drawer = begin(&m);
+        drawer.stage_filter(LibraryAction::ClearFilters);
+        let cleared = take_apply(&mut drawer);
+        assert_eq!(pending_facet_count(&cleared, m.sort_mode), 0);
+        assert_eq!(project(&cleared), [5, 4, 3, 2, 1]);
+        assert_eq!(m.sort_mode, LibrarySortMode::Recent);
+    }
+
     #[test]
     fn w47_filter_apply_and_same_rect_option_reject_old_draft_or_changed_meaning() {
         let ctx = egui::Context::default();
@@ -3555,6 +3693,76 @@ mod w40_library_filter_tests {
             assert!(row.checked && selection.stage(row.action.unwrap()));
             assert_eq!(selection.played, None);
         }
+    }
+
+    #[test]
+    fn w52_m24p_filter_language_labels_change_without_changing_filter_identity_or_back() {
+        let mut m=model(LibraryTab::AllGames,"");
+        let long="Հայերեն العربية हिन्दी ქართული ".repeat(8);
+        m.gap16_languages=vec!["turkmen".into(),"UKRAINIAN".into(),"  ukrainian ".into(),
+            "schinese".into(),"Simplified Chinese".into(),long.clone(),"uyghur".into()];
+        let mut selection=FilterValues::from_model(&m,None);
+        let id=Id::unique(("gap16-language","ukrainian"));
+        let chinese=language_names::choices(&m,&selection,i18n::Lang::SimplifiedChinese);
+        let english=language_names::choices(&m,&selection,i18n::Lang::English);
+        let lookup=|rows:&[Choice],key|rows.iter().find(|row|row.id==key).cloned().unwrap();
+        assert_eq!(chinese.len(),english.len());
+        assert_eq!(chinese.iter().map(|row|row.id).collect::<Vec<_>>(),
+            english.iter().map(|row|row.id).collect::<Vec<_>>());
+        assert_eq!(lookup(&chinese,id).label,"乌克兰语");
+        assert_eq!(lookup(&english,id).label,"Ukrainian");
+        let choice=lookup(&chinese,id);
+        assert_eq!(choice.action,Some(LibraryAction::SetFacetLanguage(Some("UKRAINIAN".into()))));
+        // Same display caption does not merge two separately matchable keys.
+        let keys=[Id::unique(("gap16-language","schinese")),Id::unique(("gap16-language","simplified chinese"))];
+        assert_eq!(lookup(&chinese,keys[0]).label,lookup(&chinese,keys[1]).label);
+        assert_ne!(lookup(&chinese,keys[0]).action,lookup(&chinese,keys[1]).action);
+        let mut drawer=LibraryFilterDrawerState::new(1.0);
+        drawer.bind_scope(m.filter_scope.unwrap());
+        drawer.draft_for_live(&m,None).unwrap();
+        drawer.stage_filter(choice.action.unwrap());
+        let draft=drawer.draft_for_live(&m,None).unwrap();
+        assert_eq!(draft.gap16_facets.language.as_deref(),Some("UKRAINIAN"));
+        let filter=filter_for_draft(&draft,m.sort_mode);
+        assert!(filter.extra.catalog_matches(&[],&["ukrainian".into()]));
+        assert!(!filter.extra.catalog_matches(&[],&["乌克兰语".into()]));
+        assert!(!filter.extra.catalog_matches(&[],&[]));
+        selection.language=draft.gap16_facets.language.clone();
+
+        // Repaint after locale and inventory order change; B returns to the
+        // same Language group and preserves the staged raw selected value.
+        m.gap16_languages.reverse();
+        let french_rows=language_names::choices(&m,&selection,i18n::Lang::French);
+        let selected=lookup(&french_rows,id);
+        assert_eq!(selected.label,"Ukrainien");
+        assert!(selected.checked);
+        assert_eq!(selected.action,Some(LibraryAction::SetFacetLanguage(None)));
+        drawer.gap16.edit=Some(Group::Language);
+        drawer.focus.current=Some(id);
+        assert!(!drawer.handle_press(Press::B,2.0));
+        assert_eq!(drawer.focus.current,Some(Group::Language.id()));
+        assert_eq!(drawer.draft_for_live(&m,None),Some(draft.clone()));
+        // Refresh may remove the original row, but the selected facet stays removable.
+        m.gap16_languages.retain(|raw|!raw.trim().eq_ignore_ascii_case("ukrainian"));
+        let refreshed=language_names::choices(&m,&selection,i18n::Lang::Russian);
+        assert_eq!(lookup(&refreshed,id).label,"Украинский");
+        assert!(lookup(&refreshed,id).checked);
+        drawer.stage_filter(lookup(&refreshed,id).action.unwrap());
+        assert!(drawer.draft_for_live(&m,None).unwrap().gap16_facets.language.is_none());
+        let long_id=Id::unique(("gap16-language",long.trim().to_ascii_lowercase()));
+        let row=lookup(&refreshed,long_id);
+        assert_eq!(row.label,long.trim());
+        let ctx=egui::Context::default();
+        let mut out=ctx.run_ui(egui::RawInput::default(), |ui| {
+            for scale in [1.0,1.25,1.5] {
+                let viewport=Rect::from_min_size(pos2(30.0,40.0),vec2(220.0,600.0));
+                let h=checkbox_height(ui.painter(),viewport,29.0*scale,scale,&row);
+                let layout=FacetCheckboxLayout::new(viewport,viewport.top(),h,scale);
+                let galley=ui.painter().layout(row.label.clone(),w::font(14.0*scale),INK,layout.label.width());
+                assert!(galley.size().y<h && layout.row.contains_rect(layout.label));
+            }
+        });
+        out.textures_delta.clear();
     }
 
     #[test]
