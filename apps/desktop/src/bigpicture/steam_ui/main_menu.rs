@@ -1375,7 +1375,7 @@ mod tests {
             let mut frame_time = 0.0;
             let mut frame = |dir, press, running_panel| {
                 frame_time += 1.0 / 30.0;
-                let out = ctx.run_ui(egui::RawInput {
+                let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), time: Some(frame_time), ..Default::default()
                 }, |ui| {
                     focus.begin_drawer(ui, dir, press, |_| false, true);
@@ -1385,6 +1385,7 @@ mod tests {
                         Some(&shortcut), None, None, false,
                     ).0;
                 });
+                out.textures_delta.clear();
                 let card = selection.previous.iter().find(|r| r.id == running_shortcut_item_id(identity))
                     .map(|r| r.rect);
                 let home = selection.previous.iter().find(|r| r.id == main_menu_item_id("home"))

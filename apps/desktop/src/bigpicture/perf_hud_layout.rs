@@ -1570,6 +1570,11 @@ pub(super) fn paint_qam_layout_preview(
     reflow_hud_rows(painter.ctx(), &mut layout, viewport, corner);
     if !fit_short_hud_rows(painter.ctx(), &mut layout) { return None; }
     let clip = painter.clip_rect().intersect(layout.panel_rect);
+    if !clip.is_positive() {
+        // Scrolled outside the drawer clip: paint nothing, but preserve the
+        // unclipped layout height so following QAM focus rows never jump.
+        return Some(layout);
+    }
     paint_layout_contents(&painter.with_clip_rect(clip), &layout, &snapshot).then_some(layout)
 }
 
@@ -2337,7 +2342,7 @@ mod tests {
         ] {
             let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
             raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
-            let output = ctx.run_ui(raw, |ui| {
+            let mut output = ctx.run_ui(raw, |ui| {
                 let ctx = ui.ctx();
                 super::super::level_hud::publish_native_passive_text_factor(ctx, 1.5);
                 stage_standalone_observation(ctx, Some(receipt));
@@ -2359,6 +2364,7 @@ mod tests {
                     }
                 }
             });
+            output.textures_delta.clear();
             let painted = |candidate| output.shapes.iter().any(|shape| match &shape.shape {
                 egui::Shape::Text(text) => text.galley.text() == candidate,
                 _ => false,
@@ -4423,6 +4429,51 @@ mod tests {
                 assert_eq!(panels, expected_panel.into_iter().map(|r| (r, r)).collect::<Vec<_>>());
                 out.textures_delta.clear();
             }
+        }
+    }
+
+    #[test]
+    fn m27v_qam_inline_preview_preserves_scroll_height_offscreen_and_skips_narrow_plate() {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let pane = Rect::from_min_size(pos2(811.25, 83.5), vec2(414.0, 600.0));
+        let narrow_pane = Rect::from_min_size(pos2(811.25, 83.5), vec2(8.0, 240.0));
+        let background = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+        for level in PerfOverlayLevel::ALL.into_iter().filter(|level| level.is_visible()) {
+            let mut visible_rect = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                visible_rect = paint_qam_layout_preview(ui.painter(), pane, level, 1.0, HudLocale::En)
+                    .map(|layout| layout.panel_rect);
+            });
+            out.textures_delta.clear();
+            let visible_rect = visible_rect.expect("visible QAM preview layout");
+            let offscreen_clip = Rect::from_min_size(
+                pos2(pane.left(), visible_rect.bottom() + 20.0),
+                vec2(pane.width(), 40.0),
+            );
+            assert!(!offscreen_clip.intersect(visible_rect).is_positive());
+
+            let mut offscreen_rect = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                let clipped = ui.painter().with_clip_rect(offscreen_clip);
+                offscreen_rect = paint_qam_layout_preview(&clipped, pane, level, 1.0, HudLocale::En)
+                    .map(|layout| layout.panel_rect);
+            });
+            out.textures_delta.clear();
+            assert_eq!(offscreen_rect, Some(visible_rect),
+                "scrolled-off QAM preview must preserve row geometry without painting");
+            assert!(!out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == background)));
+            assert!(!out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(_))));
+
+            let mut narrow_rect = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                narrow_rect = paint_qam_layout_preview(ui.painter(), narrow_pane, level, 1.0, HudLocale::En)
+                    .map(|layout| layout.panel_rect);
+            });
+            out.textures_delta.clear();
+            assert!(narrow_rect.is_none(), "impossible narrow preview must not report a drawn panel");
+            assert!(!out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == background)));
+            assert!(!out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(_))));
         }
     }
 

@@ -322,7 +322,7 @@ mod tests {
         let ctx = egui::Context::default();
         let title = "Startup Movie";
         let help = "Choose a custom movie when Steam starts.\nLoading inventory…";
-        let output = ctx.run_ui(Default::default(), |ui| {
+        let mut output = ctx.run_ui(Default::default(), |ui| {
             for (width, scale) in [(520.0, 1.0), (220.0, 1.5)] {
                 let layout = IntroLayout::new(ui.painter(), width, scale, title, help,
                     FontId::proportional(18.0 * scale), FontId::proportional(14.0 * scale));
@@ -334,6 +334,7 @@ mod tests {
                 layout.paint(ui.painter(), r, Color32::WHITE, Color32::GRAY);
             }
         });
+        output.textures_delta.clear();
         let painted = output.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(text) => Some(text),
             _ => None,

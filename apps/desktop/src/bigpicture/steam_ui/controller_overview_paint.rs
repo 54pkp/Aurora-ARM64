@@ -932,7 +932,7 @@ mod tests {
                     assert!(!layout.label.intersect(layout.track).is_positive());
                     assert!(!note.intersect(layout.track).is_positive());
                 }
-            });
+            }).textures_delta.clear();
         }
     }
 

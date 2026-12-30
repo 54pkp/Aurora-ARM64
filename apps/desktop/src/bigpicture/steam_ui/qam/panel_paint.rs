@@ -4335,7 +4335,7 @@ mod tests {
                         state.is_ingame = game;
                         state.extent = extent;
                         let s = REFERENCE_DPR * zoom / ppp;
-                        let _ = ctx.run_ui(egui::RawInput {
+                        ctx.run_ui(egui::RawInput {
                             screen_rect: Some(screen), ..Default::default()
                         }, |ui| {
                             assert!((ui.ctx().pixels_per_point() - ppp).abs() < 0.001);
@@ -4347,7 +4347,7 @@ mod tests {
                             assert!(((screen.right() - g.panel_rect.left()) * ppp - width * extent).abs() < 0.02);
                             assert_eq!(g.content_pane.left(), g.rail_rect.right());
                             assert_eq!(g.exposed_backdrop.right(), g.panel_rect.left());
-                        });
+                        }).textures_delta.clear();
                     }
                 }
             }
@@ -4372,13 +4372,14 @@ mod tests {
             let g = compute_steam_qam_layout_for_output(screen, 0.0, 42.0, 2.13, extent, true, 1.0);
             // Use a painter deliberately wider than the physical output.
             let ancestor = screen.expand(200.0);
-            let out = ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(ancestor), ..Default::default()
             }, |ui| {
                 let p = ui.painter().with_clip_rect(ancestor);
                 paint_qam_shell(&p, &g, 2.13);
                 paint_qam_header(&p, &g, "Quick Settings", 2.13);
             });
+            out.textures_delta.clear();
             let mut panel = false;
             let mut divider = false;
             let mut header = false;
