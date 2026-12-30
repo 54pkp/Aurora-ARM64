@@ -1,7 +1,7 @@
 //! The only signal backend. Accept a directory pinned while our own Child
 //! was unreaped and a member. Neither a scope name nor a PID authorizes stop.
 use super::super::odin_tracking::owned_path;
-use super::Owned;
+use super::{ForceOwned, ForcePeer, Owned};
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
@@ -22,6 +22,7 @@ pub(in super::super) struct Scope {
     path: PathBuf,
     directory: File,
     id: (u64, u64),
+    force_peer: Option<ForcePeer<OwnedFd>>,
 }
 
 impl Scope {
@@ -50,9 +51,20 @@ impl Scope {
             path,
             directory,
             id,
+            force_peer: None,
         };
         scope.birth(child.id()).ok()?;
         scope.members().ok()?.contains(&child.id()).then_some(scope)
+    }
+
+    pub(in super::super) fn clear_force_peer(&mut self) {
+        self.force_peer = None;
+    }
+
+    // Only the accepted, unique, direct game-window observation can pass
+    // its already opened FD here. Do not retain the launcher or pin anew.
+    pub(in super::super) fn bind_force_peer(&mut self, pid: u32, birth: u64, handle: OwnedFd) {
+        self.force_peer = ForcePeer::from_original(self, pid, birth, handle);
     }
 
     pub(in super::super) fn matches(&self, path: &Path, id: Option<(u64, u64)>) -> bool {
@@ -150,4 +162,14 @@ impl Owned for Scope {
     fn terminate(&self, _: &Self::Process) -> Result<(), ()> {
         Err(())
     }
+}
+
+impl ForceOwned for Scope {
+    fn force_peer(&self) -> Option<&ForcePeer<OwnedFd>> {
+        self.force_peer.as_ref()
+    }
+
+    // A pidfd and scope prove process identity, not uninterrupted ownership
+    // of the reviewed window over login/wake/occupancy boundaries. Leave the
+    // secondary path unavailable. Ordinary reviewed exit is unchanged.
 }

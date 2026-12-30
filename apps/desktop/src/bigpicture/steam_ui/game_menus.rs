@@ -12784,6 +12784,17 @@ mod tests {
             scene.back_to(general);
             assert!(scene.bp.focus.direction_source().is_none());
             assert_eq!(scene.bp.focus.direction_source_id(), body);
+
+            // Draw the actual Betas include on the same isolated demo visit.
+            // The include runs its own synthetic scale/reflow fixtures; never press
+            // Accept on a branch or an installer here.
+            let betas = GamePropertiesTab::Betas;
+            scene.bp.manage.property_tab = betas;
+            scene.bp.focus = Focus::default();
+            scene.bp.focus.current = Some(betas.id());
+            scene.scroll = Scroller::default();
+            scene.frame(None, false, 0);
+            scene.at(betas, Place::Bar);
         }
         println!("{DONE}");
     }

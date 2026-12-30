@@ -1835,6 +1835,33 @@ impl SoundtrackCardLayout {
         });
         Some(Self { title, subtitle, controls })
     }
+
+    /// Official CurrentTrack Art: 64 CSS square, 6 CSS gap. Shrink only
+    /// when the title row cannot keep a useful text column. The detail and
+    /// transport hit rectangles never depend on asynchronous artwork.
+    pub fn cover_rect(self, scale: f32) -> Option<Rect> {
+        self.subtitle?;
+        let s = sanitize_scale(scale);
+        let gap = (6.0 * s).min(self.title.width() * 0.08);
+        let text_min = (88.0 * s).min(self.title.width() * 0.55);
+        let side = (64.0 * s).min(self.title.height())
+            .min(self.title.width() - gap - text_min);
+        if !side.is_finite() || side < 20.0 * s { return None; }
+        Some(Rect::from_min_size(
+            pos2(self.title.left(), self.title.center().y - side * 0.5),
+            vec2(side, side),
+        ))
+    }
+}
+
+fn soundtrack_cover_uv(texture: egui::load::SizedTexture) -> Option<Rect> {
+    let size = texture.size;
+    if !size.x.is_finite() || !size.y.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+        return None;
+    }
+    let crop = size.x.min(size.y);
+    let half = vec2(crop / size.x, crop / size.y) * 0.5;
+    Some(Rect::from_center_size(pos2(0.5, 0.5), half * 2.0))
 }
 
 #[derive(Clone, Copy)]
@@ -1872,6 +1899,7 @@ pub fn paint_soundtrack_card(
     layout: SoundtrackCardLayout,
     title: &str,
     album: Option<&str>,
+    cover: Option<egui::load::SizedTexture>,
     summary_focused: bool,
     controls: [SoundtrackControlVisual; 3],
     scale: f32,
@@ -1891,8 +1919,23 @@ pub fn paint_soundtrack_card(
         };
         p.rect_filled(layout.title, corner_radius(2.0 * s), bg);
         let title_rect = Rect::from_min_max(layout.title.min, pos2(layout.title.right(), subtitle.top()));
-        paint_soundtrack_label(&p, title_rect, title, s, 16.0, 2, ink);
-        paint_soundtrack_label(&p, subtitle, album, s, 14.0, 2, ink);
+        if let Some((texture, art, uv)) = cover.zip(layout.cover_rect(s))
+            .and_then(|(texture, art)| soundtrack_cover_uv(texture).map(|uv| (texture, art, uv)))
+        {
+            let gap = (6.0 * s).min(layout.title.width() * 0.08);
+            let text_left = art.right() + gap;
+            let first = Rect::from_min_max(pos2(text_left, title_rect.top()), title_rect.max);
+            let second = Rect::from_min_max(pos2(text_left, subtitle.top()), subtitle.max);
+            p.with_clip_rect(clip.intersect(layout.title)).image(texture.id, art, uv, Color32::WHITE);
+            // Official cover row orders the album then the current track.
+            paint_soundtrack_label(&p, first, album, s, 16.0, 2, ink);
+            paint_soundtrack_label(&p, second, title, s, 16.0, 2, ink.gamma_multiply(0.7));
+        } else {
+            // Pending, missing or invalid cover is the original text card,
+            // never a placeholder, empty black art tile or previous bitmap.
+            paint_soundtrack_label(&p, title_rect, title, s, 16.0, 2, ink);
+            paint_soundtrack_label(&p, subtitle, album, s, 14.0, 2, ink);
+        }
     } else {
         paint_soundtrack_label(&p, layout.title, title, s, 16.0, 1, QamPalette::FIELD_LABEL_INK);
     }
@@ -1914,6 +1957,67 @@ pub fn paint_soundtrack_card(
     }
 }
 
+
+#[test]
+fn w52_soundtrack_cover_geometry_is_square_and_never_owns_transport() {
+    for (scale, width) in [(1.0, 268.0), (1.42, 381.0), (1.5, 157.0), (1.5, 268.0)] {
+        let card = Rect::from_min_size(pos2(40.0, 50.0), vec2(width, 138.0 * scale));
+        let layout = SoundtrackCardLayout::new(card, scale, true).unwrap();
+        let art = layout.cover_rect(scale).unwrap();
+        assert!(layout.title.contains_rect(art));
+        assert!((art.width() - art.height()).abs() < 0.001);
+        assert!(art.width() <= 64.0 * scale + 0.001);
+        assert!(layout.title.right() - art.right() > 20.0 * scale);
+        assert!(layout.controls.iter().all(|r| !r.intersects(art)));
+        assert!(SoundtrackCardLayout::new(card, scale, false).unwrap().cover_rect(scale).is_none());
+    }
+    let landscape = egui::load::SizedTexture::new(egui::TextureId::User(31), vec2(16.0, 8.0));
+    let portrait = egui::load::SizedTexture::new(egui::TextureId::User(32), vec2(8.0, 16.0));
+    assert_eq!(soundtrack_cover_uv(landscape), Some(Rect::from_min_max(pos2(0.25, 0.0), pos2(0.75, 1.0))));
+    assert_eq!(soundtrack_cover_uv(portrait), Some(Rect::from_min_max(pos2(0.0, 0.25), pos2(1.0, 0.75))));
+    assert!(soundtrack_cover_uv(egui::load::SizedTexture::new(egui::TextureId::User(33), vec2(0.0, 8.0))).is_none());
+}
+
+#[test]
+fn w52_soundtrack_cover_paints_only_current_synthetic_texture_and_clips() {
+    let ctx = egui::Context::default();
+    let old = ctx.load_texture(
+        "old album red block", egui::ColorImage::filled([8, 16], Color32::RED),
+        egui::TextureOptions::NEAREST);
+    let new = ctx.load_texture(
+        "new album blue block", egui::ColorImage::filled([16, 8], Color32::BLUE),
+        egui::TextureOptions::NEAREST);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(550.0, 500.0));
+    for (scale, width) in [(1.0, 268.0), (1.42, 381.0), (1.5, 157.0), (1.5, 268.0)] {
+        let card = Rect::from_min_size(pos2(40.0, 50.0), vec2(width, 138.0 * scale));
+        let layout = SoundtrackCardLayout::new(card, scale, true).unwrap();
+        let art = layout.cover_rect(scale).unwrap();
+        for (texture, wanted) in [
+            (Some(egui::load::SizedTexture::from_handle(&old)), Some(old.id())),
+            (None, None), // a missing/revoked readback has no lingering texture
+            (Some(egui::load::SizedTexture::from_handle(&new)), Some(new.id())),
+        ] {
+            let clip = Rect::from_min_max(screen.min, pos2(art.center().x, screen.bottom()));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_soundtrack_card(&ui.painter().with_clip_rect(clip), card, layout,
+                    "Synthetic track", Some("Synthetic album"), texture, false,
+                    [SoundtrackControlVisual { glyph: ">", available: true, focused: false }; 3], scale);
+            });
+            out.textures_delta.clear();
+            let mut ids = Vec::new();
+            for clipped in out.shapes {
+                if let Shape::Mesh(mesh) = clipped.shape
+                    && (mesh.texture_id == old.id() || mesh.texture_id == new.id())
+                {
+                    assert_eq!(clipped.clip_rect, clip.intersect(layout.title));
+                    assert!(mesh.vertices.iter().all(|vertex| art.expand(0.001).contains(vertex.pos)));
+                    ids.push(mesh.texture_id);
+                }
+            }
+            assert_eq!(ids, wanted.into_iter().collect::<Vec<_>>());
+        }
+    }
+}
 
 const PROFILE_DROPDOWN_ROW_CSS: f32 = 86.0;
 const PROFILE_DROPDOWN_FACE_TOP_CSS: f32 = 36.0;

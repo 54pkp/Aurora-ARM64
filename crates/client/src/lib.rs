@@ -149,7 +149,7 @@ pub use wishlist_categories::{
 #[doc(hidden)]
 pub use session::notifications::NotificationPreferencesRequest;
 pub use session::notifications::{
-    NotificationDelivery, NotificationPreference, NotificationPreferenceResult,
+    NotificationDelivery, NotificationPopupProof, NotificationPreference, NotificationPreferenceResult,
     NotificationPreferencesError, NotificationPreferencesSnapshot, NotificationPreferencesState,
     ConfirmedEmailOptionChange, EmailOption, EmailOptionsAvailability, EmailOptionsError,
     EmailOptionsResult, EmailOptionsSnapshot, EmailOptionsState, EmailOptionsWatch,
@@ -712,6 +712,21 @@ impl StopReviewTicket {
     fn matches(self, owner: SteamId, epoch: u64, app: AppId) -> bool {
         owner != 0 && epoch != 0 && app != 0 && self.route_nonce != 0 && self.worker_nonce != 0
             && self.owner == owner && self.launch_epoch == epoch && self.app_id == app
+    }
+}
+
+/// Distinct second review, issued only after a real ordinary reviewed stop
+/// sent to the original pinned game peer. Neither AppId nor ordinary ticket
+/// can be converted into this actor-minted, one-use capability by a caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForceExitReviewTicket {
+    ordinary: StopReviewTicket,
+    nonce: u64,
+}
+
+impl ForceExitReviewTicket {
+    fn matches(self, owner: SteamId, epoch: u64, app: AppId) -> bool {
+        self.nonce > self.ordinary.route_nonce && self.ordinary.matches(owner, epoch, app)
     }
 }
 
@@ -1371,6 +1386,9 @@ pub enum Command {
     StopGame { app_id: AppId },
     /// Exact instance reviewed when the UI opened the stop confirmation.
     StopGameReviewed { ticket: StopReviewTicket },
+    /// Fresh explicit second confirmation (not a retry or automatic escalation).
+    ForceExitReviewed { ticket: ForceExitReviewTicket },
+    CancelForceExitReview { ticket: ForceExitReviewTicket },
     /// For developers: let a game started by hand (a debugger, a test probe)
     /// use this session's Steam features. Answered with
     /// [`Event::GameAttached`]; nothing is reported to Steam as played.
@@ -1938,6 +1956,8 @@ impl std::fmt::Debug for Command {
             Command::AbortPendingLaunch { .. } => f.write_str("AbortPendingLaunch"),
             Command::StopGame { app_id } => f.debug_struct("StopGame").field("app_id", app_id).finish(),
             Command::StopGameReviewed { ticket } => f.debug_struct("StopGameReviewed").field("ticket", ticket).finish(),
+            Command::ForceExitReviewed { ticket } => f.debug_struct("ForceExitReviewed").field("ticket", ticket).finish(),
+            Command::CancelForceExitReview { ticket } => f.debug_struct("CancelForceExitReview").field("ticket", ticket).finish(),
             Command::AttachGame { app_id, install_dir } => f.debug_struct("AttachGame").field("app_id", app_id).field("install_dir", install_dir).finish(),
             Command::JoinRunningGame { app_id, friend, connect } => f.debug_struct("JoinRunningGame").field("app_id", app_id).field("friend", friend).field("connect", connect).finish(),
             Command::TextInputReply { key, floating, submitted, text } => f
@@ -2643,6 +2663,8 @@ pub struct OskInventory {
 #[derive(Debug, Clone)]
 pub enum Event {
     OwnedOskAssets { owner: SteamId, epoch: u64, assets: Arc<OwnedOskAssets> },
+    /// Invalidation only: no account preferences are supplied by a CM hint.
+    StoreAccountPreferencesChanged { owner: SteamId, launch_epoch: u64, revision: u64 },
     LaunchEpoch { owner: SteamId, epoch: u64 },
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     LaunchCopyReceipt(LaunchCopyReceipt),
@@ -2722,6 +2744,8 @@ pub enum Event {
     StopReviewRevoked { ticket: StopReviewTicket },
     /// Exact, single-use actor receipt; not a GameStopped event.
     StopReviewOutcome { ticket: StopReviewTicket, status: GameExitStatus },
+    ForceExitReviewReady { ticket: ForceExitReviewTicket },
+    ForceExitReviewRevoked { ticket: ForceExitReviewTicket },
     /// The `STEAMINRUST_IPC` value for a game started by hand ([`Command::AttachGame`]).
     GameAttached { app_id: AppId, env: String },
     /// A game asked for Steam's overlay (see `ipc::protocol::Request::Overlay`
@@ -2924,8 +2948,12 @@ pub enum Event {
         ticket: std::sync::Weak<()>, ids: Vec<u64> },
     NotificationReadPending(NotificationReadRequest),
     NotificationReadReceipt { request: NotificationReadRequest, confirmed: bool },
-    /// New notifications just arrived (for a toast).
+    /// Legacy arrival data without presentation authority; never an inbox update.
     NotificationsArrived(Vec<model::Notification>),
+    /// Preview only; the authoritative Feed refresh is independent.
+    NotificationPopupOffer { proof: NotificationPopupProof, rows: Vec<model::Notification> },
+    /// Repaint after a popup-only witness has retired; not an inbox mutation.
+    NotificationPopupRetired,
     SupportTickets(Result<Vec<model::SupportTicket>, String>),
     SupportTicket { id: String, result: Result<Vec<model::SupportMessage>, String> },
     AccountSecurity(Result<model::AccountSecurity, String>),

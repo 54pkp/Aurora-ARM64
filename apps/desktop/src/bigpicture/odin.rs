@@ -596,6 +596,8 @@ pub(super) struct GameMenu {
     native_scaling_sent: bool,
     native_scaling_fresh: bool,
     native_scaling_filter_pending: bool,
+    native_scaling_edit_owner: Option<game_scaling::NativeForegroundProof>,
+    native_scaling_unapplied: bool,
     native_scaling_filter_revision: u64,
     native_scaling_wire_filter: Option<(game_scaling::Ticket, NativeTextureFilter)>,
     native_scaling_attempt: Option<game_scaling::Ticket>,
@@ -865,6 +867,31 @@ fn choose_scale_lane<T: Copy + Eq>(prior_panel:Option<T>, panel:Option<T>, depar
         .or(selected).or(panel).or(root)
 }
 
+fn authorized_scale_edit<T: Copy + Eq>(live: Option<T>, sources: impl IntoIterator<Item = (bool, Option<T>)>) -> Option<T> {
+    let live = live?;
+    let mut observed = false;
+    for (changed, owner) in sources {
+        if changed {
+            observed = true;
+            if owner != Some(live) { return None; }
+        }
+    }
+    observed.then_some(live)
+}
+
+#[test]
+fn w52_scale_live_edit_uses_only_the_surface_seen_by_changed_views() {
+    let a = (1, 2, 3); // connection, output, resource
+    let b = (2, 2, 3);
+    assert_eq!(authorized_scale_edit(Some(a), [(true, Some(a)), (false, Some(b))]), Some(a));
+    assert_eq!(authorized_scale_edit(Some(a), [(true, Some(a)), (true, Some(a))]), Some(a));
+    assert_eq!(authorized_scale_edit(None, [(true, Some(a))]), None);
+    assert_eq!(authorized_scale_edit(Some(b), [(true, Some(a))]), None);
+    assert_eq!(authorized_scale_edit(Some(a), [(true, None)]), None);
+    assert_eq!(authorized_scale_edit(Some(b), [(true, Some(a)), (true, Some(b))]), None);
+    assert_eq!(authorized_scale_edit(Some(b), [(false, Some(b))]), None);
+}
+
 fn keep_scale_filter_intent(pending: bool, edited: bool, version: u32) -> bool {
     // Zero is an unknown capability, not a negotiated legacy peer.
     (pending || edited) && !matches!(version, 1 | 2)
@@ -1081,6 +1108,8 @@ impl GameMenu {
         self.native_scaling_intent = None;
         self.native_scaling_fresh = false;
         self.native_scaling_filter_pending = false;
+        self.native_scaling_edit_owner = None;
+        self.native_scaling_unapplied = false;
         self.native_scaling_filter_revision = 0;
         self.native_scaling_wire_filter = None;
         self.native_scaling_root_selection = None;
@@ -1099,6 +1128,7 @@ impl GameMenu {
     ) {
         use super::quick_access::perf_profile::{
             NativeFilterCommit, NativeScaleRetry, NativeScalingView, native_drawer_filter_revision,
+            native_scale_edit_owner,
             native_perf_selection_for_login, publish_native_scaling, publish_native_scaling_view, retire_native_perf_drawer,
             take_native_scaling_retry,
         };
@@ -1130,11 +1160,13 @@ impl GameMenu {
         let previous_half = self.native_render_panel_half.take();
         let departing_visit = changed_panel.then(|| self.native_scaling_drawer.as_ref().map(|(visit, _)| *visit)).flatten();
         let mut drawer_filter_edit = false;
+        let mut departing_edit_owner = None;
         let departing_intent = if changed_panel {
             let previous = self.native_scaling_drawer.take().and_then(|(visit, old)| {
                 drawer_filter_edit = native_drawer_filter_revision(&old, context, login, visit)
                     .is_some_and(|revision| revision != self.native_scaling_filter_revision);
                 let saved = native_perf_selection_for_login(&old, context, Some(login), Some(visit));
+                departing_edit_owner = native_scale_edit_owner(&old, context, login, Some(visit));
                 crate::overlay::unbind_wayland_tearing_drawer(&old, visit);
                 retire_native_perf_drawer(&old, context, visit);
                 if saved.is_some() { publish_native_scaling(&old, context, None); }
@@ -1171,6 +1203,17 @@ impl GameMenu {
             changed_panel,pr.map(|v| v.0),root_now.map(|v| v.0),selected.map(|v| v.0))
             .zip(choose_scale_lane(pp.map(|v| v.1),panel_now.map(|v| v.1),departed.map(|v| v.1),
                 changed_panel,pr.map(|v| v.1),root_now.map(|v| v.1),selected.map(|v| v.1)));
+        let panel_changed = !changed_panel && pp.zip(panel_now).is_some_and(|(old, new)| old != new);
+        let departed_changed = pp.zip(departed).is_some_and(|(old, new)| old != new);
+        let root_changed = pr.zip(root_now).is_some_and(|(old, new)| old != new);
+        let panel_edit_owner = self.native_scaling_drawer.as_ref()
+            .and_then(|(visit, panel)| native_scale_edit_owner(panel, context, login, Some(*visit)));
+        let root_edit_owner = native_scale_edit_owner(ctx, context, login, None);
+        let drawer_edit_owner = if changed_panel && departing_intent.is_some() {
+            departing_edit_owner
+        } else {
+            panel_edit_owner
+        };
         if changed_panel || panel_now.is_some() { self.native_scaling_panel_selection = panel_now; }
         if root_now.is_some() { self.native_scaling_root_selection = root_now; }
         let previous_root = self.native_render_root_selection;
@@ -1230,8 +1273,8 @@ impl GameMenu {
         let scale_change =
             selected.is_some_and(|v| self.native_scaling_intent.is_some_and(|old| old.0 != v.0));
         let mut intent = if scale_change {
-            // Existing scaling lifecycle retires its exclusive compositor
-            // object on a new selection. Withdraw until new Ready is sealed.
+            // Fence sibling readback during a policy edit. Scaling itself
+            // stays on the exact authenticated resource, not a replacement worker.
             None
         } else {
             render_profile.as_ref().and_then(|profile| self.game_scaling.managed_render_intent(scope, profile))
@@ -1271,16 +1314,32 @@ impl GameMenu {
         let Some(selection @ (selected, selected_filter)) = selected else { return; };
         let old = self.native_scaling_intent.replace(selection);
         let filter_edit = drawer_filter_edit || old.is_some_and(|v| v.1 != selected_filter);
-        // Record the real edit before probing the lease. An unavailable
-        // foreground or a gate between configurations cannot erase it.
-        self.native_scaling_filter_pending = keep_scale_filter_intent(
-            self.native_scaling_filter_pending, filter_edit, 0);
+        let live_owner = self.game_scaling.native_foreground(scope);
+        let edit_owner = authorized_scale_edit(live_owner, [
+            (panel_changed, panel_edit_owner),
+            (departed_changed, departing_edit_owner),
+            (root_changed, root_edit_owner),
+            (drawer_filter_edit, drawer_edit_owner),
+        ]);
+        // The initial saved launch policy may wait for its first Ready. A
+        // live edit may only wait on its original authenticated foreground.
+        // In particular, a same-app surface replacement is not a new click.
+        if self.native_scaling_edit_owner.is_some() && self.native_scaling_edit_owner != live_owner {
+            self.native_scaling_edit_owner = None;
+            self.native_scaling_fresh = false;
+            self.native_scaling_filter_pending = false;
+            self.native_scaling_sent = true;
+        }
+        if scale_change || filter_edit {
+            self.native_scaling_edit_owner = edit_owner;
+            self.native_scaling_unapplied = true;
+            self.native_scaling_sent = true;
+            self.native_scaling_fresh = edit_owner.is_some() && (scale_change || self.native_scaling_fresh);
+            self.native_scaling_filter_pending = edit_owner.is_some()
+                && keep_scale_filter_intent(self.native_scaling_filter_pending, filter_edit, 0);
+        }
         if scale_change {
-            self.game_scaling.revoke();
-            self.native_scaling_wire_filter = None;
-            self.native_scaling_fresh = true;
             self.native_scaling_last = None;
-            self.native_scaling_sent = false;
             self.native_scaling_attempt = None;
             publish_native_scaling(ctx, context, None);
             if let Some((_, panel)) = &self.native_scaling_drawer {
@@ -1338,13 +1397,18 @@ impl GameMenu {
         let root_retry = take_native_scaling_retry(ctx, context, login, None, offer);
         let panel_retry = self.native_scaling_drawer.as_ref().is_some_and(|(visit, panel)|
             take_native_scaling_retry(panel, context, login, Some(*visit), offer));
-        let fresh_ready = (self.native_scaling_fresh && !self.native_scaling_sent || filter_fresh)
+        let fresh_ready = fresh && self.native_scaling_edit_owner.is_some()
             && matches!(before, game_scaling::Status::Applied(_) | game_scaling::Status::Ready(_)
                 | game_scaling::Status::Failed { retry_ready: Some(_), .. });
         // Unknown texture capability does not block an independent
         // geometry edit/Retry, and cannot itself cause a legacy Apply.
         if fresh_ready || should_issue_scale(before, desired, self.native_scaling_sent, root_retry || panel_retry) {
-            match self.game_scaling.request_filtered(scope, desired, wire_filter, fresh) {
+            let expected = if fresh_ready {
+                self.native_scaling_edit_owner
+            } else {
+                self.game_scaling.native_foreground(scope)
+            }.filter(|proof| scale_filter_ticket(before).is_some_and(|ticket| proof.owns_ticket(ticket)));
+            match self.game_scaling.request_filtered(scope, desired, wire_filter, fresh, expected) {
                 Ok(game_scaling::Submission::Sent(ticket)) => {
                     self.native_scaling_sent = true;
                     self.native_scaling_attempt = Some(ticket);
@@ -1374,6 +1438,13 @@ impl GameMenu {
             game_scaling::Status::Pending { ticket, mode } if mode == desired && self.native_scaling_attempt == Some(ticket) =>
                 Some((ticket, NativePerfPhase::Pending)),
             game_scaling::Status::Applied(r) if r.mode == desired && r.commit != 0 && self.native_scaling_attempt == Some(r.ticket) => {
+                if !self.native_scaling_fresh && !self.native_scaling_filter_pending
+                    && wire_filter == r.filter.map(|readback| readback.requested)
+                    && (wire_filter.is_none() || r.filter.is_some_and(|receipt|
+                        receipt.configured == wire_filter && receipt.sampled == wire_filter))
+                {
+                    self.native_scaling_unapplied = false;
+                }
                 self.native_scaling_success = Some(selected);
                 Some((r.ticket, NativePerfPhase::Applied { sequence: u64::from(r.commit) }))
             }
@@ -1409,6 +1480,7 @@ impl GameMenu {
             retry: retry_offer(status, self.native_scaling_sent, self.native_scaling_attempt),
             previous_success: self.native_scaling_success,
             unconfirmed,
+            awaiting_application: self.native_scaling_unapplied,
             sampled_filter,
         };
         publish_native_scaling_view(ctx, context, login, None, selected, feedback, view);
@@ -2379,6 +2451,7 @@ impl Drawer {
     }
 
     fn receive(&mut self, main: &Context, app: &mut SteamApp) -> bool {
+        let mut media = Vec::new();
         loop {
             let msg = match self.runtime.as_mut() {
                 Some(rt) => rt.host.events.try_recv(),
@@ -2400,11 +2473,29 @@ impl Drawer {
                     self.parked = false;
                     return false;
                 }
-                Err(mpsc::TryRecvError::Empty) => return true,
+                Err(mpsc::TryRecvError::Empty) => {
+                    // Consume only when this real mapped surface still owns
+                    // keyboard focus after all buffered leave/configure events.
+                    if self.mapped && !self.closing && self.editor.is_none()
+                        && self.navigation.is_none() && self.keyboard_focus == Some(true)
+                        && !self.sheet.is_lock_screen_active() && !self.sheet.pin_modal_open()
+                    {
+                        for (wake, ticket) in media {
+                            if crate::odin_resume::Input::queued_native_edge_current(main, wake)
+                                && super::soundtrack::dispatch_media_key(app, ticket)
+                            {
+                                self.dirty = true;
+                                main.request_repaint();
+                            }
+                        }
+                    }
+                    return true;
+                }
                 Ok(Message::Configure(_, _)) if self.closing=>{
                     if let Some(rt)=&self.runtime {clear_qam_configure_generation(&rt.ctx);}
                 }
                 Ok(Message::Configure(size,epoch)) => {
+                    media.clear();
                     if self.trace { eprintln!("aurora-layer-step: configure"); }
                     let first=self.input_epoch==0 && self.size.is_none();
                     if self.input_epoch != 0 && self.input_epoch != epoch {
@@ -2489,6 +2580,7 @@ impl Drawer {
                     }
                 }
                 Ok(Message::KeyboardFocus(focus)) => {
+                    if focus != Some(true) { media.clear(); }
                     // The game text editor intentionally leaves focus with
                     // the game and uses text-input-v3 activation instead.
                     if !self.closing && self.editor.is_none()
@@ -2518,6 +2610,12 @@ impl Drawer {
                         self.dirty = true;
                     }
                 }
+                Ok(Message::MediaKey(epoch, wake, ticket)) if self.input_epoch != 0 && epoch == self.input_epoch
+                    && self.mapped && !self.closing && self.keyboard_focus == Some(true) && self.editor.is_none()
+                    && self.navigation.is_none() && app.soundtrack_media_unlocked()
+                    && crate::odin_resume::Input::queued_native_edge_current(main, wake) => {
+                    media.push((wake, ticket));
+                }
                 Ok(Message::InputStamped(epoch, e)) if self.input_epoch != 0 && epoch == self.input_epoch => {
                     let battery_edge = matches!(&e, egui::Event::Key {
                         key: egui::Key::Enter | egui::Key::Escape, pressed: true, repeat: false, ..
@@ -2537,7 +2635,7 @@ impl Drawer {
                         self.dirty = true;
                     }
                 }
-                Ok(Message::Input(_) | Message::InputStamped(..) | Message::ManagedHudPresented(_)
+                Ok(Message::Input(_) | Message::InputStamped(..) | Message::MediaKey(..) | Message::ManagedHudPresented(_)
                     | Message::ManagedOutput{..} | Message::ShortcutHudObserved{..})=>{}
             }
         }
@@ -3822,12 +3920,12 @@ fn next_layer_wake(armed: &mut Option<Instant>, now: Instant, delay: Option<Dura
     } else { None }
 }
 
-const PASSIVE_HUD_SAMPLE: Duration = Duration::from_millis(250);
+use super::perf_hud_layout::{PassiveHudCadence, PASSIVE_HUD_SAMPLE};
 
 // Root ticks, buffer callbacks and the passive worker's timer all reach the
 // same painter. Only the sampled deadline, not every visit to draw(), can
 // turn otherwise unchanged managed HUD telemetry into redraw work.
-fn passive_hud_sample(next: &mut Option<Instant>, now: Instant, active: bool)
+fn passive_hud_sample(next: &mut Option<Instant>, now: Instant, active: bool, interval: Duration)
     -> (bool, Option<Duration>)
 {
     if !active {
@@ -3837,7 +3935,7 @@ fn passive_hud_sample(next: &mut Option<Instant>, now: Instant, active: bool)
     let due = next.is_none_or(|at| now >= at);
     if due {
         // Do not replay missed sample intervals when the layer was occluded.
-        *next = now.checked_add(PASSIVE_HUD_SAMPLE);
+        *next = now.checked_add(interval);
     }
     (due, next.map(|at| at.saturating_duration_since(now)))
 }
@@ -3846,18 +3944,44 @@ fn passive_hud_sample(next: &mut Option<Instant>, now: Instant, active: bool)
 fn w40_passive_hud_ready_wakes_do_not_drive_a_render_loop() {
     let now = Instant::now();
     let mut next = None;
-    assert_eq!(passive_hud_sample(&mut next, now, false), (false, None));
-    assert_eq!(passive_hud_sample(&mut next, now, true), (true, Some(PASSIVE_HUD_SAMPLE)));
+    assert_eq!(passive_hud_sample(&mut next, now, false, PASSIVE_HUD_SAMPLE), (false, None));
+    assert_eq!(passive_hud_sample(&mut next, now, true, PASSIVE_HUD_SAMPLE), (true, Some(PASSIVE_HUD_SAMPLE)));
     for ms in [0, 3, 8, 16, 48, 120, 249] {
         let elapsed = Duration::from_millis(ms);
-        assert_eq!(passive_hud_sample(&mut next, now + elapsed, true),
+        assert_eq!(passive_hud_sample(&mut next, now + elapsed, true, PASSIVE_HUD_SAMPLE),
             (false, Some(PASSIVE_HUD_SAMPLE - elapsed)));
     }
     let late = now + Duration::from_secs(2);
-    assert_eq!(passive_hud_sample(&mut next, late, true), (true, Some(PASSIVE_HUD_SAMPLE)));
-    assert_eq!(passive_hud_sample(&mut next, late, true), (false, Some(PASSIVE_HUD_SAMPLE)));
-    assert_eq!(passive_hud_sample(&mut next, late, false), (false, None));
-    assert_eq!(passive_hud_sample(&mut next, late, true), (true, Some(PASSIVE_HUD_SAMPLE)));
+    assert_eq!(passive_hud_sample(&mut next, late, true, PASSIVE_HUD_SAMPLE), (true, Some(PASSIVE_HUD_SAMPLE)));
+    assert_eq!(passive_hud_sample(&mut next, late, true, PASSIVE_HUD_SAMPLE), (false, Some(PASSIVE_HUD_SAMPLE)));
+    assert_eq!(passive_hud_sample(&mut next, late, false, PASSIVE_HUD_SAMPLE), (false, None));
+    assert_eq!(passive_hud_sample(&mut next, late, true, PASSIVE_HUD_SAMPLE), (true, Some(PASSIVE_HUD_SAMPLE)));
+}
+
+#[test]
+fn w52_managed_hud_adaptive_deadline_ignores_old_wake_and_resets_target() {
+    let start = Instant::now();
+    let mut cadence = PassiveHudCadence::default();
+    let mut next = None;
+    assert!(passive_hud_sample(&mut next, start, true, cadence.interval()).0);
+    cadence.observe(Duration::from_millis(20));
+    next = start.checked_add(cadence.interval());
+    let old_wake = start + PASSIVE_HUD_SAMPLE;
+    assert_eq!(passive_hud_sample(&mut next, old_wake, true, cadence.interval()),
+        (false, Some(PASSIVE_HUD_SAMPLE)));
+    let due = start + Duration::from_millis(500);
+    assert!(passive_hud_sample(&mut next, due, true, cadence.interval()).0);
+    cadence.observe(Duration::from_millis(4));
+    let due = due + cadence.interval();
+    assert!(passive_hud_sample(&mut next, due, true, cadence.interval()).0);
+    cadence.observe(Duration::from_millis(4));
+    next = due.checked_add(cadence.interval());
+    assert_eq!(passive_hud_sample(&mut next, due, true, cadence.interval()),
+        (false, Some(PASSIVE_HUD_SAMPLE)));
+    // Different game/output/level starts at once, never with the old deadline.
+    cadence = PassiveHudCadence::default();
+    next = None;
+    assert!(passive_hud_sample(&mut next, due, true, cadence.interval()).0);
 }
 
 fn overlay_hud_theme(base: &ui::Theme, skin: super::steam_skin_switch::ActiveSkin) -> ui::Theme {
@@ -3902,6 +4026,7 @@ struct ToastOverlay {
     configure_deadline: Instant,
     next_wake: Option<Instant>,
     next_managed_sample: Option<Instant>,
+    managed_cadence: PassiveHudCadence,
     game_series: game_scaling::HudSeriesCursor,
     last_ppp: Option<u32>,
     last_hud_text_factor: Option<u32>,
@@ -4136,6 +4261,34 @@ fn take_active_managed_hud_sequence(pending: &mut Option<u64>, presented: u64) -
     true
 }
 
+// A changed native-root readback has a different presentation epoch even
+// if the app/output/level key is the same. Retire only that local frame
+// witness and sampling budget, not the HUD/Hook selection.
+fn retire_managed_frame_epoch<T>(cadence:&mut PassiveHudCadence, next:&mut Option<Instant>,
+    pending:&mut Option<u64>, ack:&mut Option<T>) {
+    *cadence=PassiveHudCadence::default();
+    *next=None;
+    *pending=None;
+    *ack=None;
+}
+
+#[test]
+fn w52_m24i_same_output_new_resource_retires_frame_ack_and_cadence() {
+    let now=Instant::now();
+    let mut cadence=PassiveHudCadence::default();
+    cadence.observe(Duration::from_millis(20));
+    let mut next=now.checked_add(cadence.interval());
+    let mut pending=Some(21);
+    let mut ack=Some(20_u64);
+    retire_managed_frame_epoch(&mut cadence,&mut next,&mut pending,&mut ack);
+    assert_eq!(ack,None);
+    assert!(!take_active_managed_hud_sequence(&mut pending,21));
+    assert_eq!(passive_hud_sample(&mut next,now,true,cadence.interval()),(true,Some(PASSIVE_HUD_SAMPLE)));
+    pending=Some(22);
+    assert!(!take_active_managed_hud_sequence(&mut pending,21));
+    assert!(take_active_managed_hud_sequence(&mut pending,22));
+}
+
 #[test]
 fn managed_hud_presentation_requires_a_matching_active_submission_once() {
     let mut pending = None;
@@ -4189,6 +4342,7 @@ impl ToastOverlay {
             configure_deadline: opened + Duration::from_secs(4),
             next_wake: None,
             next_managed_sample: None,
+            managed_cadence: PassiveHudCadence::default(),
             game_series: Default::default(),
             last_ppp: None,
             last_hud_text_factor: None,
@@ -4225,6 +4379,8 @@ impl ToastOverlay {
 
     fn retire_managed_hud(&mut self, main: &Context, app: &mut SteamApp, revoke_binding: bool) {
         if self.managed_last.take().is_some() || revoke_binding {
+            self.managed_cadence = PassiveHudCadence::default();
+            self.next_managed_sample = None;
             clear_steam_hud_binding(&mut app.overlay, main);
             app.overlay.sync_managed_shortcut_hud(main, None, None, false);
         }
@@ -4288,7 +4444,7 @@ impl ToastOverlay {
                         self.managed_ack = Some(draw);
                     }
                 }
-                Ok(Message::Input(_) | Message::InputStamped(..) | Message::KeyboardFocus(_) | Message::Text(_)
+                Ok(Message::Input(_) | Message::InputStamped(..) | Message::MediaKey(..) | Message::KeyboardFocus(_) | Message::Text(_)
                     | Message::FloatingPlacement { .. } | Message::NotInserted | Message::CommitSent) => {}
             }
         }
@@ -4337,6 +4493,8 @@ impl ToastOverlay {
             .and_then(|key| managed_target_level(&app.overlay, key).map(|level| (key, level)));
         if self.managed_last != managed || binding_reset {
             self.game_series.clear();
+            self.managed_cadence = PassiveHudCadence::default();
+            self.next_managed_sample = None;
             self.managed_last = managed;
             self.managed_ack = None;
             self.managed_pending_sequence = None;
@@ -4353,7 +4511,18 @@ impl ToastOverlay {
         };
         let wake = crate::odin_resume::recovery::global_wake_epoch();
         let (armed, changed) = scaler.sync_hud_series(&mut self.game_series, series_visit, wake);
-        if changed { self.dirty = true; self.damage.reset(); }
+        if changed {
+            // The native L4 resource/peer/wake may rotate while the visible
+            // app/output/level key stays identical. Do not publish an ack
+            // drained earlier in this draw from the retired foreground.
+            retire_managed_frame_epoch(&mut self.managed_cadence,&mut self.next_managed_sample,
+                &mut self.managed_pending_sequence,&mut self.managed_ack);
+            if let Some((ManagedHudTarget::Steam(key),level))=managed {
+                app.overlay.retire_managed_game_hud_layer_presented(key,level);
+            }
+            self.dirty = true;
+            self.damage.reset();
+        }
         if armed {
             crate::odin_sway::feedback::schedule_display_feedback(main, wake);
         }
@@ -4396,7 +4565,8 @@ impl ToastOverlay {
         // The launcher's ROOT can be occluded: let the already-active worker
         // wake logic at the next fade/expiry, without forcing a surface swap.
         let (sample_due, managed_delay) = passive_hud_sample(
-            &mut self.next_managed_sample, now_instant, managed.is_some() || probing);
+            &mut self.next_managed_sample, now_instant, managed.is_some() || probing,
+            if managed.is_some() { self.managed_cadence.interval() } else { PASSIVE_HUD_SAMPLE });
         // A transparent probe still wakes logic for its proof/deadline; only
         // live HUD samples need new meshes. Configure/output/retry stay dirty.
         self.dirty |= sample_due && managed.is_some();
@@ -4449,6 +4619,7 @@ impl ToastOverlay {
         vp.focused = Some(false);
         let t = &app.prefs.theme;
         let mut managed_draw=None;
+        let paint_started = (sample_due && managed.is_some()).then(Instant::now);
         let mut out = self.ctx.run_ui(raw, |ui| {
             super::level_hud::publish_native_passive_text_factor(ui.ctx(), text_factor);
             let critical_rect = critical.and_then(|secs| SteamApp::paint_critical_battery_banner(ui.ctx(), t, secs, false).1);
@@ -4487,14 +4658,53 @@ impl ToastOverlay {
                 hud.paint_frame(ui.ctx(), &overlay_hud_theme(t, skin), hud_now, reduced, false, steam);
             }
         });
+        // A native proof can change while constructing the actual HUD. The
+        // scoped no-history fallback may still be painted, but that frame
+        // cannot become a current-root presentation receipt. Keep the layer
+        // selection and its sticky submitted witness for safe Hook handoff.
+        let series_invalidated=self.game_series.paint_epoch_invalidated();
+        let retired_series_draw=series_invalidated && managed_draw.is_some();
+        if series_invalidated {
+            retire_managed_frame_epoch(&mut self.managed_cadence,&mut self.next_managed_sample,
+                &mut self.managed_pending_sequence,&mut self.managed_ack);
+            if let Some((ManagedHudTarget::Steam(key),level))=managed {
+                app.overlay.retire_managed_game_hud_layer_presented(key,level);
+            }
+            managed_draw=None;
+            self.dirty=true;
+            self.damage.reset();
+        }
         let ppp = out.pixels_per_point;
         let primitives = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
-        let Some(primitives) = self.damage.prepare_sized(primitives, ppp, [w, h], &out.textures_delta, None, true) else {
+        let prepared = self.damage.prepare_sized(primitives, ppp, [w, h], &out.textures_delta, None, true);
+        if let Some(started) = paint_started.filter(|_| managed_draw.is_some()) {
+            let prior = self.managed_cadence.interval();
+            self.managed_cadence.observe(started.elapsed());
+            let interval = self.managed_cadence.interval();
+            if interval != prior {
+                self.next_managed_sample = now_instant.checked_add(interval);
+                // If recovering, arm the earlier deadline immediately. A
+                // previously armed early wake during backoff is harmless.
+                let after_paint = Instant::now();
+                let delay = self.next_managed_sample.map(|at| at.saturating_duration_since(after_paint));
+                if let Some(at) = next_layer_wake(&mut self.next_wake, after_paint, delay) {
+                    if !self.host.wake_at(at) {
+                        // This host is closing without consuming the generated
+                        // texture operations; do not carry them into another scope.
+                        out.textures_delta.clear();
+                        self.retire_managed_hud(main, app, managed_key.is_some());
+                        self.close();
+                        return true;
+                    }
+                }
+            }
+        }
+        let Some(primitives) = prepared else {
             return true;
         };
         self.slot = false;
         let candidate_sequence = managed_draw.as_ref().map(|draw| draw.sequence);
-        let steam_draw = managed_draw.as_ref().is_some_and(|draw|
+        let steam_draw = retired_series_draw || managed_draw.as_ref().is_some_and(|draw|
             matches!(draw.key, ManagedHudTarget::Steam(_)));
         let submitted = self.host.submit(odin_layer::Frame {
             navigation: None,
@@ -4511,7 +4721,7 @@ impl ToastOverlay {
         if submitted {
             self.steam_hud_submitted |= steam_draw;
             self.managed_pending_sequence = candidate_sequence;
-            if candidate_sequence.is_none() {
+            if candidate_sequence.is_none() && !retired_series_draw {
                 self.retire_managed_hud(main, app, false);
             }
         } else {
@@ -5284,14 +5494,16 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             // if the SaveClip arrived before the opener in that drain.
             let native_visible = odin_session && recording_visible && !opening && layer.drawer.is_none()
                 && layer.toast_layer.is_none() && !layer.paused;
+            let batch_allowed = super::recording_batch_entry_allowed(native_visible, shot_cover_edge,
+                super::input::menu_chords::guide_owns_frame(main, bp.guide_chord_sheet));
             if let Some(queued) = replay {
-                // Manual only: an actual live authenticated guard capture and
-                // no cover/Back/force-quit anywhere in this batch. Background
-                // retains its prior native/unbridged behavior.
+                // Back, confirmation/force-quit and Guide cover win the whole
+                // batch for both modes. Only Manual additionally requires the
+                // original live authenticated guard capture epoch.
                 let exact_manual=!queued.is_manual() || (from_bridge && !probe && !shot_cover_edge
                     && capture.as_ref().is_some_and(|epoch|
                         layer.controller.as_ref().is_some_and(|bridge|bridge.accepts_capture(epoch))));
-                super::trigger_scoped_replay(app, main_now, native_visible&&exact_manual, queued);
+                super::trigger_scoped_replay(app, main_now, batch_allowed&&exact_manual, queued);
             }
             if from_bridge {
                 bridge_instant_action = true;

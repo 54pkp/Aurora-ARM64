@@ -1029,7 +1029,8 @@ pub(super) fn open_force_quit(bp: &mut BigPicture, ui: &Ui, app: &super::SteamAp
     {
         return false;
     }
-    let Some(route) = GameStopReview::capture_with_info(&app.state, id) else { return false; };
+    let Some(route) = GameStopReview::capture_explicit_force(&app.state, id)
+        .or_else(|| GameStopReview::capture_with_info(&app.state, id)) else { return false; };
     let origin = bp.focus.current;
     bp.open_menu(now);
     admission.opened = true;
@@ -1428,6 +1429,7 @@ pub struct Menu {
     running_recorder: RunningRecorder,
     running_notes: Option<RunningNotesEditor>,
     stop_review: Option<StopReview>,
+    force_cancel_pending: Option<client::ForceExitReviewTicket>,
     desktop_switch: Option<DesktopSwitchReview>,
     pad_target: Option<Id>,
     key_down: Option<(egui::Key, f64)>,
@@ -1483,6 +1485,12 @@ pub enum Outcome {
 }
 
 impl Menu {
+    fn retire_stop_review(&mut self) {
+        if let Some(ticket) = self.stop_review.take().and_then(|review| review.route.force_ticket()) {
+            self.force_cancel_pending = Some(ticket);
+        }
+    }
+
     pub fn new(now: f64) -> Self {
         let mut focus = Focus::default();
         focus.current = Some(View::Main.default_item());
@@ -1490,6 +1498,7 @@ impl Menu {
             view: View::Main,
             guide_pin_fence: None,
             stop_review: None,
+            force_cancel_pending: None,
             stop_from_running_menu: false,
             running_notes: None,
             running_recorder: RunningRecorder::default(),
@@ -1666,7 +1675,7 @@ impl Menu {
             {Some(RunningPaneScroll{scope,child:view,pos:self.scroll.pos,target:self.scroll.root_drawer_bookmark_target()})}
             else {saved.filter(|bookmark|bookmark.scope==scope&&self.view==view&&view==bookmark.child)}
         });
-        self.stop_review = None;
+        self.retire_stop_review();
         let wait_pointer_up = self.wait_pointer_up | self.scroll.cancel_drawer_gesture();
         self.cancel_native_pad();
         self.lifecycle_stamp = None;
@@ -1867,7 +1876,7 @@ impl Menu {
         if self.stop_review.is_some_and(|r| r.from_detail || r.force_quit.is_some()) {
             // Detail and physical shortcut reviews return directly to their
             // actual original page/focus, never to an invented RunningGame.
-            self.stop_review = None;
+            self.retire_stop_review();
             self.reviewed = None;
             self.cancel_native_pad();
             self.key_down = None;
@@ -2259,7 +2268,7 @@ impl Menu {
             return None;
         }
         let command = self.stop_review.as_mut()?.route.consume_command(state, id)?;
-        if matches!(&command, Command::StopGameReviewed { .. }) {
+        if matches!(&command, Command::StopGameReviewed { .. } | Command::ForceExitReviewed { .. }) {
             if let Some(review) = &mut self.stop_review {
                 // Shared reviewed dispatch has already consumed the original
                 // ticket. Only a real actor/game receipt may advance status.
@@ -2273,7 +2282,7 @@ impl Menu {
             self.fence_after_back(true);
         } else {
             self.closing = Some(now);
-            self.stop_review = None;
+            self.retire_stop_review();
             self.reviewed = None;
         }
         self.pad_target = None;
@@ -3636,6 +3645,9 @@ pub(super) fn show_with_picture_scale(
     let Some(mut menu) = bp.menu.take() else {
         return;
     };
+    if let Some(ticket) = menu.force_cancel_pending.take() {
+        f.app.client.send(client::Command::CancelForceExitReview { ticket });
+    }
     if let Some(fence) = &menu.guide_pin_fence {
         use super::focus_arbitrator::ForegroundLayer;
         let live = GuidePinScope::current(bp, ui, f, ForegroundLayer::LeftSteamMenu);
@@ -3778,6 +3790,10 @@ pub(super) fn show_with_picture_scale(
         i.viewport().focused != Some(false) && !i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))
     });
     if !focused {
+        if let Some(command) = menu.stop_review.and_then(|review| review.route.cancel_command()) {
+            f.app.client.send(command);
+            menu.retire_stale_stop_review(false, false);
+        }
         menu.blur();
         if menu.view == View::Power && menu.guide_power_scope.is_some() {
             // A held pointer from the unfocused visit cannot cancel the
@@ -3846,6 +3862,11 @@ pub(super) fn show_with_picture_scale(
         let live = StopScope::current(bp, f, id);
         let scope_current = menu.stop_review.is_some_and(|r| live == Some(r.scope) && r.source_current(bp));
         let route_current = menu.stop_review.is_some_and(|r| r.route.is_current(&f.app.state, id));
+        if !scope_current || !route_current {
+            if let Some(command) = menu.stop_review.and_then(|review| review.route.cancel_command()) {
+                f.app.client.send(command);
+            }
+        }
         menu.retire_stale_stop_review(scope_current, route_current);
     }
     let was_power_review=matches!(menu.view,View::ConfirmSystem(_));
@@ -4330,6 +4351,9 @@ pub(super) fn show_with_picture_scale(
             ui.ctx().request_repaint();
         }
         Some(MenuAction::Cancel) => {
+            if let Some(command) = menu.stop_review.and_then(|review| review.route.cancel_command()) {
+                f.app.client.send(command);
+            }
             menu.leave_to_parent();
             ui.ctx().request_repaint();
         }
@@ -4602,6 +4626,9 @@ pub(super) fn show_with_picture_scale(
     }
     if active && menu.closing.is_some() {
         ui.ctx().request_repaint();
+    }
+    if let Some(ticket) = menu.force_cancel_pending.take() {
+        f.app.client.send(client::Command::CancelForceExitReview { ticket });
     }
     bp.menu = Some(menu);
 }
@@ -5001,7 +5028,10 @@ fn confirm_rows(
         View::ConfirmClient { restart } => client_confirmation(restart),
         View::ConfirmQuit if download.is_none() => (t!("Quit Aurora?"), t!("Quit Aurora"), icons::POWER, MenuAction::Quit),
         View::ConfirmQuit => (t!("A download is in progress"), t!("Exit anyway"), icons::POWER, MenuAction::Quit),
-        View::ConfirmStop(id) => (t!("Stop game"), t!("Stop game"), icons::STOP, MenuAction::Stop(id)),
+        View::ConfirmStop(id) => {
+            let label = if stop_route.is_some_and(GameStopReview::force_review) { t!("Force quit current game") } else { t!("Stop game") };
+            (label, label, icons::STOP, MenuAction::Stop(id))
+        },
         View::ConfirmSignOut => (t!("Sign out of account"), t!("Sign out"), icons::SIGN_OUT, MenuAction::SignOut),
         View::ConfirmSystem(action) => {
             (power_question(action), power_action_label(action), power_action_icon(action), MenuAction::System(action))
@@ -5023,6 +5053,9 @@ fn confirm_rows(
         }
         (View::ConfirmStop(id), _) => {
             rows.note(&game_name(&f.app.state, id));
+            if stop_route.is_some_and(GameStopReview::force_review) {
+                rows.note(t!("Unsaved game progress may be lost."));
+            }
             if GameStopReview::native_ticket_required(&f.app.state, id) {
                 rows.note(GameStopReview::status_text_in(rows.ui.ctx(), &f.app.state, id,
                     stop_route, f.app.qam_identity_epochs(), false));
@@ -6017,7 +6050,8 @@ fn show_steam_modal(
                     (t!("A download is in progress"), t!("Exit anyway"), icons::POWER, MenuAction::Quit)
                 }
                 View::ConfirmStop(id) => {
-                    (t!("Stop game"), t!("Stop game"), icons::STOP, MenuAction::Stop(id))
+                    let label = if menu.stop_review.is_some_and(|r| r.route.force_review()) { t!("Force quit current game") } else { t!("Stop game") };
+                    (label, label, icons::STOP, MenuAction::Stop(id))
                 }
                 View::ConfirmSignOut => {
                     (t!("Sign out of account"), t!("Sign out"), icons::SIGN_OUT, MenuAction::SignOut)
@@ -6045,6 +6079,9 @@ fn show_steam_modal(
                 }
                 (View::ConfirmStop(id), _) => {
                     body_lines.push(game_name(&f.app.state, id));
+                    if menu.stop_review.is_some_and(|r| r.route.force_review()) {
+                        warning_callout = Some(t!("Unsaved game progress may be lost.").to_owned());
+                    }
                     if GameStopReview::native_ticket_required(&f.app.state, id) {
                         body_lines.push(GameStopReview::status_text_in(ui.ctx(), &f.app.state, id,
                             menu.stop_review.map(|r| r.route), f.app.qam_identity_epochs(), false).to_owned());
@@ -6154,8 +6191,12 @@ fn show_steam_modal(
         }
     };
 
-    if focused && dismissed_outside && menu.dismiss_outside(now) {
-        ui.ctx().request_repaint();
+    if focused && dismissed_outside {
+        let cancel = menu.stop_review.and_then(|review| review.route.cancel_command());
+        if menu.dismiss_outside(now) {
+            if let Some(command) = cancel { f.app.client.send(command); }
+            ui.ctx().request_repaint();
+        }
     }
     action
 }

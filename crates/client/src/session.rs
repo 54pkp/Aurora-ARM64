@@ -1399,6 +1399,10 @@ mod inventory_scope;
 mod review_scope;
 mod friend_join;
 pub(crate) mod friend_request;
+// No roster factory or publication path is added to production builds.
+#[cfg(any(test, all(debug_assertions, feature = "desktop-chat-roster-test")))]
+#[doc(hidden)]
+pub mod desktop_chat_restore_fixture;
 mod wishlist_sync;
 mod library;
 use wishlist_sync::Action as WishAction;
@@ -1465,6 +1469,16 @@ impl StopReviewRegistry {
         self.ready = None; // before calling the original one-shot Gate
         true
     }
+    fn force_current(&self, ticket: crate::StopReviewTicket, owner: SteamId, epoch: u64,
+        run: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>) -> bool {
+        use std::sync::atomic::Ordering;
+        ticket.matches(owner, epoch, ticket.app_id) && self.ready != Some(ticket)
+            && self.routes.get(&ticket.app_id).is_some_and(|binding| binding.started
+                && binding.route_nonce == ticket.route_nonce && binding.worker_nonce == ticket.worker_nonce
+                && run.is_some_and(|worker| binding.run.ptr_eq(&std::sync::Arc::downgrade(worker))
+                    && worker.load(Ordering::Acquire)))
+    }
+
     fn revoke(&mut self, app: AppId) -> Option<crate::StopReviewTicket> {
         self.ready.take_if(|ticket| ticket.app_id == app)
     }
@@ -1531,6 +1545,24 @@ mod w32_stop_review_registry_tests {
         assert!(registry.rebind(7, 10, &HashMap::from([(42, worker.clone())])).is_none());
         registry.install(42, &worker);
         assert!(registry.observe_start(7, 10, 42, Some(&worker), true).flatten().is_some());
+    }
+    #[test]
+    fn controlled_exit_current_requires_original_consumed_review_and_same_worker() {
+        let mut r = StopReviewRegistry::default();
+        let a = Arc::new(AtomicBool::new(false));
+        let other = Arc::new(AtomicBool::new(false));
+        r.install(42, &a);
+        let ordinary = r.ready(7, 9, 42, Some(&a)).unwrap();
+        assert!(!r.force_current(ordinary, 7, 9, Some(&a)));
+        assert!(r.claim(ordinary, 7, 9, odin_stop::order(), Some(&a)));
+        assert!(!r.force_current(ordinary, 7, 9, Some(&a)));
+        a.store(true, Ordering::Release);
+        assert!(r.force_current(ordinary, 7, 9, Some(&a)));
+        assert!(!r.force_current(ordinary, 7, 9, Some(&other)));
+        assert!(!r.force_current(ordinary, 8, 9, Some(&a)));
+        assert!(!r.force_current(ordinary, 7, 10, Some(&a)));
+        r.retire(42);
+        assert!(!r.force_current(ordinary, 7, 9, Some(&a)));
     }
     #[test]
     fn w32_stop_review_epoch_rebind_requires_same_live_worker() {
@@ -3206,6 +3238,7 @@ impl Queued {
             Command::LaunchSelected { .. } | Command::Launch { .. } | Command::LaunchWithoutCloud { .. } | Command::CloudSync { then_launch: Some(_), .. }
                 | Command::ReviewCloudChoice { then_launch: Some(_), .. } | Command::PlayWithoutCloudChoice { .. }
             | Command::CancelLaunch { .. } | Command::AbortPendingLaunch { .. } | Command::StopGame { .. } | Command::StopGameReviewed { .. }
+             | Command::ForceExitReviewed { .. } | Command::CancelForceExitReview { .. }
         ) { odin_stop::order() } else { 0 };
         #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
         let issued = 0u64;
@@ -3585,6 +3618,8 @@ enum LaunchUpdate {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     StopFailed(u64),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    ForceCandidate(odin_stop::ForceRequest<StopScope>),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     AbortExpired(std::sync::Weak<std::sync::atomic::AtomicBool>),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Observed(odin_observer::Receipt),
@@ -3842,10 +3877,16 @@ fn send_verified_stop(app_id: AppId, job: odin_stop::Request<StopScope>,
     flag: std::sync::Arc<std::sync::atomic::AtomicBool>, tx: LaunchTx, report_no_action: bool) {
     tokio::task::spawn_blocking(move || {
         let serial = job.serial;
-        match job.send() {
-            Ok(true) => flag.store(true, std::sync::atomic::Ordering::Release),
-            Ok(false) if report_no_action => { let _ = tx.send((app_id, LaunchUpdate::StopFailed(serial))); }
-            Ok(false) => {}
+        let result = if report_no_action { job.send_reviewed() } else { job.send().map(|sent| (sent, None)) };
+        match result {
+            Ok((true, force)) => {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+                if let Some(force) = force {
+                    let _ = tx.send((app_id, LaunchUpdate::ForceCandidate(force)));
+                }
+            }
+            Ok((false, _)) if report_no_action => { let _ = tx.send((app_id, LaunchUpdate::StopFailed(serial))); }
+            Ok((false, _)) => {}
             Err(()) => { let _ = tx.send((app_id, LaunchUpdate::StopFailed(serial))); }
         }
     });
@@ -7363,6 +7404,26 @@ fn w52_nickname_list_observation_requires_current_friend_scope_value_and_deadlin
     assert!(pending.observes(false,&target,&HashMap::new()));
     assert!(pending.observes(true,&other,&HashMap::new()));
 }
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct ForceOffer {
+    ticket: crate::ForceExitReviewTicket,
+    job: odin_stop::ForceRequest<StopScope>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl ForceOffer {
+    fn current(&self, state: &Online, closing: &HashMap<AppId, (u64, crate::StopReviewTicket)>) -> bool {
+        let app = self.ticket.ordinary.app_id;
+        self.ticket.matches(state.me, state.launch_epoch, app) && state.account != "demo"
+            && !matches!(state.link, Link::Reconnecting { .. })
+            && state.playing == Some(app) && state.running.len() == 1 && state.running.contains_key(&app)
+            && closing.get(&app) == Some(&(self.job.serial, self.ticket.ordinary))
+            && state.stop_reviews.force_current(self.ticket.ordinary, state.me, state.launch_epoch, state.stop_flags.get(&app))
+            && state.stop_routes.get(&app).is_some_and(|gate| gate.current(self.job.serial))
+            && self.job.ready()
+    }
+}
+
 struct Online {
     osk_read: OskListRead,
     home_thread_family: HomeThreadFamily,
@@ -7492,6 +7553,7 @@ struct Online {
     profile_events: login_events::LoginEvents,
     profile_read: Option<login_events::LoginEvents>,
     discovery_reads:crate::discovery::QueueReadLane,
+    store_preference_changes: store_preferences::ChangeFence,
     chat_policy_reads: crate::chat_policy::Lane,
     group_read_scope: group_read_scope::Lane,
     // Revoke even same-account family replies at the connection boundary.
@@ -10058,6 +10120,7 @@ async fn online(
         profile_events: login_events::LoginEvents::new(sink),
         profile_read: None,
         discovery_reads:Default::default(),
+        store_preference_changes: Default::default(),
         chat_policy_reads: Default::default(),
         group_read_scope: Default::default(),
         family_events: login_events::LoginEvents::new(sink),
@@ -10140,6 +10203,8 @@ async fn online(
     let mut native_stop_intents = HashMap::<AppId, std::sync::Weak<std::sync::atomic::AtomicBool>>::new();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut normal_stop_receipts = HashMap::<AppId, (u64, crate::StopReviewTicket)>::new();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut force_review: Option<ForceOffer> = None;
     // Installers, Workshop and shaders keep independent worker identities.
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<StepMessage<()>>();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -10748,6 +10813,12 @@ async fn online(
             if let Some(job) = home_thread_action.take() { job.request.finish(None, None); }
         }
         let deferred_due = st.next_deferred_deadline();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if force_review.as_ref().is_some_and(|offer| !offer.current(&st, &normal_stop_receipts)) {
+            if let Some(offer) = force_review.take() {
+                sink(Event::ForceExitReviewRevoked { ticket: offer.ticket });
+            }
+        }
         tokio::select! {
             result = next_home_thread_action(&mut home_thread_action) => {
                 if let Some(job) = home_thread_action.take() {
@@ -12079,6 +12150,31 @@ async fn online(
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     let _ = ticket; // No reviewed Odin ticket is issued here.
                 }
+                Some(Command::ForceExitReviewed { ticket }) => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        if let Some(offer) = force_review.take_if(|offer| offer.ticket == ticket && issued > ticket.nonce) {
+                            // Consume the unique approval before checking again
+                            // or attempting the single already-pinned syscall.
+                            sink(Event::ForceExitReviewRevoked { ticket });
+                            if offer.current(&st, &normal_stop_receipts) {
+                                if offer.job.send() != Ok(true) {
+                                    sink(Event::StopReviewOutcome { ticket: ticket.ordinary, status: crate::GameExitStatus::Failed });
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let _ = ticket;
+                }
+                Some(Command::CancelForceExitReview { ticket }) => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if force_review.take_if(|offer| offer.ticket == ticket && issued > ticket.nonce).is_some() {
+                        sink(Event::ForceExitReviewRevoked { ticket });
+                    }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let _ = ticket;
+                }
                 Some(Command::ForgetAccount { account }) => forget_account_storage(&account),
                 Some(Command::SendMessage { to, text }) => {
                     if let Some(output) = chat_window.sink(chat_attempt.take(), st.me, st.live_social(), chat_sink) {
@@ -13220,8 +13316,8 @@ async fn online(
                     }
                     // Same current transport lease as the existing Store queue
                     // reads, but never send a queue request or a write.
-                    store_preferences::submit(st.conn.clone(), st.discovery_reads.clone(), owner,
-                        request, reply);
+                    store_preferences::submit(st.conn.clone(), st.discovery_reads.clone(),
+                        st.store_preference_changes.clone(), owner, request, reply);
                 }
                 Some(Command::LoadPointsBalance) => {
                     let conn = conn.clone();
@@ -14053,6 +14149,20 @@ async fn online(
                         continue;
                     }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    LaunchUpdate::ForceCandidate(job) => {
+                        if let Some(&(serial, ordinary)) = normal_stop_receipts.get(&app_id)
+                            && serial == job.serial && force_review.is_none()
+                        {
+                            let ticket = crate::ForceExitReviewTicket { ordinary, nonce: odin_stop::order() };
+                            let offer = ForceOffer { ticket, job };
+                            if offer.current(&st, &normal_stop_receipts) {
+                                force_review = Some(offer);
+                                sink(Event::ForceExitReviewReady { ticket });
+                            }
+                        }
+                        continue;
+                    }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     LaunchUpdate::StopFailed(serial) => {
                         if st.playing == Some(app_id) && st.stop_routes.get(&app_id).is_some_and(|gate| gate.current(serial)) {
                             stopping.remove(&app_id);
@@ -14537,6 +14647,43 @@ fn games_played(conn: &Connection, app: Option<AppId>) -> Result<(), Error> {
     Ok(())
 }
 
+// Keep the relationship map and the typed-publication validity bit together.
+// The caller decides what presence metadata to request; this routine never does I/O.
+fn apply_friend_list_rows(
+    list: &CMsgClientFriendsList,
+    friends: &mut HashMap<SteamId, Relationship>,
+    mut on_present: impl FnMut(SteamId),
+) -> (HashSet<SteamId>, bool) {
+    if !list.bincremental() {
+        friends.clear();
+    }
+    let mut friend_request_touched = HashSet::new();
+    let mut friend_request_roster_valid = true;
+    for f in &list.friends {
+        let id = f.ulfriendid();
+        // The legacy display map remains unchanged. A missing
+        // identity/relation or duplicate individual record must
+        // not turn a defaulted None into a confirmed removal.
+        if f.ulfriendid.is_none() || id == 0 {
+            friend_request_roster_valid = false;
+        }
+        if !is_individual(id) {
+            continue;
+        }
+        if f.efriendrelationship.is_none() || !friend_request_touched.insert(id) {
+            friend_request_roster_valid = false;
+        }
+        let rel = Relationship::from_u32(f.efriendrelationship());
+        if rel == Relationship::None {
+            friends.remove(&id);
+        } else {
+            on_present(id);
+            friends.insert(id, rel);
+        }
+    }
+    (friend_request_touched, friend_request_roster_valid)
+}
+
 fn is_individual(id: SteamId) -> bool {
     (id >> 52) & 0xF == 1
 }
@@ -14665,38 +14812,15 @@ impl Online {
                 };
                 let prior_voice_friends: Vec<_> = self.friends.iter()
                     .filter_map(|(id, rel)| (*rel == Relationship::Friend).then_some(*id)).collect();
-                if !list.bincremental() {
-                    self.friends.clear();
-                }
                 let mut new_ids = Vec::new();
-                let mut friend_request_touched = HashSet::new();
-                let mut friend_request_roster_valid = true;
-                for f in &list.friends {
-                    let id = f.ulfriendid();
-                    // The legacy display map remains unchanged. A missing
-                    // identity/relation or duplicate individual record must
-                    // not turn a defaulted None into a confirmed removal.
-                    if f.ulfriendid.is_none() || id == 0 {
-                        friend_request_roster_valid = false;
-                    }
-                    if !is_individual(id) {
-                        continue;
-                    }
-                    if f.efriendrelationship.is_none() || !friend_request_touched.insert(id) {
-                        friend_request_roster_valid = false;
-                    }
-                    let rel = Relationship::from_u32(f.efriendrelationship());
-                    if rel == Relationship::None {
-                        self.friends.remove(&id);
-                    } else {
+                let (friend_request_touched, friend_request_roster_valid) =
+                    apply_friend_list_rows(&list, &mut self.friends, |id| {
                         // A cached name is not a current presence after reconnect.
                         if self.personas.get(&id).is_none_or(|p| p.name.is_empty()
                             || (!list.bincremental() && self.generation != 0 && p.state == PersonaState::Offline)) {
                             new_ids.push(id);
                         }
-                        self.friends.insert(id, rel);
-                    }
-                }
+                    });
                 // Only an authenticated complete list authorizes voice; cached
                 // friends from a previous transport never authorize a new call.
                 if self.live_social() && !list.bincremental() {
@@ -14996,9 +15120,19 @@ impl Online {
                     // Parental notifications only retire the current group
                     // reading observation. Never inspect the body or requery.
                     self.group_read_scope.changed();
+                } else if self.live_social() && self.account != "demo" && !self.account.is_empty()
+                    && !offline::is_ephemeral(self.me) && self.launch_epoch != 0
+                    && store_preferences::changed_hint(&p, self.me)
+                {
+                    let revision = self.store_preference_changes.changed();
+                    sink(Event::StoreAccountPreferencesChanged {
+                        owner: self.me, launch_epoch: self.launch_epoch, revision,
+                    });
                 } else if matches!(name.as_str(), "SteamNotificationClient.PreferencesUpdated#1" | "SteamNotificationClient.PreferencesUpdated") {
                     let scope = self.notification_preferences_scope();
-                    self.notification_preferences.preferences_updated(&p, scope, &self.conn);
+                    if self.notification_preferences.preferences_updated(&p, scope, &self.conn) {
+                        sink(Event::NotificationPopupRetired);
+                    }
                 } else if name.starts_with("SteamNotificationClient.NotificationsReceived") {
                     let scope = self.notification_preferences_scope();
                     if self.notification_preferences.receive_push(&p, scope, &self.conn, sink)? {

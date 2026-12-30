@@ -140,10 +140,18 @@ pub(super) fn home_sections(sections:&[store::Section])->impl Iterator<Item=&sto
     sections.iter().filter(|s| !s.items.is_empty() || NativeShelf::from_key(&s.id).is_some()).take(6)
 }
 
-// Same IDs and visible-section bounds used by the actual preview paint.
-// A different Pending card cannot extend this product's return. Denied
-// content cannot get a focus ID; a real replacement section for the same
-// product is eligible only after the original visibility gate has accepted it.
+// Match the exact IDs, order and section cap used by the preview paint.
+pub(super) fn home_visible_cards(featured: &[store::Item], sections: &[store::Section],
+    shown: &std::collections::HashMap<AppId, Option<bool>>) -> Vec<Id> {
+    let mut seen = std::collections::HashSet::new();
+    featured.iter().map(|item| (item.app_id, home_featured_id(item.app_id)))
+        .chain(home_sections(sections).flat_map(|sec| sec.items.iter()
+            .map(move |item| (item.app_id, home_section_id(&sec.id, item.app_id)))))
+        .filter_map(|(app, id)| (shown.get(&app) == Some(&Some(true)) && seen.insert(id)).then_some(id))
+        .collect()
+}
+
+// Pending and denied cards cannot receive focus. Only this product may wait for its own evidence.
 fn home_projection(ticket:HomeReturn,featured:&[store::Item],sections:&[store::Section],
     shown:&std::collections::HashMap<AppId,Option<bool>>)->(Option<Id>,bool) {
     let mut candidates=featured.iter().filter(|item|item.app_id==ticket.product)
@@ -670,6 +678,46 @@ mod tests {
             assert!(returned.focused&&!returned.activated);
         });
         out.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn m24g_store_preference_refresh_shares_exact_return_and_focus_admission() {
+        let item = |app| store::Item { app_id: app, name: String::new(), header: String::new(),
+            large: None, price: store::Price::default(), windows: true };
+        let section = |id: &str, apps: &[AppId]| store::Section { id: id.into(), title: String::new(),
+            items: apps.iter().copied().map(item).collect() };
+        let opener = home_section_id("old", 42);
+        let neighbor = home_featured_id(43);
+        let replacement = home_section_id("new", 42);
+        let domain = Id::new("synthetic store owner and visit");
+        let ticket = HomeReturn { domain, product: 42, opener, direct_return_epoch: 9, waiting: None };
+        let featured = [item(43), item(43)];
+        let sections = [section("new", &[42, 44])];
+        let mut shown = std::collections::HashMap::from([(42, None), (43, Some(true)), (44, Some(false))]);
+        let search = Id::new("search");
+        let previous = [opener, neighbor];
+
+        assert_eq!(home_visible_cards(&featured, &sections, &shown), vec![neighbor]);
+        let (found, complete) = home_projection(ticket, &featured, &sections, &shown);
+        let (waiting, focus) = resolve_home(ticket, Some(domain), 9, Some(opener), false, found, complete);
+        assert_eq!(focus, None);
+        let waiting = waiting.expect("only an unconfirmed exact opener may wait");
+        let fallback = super::super::store_filtered_focus(Some(opener), &previous, &[neighbor], search);
+        assert_eq!(fallback, Some(neighbor));
+
+        shown.insert(42, Some(true));
+        let visible = home_visible_cards(&featured, &sections, &shown);
+        assert_eq!(visible, vec![neighbor, replacement]);
+        let (found, complete) = home_projection(waiting, &featured, &sections, &shown);
+        let (_, focus) = resolve_home(waiting, Some(domain), 9, fallback, false, found, complete);
+        assert_eq!(focus, Some(replacement));
+        assert_eq!(super::super::store_filtered_focus(focus, &previous, &visible, search), None);
+        assert_eq!(resolve_home(waiting, Some(domain), 9, fallback, true, found, complete), (None, None));
+        assert_eq!(resolve_home(waiting, Some(Id::new("another owner")), 9, fallback, false, found, complete), (None, None));
+
+        shown.insert(42, Some(false));
+        assert_eq!(home_projection(waiting, &featured, &sections, &shown), (None, true));
+        assert_eq!(home_visible_cards(&featured, &sections, &shown), vec![neighbor]);
     }
 
     #[test]

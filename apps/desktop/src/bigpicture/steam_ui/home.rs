@@ -1968,6 +1968,28 @@ fn show_recents_heading(odin_recents: bool, ready: bool, scroll: f32) -> bool {
     !odin_recents || !ready || !scroll.is_finite() || scroll > 1.0
 }
 
+// Conservative glow/shadow extent matches the carousel's own 60-CSS
+// retention margin, with full card zoom included. Clip both axes.
+fn home_card_glow_duration(rect: Rect, clip: Rect, scale: f32, visible: bool, reduced: bool) -> f32 {
+    let extent=primitives::sp_capsule_card_rect(rect,1.0,false).expand(60.0*scale);
+    if reduced || !visible || !extent.intersect(clip).is_positive() { 0.0 }
+    else { SpMotion::CAROUSEL_GLOW_SECS }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_hidden_carousel_glow_snaps_but_visible_halo_keeps_duration() {
+    let viewport=Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,540.0));
+    let card=|x,y|Rect::from_min_size(pos2(x,y),vec2(120.0,180.0));
+    assert_eq!(home_card_glow_duration(card(10.,100.),viewport,1.,true,false),SpMotion::CAROUSEL_GLOW_SECS);
+    assert_eq!(home_card_glow_duration(card(970.,100.),viewport,1.,true,false),SpMotion::CAROUSEL_GLOW_SECS,
+        "the visible halo can cross the clip before the card");
+    assert_eq!(home_card_glow_duration(card(10.,650.),viewport,1.,true,false),0.0);
+    assert_eq!(home_card_glow_duration(card(-220.,100.),viewport,1.,true,false),0.0);
+    assert_eq!(home_card_glow_duration(card(10.,100.),viewport,1.,false,false),0.0);
+    assert_eq!(home_card_glow_duration(card(10.,100.),viewport,1.,true,true),0.0);
+}
+
 // Independent delayed caption track; never tied to image or Hero loading.
 #[derive(Clone, Copy)]
 struct HomeLabelMotion {
@@ -1977,6 +1999,17 @@ struct HomeLabelMotion {
 }
 
 impl HomeLabelMotion {
+    fn sample_owned(&mut self, page_epoch: u64, focus: Option<Id>, now: f64,
+        input_owner: bool, visible_existing: bool) -> (f32, Option<std::time::Duration>)
+    {
+        // Ordinary drawers disable Home input but still paint its current
+        // backdrop/label. Only an already-running exact label may continue;
+        // never start or retarget a caption from a covered input source.
+        let continue_same = visible_existing && self.page_epoch == page_epoch
+            && self.focus == focus && self.started.is_some();
+        self.sample(page_epoch, focus, now, input_owner || continue_same)
+    }
+
     fn sample(&mut self, page_epoch: u64, focus: Option<Id>, now: f64, moving: bool)
         -> (f32, Option<std::time::Duration>)
     {
@@ -2000,18 +2033,29 @@ impl HomeLabelMotion {
         if elapsed < DELAY {
             return (0.0, Some(std::time::Duration::from_secs_f64(DELAY - elapsed)));
         }
-        let alpha = super::super::ui_motion::cubic_bezier_steam_focus(
-            ((elapsed - DELAY) / DURATION) as f32,
-        );
-        (alpha, Some(std::time::Duration::from_secs_f64(
-            (DELAY + DURATION - elapsed).min(1.0 / 30.0),
-        )))
+        let (phase,wake)=super::super::frame_pacer::visible_motion_sample(
+            elapsed - DELAY,DURATION,std::time::Duration::from_nanos(33_333_333),true);
+        (super::super::ui_motion::cubic_bezier_steam_focus(phase),wake)
     }
 }
 
 #[cfg(test)]
 mod carousel_label_motion_tests {
     use super::*;
+
+    #[test]
+    fn w52_same_visible_caption_finishes_under_ordinary_drawer_without_retarget() {
+        let a=Id::new("a"); let b=Id::new("b"); let c=Id::new("c");
+        let mut m=HomeLabelMotion { page_epoch:1,focus:Some(a),started:None };
+        assert_eq!(m.sample_owned(1,Some(b),1.0,true,false).0,0.0);
+        let (alpha,next)=m.sample_owned(1,Some(b),1.30,false,true);
+        assert!(alpha>0.0 && alpha<1.0 && next.is_some());
+        assert_eq!(m.sample_owned(1,Some(b),1.641,false,true),(1.0,None));
+        assert_eq!(m.sample_owned(1,Some(c),2.0,false,true),(1.0,None));
+        assert_eq!(m.sample_owned(1,Some(a),3.0,true,false).0,0.0);
+        assert_eq!(m.sample_owned(1,Some(a),3.2,false,false),(1.0,None));
+        assert_eq!(m.sample_owned(1,Some(a),3.3,false,true),(1.0,None));
+    }
 
     #[test]
     fn delayed_caption_is_bounded_and_retargets_without_background_frames() {
@@ -2698,11 +2742,16 @@ fn draw_inner_with_open_scope(
         paint_vertical_featured_separator(ui.painter(), sep_rect);
     }
 
-    let glow_dur = if input.reduced_motion {
-        0.0
-    } else {
-        SpMotion::CAROUSEL_GLOW_SECS
-    };
+    // The existing 60-CSS halo retention margin is deliberately conservative:
+    // include full 1.04x focus zoom and capped shadow/bloom before deciding a
+    // card is actually invisible. Offscreen vertical as well as horizontal
+    // glow must not spend egui's immediate animation wake budget.
+    let clip_for_motion=clip.intersect(ui.clip_rect());
+    let glow_visible=ui.is_visible();
+    let glow_dur = |rect: Rect| home_card_glow_duration(rect,clip_for_motion,s,glow_visible,input.reduced_motion);
+    let sheen_allowed=!input.reduced_motion && !hero_motion::power_saver()
+        && ui.is_visible() && !bp.is_lock_screen_active() && super::super::handoff::focused(ui.ctx())
+        && (home_art_interaction_allowed(bp,ui) || home_under_drawer(bp));
     // A single caption belongs to the final focus after all Home regions
     // register. No off-screen per-card animation or repaint work.
     let mut caption_target = None;
@@ -2725,7 +2774,7 @@ fn draw_inner_with_open_scope(
             let card = &model.carousel[card_layout.index];
             let glow_t = ui
                 .ctx()
-                .animate_bool_with_time(focus_id.with("sp-carousel-glow"), false, glow_dur);
+                .animate_bool_with_time(focus_id.with("sp-carousel-glow"), false, glow_dur(card_layout.rect));
             let max_glow = if card_layout.is_featured_wide { 0.35 } else { 0.50 };
             let shown = paint_carousel_game_capsule_with_base(
                 ui,
@@ -2766,13 +2815,11 @@ fn draw_inner_with_open_scope(
             let card = &model.carousel[card_layout.index];
             let glow_t = ui
                 .ctx()
-                .animate_bool_with_time(focus_id.with("sp-carousel-glow"), true, glow_dur);
+                .animate_bool_with_time(focus_id.with("sp-carousel-glow"), true, glow_dur(card_layout.rect));
             let max_glow = if card_layout.is_featured_wide { 0.35 } else { 0.50 };
-            let sheen_e = if input.reduced_motion {
-                1.0
-            } else {
-                ((input.now - bp.focus.changed_at) as f32 / 0.55).clamp(0.0, 1.0)
-            };
+            let (sheen_e,sheen_wake)=super::super::frame_pacer::visible_motion_sample(
+                input.now-bp.focus.changed_at,0.55,super::super::frame_pacer::NATIVE_120HZ_INTERVAL,
+                sheen_allowed);
             let odin_featured = input.odin_recents && card_layout.is_featured_wide;
             let calibrated_resting = calibrated_layout.is_some() && odin_resting;
             // Calibrated layout already owns the full featured art box at
@@ -2814,6 +2861,12 @@ fn draw_inner_with_open_scope(
                 s,
                 portrait_art,
             );
+            // Glow stops after 0.40s; the actual painted sheen is 0.55s.
+            // A clipped-away caption or suppressed focus ring must not
+            // strand the sheen before its last (transparent) frame.
+            if shown.intersect(clip_for_motion).is_positive() && let Some(wake)=sheen_wake {
+                ui.ctx().request_repaint_after(wake);
+            }
             if odin_resting && card_layout.is_featured_wide {
                 home_scene_paint::paint_featured_card_shine(ui.painter(), shown);
             } else if odin_resting && calibrated_resting {
@@ -2943,14 +2996,16 @@ fn draw_inner_with_open_scope(
     let label_visible = caption_target.is_some_and(|(_, _, card_rect, _)| {
         card_rect.intersect(clip).is_positive() && layout.label_band_rect.intersect(clip).is_positive()
     });
-    let moving = label_visible && art_interactive && !input.reduced_motion
-        && !hero_motion::power_saver();
+    let caption_motion=label_visible && ui.is_visible() && !input.reduced_motion
+        && !bp.is_lock_screen_active() && !hero_motion::power_saver() && super::super::handoff::focused(ui.ctx());
+    let moving=caption_motion && art_interactive;
+    let visible_existing=caption_motion && home_under_drawer(bp);
     let page_epoch = bp.page_since.to_bits();
     let (label_t, repaint) = ui.ctx().data_mut(|data| {
         let key = Id::unique("steam-home-carousel-caption-motion");
         let mut motion = data.get_temp::<HomeLabelMotion>(key)
             .unwrap_or(HomeLabelMotion { page_epoch, focus, started: None });
-        let sample = motion.sample(page_epoch, focus, input.now, moving);
+        let sample = motion.sample_owned(page_epoch, focus, input.now, moving,visible_existing);
         data.insert_temp(key, motion);
         sample
     });

@@ -6494,7 +6494,10 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
         let unsettled = hide_host || bp.sys_status.wifi_snapshot_unsettled();
         let link = if hide_host { default_network_details::Wifi::Unknown }
             else { bp.sys_status.visible_wifi_link() };
-        let (projection, readback) = scoped_default_network(link, unsettled, ctrl.scoped_wifi_readback());
+        let (mut projection, readback) = scoped_default_network(link, unsettled, ctrl.scoped_wifi_readback());
+        if !hide_host {
+            projection.settle_default_interfaces(ctrl.default_route_interfaces());
+        }
         let reachability = projection.reachability;
         if steam_launcher {
             use crate::bigpicture::system::{RadioError, RadioState};
@@ -7248,11 +7251,15 @@ fn recording_recovery_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> V
 
 pub(super) fn game_recording_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Vec<Row> {
     let viewer = recording_settings_viewer(bp, f);
+    let target = crate::bigpicture::recording_identity(f.app)
+        .filter(|launch| Some(launch.0) == viewer && !f.app.recording_private_surface()
+            && f.app.recording_ui.matches_session(launch.0, f.app.state.launch_epoch, Some(*launch)))
+        .and_then(|launch| f.app.recording_ui.target(Some(launch)));
     #[cfg(not(target_os = "linux"))]
     let _ = ctx;
     let (cfg, recording_status, hardware_available, encoder_readback) = {
-        let mut mgr = recording::RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-        (mgr.config().clone(), mgr.display_status(), mgr.hardware_encoding_available(),
+        let mgr = recording::RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+        (mgr.config().clone(), mgr.scoped_settings_status(target).to_owned(), mgr.hardware_encoding_available(),
             viewer.and_then(|owner| mgr.recording_encoder_readback(owner)))
     };
     let mode_idx = RECORDING_MODES
@@ -7278,6 +7285,10 @@ pub(super) fn game_recording_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Contex
             mode_idx == 0,
             mode_idx + 1 >= RECORDING_MODES.len(),
             menu_step(RECORDING_MODES.map(recording_mode_label), Some(mode_idx), |_, f, _, change| {
+                let target = crate::bigpicture::recording_identity(f.app)
+                    .filter(|launch| !f.app.recording_private_surface()
+                        && f.app.recording_ui.matches_session(launch.0, f.app.state.launch_epoch, Some(*launch)))
+                    .and_then(|launch| f.app.recording_ui.target(Some(launch)));
                 let mut mgr = recording::RecordingManager::global()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
@@ -7288,7 +7299,7 @@ pub(super) fn game_recording_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Contex
                  };
                 let mode = next_cfg.mode;
                 let result = mgr.update_config(next_cfg);
-                if let Some(message) = recording_mode_feedback(mode, result, || mgr.display_status()) {
+                if let Some(message) = recording_mode_feedback(mode, result, || mgr.scoped_settings_status(target).to_owned()) {
                     f.actions.push(Action::Toast(message));
                 }
             }),
@@ -10425,8 +10436,13 @@ pub(super) fn network_details_root(bp: &BigPicture) -> bool {
     available
 }
 
+fn network_details_visit(bp: &BigPicture) -> (u64,u64) {
+    (bp.page_since.to_bits(),bp.page_focus_epoch)
+}
+
 pub(super) fn network_details_open(bp: &BigPicture) -> bool {
     network_details_root(bp) && bp.settings.network_details.is_open()
+        && bp.settings.network_details.current_visit(network_details_visit(bp))
 }
 
 pub(super) fn enter_network_details(bp: &mut BigPicture) -> bool {
@@ -10437,6 +10453,8 @@ pub(super) fn enter_network_details(bp: &mut BigPicture) -> bool {
     if !bp.settings.network_details.enter(eligible, row_index, pos, target) {
         return false;
     }
+    let visit=network_details_visit(bp);
+    bp.settings.network_details.bind_visit(visit);
     bp.settings.network_transition_focus = Some((network_details::back_id(), Some(0)));
     let scroller = bp.scroller("network-details");
     scroller.pos = 0.0;
@@ -10459,11 +10477,83 @@ pub(super) fn close_network_details(bp: &mut BigPicture) -> bool {
 
 pub(super) fn apply_network_transition_focus(bp: &mut BigPicture) {
     if let Some((row, index)) = bp.settings.network_transition_focus.take() {
-        bp.focus.current = Some(row);
-        bp.focus.by_pointer = false;
+        if !network_details_root(bp) || !bp.settings.network_details.current_visit(network_details_visit(bp)) {
+            bp.focus.take_press();
+            bp.settings.network_details.clear();
+            bp.settings.rows_paused=None;
+            return;
+        }
+        if row == network_details::entry_id() {
+            // A root receipt can rewrap while its details child is open.
+            // Restore the saved scroll pose first, then let the root's actual
+            // newly measured row reveal itself instead of pausing at old pixels.
+            // The edge that closed the child cannot reopen it.
+            bp.focus.take_press();
+            bp.focus.redirect_direction(row);
+            bp.settings.rows_paused = None;
+        } else {
+            bp.focus.current = Some(row);
+            bp.focus.by_pointer = false;
+        }
         bp.settings.last_focus = Some(row);
         bp.settings.last_row_index = index;
     }
+}
+
+#[test]
+fn w52_m24c_network_return_reveals_reflowed_root_entry_without_reopening() {
+    let mut bp = BigPicture::default();
+    let entry = network_details::entry_id();
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 640.0));
+    bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+    bp.open(Page::Settings,1.0);
+    bp.settings.section=INTERNET;
+    let visit=network_details_visit(&bp);
+    bp.settings.network_details.bind_visit(visit);
+    bp.settings.network_transition_focus = Some((entry, Some(0)));
+    bp.settings.rows_paused = Some(entry);
+    bp.scroller("rows").pos = 31.0;
+    bp.scroller("rows").target = 48.0;
+    bp.focus.current = Some(network_details::back_id());
+    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        bp.focus.begin(ui, None, true);
+        apply_network_transition_focus(&mut bp);
+        assert_eq!(bp.focus.current, Some(entry));
+        assert!(bp.focus.moved);
+        assert!(!bp.focus.controller_press_on(entry));
+        assert_eq!(bp.settings.last_row_index, Some(0));
+        assert_eq!(bp.scroller("rows").pos, 31.0);
+        assert_eq!(bp.scroller("rows").target, 48.0);
+        // A large wrapped entry from the next layout must be followed,
+        // without altering the old pose until the actual row is measured.
+        let (top, bottom) = SettingsPageLayout::follow_row(
+            &mut bp.settings.rows_paused, Some((entry, 280.0, 388.0)), false, false,
+        ).expect("return must not pause the now-reflowed entry");
+        let scroll = bp.scroller("rows");
+        scroll.reveal(top, bottom, 180.0, 16.0 * 1.5);
+        scroll.clamp(520.0, 180.0);
+        assert!(scroll.target <= top && scroll.target + 180.0 >= bottom);
+    });
+    output.textures_delta.clear();
+}
+
+#[test]
+fn w52_m24f_network_return_does_not_retarget_new_settings_visit() {
+    let mut bp=BigPicture::default();
+    bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+    bp.open(Page::Settings,1.0);
+    bp.settings.section=INTERNET;
+    let visit=network_details_visit(&bp);
+    bp.settings.network_details.bind_visit(visit);
+    bp.settings.network_transition_focus=Some((network_details::entry_id(),Some(0)));
+    bp.page_focus_epoch=bp.page_focus_epoch.wrapping_add(1);
+    let unrelated=Id::unique("new settings target");
+    bp.focus.current=Some(unrelated);
+    apply_network_transition_focus(&mut bp);
+    assert_eq!(bp.focus.current,Some(unrelated));
+    assert!(bp.settings.network_transition_focus.is_none());
+    assert!(!bp.settings.network_details.current_visit(visit));
 }
 
 pub(super) fn bluetooth_overview_scope(bp: &BigPicture) -> bool {

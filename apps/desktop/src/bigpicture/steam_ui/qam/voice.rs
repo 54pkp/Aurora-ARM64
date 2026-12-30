@@ -548,6 +548,38 @@ mod tests {
     }
 
     #[test]
+    fn w52_m24e_same_room_rejoin_rejects_retired_mic_playback_and_speaking_receipts() {
+        use crate::bigpicture::screens::{current_call_media, qam_party_media};
+        let (mut s, old) = party_fixture();
+        s.voice_settings.input_volume = 1.0;
+        s.voice_settings.readback.capture = Some((old, 7));
+        s.voice_settings.readback.input_device.verified_route = Some((old, "synthetic-mic".into()));
+        let local = model::voice::Participant { steam_id: old.session.account,
+            stream_revision: 10, talking: true, ..Default::default() };
+        s.voice.call.as_mut().unwrap().people.push(local);
+        let read = |state: &State, scope| current_call_media(state, scope,
+            |session, group, room| session == old.session && group == 20 && room == 31);
+        assert_eq!(read(&s, old).unwrap().mic_label(), t!("Talking"));
+        assert!(qam_party_media(&s, old).unwrap().1.is_some());
+        let next = VoiceCallScope { generation: old.generation + 1, ..old };
+        s.voice_call_scope = Some(next);
+        assert!(read(&s, old).is_none());
+        assert!(qam_party_media(&s, old).is_none());
+        assert_eq!(read(&s, next).unwrap().mic_label(), t!("Selected, not yet verified"));
+        assert!(qam_party_media(&s, next).unwrap().1.is_none());
+        // Output-only readback cannot grant microphone or resurrect local speech.
+        s.voice_settings.readback.output_device.verified_route = Some((next, "synthetic-out".into()));
+        assert_eq!(read(&s, next).unwrap().mic_label(), t!("Selected, not yet verified"));
+        s.voice_settings.readback.input_device.verified_route = Some((next, "synthetic-mic".into()));
+        assert_eq!(read(&s, next).unwrap().mic_label(), t!("Selected, not yet verified"));
+        s.voice_settings.readback.capture = Some((next, 8));
+        assert_eq!(read(&s, next).unwrap().mic_label(), t!("Talking"));
+        s.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+        assert!(read(&s, next).is_none());
+        assert!(qam_party_media(&s, next).is_none());
+    }
+
+    #[test]
     fn w52_party_overlay_actual_paint_at_150_and_back_to_game_or_launcher() {
         use crate::bigpicture::{BigPicture, Page, PictureSurface, QamVoiceReturn,
             publish_qam_configure_generation, quick_access::{QuickAccess, Section, SteamRailTab}};

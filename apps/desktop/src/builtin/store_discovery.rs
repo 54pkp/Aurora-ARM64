@@ -97,7 +97,51 @@ impl Store {
     pub(super) fn replace_discovery_queue(&mut self, queue: Option<Result<Vec<AppId>, String>>) {
         self.cancel_discovery_step();
         self.discovery_bp_instance = self.discovery_bp_instance.wrapping_add(1);
+        self.discovery_visible = None;
         self.discovery = queue.map(|r| r.map(sanitize_queue));
+    }
+
+    pub(super) fn invalidate_discovery_projection(&mut self) {
+        if self.discovery.as_ref().is_some_and(Result::is_ok) {
+            // No old action lease can consume a card while account preference
+            // evidence is being refreshed. Raw server order is retained.
+            self.discovery_visible = Some(Vec::new());
+            self.discovery_bp_instance = self.discovery_bp_instance.wrapping_add(1);
+            self.revoke_bp_discovery_card();
+        }
+    }
+
+    fn discovery_active_ids(&self) -> Option<&[AppId]> {
+        let raw = self.discovery.as_ref()?.as_ref().ok()?;
+        Some(self.discovery_visible.as_deref().unwrap_or(raw))
+    }
+
+    fn project_discovery_ids(&mut self, ctx: &Ctx, raw: Vec<AppId>) -> Option<Result<Vec<AppId>, String>> {
+        // The queue already came from the current account; keep the existing
+        // descriptor gate/explicit View Page action on each admitted card.
+        // Excluded tags, by contrast, remove a card from the projected queue.
+        self.prepare_recommendation_view(ctx);
+        let mut pending = false;
+        let visible: Vec<_> = raw.iter().copied().filter(|&id| {
+            match self.recommendation_tag_visible(id) {
+                Some(yes) => yes,
+                None => { pending = true; false }
+            }
+        }).collect();
+        self.flush_ratings();
+        let changed = self.discovery_active_ids().is_none_or(|current| current != visible.as_slice());
+        if changed {
+            self.discovery_bp_instance = self.discovery_bp_instance.wrapping_add(1);
+            self.revoke_bp_discovery_card();
+        }
+        self.discovery_visible = Some(visible.clone());
+        if pending && visible.is_empty() {
+            if matches!(&self.recommendation_preference, super::RecommendationPreference::Known(ids) if !ids.is_empty())
+                && self.ratings_pending.is_empty() && !*self.ratings_busy.lock().unwrap() {
+                return Some(Err(t!("Store unavailable").into()));
+            }
+            None
+        } else { Some(Ok(visible)) }
     }
 
     pub(super) fn ask_queue(&mut self, ctx: &Ctx, rebuild: bool) {
@@ -237,7 +281,10 @@ impl Store {
         if self.discovery_late {
             return Some(Err(t!("Steam didn't send a queue. Try again in a moment.").to_string()));
         }
-        self.discovery.clone()
+        match self.discovery.clone()? {
+            Ok(raw) => self.project_discovery_ids(ctx, raw),
+            Err(error) => Some(Err(error)),
+        }
     }
 
     fn next_in_queue(&mut self, ctx: &mut Ctx, pos: usize, id: AppId) {
@@ -328,7 +375,7 @@ impl Store {
             return None;
         }
         let visit = self.discovery_bp_visit?;
-        let app_id = *self.discovery.as_ref()?.as_ref().ok()?.get(position)?;
+        let app_id = *self.discovery_active_ids()?.get(position)?;
         (app_id != 0).then_some(BpDiscoveryCard {
             visit,
             lease: self.discovery_bp_lease,
@@ -385,7 +432,9 @@ impl Store {
     /// Demo steps are immediate; live steps require the actor's exact confirmation.
     pub(crate) fn bp_discovery_advance(&mut self, ctx: &mut Ctx, card: BpDiscoveryCard) -> Option<usize> {
         self.touch_bp_discovery();
-        if !self.bp_discovery_can_step(card) {
+        self.prepare_recommendation_view(ctx);
+        self.reconcile_discovery_scope(ctx.state);
+        if self.recommendation_tag_visible(card.app_id) != Some(true) || !self.bp_discovery_can_step(card) {
             return None;
         }
         if ctx.state.account == "demo" {
@@ -401,6 +450,9 @@ impl Store {
     /// Poll only once the painted page's own navigation inputs have been handled.
     pub(crate) fn bp_discovery_poll_advance(&mut self, ctx: &mut Ctx, card: BpDiscoveryCard) -> Option<usize> {
         self.touch_bp_discovery();
+        self.prepare_recommendation_view(ctx);
+        self.reconcile_discovery_scope(ctx.state);
+        if self.recommendation_tag_visible(card.app_id) != Some(true) { return None; }
         if ctx.state.account != "demo" && !queue_live(ctx.state) {
             self.bp_discovery_cancel();
             return None;
@@ -417,7 +469,7 @@ impl Store {
             self.finish_skip(ctx, &request.clone(), false);
         }
         let ready = self.discovery_bp_ready.take()?;
-        let queue = self.discovery.as_ref()?.as_ref().ok()?;
+        let queue = self.discovery_active_ids()?;
         if ready != card || !discovery_step_matches(queue, ready.position, ready.app_id, card.position) {
             return None;
         }
@@ -453,6 +505,10 @@ impl Store {
     /// not the confirmed, state; live labels still come from the client result.
     pub(crate) fn bp_discovery_toggle_follow(&mut self, ctx: &mut Ctx, id: AppId) -> Option<bool> {
         self.touch_bp_discovery();
+        self.prepare_recommendation_view(ctx);
+        self.reconcile_discovery_scope(ctx.state);
+        if self.recommendation_tag_visible(id) != Some(true)
+            || !self.discovery_active_ids().is_some_and(|ids| ids.contains(&id)) { return None; }
         let next = !self.is_followed(ctx, id);
         if ctx.state.account == "demo" {
             self.demo_followed.insert(id, next);
@@ -471,7 +527,9 @@ impl Store {
         card: BpDiscoveryCard,
     ) -> Option<usize> {
         self.touch_bp_discovery();
-        if !self.bp_discovery_can_step(card) {
+        self.prepare_recommendation_view(ctx);
+        self.reconcile_discovery_scope(ctx.state);
+        if self.recommendation_tag_visible(card.app_id) != Some(true) || !self.bp_discovery_can_step(card) {
             return None;
         }
         let id = card.app_id;
@@ -507,6 +565,7 @@ impl Store {
 
     /// Walkthrough bar at `pos` above the game's store page, or the end card.
     pub(super) fn discovery_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, pos: usize) {
+        let before = self.discovery_bp_instance;
         let queue: Vec<AppId> = match self.queue_state_for(ctx,false) {
             Some(Ok(q)) => q,
             Some(Err(e)) => {
@@ -528,6 +587,11 @@ impl Store {
                 return;
             }
         };
+        if before != self.discovery_bp_instance && pos != 0 {
+            self.open(View::Discovery(0));
+            self.egui.request_repaint();
+            return;
+        }
         let Some(&id) = queue.get(pos) else {
             self.discovery_skip = None;
             self.discovery_done(ui, t, ctx, queue.len());

@@ -4,7 +4,7 @@ use std::{
     collections::BTreeSet,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -178,6 +178,90 @@ pub(super) trait Owned {
     fn terminate(&self, process: &Self::Process) -> Result<(), ()>;
 }
 
+// A game-window peer already pinned by the original accepted private launch.
+// No fresh enumeration, name, launcher PID or directory creates this authority.
+pub(super) struct ForcePeer<P> {
+    pid: u32,
+    birth: u64,
+    process: P,
+}
+
+impl<P: ExitProof> ForcePeer<P> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn from_original<T: Owned<Process = P>>(
+        scope: &T, pid: u32, birth: u64, process: P,
+    ) -> Option<Self> {
+        let peer = Self { pid, birth, process };
+        (!peer.process.exited() && scope.birth(pid) == Ok(birth)
+            && scope.members().is_ok_and(|pids| pids.contains(&pid))
+            && scope.birth(pid) == Ok(birth) && !peer.process.exited()).then_some(peer)
+    }
+
+    // Conservative admission: no other remaining member can be mistaken for
+    // the one originally proved game peer. A live helper also bars force.
+    fn current_unique<T: Owned<Process = P>>(&self, scope: &T) -> bool {
+        !self.process.exited() && scope.birth(self.pid) == Ok(self.birth)
+            && scope.members().is_ok_and(|pids| pids == BTreeSet::from([self.pid]))
+            && scope.birth(self.pid) == Ok(self.birth) && !self.process.exited()
+    }
+}
+
+/// A process ID/birth pair cannot establish that the original reviewed
+/// game *window* and login have stayed current through a transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ForceReviewIdentity {
+    owner: u64,
+    login: u64,
+    wake: u64,
+    window: u64,
+    occupancy: u64,
+}
+
+impl ForceReviewIdentity {
+    fn complete(self) -> bool {
+        [self.owner, self.login, self.wake, self.window, self.occupancy].into_iter().all(|value| value != 0)
+    }
+}
+
+pub(super) trait ForceOwned: Owned {
+    // None means there is no continuous, current proof. Never substitute a
+    // PID, a fresh launcher, or an ordinary stop receipt for this witness.
+    fn review_identity(&self) -> Option<ForceReviewIdentity> { None }
+    fn force_peer(&self) -> Option<&ForcePeer<Self::Process>>;
+    fn force_one(&self, _: &Self::Process) -> Result<(), ()> { Err(()) }
+}
+
+// Possesses the original scope and original peer FD, not a future lookup.
+// Only a successfully sent reviewed ordinary stop may create this value.
+pub(super) struct ForceRequest<T> {
+    pub(super) serial: u64,
+    identity: ForceReviewIdentity,
+    retired: AtomicBool,
+    live: Weak<Mutex<bool>>,
+    scope: T,
+}
+
+impl<T: ForceOwned> ForceRequest<T> {
+    pub(super) fn ready(&self) -> bool {
+        if self.retired.load(Ordering::Acquire) { return false; }
+        let current = self.live.upgrade().is_some_and(|live| live.lock().is_ok_and(|v| *v))
+            && self.scope.review_identity() == Some(self.identity)
+            && self.scope.force_peer().is_some_and(|peer| peer.current_unique(&self.scope));
+        if !current { self.retired.store(true, Ordering::Release); }
+        current
+    }
+
+    pub(super) fn send(self) -> Result<bool, ()> {
+        let Some(live) = self.live.upgrade() else { return Ok(false); };
+        let live = live.lock().map_err(|_| ())?;
+        if !*live || self.retired.load(Ordering::Acquire) { return Ok(false); }
+        let Some(peer) = self.scope.force_peer() else { return Err(()); };
+        if !peer.current_unique(&self.scope) || self.scope.review_identity() != Some(self.identity) { return Err(()); }
+        self.scope.force_one(&peer.process)?;
+        Ok(true)
+    }
+}
+
 pub(super) enum Action<T> {
     Legacy,
     Ignore,
@@ -305,6 +389,10 @@ impl<T: Owned> Request<T> {
     /// Pin the entire snapshot before sending anything. Never follow a
     /// replacement PID. Only proven exits can shrink the original set.
     pub(super) fn send(self) -> Result<bool, ()> {
+        self.send_inner(|_, _| {})
+    }
+
+    fn send_inner(&self, mut signalled: impl FnMut(u32, u64)) -> Result<bool, ()> {
         if self.deadline.is_some_and(|d| Instant::now() >= d) { return Err(()); }
         if !self.live.upgrade().is_some_and(|live| live.lock().is_ok_and(|v| *v)) {
             return Ok(false);
@@ -379,9 +467,28 @@ impl<T: Owned> Request<T> {
             // Only this bounded syscall shares a lock with retirement.
             if self.deadline.is_some_and(|d| Instant::now() >= d) { return Err(()); }
             self.scope.terminate(handle)?;
+            signalled(pid, birth);
             sent = true;
         }
         Ok(sent)
+    }
+}
+
+impl<T: ForceOwned> Request<T> {
+    // Distinct entry point only for the actor's admitted ordinary review.
+    // The abort route uses send(), and a failed/refused ordinary signal can
+    // never mint an escalation witness. Never force here.
+    pub(super) fn send_reviewed(self) -> Result<(bool, Option<ForceRequest<T>>), ()> {
+        let identity = self.scope.review_identity().filter(|identity| identity.complete());
+        let original = identity.and_then(|_| self.scope.force_peer().map(|peer| (peer.pid, peer.birth)));
+        let mut peer_signalled = false;
+        let sent = self.send_inner(|pid, birth| {
+            peer_signalled |= original == Some((pid, birth));
+        })?;
+        let candidate = identity.filter(|_| sent && peer_signalled && self.deadline.is_none())
+            .map(|identity| ForceRequest { serial: self.serial, identity, retired: AtomicBool::new(false), live: self.live, scope: self.scope })
+            .filter(ForceRequest::ready);
+        Ok((sent, candidate))
     }
 }
 
@@ -583,6 +690,139 @@ mod tests {
             }
             if m.fault == Fault::Denied { Err(()) } else { Ok(()) }
         }
+    }
+
+    struct ControlledFake {
+        base: Fake,
+        original: Option<ForcePeer<FakePin>>,
+        forced: Rc<RefCell<Vec<(u32, u64)>>>,
+        identity: Rc<std::cell::Cell<Option<ForceReviewIdentity>>>,
+    }
+    impl Owned for ControlledFake {
+        type Process = FakePin;
+        fn app(&self) -> u32 { self.base.app() }
+        fn members(&self) -> Result<BTreeSet<u32>, ()> { self.base.members() }
+        fn birth(&self, pid: u32) -> Result<u64, ()> { self.base.birth(pid) }
+        fn pin(&self, pid: u32) -> Result<Self::Process, ()> { self.base.pin(pid) }
+        fn terminate(&self, handle: &Self::Process) -> Result<(), ()> { self.base.terminate(handle) }
+    }
+    impl ForceOwned for ControlledFake {
+        fn review_identity(&self) -> Option<ForceReviewIdentity> { self.identity.get() }
+        fn force_peer(&self) -> Option<&ForcePeer<FakePin>> { self.original.as_ref() }
+        fn force_one(&self, handle: &FakePin) -> Result<(), ()> {
+            assert_eq!(self.base.birth(handle.0), Ok(handle.1));
+            self.forced.borrow_mut().push((handle.0, handle.1));
+            Ok(())
+        }
+    }
+    fn controlled(has_original: bool, unique: bool) -> (Fake, Rc<RefCell<Vec<(u32,u64)>>>, Gate<ControlledFake>) {
+        let base = Fake::new(Fault::None);
+        if unique { base.0.borrow_mut().members.remove(&42); }
+        let forced = Rc::new(RefCell::new(Vec::new()));
+        let scope = ControlledFake {
+            base: base.clone(),
+            original: has_original.then_some(ForcePeer { pid: 31, birth: 480, process: FakePin(31,480,false) }),
+            forced: forced.clone(),
+            identity: Rc::new(std::cell::Cell::new(Some(ForceReviewIdentity {
+                owner: 7, login: 3, wake: 12, window: 55, occupancy: 2,
+            }))),
+        };
+        (base, forced, Gate::game(Some(scope)))
+    }
+    fn controlled_request(gate: &mut Gate<ControlledFake>) -> Request<ControlledFake> {
+        let Action::Run(job) = gate.request(11, Some(11), order()) else { panic!("reviewed request") };
+        job
+    }
+    #[test]
+    fn controlled_exit_requires_separate_explicit_one_shot_after_ordinary_send() {
+        let (base, forced, mut gate) = controlled(true, true);
+        let (sent, candidate) = controlled_request(&mut gate).send_reviewed().unwrap();
+        assert!(sent);
+        assert_eq!(base.0.borrow().sent, vec![(31,480)]);
+        assert!(forced.borrow().is_empty());
+        let candidate = candidate.expect("original singleton");
+        assert!(candidate.ready());
+        assert_eq!(candidate.send(), Ok(true));
+        assert_eq!(*forced.borrow(), vec![(31,480)]);
+        assert!(matches!(gate.request(11, Some(11), order()), Action::Ignore));
+    }
+    #[test]
+    fn controlled_exit_refuses_missing_original_or_remaining_helper() {
+        for (original,unique) in [(false,true),(true,false)] {
+            let (_, forced, mut gate) = controlled(original, unique);
+            let (sent, candidate) = controlled_request(&mut gate).send_reviewed().unwrap();
+            assert!(sent && candidate.is_none());
+            assert!(forced.borrow().is_empty());
+        }
+    }
+    #[test]
+    fn controlled_exit_revokes_on_scope_or_identity_change() {
+        for change in 0..4 {
+            let (base, forced, mut gate) = controlled(true, true);
+            let (_, candidate) = controlled_request(&mut gate).send_reviewed().unwrap();
+            let candidate = candidate.unwrap();
+            match change {
+                0 => { base.0.borrow_mut().members.insert(31,481); }
+                1 => { base.0.borrow_mut().members.insert(42,540); }
+                2 => { base.0.borrow_mut().members.remove(&31); }
+                _ => gate.revoke(),
+            }
+            assert!(!candidate.ready());
+            assert_ne!(candidate.send(), Ok(true));
+            assert!(forced.borrow().is_empty());
+        }
+    }
+    #[test]
+    fn m24h_second_review_rechecks_original_context_even_when_pid_and_birth_still_match() {
+        for change in 0..6 {
+            let (_, forced, mut gate) = controlled(true, true);
+            let ordinary = controlled_request(&mut gate);
+            let current = ordinary.scope.identity.clone();
+            let (_, candidate) = ordinary.send_reviewed().unwrap();
+            let candidate = candidate.unwrap();
+            assert!(candidate.ready() && forced.borrow().is_empty());
+            let old = current.get().unwrap();
+            current.set(match change {
+                0 => Some(ForceReviewIdentity { owner: old.owner + 1, ..old }),
+                1 => Some(ForceReviewIdentity { login: old.login + 1, ..old }),
+                2 => Some(ForceReviewIdentity { wake: old.wake + 1, ..old }),
+                3 => Some(ForceReviewIdentity { window: old.window + 1, ..old }),
+                4 => Some(ForceReviewIdentity { occupancy: old.occupancy + 1, ..old }),
+                _ => None, // passive disappearance: no replacement lookup
+            });
+            assert!(!candidate.ready());
+            current.set(Some(old)); // switching back cannot re-arm an observed loss
+            assert!(!candidate.ready());
+            assert_ne!(candidate.send(), Ok(true));
+            assert!(forced.borrow().is_empty());
+            assert!(matches!(gate.request(11, Some(11), order()), Action::Ignore));
+        }
+    }
+
+    #[test]
+    fn m24h_missing_witness_and_passive_disposal_never_promote_an_ordinary_exit() {
+        for witness in 0..3 {
+            let (_, forced, mut gate) = controlled(true, true);
+            let job = controlled_request(&mut gate);
+            match witness {
+                0 => job.scope.identity.set(None),
+                1 => { let id = job.scope.identity.get().unwrap(); job.scope.identity.set(Some(ForceReviewIdentity { window: 0, ..id })); }
+                _ => {}
+            }
+            let (sent, candidate) = job.send_reviewed().unwrap();
+            assert!(sent);
+            assert_eq!(candidate.is_some(), witness == 2);
+            drop(candidate); // closing passively is never another user action
+            assert!(forced.borrow().is_empty());
+            assert!(matches!(gate.request(11, Some(11), order()), Action::Ignore));
+        }
+    }
+
+    #[test]
+    fn ordinary_exit_has_no_force_side_effect() {
+        let (_, forced, mut gate) = controlled(true, true);
+        assert_eq!(controlled_request(&mut gate).send(), Ok(true));
+        assert!(forced.borrow().is_empty());
     }
 
     fn worker(gate: &mut Gate<Fake>) -> Request<Fake> {

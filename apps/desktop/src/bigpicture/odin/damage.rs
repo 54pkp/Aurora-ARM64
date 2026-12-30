@@ -909,6 +909,30 @@ mod tests {
     }
 
     #[test]
+    fn w52_hud_large_small_off_on_retires_full_scene_and_scale() {
+        let mut damage = Damage::default();
+        let textures = TexturesDelta::default();
+        let size = [96, 64];
+        let frame = |w, h| {
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h));
+            let mut mesh = Mesh::default();
+            mesh.add_colored_rect(rect, Color32::WHITE);
+            vec![ClippedPrimitive { clip_rect: rect, primitive: Primitive::Mesh(mesh) }]
+        };
+        assert!(damage.prepare_sized(frame(64., 48.), 1., size, &textures, None, true).is_some());
+        assert!(damage.prepare_sized(frame(64., 48.), 1., size, &textures, None, true).is_none());
+        let small = damage.prepare_sized(frame(16., 8.), 1.5, size, &textures, None, true).unwrap();
+        assert_eq!(small.len(), 1);
+        assert_eq!(viewport_raster_clip(&small[0], 1.5, [96, 64]), Some([0, 0, 24, 12]));
+        let off = damage.prepare_sized(Vec::new(), 1.5, size, &textures, None, true).unwrap();
+        assert!(off.is_empty());
+        assert!(damage.prepare_sized(Vec::new(), 1.5, size, &textures, None, true).is_none());
+        assert!(damage.prepare_sized(frame(64., 48.), 1., size, &textures, None, true).is_some());
+        damage.reset();
+        assert!(damage.prepare_sized(frame(64., 48.), 1., size, &textures, None, true).is_some());
+    }
+
+    #[test]
     fn w52_unbounded_and_finite_viewport_clips_compare_without_eliding_nan() {
         let mut damage = Damage::default();
         let textures = TexturesDelta::default();

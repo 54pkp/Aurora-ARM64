@@ -124,6 +124,88 @@ enum LibraryFriendFact<'a> {
     Playing(AppId, &'a Persona),
 }
 
+/// A burst invalidates each old observation immediately, but automatic
+/// readback has one earliest deadline and at most one read start per second.
+/// This gate does not hold any preference values or issue network requests.
+#[derive(Debug, Clone, Default)]
+pub struct StorePreferencesRefresh {
+    revision: u64,
+    due: Option<std::time::Instant>,
+    next_allowed: Option<std::time::Instant>,
+}
+impl StorePreferencesRefresh {
+    pub fn with_revision(revision: u64) -> Self { Self { revision, ..Self::default() } }
+
+    pub fn observe(&mut self, revision: u64, now: std::time::Instant) -> bool {
+        if self.revision == revision { return false; }
+        self.revision = revision;
+        if self.due.is_none() {
+            let batch = now + std::time::Duration::from_millis(350);
+            self.due = Some(self.next_allowed.map_or(batch, |next| next.max(batch)));
+        }
+        true
+    }
+
+    pub fn deadline(&self) -> Option<std::time::Instant> { self.due }
+    pub fn sent(&mut self, now: std::time::Instant) {
+        self.due = None;
+        self.next_allowed = Some(now + std::time::Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod store_preferences_refresh_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn m24_store_preference_refresh_coalesces_without_delaying_first_deadline() {
+        let now = Instant::now();
+        let mut gate = StorePreferencesRefresh::with_revision(4);
+        gate.sent(now);
+        assert!(gate.observe(5, now + Duration::from_millis(1)));
+        assert!(!gate.observe(5, now + Duration::from_millis(2)));
+        assert!(gate.observe(6, now + Duration::from_millis(800)));
+        assert_eq!(gate.deadline(), Some(now + Duration::from_secs(1)));
+        gate.sent(now + Duration::from_secs(1));
+        assert!(gate.observe(7, now + Duration::from_millis(1001)));
+        assert_eq!(gate.deadline(), Some(now + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn m24_store_preferences_receive_only_on_current_accepted_epoch() {
+        use crate::Link;
+        let mut state = State::default();
+        let owner = 76561197960265735;
+        let changed = |owner, launch_epoch, revision| Event::StoreAccountPreferencesChanged {
+            owner, launch_epoch, revision,
+        };
+        state.apply(&Event::ConnectingScoped { attempt: 7 });
+        state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner, epoch: 8 });
+        state.apply(&Event::Link(Link::Online));
+        assert_eq!(state.store_preferences_connection(), Some(7));
+        state.apply(&changed(owner + 1, 8, 100));
+        state.apply(&changed(owner, 7, 100));
+        assert_eq!(state.store_preferences_revision, 0);
+        state.apply(&changed(owner, 8, 2));
+        state.apply(&changed(owner, 8, 1));
+        assert_eq!(state.store_preferences_revision, 2);
+        state.apply(&Event::Link(Link::Offline));
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&changed(owner, 8, 3));
+        assert_eq!(state.store_preferences_revision, 0);
+        assert_eq!(state.store_preferences_connection(), None);
+        state.apply(&Event::LaunchEpoch { owner, epoch: 9 });
+        state.apply(&changed(owner, 8, 100));
+        state.apply(&changed(owner, 9, 4));
+        assert_eq!(state.store_preferences_revision, 4);
+        state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.apply(&changed(owner, 9, 5));
+        assert_eq!(state.store_preferences_revision, 0);
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct State {
     #[doc(hidden)]
@@ -133,6 +215,8 @@ pub struct State {
     pub connection_attempt: Option<u64>,
     #[doc(hidden)]
     pub connection_attempt_floor: u64,
+    /// Last authorized Store preference invalidation on the accepted login epoch.
+    #[doc(hidden)] pub store_preferences_revision: u64,
     /// Voice chat snapshot; never restored from an old authenticated transport.
     pub voice: model::voice::VoiceState,
     pub voice_settings: model::voice::VoiceSettings,
@@ -372,6 +456,11 @@ pub struct State {
     pub stop_review_binding: Option<(crate::StopReviewTicket, u64)>,
     pub stop_review_floor: u64,
     pub stop_review_outcome: Option<(crate::StopReviewTicket, u64, crate::GameExitStatus)>,
+    pub force_exit_review_binding: Option<(crate::ForceExitReviewTicket, u64)>,
+    pub force_exit_review_floor: u64,
+    /// Ordinary receipt floor retired by sleep, identity or occupancy changes.
+    /// A delayed secondary offer cannot reopen an already retired review.
+    pub force_exit_ordinary_floor: u64,
     /// The running game's lobby, if it's in one ("Invite to lobby").
     pub game_lobby: Option<u64>,
     /// The running game's join string, rich presence `connect` ("Invite to game").
@@ -521,6 +610,40 @@ impl State {
             && ticket.matches(self.steam_id, self.launch_epoch, app_id))
             .map(|(_, _, status)| status).unwrap_or(Unavailable)
     }
+    /// Invalidate only secondary authority; never modify the ordinary Closing
+    /// receipt or manufacture a terminal game lifecycle event.
+    pub fn retire_force_exit_review(&mut self) -> Option<crate::ForceExitReviewTicket> {
+        let active = self.force_exit_review_binding.take().map(|(ticket, _)| ticket);
+        for ordinary in [active.map(|ticket| ticket.ordinary),
+            self.stop_review_binding.map(|(ticket, _)| ticket),
+            self.stop_review_outcome.map(|(ticket, _, _)| ticket)].into_iter().flatten() {
+            self.force_exit_ordinary_floor = self.force_exit_ordinary_floor.max(ordinary.route_nonce);
+        }
+        if let Some(ticket) = active {
+            self.force_exit_review_floor = self.force_exit_review_floor.max(ticket.nonce);
+        }
+        active
+    }
+
+    fn force_exit_origin_current(&self, ordinary: crate::StopReviewTicket) -> bool {
+        ordinary.route_nonce > self.force_exit_ordinary_floor && self.online()
+            && !self.fresh_other_device_playing().is_some_and(|(blocked, app)|
+                blocked && app.is_none_or(|app| app == ordinary.app_id))
+            && !crate::family::copy_occupancy(self, ordinary.app_id)
+                .is_some_and(|report| report.in_use_by_others() != 0)
+    }
+
+    /// A pending ordinary Closing receipt is necessary but never sufficient.
+    pub fn force_exit_review_ticket(&self, app_id: AppId) -> Option<crate::ForceExitReviewTicket> {
+        let (ticket, revision) = self.force_exit_review_binding?;
+        (self.game_exit_status(app_id) == crate::GameExitStatus::Closing
+            && self.force_exit_origin_current(ticket.ordinary)
+            && self.playing_revision == revision
+            && ticket.matches(self.steam_id, self.launch_epoch, app_id)
+            && self.stop_review_outcome == Some((ticket.ordinary, revision, crate::GameExitStatus::Closing)))
+            .then_some(ticket)
+    }
+
     fn retire_voice(&mut self) {
         self.voice = Default::default();
         self.voice_settings = Default::default();
@@ -1141,6 +1264,13 @@ impl State {
 
     pub fn apply(&mut self, e: &Event) {
         let Some(projected) = self.project_login_event(e) else { return; };
+        if matches!(projected.as_ref(), Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. })
+            || matches!(projected.as_ref(), Event::Link(link) if *link != crate::Link::Online)
+        {
+            self.retire_force_exit_review();
+        }
+        let force_exit_floor = self.force_exit_ordinary_floor;
         let floor = self.connection_attempt_floor;
         let startup_floor = self.startup_movies_epoch_floor;
         let friend_groups_floor = self.friend_groups.epoch_floor();
@@ -1149,6 +1279,7 @@ impl State {
         let notification_floor = self.notification_read_epoch_floor;
         let prior = self.connection_attempt;
         self.apply_projected(&projected);
+        self.force_exit_ordinary_floor = self.force_exit_ordinary_floor.max(force_exit_floor);
         self.startup_movies_epoch_floor = self.startup_movies_epoch_floor.max(startup_floor);
         self.friend_groups.preserve_floor(friend_groups_floor);
         self.avatar_motion_epoch_floor = self.avatar_motion_epoch_floor.max(avatar_motion_floor);
@@ -1236,6 +1367,7 @@ impl State {
 
     fn apply_event(&mut self, e: &Event) {
         self.apply_cloud_pending_readout(e);
+        self.apply_store_preferences_hint(e);
         self.apply_current_catalog_license(e);
         self.apply_store_os_coverage(e);
         self.apply_friend_request_roster(e);
@@ -1254,6 +1386,7 @@ impl State {
             Event::Connecting => {
                 self.stop_review_binding = None;
                 self.stop_review_outcome = None;
+                self.force_exit_review_binding = None;
                 self.retire_voice();
                 self.phase = Phase::Connecting;
                 self.last_error = None;
@@ -1280,6 +1413,7 @@ impl State {
             Event::LoggedIn { steam_id, account } => {
                 self.stop_review_binding = None;
                 self.stop_review_outcome = None;
+                self.force_exit_review_binding = None;
                 self.retire_cloud_choice_views();
                 self.other_device_playing = None;
                 self.steam_collection_rules = None;
@@ -1684,7 +1818,7 @@ impl State {
             Event::NotificationReadPending(request) => self.note_notification_queued(request.clone()),
             Event::NotificationReadReceipt { request, confirmed } =>
                 self.note_notification_receipt(request.clone(), *confirmed),
-            Event::NotificationsArrived(_) => {}
+            Event::NotificationsArrived(_) | Event::NotificationPopupOffer { .. } | Event::NotificationPopupRetired => {}
             Event::SupportTickets(r) => self.support_tickets = Some(r.clone()),
             Event::AccountSecurity(r) => self.account_security = Some(r.clone()),
             Event::Purchases { more, result } => match (more, &mut self.purchases, result) {
@@ -1715,7 +1849,13 @@ impl State {
                 }
             }
             Event::FamilyRunningApps { steam_id, family_id, apps } => {
+                let app = self.playing.filter(|_| self.stop_review_binding.is_some()
+                    || self.stop_review_outcome.is_some() || self.force_exit_review_binding.is_some());
+                let before = app.and_then(|id| crate::family::copy_occupancy(self, id));
                 crate::family::apply_running_report(self, *steam_id, *family_id, apps);
+                if before != app.and_then(|id| crate::family::copy_occupancy(self, id)) {
+                    self.retire_force_exit_review();
+                }
             }
             Event::PreferredCopyChanged { steam_id, family_id, app_id, lender, result, .. } => {
                 if self.phase == Phase::LoggedIn && self.online() && self.steam_id != 0
@@ -2293,6 +2433,7 @@ impl State {
                     };
                     self.stop_review_binding = None;
                     self.stop_review_outcome = None;
+                    self.force_exit_review_binding = None;
                     self.retire_store_recs();
                     if *owner != 0 && self.account != "demo" {
                         self.store_recs_identity = Some((*owner, *epoch));
@@ -2364,6 +2505,10 @@ impl State {
             }
             Event::OtherDevicePlaying { owner, epoch, blocked, app_id } => {
                 if self.online() && self.steam_id != 0 && self.steam_id == *owner && self.launch_epoch == *epoch {
+                    if *blocked == Some(true) && self.playing.is_some()
+                        && app_id.is_none_or(|id| self.playing == Some(id)) {
+                        self.retire_force_exit_review();
+                    }
                     self.other_device_playing = blocked.map(|value| (value, *app_id, std::time::Instant::now()));
                     if *blocked == Some(true) && self.cloud_presentation_epoch_current()
                         && let Some(app) = *app_id && app != 0
@@ -2389,6 +2534,7 @@ impl State {
             Event::GameStarted { app_id } => {
                 self.stop_review_binding = None;
                 self.stop_review_outcome = None;
+                self.force_exit_review_binding = None;
                 if self.launching == Some(*app_id) {
                     self.launching = None;
                 }
@@ -2411,6 +2557,7 @@ impl State {
                     && ticket.route_nonce > self.stop_review_floor {
                     self.stop_review_floor = ticket.route_nonce;
                     self.stop_review_outcome = None;
+                    self.force_exit_review_binding = None;
                     self.stop_review_binding = Some((*ticket, self.playing_revision));
                 }
             }
@@ -2433,12 +2580,32 @@ impl State {
                     self.stop_review_outcome = Some((*ticket, revision, *status));
                 }
             }
+            Event::ForceExitReviewReady { ticket } => {
+                if ticket.nonce > self.force_exit_review_floor
+                    && self.force_exit_origin_current(ticket.ordinary)
+                    && self.game_exit_status(ticket.ordinary.app_id) == crate::GameExitStatus::Closing
+                    && ticket.matches(self.steam_id, self.launch_epoch, ticket.ordinary.app_id)
+                    && self.stop_review_outcome == Some((ticket.ordinary, self.playing_revision, crate::GameExitStatus::Closing))
+                {
+                    self.force_exit_review_floor = ticket.nonce;
+                    self.force_exit_review_binding = Some((*ticket, self.playing_revision));
+                }
+            }
+            Event::ForceExitReviewRevoked { ticket } => {
+                if ticket.matches(self.steam_id, self.launch_epoch, ticket.ordinary.app_id) {
+                    self.force_exit_review_floor = self.force_exit_review_floor.max(ticket.nonce);
+                }
+                if self.force_exit_review_binding.is_some_and(|(current, _)| current == *ticket) {
+                    self.force_exit_review_binding = None;
+                }
+            }
             // The terminal marker carries evidence only. The immediately
             // following ordinary stop still owns all lifecycle/Cloud cleanup.
             Event::NativeLauncherExit { .. } | Event::CloudInitialConflictCheck { .. } => {}
             Event::GameStopped { app_id } => {
                 if self.stop_review_outcome.is_some_and(|(ticket, _, _)| ticket.app_id == *app_id) {
                     self.stop_review_outcome = None;
+                    self.force_exit_review_binding = None;
                 }
                 if self.stop_review_binding.is_some_and(|(ticket, _)| ticket.app_id == *app_id) {
                     self.stop_review_binding = None;
@@ -2477,6 +2644,7 @@ impl State {
             }
             Event::ChatAttachmentFailed(_) | Event::ChatTextUnconfirmed => {}
             Event::Error(msg) => { self.last_error = Some(msg.clone()); }
+            Event::StoreAccountPreferencesChanged { .. } => {} // reduced only by the scoped hint helper
             Event::StoreError(_) => {} // A store operation does not own a launch turn.
             Event::KeyActivated(_) | Event::WorkshopUnsubscribed { .. } | Event::WorkshopMutationResult { .. } => {}
             Event::WorkshopResults { .. } | Event::WorkshopSubscribed { .. } | Event::WorkshopSync { .. }
@@ -3236,6 +3404,34 @@ impl State {
                     _ => {}
                 }
             }
+            _ => {}
+        }
+    }
+
+    /// A pre-auth attempt is not an authenticated connection. Its accepted
+    /// floor identifies the current transport, including the native unscoped
+    /// zero path once a fresh owner epoch has been accepted.
+    pub fn store_preferences_connection(&self) -> Option<u64> {
+        (self.online() && self.phase == Phase::LoggedIn && self.steam_id != 0
+            && !self.account.is_empty() && self.account != "demo"
+            && self.connection_attempt.is_none() && self.launch_epoch != 0
+            && self.catalog_license_epoch == self.launch_epoch)
+            .then_some(self.connection_attempt_floor)
+    }
+
+    fn apply_store_preferences_hint(&mut self, event: &Event) {
+        match event {
+            Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. } =>
+                self.store_preferences_revision = 0,
+            Event::LaunchEpoch { owner, epoch } if *owner == self.steam_id && *epoch > self.launch_epoch =>
+                self.store_preferences_revision = 0,
+            Event::Link(link) if *link != crate::Link::Online => self.store_preferences_revision = 0,
+            Event::StoreAccountPreferencesChanged { owner, launch_epoch, revision }
+                if self.store_preferences_connection().is_some()
+                    && *owner == self.steam_id && *launch_epoch == self.launch_epoch
+                    && *revision > self.store_preferences_revision =>
+                self.store_preferences_revision = *revision,
             _ => {}
         }
     }
@@ -6909,6 +7105,76 @@ mod w32_stop_review_state_tests {
         assert_eq!(s.game_exit_status(42), Unavailable);
         s.apply(&outcome(b, Closing));
         assert_eq!(s.game_exit_status(42), Unavailable);
+    }
+
+    #[test]
+    fn m24h_wake_or_remote_occupation_retires_even_a_late_secondary_offer_only() {
+        use crate::GameExitStatus::Closing;
+        for already_presented in [false, true] {
+            for remote in [false, true] {
+                let mut s = State { steam_id: 7, launch_epoch: 9, phase: Phase::LoggedIn,
+                    account: "fixture".into(), ..Default::default() };
+                let ordinary = ticket(7, 9, 42, 10);
+                let force = crate::ForceExitReviewTicket { ordinary, nonce: 30 };
+                let ready = Event::ForceExitReviewReady { ticket: force };
+                s.apply(&Event::GameStarted { app_id: 42 });
+                s.apply(&Event::StopReviewReady { ticket: ordinary });
+                s.apply(&Event::StopReviewOutcome { ticket: ordinary, status: Closing });
+                s.apply(&Event::StopReviewRevoked { ticket: ordinary });
+                if already_presented {
+                    s.apply(&ready);
+                    assert_eq!(s.force_exit_review_ticket(42), Some(force));
+                }
+                if remote {
+                    s.apply(&Event::OtherDevicePlaying { owner: 7, epoch: 9, blocked: Some(true), app_id: Some(42) });
+                    s.apply(&Event::OtherDevicePlaying { owner: 7, epoch: 9, blocked: Some(false), app_id: Some(42) });
+                } else {
+                    assert_eq!(s.retire_force_exit_review(), already_presented.then_some(force));
+                }
+                s.apply(&ready);
+                s.apply(&Event::ForceExitReviewReady { ticket: crate::ForceExitReviewTicket { ordinary, nonce: 31 } });
+                assert_eq!(s.force_exit_review_ticket(42), None);
+                assert_eq!(s.game_exit_status(42), Closing);
+                assert_eq!(s.playing, Some(42));
+            }
+        }
+    }
+
+    #[test]
+    fn controlled_exit_ticket_requires_closing_and_rejects_replay_across_revocation_or_relaunch() {
+        use crate::GameExitStatus::*;
+        let mut s = State { steam_id: 7, launch_epoch: 9, phase: Phase::LoggedIn,
+            account: "fixture".into(), ..Default::default() };
+        let ordinary = ticket(7, 9, 42, 10);
+        let force = crate::ForceExitReviewTicket { ordinary, nonce: 30 };
+        let ready = Event::ForceExitReviewReady { ticket: force };
+        s.apply(&Event::GameStarted { app_id: 42 });
+        s.apply(&Event::StopReviewReady { ticket: ordinary });
+        s.apply(&ready);
+        assert_eq!(s.force_exit_review_ticket(42), None);
+        s.apply(&Event::StopReviewOutcome { ticket: ordinary, status: Closing });
+        s.apply(&Event::StopReviewRevoked { ticket: ordinary });
+        s.apply(&ready);
+        assert_eq!(s.force_exit_review_ticket(42), Some(force));
+        assert!(s.stop_review_ticket(42).is_none());
+        assert_eq!(s.force_exit_review_ticket(43), None);
+        s.apply(&Event::ForceExitReviewRevoked { ticket: force });
+        s.apply(&ready);
+        assert_eq!(s.force_exit_review_ticket(42), None);
+        assert_eq!(s.game_exit_status(42), Closing);
+        s.apply(&Event::GameStopped { app_id: 42 });
+        s.apply(&Event::GameStarted { app_id: 42 });
+        s.apply(&ready);
+        assert_eq!(s.force_exit_review_ticket(42), None);
+        let new = ticket(7,9,42,40);
+        let force2 = crate::ForceExitReviewTicket { ordinary: new, nonce: 50 };
+        s.apply(&Event::StopReviewReady { ticket: new });
+        s.apply(&Event::StopReviewOutcome { ticket: new, status: Closing });
+        s.apply(&Event::StopReviewRevoked { ticket: new });
+        s.apply(&Event::ForceExitReviewReady { ticket: force2 });
+        assert_eq!(s.force_exit_review_ticket(42), Some(force2));
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 11 });
+        assert_eq!(s.force_exit_review_ticket(42), None);
     }
 
     #[test]

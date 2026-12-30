@@ -3023,6 +3023,18 @@ impl BigPicture {
         }
     }
 
+    pub(crate) fn retire_chat_restore_target(&mut self, owner: SteamId, target: ChatTarget) {
+        if self.drafts.retire_restored_target(owner, target) {
+            self.chat_for = None;
+            self.chat_follow = true;
+            self.chat_layout_cache = None;
+            self.chat_keys = false;
+            self.chat_emoticon_picker = false;
+            self.osk.reset_focus();
+            self.osk.cancel_confirm();
+        }
+    }
+
     fn try_chat_navigation(&mut self, target: Option<ChatTarget>) -> bool {
         if self.drafts.try_select(target) {
             true
@@ -6395,6 +6407,10 @@ fn replay_queue_owner() -> &'static std::sync::Mutex<ReplayQueueOwner> {
 fn replay_queue_target(app: &SteamApp) -> Option<ReplayQueueTarget> {
     if !crate::odin_session::is_drm_session() { return None; }
     let launch = recording_identity(app)?;
+    if !recording_new_entry_allowed(
+        app.state.game_exit_status(launch.1) == client::GameExitStatus::Closing,
+        app.bigpicture.guide_chord_sheet,
+    ) { return None; }
     let launch_epoch = app.state.launch_epoch;
     if !app.recording_ui.matches_session(launch.0, launch_epoch, Some(launch)) {
         return None;
@@ -6813,6 +6829,7 @@ fn screenshot_route_precheck(
         && ctx.viewport_id() == egui::ViewportId::ROOT
         && !settings::quick_chat_host::private_surface(bp, ctx)
         && !input::menu_chords::modal_fenced(ctx)
+        && app.state.game_exit_status(app_id) != client::GameExitStatus::Closing
         && game_scene_clear_except_guide_sheet(app, bp, app_id, now)
         && !app.recording_ui.has_review()
         && !app.recording_ui.awaiting_return())
@@ -6843,7 +6860,7 @@ pub(crate) fn screenshot_route_identity(app: &SteamApp, ctx: &egui::Context) -> 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let bp = &app.bigpicture;
-        if bp.guide_chord_sheet { return None; }
+        if input::menu_chords::guide_owns_frame(ctx, bp.guide_chord_sheet) { return None; }
         let launch @ (owner, app_id, revision) = screenshot_route_precheck(app, bp, ctx)?;
         let manager = RecordingManager::global().try_lock().ok()?;
         if !screenshot_recording_idle(&manager, launch) { return None; }
@@ -6986,7 +7003,10 @@ pub(crate) fn fence_recording_cover(app: &mut SteamApp, ordinary_menu: bool) {
         // the current capture lease and exact output -- no late poll proof.
         let witness = app.bigpicture.save30_witness.take();
         let offer = witness.as_ref().is_some_and(|proof| {
-            proof.matches_cover(launch, app.state.launch_epoch, now,
+            recording_new_entry_allowed(
+                app.state.game_exit_status(proof.scope.app_id) == client::GameExitStatus::Closing,
+                app.bigpicture.guide_chord_sheet,
+            ) && proof.matches_cover(launch, app.state.launch_epoch, now,
                 app.recording_ui.target(launch), manager.active_scope().as_ref())
                 && recording_uncovered(app, &app.bigpicture, proof.scope.app_id, proof.frame_time)
         });
@@ -7551,6 +7571,9 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
         if !saving_before_drain { app.replay_exit_notice = None; }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if uncovered && !hard && mode == RecordingMode::Background && !saving_before_drain
+            && launch.is_some_and(|(_, id, _)| recording_new_entry_allowed(
+                app.state.game_exit_status(id) == client::GameExitStatus::Closing,
+                app.bigpicture.guide_chord_sheet))
             && !app.recording_ui.recent_busy(launch)
             && let Some(scope) = live_replay_scope(launch, active_scope, manager.running_scope().as_ref())
             && app.recording_ui.target(launch) == Some(&scope)
@@ -8024,6 +8047,42 @@ pub(crate) enum RecordingUiAction {
     SaveManual(u64), DiscardManual(u64),
 }
 
+// A Closing/Guide boundary retires fresh admission, not the receipt drain
+// or explicit negative controls. In particular never set recording_identity
+// to None merely to hide a save button: doing so can retire an admitted job.
+fn recording_new_entry_allowed(closing: bool, guide_owned: bool) -> bool {
+    !closing && !guide_owned
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn recording_batch_entry_allowed(uncovered: bool, cover_edge: bool, guide_owned: bool) -> bool {
+    uncovered && !cover_edge && !guide_owned
+}
+
+fn recording_action_admissible(action: RecordingUiAction, closing: bool, guide_owned: bool) -> bool {
+    matches!(action, RecordingUiAction::Cancel | RecordingUiAction::Revoke | RecordingUiAction::DiscardManual(_))
+        || recording_new_entry_allowed(closing, guide_owned)
+}
+
+#[test]
+fn m24g_recording_exit_and_guide_fence_new_entries_without_rewriting_old_control() {
+    use RecordingUiAction::*;
+    let ticket = Instant::now();
+    assert!(recording_batch_entry_allowed(true, false, false));
+    assert!(!recording_batch_entry_allowed(true, true, false));
+    assert!(!recording_batch_entry_allowed(true, false, true));
+    assert!(!recording_batch_entry_allowed(false, false, false));
+    for action in [Review, Confirm, ConfirmManualKey, SaveRecent, SaveCoveredReplay(ticket), SaveManual(7)] {
+        assert!(recording_action_admissible(action, false, false));
+        assert!(!recording_action_admissible(action, true, false));
+        assert!(!recording_action_admissible(action, false, true));
+        assert!(!recording_action_admissible(action, true, true));
+    }
+    for action in [Cancel, Revoke, DiscardManual(7)] {
+        assert!(recording_action_admissible(action, true, true));
+    }
+}
+
 pub(crate) struct RecordingControlSnapshot {
     pub mode: RecordingMode,
     pub state: Option<RecordingState>,
@@ -8174,9 +8233,13 @@ fn recording_controls_snapshot(
     let sealed = app.recording_ui.sealed(launch, now);
     let pending_replay = mode == RecordingMode::Background && app.recording_ui.recent_busy(launch)
         && covered_replay_for_launch(manager, launch).is_some();
-    let covered_offer = covered_replay_control_offer(&app.recording_ui, launch, mode, surface,
+    let new_entry = launch.is_some_and(|(_, id, _)| recording_new_entry_allowed(
+        app.state.game_exit_status(id) == client::GameExitStatus::Closing,
+        app.bigpicture.guide_chord_sheet));
+    let original_offer = covered_replay_control_offer(&app.recording_ui, launch, mode, surface,
         !app.recording_private_surface() && !app.demo && !app.exiting, now,
         |scope| manager.covered_replay_offer_ms(scope));
+    let covered_offer = original_offer.filter(|_| new_entry);
     let manual_ticket = if mode == RecordingMode::Manual && !app.recording_ui.recent_busy(launch) {
         app.recording_ui.sealed_manual(launch, now)
             .and_then(|(scope, ticket)| (manager.sealed_manual_ticket(scope) == Some(ticket)).then_some(ticket))
@@ -8190,14 +8253,14 @@ fn recording_controls_snapshot(
         reviewing,
         awaiting_return,
         review_elsewhere,
-        can_review: review_ready && mode != RecordingMode::Off && !active && sealed.is_none()
+        can_review: new_entry && review_ready && mode != RecordingMode::Off && !active && sealed.is_none()
             && !app.recording_ui.recent_busy(launch) && target.is_some(),
         can_save: covered_offer.is_some(),
         sealed_ticket: covered_offer.map(|(ticket, _)| ticket),
         manual_ticket,
         savable_ms: covered_offer.map(|(_, ms)| ms),
         recent: app.recording_ui.recent_state_at(launch, now),
-        can_revoke: active || pending_replay || covered_offer.is_some(),
+        can_revoke: active || pending_replay || original_offer.is_some(),
         elapsed,
         app_id: target.map(|scope| scope.app_id),
     }
@@ -8239,7 +8302,10 @@ pub(super) fn request_qam_covered_replay(app: &mut SteamApp, bp: &BigPicture,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let (_, app_id, _) = recording_identity(app).ok_or("Recording scope changed or expired")?;
-        if !bp.active || !bp.in_game_normal_play() || bp.playback != Playback::Steam(app_id)
+        if !recording_new_entry_allowed(
+            app.state.game_exit_status(app_id) == client::GameExitStatus::Closing,
+            input::menu_chords::guide_owns_frame(ctx, bp.guide_chord_sheet))
+            || !bp.active || !bp.in_game_normal_play() || bp.playback != Playback::Steam(app_id)
             || !bp.is_steam_skin() || bp.menu.is_some() || bp.chat_input_blocked
             || bp.focus_arbitrator.active_layer() != focus_arbitrator::ForegroundLayer::RightQam
             || bp.recording_drawer_blocked() || recording_private_cover(app, bp)
@@ -8263,7 +8329,10 @@ pub(super) fn request_qam_covered_replay(app: &mut SteamApp, bp: &BigPicture,
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn request_qam_manual_key(app:&mut SteamApp,bp:&BigPicture,ctx:&egui::Context)->Result<(),&'static str>{
     let (_,app_id,_)=recording_identity(app).ok_or("Recording scope changed or expired")?;
-    if !bp.active || !bp.in_game_normal_play() || bp.playback!=Playback::Steam(app_id)
+    if !recording_new_entry_allowed(
+        app.state.game_exit_status(app_id) == client::GameExitStatus::Closing,
+        input::menu_chords::guide_owns_frame(ctx, bp.guide_chord_sheet))
+        || !bp.active || !bp.in_game_normal_play() || bp.playback!=Playback::Steam(app_id)
         || !bp.is_steam_skin() || bp.menu.is_some() || bp.chat_input_blocked
         || bp.focus_arbitrator.active_layer()!=focus_arbitrator::ForegroundLayer::RightQam
         || bp.recording_drawer_blocked() || recording_private_cover(app,bp)
@@ -8319,6 +8388,12 @@ fn request_recording_control_observed(app: &mut SteamApp, surface: RecordingSurf
         }
         return Ok(());
     }
+    // Reject the fresh intent before it can mutate an existing review, even
+    // if that stale gesture would otherwise clear the Properties owner.
+    if !recording_action_admissible(action,
+        app.state.playing.is_some_and(|id| app.state.game_exit_status(id) == client::GameExitStatus::Closing),
+        app.bigpicture.guide_chord_sheet)
+    { return Err("Recording scope changed or expired"); }
     let property_pending = property_recording_review().lock().unwrap_or_else(|e| e.into_inner()).is_some();
     if property_pending {
         if matches!(action,RecordingUiAction::Confirm|RecordingUiAction::ConfirmManualKey) {
@@ -8529,6 +8604,9 @@ pub(super) fn show_save30_shortcut(app: &SteamApp, bp: &BigPicture, now: f64) ->
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let Some(launch @ (owner, app_id, _)) = recording_identity(app) else { return false };
+        if !recording_new_entry_allowed(
+            app.state.game_exit_status(app_id) == client::GameExitStatus::Closing,
+            bp.guide_chord_sheet) { return false; }
         let Some(proof) = bp.save30_witness.as_ref().filter(|proof|
             proof.frame_time == now && proof.login_generation == app.state.launch_epoch)
         else { return false };

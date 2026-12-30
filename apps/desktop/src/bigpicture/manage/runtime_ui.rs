@@ -213,10 +213,11 @@ impl super::ManageState {
         &mut self, app_id: AppId, installed: &InstalledGame, owned: &OwnedApp,
         observed_global: Option<&str>,
     ) -> (String, Option<&'static str>) {
-        let (summary, inherited) = {
+        let (summary, inherited, local_reason) = {
             let snap = self.runtime.ensure_snapshot(app_id, installed, Some(owned));
             (current_tool_summary(snap),
-                inherited_global_tool_block(snap, observed_global, HOST_NEEDS_ARM64))
+                inherited_global_tool_block(snap, observed_global, HOST_NEEDS_ARM64),
+                compatibility_selection_note(snap, HOST_NEEDS_ARM64))
         };
         // The snapshot and this Properties visit must witness the same
         // global override. Do not let an invalidated read paint a reason.
@@ -224,7 +225,10 @@ impl super::ManageState {
             self.runtime.key.as_ref().is_some_and(|key| key.global_proton.as_deref() == observed_global)
                 && client::proton_override().as_deref() == observed_global
         });
-        (summary, inherited.map(InheritedGlobalToolBlock::note))
+        (summary, inherited.map(InheritedGlobalToolBlock::note).or_else(|| {
+            (self.runtime.key.as_ref().is_some_and(|key| key.global_proton.as_deref() == observed_global)
+                && client::proton_override().as_deref() == observed_global).then_some(local_reason).flatten()
+        }))
     }
 }
 
@@ -267,7 +271,8 @@ pub(super) fn runtime_summary(effective: &EffectiveRuntime) -> (String, bool) {
                 // Keep the recovery action readable rather than echoing the raw error.
                 t!("Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh.").to_owned()
             } else {
-                i18n::tr_dyn(reason)
+                crate::builtin::library::launch_hint::compatibility_failure_hint(reason)
+                    .unwrap_or_else(|| i18n::tr_dyn(reason))
             };
             (text, true)
         }
@@ -548,9 +553,38 @@ fn inherited_global_tool_block(
     uses_observed_global.then_some(InheritedGlobalToolBlock(issue))
 }
 
+/// A short selector note from this visit's actual snapshot, not from the
+/// availability of another app or from the name of a cached candidate.
+#[cfg(any(target_os = "linux", test))]
+fn compatibility_selection_note(snap: &GameRuntimeSnapshot, needs_arm64: bool) -> Option<&'static str> {
+    let EffectiveRuntime::Unavailable { reason } = &snap.resolution.effective else { return None };
+    use crate::builtin::library::launch_hint::{compatibility_missing_tool_name, compatibility_recovery};
+    if reason == "The installed game files do not match the saved platform. Open Compatibility and choose an installed version." {
+        return Some(t!("The saved compatibility choice is unavailable for this installation."));
+    }
+    if let Some((_, copy)) = compatibility_recovery(reason, false) { return Some(copy); }
+    if snap.resolution.selected_tool_valid || !snap.has_windows_build { return None; }
+    let name = snap.config.compat_tool.as_deref()?;
+    let named_failure = compatibility_missing_tool_name(reason).is_some_and(|reported| reported == name);
+    if !named_failure || tool_name_matches(name, client::NATIVE) || tool_name_matches(name, client::DEFAULT_PROTON) {
+        return None;
+    }
+    match named_compat_tool_eligibility(&snap.tools, name, needs_arm64).err()? {
+        CompatToolEligibilityError::IncompatibleArchitecture => Some(t!("Not verified for ARM64")),
+        CompatToolEligibilityError::Ambiguous => Some(t!("Ambiguous compatibility tool registration")),
+        CompatToolEligibilityError::NotInstalled =>
+            Some(t!("The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.")),
+        CompatToolEligibilityError::InvalidName =>
+            Some(t!("Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh.")),
+    }
+}
+
 /// Show remediation even when the picker is collapsed or hosted by Steam Properties.
 #[cfg(any(target_os = "linux", test))]
 fn tool_remedy(snap: &GameRuntimeSnapshot) -> Option<String> {
+    if let Some(reason) = compatibility_selection_note(snap, HOST_NEEDS_ARM64) {
+        return Some(reason.to_owned());
+    }
     let unavailable_default = snap.config.compat_tool.as_deref()
         .is_some_and(|tool| tool_name_matches(tool, client::DEFAULT_PROTON))
         && (!snap.has_windows_build || available_default_display(snap.default_tool_display.as_deref(), &snap.tools).is_none());
@@ -974,6 +1008,27 @@ pub(super) fn show(
                 snapshot_unavailable_tool_rows(&snap, show_all));
         }
 
+        if let Some(reason) = tool_remedy(&snap) {
+            *y = paint::wrapped(ui.painter(), pos2(left + 4.0 * s, *y), &reason,
+                w::font(16.5 * s), f.t.text_dim, width - 8.0 * s, usize::MAX).bottom() + 8.0 * s;
+            if runtime_row(bp, ui, f, Id::unique(("bp-manage-compat-refresh", id)),
+                Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
+                icons::REFRESH, t!("Refresh compatibility tools"), "").activated && !busy
+            {
+                bp.compat_cache = None;
+                bp.manage.runtime.invalidate();
+                ui.ctx().request_repaint();
+            }
+            *y += row_step;
+            if runtime_row(bp, ui, f, Id::unique(("bp-manage-compat", id)),
+                Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
+                icons::MONITOR, t!("Display & advanced compatibility"), "").activated && !busy
+            {
+                bp.open(Page::Compatibility(id), f.now);
+            }
+            *y += row_step;
+        }
+
         let show_all_rect = Rect::from_min_size(pos2(left, *y), vec2(width, row_h));
         if crate::bigpicture::steam_ui::modals::zoo::zoo_toggle_row(
             ui,
@@ -1061,7 +1116,7 @@ pub(super) fn show(
             Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
             icons::REFRESH, t!("Reset to Automatic"), "").activated && !busy
         {
-            match runtime_config::set_compat_tool(id, None) {
+            match runtime_config::set_compat_tool_if_current(id, snap.config.compat_tool.as_deref(), None) {
                 Ok(_) => {
                     bp.compat_cache = None;
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1605,6 +1660,50 @@ mod tests {
             (fixture(None, None, vec![], false, true, false), Some(a.name.as_str())),
         ] {
             assert!(inherited_global_tool_block(&snap, observed, true).is_none());
+        }
+    }
+
+    #[test]
+    fn w52_compat_missing_detail_uses_current_registry_and_preserves_pin() {
+        let name = "Fixture-tool";
+        let reason = format!("The selected Proton version '{name}' is unavailable. Reconnect its library drive or select another version in Compatibility.");
+        let mut snap = snapshot_with(config_with_tool(Some(name)), vec![], None,
+            EffectiveRuntime::Unavailable { reason: reason.clone() }, BinaryKind::Unknown);
+        snap.has_native_build = false;
+        snap.resolution.selected_tool_valid = false;
+        assert_eq!(compatibility_selection_note(&snap, true),
+            Some(t!("The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.")));
+        let mut tool = sample_tools().remove(0);
+        tool.name = name.into();
+        tool.arm64 = false;
+        snap.tools = vec![tool.clone()];
+        assert_eq!(compatibility_selection_note(&snap, true), Some(t!("Not verified for ARM64")));
+        let choices = tool_choices_for_arch(false, true, None, &snap.tools, true);
+        assert!(!choices.iter().any(|choice| choice.value.as_deref() == Some(name)));
+        tool.arm64 = true;
+        snap.tools = vec![tool.clone(), tool.clone()];
+        assert_eq!(compatibility_selection_note(&snap, true), Some(t!("Ambiguous compatibility tool registration")));
+        snap.tools = vec![tool];
+        assert_eq!(compatibility_selection_note(&snap, true), None);
+        snap.resolution.effective = EffectiveRuntime::Unavailable { reason: "The game folder or library manifest is unavailable.".into() };
+        assert_eq!(compatibility_selection_note(&snap, true),
+            Some(t!("Reconnect the original drive or mount the microSD card, then rescan its library in Storage before retrying.")));
+        assert_eq!(snap.config.compat_tool.as_deref(), Some(name));
+        snap.config.compat_tool = None;
+        snap.resolution.selected_tool_valid = true;
+        snap.resolution.effective = EffectiveRuntime::Unavailable { reason: "No compatible Proton installation was found. Check the library drive and installed tools.".into() };
+        assert_eq!(compatibility_selection_note(&snap, true),
+            Some(t!("No compatible Proton installation was found. Check the library drive and installed tools.")));
+        assert_eq!(snap.config.compat_tool, None);
+        for (reason, copy) in [
+            ("no launch option for this system", t!("No launch option for this OS")),
+            ("The selected removable library is unavailable. Reconnect the same SD card or drive, then return to the game and retry.",
+                t!("The selected removable library is unavailable. Reconnect the same SD card or drive, then return to the game and retry.")),
+        ] {
+            snap.config.compat_tool = Some(name.into());
+            snap.resolution.effective = EffectiveRuntime::Unavailable { reason: reason.into() };
+            assert_eq!(compatibility_selection_note(&snap, true), Some(copy));
+            assert_eq!(snap.config.compat_tool.as_deref(), Some(name));
         }
     }
 

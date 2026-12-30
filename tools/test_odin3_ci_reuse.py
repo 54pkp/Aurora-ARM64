@@ -72,6 +72,83 @@ exit "$failures"
         ], output)
 
 
+    def test_native_synthetic_coverage_uses_the_same_checked_selectors(self):
+        def load(name):
+            spec = importlib.util.spec_from_file_location(name, ROOT / "tools" / name)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+        dispatch = load("odin3-test-target.py")
+        audit = load("odin3-core-results.py")
+        child = "ipc::right_transport::tests::linux_native_right_isolated_guest"
+        flat = re.sub(re.escape(chr(92) + "\n") + r"[ \t]*", " ", WORKFLOW.read_text("utf-8"))
+        core = re.search(r"(?m)^ +core_filters=\(([^)]+)\)$", flat)
+        sdk = re.search(r"(?m)^ +checked steamclient-default -p steamclient --lib -- (.+)$", flat)
+        self.assertIsNotNone(core)
+        self.assertIsNotNone(sdk)
+        self.assertIn('checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"', flat)
+        selectors = {"client": core[1].split(), "steamclient-default": sdk[1].split()}
+        expected = {
+            "client": (
+                "ipc::right_transport::tests::linux_native_right_unix_current_process_samples_and_timeout",
+                "ipc::right_transport::tests::linux_native_right_unix_layout_change_retires_reader",
+                "ipc::right_transport::tests::linux_native_right_unix_revoke_wakes_idle_reader",
+                "ipc::right_transport::tests::linux_native_right_unix_sdk_worker_retires_after_revoke",
+                "voice::local_monitor::tests::w52_local_mic_handoff_revokes_actor_and_needs_fresh_gesture_after_occupancy",
+                "voice::tests::w52_local_monitor_deferred_ring_expires_and_never_replays_retired_invite",
+                "voice::tests::w52_monitor_handoff_ring_engine_require_release_and_use_current_output_without_retargeting",
+                "pads::odin_gyro::analog_consumer::native_sample_rejects_revoked_settings_before_ttl",
+                "pads::odin_gyro::analog_consumer::tests::native_sample_to_real_wire_and_getter_contract_without_transport_io",
+                "pads::odin_gyro::analog_consumer::tests::native_physical_or_remapped_pair_wins_through_release",
+            ),
+            "steamclient-default": (
+                "input::native_right::mailbox::tests::latest_once_no_replay_or_post_stop",
+                "input::native_right::mailbox::tests::delayed_reply_cannot_revive_seat",
+                "input::native_right::mailbox::tests::sdk_does_not_wait_for_worker_io_and_eof_retires_sample",
+                "input::native_right::wire::tests::synthetic_reader_end_to_end_release_focus_disconnect_and_replacement",
+                "input::native_right::wire::tests::read_round_trip_identity_neutral_manual_and_loss",
+            ),
+        }
+
+        def fixture(names):
+            rows = [f"running {len(names)} tests", *(f"test {n} ... ok" for n in names),
+                    f"test result: ok. {len(names)} passed; 0 failed; 0 ignored; "
+                    "0 measured; 0 filtered out; finished in 0.00s"]
+            return io.BytesIO(("\n".join(rows) + "\n").encode())
+
+        for suite, names in expected.items():
+            pkg = "client" if suite == "client" else "steamclient"
+            filters = selectors[suite]
+            _, argv = dispatch.select(ROOT, {pkg: "synthetic-exe"}, suite, ["-p", pkg, "--lib", "--", *filters])
+            self.assertEqual(argv[:1 + len(filters)], ["synthetic-exe", *filters])
+            for name in names:
+                with self.subTest(suite=suite, name=name):
+                    self.assertEqual(filters.count(name), 1)
+                    self.assertEqual(audit.REQUIRED[suite].count(name), 1)
+            required = audit.REQUIRED[suite]
+            self.assertEqual(audit.check(suite, fixture(required)), 0)
+            with patch("sys.stderr", new_callable=io.StringIO):
+                self.assertEqual(audit.check(suite, fixture([])), 1)
+                # A passing row with the same prefix is not the missing exact proof.
+                missing = names[0]
+                self.assertEqual(audit.check(suite, fixture([
+                    missing + "_other" if n == missing else n for n in required])), 1)
+            if suite == "client":
+                self.assertFalse(any(f in child for f in filters))
+                self.assertNotIn(child, required)
+                self.assertEqual(argv[1 + len(filters):3 + len(filters)], ["--skip", child])
+                args = ["-p", pkg, "--lib", "--"]
+                _, broad = dispatch.select(ROOT, {pkg: "synthetic-exe"}, suite, [*args, "ipc::right_transport::tests::"])
+                self.assertEqual(broad[2:4], ["--skip", child])
+                with self.assertRaises(ValueError):
+                    dispatch.select(ROOT, {pkg: "synthetic-exe"}, suite, [*args, child])
+                with patch("sys.stderr", new_callable=io.StringIO):
+                    self.assertEqual(audit.check(suite, fixture([*required, child])), 1)
+            else:
+                self.assertNotIn("--skip", argv)
+
+
 import copy
 import hashlib
 import importlib.util

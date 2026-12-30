@@ -1823,11 +1823,11 @@ pub(super) fn steam_views_scale(bp: &mut BigPicture, ui: &Ui, f: &Frame) -> f32 
 
 // OwnedApp can also come from saved snapshots, not just the validated PICS decoder.
 // enums.proto: Steam Deck is 0..=3; SteamOS is 0..=2. Unrecognized is untested.
-fn library_deck_rating(category: u8) -> Option<u8> {
+pub(super) fn library_deck_rating(category: u8) -> Option<u8> {
     matches!(category, 0..=3).then_some(category)
 }
 
-fn library_steamos_rating(category: u8) -> Option<u8> {
+pub(super) fn library_steamos_rating(category: u8) -> Option<u8> {
     matches!(category, 0..=2).then_some(category)
 }
 
@@ -1891,7 +1891,7 @@ fn matches_steam_library_filter(
     let entry = library_search::LibraryFacetEntry {
         deck_compat: app.and_then(|o| library_deck_rating(o.deck)),
         steamos_compat: app.and_then(|o| library_steamos_rating(o.steamos_compat)),
-        controller_full: app.is_some_and(|o| o.categories.contains(&28)),
+        controller_full: app.is_some_and(|o| o.categories.contains(&client::collections::local::FULL_CONTROLLER_CATEGORY)),
         installed_local,
         installed_remote,
         genres_and_tags: &tags,
@@ -2383,6 +2383,150 @@ fn soundtrack_caption(label: &str) -> String {
         && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).take(180).collect()
 }
 
+// The catalogue/grant is checked again by the actor, but the visible
+// detail must not admit a gesture against a stale owner or install either.
+fn soundtrack_album_manifest(key:SoundtrackDetailKey,album:&local::soundtrack::SoundtrackAlbum)->Option<Id>{
+    if album.is_empty(){return None;}
+    let mut seen=std::collections::HashSet::new();
+    let mut rows=Vec::with_capacity(album.tracks.len());
+    for row in &album.tracks{
+        let rel=row.path.strip_prefix(&album.root_dir).ok()?;
+        if rel.as_os_str().is_empty()||!rel.components().all(|c|matches!(c,std::path::Component::Normal(_)))
+            ||row.size_bytes==0||local::soundtrack::AudioFormat::from_path(rel)!=Some(row.format)
+            ||!seen.insert(rel){return None;}
+        rows.push((rel,row.size_bytes,row.format.extension(),row.disc_number,row.track_number));
+    }
+    Some(Id::new((key,&album.root_dir,rows)))
+}
+fn soundtrack_dispatch_source(bp:&BigPicture,app:&SteamApp,key:SoundtrackDetailKey,
+    rows:&[&model::InstalledGame],album:&local::soundtrack::SoundtrackAlbum)->Option<(u64,Id)>{
+    if soundtrack_detail_key(bp,app,key.app,rows)!=Some(key)
+        ||super::signed_recording_owner(app)!=Some(key.owner)
+        ||!app.state.has_current_catalog_license(key.app){return None;}
+    let root=&album.root_dir;
+    let leaf=root.file_name()?;
+    if !root.is_absolute()||!local::soundtrack::is_valid_music_dir_path(root){
+        return None;
+    }
+    let exact=rows.iter().any(|row|{
+        let apps=row.library.join("steamapps");
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        if app.local.incomplete_scans.contains(&row.library){return false;}
+        row.app_id==key.app&&row.state==model::InstallState::Installed
+            &&row.library.is_absolute()&&app.local.libraries.contains(&row.library)
+            &&*root==apps.join("music").join(leaf)
+            &&(row.install_dir==*root||row.install_dir==apps.join("common").join(leaf))
+    });
+    if !exact{return None;}
+    Some((app.state.current_catalog_license.as_ref()?.turn,soundtrack_album_manifest(key,album)?))
+}
+fn soundtrack_album_still_visible(ctx:&egui::Context,key:SoundtrackDetailKey,
+    album:&std::sync::Arc<local::soundtrack::SoundtrackAlbum>)->bool{
+    let slot=Id::new(("bp-detail-soundtrack-read",ctx.viewport_id()));
+    ctx.data(|d|d.get_temp::<SoundtrackDetailJob>(slot)).and_then(|job|job.read_for(key))
+        .is_some_and(|read|matches!(read,SoundtrackDetailRead::Ready(current) if std::sync::Arc::ptr_eq(&current,album)))
+}
+
+#[derive(Clone,Copy,Debug,Default)]
+struct SoundtrackContact {
+    time:f64,
+    press:Option<egui::Pos2>,
+    release:Option<egui::Pos2>,
+    contact:bool,
+    invalid:bool,
+}
+fn soundtrack_contact(ui:&Ui)->SoundtrackContact{
+    ui.input(|i|{
+        let mut press=None;
+        let mut release=None;
+        let mut invalid=!i.raw.focused||i.viewport().focused==Some(false)||i.viewport().minimized==Some(true);
+        let mut touch=false;
+        let mut starts=0;
+        for event in &i.events{
+            match event {
+                egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,..}=>{
+                    if *pressed&&release.is_some(){invalid=true;}
+                    let target=if *pressed{&mut press}else{&mut release};
+                    if target.replace(*pos).is_some(){invalid=true;}
+                },
+                egui::Event::Touch{phase,..}=>{
+                    touch=true;
+                    if *phase==egui::TouchPhase::Cancel{invalid=true;}
+                    if *phase==egui::TouchPhase::Start{starts+=1;}
+                },
+                egui::Event::WindowFocused(false)=>invalid=true,
+                egui::Event::Key{key,pressed:true,repeat:true,..}
+                    if matches!(key,egui::Key::Enter|egui::Key::Space)=>invalid=true,
+                _=>{}
+            }
+        }
+        if starts>1{invalid=true;}
+        if i.pointer.primary_pressed()&&press.is_none(){press=i.pointer.press_origin();}
+        if i.pointer.primary_released()&&release.is_none(){release=i.pointer.interact_pos();}
+        SoundtrackContact{time:i.time,press,release,contact:touch||i.pointer.any_down()||press.is_some()||release.is_some(),
+            invalid:invalid||!i.time.is_finite()}
+    })
+}
+
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct SoundtrackTouch {target:Id,rect:Rect,started_at:f64}
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct SoundtrackLease {
+    projection:Id,
+    frame:u64,
+    painted_at:f64,
+    ready:bool,
+    drain:bool,
+    armed:Option<SoundtrackTouch>,
+    spent:bool,
+}
+impl SoundtrackLease {
+    fn observe(old:Option<Self>,projection:Id,frame:u64,input:SoundtrackContact)->Self{
+        let Some(mut old)=old.filter(|old|old.projection==projection
+            &&frame.checked_sub(old.frame).is_some_and(|gap|gap<=1)&&!input.invalid
+            &&(0.0..=1.0).contains(&(input.time-old.painted_at)))
+        else{return Self{projection,frame,painted_at:input.time,ready:false,drain:input.contact||input.invalid,armed:None,spent:false};};
+        if old.frame==frame{return old;}
+        old.frame=frame;
+        old.painted_at=input.time;
+        old.spent=false;
+        if old.drain{
+            old.ready=false;
+            old.drain=input.contact;
+            old.armed=None;
+        }else{old.ready=true;}
+        old
+    }
+    // The native focus hit alone is not sufficient: a pointer release
+    // belongs to the real, fully visible row that admitted its down edge.
+    fn accept(&mut self,input:SoundtrackContact,target:Id,row:Rect,complete:bool,
+        response_press:bool,response_click:bool,controller:bool,activated:bool,moved:bool)->bool{
+        if !self.ready||self.drain||self.spent||input.invalid||!complete||moved{return false;}
+        if input.press.is_some_and(|pos|row.contains(pos))&&response_press{
+            self.armed=Some(SoundtrackTouch{target,rect:row,started_at:input.time});
+        }
+        let accepted=activated&&if input.contact{
+            input.release.is_some_and(|pos|row.contains(pos))&&response_click
+                &&self.armed.is_some_and(|old|old.target==target&&old.rect==row
+                    &&(0.0..=1.5).contains(&(input.time-old.started_at)))
+        }else{controller};
+        if accepted{self.spent=true;self.armed=None;}
+        accepted
+    }
+    fn finish(&mut self,input:SoundtrackContact){
+        if input.release.is_some()||!input.contact||input.invalid{self.armed=None;}
+    }
+}
+fn soundtrack_row_witness(hit:&super::focus::Hit,id:Id,input:SoundtrackContact)->(bool,bool){
+    let response=hit.response.as_ref().filter(|r|r.id==id&&r.enabled());
+    let down=response.is_some_and(|r|input.press.is_some_and(|p|r.interact_rect.contains(p))
+        &&(r.is_pointer_button_down_on()||r.clicked()));
+    let up=response.is_some_and(|r|input.release.is_some_and(|p|r.interact_rect.contains(p))&&r.clicked());
+    (down,up)
+}
+fn soundtrack_rect_bits(r:Rect)->[u32;4]{
+    [r.left().to_bits(),r.top().to_bits(),r.right().to_bits(),r.bottom().to_bits()]
+}
 fn soundtrack_time(ms:u64)->String{
     let seconds=ms/1000;
     format!("{}:{:02}",seconds/60,seconds%60)
@@ -2393,6 +2537,15 @@ fn draw_soundtrack_tracks(
 ) -> f32 {
     use super::steam_ui::primitives::{sp_row_action, sp_row_info};
 
+    // Retire the old witness even if this visit now has no source, is
+    // loading, failed or empty. A discarded paint must not rewrite input state.
+    let real=ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard();
+    let lease_key=Id::new(("bp-soundtrack-detail-input",ui.ctx().viewport_id()));
+    let prior=if real{ui.ctx().data_mut(|d|{
+        let old=d.get_temp::<SoundtrackLease>(lease_key);
+        d.remove::<SoundtrackLease>(lease_key);
+        old
+    })}else{None};
     let rows = soundtrack_detail_rows(f.app, id);
     let Some(key) = soundtrack_detail_key(bp, f.app, id, &rows) else { return 0.0; };
     if rows.is_empty() {
@@ -2448,12 +2601,23 @@ fn draw_soundtrack_tracks(
     if !player_available {
         info(&mut y, t!("Soundtracks"), t!("Unavailable"));
     }
-    let interactive = can_dispatch && player_available && bp.page() == Page::Game(id)
+    let source=soundtrack_dispatch_source(bp,f.app,key,&rows,&album);
+    let interactive = source.is_some() && can_dispatch && player_available && bp.active && bp.page() == Page::Game(id)
+        && bp.menu.is_none() && bp.quick_access.is_none() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
         && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
         && !f.lb && !f.rb && !f.start
         && bp.game_gear_menu.is_none() && !bp.cloud_conflict.is_open()
         && !f.app.overlay.is_visible() && super::handoff::focused(ui.ctx())
-        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+        && real;
+    let input=soundtrack_contact(ui);
+    // The heading's current title and measured position text are deliberately
+    // not in this projection: their fixed rows never move a pressed target.
+    // A changed catalogue, actual ordered list, visit, clip or row geometry does.
+    let mut lease=if interactive{
+        source.map(|source|SoundtrackLease::observe(prior,Id::new((key,source,
+            soundtrack_rect_bits(clip),soundtrack_rect_bits(rect_at(y)),row_h.to_bits())),
+            ui.ctx().cumulative_frame_nr(),input))
+    }else{None};
     // Stable QAM transport witness and fresh exact clock are independent.
     // An asynchronous sample from another app, track or install cannot mark
     // a same-name row or authorize a seek. Reserve every control row while
@@ -2471,11 +2635,15 @@ fn draw_soundtrack_tracks(
         let row=rect_at(y);
         y+=row_h;
         if interactive{
-            let hit=sp_row_action(ui,&mut bp.focus,Id::new(("bp-soundtrack-play-album",key)),row,
+            let target_id=Id::new(("bp-soundtrack-play-album",key));
+            let controller=bp.focus.controller_press_on(target_id);
+            let hit=sp_row_action(ui,&mut bp.focus,target_id,row,
                 if clip.contains_rect(row){clip}else{Rect::NOTHING},t!("Play Album"),None,None,false,s);
-            play_album=hit.activated&&soundtrack_detail_can_activate(clip,row,bp.focus.moved||bp.focus.last_dir.is_some());
+            let (down,up)=soundtrack_row_witness(&hit,target_id,input);
+            play_album=lease.as_mut().is_some_and(|lease|lease.accept(input,target_id,row,clip.contains_rect(row),
+                down,up,controller&&hit.focused,hit.activated,bp.focus.moved||bp.focus.last_dir.is_some()));
         }else if row.intersects(clip){
-            sp_row_info(ui.painter(),row,t!("Play Album"),"",s);
+            sp_row_info(ui.painter(),row,t!("Play Album"),if source.is_none(){t!("Unavailable")}else{""},s);
         }
         for (forward,tag,label) in [(false,"back",format!("{} −10 s",t!("Seek"))),
             (true,"forward",format!("{} +10 s",t!("Seek")))]{
@@ -2485,9 +2653,12 @@ fn draw_soundtrack_tracks(
                 && let Some(target)=clock.seek_target(forward) {
                 let target_id=Id::new(("bp-soundtrack-seek",key,tag,clock.generation,clock.duration_ms));
                 let value=soundtrack_time(target);
+                let controller=bp.focus.controller_press_on(target_id);
                 let hit=sp_row_action(ui,&mut bp.focus,target_id,row,
                     if clip.contains_rect(row){clip}else{Rect::NOTHING},&label,None,Some(&value),false,s);
-                if hit.activated&&soundtrack_detail_can_activate(clip,row,bp.focus.moved||bp.focus.last_dir.is_some()){
+                let (down,up)=soundtrack_row_witness(&hit,target_id,input);
+                if lease.as_mut().is_some_and(|lease|lease.accept(input,target_id,row,clip.contains_rect(row),
+                    down,up,controller&&hit.focused,hit.activated,bp.focus.moved||bp.focus.last_dir.is_some())){
                     seek=Some((clock.generation,clock.duration_ms,forward));
                 }
             }else if row.intersects(clip){
@@ -2510,11 +2681,16 @@ fn draw_soundtrack_tracks(
         }
         if interactive {
             let hit_clip = if clip.contains_rect(row) { clip } else { Rect::NOTHING };
-            let hit = sp_row_action(ui, &mut bp.focus, soundtrack_track_focus(key, relative),
+            let target_id=soundtrack_track_focus(key,relative);
+            let controller=bp.focus.controller_press_on(target_id);
+            let hit = sp_row_action(ui, &mut bp.focus, target_id,
                 row, hit_clip, &label, None, Some(&format), false, s);
+            let (down,up)=soundtrack_row_witness(&hit,target_id,input);
+            let navigation=bp.focus.moved||bp.focus.last_dir.is_some();
+            let accepted=lease.as_mut().is_some_and(|lease|lease.accept(input,target_id,row,
+                soundtrack_detail_can_activate(clip,row,false),down,up,controller&&hit.focused,hit.activated,navigation));
             if hit.activated {
-                let navigation = bp.focus.moved || bp.focus.last_dir.is_some();
-                if soundtrack_detail_can_activate(clip, row, navigation) {
+                if accepted {
                     selected = Some(&track.path);
                 } else if hit.focused && !clip.contains_rect(row) {
                     bp.focus.moved = true;
@@ -2524,11 +2700,18 @@ fn draw_soundtrack_tracks(
             sp_row_info(ui.painter(), row, &label, &format, s);
         }
     }
-    if selected.is_some()||play_album||seek.is_some(){
+    if let Some(mut lease)=lease{
+        lease.finish(input);
+        if real{ui.ctx().data_mut(|d|d.insert_temp(lease_key,lease));}
+    }
+    if interactive&&(selected.is_some()||play_album||seek.is_some()){
         // Recheck live binding and exact playback generation before dispatch.
         // A successful queued request is not a playback/position receipt.
         let live_rows=soundtrack_detail_rows(f.app,id);
-        if soundtrack_detail_key(bp,f.app,id,&live_rows)==Some(key){
+        if source.is_some()&&soundtrack_dispatch_source(bp,f.app,key,&live_rows,&album)==source
+            &&bp.active&&bp.menu.is_none()&&bp.quick_access.is_none()&&!bp.pin_modal_open()
+            &&!bp.is_lock_screen_active()&&!f.app.overlay.is_visible()&&super::handoff::focused(ui.ctx())
+            &&soundtrack_album_still_visible(ui.ctx(),key,&album){
             let accepted=if let Some((generation,duration,forward))=seek{
                 super::soundtrack::track_clock(f.app).filter(|live|live.generation==generation
                     &&live.duration_ms==duration&&album.tracks.iter().any(|track|live.matches_track(&album.root_dir,&track.path)))
@@ -2577,6 +2760,124 @@ fn w52_soundtrack_time_and_duplicate_title_rows_are_not_interchangeable() {
     assert_ne!(soundtrack_track_focus(key,std::path::Path::new("Disc1/Same.flac")),
         soundtrack_track_focus(key,std::path::Path::new("Disc2/Same.flac")));
 }
+#[test]
+fn w52_soundtrack_album_ordered_manifest_and_source_identity_are_distinct(){
+    let key=SoundtrackDetailKey{owner:3,login:5,app:8,visit:13,sources:Id::new("fixture")};
+    let root=std::path::PathBuf::from("synthetic");
+    let track=|relative:&str|local::soundtrack::SoundtrackTrack{
+        path:root.join(relative),relative_path:relative.into(),title:"Same".into(),
+        format:local::soundtrack::AudioFormat::Flac,disc_number:None,track_number:None,size_bytes:1,
+    };
+    let a=local::soundtrack::SoundtrackAlbum{root_dir:root.clone(),tracks:vec![track("Disc1/Same.flac"),track("Disc2/Same.flac")]};
+    let signature=soundtrack_album_manifest(key,&a).unwrap();
+    let mut reordered=a.clone();reordered.tracks.swap(0,1);
+    assert_ne!(soundtrack_album_manifest(key,&reordered),Some(signature));
+    let mut modified=a.clone();modified.tracks[0].size_bytes=2;
+    assert_ne!(soundtrack_album_manifest(key,&modified),Some(signature));
+    let mut duplicate=a.clone();duplicate.tracks.push(a.tracks[0].clone());
+    assert!(soundtrack_album_manifest(key,&duplicate).is_none());
+    assert!(soundtrack_album_manifest(key,&local::soundtrack::SoundtrackAlbum{root_dir:root,tracks:vec![]}).is_none());
+    assert_ne!(soundtrack_album_manifest(SoundtrackDetailKey{visit:14,..key},&a),Some(signature));
+    assert_ne!(soundtrack_album_manifest(SoundtrackDetailKey{owner:4,..key},&a),Some(signature));
+}
+
+#[test]
+fn w52_soundtrack_album_intent_requires_fresh_visible_down_and_release(){
+    let projection=Id::new("album scope ordered list");
+    let changed=Id::new("different catalogue or layout");
+    let album=Id::new("album action");
+    let single=Id::new("single action");
+    let rect=Rect::from_min_size(pos2(20.0,40.0),vec2(300.0,56.0));
+    let point=rect.center();
+    let neutral=SoundtrackContact::default();
+    let press=SoundtrackContact{press:Some(point),contact:true,..neutral};
+    let release=SoundtrackContact{release:Some(point),contact:true,..neutral};
+    let mut gate=SoundtrackLease::observe(None,projection,1,neutral);
+    assert!(!gate.accept(neutral,album,rect,true,false,false,true,true,false));
+    gate=SoundtrackLease::observe(Some(gate),projection,2,press);
+    assert!(!gate.accept(press,album,rect,true,true,false,false,false,false));
+    gate.finish(press);
+    gate=SoundtrackLease::observe(Some(gate),projection,3,release);
+    assert!(!gate.accept(release,single,rect,true,false,true,false,true,false),"album down cannot become a track row");
+    assert!(gate.accept(release,album,rect,true,false,true,false,true,false));
+    assert!(!gate.accept(release,album,rect,true,false,true,false,true,false),"same-frame duplicate");
+    gate.finish(release);
+    gate=SoundtrackLease::observe(Some(gate),projection,4,press);
+    gate.accept(press,album,rect,true,true,false,false,false,false);
+    gate.finish(press);
+    gate=SoundtrackLease::observe(Some(gate),changed,5,release);
+    assert!(!gate.accept(release,album,rect,true,false,true,false,true,false),"catalogue/geometry reflow retires down");
+    gate.finish(release);
+    gate=SoundtrackLease::observe(Some(gate),changed,6,neutral);
+    assert!(!gate.accept(neutral,album,rect,true,false,false,true,true,false),"neutral drain");
+    gate=SoundtrackLease::observe(Some(gate),changed,7,neutral);
+    assert!(!gate.accept(neutral,album,rect,false,false,false,true,true,false),"clipped row");
+    assert!(!gate.accept(neutral,album,rect,true,false,false,true,true,true),"direction plus A");
+    assert!(gate.accept(neutral,album,rect,true,false,false,true,true,false),"fresh native confirm");
+    assert!(!gate.accept(neutral,single,rect,true,false,false,true,true,false));
+    let mut after_page=SoundtrackLease::observe(Some(gate),changed,9,release);
+    assert!(!after_page.accept(release,album,rect,true,false,true,false,true,false),"missing view paint expires lease");
+    let mut expiry=SoundtrackLease::observe(None,projection,10,neutral);
+    expiry=SoundtrackLease::observe(Some(expiry),projection,11,SoundtrackContact{time:0.1,..press});
+    expiry.accept(SoundtrackContact{time:0.1,..press},album,rect,true,true,false,false,false,false);
+    expiry=SoundtrackLease::observe(Some(expiry),projection,12,SoundtrackContact{time:0.8,contact:true,..neutral});
+    expiry=SoundtrackLease::observe(Some(expiry),projection,13,SoundtrackContact{time:1.5,contact:true,..neutral});
+    expiry=SoundtrackLease::observe(Some(expiry),projection,14,SoundtrackContact{time:1.7,..release});
+    assert!(!expiry.accept(SoundtrackContact{time:1.7,..release},album,rect,true,false,true,false,true,false),
+        "overlong contact cannot carry playback authority");
+}
+
+#[test]
+fn w52_soundtrack_album_real_row_touch_release_rejects_changed_projection(){
+    use egui::{Event,Modifiers,PointerButton};
+    use super::steam_ui::primitives::sp_row_action;
+    let ctx=egui::Context::default();
+    ui::install_fonts(&ctx);
+    let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,480.0));
+    let album=Id::new("synthetic album");
+    let track=Id::new("synthetic single track");
+    let first=Rect::from_min_size(pos2(30.0,40.0),vec2(320.0,64.0));
+    let second=first.translate(vec2(0.0,70.0));
+    let point=first.center();
+    let projected=Id::new("same ordered list");
+    let replacement=Id::new("changed source");
+    let mut focus=super::focus::Focus::default();
+    focus.current=Some(album);
+    let mut prior=None;
+    let mut time=1.0;
+    let mut frame=|projection:Id,events:Vec<Event>,expected:Option<Id>|{
+        time+=0.05;
+        let mut found=None;
+        let out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),focused:true,events,..Default::default()},|ui|{
+            focus.begin(ui,None,false);
+            let input=soundtrack_contact(ui);
+            let mut gate=SoundtrackLease::observe(prior,projection,ui.ctx().cumulative_frame_nr(),input);
+            for (id,row,title) in [(album,first,"Album"),(track,second,"Track")]{
+                let controller=focus.controller_press_on(id);
+                let hit=sp_row_action(ui,&mut focus,id,row,screen,title,None,None,false,1.0);
+                let (down,up)=soundtrack_row_witness(&hit,id,input);
+                if gate.accept(input,id,row,screen.contains_rect(row),down,up,controller&&hit.focused,
+                    hit.activated,focus.moved||focus.last_dir.is_some()){
+                    assert!(found.replace(id).is_none());
+                }
+            }
+            gate.finish(input);prior=Some(gate);
+        });
+        out.drop_without_applying_deltas();
+        assert_eq!(found,expected);
+    };
+    let click=|pressed:bool|Event::PointerButton{pos:point,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+    frame(projected,vec![],None);
+    frame(projected,vec![Event::PointerMoved(point),click(true)],None);
+    // The title readback is not part of the stable row projection.
+    frame(projected,vec![click(false)],Some(album));
+    frame(projected,vec![click(true)],None);
+    frame(replacement,vec![click(false)],None);
+    frame(replacement,vec![],None);
+    frame(replacement,vec![click(true)],None);
+    frame(replacement,vec![click(false)],Some(album));
+}
+
 #[test]
 fn soundtrack_detail_clipped_or_navigation_edge_cannot_send_play() {
     let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 200.0));
@@ -3643,6 +3944,7 @@ fn home_store_recommendations(
         return HomeStoreRecommendations::default();
     }
     with_store(f.app, f.actions, |store, cx| {
+        store.prepare_recommendation_view(cx);
         let platform_mask = store.bp_platform_mask();
         let limit = if tab == HomeTab::Recommended {
             // Owned Play Next is independent; allow for its overlapping
@@ -3661,7 +3963,7 @@ fn home_store_recommendations(
                 }
             }
             // Reuse Store's content policy, not a second PIN or classification.
-            match store.shown(id) {
+            match store.recommendation_shown(id) {
                 Some(visible) => visible,
                 None => { unconfirmed = true; false }
             }
@@ -4094,13 +4396,14 @@ fn apply_home_action(
             if hidden.contains(&id) { return; }
             let current = with_store(f.app, f.actions, |store, cx| {
                 use super::steam_ui::home::HomeStoreScope;
+                store.prepare_recommendation_view(cx);
                 let mask = store.bp_platform_mask();
                 // A mask value alone cannot prove that A -> B -> A, a new
                 // connection, or a changed market still owns this gesture.
                 if HomeStoreScope::capture(cx.state, mask, store.bp_platform_revision()).as_ref()
                     != Some(painted) { return false; }
                 let permitted = (mask == 0 || matches!(store.bp_platform_allows(cx, id), Some(Ok(true))))
-                    && store.shown(id) == Some(true);
+                    && store.recommendation_shown(id) == Some(true);
                 permitted && HomeStoreScope::capture(cx.state, mask, store.bp_platform_revision()).as_ref()
                     == Some(painted)
             }).unwrap_or(false);
@@ -7699,15 +8002,10 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
             f.app.local.installations.len()).hash(&mut h);
         for (account, dc) in &sources.dynamic { (account, &dc.id, &dc.name, &dc.games).hash(&mut h); }
         sources.collection_catalog.is_some().hash(&mut h);
-        if let Some(rows) = &sources.collection_catalog {
-            for row in rows {
-                (row.owner, &row.member, &row.title).hash(&mut h);
-                match row.route {
-                    super::collections::CollectionMemberRoute::Steam(id) => (0u8,id).hash(&mut h),
-                    super::collections::CollectionMemberRoute::Shortcut(id) => (1u8,id).hash(&mut h),
-                }
-            }
-        }
+        // A current rule can change membership without any title, AppID,
+        // length or catalogue revision change (async Deck/SteamOS/install
+        // evidence). Include the exact transient row facts and login.
+        sources.collection_catalog.hash(&mut h);
     }
     for row in &f.app.state.achievements { row.hash(&mut h); }
     client::family::state_fingerprint(&f.app.state).hash(&mut h);
@@ -8069,14 +8367,16 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         collection_rev: _ } = sources;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut typed_groups = HashMap::<CollectionKey, Vec<super::collections::CollectionCatalogRow>>::new();
+    let mut local_drill_pending = false;
     let mut collection_index = CollectionIndex::default();
     insert_authorized_static_collections(&mut collection_index, owner, steam_collections, &hidden);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !f.app.demo && owner != 0 {
         for (id, name, _, _) in bp.local_groups.local_collection_entries(owner, 0) {
             let key = CollectionKey::LocalGroup { owner, id };
-            if let Some(catalog) = collection_catalog.as_ref() {
-                let Some(current) = bp.local_groups.resolve_members(owner, &format!("{}aurora/{owner}/{id}", char::from(0u8)), catalog) else { continue; };
+            let current = collection_catalog.as_ref().and_then(|catalog|
+                bp.local_groups.resolve_members(owner, &format!("{}aurora/{owner}/{id}", char::from(0u8)), catalog));
+            if let Some(current) = current {
                 let rows = current.rows;
                 let steam = rows.iter().filter_map(|r| match r.route {
                     super::collections::CollectionMemberRoute::Steam(app) => Some(app),
@@ -8087,6 +8387,14 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
                     card.typed_missing = current.missing;
                 }
                 typed_groups.insert(key, rows);
+            } else if super::identity::viewer(&f.app.state) == Some(owner)
+                && f.app.state.launch_epoch != 0 && bp.steam_library_tab == LibraryTab::Collections
+                && bp.steam_library_collection.as_ref().is_some_and(|(active, _)| active == &key) {
+                // The stable Shelf identity still exists; current member
+                // evidence is not available yet. Keep only the exact drill
+                // header and a safe Back, never its cached members or count.
+                collection_index.insert(key, name, BTreeSet::new(), true);
+                local_drill_pending = true;
             } else if bp.steam_library_tab != LibraryTab::Collections {
                 // Other tab headers count groups, not unresolved members.
                 collection_index.insert(key, name, BTreeSet::new(), true);
@@ -8559,11 +8867,11 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         can_manage_local_collections,
         remote_play_notice: (active_tab == LibraryTab::RemotePlay)
             .then(super::remote_play::filter_notice_text),
-        offline_library_empty: !f.app.state.online() && f.app.state.apps.is_none()
+        offline_library_empty: !f.app.state.online() && (local_drill_pending || f.app.state.apps.is_none())
             && active_tab != LibraryTab::Installed && active_tab != LibraryTab::NonSteam,
-        loading_library: f.app.state.online() && f.app.state.apps.is_none()
+        loading_library: (local_drill_pending && f.app.state.online()) || (f.app.state.online() && f.app.state.apps.is_none()
             && active_tab != LibraryTab::Installed
-            && active_tab != LibraryTab::NonSteam,
+            && active_tab != LibraryTab::NonSteam),
     }
 }
 
@@ -9002,12 +9310,28 @@ mod dynamic_filter_editor {
             }
         }
         #[test]
-        fn w35_dynamic_missing_facet_support_rejects_the_whole_draft() {
+        fn w52_dynamic_compat_facets_save_without_dropping_unsupported_draft_conditions() {
             let mut d=FilterDraft::default();
             d.gap16_facets.categories=vec![1];d.controller_full_only=true;
+            d.deck_filter=DeckFilter::PlayableOrVerified;
+            d.steamos_filter=library_search::SteamOsFilter::CompatibleOrUntested;
             let actual=filter(d);
             assert_eq!(actual.extra.categories,vec![1]);assert!(actual.controller_full);
-            assert!(groups::dynamic_rule(&actual).is_err());
+            assert!(actual.deck_playable_or_verified);
+            assert_eq!(actual.steamos,library_search::SteamOsFilter::CompatibleOrUntested);
+            assert!(groups::dynamic_rule(&actual).is_ok());
+            let mut unsupported=actual.clone();
+            unsupported.ready_only=true;
+            assert!(groups::dynamic_rule(&unsupported).is_err());
+            unsupported.ready_only=false;
+            unsupported.genre_tag=Some("Action".into());
+            assert!(groups::dynamic_rule(&unsupported).is_err());
+            unsupported.genre_tag=None;
+            unsupported.extra.played=Some(true);
+            assert!(groups::dynamic_rule(&unsupported).is_err());
+            unsupported.extra.played=None;
+            unsupported.install_scope=library_search::LibraryInstallScope::InstalledRemote;
+            assert!(groups::dynamic_rule(&unsupported).is_err());
         }
         #[test]
         fn w35_dynamic_confirm_requires_a_later_neutral_foreground_edge() {
@@ -9044,8 +9368,11 @@ pub(crate) fn apply_library_action(
                 &&f.app.request_store_os_resume(offer){ui.ctx().request_repaint();}
             return;
         }
-        LibraryAction::ScopedFilter{scope,change}=>{
-            if library_filter_scope(bp,f)!=Some(scope){return;}
+        LibraryAction::ScopedFilter{scope,collection,change}=>{
+            if library_filter_scope(bp,f)!=Some(scope)
+                || bp.steam_library_collection.as_ref().map(|(key,_)|key)!=collection.as_ref() {
+                bp.focus.pause_frame(); ui.ctx().request_repaint(); return;
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             { match *change {
                 LibraryAction::SaveDynamic { draft } => { dynamic_filter_editor::open(bp,ui,f,scope,draft);return; }
@@ -9104,6 +9431,16 @@ pub(crate) fn apply_library_action(
             let Some(group) = bp.local_groups.resolve_members(owner, &format!("{}aurora/{owner}/{group}",char::from(0u8)), &catalog) else { return; };
             let Some(row) = resolve_collection_member(owner, &member, &catalog) else { return; };
             if !group.rows.iter().any(|current| current.member == row.member && current.route == row.route) { return; }
+            // The saved rule alone does not prove visibility under the
+            // current Deck/SteamOS/search/hidden filters. Re-read the current
+            // model and immutable typed plan before allowing any detail hop.
+            let current = cached_library_model(bp, ui, f, false);
+            let focus = Id::unique(("bp-lib-mixed-catalog-card", &collection, &row.member));
+            if current.filter_scope.is_none() || current.filter_scope != library_filter_scope(bp,f)
+                || current.drilled_collection.as_ref().map(|(key,_)|key)!=Some(&collection)
+                || !current.typed_members.contains_visible_member(focus, &row.member, owner, row.route, &current.games, &current.shortcuts) {
+                bp.focus.pause_frame(); ui.ctx().request_repaint(); return;
+            }
             match row.route {
                 CollectionMemberRoute::Steam(id) => {
                     bp.steam_detail_tab = super::steam_ui::detail::DetailTab::Activity;
@@ -9182,7 +9519,10 @@ pub(crate) fn apply_library_action(
         LibraryAction::ToggleFilterDrawer => {
             let Some(scope)=library_filter_scope(bp,f) else{return;};
             bp.toggle_library_filter_drawer(f.now);
-            if let Some(drawer)=bp.library_filter_drawer.as_mut(){drawer.bind_scope(scope);}
+            if let Some(drawer)=bp.library_filter_drawer.as_mut(){
+                drawer.bind_scope(scope);
+                drawer.bind_collection_scope(bp.steam_library_collection.as_ref().map(|(key,_)|key));
+            }
         }
         LibraryAction::OpenSort | LibraryAction::LibraryOptions => {
             if bp.page() == Page::Tab(Tab::Library) && bp.should_route_start_to_page(&bp.page()) && !bp.library_search_open {
@@ -9192,6 +9532,7 @@ pub(crate) fn apply_library_action(
                     LibraryFilterDrawerState::sort_menu(f.now)
                 } else { LibraryFilterDrawerState::options_menu(f.now) };
                 drawer.bind_scope(scope);
+                drawer.bind_collection_scope(bp.steam_library_collection.as_ref().map(|(key,_)|key));
                 bp.library_filter_drawer=Some(drawer);
                 bp.apply_focus_event(super::focus_arbitrator::FocusEvent::OpenModal);
             }
@@ -16913,11 +17254,13 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
     }
     y += 72.0 * s + 44.0 * s;
-    let shelf_scope = if online && !f.app.demo && !f.app.exiting {
-        with_store(f.app,f.actions,|st,cx|st.native_shelf_scope(cx)).flatten()
-    }else{None};
+    let allow_native_shelf = online && !f.app.demo && !f.app.exiting;
+    let (shelf_scope, front) = with_store(f.app, f.actions, |st, cx| {
+        if online { st.prepare_recommendation_view(cx); }
+        let scope = allow_native_shelf.then(|| st.native_shelf_scope(cx)).flatten();
+        (scope, st.front_for(cx))
+    }).unwrap_or_default();
     let mut shown_shelves=std::collections::HashSet::new();
-    let front = with_store(f.app, f.actions, |st, cx| st.front_for(cx)).flatten();
     match front {
         None if !online => {
             store_shelf::recover_home(bp,ui,f,shelf_scope.as_ref(),None,true);
@@ -16941,12 +17284,38 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         Some(Ok(front)) => {
             let (featured, sections) = &*front;
             let ids: Vec<AppId> = featured.iter().chain(sections.iter().flat_map(|s| s.items.iter())).map(|i| i.app_id).collect();
-            let shown: std::collections::HashMap<AppId, Option<bool>> = with_store(f.app, f.actions, |st, _| {
-                ids.iter().map(|id| (*id, if online { st.shown(*id) }
-                    else { st.big_picture_cached_visibility(*id) })).collect()
-            }).unwrap_or_default();
-            store_shelf::recover_home(bp,ui,f,shelf_scope.as_ref(),Some((featured,sections,&shown)),false);
+            let (shown, presentation_revision): (std::collections::HashMap<AppId, Option<bool>>, Option<u64>) =
+                with_store(f.app, f.actions, |st, _| {
+                    let shown = ids.iter().map(|id| (*id, if online { st.recommendation_shown(*id) }
+                        else { st.big_picture_cached_visibility(*id) })).collect();
+                    (shown, Some(st.bp_platform_revision()))
+                }).unwrap_or_default();
             let ok = |id: &AppId| shown.get(id).copied().flatten() == Some(true);
+            // A removed focus ID must not activate the new item occupying
+            // the old ordinal. Keep stable surviving AppIDs, otherwise return
+            // to the first current card or the persistent search opener.
+            let visible_focus = store_shelf::home_visible_cards(featured, sections, &shown);
+            let focus_key = Id::new(("bp-store-pref-visible-focus", bp.page_focus_epoch));
+            let (previous, old_revision) = ui.ctx().data_mut(|data| {
+                let prior = data.get_temp::<(Vec<Id>, Option<u64>)>(focus_key).unwrap_or_default();
+                data.insert_temp(focus_key, (visible_focus.clone(), presentation_revision));
+                prior
+            });
+            let changed = old_revision.is_some() && old_revision != presentation_revision;
+            ui.ctx().data_mut(|data| data.insert_temp(
+                Id::new(("bp-store-pref-activation-revision", bp.page_focus_epoch)),
+                if changed { None } else { presentation_revision },
+            ));
+            // Resolve the exact returning product before a generic ordinal
+            // fallback or its input fence can mask deliberate navigation.
+            store_shelf::recover_home(bp,ui,f,shelf_scope.as_ref(),Some((featured,sections,&shown)),false);
+            if changed && bp.focus.current.is_some_and(|id| previous.contains(&id)) {
+                bp.focus.take_press();
+                bp.focus.retire_drawer_pointer_for_repaint();
+            }
+            if let Some(target) = store_filtered_focus(bp.focus.current, &previous, &visible_focus, search_id) {
+                store_editions::reveal_browse_focus(bp, ui, target);
+            }
             if !shown.values().any(|&visibility| visibility == Some(true)) {
                 if online && shown.values().any(Option::is_none) {
                     store_status_readout(ui, f, y, icons::STORE, t!("Loading…"), "");
@@ -17009,6 +17378,21 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
     }
     y - top + 20.0 * s
+}
+
+fn store_filtered_focus(current: Option<Id>, previous: &[Id], visible: &[Id], search: Id) -> Option<Id> {
+    let current = current.filter(|id| previous.contains(id) && !visible.contains(id))?;
+    let ordinal = previous.iter().position(|&id| id == current).unwrap_or(0);
+    Some(visible.get(ordinal.min(visible.len().saturating_sub(1))).copied().unwrap_or(search))
+}
+
+#[test]
+fn m24c_removed_store_focus_rebinds_current_card_or_search_not_previous_ordinal_input() {
+    let a = Id::new("a"); let b = Id::new("b"); let c = Id::new("c"); let search = Id::new("search");
+    assert_eq!(store_filtered_focus(Some(b), &[a,b,c], &[a,c], search), Some(c));
+    assert_eq!(store_filtered_focus(Some(b), &[a,b,c], &[], search), Some(search));
+    assert_eq!(store_filtered_focus(Some(c), &[a,b,c], &[a,c], search), None);
+    assert_eq!(store_filtered_focus(Some(search), &[a,b,c], &[a,c], search), None);
 }
 
 fn store_tile_price(owned: bool, price: &store::Price) -> String {
@@ -17096,9 +17480,19 @@ fn store_tile_with_query_price(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
         bp.bg_want = Some(item.app_id);
     }
     if hit.activated {
-        let origin=store_shelf::home_opener(bp,ui,f,hit);
-        bp.open(Page::StoreApp(item.app_id), f.now);
-        store_shelf::remember_home(bp,ui,item.app_id,origin);
+        let painted = ui.ctx().data(|data| data.get_temp::<Option<u64>>(
+            Id::new(("bp-store-pref-activation-revision", bp.page_focus_epoch))).flatten());
+        let current = bp.page() != Page::Tab(Tab::Store) || !online
+            || with_store(f.app, f.actions, |st, cx| {
+                st.prepare_recommendation_view(cx);
+                painted == Some(st.bp_platform_revision())
+                    && st.recommendation_shown(item.app_id) == Some(true)
+            }).unwrap_or(false);
+        if current {
+            let origin=store_shelf::home_opener(bp,ui,f,hit);
+            bp.open(Page::StoreApp(item.app_id), f.now);
+            store_shelf::remember_home(bp,ui,item.app_id,origin);
+        }
     }
 }
 
@@ -28380,8 +28774,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         let sc = bp.scroller(&key);
         (sc.target - sc.pos).abs() > 0.5
     };
+    let explicit_scroll = wheel != 0.0 || nudge != 0.0;
     let prepend = chat_history::restore_prepend(bp, ui, f, target, area,
-        follow || wheel != 0.0 || nudge != 0.0 || motion);
+        follow || explicit_scroll || motion, explicit_scroll);
     let sc = bp.scroller(&key);
     if let Some(offset) = prepend {
         sc.pos = offset;
@@ -28416,7 +28811,8 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     chat_history::record_prepend(bp, ui, f, target, area, pos, follow, max > 1.0);
     // The scroll target may reach the bottom before the animated viewport does.
     let visible = connected && !f.app.demo && ui.opacity() >= 0.99 && edges.1 && bp.chat_visible(target, ui.ctx())
-        && f.app.state.phase == client::state::Phase::LoggedIn;
+        && f.app.state.phase == client::state::Phase::LoggedIn
+        && !chat_history::reader_bookmark_pending(bp, ui.ctx(), f, target);
     let tail = messages.last().map(|m| m.1);
     // Match the exact laid tail (not another same-second row or merely the
     // scroll target). A private hidden invite is not evidence of its body read.
@@ -30634,6 +31030,45 @@ mod steam_skin_screens_tests {
         assert!(!matches(&deck_playable, None));
     }
 
+    #[test]
+    fn w52_saved_compat_rule_matches_live_library_for_each_rating_category_and_install() {
+        use library_search::{LibraryFilterState,LibraryInstallScope,SteamOsFilter};
+        use client::collections::local::Member;
+        use crate::bigpicture::collections::{dynamic_rule,catalog_facet_facts};
+        let member=Member::Steam(7);
+        for verified in [false,true] {
+            for playable in [false,true] {
+                for steamos in SteamOsFilter::MODES {
+                    for controller in [false,true] {
+                        for install in [LibraryInstallScope::All,LibraryInstallScope::InstalledLocal,LibraryInstallScope::NotInstalled] {
+                            let mut filter=LibraryFilterState{deck_verified_only:verified,deck_playable_or_verified:playable,
+                                steamos,controller_full:controller,install_scope:install,..Default::default()};
+                            filter.extra.categories=vec![2,29];
+                            filter.extra.language=Some("schinese".into());
+                            let rule=dynamic_rule(&filter).unwrap();
+                            for deck in [0,1,2,3,255] {
+                                for os in [0,1,2,255] {
+                                    for cats in [vec![2],vec![2,29],vec![2,29,28]] {
+                                        let app=model::OwnedApp{app_id:7,categories:cats,deck,steamos_compat:os,
+                                            supported_languages:vec![" SCHINESE ".into()],..Default::default()};
+                                        for local in [false,true] {
+                                            for remote in [false,true] {
+                                                let mut facts=catalog_facet_facts(&app);
+                                                facts.installed_local=Some(local);facts.installed_remote=Some(remote);
+                                                let saved=rule.project(41,[(&member,&facts)]).unwrap().contains(&member);
+                                                let live=matches_steam_library_filter(&filter,false,Some(&app),local,remote);
+                                                assert_eq!(saved,live,"deck={deck} os={os} local={local} remote={remote} filter={filter:?}");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn w52_library_compat_same_app_updates_and_same_title_collection_counts() {
         use library_search::{LibraryFilterState, SteamOsFilter};

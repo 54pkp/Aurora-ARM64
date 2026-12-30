@@ -1,5 +1,5 @@
 //! Aurora-only groups, separate from the Steam collection merge.
-use super::screens::library_search::{copy_titles, usable_title, LibraryFilterState, LibraryInstallScope, Query, SteamOsFilter};
+use super::screens::library_search::{copy_titles, usable_title, LibraryFilterState, LibraryInstallScope, Query};
 use super::steam_skin::SpPalette;
 use super::steam_ui::modals::zoo;
 use super::{BigPicture, Frame, Page, screens::{compact_row, heading}};
@@ -2981,7 +2981,7 @@ fn draw_create_preview(ui: &mut Ui, focus: &mut super::focus::Focus, input: &mut
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CollectionMemberRoute { Steam(AppId), Shortcut(Id) }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CollectionCatalogRow {
     pub(crate) owner: SteamId,
     pub(crate) member: Member,
@@ -3069,8 +3069,7 @@ pub(crate) fn resolve_collection_set(owner: SteamId, members: &BTreeSet<Member>,
 /// Convert real library predicates, rejecting rather than dropping filters we
 /// cannot re-evaluate. Sort controls the presentation, never membership.
 pub(crate) fn dynamic_rule(filter: &LibraryFilterState) -> Result<local::FacetRule,Error> {
-    if filter.deck_verified_only || filter.deck_playable_or_verified || filter.controller_full
-        || filter.steamos != SteamOsFilter::All || filter.ready_only
+    if filter.ready_only
         || filter.genre_tag.as_deref().is_some_and(|tag| !tag.trim().is_empty())
         || filter.extra.played.is_some() { return Err(Error::Stale); }
     let install = match filter.install_scope {
@@ -3079,10 +3078,10 @@ pub(crate) fn dynamic_rule(filter: &LibraryFilterState) -> Result<local::FacetRu
         LibraryInstallScope::NotInstalled => BTreeSet::from([local::FacetInstall::NotInstalled]),
         LibraryInstallScope::InstalledRemote => return Err(Error::Stale),
     };
-    // Persist the actual Library AND predicate, never upgrade saved V1 rules.
-    // Empty UI placeholders are inactive; an entirely empty rule still fails.
-    local::FacetRule::new_library(filter.extra.categories.iter().copied().collect(),install,
-        filter.extra.language.iter().filter(|s| !s.trim().is_empty()).cloned().collect())
+    // Persist the actual Library AND predicate. Compatibility is V3 only
+    // when active; existing V1/V2 and empty-placeholder semantics remain.
+    local::FacetRule::new_library_compat(filter.extra.categories.iter().copied().collect(),install,
+        filter.extra.language.iter().filter(|s| !s.trim().is_empty()).cloned().collect(),filter.compatibility())
 }
 
 /// Supply the current owner's same-login folder result (None until ready).
@@ -3138,7 +3137,8 @@ fn validate_dynamic_rows(f: &mut Frame, owner: SteamId, supplied: &[CollectionCa
     if current.len() != supplied.len() || !current.iter().zip(supplied).all(|(a,b)|
         a.owner == owner && b.owner == owner && a.login == login && b.login == login
         && a.member == b.member && a.route == b.route && a.title == b.title
-        && a.facts.categories == b.facts.categories && a.facts.languages == b.facts.languages) {
+        && a.facts.categories == b.facts.categories && a.facts.languages == b.facts.languages
+        && a.facts.deck_compat == b.facts.deck_compat && a.facts.steamos_compat == b.facts.steamos_compat) {
         return Err(Error::Stale);
     }
     Ok(login)
@@ -3179,6 +3179,13 @@ fn verified_collection_visibility(
     hidden
 }
 
+/// Exact PICS metadata shared by current catalog projection and its source
+/// comparison; no inferred ratings or shortcut metadata.
+pub(super) fn catalog_facet_facts(app:&model::OwnedApp)->local::FacetFacts {
+    local::FacetFacts{categories:app.categories.clone(),languages:app.supported_languages.clone(),
+        deck_compat:super::screens::library_deck_rating(app.deck),
+        steamos_compat:super::screens::library_steamos_rating(app.steamos_compat),..Default::default()}
+}
 pub(crate) fn collection_catalog(f: &mut Frame, owner: SteamId) -> Option<Vec<CollectionCatalogRow>> {
     let login = f.app.state.launch_epoch;
     if f.app.demo || login == 0 || super::identity::viewer(&f.app.state) != Some(owner) { return None; }
@@ -3196,8 +3203,7 @@ pub(crate) fn collection_catalog(f: &mut Frame, owner: SteamId) -> Option<Vec<Co
                 || !lib.visible_to_plugins(id) { continue; }
             insert_create_candidate(&mut by_id, CollectionCatalogRow {
                 owner, member: Member::Steam(id), title: app.name.clone(), route: CollectionMemberRoute::Steam(id),
-                login: ctx.state.launch_epoch, facts: local::FacetFacts { categories: app.categories.clone(),
-                    languages: app.supported_languages.clone(), ..Default::default() },
+                login: ctx.state.launch_epoch, facts: catalog_facet_facts(app),
             });
         }
         for row in lib.collection_shortcut_members(owner) {
@@ -4674,6 +4680,36 @@ mod tests {
     }
 
     #[test]
+    fn w52_dynamic_collection_projection_stamp_tracks_same_identity_new_facts() {
+        use std::hash::{Hash, Hasher};
+        let row=|id| CollectionCatalogRow {owner:41,login:4,member:Member::Steam(id),
+            title:"same title".into(),route:CollectionMemberRoute::Steam(id),
+            facts:local::FacetFacts {deck_compat:Some(3),steamos_compat:Some(2),..Default::default()}};
+        let stamp=|rows:&[CollectionCatalogRow]| {
+            let mut h=std::collections::hash_map::DefaultHasher::new();
+            rows.hash(&mut h); h.finish()
+        };
+        let rule=local::FacetRule::new_library_compat(Default::default(),Default::default(),Default::default(),
+            local::FacetCompatibility {deck:local::FacetDeck::Verified,
+                steamos:local::FacetSteamOs::Compatible,..Default::default()}).unwrap();
+        let mut rows=vec![row(7),row(9)];
+        let before=stamp(&rows);
+        assert_eq!(project_catalog(41,&rule,&rows).unwrap(),[Member::Steam(7),Member::Steam(9)].into());
+        rows[0].facts.deck_compat=Some(2);
+        assert_ne!(stamp(&rows),before);
+        assert_eq!(project_catalog(41,&rule,&rows).unwrap(),[Member::Steam(9)].into());
+        let next=stamp(&rows);
+        rows[1].facts.steamos_compat=None;
+        assert_ne!(stamp(&rows),next);
+        assert!(project_catalog(41,&rule,&rows).unwrap().is_empty());
+        let hidden=stamp(&rows);
+        rows.remove(0); assert_ne!(stamp(&rows),hidden);
+        let login=stamp(&rows); rows[0].login=5; assert_ne!(stamp(&rows),login);
+        let owner=stamp(&rows); rows[0].owner=42; assert_ne!(stamp(&rows),owner);
+        assert_eq!(project_catalog(41,&rule,&rows),Err(Error::Account));
+    }
+
+    #[test]
     fn w35_saved_filter_uses_live_typed_rows_and_rejects_partial_filters() {
         let mut filter=LibraryFilterState::default();
         assert!(dynamic_rule(&filter).is_err());
@@ -4719,6 +4755,46 @@ mod tests {
         rows[2].login=4;
         assert_eq!(project_catalog(41,&all,&rows).unwrap(),[Member::Steam(7),Member::Steam(9)].into());
         assert!(project_catalog(41,&all,&[]).unwrap().is_empty());
+    }
+    #[test]
+    fn w52_dynamic_compat_reprojects_current_rows_and_keeps_hidden_collision_scope() {
+        use crate::bigpicture::screens::library_search::SteamOsFilter;
+        let mut filter=LibraryFilterState{controller_full:true,deck_playable_or_verified:true,
+            steamos:SteamOsFilter::Compatible,install_scope:LibraryInstallScope::InstalledLocal,..Default::default()};
+        filter.extra.categories=vec![2,29];
+        let rule=dynamic_rule(&filter).unwrap();
+        let owner=41;let login=9;
+        let app=model::OwnedApp{app_id:7,name:"Fixture".into(),categories:vec![2,29,28],
+            deck:2,steamos_compat:2,..Default::default()};
+        let steam=CollectionCatalogRow{owner,login,member:Member::Steam(7),title:app.name.clone(),
+            route:CollectionMemberRoute::Steam(7),facts:catalog_facet_facts(&app)};
+        let mut rows=vec![steam.clone()];
+        assert_eq!(project_catalog(owner,&rule,&rows),Err(Error::Stale));
+        bind_dynamic_install(&mut rows,owner,|_|(Some(true),None));
+        assert_eq!(project_catalog(owner,&rule,&rows).unwrap(),[Member::Steam(7)].into());
+        rows[0].facts.steamos_compat=Some(1);
+        assert!(project_catalog(owner,&rule,&rows).unwrap().is_empty());
+        rows[0].facts.steamos_compat=Some(2);rows[0].facts.deck_compat=None;
+        assert!(project_catalog(owner,&rule,&rows).unwrap().is_empty());
+        rows[0].facts.deck_compat=Some(3);
+        bind_dynamic_install(&mut rows,owner,|_|(Some(false),None));
+        assert!(project_catalog(owner,&rule,&rows).unwrap().is_empty());
+        bind_dynamic_install(&mut rows,owner,|_|(Some(true),None));
+        rows[0].login=0;
+        assert_eq!(project_catalog(owner,&rule,&rows),Err(Error::Stale));
+        rows[0].login=login;
+        assert_eq!(project_catalog(42,&rule,&rows),Err(Error::Account));
+        // Existing verified hidden source and typed collision map are still
+        // the input boundary. No compatibility mode changes it.
+        let hidden=BTreeSet::from([7]);
+        let visible=verified_collection_visibility((owner,login),Some(owner),login,Some(&hidden)).unwrap();
+        assert!(rows.iter().filter(|r|!visible.contains(&r.member.app_id())).count()==0);
+        let shortcut=CollectionCatalogRow{owner,login,member:Member::Shortcut{owner,app_id:7,
+            source:local::ShortcutSource::UserImport,entity:"e".repeat(64)},title:"same number".into(),
+            route:CollectionMemberRoute::Shortcut(Id::new("fixture")),facts:Default::default()};
+        let mut by_id=BTreeMap::new();
+        insert_create_candidate(&mut by_id,steam);insert_create_candidate(&mut by_id,shortcut);
+        assert!(by_id.into_values().flatten().next().is_none());
     }
     #[test]
     fn w29_collection_resolver_never_falls_back_to_reused_number_or_title() {

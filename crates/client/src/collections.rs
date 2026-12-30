@@ -1271,11 +1271,58 @@ pub mod local {
     /// state. OR within each field, AND between nonempty fields.
     /// V2 is explicitly created from the native Library filter: all selected
     /// categories must match, with one language and one install scope at most.
-    /// The same serialized fields retain V1 semantics; never migrate it.
+    /// V3 additionally stores exact native controller/Deck/SteamOS facets.
+    /// The old serialized fields retain V1/V2 semantics; never migrate them.
     /// Missing facts are not negative observations; unknown versions fail.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
     pub enum FacetInstall { Local, NotInstalled }
 
+    /// PICS category 28 is the provider's full-controller declaration.
+    pub const FULL_CONTROLLER_CATEGORY: u32 = 28;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum FacetDeck {
+        Verified, PlayableOrVerified, #[default] All,
+    }
+    impl FacetDeck {
+        pub fn includes(self, category: Option<u8>) -> bool {
+            match self { Self::Verified => category==Some(3),
+                Self::PlayableOrVerified => matches!(category,Some(2|3)), Self::All=>true }
+        }
+    }
+
+    /// Independent SteamOS rating, not an inference from Steam Deck.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum FacetSteamOs {
+        Compatible, CompatibleOrUntested, #[default] All,
+    }
+    impl FacetSteamOs {
+        pub const MODES:[Self;3]=[Self::Compatible,Self::CompatibleOrUntested,Self::All];
+        pub fn includes(self, category: Option<u8>) -> bool {
+            match self {
+                Self::Compatible => category==Some(2),
+                Self::CompatibleOrUntested => matches!(category,None|Some(0|2)),
+                Self::All=>true,
+            }
+        }
+    }
+
+    /// A bounded V3 predicate: all active fields AND together. Unknown
+    /// ratings match only an explicit All/Untested selection, never a
+    /// positive compatibility rating.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct FacetCompatibility {
+        pub controller_full: bool,
+        pub deck: FacetDeck,
+        pub steamos: FacetSteamOs,
+    }
+    impl FacetCompatibility {
+        pub fn active(self) -> bool { self!=Self::default() }
+        pub fn matches(self, controller_full:bool, deck:Option<u8>, steamos:Option<u8>) -> bool {
+            (!self.controller_full||controller_full)&&self.deck.includes(deck)&&self.steamos.includes(steamos)
+        }
+    }
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct FacetRule {
@@ -1283,22 +1330,26 @@ pub mod local {
         categories: BTreeSet<u32>,
         install: BTreeSet<FacetInstall>,
         languages: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compatibility: Option<FacetCompatibility>,
     }
 
     /// Transient facts from this owner's current, typed catalog. A shortcut
     /// does not inherit Steam metadata or installation proof from its number.
-    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
     pub struct FacetFacts {
         pub categories: Vec<u32>,
         pub languages: Vec<String>,
         pub installed_local: Option<bool>,
         pub installed_remote: Option<bool>,
+        pub deck_compat: Option<u8>,
+        pub steamos_compat: Option<u8>,
     }
 
     impl FacetRule {
         pub fn new(categories: BTreeSet<u32>, install: BTreeSet<FacetInstall>,
             languages: BTreeSet<String>) -> Result<Self, Error> {
-            let rule = Self { version: 1, categories, install,
+            let rule = Self { version: 1, categories, install, compatibility:None,
                 languages: languages.into_iter().map(|s| s.trim().to_ascii_lowercase()).collect() };
             rule.validate()?;
             Ok(rule)
@@ -1307,18 +1358,30 @@ pub mod local {
         /// changing any previously saved V1 (OR-category) rules.
         pub fn new_library(categories: BTreeSet<u32>, install: BTreeSet<FacetInstall>,
             languages: BTreeSet<String>) -> Result<Self, Error> {
-            let rule = Self { version: 2, categories, install,
+            let rule = Self { version: 2, categories, install, compatibility:None,
                 languages: languages.into_iter().map(|s| s.trim().to_ascii_lowercase()).collect() };
             rule.validate()?;
             Ok(rule)
         }
+        /// Only a truly active compatibility facet needs V3. Ordinary new
+        /// Library predicates retain the exact V2 representation.
+        pub fn new_library_compat(categories:BTreeSet<u32>,install:BTreeSet<FacetInstall>,
+            languages:BTreeSet<String>,compatibility:FacetCompatibility)->Result<Self,Error> {
+            if !compatibility.active() {return Self::new_library(categories,install,languages);}
+            let rule=Self{version:3,categories,install,compatibility:Some(compatibility),
+                languages:languages.into_iter().map(|s|s.trim().to_ascii_lowercase()).collect()};
+            rule.validate()?;
+            Ok(rule)
+        }
         fn validate(&self) -> Result<(), Error> {
-            if !matches!(self.version, 1 | 2) || self.categories.len() > 128 || self.languages.len() > 64
-                || (self.version == 2 && (self.install.len() > 1 || self.languages.len() > 1))
+            if !matches!(self.version, 1 | 2 | 3) || self.categories.len() > 128 || self.languages.len() > 64
+                || (self.version >= 2 && (self.install.len() > 1 || self.languages.len() > 1))
+                || ((self.version==3) != self.compatibility.is_some())
+                || self.compatibility.is_some_and(|c|!c.active())
                 || self.categories.contains(&0)
                 || self.languages.iter().any(|s| s.is_empty() || s.len() > 64
                     || !s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c,b'_'|b'-')))
-                || (self.categories.is_empty() && self.install.is_empty() && self.languages.is_empty())
+                || (self.categories.is_empty() && self.install.is_empty() && self.languages.is_empty() && self.compatibility.is_none())
             { return Err(Error::Stale); }
             Ok(())
         }
@@ -1339,9 +1402,11 @@ pub mod local {
                         self.languages.iter().any(|w| w.eq_ignore_ascii_case(l)))),
                 // Match Gap16's actual native predicate, including trimmed
                 // catalog language values. Never broaden a V2 category set.
-                2 => self.categories.iter().all(|c| facts.categories.contains(c))
+                2 | 3 => self.categories.iter().all(|c| facts.categories.contains(c))
                     && (self.languages.is_empty() || facts.languages.iter().any(|l|
-                        self.languages.iter().any(|w| w.eq_ignore_ascii_case(l.trim())))),
+                        self.languages.iter().any(|w| w.eq_ignore_ascii_case(l.trim()))))
+                    && self.compatibility.is_none_or(|c| c.matches(facts.categories.contains(&FULL_CONTROLLER_CATEGORY),
+                        facts.deck_compat,facts.steamos_compat)),
                 _ => false,
             }
         }
@@ -1363,7 +1428,7 @@ pub mod local {
             for (member, facts) in rows {
                 if !member.valid(owner) || matches!(member, Member::Legacy(_)) || !seen.insert(member)
                 { return Err(Error::Stale); }
-                // Neither version has a shortcut metadata provider. A recycled AppID
+                // No version has a shortcut metadata provider. A recycled AppID
                 // must not transfer a Steam row's facts to a different member.
                 if matches!(member, Member::Steam(_)) && self.matches(facts) {
                     members.insert(member.clone());
@@ -2035,7 +2100,7 @@ pub mod local {
                 ["schinese".to_owned(),"japanese".to_owned()].into()).unwrap();
             let facts = |cat, language:&str, installed| FacetFacts {
                 categories:vec![cat], languages:vec![language.into()],
-                installed_local:installed, installed_remote:None,
+                installed_local:installed, installed_remote:None, ..Default::default()
             };
             let a = Member::Steam(7);
             let b = Member::Steam(8);
@@ -2102,7 +2167,7 @@ pub mod local {
             let shortcut = Member::Shortcut { owner: 41, app_id: 10,
                 source: ShortcutSource::UserImport, entity: "e".repeat(64) };
             let facts = |categories, language: &str, installed_local| FacetFacts {
-                categories, languages: vec![language.into()], installed_local, installed_remote: None,
+                categories, languages: vec![language.into()], installed_local, installed_remote: None, ..Default::default()
             };
             let first = facts(vec![29], "schinese", Some(true));
             let second = facts(vec![2,29], " SCHINESE ", Some(true));
@@ -2125,12 +2190,78 @@ pub mod local {
             assert_eq!(decoded.facet_rule(decoded.id(1)),Some(&v2));
             assert_eq!(decoded.facet_rule(decoded.id(0)).unwrap().project(41,rows).unwrap(),[partial.clone()].into());
             assert_eq!(decoded.facet_rule(decoded.id(1)).unwrap().project(41,rows).unwrap(),[all.clone()].into());
-            // Unknown new versions still fail at the entire shelf boundary.
+            // Missing mandatory compatibility in a V3 envelope fails at the entire shelf boundary.
             let mut bad=decoded.clone();
             bad.facet_rules.get_mut(&decoded.id(1)).unwrap().version=3;
             assert!(Shelf::decode(41,Ok(serde_json::to_vec(&bad).unwrap())).is_err());
         }
 
+        #[test]
+        fn w52_library_facet_v3_compat_roundtrip_and_catalog_change_preserve_old_versions() {
+            let cats=BTreeSet::from([2,29]);
+            let lang=BTreeSet::from(["schinese".to_owned()]);
+            let install=BTreeSet::from([FacetInstall::Local]);
+            let v1=FacetRule::new(cats.clone(),install.clone(),lang.clone()).unwrap();
+            let v2=FacetRule::new_library(cats.clone(),install.clone(),lang.clone()).unwrap();
+            let compat=FacetCompatibility {controller_full:true,deck:FacetDeck::PlayableOrVerified,
+                steamos:FacetSteamOs::CompatibleOrUntested};
+            let v3=FacetRule::new_library_compat(cats.clone(),install.clone(),lang.clone(),compat).unwrap();
+            assert_eq!(v3.version,3);
+            let repr1=serde_json::to_value(&v1).unwrap();
+            let repr2=serde_json::to_value(&v2).unwrap();
+            assert!(repr1.get("compatibility").is_none()&&repr2.get("compatibility").is_none());
+            assert_eq!(FacetRule::new_library_compat(cats.clone(),install.clone(),lang.clone(),Default::default()).unwrap(),v2);
+            assert_eq!(serde_json::from_value::<FacetRule>(repr1).unwrap(),v1);
+            assert_eq!(serde_json::from_value::<FacetRule>(repr2).unwrap(),v2);
+
+            let shelf=empty(41);
+            let shelf=shelf.facet_snapshot(41,shelf.generation(),"v1",&v1).unwrap();
+            let shelf=shelf.facet_snapshot(41,shelf.generation(),"v2",&v2).unwrap();
+            let shelf=shelf.facet_snapshot(41,shelf.generation(),"v3",&v3).unwrap();
+            let reopened=Shelf::decode(41,Ok(serde_json::to_vec(&shelf).unwrap())).unwrap();
+            assert_eq!(reopened.facet_rule(reopened.id(0)),Some(&v1));
+            assert_eq!(reopened.facet_rule(reopened.id(1)),Some(&v2));
+            let rule=reopened.facet_rule(reopened.id(2)).unwrap();
+            assert_eq!(rule,&v3);
+            assert!(reopened.members(reopened.id(2)).unwrap().is_empty()); // persist rule, never stale membership
+            let a=Member::Steam(11);
+            let shortcut=Member::Shortcut{owner:41,app_id:11,source:ShortcutSource::UserImport,entity:"e".repeat(64)};
+            let foreign=Member::Shortcut{owner:42,app_id:11,source:ShortcutSource::UserImport,entity:"f".repeat(64)};
+            let mut f=FacetFacts {categories:vec![2,29,28],languages:vec![" SCHINESE ".into()],
+                installed_local:Some(true),installed_remote:Some(false),deck_compat:Some(2),steamos_compat:None};
+            assert_eq!(rule.project(41,[(&a,&f),(&shortcut,&f)]).unwrap(),[a.clone()].into());
+            assert_eq!(rule.project(41,[(&foreign,&f)]),Err(Error::Stale));
+            f.categories.retain(|c|*c!=29);
+            assert!(rule.project(41,[(&a,&f)]).unwrap().is_empty());
+            f.categories.push(29);f.deck_compat=None;
+            assert!(rule.project(41,[(&a,&f)]).unwrap().is_empty());
+            f.deck_compat=Some(3);f.steamos_compat=Some(1);
+            assert!(rule.project(41,[(&a,&f)]).unwrap().is_empty());
+            f.steamos_compat=Some(2);f.installed_local=Some(false);
+            assert!(rule.project(41,[(&a,&f)]).unwrap().is_empty());
+            f.installed_local=None;
+            assert!(rule.install_unconfirmed(&f));
+            f.categories.retain(|c|*c!=28);
+            assert!(!rule.install_unconfirmed(&f));
+            f.categories.push(28);f.installed_local=Some(true);
+            assert_eq!(rule.project(41,[(&a,&f)]).unwrap(),[a].into());
+            let only=FacetRule::new_library_compat(Default::default(),Default::default(),Default::default(),
+                FacetCompatibility{deck:FacetDeck::Verified,..Default::default()}).unwrap();
+            assert_eq!(only.version,3);
+            let bad_fields=FacetRule::new_library_compat(cats.clone(),[FacetInstall::Local,FacetInstall::NotInstalled].into(),lang,compat);
+            assert!(bad_fields.is_err());
+            let mut invalid=v3.clone();invalid.version=2;
+            assert!(invalid.validate().is_err());
+            invalid.version=4;assert!(invalid.validate().is_err());
+            invalid.version=3;invalid.compatibility=None;assert!(invalid.validate().is_err());
+            invalid.compatibility=Some(Default::default());assert!(invalid.validate().is_err());
+            let mut raw=serde_json::to_value(&v3).unwrap();
+            raw["compatibility"]["deck"]=serde_json::json!("Invented");
+            assert!(serde_json::from_value::<FacetRule>(raw).is_err());
+            let mut raw=serde_json::to_value(&v3).unwrap();
+            raw["compatibility"]["unmodeled"]=serde_json::json!(true);
+            assert!(serde_json::from_value::<FacetRule>(raw).is_err());
+        }
         #[test]
         fn w35_facet_locked_readback_stale_writer_and_title_rule_coexist() {
             let dir = tempfile::tempdir().unwrap();

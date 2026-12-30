@@ -1895,47 +1895,30 @@ impl Album {
             .map_or_else(|| steam_tile_id(index), |(path, stamp)| local_media_focus_id(&path, stamp))
     }
 
-    /// Apply a verified publication to a snapshot without rescanning Steam, disturbing
-    /// the visible album, or inserting the same completion twice. Full scans and
-    /// incremental inserts use the exact same ordering and canonical selection key.
-    fn upsert_trim(&mut self, path: &Path, expected: recording::TrimSourceStamp, game: AppId,
-        order: SortOrder) -> Option<()> {
-        let root = self.recordings_path.as_deref()?;
-        if path.parent() != Some(root) { return None; }
-        let name = path.file_name()?;
-        let (_, ts) = local::media_manager::recording_in_scope(name, Some(game))?;
-        let dir = self.recordings_dir.as_deref()?;
-        let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(fd(dir).join(name)).ok()?;
-        let meta = file.metadata().ok()?;
-        let opened_stamp = entry_stamp(name, &meta)?;
-        if resolve_validated_clip_path(root, name, &meta)?.as_path() != path
-            || recording::TrimSourceStamp::read(path).ok()? != expected
-            || !local::media_manager::clip_has_media_payload(&mut file) { return None; }
-        let duration = Some(local::media_manager::clip_trim_limit_ms(&mut file).filter(|ms|*ms>0)?);
-        let modified = match ts {
-            Some(ts) => SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(ts))?,
-            None => meta.modified().ok()?,
-        };
-        if entry_stamp(name, &file.metadata().ok()?) != Some(opened_stamp)
-            || resolve_validated_clip_path(root, name, &meta)?.as_path() != path
-            || recording::TrimSourceStamp::read(path).ok()? != expected
-        { return None; }
-        if let Some(i) = self.names.iter().enumerate().position(|(i, n)|
-            self.sources[i] == EntrySource::Recordings && n.as_os_str() == name) {
-            self.names.remove(i); self.thumb_stamps.remove(i); self.modified.remove(i); self.display_times.remove(i); self.sizes.remove(i);
-            self.durations.remove(i); self.sources.remove(i);
+    // Resolve only from a fresh, already filtered index. A publication receipt
+    // proves an output, not the surrounding inventory or its visible position.
+    fn load_trim_return_with(
+        &mut self, output: Option<&Path>, expected: recording::TrimSourceStamp,
+        origin: Option<&MediaD01Origin>,
+        mut thumbnail: impl FnMut(&Path, FileStamp) -> Option<egui::ColorImage>,
+        current: &impl Fn() -> bool,
+    ) -> (Result<Option<egui::ColorImage>, ShotError>, bool) {
+        let index = output.and_then(|path| unique_trim_output_index(path,
+            (0..self.names.len()).map(|i| (i, self.sources.get(i).copied(), self.entry_path(i)))));
+        if let Some(index) = index
+            && let Ok(image) = self.load_published_trim_with(index, expected, &mut thumbnail, current)
+        {
+            return (Ok(image), true);
         }
-        let i = self.names.iter().enumerate().position(|(i, n)|
-            compare_media(order, (modified, name), (self.modified[i], n)).is_lt())
-            .unwrap_or(self.names.len());
-        self.names.insert(i, name.to_os_string()); self.thumb_stamps.insert(i, Some(opened_stamp));
-        self.modified.insert(i, modified);
-        // upsert_trim receives the already verified local publication stamp.
-        self.display_times.insert(i, MediaTime::recording(ts, true, meta.modified().ok()));
-        self.sizes.insert(i, meta.len()); self.durations.insert(i, duration);
-        self.sources.insert(i, EntrySource::Recordings);
-        Some(())
+        // An invisible, ambiguous, or replaced output cannot select any
+        // other file; if available, keep only the originally inspected asset.
+        let image = origin.ok_or(ShotError::Missing).and_then(|original|
+            self.load_d01_target_with_while(original, thumbnail, current));
+        if image.is_err() {
+            self.inspected = None;
+            self.selected_id = None;
+        }
+        (image, false)
     }
 
     // A validated trim result may focus exactly its publication. If it was
@@ -1943,15 +1926,16 @@ impl Album {
     fn load_published_trim_with(
         &mut self, index: usize, expected: recording::TrimSourceStamp,
         thumbnail: impl FnMut(&Path, FileStamp) -> Option<egui::ColorImage>,
+        live: &impl Fn() -> bool,
     ) -> Result<Option<egui::ColorImage>, ShotError> {
         self.inspected = None;
         self.selected_id = None;
         let origin = MediaD01Origin::capture(self, index).ok_or(ShotError::Missing)?;
         let path = origin.path.as_deref().ok_or(ShotError::Missing)?;
-        let current = || recording::TrimSourceStamp::read(path).ok() == Some(expected);
+        let current = || live() && recording::TrimSourceStamp::read(path).ok() == Some(expected);
         if !current() { return Err(ShotError::Missing); }
         let previous = self.at;
-        let image = self.load_d01_target_with(&origin, thumbnail)?;
+        let image = self.load_d01_target_with_while(&origin, thumbnail, &current)?;
         if !current() || !origin.is_prepared(self) {
             self.at = previous;
             self.inspected = None;
@@ -4400,10 +4384,7 @@ pub(crate) fn poll_recording_trim(app: &mut SteamApp, owner: Option<u64>, now: f
             app.recording_ui.mark_published(view.owner, done.tagged_app);
             if same_page {
                 let media = &mut app.bigpicture.media;
-                media.clip_saved(done.path.clone(), view.view_game);
-                if media.pending_focus_clip.as_ref() == Some(&done.path) {
-                    media.pending_trim_stamp = Some(done.published);
-                }
+                media.queue_trim_output(done.path, done.published, view.view_game);
             }
             app.toast(now, t!("Clip saved locally"), "");
         }
@@ -4612,6 +4593,15 @@ fn take_clip_focus_index(
 ) -> Option<usize> {
     let want = target.take()?;
     paths.position(|path| path.as_deref() == Some(want.as_path()))
+}
+
+fn unique_trim_output_index(
+    output: &Path,
+    rows: impl IntoIterator<Item = (usize, Option<EntrySource>, Option<PathBuf>)>,
+) -> Option<usize> {
+    let mut hits = rows.into_iter().filter(|(_, _, path)| path.as_deref() == Some(output));
+    let (index, source, _) = hits.next()?;
+    (source == Some(EntrySource::Recordings) && hits.next().is_none()).then_some(index)
 }
 
 // Grid and list previews belong to a verified file, not its current position or basename.
@@ -6633,6 +6623,16 @@ impl Gallery {
             && (self.pending.is_none() || self.pending_passive_scan)
     }
 
+    fn stage_recording_arrival(
+        &mut self, arrival: Option<RecordingArrival>, user_input: bool, child_return: bool,
+    ) {
+        // Delivery still refreshes the index. An explicit gesture or the
+        // first paint back from a child owns the selection over passive focus.
+        if !user_input && !child_return && self.can_follow_recording_arrival() {
+            self.recording_arrival = arrival;
+        }
+    }
+
     fn revoke_explicit_replay(&mut self) {
         if let Some(proof) = self.explicit_replay.take() { proof.revoke(); }
         if self.explicit_replay_native.take().is_some() {
@@ -6709,30 +6709,32 @@ impl Gallery {
         newest
     }
 
-    fn clip_saved(&mut self, path: PathBuf, game: AppId) {
-        self.refresh = true;
-        if self.shared || self.scope.as_ref().is_none_or(|(_, app, _)| *app != game) {
+    fn queue_trim_output(&mut self, path: PathBuf, stamp: recording::TrimSourceStamp, game: AppId) {
+        if self.shared || self.scope.as_ref().is_none_or(|(_, app, _)| *app != game)
+            || !matches_media_tab(&path, self.tab)
+            || path.file_name().and_then(|n| local::media_manager::recording_in_scope(n, Some(game))).is_none()
+        {
             return;
         }
-        // Game zero is the global gallery: imports and game-tagged trims both belong.
-        if path.file_name().and_then(|n| local::media_manager::recording_in_scope(n, Some(game))).is_none() {
-            return;
-        }
-        if self.tab == MediaTab::Screenshots {
-            self.cancel_playback();
-            self.tab = MediaTab::Clips;
-            // The old snapshot contains screenshots only; a new clip tab needs its first scan.
-            self.page_paint = None; self.album = None;
-            self.texture = None;
-            self.shot_error = None;
-        }
-        // Ignore a scan started before the save and scan the new file's scope.
+        // Discard the pre-publication scan, not the original filter/sort or
+        // album. The worker rebuilds that same filtered index from disk.
         self.pending = None;
+        self.pending_passive_scan = false;
+        self.pending_recording_focus = false;
         self.pending_trim_focus = false;
-        self.pending_trim_stamp = None;
+        self.pending_trim_stamp = Some(stamp);
         self.pending_focus_clip = Some(path);
-        // The existing authenticated explicit export-output focus takes priority.
-        self.asset_return=None;self.asset_return_pending=false;self.steam_shelf_return=None;
+        self.refresh = true;
+        self.asset_return = None;
+        self.asset_return_pending = false;
+        self.steam_shelf_return = None;
+    }
+
+    fn reveal_trim_output(&mut self, tile: Id) {
+        self.pending_focus = None;
+        self.steam_grid_focus = None;
+        self.steam_shelf_return = self.preview_visit.filter(|&visit| visit != 0).map(|visit|
+            MediaShelfReturn { tile: Some(tile), fraction: None, visit: Some(visit) });
     }
 
     fn start_playback(&mut self, origin: Id, source: PathBuf, f: &mut Frame, ctx: &egui::Context, view_epoch:u64) {
@@ -7189,21 +7191,27 @@ impl Gallery {
                         && self.steam_overlay.is_none()
                         && self.confirm.is_none() && self.trim.is_none()
                     {
-                        if self.pending_recording_focus && is_steam_skin(ctx) {
-                            self.steam_grid_focus = None;
-                            self.steam_shelf_return = Some(MediaShelfReturn {
-                                tile: Some(album.tile_focus_id(album.at)),
-                                fraction: None,
-                                visit: None,
+                        if self.pending_trim_focus && is_steam_skin(ctx) {
+                            // Reveal through the live shelf projection, not an
+                            // unconditional activation of a stale tile ID.
+                            self.reveal_trim_output(album.tile_focus_id(album.at));
+                        } else {
+                            if self.pending_recording_focus && is_steam_skin(ctx) {
+                                self.steam_grid_focus = None;
+                                self.steam_shelf_return = Some(MediaShelfReturn {
+                                    tile: Some(album.tile_focus_id(album.at)),
+                                    fraction: None,
+                                    visit: None,
+                                });
+                            }
+                            self.pending_focus = Some(if album.names.is_empty() {
+                                if is_steam_skin(ctx) { shot_focus_id() } else { control_id(0) }
+                            } else if is_steam_skin(ctx) {
+                                album.tile_focus_id(album.at)
+                            } else {
+                                shot_focus_id()
                             });
                         }
-                        self.pending_focus = Some(if album.names.is_empty() {
-                            if is_steam_skin(ctx) { shot_focus_id() } else { control_id(0) }
-                        } else if is_steam_skin(ctx) {
-                            album.tile_focus_id(album.at)
-                        } else {
-                            shot_focus_id()
-                        });
                     }
                     self.failed = false;
                     self.page_paint = None;
@@ -7338,9 +7346,7 @@ impl Gallery {
             !tab_changed && !sort_changed && step == 0 && page_step == 0 && select_index.is_none()
         });
         let trim_stamp = trim_stamp.filter(|_| focus_clip.is_some());
-        let snapshot = if trim_stamp.is_some() && !fresh && !switch {
-            self.album.clone()
-        } else { None };
+
         let root = root.clone();
         let option_target = (self.steam_overlay == Some(SteamMediaOverlay::Options))
             .then(|| self.d01_origin_card.clone()).flatten().filter(|target| target.path.is_some() && target.stamp.is_some());
@@ -7428,12 +7434,8 @@ impl Gallery {
                 return;
             }
             if !current() { return; }
-            let updated = snapshot.and_then(|mut a| {
-                a.upsert_trim(focus_clip.as_deref()?, trim_stamp?, id, order)?;
-                Some(a)
-            });
             let mut proof = None;
-            let album = match updated.or(option_snapshot) {
+            let album = match option_snapshot {
                 Some(a) => Ok(Some(a)),
                 None => scan_filtered(&root, owner, id, shared, order, tab, viewer_scope, front, &current)
                     .map(|album| album.map(|(a, p)| { proof = p; a })),
@@ -7446,24 +7448,17 @@ impl Gallery {
                 a.map(|mut a| {
                     let locate = |wish: &mut Option<PathBuf>| take_clip_focus_index(wish, (0..a.names.len()).map(|i| a.entry_path(i)));
                     let base = selection_indices(a.names.len(), locate(&mut prev_path), prev_at, step, locate(&mut neighbor));
-                    let verified_trim = |path: &Path| trim_stamp.is_none_or(|expected|
-                        recording::TrimSourceStamp::read(path).ok() == Some(expected));
-                    let wanted = take_clip_focus_index(&mut focus_clip, (0..a.names.len()).map(|i| a.entry_path(i)))
-                        .filter(|&i| a.entry_path(i).is_some_and(|p| verified_trim(&p)));
+
+
                     if let Some(expected) = trim_stamp {
-                        // Failure may retain the ordinary browse position, but
-                        // must not adopt the current occupant of the output path.
                         a.at = base;
-                        let image = if let Some(index) = wanted {
-                            a.load_published_trim_with(index, expected, extract_or_load_clip_thumbnail)
-                        } else {
-                            a.inspected = None;
-                            a.selected_id = None;
-                            Err(ShotError::Missing)
-                        };
-                        let focused = image.is_ok();
+                        let live = || !tx.is_closed();
+                        let (image, focused) = a.load_trim_return_with(focus_clip.as_deref(),
+                            expected, passive_origin.as_ref(),
+                            |path, stamp| extract_or_load_clip_thumbnail_while(path, stamp, &live), &live);
                         return (a, Some(image), focused);
                     }
+                    let wanted = take_clip_focus_index(&mut focus_clip, (0..a.names.len()).map(|i| a.entry_path(i)));
                     let return_index=returning.as_ref().and_then(|anchor|
                         if refocus { anchor.resolve_after_action(&a, true) } else { anchor.resolve(&a) });
                     a.at = if let Some(i) = wanted {
@@ -7542,8 +7537,7 @@ impl Gallery {
                             false, &current)
                     }else{a.load_current()};
                     let focus_new_clip=(refocus&&(a.inspected.is_some()||a.names.is_empty()))
-                        ||(a.inspected.is_some()&&target_path.as_deref().is_some_and(verified_trim)
-                            &&a.entry_path(a.at)==target_path);
+                        ||(a.inspected.is_some()&&target_path.is_some()&&a.entry_path(a.at)==target_path);
                     (a, image, focus_new_clip)
                 })
             });
@@ -7928,12 +7922,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let handling_input = bp.focus.moved || f.stick_scroll != 0.0
         || ui.input(|input| input.pointer.any_down() || input.pointer.any_pressed()
             || input.pointer.any_released() || input.smooth_scroll_delta != egui::Vec2::ZERO
-            || input.key_down(egui::Key::Enter) || input.key_down(egui::Key::Space));
+            || input.key_down(egui::Key::Enter) || input.key_down(egui::Key::Space))
+        || bp.focus.current.is_some_and(|target| bp.focus.controller_press_on(target));
     if handling_input {
         bp.media.cancel_recording_focus();
     }
-    let confirm_press = bp.focus.current.is_some_and(|target| bp.focus.controller_press_on(target));
-    if bp.focus.moved || (!trim_child_return && (handling_input || confirm_press)) {
+    if bp.focus.moved || (!trim_child_return && handling_input) {
         bp.media.retire_trim_navigation();
     }
 
@@ -7952,10 +7946,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 let previously_seeded = bp.media.recording_history_revision.is_some();
                 bp.media.recording_history_revision = Some(revision);
                 let arrival = bp.media.observe_recording_receipts(owner, id, &history);
-                if revision != 0 && previously_seeded && !handling_input
-                    && bp.media.can_follow_recording_arrival()
-                {
-                    bp.media.recording_arrival = arrival;
+                if revision != 0 && previously_seeded {
+                    bp.media.stage_recording_arrival(arrival, handling_input, trim_child_return);
                 }
             } else if changed {
                 ui.ctx().request_repaint_after(Duration::from_millis(75));
@@ -15302,6 +15294,35 @@ mod tests {
     }
 
     #[test]
+    fn m24i_recording_arrival_refresh_cannot_retarget_a_media_return_or_confirm() {
+        let scope = recording::RecordingScope {
+            account: 7, app_id: 42, session: 3, output: "fixture-output".into(),
+        };
+        let path: PathBuf = if cfg!(windows) { r"C:\fixture\aurora_clip_42_100.mp4" } else { "/fixture/aurora_clip_42_100.mp4" }.into();
+        let receipt = recording::RecordingSaveReceipt {
+            job_id: 4, scope: Some(scope), requested_app_id: Some(42),
+            expected_path: Some(path.clone()), result: Ok(path), duration_ms: Some(1_000),
+            recovery_path: None,
+        };
+        for (explicit_gesture, child_return, may_follow) in
+            [(true, false, false), (false, true, false), (false, false, true)]
+        {
+            let mut gallery = Gallery {
+                scope: Some((7, 42, "/fixture".into())),
+                ..Default::default()
+            };
+            assert!(gallery.observe_recording_receipts(7, 42, &[]).is_none());
+            let arrival = gallery.observe_recording_receipts(7, 42, std::slice::from_ref(&receipt));
+            assert!(arrival.is_some() && gallery.refresh);
+            gallery.stage_recording_arrival(arrival, explicit_gesture, child_return);
+            assert_eq!(gallery.recording_arrival.is_some(), may_follow);
+            assert!(gallery.refresh, "publication remains available in the real index");
+            assert!(gallery.observe_recording_receipts(7, 42, std::slice::from_ref(&receipt)).is_none(),
+                "a suppressed autofocus request never replays when input ownership changes");
+        }
+    }
+
+    #[test]
     fn w49_recording_revision_retires_passive_scan_but_not_an_input_owned_scan() {
         let root = PathBuf::from("/fixture");
         let mut gallery = Gallery { scope: Some((7, 42, root.clone())), scope_login_epoch: 5,
@@ -16758,12 +16779,13 @@ mod tests {
             assert_eq!(path, output);
             std::fs::rename(&next, path).unwrap();
             Some(egui::ColorImage::filled([1, 1], Color32::RED))
-        });
+        }, &|| true);
         assert!(matches!(result, Err(ShotError::Missing)));
         assert!(album.inspected.is_none() && album.selected_id.is_none());
         let after = std::fs::metadata(&output).unwrap();
         assert_eq!((after.len(), after.modified().unwrap()), (before.len(), before.modified().unwrap()));
-        assert!(album.upsert_trim(&output, expected, 42, SortOrder::Name).is_none());
+        assert!(matches!(album.load_trim_return_with(Some(&output), expected, None,
+            |_, _| panic!("replaced output cannot decode"), &|| true), (Err(ShotError::Missing), false)));
         assert!(album.current_local_path().is_none());
     }
 
@@ -16778,28 +16800,38 @@ mod tests {
         std::fs::write(&source, synthetic_movie(4)).unwrap();
         let hash = Sha256::digest(std::fs::read(&source).unwrap());
         let before = recording::TrimSourceStamp::read(&source).unwrap();
-        let mut album = scan_filtered_with_recordings(&dir.path().join("steam"), 7, 42, false,
+        let scan = || scan_filtered_with_recordings(&dir.path().join("steam"), 7, 42, false,
             SortOrder::Name, MediaTab::Clips, Some(&rec)).unwrap().unwrap();
-        assert_eq!(album.names.len(), 1);
+        let original = scan();
+        assert_eq!(original.names.len(), 1);
+        let origin = MediaD01Origin::capture(&original, 0).unwrap();
         std::fs::write(&output, synthetic_movie(2)).unwrap();
+        // Two unrelated arrivals reorder the index after the draft was opened.
+        let other = rec.join("aurora_clip_42_90.mp4");
+        let another = rec.join("aurora_clip_42_300.mp4");
+        for path in [&other, &another] { std::fs::write(path, synthetic_movie(3)).unwrap(); }
         let done = TrimCompletion { source: source.clone(), before, output: output.clone(),
             published: recording::TrimSourceStamp::read(&output).unwrap() };
-        let mut want = Some(done.verified_path().unwrap());
-        for _ in 0..2 { album.upsert_trim(&output, done.published, 42, SortOrder::Name).unwrap(); }
-        assert_eq!(album.names.len(), 2);
-        album.at = take_clip_focus_index(&mut want, (0..album.names.len()).map(|i| album.entry_path(i))).unwrap();
-        assert_ne!(album.entry_path(0).unwrap(), output);
-        assert_eq!(album.entry_path(album.at).as_ref(), Some(&output));
-        album.durations[album.at] = Some(99_000); // stale scan must not win at preview delivery
+        let want = done.verified_path().unwrap();
+        let mut album = scan();
+        assert_eq!(album.names.len(), 4);
+        for path in [&other, &another] {
+            assert!((0..album.names.len()).any(|i| album.entry_path(i).as_ref() == Some(path)));
+        }
+        let output_at = (0..album.names.len()).find(|&i| album.entry_path(i).as_ref() == Some(&output)).unwrap();
+        album.durations[output_at] = Some(99_000); // stale metadata cannot win at preview delivery
         let mut keyed = None;
-        let image = album.load_current_with(|path, stamp| {
+        let (image, focused) = album.load_trim_return_with(Some(&want), done.published, Some(&origin), |path, stamp| {
             assert_eq!(path, output);
             keyed = Some(clip_thumbnail_cache_key(stamp));
             Some(egui::ColorImage::filled([2, 1], Color32::RED))
-        }).unwrap().unwrap().unwrap();
+        }, &|| true);
+        assert!(focused);
+        assert_eq!(album.at, output_at);
+        let image = image.unwrap().unwrap();
         assert_eq!(image.pixels, vec![Color32::RED; 2]);
         assert_eq!(album.durations[album.at], Some(2_000));
-        assert_eq!(album.durations[0], Some(4_000));
+        assert_eq!(album.durations[origin.requested_index(&album).unwrap()], Some(4_000));
         assert_eq!(album.current_local_path(), Some(output));
         assert_eq!(keyed, album.inspected.map(clip_thumbnail_cache_key));
         assert!(album.publication_clip_current());
@@ -16930,23 +16962,103 @@ mod tests {
     }
 
     #[test]
-    fn current_game_save_and_trim_queue_focus_but_other_scopes_do_not() {
+    fn w52_trim_publication_preserves_filter_and_requires_scoped_unique_index_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let output = tmp.path().join("aurora_clip_42_100_trim_1_2.mp4");
+        std::fs::write(&output, synthetic_movie(1)).unwrap();
+        let stamp = recording::TrimSourceStamp::read(&output).unwrap();
         let mut gallery = Gallery {
             scope: Some((1, 42, PathBuf::from("/synthetic"))),
             tab: MediaTab::Screenshots,
+            sort: SortOrder::Oldest,
             ..Gallery::default()
         };
-        for name in ["aurora_clip_42_100.mp4", "aurora_clip_42_100_trim_1_2.mp4"] {
-            let path = PathBuf::from("/recordings").join(name);
-            gallery.clip_saved(path.clone(), 42);
-            assert_eq!(gallery.tab, MediaTab::Clips);
-            assert_eq!(gallery.pending_focus_clip.take(), Some(path));
+        gallery.queue_trim_output(output.clone(), stamp, 42);
+        assert_eq!(gallery.tab, MediaTab::Screenshots);
+        assert!(gallery.pending_focus_clip.is_none());
+        for tab in [MediaTab::All, MediaTab::Clips] {
+            gallery.tab = tab;
+            gallery.queue_trim_output(output.clone(), stamp, 42);
+            assert_eq!(gallery.tab, tab);
+            assert_eq!(gallery.sort, SortOrder::Oldest);
+            assert_eq!(gallery.pending_focus_clip.take(), Some(output.clone()));
+            assert_eq!(gallery.pending_trim_stamp.take(), Some(stamp));
         }
-        gallery.clip_saved("/recordings/aurora_clip_77_200.mp4".into(), 42);
+        gallery.queue_trim_output(output.clone(), stamp, 77);
         assert!(gallery.pending_focus_clip.is_none());
         gallery.shared = true;
-        gallery.clip_saved("/recordings/aurora_clip_42_100.mp4".into(), 42);
+        gallery.queue_trim_output(output.clone(), stamp, 42);
         assert!(gallery.pending_focus_clip.is_none());
+
+        let namesake = tmp.path().join("other").join(output.file_name().unwrap());
+        let primary = (0, Some(EntrySource::Primary), Some(namesake));
+        let exact = (8, Some(EntrySource::Recordings), Some(output.clone()));
+        assert_eq!(unique_trim_output_index(&output, [primary.clone(), exact.clone()]), Some(8));
+        assert_eq!(unique_trim_output_index(&output, [primary]), None);
+        assert_eq!(unique_trim_output_index(&output, [exact.clone(), exact]), None);
+    }
+
+    #[test]
+    fn w52_trim_output_reveal_uses_exact_visible_shelf_row_at_each_scale() {
+        let out = synthetic_strip_row("recordings/out.mp4", 31, 23);
+        let before = synthetic_strip_row("recordings/new.mp4", 32, 0);
+        let namesake = synthetic_strip_row("other/out.mp4", 31, 1);
+        let replacement = synthetic_strip_row("recordings/out.mp4", 33, 2);
+        let mut g = Gallery { preview_visit: Some(6), pending_focus: Some(namesake.focus_id()),
+            ..Gallery::default() };
+        g.reveal_trim_output(out.focus_id());
+        assert!(g.pending_focus.is_none());
+        let plan = g.steam_shelf_return.unwrap();
+        assert!(plan.live_for(6) && !plan.live_for(7));
+        assert_eq!(plan.resolve(&[&before, &namesake, &replacement], false).1, None);
+        let (tile, position, placement) = plan.resolve(&[&before, &namesake, &replacement, &out], false);
+        assert_eq!((tile, position), (out.focus_id(), Some(3)));
+        for scale in [0.85, 1.0, 1.5] {
+            let view = 265.0;
+            let bounds = (480.0 * scale, 565.0 * scale);
+            let offset = steam_shelf_restore_offset(0.0, view, 900.0 * scale, Some(bounds), placement);
+            assert!(bounds.0 >= offset && bounds.1 <= offset + view);
+        }
+    }
+
+    #[test]
+    fn w52_trim_output_missing_or_replaced_returns_only_to_original_asset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec = tmp.path().join("recordings");
+        std::fs::create_dir(&rec).unwrap();
+        let source = rec.join("aurora_clip_42_100.mp4");
+        let output = rec.join("aurora_clip_42_100_trim_1_3.mp4");
+        std::fs::write(&source, synthetic_movie(4)).unwrap();
+        let scan = || scan_filtered_with_recordings(&tmp.path().join("steam"), 7, 42, false,
+            SortOrder::Oldest, MediaTab::All, Some(&rec)).unwrap().unwrap();
+        let before = scan();
+        let origin = MediaD01Origin::capture(&before, 0).unwrap();
+        std::fs::write(&output, synthetic_movie(2)).unwrap();
+        let stamp = recording::TrimSourceStamp::read(&output).unwrap();
+        let mut absent = before;
+        let (image, focused) = absent.load_trim_return_with(Some(&output), stamp, Some(&origin),
+            |path, _| { assert_eq!(path, source); None }, &|| true);
+        assert!(image.is_ok() && !focused);
+        assert_eq!(absent.current_local_path().as_ref(), Some(&source));
+
+        let other = rec.join("aurora_clip_42_110.mp4");
+        std::fs::write(&other, synthetic_movie(3)).unwrap();
+        let replacement = rec.join(".replacement.mp4");
+        std::fs::write(&replacement, synthetic_movie(1)).unwrap();
+        std::fs::rename(&replacement, &output).unwrap();
+        let mut replaced = scan();
+        let (image, focused) = replaced.load_trim_return_with(Some(&output), stamp, Some(&origin),
+            |path, _| { assert_eq!(path, source); None }, &|| true);
+        assert!(image.is_ok() && !focused);
+        assert_eq!(replaced.current_local_path().as_ref(), Some(&source));
+
+        std::fs::write(&replacement, synthetic_movie(5)).unwrap();
+        std::fs::rename(&replacement, &source).unwrap();
+        let mut no_origin = scan();
+        let (image, focused) = no_origin.load_trim_return_with(Some(&output), stamp, Some(&origin),
+            |_, _| panic!("neither replacement may inherit the old review"), &|| true);
+        assert!(matches!(image, Err(ShotError::Missing)) && !focused);
+        assert!(no_origin.current_local_path().is_none());
     }
 
     #[test]

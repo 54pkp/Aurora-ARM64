@@ -8,6 +8,8 @@ license.workspace = true
 [features]
 # Opt-in only for the managed Windows desktop test process.
 windows-test-profile = []
+# Used only by the desktop dev-dependency to observe one fixed synthetic trace.
+desktop-chat-roster-test = []
 
 [dependencies]
 tempfile = "3"
