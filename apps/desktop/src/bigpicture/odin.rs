@@ -2620,8 +2620,17 @@ impl Drawer {
         let hud_now = root.level_hud.presentation_time(root_now);
         let show_hud = root.level_hud.alive(hud_now);
         let drawer_skin = super::steam_skin_switch::ActiveSkin::SteamGameMode;
-        let reduced = super::merged_decky_live_accessibility(
-            &app.prefs, root.settings.ensure_accessibility_loaded()).0;
+        // The private layer used to read these only after the dirty gate.
+        // A quiet drawer/OSK could therefore keep old mirrored geometry until
+        // its next timer or input. Read the very same loaded projection once
+        // here, as the passive layer already does for DPI, and carry it to paint.
+        let (merged_rm, merged_hc, merged_scale_pct) = super::merged_decky_live_accessibility(
+            &app.prefs, root.settings.ensure_accessibility_loaded());
+        let reduced = merged_rm;
+        let target_ppp = layer_pixels_per_point(main);
+        let view_multiplier = drawer_view_multiplier(&mut root.settings, app.prefs.bigpicture_scale);
+        self.dirty |= self.damage.observe_drawer_presentation(target_ppp,view_multiplier,
+            merged_rm,merged_hc,merged_scale_pct);
         let steam = drawer_skin.is_steam_game_mode();
         let (hud_changed, wait) = self.hud_timer.poll(
             &root.level_hud, hud_now, show_hud, reduced, steam);
@@ -2679,7 +2688,6 @@ impl Drawer {
             eprintln!("aurora-layer-tcg: key {}", at.elapsed().as_millis());
         }
         self.pending_since = None;
-        let target_ppp = layer_pixels_per_point(main);
         ctx.set_pixels_per_point(target_ppp);
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32 / target_ppp, h as f32 / target_ppp));
         let now = self.started.elapsed().as_secs_f64();
@@ -2741,11 +2749,6 @@ impl Drawer {
         }
         let mut transitioned = false;
         let mut qa_candidate = None;
-        let (merged_rm, merged_hc, merged_scale_pct) = {
-            let acc = root.settings.ensure_accessibility_loaded();
-            super::merged_decky_live_accessibility(&app.prefs, acc)
-        };
-        let view_multiplier = drawer_view_multiplier(&mut root.settings, app.prefs.bigpicture_scale);
         let mut out = ctx.run_ui(raw, |ui| {
             transitioned = false;
             qa_candidate = None;
@@ -3305,6 +3308,11 @@ impl Drawer {
             bp.quick_access.is_some(),
         ) || label.is_none()
         {
+            // The final UI pass never reaches the worker on this branch.
+            // A pending atlas delta and an old warm painter/context cannot
+            // be reused as a pair. Cold retirement drops both owners;
+            // empty delta keeps the existing fast warm-close path.
+            self.warm &= self.damage.discard_unsubmitted_close(&mut out.textures_delta);
             let submission = self.editor.as_mut().and_then(game_keyboard::Editor::take_submission);
             if let Some(reply) = self.close(submission) {
                 send_steamworks_text_reply(&app.client, reply);
