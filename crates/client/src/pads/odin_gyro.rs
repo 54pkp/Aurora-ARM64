@@ -103,7 +103,7 @@ pub fn odin_gyro_status() -> Option<OdinGyroStatus> {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-mod evidence {
+pub(super) mod evidence {
     use super::{
         OdinGyroCalibration as State, OdinGyroCalibrationAction as Action, OdinGyroSample,
         OdinGyroStatus,
@@ -609,7 +609,7 @@ mod evidence {
         }
     }
 
-    pub(super) fn matched_sources(paths: &str, pads: &str, buttons: &str) -> bool {
+    pub(in crate::pads) fn matched_sources(paths: &str, pads: &str, buttons: &str) -> bool {
         let mut fields = paths.split_ascii_whitespace();
         if fields.next() != Some("as") || fields.next() != Some("3") {
             return false;
