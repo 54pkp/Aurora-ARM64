@@ -4026,7 +4026,7 @@ Details"}else{"Ready"};
                         assert!(height > 100.0);
                     },
                 );
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let has = |needle: &str| out.shapes.iter().any(|s| matches!(
                     &s.shape,
                     egui::Shape::Text(t) if t.galley.text().contains(needle)

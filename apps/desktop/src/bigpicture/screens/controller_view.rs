@@ -2621,7 +2621,7 @@ mod tests {
         let mut open = ctx.run_ui(fixture_input(vec![]), |ui| {
             assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", Some(&doc)));
         });
-        open.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut open);
         let scope = bp.settings.layout_view.active.as_ref().unwrap().scope;
 
         // Out-of-bounds Desktop group is rejected; valid Gamepad action-set switch succeeds.
@@ -2640,7 +2640,7 @@ mod tests {
             assert_eq!(batch, [(Press::B, false)]);
             assert!(!handle_direct_back(&mut bp));
         });
-        modal.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut modal);
         assert!(is_open(&bp));
         bp.guide_chord_sheet = false;
 
@@ -2651,7 +2651,7 @@ mod tests {
             assert!(!capture(&mut bp, ui.ctx(), &mut batch, true));
             assert_eq!(batch, [(Press::B, false)]);
         });
-        switched.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut switched);
         assert!(!is_open(&bp));
         assert!(bp.settings.layout_view.return_to.is_none());
 
@@ -2660,12 +2660,12 @@ mod tests {
         let mut open2 = ctx.run_ui(fixture_input(vec![]), |ui| {
             assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", Some(&doc)));
         });
-        open2.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut open2);
         bp.open(Page::Controller(99), 2.0);
         let mut direct = ctx.run_ui(fixture_input(vec![]), |_| {
             assert!(!handle_direct_back(&mut bp));
         });
-        direct.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut direct);
         assert!(!is_open(&bp));
         assert_eq!(doc.write(), original);
     }
