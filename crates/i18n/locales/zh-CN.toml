@@ -3024,6 +3024,7 @@
 "The Proton prefix is unavailable. Check free space and write access to the game library." = "Proton 前缀目录不可用，请检查游戏库的可用空间和写入权限。"
 "The game working folder is unavailable. Verify the game files." = "游戏的工作目录不可用，请验证游戏文件的完整性。"
 "Proton setup failed. Check the compatibility tool and try again." = "Proton 初始化失败，请检查兼容工具后重试。"
+"Preparing Proton runtime…" = "正在准备 Proton 运行环境…"
 "Proton setup timed out. Launch stopped. Press Play to retry." = "Proton 初始化超时，游戏启动已停止。按「开始游戏」重试。"
 "Proton setup stopped. Check for remaining setup processes before retrying." = "Proton 初始化已停止。重试前请检查是否还有初始化进程在运行。"
 "Web keyboard" = "网页键盘"
