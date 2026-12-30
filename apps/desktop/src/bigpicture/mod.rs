@@ -11698,6 +11698,7 @@ impl BigPicture {
                         if self.consume_private_editor_exit(&ctx, &app.state)
                             || steam_ui::compat_feedback::consume_back(self)
                             || dismiss_recording_policy_on_back(self, &ctx, signed_recording_owner(app))
+                            || settings::recording_property_input::consume_property_discard_back(self, &ctx, app, now)
                             || (!from_keys && steam_ui::game_menus::consume_properties_physical_back(
                                 self, &ctx, (app.state.steam_id != 0).then_some(app.state.steam_id)))
                             || steam_ui::game_menus::dismiss_properties_dropdown_on_back(
