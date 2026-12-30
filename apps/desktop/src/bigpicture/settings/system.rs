@@ -6817,17 +6817,18 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
     let steam_launcher = bp.is_steam_skin() && !bp.in_game();
     let mut out = Vec::new();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        if !bp.settings.wifi_scanned_once && !f.app.demo && !f.app.exiting {
-            bp.settings.wifi_scanned_once = true;
-            bp.system.scan_wifi(ctx);
-        }
-        if !f.app.demo && !f.app.exiting {
-            bp.system.refresh_network_details(ctx);
-            if steam_launcher {
-                bp.system.refresh_ethernet_details(ctx);
-            }
-        }
+    let wifi_proxy_mode = {
+        let hide_host = f.app.demo || f.app.exiting;
+        refresh_internet_root_details(
+            &mut bp.system,
+            &bp.sys_status,
+            &mut bp.settings.wifi_scanned_once,
+            bp.is_steam_skin(),
+            steam_launcher,
+            f.app.demo,
+            f.app.exiting,
+            ctx,
+        );
         let scope = RadioSettingsVisit::current(bp, f, ctx);
         reconcile_wifi_inventory(bp, ctx, scope);
         let ctrl = &bp.sys_status.controls;
@@ -6840,14 +6841,8 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
         {
             bp.settings.wifi_card_attempt = None;
         }
-        let hide_host = f.app.demo || f.app.exiting;
-        let unsettled = hide_host || bp.sys_status.wifi_snapshot_unsettled();
-        let link = if hide_host { default_network_details::Wifi::Unknown }
-            else { bp.sys_status.visible_wifi_link() };
-        let (mut projection, readback) = scoped_default_network(link, unsettled, ctrl.scoped_wifi_readback());
-        if !hide_host {
-            projection.settle_default_interfaces(ctrl.default_route_interfaces());
-        }
+        let (projection, readback) = project_internet_root_wifi(&bp.sys_status, hide_host);
+        let wifi_proxy_mode = projection.scoped_wifi_proxy_mode();
         let reachability = projection.reachability;
         if steam_launcher {
             use crate::bigpicture::system::{RadioError, RadioState};
@@ -7162,7 +7157,8 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                 }),
             });
         }
-    }
+        wifi_proxy_mode
+    };
     // Keep the existing review and action rows in their original position.
     // Their established reducer settles any current reply before the status read.
     let offline_rows = if f.app.demo {
@@ -7203,14 +7199,19 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
     }
     out.extend(offline_rows);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if steam_launcher {
+        // Independent read-only proxy mode for the currently scoped Wi-Fi
+        // association only; distinct from inherited environment proxy hints,
+        // never borrows disconnected Wi-Fi or Ethernet state, and exposes no
+        // write action.
+        out.push(internet_advanced_proxy_row(wifi_proxy_mode));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if steam_launcher && !f.app.demo && !f.app.exiting
         && let Some(ethernet) = bp.sys_status.controls.ethernet_readback()
     {
         // Independent read-only section, never a checked Wi-Fi/action row.
-        out.push(Row::Info {
-            label: t!("Ethernet").into(),
-            value: network_details::ethernet_status(ethernet.status).into(),
-        });
+        out.extend(ethernet_root_rows(ethernet));
     }
     out
 }
@@ -11256,6 +11257,58 @@ fn scoped_default_network(
     default_network_details::project_bound(link, unsettled, observed)
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[allow(clippy::too_many_arguments)]
+fn refresh_internet_root_details(
+    system: &mut crate::bigpicture::system::SystemMonitor,
+    status: &crate::bigpicture::system::SystemStatus,
+    wifi_scanned_once: &mut bool,
+    steam_skin: bool,
+    steam_launcher: bool,
+    demo: bool,
+    exiting: bool,
+    ctx: &egui::Context,
+) {
+    let hide_host = demo || exiting;
+    if !*wifi_scanned_once && !hide_host {
+        *wifi_scanned_once = true;
+        system.scan_wifi(ctx);
+    }
+    if hide_host {
+        return;
+    }
+    system.refresh_network_details(ctx);
+    if steam_launcher {
+        system.refresh_ethernet_details(ctx);
+    } else if !steam_skin
+        && !status.wifi_snapshot_unsettled()
+        && status.visible_wifi_link() == default_network_details::Wifi::Connected
+    {
+        // Only the Aurora Default Internet root consumes default-route gateway
+        // reconciliation on the root page; request the existing passive bounded
+        // readback without requiring Steam Network details to be opened.
+        system.refresh_default_route_details(ctx);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn project_internet_root_wifi(
+    status: &crate::bigpicture::system::SystemStatus,
+    hide_host: bool,
+) -> (default_network_details::RootWifiReadout<'_>, Option<&net_diag::ScopedWifiReadback>) {
+    let unsettled = hide_host || status.wifi_snapshot_unsettled();
+    let link = if hide_host {
+        default_network_details::Wifi::Unknown
+    } else {
+        status.visible_wifi_link()
+    };
+    let (mut projection, readback) = scoped_default_network(link, unsettled, status.controls.scoped_wifi_readback());
+    if !hide_host {
+        projection.settle_default_interfaces(status.controls.default_route_interfaces());
+    }
+    (projection, readback)
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn wifi_reachability_title() -> String {
     format!("{} · {}", t!("Wi-Fi"), t!("Internet"))
@@ -11267,6 +11320,41 @@ fn wifi_reachability_row(reachability: net_diag::WifiReachability) -> Row {
         label: wifi_reachability_title(),
         value: default_network_details::wifi_reachability_label(reachability).into(),
     }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn internet_http_proxy_label(lang: i18n::Lang) -> String {
+    let fallback = match lang {
+        i18n::Lang::English => "HTTP Proxy",
+        i18n::Lang::SimplifiedChinese => "HTTP 代理",
+        i18n::Lang::Russian => "HTTP-прокси",
+        i18n::Lang::French => "Proxy HTTP",
+        i18n::Lang::Spanish => "Proxy HTTP",
+    };
+    i18n::steam_loc_for_lang(lang, "#Settings_Internet_HTTPProxy", fallback)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn internet_advanced_proxy_row(proxy_mode: net_diag::HttpProxyState) -> Row {
+    Row::Info {
+        label: internet_http_proxy_label(i18n::language()),
+        value: default_network_details::scoped_proxy_mode_label(proxy_mode).into(),
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn ethernet_root_rows(ethernet: &net_diag::EthernetReadback) -> Vec<Row> {
+    let mut rows = vec![Row::Info {
+        label: t!("Ethernet").into(),
+        value: network_details::ethernet_status(ethernet.status).into(),
+    }];
+    if network_details::ethernet_has_link(ethernet.status) {
+        rows.push(Row::Info {
+            label: format!("{} · {}", t!("Ethernet"), t!("Internet")),
+            value: network_details::ethernet_internet_status(ethernet).into(),
+        });
+    }
+    rows
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -11405,11 +11493,7 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
             scoped_wifi_status(projection.link, projection.ssid, signal)
         };
         let status = if let Some(receipt) = readback {
-            let proxy = match receipt.network.proxy {
-                net_diag::HttpProxyState::Unknown => t!("Unknown"),
-                net_diag::HttpProxyState::NotConfigured => t!("None"),
-                net_diag::HttpProxyState::Automatic => t!("Automatic"),
-            };
+            let proxy = default_network_details::scoped_proxy_mode_label(receipt.network.proxy);
             format!("{status} · {}: {proxy}", t!("Configured proxy"))
         } else { status };
         let status = format!("{status} · {}: {}", wifi_reachability_title(),
@@ -11609,6 +11693,323 @@ mod w41_network_settings_tests {
         assert_eq!(unverified.link, Wifi::Connected);
         assert_eq!((unverified.ssid, unverified.ipv4), (None, None));
         assert!(admitted.is_none(), "reject AP, proxy, IPv6 and rate with the invalid group");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn m29p_default_internet_root_refreshes_gateway_owner_without_opening_details() {
+        use crate::bigpicture::system::SystemMonitor;
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let ctx = egui::Context::default();
+            let now = Instant::now();
+            let mut monitor = SystemMonitor::offline_test_monitor();
+            let lease = net_diag::ScopedWifiReadback {
+                network: net_diag::WifiNetworkDetails {
+                    detail: net_diag::WifiConnectionDetail {
+                        device: "wlan0".into(),
+                        ssid: "Ignored profile alias".into(),
+                        ip4_address: "192.0.2.10/24".into(),
+                        gateway: "192.0.2.1".into(),
+                        dns: vec!["192.0.2.53".into(), "2001:db8::53".into()],
+                        ..Default::default()
+                    },
+                    proxy: net_diag::HttpProxyState::NotConfigured,
+                },
+                ap: Some(net_diag::WifiBroadcast { ssid: "Synthetic AP".into(), signal: Some(72) }),
+                ipv6: net_diag::WifiIpv6Readback {
+                    address: Some(("2001:db8::17".parse().unwrap(), 64)),
+                    gateway: Some("fe80::1".parse().unwrap()),
+                },
+                link_rate_kbps: Some(866_700),
+                reachability: net_diag::WifiReachability::Full,
+            };
+            monitor.seed_offline_network_details(
+                Wifi::Connected,
+                Some(lease.clone()),
+                Some([Some("wlan0".into()), Some("wlan0".into())]),
+                now,
+                1,
+            );
+            let mut scanned_once = true;
+            let status = monitor.offline_cached_at(now);
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(INTERNET, 0.0);
+            assert!(!bp.settings.network_details.is_open());
+
+            // Fresh initial observation on Aurora Default root: both IPv4/IPv6 GWs shown, no duplicate read.
+            refresh_internet_root_details(&mut monitor, &status, &mut scanned_once, false, false, false, false, &ctx);
+            assert_eq!(monitor.queued_network_reads(), (false, false, false));
+            let (projection, admitted) = project_internet_root_wifi(&status, false);
+            let [_, Row::Info { value: detail, .. }] = default_network_readout_rows(
+                projection, admitted.and_then(|g| g.ap.as_ref()).and_then(|a| a.signal),
+            ) else { panic!("expected Network details info row") };
+            assert!(detail.contains("IPv4 192.0.2.10/24"));
+            assert!(detail.contains("IPv4 GW 192.0.2.1"));
+            assert!(detail.contains("IPv6 2001:db8::17/64"));
+            assert!(detail.contains("IPv6 GW fe80::1%wlan0"));
+            assert!(detail.contains("DNS 192.0.2.53, 2001:db8::53"));
+
+            // Staying on Aurora Default root (never opening details): default-route observation ages
+            // past recheck while the Wi-Fi lease stays valid. Before readback finishes, missing
+            // default-route evidence must not fabricate conflict or disconnect.
+            monitor.age_offline_default_route_observation(Duration::from_secs(7));
+            let aged_status = monitor.offline_cached_at(now);
+            let (before_proj, _) = project_internet_root_wifi(&aged_status, false);
+            assert_eq!(before_proj.gateway, Some("192.0.2.1"));
+            assert_eq!(before_proj.reachability, net_diag::WifiReachability::Full);
+
+            // Demo and exiting must NEVER schedule default-route, Wi-Fi, or scan work.
+            let mut demo_scanned = false;
+            for (demo, exiting) in [(true, false), (false, true), (true, true)] {
+                refresh_internet_root_details(
+                    &mut monitor, &aged_status, &mut demo_scanned, false, false, demo, exiting, &ctx,
+                );
+                assert!(!demo_scanned);
+                assert_eq!(monitor.queued_network_reads(), (false, false, false));
+            }
+            // Steam launcher root does not consume default-route reconciliation, so it does not queue it.
+            refresh_internet_root_details(
+                &mut monitor, &aged_status, &mut scanned_once, true, true, false, false, &ctx,
+            );
+            assert_eq!(monitor.queued_network_reads(), (false, false, false));
+
+            // Normal Aurora Default root queues the bounded passive default-route readback.
+            refresh_internet_root_details(
+                &mut monitor, &aged_status, &mut scanned_once, false, false, false, false, &ctx,
+            );
+            assert_eq!(monitor.queued_network_reads(), (true, false, false));
+            assert!(!bp.settings.network_details.is_open());
+
+            // Offline readback reports IPv4 default moved from wlan0 -> eth0 while IPv6 stayed on wlan0.
+            let read_at = now + Duration::from_millis(2);
+            let (read_default, read_wifi) = monitor.complete_offline_default_route_read(
+                [Some("eth0".into()), Some("wlan0".into())],
+                read_at,
+            );
+            assert!(read_default && !read_wifi);
+            let after_status = monitor.offline_cached_at(read_at);
+            let (after_proj, after_admitted) = project_internet_root_wifi(&after_status, false);
+            assert_eq!(after_proj.gateway, None, "old IPv4 GW must be withdrawn after default moves to eth0");
+            assert_eq!(after_proj.ipv4, Some("192.0.2.10/24"));
+            assert_eq!(after_proj.dns, ["192.0.2.53", "2001:db8::53"]);
+            assert_eq!(after_proj.reachability, net_diag::WifiReachability::Full);
+            assert_eq!(after_admitted.unwrap().link_rate_kbps, Some(866_700));
+            let detail_after = after_proj.detail_value();
+            assert!(detail_after.contains("IPv4 GW Unknown"));
+            assert!(!detail_after.contains("192.0.2.1 ·"));
+            assert!(detail_after.contains("IPv6 2001:db8::17/64"));
+            assert!(detail_after.contains("IPv6 GW fe80::1%wlan0"));
+            assert!(detail_after.contains("DNS 192.0.2.53, 2001:db8::53"));
+
+            // Wake revocation retires prior default-route evidence and rejects late pre-wake reports.
+            let wake_at = read_at + Duration::from_millis(2);
+            monitor.retire_offline_network_details_on_wake(wake_at);
+            monitor.inject_offline_default_route_report(
+                2,
+                [Some("eth0".into()), Some("wlan0".into())],
+                read_at,
+            );
+            assert_eq!(monitor.offline_cached_at(wake_at).controls.default_route_interfaces(), [None, None]);
+            monitor.clear_offline_default_route_observation();
+            // After wake, with a fresh connected status, Aurora Default root schedules again.
+            monitor.seed_offline_network_details(Wifi::Connected, Some(lease), None, wake_at, 9);
+            let post_wake = monitor.offline_cached_at(wake_at);
+            refresh_internet_root_details(
+                &mut monitor, &post_wake, &mut scanned_once, false, false, false, false, &ctx,
+            );
+            assert_eq!(monitor.queued_network_reads().0, true);
+        });
+    }
+
+    #[test]
+    fn m29p_internet_advanced_proxy_readback_tracks_current_wifi_only() {
+        use crate::bigpicture::steam_ui::settings_paint;
+        #[derive(Default)]
+        struct LocalFrameTextures {
+            images: std::collections::HashMap<egui::TextureId, egui::ColorImage>,
+        }
+        impl LocalFrameTextures {
+            fn with_frame<R>(
+                &mut self,
+                out: &mut egui::FullOutput,
+                f: impl FnOnce(&Self, &egui::FullOutput) -> R,
+            ) -> R {
+                let delta = std::mem::take(&mut out.textures_delta);
+                for (id, image_delta) in delta.set {
+                    let egui::ImageData::Color(src) = image_delta.image;
+                    if let Some([x, y]) = image_delta.pos {
+                        let dst = self.images.get_mut(&id)
+                            .expect("partial texture upload requires prior full image");
+                        let [dw, dh] = dst.size;
+                        let [sw, sh] = src.size;
+                        assert!(x + sw <= dw && y + sh <= dh);
+                        for row in 0..sh {
+                            let dst_off = (y + row) * dw + x;
+                            let src_off = row * sw;
+                            dst.pixels[dst_off..dst_off + sw]
+                                .copy_from_slice(&src.pixels[src_off..src_off + sw]);
+                        }
+                    } else {
+                        self.images.insert(id, (*src).clone());
+                    }
+                }
+                let result = f(self, out);
+                for id in delta.free {
+                    self.images.remove(&id);
+                }
+                result
+            }
+            fn image(&self, id: egui::TextureId) -> Option<&egui::ColorImage> {
+                self.images.get(&id)
+            }
+        }
+
+        let make_group = |proxy: net_diag::HttpProxyState| net_diag::ScopedWifiReadback {
+            network: net_diag::WifiNetworkDetails {
+                detail: net_diag::WifiConnectionDetail {
+                    device: "wlan0".into(),
+                    ip4_address: "192.0.2.10/24".into(),
+                    gateway: "192.0.2.1".into(),
+                    ..Default::default()
+                },
+                proxy,
+            },
+            ap: Some(net_diag::WifiBroadcast { ssid: "Synthetic AP".into(), signal: Some(80) }),
+            ipv6: net_diag::WifiIpv6Readback::default(),
+            link_rate_kbps: Some(866_700),
+            reachability: net_diag::WifiReachability::Full,
+        };
+        let leaked_raw = "http://user:secret@proxy.example.invalid:8080/auto.pac";
+        assert_eq!(net_diag::nm_http_proxy_mode(leaked_raw), net_diag::HttpProxyState::Unknown);
+
+        for (lang, expected_label, expected_auto, expected_unknown, expected_none) in [
+            (i18n::Lang::SimplifiedChinese, "HTTP 代理", "自动", "未知", "无"),
+            (i18n::Lang::French, "Proxy HTTP", "Automatique", "Inconnu", "Aucun"),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let auto_group = make_group(net_diag::HttpProxyState::Automatic);
+                let none_group = make_group(net_diag::HttpProxyState::NotConfigured);
+                let unknown_group = make_group(net_diag::nm_http_proxy_mode(leaked_raw));
+                let wired_only = net_diag::EthernetReadback {
+                    status: net_diag::EthernetStatus::Connected,
+                    routes: Some(net_diag::EthernetRoutes {
+                        device: Some("eth0".into()),
+                        ipv4: "198.51.100.10/24".into(),
+                        gateway4: "198.51.100.1".into(),
+                        dns: vec!["198.51.100.53".into()],
+                        reachability: net_diag::EthernetReachability::Full,
+                        ..Default::default()
+                    }),
+                };
+
+                let project_row = |link, unsettled, sample: Option<&net_diag::ScopedWifiReadback>| {
+                    let (projection, _) = scoped_default_network(link, unsettled, sample);
+                    let row = internet_advanced_proxy_row(projection.scoped_wifi_proxy_mode());
+                    // Must be a non-activatable read-only Row::Info (never Button/Toggle/Choice).
+                    let Row::Info { label, value } = row else {
+                        panic!("HTTP Proxy readout must remain a read-only non-activatable Info row");
+                    };
+                    for forbidden in ["http://", "user", "secret", "proxy.example.invalid", "8080", "auto.pac"] {
+                        assert!(!label.contains(forbidden) && !value.contains(forbidden));
+                    }
+                    (label, value)
+                };
+
+                // 1. Active Wi-Fi with Automatic proxy.method (distinct from inherited env hint).
+                let (label, val_auto) = project_row(Wifi::Connected, false, Some(&auto_group));
+                assert_eq!(label, expected_label);
+                assert_eq!(val_auto, expected_auto);
+                if lang == i18n::Lang::SimplifiedChinese {
+                    assert_ne!(label, t!("Configured proxy"));
+                }
+                let legacy_without_scoped_proxy = default_network_details::project(
+                    Wifi::Connected, Some("Synthetic AP"), false, None, None,
+                );
+                assert_eq!(legacy_without_scoped_proxy.scoped_wifi_proxy_mode(), net_diag::HttpProxyState::Unknown);
+
+                // 2. Retired (unsettled / disconnected / missing / malformed) -> Unknown (no stale Automatic).
+                assert_eq!(project_row(Wifi::Connected, true, Some(&auto_group)).1, expected_unknown);
+                assert_eq!(project_row(Wifi::Disconnected, false, Some(&auto_group)).1, expected_unknown);
+                assert_eq!(project_row(Wifi::Connected, false, None).1, expected_unknown);
+                assert_eq!(project_row(Wifi::Connected, false, Some(&unknown_group)).1, expected_unknown);
+
+                // 3. New-generation Wi-Fi with explicit None (NotConfigured).
+                let (_, val_none) = project_row(Wifi::Connected, false, Some(&none_group));
+                assert_eq!(val_none, expected_none);
+
+                // 4. Ethernet-only: wired link is Connected/Full, while Wi-Fi proxy row remains Unknown.
+                let wired_rows = ethernet_root_rows(&wired_only);
+                assert_eq!(wired_rows.len(), 2);
+                assert!(matches!(&wired_rows[0], Row::Info { label, value }
+                    if label == t!("Ethernet") && value == t!("Connected")));
+                assert!(matches!(&wired_rows[1], Row::Info { label, value }
+                    if label == &format!("{} · {}", t!("Ethernet"), t!("Internet")) && value == t!("Connected")));
+                for non_wifi in [Wifi::Disconnected, Wifi::Blocked, Wifi::Unavailable, Wifi::Unknown] {
+                    assert_eq!(project_row(non_wifi, false, Some(&none_group)).1, expected_unknown);
+                }
+
+                // 5. Render at 100% and 150% text scale through the Steam skin Info row painters,
+                // verifying unelided non-overlapping text and real texture consumption with zero actions.
+                fn find_text<'a>(shape: &'a egui::Shape, exact: &str) -> Option<&'a egui::epaint::TextShape> {
+                    match shape {
+                        egui::Shape::Text(text) if text.galley.job.text == exact => Some(text),
+                        egui::Shape::Vec(children) => children.iter().find_map(|c| find_text(c, exact)),
+                        _ => None,
+                    }
+                }
+                let ctx = egui::Context::default();
+                ::ui::install_fonts(&ctx);
+                let mut textures = LocalFrameTextures::default();
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 400.0));
+                for pct in [100_u8, 150] {
+                    settings_paint::publish_native_text_scale(&ctx, pct);
+                    let text_scale = settings_paint::text_scale_factor(pct);
+                    for shown_value in [expected_auto, expected_unknown, expected_none] {
+                        let mut out = ctx.run_ui(
+                            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                            |ui| {
+                                let p = ui.painter();
+                                let s = 1.42_f32;
+                                let width = 760.0_f32;
+                                let pad_x = steam_skin_settings::settings_field_inset(width, s);
+                                let inner_w = (width - 2.0 * pad_x).max(1.0);
+                                let label_font = settings_paint::with_text_scale(w::font(16.0 * s), text_scale);
+                                let val_font = settings_paint::with_text_scale(w::font(16.0 * s), text_scale);
+                                if text_scale != 1.0 {
+                                    let label_g = layout_wrapped(p, &label, label_font,
+                                        steam_skin_settings::COLOR_INFO_LABEL, inner_w, usize::MAX);
+                                    let val_g = layout_wrapped(p, shown_value, val_font,
+                                        steam_skin_settings::COLOR_INFO_VALUE, inner_w, usize::MAX);
+                                    let h = SettingsPageLayout::steam_wrapped_info_row_height(
+                                        label_g.size().y, val_g.size().y, s,
+                                    );
+                                    let rect = Rect::from_min_size(pos2(40.0, 40.0), vec2(width, h));
+                                    steam_skin_settings::paint_wrapped_settings_info(p, rect, pad_x, label_g, val_g, s);
+                                } else {
+                                    let rect = Rect::from_min_size(pos2(40.0, 40.0), vec2(width, 46.5 * s));
+                                    steam_skin_settings::paint_settings_value_row(
+                                        p, rect, &label, None, shown_value, false,
+                                    );
+                                }
+                            },
+                        );
+                        textures.with_frame(&mut out, |frame, output| {
+                            let atlas = frame.image(egui::TextureId::default())
+                                .expect("font atlas uploaded");
+                            assert!(atlas.size[0] > 0 && atlas.size[1] > 0);
+                            let l = output.shapes.iter().find_map(|s| find_text(&s.shape, &label))
+                                .unwrap_or_else(|| panic!("missing label {label} at {pct}%"));
+                            let v = output.shapes.iter().find_map(|s| find_text(&s.shape, shown_value))
+                                .unwrap_or_else(|| panic!("missing value {shown_value} at {pct}%"));
+                            assert!(!l.galley.elided && !v.galley.elided);
+                            let lb = l.galley.rect.translate(l.pos.to_vec2());
+                            let vb = v.galley.rect.translate(v.pos.to_vec2());
+                            assert!(!lb.intersects(vb), "label and value must not overlap at {pct}%: {lb:?} vs {vb:?}");
+                        });
+                    }
+                }
+            });
+        }
     }
 }
 

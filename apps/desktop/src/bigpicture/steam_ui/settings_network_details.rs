@@ -15,7 +15,9 @@ use ui::{icons, widgets as w};
 use super::super::focus::{Focus, Place};
 use super::super::paint;
 use super::super::steam_skin::{SpPalette, SpTypography};
-use super::super::system::net_diag::{EthernetReadback, EthernetStatus, WifiLinkRates};
+use super::super::system::net_diag::{
+    EthernetReachability, EthernetReadback, EthernetStatus, WifiLinkRates,
+};
 use super::super::steam_ui::{primitives, settings_paint};
 use super::INTERNET;
 
@@ -428,8 +430,53 @@ pub(super) fn ethernet_status(status: EthernetStatus) -> &'static str {
     }
 }
 
-fn ethernet_has_link(status:EthernetStatus)->bool{
-    matches!(status,EthernetStatus::Connected|EthernetStatus::NoInternet)
+pub(super) fn ethernet_has_link(status: EthernetStatus) -> bool {
+    matches!(status, EthernetStatus::Connected | EthernetStatus::NoInternet)
+}
+
+fn ethernet_reachability_label(reachability: EthernetReachability) -> &'static str {
+    match reachability {
+        EthernetReachability::Unknown => t!("Unknown"),
+        EthernetReachability::NoInternet => t!("No Internet access"),
+        EthernetReachability::Portal => t!("Captive portal"),
+        EthernetReachability::Limited => t!("Limited Internet access"),
+        EthernetReachability::Full => t!("Connected"),
+    }
+}
+
+/// Only the selected, same-generation Ethernet port's own usable address family
+/// can authorize Portal/Limited/Full. Ambiguous multi-port links (`routes: None`)
+/// or unproved addresses remain Unknown; never infer from Wi-Fi or Steam login.
+fn admitted_ethernet_reachability(sample: &EthernetReadback) -> EthernetReachability {
+    if !ethernet_has_link(sample.status) {
+        return EthernetReachability::Unknown;
+    }
+    let Some(routes) = sample.routes.as_ref() else {
+        return EthernetReachability::Unknown;
+    };
+    let device = valid_interface(routes.device.as_deref());
+    let v4 = ipv4(&routes.ipv4, true)
+        .and_then(super::super::system::net_diag::ipv4_host_rank);
+    let v6 = routes.ipv6.filter(|&(_, bits)| bits <= 128).and_then(|(ip, _)| {
+        ipv6_text(ip, device)?;
+        Some(if ip.segments()[0] & 0xe000 == 0x2000 { 2 }
+            else if ip.is_unicast_link_local() { 0 } else { 1 })
+    });
+    match routes.reachability {
+        EthernetReachability::Full if v4 != Some(1) && v6 != Some(2) => {
+            EthernetReachability::Unknown
+        }
+        EthernetReachability::Portal | EthernetReachability::Limited
+            if v4.is_none() && v6.is_none() =>
+        {
+            EthernetReachability::Unknown
+        }
+        reachability => reachability,
+    }
+}
+
+pub(super) fn ethernet_internet_status(sample: &EthernetReadback) -> &'static str {
+    ethernet_reachability_label(admitted_ethernet_reachability(sample))
 }
 
 // Preserve exact decimal units (not Mi units or download bytes per second).
@@ -497,6 +544,8 @@ fn ethernet_readouts(sample: &EthernetReadback) -> Vec<Readout> {
         let dns = routes.and_then(|r| ethernet_dns_text(&r.dns, device));
         let interface = t!("Ethernet");
         rows.extend([
+            route_readout(interface, "wired-internet", t!("Internet"),
+                Some(ethernet_internet_status(sample))),
             route_readout(interface, "wired-ipv4", "IPv4", routes.and_then(|r| ipv4(&r.ipv4, true))),
             route_readout(interface, "wired-gw4", "GW", routes.and_then(|r| ipv4(&r.gateway4, false))),
             route_readout(interface, "wired-ipv6", "IPv6", v6.as_deref()),
@@ -532,7 +581,7 @@ fn link_readout_owner<'a>(
 ) -> Option<&'a str> {
     valid_interface(match key {
         "ipv4" | "gw" | "ipv6" | "gw6" | "dns" | "wifi-rate" => wifi,
-        "wired-ipv4" | "wired-gw4" | "wired-ipv6" | "wired-gw6" | "wired-dns" | "wired-rate" => wired,
+        "wired-internet" | "wired-ipv4" | "wired-gw4" | "wired-ipv6" | "wired-gw6" | "wired-dns" | "wired-rate" => wired,
         _ => None,
     })
 }
@@ -816,7 +865,7 @@ fn info_id(key: &'static str) -> Id {
 fn retired_route_focus(current:Option<Id>,ipv6_present:bool,ethernet:Option<&EthernetReadback>,
     default_interfaces_present: bool)->Option<Id>{
     let current=current?;
-    let is_wired_route=["wired-ipv4","wired-gw4","wired-ipv6","wired-gw6","wired-dns","wired-rate"]
+    let is_wired_route=["wired-internet","wired-ipv4","wired-gw4","wired-ipv6","wired-gw6","wired-dns","wired-rate"]
         .into_iter().any(|key|current==info_id(key));
     if ethernet.is_none()&&(is_wired_route||current==info_id("wired-status")){
         return Some(back_id());
@@ -1515,9 +1564,11 @@ mod tests {
             dns:dns.clone(),..Default::default()
         })};
         let rows=ethernet_readouts(&wired);
+        assert_eq!(rows[1].key,"wired-internet");
         assert_eq!(rows[1].value,t!("Unknown"));
         assert_eq!(rows[2].value,t!("Unknown"));
-        assert_eq!(rows[5].value,format!("{valid}, fe80::53%eth-fixture, 127.0.0.53"));
+        assert_eq!(rows[3].value,t!("Unknown"));
+        assert_eq!(rows[6].value,format!("{valid}, fe80::53%eth-fixture, 127.0.0.53"));
         let wireless=fixture(&dns);
         let v6=CachedIpv6{device:Some("wlan-fixture"),..Default::default()};
         assert_eq!(project_with_family(&wireless,v6.device,Some(v6))[4].value,
@@ -1536,17 +1587,20 @@ mod tests {
             gateway6:Some("::".parse().unwrap()),
             dns:vec!["bad".into(),"::".into(),"2001:db8::53".into(),"192.0.2.53".into()],
             link_rate_kbps: None,
+            reachability: EthernetReachability::Unknown,
         })};
         let fields=ethernet_readouts(&invalid);
-        assert!(fields[1..5].iter().all(|field|field.value==t!("Unknown")));
-        assert_eq!(fields[5].value,"2001:db8::53, 192.0.2.53");
+        assert!(fields[1..6].iter().all(|field|field.value==t!("Unknown")));
+        assert_eq!(fields[6].value,"2001:db8::53, 192.0.2.53");
         let ambiguous=EthernetReadback{status:EthernetStatus::NoInternet,routes:None};
         let fields=ethernet_readouts(&ambiguous);
-        assert_eq!(fields.len(),7);
+        assert_eq!(fields.len(),8);
         assert_eq!(fields[0].value,t!("Connected without Internet"));
         assert!(fields[1..].iter().all(|field|field.value==t!("Unknown")));
         let stale=EthernetReadback{status:EthernetStatus::Disconnected,..invalid};
         assert_eq!(ethernet_readouts(&stale).len(),1);
+        assert_eq!(retired_route_focus(Some(info_id("wired-internet")),true,Some(&stale),true),Some(info_id("wired-status")));
+        assert_eq!(retired_route_focus(Some(info_id("wired-internet")),true,None,true),Some(back_id()));
         assert_eq!(retired_route_focus(Some(info_id("wired-dns")),true,Some(&stale),true),Some(info_id("wired-status")));
         assert_eq!(retired_route_focus(Some(info_id("wired-dns")),true,None,true),Some(back_id()));
         assert_eq!(retired_route_focus(Some(info_id("wired-dns")),true,Some(&ambiguous),true),None);
@@ -1624,12 +1678,14 @@ mod tests {
         let wired = ethernet_readouts(&sample);
         assert_eq!(wired[0].key, "wired-status");
         assert_eq!(wired[0].value, t!("Connected"));
-        assert_eq!(wired[1].value, "198.51.100.14/24");
+        assert_eq!(wired[1].key, "wired-internet");
+        assert_eq!(wired[1].value, t!("Unknown"));
+        assert_eq!(wired[2].value, "198.51.100.14/24");
         let wifi_dns = vec!["203.0.113.53".to_owned()];
         let wifi = project(&fixture(&wifi_dns));
         assert!(wired.iter().all(|wired| wifi.iter().all(|wifi| wifi.key != wired.key)));
         assert_eq!(wifi[4].value, "203.0.113.53");
-        assert_eq!(wired[5].value, "198.51.100.53");
+        assert_eq!(wired[6].value, "198.51.100.53");
         let stale_input = EthernetReadback { status: EthernetStatus::Disconnected, ..sample };
         let rows = ethernet_readouts(&stale_input);
         assert_eq!(rows.len(), 1);
@@ -1666,18 +1722,18 @@ mod tests {
         for device in ["eth-fixture", "usb-fixture"] {
             wired.routes.as_mut().unwrap().device = Some(device.into());
             let rows = ethernet_readouts(&wired);
-            assert_eq!(rows[1].value, "192.0.2.10/24");
-            assert_eq!(rows[3].key, "wired-ipv6");
-            assert_eq!(rows[3].value, format!("fe80::17%{device}/64"));
-            assert_eq!(rows[4].value, format!("fe80::1%{device}"));
-            assert_eq!(rows[5].value, format!("192.0.2.53, fe80::53%{device}, 2001:db8::53"));
+            assert_eq!(rows[2].value, "192.0.2.10/24");
+            assert_eq!(rows[4].key, "wired-ipv6");
+            assert_eq!(rows[4].value, format!("fe80::17%{device}/64"));
+            assert_eq!(rows[5].value, format!("fe80::1%{device}"));
+            assert_eq!(rows[6].value, format!("192.0.2.53, fe80::53%{device}, 2001:db8::53"));
         }
         for device in [None, Some("invalid%wlan-fixture".into())] {
             wired.routes.as_mut().unwrap().device = device;
             let rows = ethernet_readouts(&wired);
-            assert_eq!(rows[3].value, t!("Unknown"));
             assert_eq!(rows[4].value, t!("Unknown"));
-            assert_eq!(rows[5].value, "192.0.2.53, 2001:db8::53");
+            assert_eq!(rows[5].value, t!("Unknown"));
+            assert_eq!(rows[6].value, "192.0.2.53, 2001:db8::53");
         }
         wired.routes = None;
         assert!(ethernet_readouts(&wired)[1..].iter().all(|row| row.value == t!("Unknown")));
@@ -1712,17 +1768,17 @@ mod tests {
         assert_route(&project_ipv6(&wifi, wireless)[0], "ipv6", &wifi_label,
                      "2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff/64");
         let wired_rows = ethernet_readouts(&wired);
-        assert_route(&wired_rows[3], "wired-ipv6", &wire_label,
+        assert_route(&wired_rows[4], "wired-ipv6", &wire_label,
                      "2001:db8:ffff:eeee:dddd:cccc:bbbb:aaaa/128");
-        assert_eq!(wired_rows[4].value, "2001:db8::1");
-        assert_eq!(wired_rows[5].value, "2001:db8::53");
+        assert_eq!(wired_rows[5].value, "2001:db8::1");
+        assert_eq!(wired_rows[6].value, "2001:db8::53");
 
         // Retired Wi-Fi lease and two ambiguous wired ports cannot retain
         // yesterday's route, even when the row and its focus ID stay present.
         wifi.link = Link::Disconnected;
         assert_route(&project_ipv6(&wifi, wireless)[0], "ipv6", &wifi_label, t!("Unknown"));
         wired.routes = None;
-        assert_route(&ethernet_readouts(&wired)[3], "wired-ipv6", &wire_label, t!("Unknown"));
+        assert_route(&ethernet_readouts(&wired)[4], "wired-ipv6", &wire_label, t!("Unknown"));
 
         wifi.link = Link::Connected;
         wifi.address_receipt_current = false;
@@ -1734,7 +1790,7 @@ mod tests {
             gateway: None,
         };
         assert_route(&project_ipv6(&wifi, replacement)[0], "ipv6", &wifi_label, "2001:db8::2/64");
-        assert_route(&ethernet_readouts(&wired)[3], "wired-ipv6", &wire_label, t!("Unknown"));
+        assert_route(&ethernet_readouts(&wired)[4], "wired-ipv6", &wire_label, t!("Unknown"));
     }
 
     #[test]
@@ -1937,8 +1993,8 @@ mod tests {
         let mut wifi_gateway6 = project_ipv6(&new_wifi, new_v6)[1].clone();
         settle_readout_gateway(&mut wifi_gateway6, new_v6.device, new_defaults);
         assert_eq!(wifi_gateway6.value, "fe80::2%wlan-new");
-        assert_eq!(ethernet_readouts(&new_wire)[1].value, t!("Unknown"));
-        assert_eq!(ethernet_readouts(&new_wire)[3].value, "2001:db8:1::11/64");
+        assert_eq!(ethernet_readouts(&new_wire)[2].value, t!("Unknown"));
+        assert_eq!(ethernet_readouts(&new_wire)[4].value, "2001:db8:1::11/64");
 
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
@@ -2639,6 +2695,7 @@ mod tests {
                     gateway6: None,
                     dns: vec!["198.51.100.53".into()],
                     link_rate_kbps: Some(1_000_000),
+                    reachability: EthernetReachability::NoInternet,
                 }),
             };
 
@@ -2684,8 +2741,9 @@ mod tests {
             assert!(project_ipv6(&wifi, old_v6).iter().all(|row| row.value == t!("Unknown")));
             let wired_rows = ethernet_readouts(&wired_no_net);
             assert_eq!(wired_rows[0].value, t!("Connected without Internet"));
-            assert_eq!(wired_rows[1].value, "198.51.100.20/24");
-            assert_eq!(wired_rows[2].value, t!("Unknown"));
+            assert_eq!(wired_rows[1].value, t!("No Internet access"));
+            assert_eq!(wired_rows[2].value, "198.51.100.20/24");
+            assert_eq!(wired_rows[3].value, t!("Unknown"));
 
             // Frame 3: Reconnect to same-SSID network with incomplete DHCP (link-local only,
             // no gateway/DNS) and stale Full reachability -> must not show Internet Connected.
@@ -2735,6 +2793,252 @@ mod tests {
             out.textures_delta.clear();
             assert!(!out.shapes.iter().any(|s| has_value(&s.shape, "ExampleWiFi")
                 || has_value(&s.shape, "169.254.12.34/16")));
+        });
+    }
+
+    #[test]
+    fn m29p_ethernet_reads_portal_limited_and_full_from_selected_port() {
+        use crate::bigpicture::system::net_diag::{
+            EthernetWitness, ethernet_samples, project_ethernet,
+        };
+        #[derive(Default)]
+        struct LocalFrameTextures {
+            images: std::collections::HashMap<egui::TextureId, egui::ColorImage>,
+        }
+        impl LocalFrameTextures {
+            fn with_frame<R>(
+                &mut self,
+                out: &mut egui::FullOutput,
+                f: impl FnOnce(&Self, &egui::FullOutput) -> R,
+            ) -> R {
+                let delta = std::mem::take(&mut out.textures_delta);
+                for (id, image_delta) in delta.set {
+                    let egui::ImageData::Color(src) = image_delta.image;
+                    if let Some([x, y]) = image_delta.pos {
+                        let dst = self.images.get_mut(&id)
+                            .expect("partial texture upload requires prior full image");
+                        let [dw, dh] = dst.size;
+                        let [sw, sh] = src.size;
+                        assert!(x + sw <= dw && y + sh <= dh);
+                        for row in 0..sh {
+                            let dst_off = (y + row) * dw + x;
+                            let src_off = row * sw;
+                            dst.pixels[dst_off..dst_off + sw]
+                                .copy_from_slice(&src.pixels[src_off..src_off + sw]);
+                        }
+                    } else {
+                        self.images.insert(id, (*src).clone());
+                    }
+                }
+                let result = f(self, out);
+                for id in delta.free {
+                    self.images.remove(&id);
+                }
+                result
+            }
+            fn image(&self, id: egui::TextureId) -> Option<&egui::ColorImage> {
+                self.images.get(&id)
+            }
+        }
+
+        crate::builtin::with_language(i18n::Lang::English, || {
+            const PORT_A: &str = concat!(
+                "GENERAL.DEVICE:eth-fixture\nGENERAL.TYPE:ethernet\nGENERAL.STATE:100 (connected)\n",
+                "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/5\n",
+                "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/8\n",
+                "IP4.ADDRESS[1]:192.0.2.10/24\nIP4.GATEWAY:192.0.2.1\nIP4.DNS[1]:192.0.2.53\n",
+            );
+            const PORT_B_OTHER: &str = concat!(
+                "GENERAL.DEVICE:usb-fixture\nGENERAL.TYPE:ethernet\nGENERAL.STATE:100 (connected)\n",
+                "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/6\n",
+                "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/12\n",
+                "IP4.ADDRESS[1]:198.51.100.20/24\nIP4.GATEWAY:198.51.100.1\nIP4.DNS[1]:198.51.100.53\n",
+            );
+            const REPLACEMENT_SAME_NAME: &str = concat!(
+                "GENERAL.DEVICE:eth-fixture\nGENERAL.TYPE:ethernet\nGENERAL.STATE:100 (connected)\n",
+                "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/9\n",
+                "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/99\n",
+                "IP4.ADDRESS[1]:203.0.113.40/24\n",
+            );
+
+            let witness_v4 = |carrier, default4, connectivity| EthernetWitness {
+                carrier,
+                ip4: Some("/org/freedesktop/NetworkManager/IP4Config/10".into()),
+                ip6: None,
+                default4,
+                default6: false,
+                connectivity,
+            };
+
+            let mut sample = ethernet_samples(PORT_A).unwrap();
+            sample[0].routes.link_rate_kbps = Some(1_000_000);
+
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut textures = LocalFrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 1200.0));
+            let pane = Rect::from_min_size(pos2(160.0, 16.0), vec2(440.0, 1120.0));
+            let mut focus = Focus::default();
+            let wifi_off = CachedNetwork {
+                link: Link::Disconnected,
+                status_label: None,
+                observed_ssid: None,
+                cache_active_ssid: None,
+                cache_unsettled: false,
+                address_receipt_current: false,
+                addresses: None,
+                clock_status: None,
+            };
+
+            // Selected-port transition: [2, 0] Portal -> [3, 0] Limited -> [4, 0] Full.
+            // Physical link stays Connected while wired Internet distinguishes each state.
+            for (connectivity, expected_reach, expected_label) in [
+                ([2, 0], EthernetReachability::Portal, t!("Captive portal")),
+                ([3, 0], EthernetReachability::Limited, t!("Limited Internet access")),
+                ([4, 0], EthernetReachability::Full, t!("Connected")),
+            ] {
+                let projected = project_ethernet(
+                    sample.clone(),
+                    vec![witness_v4(true, true, connectivity)],
+                ).unwrap();
+                assert_eq!(projected.status, EthernetStatus::Connected);
+                let routes = projected.routes.as_ref().unwrap();
+                assert_eq!(routes.reachability, expected_reach);
+                assert_eq!(ethernet_internet_status(&projected), expected_label);
+
+                let rows = ethernet_readouts(&projected);
+                assert_eq!(rows[0].key, "wired-status");
+                assert_eq!(rows[0].value, t!("Connected"));
+                assert_eq!(rows[1].key, "wired-internet");
+                assert_eq!(rows[1].label, route_label(t!("Ethernet"), t!("Internet")));
+                assert_eq!(rows[1].value, expected_label);
+                assert_eq!(rows[6].value, "192.0.2.53");
+                assert_eq!(rows[7].value, "1000 Mbit/s");
+
+                focus.current = Some(info_id("wired-internet"));
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        focus.begin(ui, None, false);
+                        let res = draw_with_default_route_interfaces(
+                            ui, &mut focus, pane, pane.x_range(), pane.top(), 1.0, true, Place::Page,
+                            &wifi_off, None, Some(&projected), None, None, Some([Some("eth-fixture"), None]),
+                        );
+                        assert_eq!(res.action, None);
+                    },
+                );
+                let expected_heading = format!("{} (eth-fixture)", route_label(t!("Ethernet"), t!("Internet")));
+                textures.with_frame(&mut out, |frame, output| {
+                    let atlas = frame.image(egui::TextureId::default())
+                        .expect("egui font atlas texture uploaded");
+                    assert!(atlas.size[0] > 0 && atlas.size[1] > 0);
+                    assert!(output.shapes.iter().any(|s| has_value(&s.shape, &expected_heading)));
+                    assert!(output.shapes.iter().any(|s| has_value(&s.shape, expected_label)));
+                });
+            }
+
+            // Same-family usable address gate: IPv4 connectivity without a usable IPv4 address
+            // cannot borrow an IPv6 address, and link-local IPv4 cannot claim Full Internet.
+            let v6_only_raw = concat!(
+                "GENERAL.DEVICE:eth-fixture\nGENERAL.TYPE:ethernet\nGENERAL.STATE:100 (connected)\n",
+                "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/5\n",
+                "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/8\n",
+                "IP6.ADDRESS[1]:2001:db8::2/64\n",
+            );
+            let v6_only_sample = ethernet_samples(v6_only_raw).unwrap();
+            for connectivity in [[2, 0], [3, 0], [4, 0]] {
+                let projected = project_ethernet(
+                    v6_only_sample.clone(),
+                    vec![EthernetWitness {
+                        carrier: true,
+                        ip4: None,
+                        ip6: Some("/org/freedesktop/NetworkManager/IP6Config/20".into()),
+                        default4: false,
+                        default6: true,
+                        connectivity,
+                    }],
+                ).unwrap();
+                assert_eq!(projected.status, EthernetStatus::Connected);
+                assert_eq!(projected.routes.as_ref().unwrap().reachability, EthernetReachability::Unknown);
+                assert_eq!(ethernet_internet_status(&projected), t!("Unknown"));
+            }
+            let v6_full = project_ethernet(
+                v6_only_sample,
+                vec![EthernetWitness {
+                    carrier: true,
+                    ip4: None,
+                    ip6: Some("/org/freedesktop/NetworkManager/IP6Config/20".into()),
+                    default4: false,
+                    default6: true,
+                    connectivity: [0, 4],
+                }],
+            ).unwrap();
+            assert_eq!(v6_full.routes.as_ref().unwrap().reachability, EthernetReachability::Full);
+            assert_eq!(ethernet_internet_status(&v6_full), t!("Connected"));
+
+            let ll_raw = PORT_A.replace("192.0.2.10/24", "169.254.10.2/16");
+            let ll_sample = ethernet_samples(&ll_raw).unwrap();
+            let ll_full = project_ethernet(ll_sample.clone(), vec![witness_v4(true, true, [4, 0])]).unwrap();
+            assert_eq!(ll_full.routes.as_ref().unwrap().reachability, EthernetReachability::Unknown);
+            let ll_limited = project_ethernet(ll_sample, vec![witness_v4(true, true, [3, 0])]).unwrap();
+            assert_eq!(ll_limited.routes.as_ref().unwrap().reachability, EthernetReachability::Limited);
+
+            // Multi-port: competing defaults yield Unknown without borrowing another port's DNS/speed;
+            // a single default port reports ONLY that selected port's Portal/DNS/speed.
+            let mut two = ethernet_samples(&format!("{PORT_A}{PORT_B_OTHER}")).unwrap();
+            two[0].routes.link_rate_kbps = Some(1_000_000);
+            two[1].routes.link_rate_kbps = Some(100_000);
+            let ambiguous = project_ethernet(
+                two.clone(),
+                vec![witness_v4(true, true, [4, 0]), witness_v4(true, true, [2, 0])],
+            ).unwrap();
+            assert_eq!(ambiguous.status, EthernetStatus::Connected);
+            assert!(ambiguous.routes.is_none());
+            assert_eq!(ethernet_internet_status(&ambiguous), t!("Unknown"));
+            let ambig_rows = ethernet_readouts(&ambiguous);
+            assert!(ambig_rows[1..].iter().all(|row| row.value == t!("Unknown")));
+
+            let selected_b = project_ethernet(
+                two,
+                vec![witness_v4(true, false, [4, 0]), witness_v4(true, true, [2, 0])],
+            ).unwrap();
+            assert_eq!(selected_b.routes.as_ref().unwrap().device.as_deref(), Some("usb-fixture"));
+            assert_eq!(ethernet_internet_status(&selected_b), t!("Captive portal"));
+            let sel_rows = ethernet_readouts(&selected_b);
+            assert_eq!(sel_rows[1].value, t!("Captive portal"));
+            assert_eq!(sel_rows[6].value, "198.51.100.53");
+            assert_eq!(sel_rows[7].value, "100 Mbit/s");
+
+            // Unplug revokes routes, reachability, DNS and speed; focus moves safely off wired-internet.
+            let unplugged = project_ethernet(
+                sample,
+                vec![witness_v4(false, true, [4, 4])],
+            ).unwrap();
+            assert_eq!(unplugged.status, EthernetStatus::Disconnected);
+            assert!(unplugged.routes.is_none());
+            assert_eq!(ethernet_internet_status(&unplugged), t!("Unknown"));
+            assert_eq!(ethernet_readouts(&unplugged).len(), 1);
+            assert_eq!(
+                retired_route_focus(Some(info_id("wired-internet")), true, Some(&unplugged), true),
+                Some(info_id("wired-status")),
+            );
+
+            // Replug another interface with the SAME name (`eth-fixture`) and unknown evidence ([0, 0]):
+            // wired Internet is Unknown and old DNS/speed are completely gone.
+            let replug_sample = ethernet_samples(REPLACEMENT_SAME_NAME).unwrap();
+            let replugged = project_ethernet(
+                replug_sample,
+                vec![witness_v4(true, false, [0, 0])],
+            ).unwrap();
+            assert_eq!(replugged.status, EthernetStatus::Connected);
+            assert_eq!(ethernet_internet_status(&replugged), t!("Unknown"));
+            let replug_rows = ethernet_readouts(&replugged);
+            assert_eq!(replug_rows[0].value, t!("Connected"));
+            assert_eq!(replug_rows[1].value, t!("Unknown"));
+            assert_eq!(replug_rows[2].value, "203.0.113.40/24");
+            assert_eq!(replug_rows[6].value, t!("Unknown"));
+            assert_eq!(replug_rows[7].value, t!("Unknown"));
+            assert!(!replug_rows.iter().any(|row| row.value.contains("192.0.2.53") || row.value.contains("1000 Mbit/s")));
         });
     }
 }

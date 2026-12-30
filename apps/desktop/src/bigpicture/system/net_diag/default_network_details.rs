@@ -169,6 +169,17 @@ pub(crate) fn with_system_proxy_hint(link: String) -> String {
     append_proxy_hint(link, proxy)
 }
 
+/// Closed label mapping for the currently scoped Wi-Fi profile's `proxy.method`.
+/// Distinct from inherited process environment proxy hints (`with_system_proxy_hint`);
+/// raw URLs, hostnames, PAC paths and credentials never cross this boundary.
+pub(crate) fn scoped_proxy_mode_label(mode: HttpProxyState) -> &'static str {
+    match mode {
+        HttpProxyState::NotConfigured => i18n::t!("None"),
+        HttpProxyState::Automatic => i18n::t!("Automatic"),
+        HttpProxyState::Unknown => i18n::t!("Unknown"),
+    }
+}
+
 pub(crate) fn wifi_reachability_label(value: WifiReachability) -> &'static str {
     match value {
         WifiReachability::Unknown => i18n::t!("Unknown"),
@@ -180,6 +191,16 @@ pub(crate) fn wifi_reachability_label(value: WifiReachability) -> &'static str {
 }
 
 impl RootWifiReadout<'_> {
+    /// Current scoped Wi-Fi profile proxy mode only; never falls back to
+    /// inherited environment proxy hints or a disconnected/retired receipt.
+    pub(crate) fn scoped_wifi_proxy_mode(&self) -> HttpProxyState {
+        if self.link == Wifi::Connected {
+            self.proxy_mode.unwrap_or(HttpProxyState::Unknown)
+        } else {
+            HttpProxyState::Unknown
+        }
+    }
+
     /// Reconcile only the gateway fields against the existing independent
     /// per-family default-interface observation. The authenticated local
     /// address, DNS lease, broadcast and Internet reachability are distinct.
@@ -220,11 +241,7 @@ impl RootWifiReadout<'_> {
         // application's routing. Do not confuse inherited proxy hints with it.
         match (self.link, self.proxy_mode) {
             (Wifi::Connected, Some(mode)) => {
-                let configured = match mode {
-                    HttpProxyState::NotConfigured => i18n::t!("None"),
-                    HttpProxyState::Automatic => i18n::t!("Automatic"),
-                    HttpProxyState::Unknown => i18n::t!("Unknown"),
-                };
+                let configured = scoped_proxy_mode_label(mode);
                 format!("{link} · {}: {configured}", i18n::t!("Configured proxy"))
             }
             (_, Some(_)) => link,
