@@ -2489,6 +2489,17 @@ fn panel_input_fence(ctx: &egui::Context, frame: u64, old_picker: bool,
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PttReviewOwner(View, VoiceSessionScope, u64);
 
+/// The ROOT keyboard/mouse and launcher-pad adapters share this read-only
+/// gate. A retired review cannot block a different voice navigation visit.
+#[cfg(any(test, target_os = "linux"))]
+pub(in crate::bigpicture) fn voice_review_blocks_ptt(ctx: &egui::Context, page: Page, visit: u64) -> bool {
+    let Page::Voice(session, _) = &page else { return false; };
+    let session = *session;
+    let Some(view) = View::from_voice_page(page, session) else { return false; };
+    ctx.data(|d| d.get_temp::<PttReviewOwner>(voice_id("ptt-review-owner")) ==
+        Some(PttReviewOwner(view, session, visit)))
+}
+
 fn update_ptt_review(ctx: &egui::Context, next: Option<PttReviewOwner>) -> bool {
     let key = voice_id("ptt-review-owner");
     ctx.data_mut(|d| {
@@ -4770,6 +4781,28 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m26u_ptt_review_blocks_only_current_route_session_and_visit() {
+        let ctx = egui::Context::default();
+        let session = VoiceSessionScope { account: 7, epoch: 8 };
+        let friend = Page::Voice(session, VoiceRoute::Friends(Some(9)));
+        let room = Page::Voice(session, VoiceRoute::Group(22));
+        let other_session = Page::Voice(VoiceSessionScope { epoch: 9, ..session },
+            VoiceRoute::Friends(Some(9)));
+        assert!(!voice_review_blocks_ptt(&ctx, friend.clone(), 2));
+        assert!(update_ptt_review(&ctx, Some(PttReviewOwner(View::Friend(Some(9)), session, 2))));
+        assert!(voice_review_blocks_ptt(&ctx, friend.clone(), 2));
+        assert!(!voice_review_blocks_ptt(&ctx, friend.clone(), 3));
+        assert!(!voice_review_blocks_ptt(&ctx, room.clone(), 2));
+        assert!(!voice_review_blocks_ptt(&ctx, other_session, 2));
+        assert!(!voice_review_blocks_ptt(&ctx, Page::Tab(crate::bigpicture::Tab::Home), 2));
+        assert!(update_ptt_review(&ctx, Some(PttReviewOwner(View::Group(22), session, 3))));
+        assert!(!voice_review_blocks_ptt(&ctx, friend, 2));
+        assert!(voice_review_blocks_ptt(&ctx, room.clone(), 3));
+        assert!(update_ptt_review(&ctx, None));
+        assert!(!voice_review_blocks_ptt(&ctx, room, 3));
+    }
 
     #[test]
     fn m26o_ptt_review_edges_belong_to_the_same_voice_visit_not_paint_passes() {

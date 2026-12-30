@@ -55,6 +55,8 @@ mod store_shelf;
 mod friends_voice;
 mod group_voice;
 pub(super) use friends_voice::{qam_party_media, qam_party_name};
+#[cfg(target_os = "linux")]
+pub(super) use friends_voice::voice_review_blocks_ptt;
 pub(super) use group_voice::{current_call_media, live_voice_room};
 pub(super) mod account_privacy;
 

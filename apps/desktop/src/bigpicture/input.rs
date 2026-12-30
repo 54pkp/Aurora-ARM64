@@ -37,6 +37,23 @@ pub(crate) fn retire_voice_pad_projection() {
 /// and the pad adapter must drain and obtain a new neutral sample. No consent
 /// is granted, and no historical edge is replayed.
 pub(crate) fn revoke_voice_input(_ctx: &egui::Context) {
+    revoke_voice_input_routes();
+}
+
+// Navigation has no egui context; the same exact two routes must still
+// retire immediately, retaining their normal physical-neutral fences.
+pub(super) fn retire_voice_visit(previous: &mut bool, next: bool) {
+    if voice_navigation_boundary(previous, next) {
+        revoke_voice_input_routes();
+    }
+}
+
+fn voice_navigation_boundary(previous: &mut bool, next: bool) -> bool {
+    let old = std::mem::replace(previous, next);
+    old || next
+}
+
+fn revoke_voice_input_routes() {
     #[cfg(target_os = "linux")]
     retire_voice_input_routes(reset_voice_ptt, || {
         #[cfg(target_arch = "aarch64")]
@@ -48,6 +65,19 @@ pub(crate) fn revoke_voice_input(_ctx: &egui::Context) {
 fn retire_voice_input_routes(reset_epochs: impl FnOnce(), retire_pad_projection: impl FnOnce()) {
     reset_epochs();
     retire_pad_projection();
+}
+
+#[cfg(test)]
+#[test]
+fn m26u_voice_navigation_boundary_retires_only_voice_visits() {
+    let mut previous = false;
+    assert!(!voice_navigation_boundary(&mut previous, false));
+    assert!(voice_navigation_boundary(&mut previous, true));
+    assert!(previous);
+    assert!(voice_navigation_boundary(&mut previous, true)); // a fresh voice visit
+    assert!(voice_navigation_boundary(&mut previous, false)); // exit
+    assert!(!previous);
+    assert!(!voice_navigation_boundary(&mut previous, false));
 }
 
 #[cfg(test)]
@@ -337,6 +367,7 @@ impl super::BigPicture {
             && !self.cloud_conflict.is_open() && !self.launch_dialog && !self.activate_product.is_open()
             && self.shortcut_picker.is_none() && self.game_gear_menu.is_none()
             && self.library_filter_drawer.is_none() && !self.guide_chord_sheet
+            && !super::screens::voice_review_blocks_ptt(ctx, self.page(), self.page_focus_epoch)
             && ctx.viewport_id() == egui::ViewportId::ROOT && !ctx.egui_wants_keyboard_input()
             && !ctx.input(|i| i.modifiers != Modifiers::NONE)
     }
