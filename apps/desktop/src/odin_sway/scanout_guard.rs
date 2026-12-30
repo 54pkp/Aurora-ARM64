@@ -157,6 +157,8 @@ pub(crate) struct ScanoutWatchdog {
     safe_refresh_60hz_active: bool,
     last_observed_ms: Option<u64>,
     active_transition: Option<(TransitionKind, u64)>,
+    // Last authenticated game edge of this pending window; soft edges never replace it.
+    pending_game_edge: Option<(TransitionKind, u64)>,
     transition_deadline_tripped: bool,
     repaint_attempts: u8,
     explicit_blank: bool,
@@ -201,6 +203,7 @@ impl ScanoutWatchdog {
             safe_refresh_60hz_active: config.target_refresh_hz <= 60,
             last_observed_ms: None,
             active_transition: None,
+            pending_game_edge: None,
             transition_deadline_tripped: false,
             repaint_attempts: 0,
             explicit_blank: false,
@@ -267,8 +270,20 @@ impl ScanoutWatchdog {
     }
 
     fn begin_transition(&mut self, kind: TransitionKind, now_ms: u64) {
+        // These two IPC edges denote acquisition/teardown of an owned game lease.
+        // The new foreground has not spent the old foreground's repaint attempts.
+        // Keep this identity separate from the kind that currently needs confirmation:
+        // QAM/output/workspace churn can temporarily change that kind.
+        let pending = self.active_transition.is_some();
+        let owner = self.pending_game_edge.filter(|_| pending);
+        let game_edge = matches!(kind, TransitionKind::GameLaunch | TransitionKind::GameExit);
+        let new_game_edge = game_edge && owner.is_none_or(|(old, _)| old != kind);
+        if game_edge && owner.is_some_and(|(_, at)| now_ms < at) {
+            return; // before the current owner, not merely before a timer poll
+        }
+        let edge_ms = now_ms;
         let now_ms = self.monotonic_now(now_ms);
-        if let Some((previous, armed)) = self.active_transition {
+        if let Some((previous, armed)) = self.active_transition && !new_game_edge {
             // Layout/focus churn while closing the drawer is not a sampled
             // physical frame. Keep the close kind and its retry budget: a
             // later local present must not be able to clear it accidentally.
@@ -293,6 +308,9 @@ impl ScanoutWatchdog {
                 if previous != kind { self.active_transition = Some((kind, armed)); }
                 return;
             }
+        }
+        if !pending || new_game_edge {
+            self.pending_game_edge = game_edge.then_some((kind, edge_ms));
         }
         self.active_transition = Some((kind, now_ms));
         self.transition_deadline_tripped = false;
@@ -1076,6 +1094,83 @@ mod tests {
         w.begin_game_exit(3_005);
         assert_eq!(w.repaint_wait_ms(3_006), Some(9));
         assert_eq!(w.poll_deadline(3_015), SwapchainRecoveryAction::RequestCompositorRepaint);
+    }
+
+    #[test]
+    fn m26l_exit_has_its_own_deadline_after_game_or_drawer_repaint_backoff() {
+        const FRAME: f32 = 1000.0 / 120.0;
+        for previous in [TransitionKind::GameLaunch, TransitionKind::OverlayDrawerClose,
+                         TransitionKind::WorkspaceReturn, TransitionKind::DisplayModeChange] {
+            for attempts in 0..=3_usize {
+                let mut w = ScanoutWatchdog::new(WatchdogConfig {
+                    target_refresh_hz: 120, blank_frame_deadline_ms: 10, ..Default::default()
+                });
+                for frame in 1..=120 {
+                    w.record_present(PresentOutcome::Ok { present_ms: FRAME }, frame * 1000 / 120);
+                }
+                let mut now = 1001;
+                w.begin_transition(previous, now);
+                for wait in [10, 20, 40].into_iter().take(attempts) {
+                    now += wait;
+                    assert_eq!(w.poll_deadline(now), SwapchainRecoveryAction::RequestCompositorRepaint);
+                }
+                let exit = now + 8;
+                w.begin_game_exit(exit);
+                assert_eq!(w.repaint_wait_ms(exit), Some(10), "{previous:?}, {attempts}");
+                // Earlier callbacks/physical drawer samples do not confirm the new foreground.
+                w.record_present(PresentOutcome::OkForeground, now);
+                assert!(!w.confirm_drawer_window(120, 120));
+                w.begin_game_exit(exit + 1);
+                w.begin_overlay_drawer_close(exit + 2);
+                w.begin_workspace_return(exit + 3);
+                assert_eq!(w.active_transition_kind(), Some(TransitionKind::GameExit));
+                assert_eq!(w.poll_deadline(exit + 9), SwapchainRecoveryAction::None);
+                assert_eq!(w.poll_deadline(exit + 10), SwapchainRecoveryAction::RequestCompositorRepaint);
+                assert_eq!(w.repaint_wait_ms(exit + 10), Some(20));
+                // Real IPC uses OkForeground for the owned launcher. It doesn't mint a frame.
+                w.record_present(PresentOutcome::OkForeground, exit + 17);
+                assert!(!w.health_summary().transition_pending);
+                assert_eq!(w.health_summary().healthy_presents, 120);
+                assert_eq!(w.health_summary().blank_frame_recoveries, attempts as u64 + 1);
+                assert!(!w.health_summary().safe_refresh_60hz_active);
+            }
+        }
+    }
+
+    #[test]
+    fn m26l_new_game_gets_a_bounded_window_but_late_exit_and_duplicates_do_not_rearm() {
+        let mut w = ScanoutWatchdog::new(WatchdogConfig { blank_frame_deadline_ms: 10, ..Default::default() });
+        w.begin_game_exit(0);
+        for due in [10, 30, 70] {
+            assert_eq!(w.poll_deadline(due), SwapchainRecoveryAction::RequestCompositorRepaint);
+        }
+        assert_eq!(w.repaint_wait_ms(71), None);
+        w.begin_game_launch(78);
+        w.begin_game_exit(70); // queued earlier than the new launch
+        assert_eq!(w.active_transition_kind(), Some(TransitionKind::GameLaunch));
+        for due in [88, 108, 148] {
+            w.begin_workspace_return(due - 2);
+            w.begin_game_launch(due - 1);
+            assert_eq!(w.repaint_wait_ms(due - 1), Some(1));
+            assert_eq!(w.poll_deadline(due), SwapchainRecoveryAction::RequestCompositorRepaint);
+        }
+        assert_eq!(w.repaint_wait_ms(149), None);
+        assert_eq!(w.health_summary().blank_frame_recoveries, 6);
+        assert_eq!(w.health_summary().healthy_presents, 0);
+    }
+
+    #[test]
+    fn m26l_late_but_current_exit_is_ordered_by_the_owner_not_the_timer() {
+        let mut w = ScanoutWatchdog::new(WatchdogConfig { blank_frame_deadline_ms: 10, ..Default::default() });
+        w.begin_game_launch(100);
+        assert_eq!(w.poll_deadline(110), SwapchainRecoveryAction::RequestCompositorRepaint);
+        w.begin_game_exit(105); // newer than the owned launch, delivered after the timer
+        assert_eq!(w.active_transition_kind(), Some(TransitionKind::GameExit));
+        assert_eq!(w.repaint_wait_ms(110), Some(10)); // timer never goes backward
+        w.begin_game_launch(104);
+        assert_eq!(w.active_transition_kind(), Some(TransitionKind::GameExit));
+        assert_eq!(w.poll_deadline(119), SwapchainRecoveryAction::None);
+        assert_eq!(w.poll_deadline(120), SwapchainRecoveryAction::RequestCompositorRepaint);
     }
 
     #[test]

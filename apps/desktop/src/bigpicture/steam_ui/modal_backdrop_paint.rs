@@ -92,6 +92,12 @@ fn paint_dimmed_backdrop(
     slots: Option<[egui::layers::ShapeIdx; 2]>,
     callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
 ) {
+    // Slot ownership is established by the caller. Replacing a submission
+    // must retire both old entries even if the new clip, extent or kernel
+    // cannot emit. In particular a dim-only fallback cannot leave old blur.
+    if let Some(slots) = slots {
+        for slot in slots { painter.set(slot, egui::Shape::Noop); }
+    }
     let rect = rect.intersect(painter.clip_rect());
     if !rect.is_finite() || !rect.is_positive() {
         return;
@@ -235,6 +241,10 @@ pub(crate) fn paint_launcher_qam_backdrop_with_footer(
         return;
     }
     let body = launcher_qam_exposed(bounds, panel_left);
+    // A stale aperture (e.g. while the root is resized) must not lay a
+    // second dim/blur over the body. Only its exact disjoint full-width
+    // continuation is eligible, whether Glow is available or not.
+    let footer = disjoint_launcher_footer(bounds, footer);
     for region in [body, footer] {
         let rect = region.intersect(painter.clip_rect());
         paint_background_glass_blur(painter, rect, BACKGROUND_GLASS_BLUR_CSS_PX, scale, e,
@@ -243,6 +253,13 @@ pub(crate) fn paint_launcher_qam_backdrop_with_footer(
     for region in [body, footer] {
         paint_background_glass_footer_dim(painter, region, QAM_BACKDROP_DIM, e);
     }
+}
+
+fn disjoint_launcher_footer(bounds: Rect, footer: Rect) -> Rect {
+    if bounds.is_finite() && bounds.is_positive() && footer.is_finite() && footer.is_positive()
+        && footer.left() == bounds.left() && footer.right() == bounds.right()
+        && footer.top() == bounds.bottom()
+    { footer } else { Rect::NOTHING }
 }
 
 /// Full-width bottom strip occupied by the semi-transparent global `.BasicFooter`
@@ -380,7 +397,7 @@ mod software {
     include!("modal_backdrop_software.rs");
 }
 #[cfg(test)]
-pub(crate) use software::blur_rgba8;
+pub(crate) use software::{blur_rgba8, blur_rgba8_pair};
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,6 +701,39 @@ mod tests {
         }
         assert!(alpha_changed);
         assert_ne!(glass, source, "RGB blur still real");
+    }
+
+    #[test]
+    fn w52_m26l_software_pair_uses_one_pre_glass_root_and_rejects_overlap() {
+        let (w,h)=(16,12);
+        let body=Rect::from_min_max(egui::pos2(3.,1.),egui::pos2(14.,6.));
+        let footer=Rect::from_min_max(egui::pos2(0.,6.),egui::pos2(16.,12.));
+        let mut source=vec![0u8;w*h*4];
+        for (i,p) in source.chunks_exact_mut(4).enumerate(){
+            let v=if i/w<6 {0}else{255};
+            p.copy_from_slice(&[v,v,v,70+(i%140) as u8]);
+        }
+        let kernel=BlurKernel::launcher_qam(1.5,1.).unwrap();
+        let mut first=source.clone();
+        let mut second=source.clone();
+        assert!(blur_rgba8(&mut first,w,h,body,&kernel));
+        assert!(blur_rgba8(&mut second,w,h,footer,&kernel));
+        let mut actual=source.clone();
+        assert!(blur_rgba8_pair(&mut actual,w,h,body,footer,&kernel));
+        for (i,p) in actual.chunks_exact(4).enumerate(){
+            let (x,y)=(i%w,i/w);
+            let expected=if y>=6 {&second}else if x>=3&&x<14&&y>=1 {&first}else{&source};
+            assert_eq!(p,&expected[i*4..i*4+4]);
+            assert_eq!(p[3],source[i*4+3]);
+        }
+        let mut sequential=first.clone();
+        assert!(blur_rgba8(&mut sequential,w,h,footer,&kernel));
+        assert_ne!(sequential,actual,"footer halo must not sample filtered body");
+        let mut bad=source.clone();
+        assert!(!blur_rgba8_pair(&mut bad,w,h,body,footer.with_min_y(5.),&kernel));
+        assert_eq!(bad,source);
+        assert!(!blur_rgba8_pair(&mut bad,w,h+1,body,footer,&kernel));
+        assert_eq!(bad,source);
     }
 
     #[test]

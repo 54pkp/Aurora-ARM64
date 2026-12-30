@@ -701,6 +701,7 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
         pad_details::trigger_threshold_row(false, false),
         pad_details::trigger_threshold_row(false, true),
         pad_details::rumble_intensity_row(),
+        pad_details::ui_haptics_row(),
     ]);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
@@ -1358,6 +1359,11 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
     } else {
         rows.extend(pad_details::steam_device_summary(pad, &cfg.families));
     }
+    // This one live target owns every device-calibration row in this paint.
+    // The model-key override is not safe for two indistinguishable endpoints.
+    let local_calibration = visit.as_ref().filter(|owner| owner.scope.is_some() && !owner.lost)
+        .and_then(|_| unique_calibration_target(pad, &snapshot.controllers, current_wake_epoch(),
+            client::ActionSetSummary::input_action_device_generation));
     let identify_allowed = visit.as_ref().and_then(|_| pad_details::scoped_preference_target(ctx, pad, &snapshot.controllers))
         .is_none_or(|target| pad_details::device_preference(ctx, &target).allow_identify);
     if identify_allowed && pad_details::addressable(&snapshot.controllers, pad)
@@ -1410,18 +1416,21 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
                 pad_test::ProbeReceipt::NoEndpoint.label()
             } else if !identify_allowed {
                 t!("Identification vibration is disabled for this controller")
-            } else if !cfg.calibration.rumble_enabled {
+            } else if local_calibration.as_ref().is_some_and(|target|
+                !cfg.calibration_for(&target.key).rumble_enabled) {
                 t!("Game rumble is disabled")
             } else {
                 pad_test::ProbeReceipt::Disabled.label()
             }.into(),
         });
     }
-    rows.push(controller_toggle("ctrl-rumble", t!("Game rumble"), cfg.calibration.rumble_enabled,
-        |c| &mut c.calibration.rumble_enabled));
-    rows.push(pad_details::rumble_intensity_row());
+    rows.push(device_game_rumble_row(visit.as_ref().zip(local_calibration.as_ref()), pad.has_rumble, &cfg));
+    // The backend has one global ergonomic gain and UI strength, not
+    // device-specific controls. Show their independent configured readbacks
+    // without presenting a device-owned action for a global mutation.
+    rows.extend(pad_details::global_haptics_readout(client::pads::ergonomics().rumble));
     if let Some(owner) = visit.as_ref() {
-        rows.extend(device_calibration_preference_rows(owner, pad, &snapshot.controllers, &cfg));
+        rows.extend(device_calibration_preference_rows(owner, local_calibration.as_ref(), &cfg));
         let input = owner.endpoint.input_key();
         if controller_calibration_scope(bp)
             && owner.resolve_quicktest(&snapshot.controllers).is_some_and(|resolved| std::ptr::eq(resolved, pad)) {
@@ -1505,13 +1514,23 @@ fn live_calibration_target(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
         .as_ref() == Some(target)
 }
 
+fn device_calibration_matches(cfg: &client::ControllerSettings, key: &str,
+    shown: client::PadCalibration, shown_override: Option<client::PadCalibration>) -> bool {
+    cfg.calibration_for(key) == shown && cfg.device_calibrations.get(key).copied() == shown_override
+}
+
+fn toggle_device_rumble(cfg: &mut client::ControllerSettings, key: &str, shown: client::PadCalibration) {
+    let mut next = shown;
+    next.rumble_enabled = !shown.rumble_enabled;
+    cfg.set_device_calibration(key.to_owned(), next);
+}
+
 fn device_calibration_edit(bp: &BigPicture, f: &mut Frame, ctx: &egui::Context,
     owner: &DeviceDetailVisit, target: &LocalCalibrationTarget, shown: client::PadCalibration,
     shown_override: Option<client::PadCalibration>, edit: impl FnOnce(&mut client::ControllerSettings),
 ) {
     let before = client::controller_settings();
-    if before.calibration_for(&target.key) != shown
-        || before.device_calibrations.get(&target.key).copied() != shown_override
+    if !device_calibration_matches(&before, &target.key, shown, shown_override)
         || !live_calibration_target(bp,f,ctx,owner,target)
     {
         f.actions.push(Action::Toast(t!("Controller or account changed. Open its details again.").into()));
@@ -1520,10 +1539,15 @@ fn device_calibration_edit(bp: &BigPicture, f: &mut Frame, ctx: &egui::Context,
     }
     let mut next = before.clone();
     edit(&mut next);
+    let disables_rumble = shown.rumble_enabled && !next.calibration_for(&target.key).rumble_enabled;
     let result = crate::app::commit_controller_preferences(&before,next,
         || live_calibration_target(bp,f,ctx,owner,target));
     if result.is_err() {
         f.actions.push(Action::Toast(t!("Could not confirm saved calibration. Check the controller and try again.").into()));
+    } else if disables_rumble && pulse_belongs_to_visit(
+        ctx.data(|data| data.get_temp::<u64>(device_pulse_visit_id())), Some(owner.nonce))
+    {
+        retire_device_pulse(ctx);
     }
     ctx.request_repaint();
 }
@@ -1597,11 +1621,28 @@ fn device_deadzone_row(key: &str, label: &str, owner: &DeviceDetailVisit,
         }))
 }
 
-fn device_calibration_preference_rows(owner: &DeviceDetailVisit, pad: &client::DetectedController,
-    pads: &[client::DetectedController], cfg: &client::ControllerSettings) -> Vec<Row> {
-    let Some(target) = (owner.scope.is_some() && !owner.lost).then(||
-        unique_calibration_target(pad,pads,current_wake_epoch(),client::ActionSetSummary::input_action_device_generation)).flatten()
-    else {
+fn device_game_rumble_row(target: Option<(&DeviceDetailVisit, &LocalCalibrationTarget)>,
+    has_motor: bool, cfg: &client::ControllerSettings) -> Row {
+    let Some((owner, target)) = target.filter(|(owner, _)| has_motor && owner.scope.is_some() && !owner.lost) else {
+        return Row::Info { label: t!("Game rumble").into(), value: t!("Input unavailable").into() };
+    };
+    let shown = cfg.calibration_for(&target.key);
+    let shown_override = cfg.device_calibrations.get(&target.key).copied();
+    let note = if shown_override.is_some() { t!("Per-controller calibration") }
+        else { t!("Use global calibration") };
+    let owner = owner.clone();
+    let target = target.clone();
+    toggle("ctrl-rumble", t!("Game rumble"), note, shown.rumble_enabled,
+        act(move |bp, f, ctx| {
+            device_calibration_edit(bp, f, ctx, &owner, &target, shown, shown_override, |next| {
+                toggle_device_rumble(next, &target.key, shown);
+            });
+        }))
+}
+
+fn device_calibration_preference_rows(owner: &DeviceDetailVisit, target: Option<&LocalCalibrationTarget>,
+    cfg: &client::ControllerSettings) -> Vec<Row> {
+    let Some(target) = target.cloned() else {
         return vec![Row::Info { label:t!("Per-controller calibration").into(),
             value:t!("Select an available controller with a unique calibration profile.").into() }];
     };
@@ -2285,6 +2326,61 @@ mod ui_w06_settings_controller {
         apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
         bp.sync_skin_with_ctx(&ctx);
         bp
+    }
+
+    #[test]
+    fn m26l_game_rumble_uses_device_override_and_inheritance_without_touching_peer() {
+        let mut cfg = client::ControllerSettings::default();
+        cfg.calibration.rumble_enabled = true;
+        cfg.calibration.left_deadzone = 0.17;
+        let global = cfg.calibration;
+        let a = "1234:0001";
+        let b = "1234:0002";
+        let mut pad = fixture_pad("a");
+        pad.vendor_id = 0x1234;
+        pad.product_id = 1;
+        pad.has_rumble = true;
+        let pads = [pad.clone()];
+        let endpoint = pad_details::DetailEndpoint::select(&pads, &pad).unwrap();
+        let owner = DeviceDetailVisit { endpoint, source: DetailSourceStamp {
+            generation: Some(1), native: None, fallback: None, wake: 7,
+        }, name: pad.name.clone(), lost: false,
+            scope: Some(pad_details::DevicePreferenceScope { owner: 1, epoch: 1 }), nonce: 1 };
+        let target = unique_calibration_target(&pad, &pads, 7, |_| Some(1)).unwrap();
+        assert_eq!(target.key, a);
+        let shown = cfg.calibration_for(a);
+        assert!(device_calibration_matches(&cfg, a, shown, None));
+        let Row::Toggle { on, note, .. } =
+            device_game_rumble_row(Some((&owner, &target)), true, &cfg) else { panic!() };
+        assert!(on);
+        assert_eq!(note, t!("Use global calibration"));
+        toggle_device_rumble(&mut cfg, a, shown);
+        assert_eq!(cfg.calibration, global);
+        assert_eq!(cfg.calibration_for(b), global);
+        assert!(!cfg.calibration_for(a).rumble_enabled);
+        let Row::Toggle { on, note, .. } =
+            device_game_rumble_row(Some((&owner, &target)), true, &cfg) else { panic!() };
+        assert!(!on);
+        assert_eq!(note, t!("Per-controller calibration"));
+        assert_eq!(cfg.calibration_for(a).left_deadzone, global.left_deadzone);
+        assert!(!cfg.device_calibrations.contains_key(b));
+        assert!(!device_calibration_matches(&cfg, a, shown, None), "old paint cannot replay");
+        let a_off = cfg.calibration_for(a);
+        toggle_device_rumble(&mut cfg, a, a_off);
+        assert!(cfg.calibration_for(a).rumble_enabled);
+        cfg.calibration.rumble_enabled = false;
+        assert!(cfg.calibration_for(a).rumble_enabled, "explicit override does not follow global");
+        assert!(!cfg.calibration_for(b).rumble_enabled, "peer still inherits");
+        assert!(!device_calibration_matches(&cfg, b, global, None));
+        cfg.clear_device_calibration(a);
+        assert!(!cfg.calibration_for(a).rumble_enabled);
+        assert_eq!(cfg.calibration_for(a), cfg.calibration_for(b));
+        assert!(matches!(device_game_rumble_row(None, true, &cfg), Row::Info { .. }));
+        assert!(matches!(device_game_rumble_row(None, false, &cfg), Row::Info { .. }));
+        assert!(matches!(device_game_rumble_row(Some((&owner, &target)), false, &cfg), Row::Info { .. }));
+        let mut lost = pad.clone();
+        lost.has_rumble = false;
+        assert!(owner.endpoint.resolve(&[lost]).is_none(), "motor capability loss retires the exact visit");
     }
 
     #[test]
