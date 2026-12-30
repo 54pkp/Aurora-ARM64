@@ -7966,7 +7966,7 @@ fn paint_account_game_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, i
             && bp.manage.account_privacy.begin_review(scope, &f.app.state, frame, action_id, !private) {
             bp.focus.take_press(); bp.focus.pause_frame();
             bp.focus.current = Some(cancel_id); bp.focus.by_pointer = false; bp.focus.moved = true;
-            bp.preferred = Some(cancel);
+            bp.preferred = Some(cancel_id);
             ui.ctx().request_repaint();
         } else if refresh && account_privacy_scope(bp, ui, f, id) == Some(scope) {
             bp.manage.account_privacy.read(scope, &f.app.client, &f.app.state);
