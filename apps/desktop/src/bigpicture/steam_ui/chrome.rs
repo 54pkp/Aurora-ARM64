@@ -1396,8 +1396,11 @@ fn footer_fresh_click(ui:&Ui, response:&egui::Response, scope:&FooterScope, pres
     let released=ui.input(|i|i.pointer.primary_released());
     let retained=!ctx.will_discard();
     // Response queries may acquire the Context lock. Resolve them before data_mut.
-    let clicked=released && response.clicked();
-    let pressed_here=pressed && response.is_pointer_button_down_on() && !released;
+    // egui can nominate a nearby widget even from outside its clipped slot.
+    // Require both pointer edges to actually land in that slot, in layer coordinates.
+    let in_slot = response.interact_pointer_pos().is_some_and(|pos| response.interact_rect.contains(pos));
+    let clicked=released && in_slot && response.clicked();
+    let pressed_here=pressed && in_slot && response.is_pointer_button_down_on() && !released;
     ctx.data_mut(|d| {
         let previous=d.get_temp::<FooterPressStamp>(key);
         let current=previous.filter(|p|p.scope==*scope && p.press==press && p.rect==hit
@@ -4091,11 +4094,14 @@ fn draw_footer_items_with_menu_cap(
         if storage_page && matches!(press, Press::X | Press::Y)
             && !settings_storage_edge_allowed(*press, bp.settings_storage_footer(ui.ctx()))
         { continue; }
-        let hit = Rect::from_center_size(
-            item_rect.center(),
-            vec2(item_rect.width(), item_rect.height().max(min_target)),
-        )
-        .intersect(bar_rect);
+        // The legend ink is deliberately offset below the bar's center. Fit
+        // its target inside the reserved band rather than clipping away part
+        // of the minimum touch height on compact viewports.
+        let height = item_rect.height().max(min_target).min(bar_rect.height());
+        let top = (item_rect.center().y - 0.5 * height)
+            .max(bar_rect.top()).min(bar_rect.bottom() - height);
+        let hit = Rect::from_min_max(pos2(item_rect.left(), top), pos2(item_rect.right(), top + height))
+            .intersect(bar_rect);
         // The paint slots are ordered left-to-right; expanded touch targets
         // share the gap but never steal a neighbouring action on narrow bars.
         let left = i.checked_sub(1).map_or(bar_rect.left(), |j|
@@ -5006,6 +5012,7 @@ mod tests {
             install_chrome_footer_test_fonts(&ctx);
             let mut bp = BigPicture::default();
             bp.active = true;
+            bp.settings.set_accessibility_for_test(Default::default());
             bp.skin.set_skin(ActiveSkin::SteamGameMode);
             bp.stack.push(page.clone());
             bp.manage.property_tab = tab;
@@ -5029,7 +5036,8 @@ mod tests {
             assert!(scope.allows(Some(Press::Guide)));
             let id = Id::unique(("bp-steam-footer", &scope, 0usize, &label));
             let rect = ctx.read_response(id).expect("narrow usable Menu target").rect;
-            assert!(screen.contains_rect(rect) && rect.width() > 0.0 && rect.height() >= paint::MIN_HIT_TARGET_PX);
+            assert!(screen.contains_rect(rect) && rect.width() > 0.0 && rect.height() >= paint::MIN_HIT_TARGET_PX,
+                "compact Menu hit {rect:?} on {tab:?}, {scenario}, pad={pad}");
             let pos = rect.center();
             let edge = |pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
                 pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
@@ -7335,6 +7343,8 @@ mod tests {
             install_chrome_footer_test_fonts(&ctx);
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0 / ppp, 1080.0 / ppp));
             let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.settings.set_accessibility_for_test(Default::default());
             bp.skin.set_skin(ActiveSkin::SteamGameMode);
 
             let modes = [
@@ -7430,6 +7440,17 @@ mod tests {
                 let _ = run_footer(&mut bp, mode, picture, click_at(above, true));
                 let _ = run_footer(&mut bp, mode, picture, click_at(above, false));
                 assert_eq!(bp.pointer_hint.take(), None);
+
+                // A near miss is within egui's widget-picking radius. Neither
+                // entering after press nor leaving before release is a footer click.
+                let x = hit_rect.center().x;
+                let inside = pos2(x, hit_rect.top() + 1.0 / ppp);
+                let outside = pos2(x, hit_rect.top() - 1.0 / ppp);
+                for (down, up) in [(outside, inside), (inside, outside)] {
+                    let _ = run_footer(&mut bp, mode, picture, click_at(down, true));
+                    let _ = run_footer(&mut bp, mode, picture, click_at(up, false));
+                    assert_eq!(bp.pointer_hint.take(), None, "crossed Back edge at {ppp} ppp");
+                }
 
                 // Click on the painted scaled Back target must queue Press::B.
                 let pos = hit_rect.center();
