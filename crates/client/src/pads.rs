@@ -10509,6 +10509,74 @@ mod w25_native_sample_tests {
     }
 
     #[test]
+    fn m27a_saved_trigger_thresholds_do_not_retrigger_or_leak_across_layers() {
+        use NativeSource as S;
+        use NativeTarget as T;
+        use haptics::{ControllerErgonomicsProfile as Profile, DualStageTriggerConfig as Config,
+            TriggerResponseMode as Mode};
+        let manual = Profile {
+            left_trigger: Config {
+                soft_pull_threshold: 0.36, full_pull_threshold: 0.76, ..Default::default()
+            },
+            right_trigger: Config {
+                mode: Mode::HipFireAggressive, soft_pull_threshold: 0.27,
+                full_pull_threshold: 0.88, ..Default::default()
+            },
+            ..Default::default()
+        };
+        let saved = manual.to_json().unwrap();
+        let readback = Profile::from_json(&saved).unwrap();
+        assert_eq!(readback.left_trigger, manual.left_trigger);
+        assert_eq!(readback.right_trigger, manual.right_trigger);
+        let cfg = [readback.left_trigger, readback.right_trigger];
+
+        let entries = std::collections::BTreeMap::from([
+            (S::LtSoft, T::A), (S::LtFull, T::B), (S::RtSoft, T::X), (S::RtFull, T::Y),
+        ]);
+        let replacement = std::collections::BTreeMap::from([
+            (S::LtSoft, T::X), (S::LtFull, T::Y), (S::RtSoft, T::A), (S::RtFull, T::B),
+        ]);
+        let commands = NativeCommandBank::new();
+        let a = serde_json::json!({"device":"synthetic","set":"walking"});
+        let b = serde_json::json!({"device":"synthetic","set":"driving"});
+        let lane_a = Some(((1,2,3,4),Some(7),Some((&a,None)),&entries,&commands));
+        let lane_b = Some(((1,2,3,4),Some(7),Some((&b,None)),&replacement,&commands));
+        let start = ActionDeviceInstant::now();
+        let mut gate = NativeSourceGate::default();
+        let mut update = |route, travel: [f32; 2], present, ms| {
+            let now = start + ActionDeviceDuration::from_millis(ms);
+            let raw = travel.map(|v| (v * 32767.0).round() as i16);
+            let (down, blocked) = gate.sample_native_sources(
+                route, 0, raw, cfg, 0.1, [Default::default(); 2], [None; 2], present, now,
+            );
+            let mut output = crate::vpad::VirtualPadState::default();
+            gate.project_programs(route, down, blocked, now).apply(&mut output);
+            output.buttons
+        };
+        let soft = T::A.mask() | T::X.mask();
+        let both = soft | T::B.mask() | T::Y.mask();
+        let known = [true; 2];
+        assert_eq!(update(lane_a, [0.0, 0.0], known, 0), 0);
+        // Press points honor the saved thresholds, not built-in defaults.
+        assert_eq!(update(lane_a, [0.355, 0.265], known, 10), 0);
+        assert_eq!(update(lane_a, [0.365, 0.275], known, 11), soft);
+        assert_eq!(update(lane_a, [0.355, 0.265], known, 12), soft);
+        assert_eq!(update(lane_a, [0.365, 0.275], known, 13), soft);
+        assert_eq!(update(lane_a, [0.765, 0.885], known, 14), both);
+        assert_eq!(update(lane_a, [0.755, 0.875], known, 15), both);
+        assert_eq!(update(lane_a, [0.765, 0.885], known, 16), both);
+        assert_eq!(update(lane_a, [0.72, 0.84], known, 17), soft);
+        // Switching twice while held retires both mappings immediately.
+        assert_eq!(update(lane_b, [0.82, 0.92], known, 18), 0);
+        assert_eq!(update(lane_b, [0.0, 0.0], [false, true], 19), 0);
+        assert_eq!(update(lane_b, [0.82, 0.92], known, 20), T::B.mask());
+        assert_eq!(update(lane_a, [0.82, 0.92], known, 21), 0);
+        assert_eq!(update(lane_a, [0.0, 0.0], known, 22), 0);
+        assert_eq!(update(lane_a, [0.365, 0.275], known, 23), soft);
+        assert_eq!(update(lane_a, [0.0, 0.0], known, 24), 0);
+    }
+
+    #[test]
     fn w52_native_trigger_config_edit_does_not_seed_double_press() {
         use NativeSource as S;
         use NativeTarget as T;

@@ -1,6 +1,8 @@
 //! Native mapped trigger stages, with release admission independent of analog
 //! output. One instance belongs to one existing NativeSourceGate/endpoint.
-use super::haptics::{DualStageTriggerConfig, DualStageTriggerState, TriggerOutput};
+use super::haptics::{
+    DualStageTriggerConfig, DualStageTriggerState, TriggerOutput, TRIGGER_STAGE_RELEASE_BAND,
+};
 
 #[derive(Default)]
 struct Axis {
@@ -35,7 +37,16 @@ impl Axis {
             self.floor = floor;
             self.release_floor = release_floor;
             self.waiting = true;
+            // If calibration already masks the requested soft point, keep
+            // neutral authoritative and separate it from the next press.
+            // An explicit soft point above the floor and the analog curve
+            // remain untouched.
             self.state.set_config(DualStageTriggerConfig {
+                soft_pull_threshold: if config.soft_pull_threshold <= floor {
+                    floor + TRIGGER_STAGE_RELEASE_BAND
+                } else {
+                    config.soft_pull_threshold
+                },
                 full_pull_threshold: config.full_pull_threshold.max(floor + 0.05),
                 ..config
             });
@@ -303,6 +314,53 @@ mod tests {
             [output(false, false), output(true, false)]);
         assert_eq!(stages.sample([raw(0.56), raw(0.49)], [low; 2], 0.50, false).outputs,
             [output(true, true), output(false, false)]);
+    }
+
+    #[test]
+    fn m27a_trigger_calibrated_neutral_cannot_repeatedly_press() {
+        let cfg = DualStageTriggerConfig {
+            soft_pull_threshold: 0.05, full_pull_threshold: 0.50, ..Default::default()
+        };
+        let mut stages = TriggerStages::default();
+        let first = stages.sample([0; 2], [cfg; 2], 0.50, true);
+        assert_eq!(first.blocked, [true; 2]);
+
+        for value in [0.496, 0.507, 0.498, 0.514] {
+            assert_eq!(stages.sample([raw(value), 0], [cfg; 2], 0.50, false).outputs[0],
+                output(false, false));
+        }
+        assert_eq!(stages.sample([raw(0.528), 0], [cfg; 2], 0.50, false).outputs[0],
+            output(true, false));
+        assert_eq!(stages.sample([raw(0.509), 0], [cfg; 2], 0.50, false).outputs[0],
+            output(true, false));
+        // The old full threshold floor+0.05 and strict immediate neutral apply.
+        assert_eq!(stages.sample([raw(0.557), 0], [cfg; 2], 0.50, false).outputs[0],
+            output(true, true));
+        assert_eq!(stages.sample([0; 2], [cfg; 2], 0.50, false).outputs[0],
+            output(false, false));
+        assert_eq!(stages.sample([raw(0.509), 0], [cfg; 2], 0.50, false).outputs[0],
+            output(false, false));
+    }
+
+    #[test]
+    fn m27a_hip_fire_keeps_direct_full_phase_during_soft_threshold_dither() {
+        for mode in [Mode::HipFireExclusive, Mode::HipFireAggressive] {
+            let cfg = [config(mode); 2];
+            let mut stages = TriggerStages::default();
+            stages.sample([0; 2], cfg, 0.1, true);
+            for v in [0.905, 0.894, 0.905] {
+                assert_eq!(stages.sample([raw(v), 0], cfg, 0.1, false).outputs[0],
+                    output(false, true));
+            }
+            for v in [0.865, 0.254, 0.246, 0.254] {
+                assert_eq!(stages.sample([raw(v), 0], cfg, 0.1, false).outputs[0],
+                    output(false, false));
+            }
+            assert_eq!(stages.sample([raw(0.217), 0], cfg, 0.1, false).outputs[0],
+                output(false, false));
+            assert_eq!(stages.sample([raw(0.254), 0], cfg, 0.1, false).outputs[0],
+                output(true, false));
+        }
     }
 
     #[test]
