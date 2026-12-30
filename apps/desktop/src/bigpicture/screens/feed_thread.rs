@@ -5,7 +5,7 @@ use client::{FriendThreadActionPending, FriendThreadActionReply, HomeFriendThrea
     HomeFriendThreadPending, HomeFriendThreadReply, HomeFriendThreadVisit};
 use client::feed::{FriendThreadActionEffect, FriendThreadIntent, FriendThreadRating};
 use crate::app::SteamApp;
-use crate::bigpicture::input::Press;
+use crate::bigpicture::{focus::Scroller, input::Press, osk::ActivityCursor};
 use crate::bigpicture::steam_ui::detail::{FriendOverflowBack, thread_action_card::{self as card, Actions, Choice}};
 use client::feed::{FriendStatusThread, FriendThreadComment, FriendThreadCursor, FriendThreadReadError, FriendThreadView, Post, PostKind};
 use egui::{Context, Id, Ui};
@@ -85,6 +85,67 @@ struct Reader {
     revision: u64,
     actions: Actions,
     intent: Option<ActionIntent>,
+    resume: Option<ParkedReply>,
+    editor_scroll: Option<ThreadScroll>,
+    scale: f32,
+}
+
+// A Home parent may hold at most one settled, local draft. The handoff
+// contains no visit lease, rows, action offer, pending request or input.
+struct ParkedReply {
+    origin: Origin,
+    home_epoch: u64,
+    family: u64,
+    text: String,
+    cursor: Option<ActivityCursor>,
+    scroll: ThreadScroll,
+}
+
+impl ParkedReply {
+    fn matches(&self, origin: Origin, home_epoch: u64, family: u64) -> bool {
+        self.origin == (Origin { reader_epoch: self.origin.reader_epoch, ..origin })
+            && self.home_epoch == home_epoch && self.family == family
+    }
+
+    fn parent_current(&self, bp: &BigPicture, app: &SteamApp, ctx: &Context) -> bool {
+        bp.page() == Page::Tab(Tab::Home) && bp.page_focus_epoch == self.home_epoch
+            && uncovered(bp, app, ctx) && app.qam_identity_epochs().0 == self.origin.login
+            && i18n::language().steam_name() == self.origin.language
+            && HomeFriendThreadVisit::verified_home_family(&app.state) == Some(self.family)
+            && current_home_shared_post(&app.state, self.origin.owner, self.origin.launch,
+                self.origin.language, self.origin.event).is_some()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ThreadScroll { pos: f32, target: f32, scale: f32 }
+
+impl ThreadScroll {
+    fn capture(scroll: &Scroller, scale: f32) -> Self {
+        Self { pos: scroll.pos, target: scroll.target, scale }
+    }
+
+    fn restore(self, scale: f32) -> Scroller {
+        let factor = if self.scale.is_finite() && self.scale > 0.0
+            && scale.is_finite() && scale > 0.0 { scale / self.scale } else { 1.0 };
+        let finite = |value: f32| { let scaled=value*factor; if scaled.is_finite() { scaled.max(0.0) } else { 0.0 } };
+        let mut scroll=Scroller::default();
+        scroll.pos=finite(self.pos);
+        scroll.target=finite(self.target);
+        scroll
+    }
+}
+
+fn park_key(ctx: &Context) -> Id { Id::new(("native-home-thread-draft-return",ctx.viewport_id())) }
+
+fn take_parked(ctx: &Context, origin: Origin, home_epoch: u64, family: u64) -> Option<ParkedReply> {
+    let key=park_key(ctx);
+    ctx.data_mut(|d| {
+        let candidate=d.get_temp::<Arc<ParkedReply>>(key);
+        d.remove::<Arc<ParkedReply>>(key);
+        candidate.filter(|p| p.matches(origin,home_epoch,family))
+            .and_then(|p| Arc::try_unwrap(p).ok())
+    })
 }
 
 /// Correlates the exact current UI intent with the actor's opaque review
@@ -132,7 +193,15 @@ fn retire(ctx:&Context) {
     }
 }
 pub(super) fn retire_elsewhere(bp: &BigPicture, ctx: &Context) {
-    if real_pass(ctx) && Origin::of_page(bp).is_none() {retire(ctx);}
+    if !real_pass(ctx) { return; }
+    if Origin::of_page(bp).is_none() { retire(ctx); }
+    let key=park_key(ctx);
+    ctx.data_mut(|d| {
+        if d.get_temp::<Arc<ParkedReply>>(key).is_some_and(|p| bp.page()!=Page::Tab(Tab::Home)
+            || bp.steam_home_tab!=HomeTab::Friends || bp.page_focus_epoch!=p.home_epoch) {
+            d.remove::<Arc<ParkedReply>>(key);
+        }
+    });
 }
 pub(super) fn owns_page(bp:&BigPicture)->bool {Origin::of_page(bp).is_some()}
 pub(super) fn editor_open(ctx:&Context)->bool {
@@ -159,9 +228,14 @@ pub(super) fn capture_editor(bp:&mut BigPicture,ctx:&Context,app:&SteamApp,
     presses:&mut Vec<(Press,bool)>,allowed:bool)
 {
     if !real_pass(ctx) {return;}
+    let cover=presses.iter().find(|(p,_)|matches!(p,Press::Guide|Press::QuickAccess)).copied();
+    let key_parked=park_key(ctx);
+    let parked=ctx.data(|d| d.get_temp::<Arc<ParkedReply>>(key_parked));
+    if parked.is_some_and(|p| !allowed || cover.is_some() || !p.parent_current(bp,app,ctx)) {
+        ctx.data_mut(|d| d.remove::<Arc<ParkedReply>>(key_parked));
+    }
     let Some(stored)=saved(ctx) else{return;};
     let Ok(mut reader)=stored.lock() else {return;};
-    let cover=presses.iter().find(|(p,_)|matches!(p,Press::Guide|Press::QuickAccess)).copied();
     let owned=allowed && uncovered(bp,app,ctx) && reader.origin.source(bp,app)
         .is_some_and(|post|reader.visit.is_current(&app.state,post,reader.origin.language));
     let editor=reader.actions.editor.is_some();
@@ -221,7 +295,23 @@ pub(super) fn consume_back(bp:&mut BigPicture,ctx:&Context,app:&SteamApp,from_ke
     let stored=saved(ctx)?;
     let mut reader=stored.lock().ok()?;
     if reader.origin!=origin || !uncovered(bp,app,ctx) || !reader.actions.engaged() {return None;}
-    if !fresh {return Some(FriendOverflowBack::Duplicate);}
+    if !fresh || reader.actions.editor.is_some() {return Some(FriendOverflowBack::Duplicate);}
+    // A reviewed, pending or unconfirmed send is still cancelled by the
+    // original action path; a settled local draft alone may follow the pop.
+    if reader.actions.pending.is_none() && reader.actions.offer.is_none() && !reader.actions.sending
+        && reader.pending.is_none() && card::valid_reply(&reader.actions.draft)
+        && reader.actions.availability.0==Some(true)
+        && reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current)
+        && origin.source(bp,app).is_some_and(|post|reader.visit.is_current(&app.state,post,origin.language))
+        && let Some(family)=HomeFriendThreadVisit::verified_home_family(&app.state) {
+        let scroll=reader.editor_scroll.unwrap_or_else(||ThreadScroll::capture(bp.scroller("page"),reader.scale));
+        let parked=ParkedReply {origin,home_epoch:origin.reader_epoch.wrapping_add(1),family,
+            text:std::mem::take(&mut reader.actions.draft),cursor:reader.actions.cursor.take(),scroll};
+        let slot=park_key(ctx);
+        ctx.data_mut(|d|d.insert_temp(slot,Arc::new(parked)));
+        reader.set_failed(Stage::Unavailable);
+        return None; // ROOT owns the existing ordinary Back and parent restore.
+    }
     let focus=reader.cancel_action(ctx);
     ctx.data_mut(|d|d.insert_temp(fence_key,BackFence{origin,frame,keyboard:from_keys}));
     bp.focus.take_press();
@@ -242,15 +332,19 @@ pub(super) fn open(
     { return; }
     let Some(post) = current_home_shared_post(&f.app.state, owner, launch, language, event) else { return; };
     let Some(visit) = HomeFriendThreadVisit::open(&f.app.state, post, language) else { return; };
+    let Some(family)=HomeFriendThreadVisit::verified_home_family(&f.app.state) else {return;};
+    let home_epoch=bp.page_focus_epoch;
     bp.focus.current = Some(object);
     bp.open(Page::CommunityNews(owner, View::feed(event, object, launch, login, language)), f.now);
     let Some(origin) = Origin::of_page(bp).filter(|p| p.owner == owner && p.event == event
         && p.object == object && p.launch == launch && p.login == login && p.language == language)
     else { return; };
+    let resume=take_parked(ui.ctx(),origin,home_epoch,family);
     let key = key(ui.ctx().viewport_id());
     ui.ctx().data_mut(|d| d.insert_temp(key, Arc::new(Mutex::new(Reader {
         origin, visit, stage: Stage::Initial, rows: Vec::new(), cursor: None, pending: None,
         access: None, revision: 0, actions:Actions::default(), intent:None,
+        resume, editor_scroll:None, scale:f.s,
     }))));
 }
 
@@ -259,24 +353,14 @@ fn can_append(rows: &[FriendThreadComment], next: &[FriendThreadComment]) -> boo
     rows.len() == seen.len() && next.iter().all(|r| r.id != 0 && seen.insert(r.id))
 }
 
-/// If an explicit pagination/retry anchor still owns focus after the
-/// receipt, land on the first newly visible row, not the moving bottom
-/// button. An empty/filtered result retains the actual notice anchor.
-/// A failed read owns no old content and returns to the heading.
-fn read_receipt_focus(screen:Id,previous:Stage,previous_count:usize,stage:Stage,
-    rows:&[FriendThreadComment],anchor_focused:bool)->Option<Id>{
-    if !anchor_focused || !matches!(previous,Stage::LoadingOlder|Stage::LoadingFirst) {return None;}
-    if !stage.has_verified_content(){return Some(screen.with("heading"));}
-    rows.get(previous_count).map(|row|screen.with((row.id,0)))
-        .or(Some(status_thread::home_history_anchor(screen)))
-}
-
 impl Reader {
     fn set_failed(&mut self, stage: Stage) {
         self.visit.cancel_actions();
         self.actions.cancel();
         self.actions.availability=(None,None);
         self.intent=None;
+        self.resume=None;
+        self.editor_scroll=None;
         self.rows.clear();
         self.cursor = None;
         self.pending = None;
@@ -419,6 +503,7 @@ impl Reader {
         let screen=self.origin.screen(ctx.viewport_id());
         if choice==Choice::Edit && self.actions.availability.0==Some(true) && self.actions.offer.is_none() {
             self.visit.cancel_actions(); self.intent=None;
+            self.editor_scroll=Some(ThreadScroll::capture(bp.scroller("page"),f.s));
             self.actions.set_return(choice); self.actions.open_editor(ctx,screen);
             self.actions.feedback=None; bp.focus.take_press(); bp.recording_fresh_a=false;
             crate::overlay::revoke_pending_screenshot(); ctx.request_repaint(); return;
@@ -499,10 +584,11 @@ pub(super) fn page(
         let previous=reader.stage;
         let previous_count=reader.rows.len();
         let previous_revision=reader.revision;
-        let anchor_focused=bp.focus.current==Some(status_thread::home_history_anchor(screen));
+        let anchor_focused=bp.focus.current==Some(status_thread::history_anchor(screen))
+            && bp.focus.last_dir.is_none();
         reader.poll();
         if reader.revision!=previous_revision {
-            if let Some(focus)=read_receipt_focus(screen,previous,previous_count,reader.stage,
+            if let Some(focus)=status_thread::history_receipt_focus(screen,previous,previous_count,reader.stage,
                 &reader.rows,anchor_focused){
                 bp.focus.current=Some(focus);
                 bp.focus.by_pointer=false;
@@ -521,9 +607,34 @@ pub(super) fn page(
         }
     }
     let display = reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current);
+    if real_pass && display && let Some(parked)=reader.resume.take() {
+        if reader.actions.availability.0==Some(true)
+            && HomeFriendThreadVisit::verified_home_family(&f.app.state)==Some(parked.family) {
+            reader.actions.draft=parked.text;
+            reader.actions.cursor=parked.cursor;
+            reader.actions.set_return(Choice::Edit);
+            reader.actions.advance();
+            reader.editor_scroll=Some(parked.scroll);
+            bp.focus.current=Some(reader.actions.focus(screen));
+            bp.focus.by_pointer=false;
+            bp.focus.moved=true;
+            bp.focus.take_press();
+            bp.recording_fresh_a=false;
+        }
+    }
     if reader.actions.editor.is_some() && display {
         reader.actions.draw_editor(bp,ui,f,screen);
         return f.view.height();
+    }
+    let mut top=top;
+    if real_pass && display {
+        reader.scale=f.s;
+        if let Some(scroll)=reader.editor_scroll.take() {
+            let before=bp.scroller("page").pos;
+            let restored=scroll.restore(f.s);
+            *bp.scroller("page")=restored;
+            top+=before-restored.pos;
+        }
     }
     let rows = if display { &reader.rows[..] } else { &[] };
     let stage = if !display && reader.stage.has_verified_content() { Stage::Unknown } else { reader.stage };
@@ -597,6 +708,32 @@ mod tests {
         assert_eq!(completed.recv_timeout(Duration::from_secs(15))
             .expect("empty ROOT retirement must finish without recursively locking Context"), 4);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn w52_home_reply_parks_once_for_exact_return_epoch_thread_and_family() {
+        let ctx=Context::default();
+        let event=Id::new("synthetic-reply-a");
+        let origin=Origin{owner:7,event,object:home::status_thread_object(event),launch:2,login:3,
+            language:"english",reader_epoch:4};
+        let slot=park_key(&ctx);
+        let make=|| Arc::new(ParkedReply{origin,home_epoch:5,family:9,text:"\u{56de}\u{590d}\u{1f642}".repeat(96),
+            cursor:None,scroll:ThreadScroll{pos:72.0,target:80.0,scale:1.0}});
+        let reopened=Origin{reader_epoch:6,..origin};
+        for (next,parent,family) in [
+            (Origin{event:Id::new("other"),..reopened},5,9), (Origin{owner:8,..reopened},5,9),
+            (Origin{login:4,..reopened},5,9), (Origin{launch:3,..reopened},5,9),
+            (Origin{language:"schinese",..reopened},5,9), (reopened,6,9), (reopened,5,10),
+        ] {
+            ctx.data_mut(|d|d.insert_temp(slot,make()));
+            assert!(take_parked(&ctx,next,parent,family).is_none());
+            assert!(take_parked(&ctx,reopened,5,9).is_none());
+        }
+        ctx.data_mut(|d|d.insert_temp(slot,make()));
+        let draft=take_parked(&ctx,reopened,5,9).unwrap();
+        assert_eq!(draft.text,"\u{56de}\u{590d}\u{1f642}".repeat(96));
+        assert_eq!((draft.scroll.restore(1.5).pos,draft.scroll.restore(1.5).target),(108.0,120.0));
+        assert!(take_parked(&ctx,reopened,5,9).is_none());
     }
 
     #[test]
@@ -701,20 +838,20 @@ mod tests {
     #[test]
     fn w52_home_thread_expanding_comments_preserves_exact_old_reader_position() {
         let scope=Id::new(("synthetic-reader",1u64));
-        let anchor=status_thread::home_history_anchor(scope);
-        let same_named_other=status_thread::home_history_anchor(scope.with(2));
+        let anchor=status_thread::history_anchor(scope);
+        let same_named_other=status_thread::history_anchor(scope.with(2));
         assert_ne!(anchor,same_named_other);
         let rows=[comment(10),comment(20),comment(30),comment(40)];
-        assert_eq!(read_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Ready,&rows,true),
+        assert_eq!(status_thread::history_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Ready,&rows,true),
             Some(scope.with((30u64,0i32))));
-        assert_eq!(read_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Filtered,&rows[..2],true),Some(anchor));
-        assert_eq!(read_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Limit,&rows,true),
+        assert_eq!(status_thread::history_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Filtered,&rows[..2],true),Some(anchor));
+        assert_eq!(status_thread::history_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Limit,&rows,true),
             Some(scope.with((30u64,0i32))));
-        assert_eq!(read_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Unknown,&[],true),Some(scope.with("heading")));
-        assert_eq!(read_receipt_focus(scope,Stage::LoadingFirst,0,Stage::Error,&[],true),Some(scope.with("heading")));
-        assert_eq!(read_receipt_focus(scope,Stage::LoadingFirst,0,Stage::Empty,&[],true),Some(anchor));
-        assert_eq!(read_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Ready,&rows,false),None);
-        assert_eq!(read_receipt_focus(scope,Stage::Ready,2,Stage::Ready,&rows,true),None);
+        assert_eq!(status_thread::history_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Unknown,&[],true),Some(scope.with("heading")));
+        assert_eq!(status_thread::history_receipt_focus(scope,Stage::LoadingFirst,0,Stage::Error,&[],true),Some(scope.with("heading")));
+        assert_eq!(status_thread::history_receipt_focus(scope,Stage::LoadingFirst,0,Stage::Empty,&[],true),Some(anchor));
+        assert_eq!(status_thread::history_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Ready,&rows,false),None);
+        assert_eq!(status_thread::history_receipt_focus(scope,Stage::Ready,2,Stage::Ready,&rows,true),None);
     }
 
     #[test]
