@@ -123,6 +123,14 @@ impl OfflineUnavailable {
         }
     }
 
+    /// The actor currently reports offline startup failure as fixed text.
+    /// This is a presentation classification only, never a cache/permission
+    /// check. Do not accept a substring, appended diagnostic, or translated text.
+    pub fn is_startup_reason(reason: &str) -> bool {
+        [Self::InvalidAccount, Self::NoCachedAccount, Self::AccountMismatch, Self::CorruptCache]
+            .into_iter().any(|unavailable| unavailable.reason() == reason)
+    }
+
     /// Offline startup failures require a prior online sign-in rather than an automatic retry loop.
     pub const fn is_retryable(self) -> bool {
         false
@@ -1853,6 +1861,20 @@ mod tests {
         assert_eq!(playtime_totals(&dup_slice), vec![(570, 240, 60)]);
         assert_eq!(reconnect_playtime_minutes(Some(100), &dup_slice, 570), Some(101));
         assert_eq!(reconnect_playtime_minutes(None, &dup_slice, 570), Some(1));
+    }
+
+    #[test]
+    fn w52_offline_startup_reason_is_exact_and_never_a_permission() {
+        for cause in [OfflineUnavailable::InvalidAccount, OfflineUnavailable::NoCachedAccount,
+            OfflineUnavailable::AccountMismatch, OfflineUnavailable::CorruptCache] {
+            assert!(OfflineUnavailable::is_startup_reason(cause.reason()));
+            assert!(!cause.is_retryable());
+            assert!(!OfflineUnavailable::is_startup_reason(&format!("{} (detail)", cause.reason())));
+        }
+        for unrelated in ["", "Offline", "The login session expired, try again",
+            "request timed out", "No personal license"] {
+            assert!(!OfflineUnavailable::is_startup_reason(unrelated));
+        }
     }
 
     #[test]
