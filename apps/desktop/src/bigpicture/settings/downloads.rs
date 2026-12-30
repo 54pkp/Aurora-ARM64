@@ -1651,7 +1651,7 @@ mod extension_availability_tests {
         assert_ne!(step.menu.unwrap().entries[1].0, early.entries[1].0, "new identical catalog has new request key");
         let empty = native_region_row("auto".into(), vec![("auto".into(), "Automatic".into())],
             scope, RegionProbeStatus::CatalogChecking, Some(91));
-        assert!(matches!(empty, Row::Choice { step, .. } if step.menu.is_some_and(|menu| menu.entries.is_empty())));
+        assert!(matches!(empty, Row::Choice { step, .. } if step.menu.as_ref().is_some_and(|menu| menu.entries.is_empty())));
     }
 
     #[test]

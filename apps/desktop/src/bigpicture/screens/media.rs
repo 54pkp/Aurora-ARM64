@@ -11857,7 +11857,7 @@ mod tests {
     #[test]
     fn w52_manual_discard_review_actual_focus_and_warning_layout_at_locales() {
         let viewport=egui::ViewportId::ROOT;
-        for (scale,lang) in [(1.0,i18n::Lang::English),(1.42,i18n::Lang::SimplifiedChinese),
+        for (scale,lang) in [(1.0_f32,i18n::Lang::English),(1.42,i18n::Lang::SimplifiedChinese),
             (1.5,i18n::Lang::French),(1.5,i18n::Lang::Russian)]{
             let ctx=egui::Context::default();
             ui::install_fonts(&ctx);

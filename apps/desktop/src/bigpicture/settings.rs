@@ -104,7 +104,7 @@ pub(super) fn capture_settings_dropdown(
 }
 
 pub(super) fn draw_settings_dropdown(
-    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect, input: &SettingsDropdownFrame,
+    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect, input: &SettingsDropdownFrame,
     draw_cancel_footer: impl FnOnce(&mut BigPicture),
 ) -> bool {
     if downloads::cap_editor_visible(bp) {

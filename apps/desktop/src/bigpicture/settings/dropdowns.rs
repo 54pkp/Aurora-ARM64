@@ -3117,7 +3117,7 @@ pub(super) fn resolve_osk_theme_dropdown(
 }
 
 pub(in crate::bigpicture) fn draw_settings_dropdown(
-    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect, input: &SettingsDropdownFrame,
+    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect, input: &SettingsDropdownFrame,
     draw_cancel_footer: impl FnOnce(&mut BigPicture),
 ) -> bool {
     if bp.settings.keyboard_preview.is_open() {

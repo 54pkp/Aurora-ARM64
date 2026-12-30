@@ -6033,8 +6033,8 @@ mod row_renderer {
                             if email_row {usize::MAX}else{settings_text_rows(steam_skin, 3)}));
                         let base_h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
                         let reader_hint=(steam_skin&&steam_launcher&&section==ACCESSIBILITY&&key=="disp-reader-enabled"
-                            &&enabled&&super::reader_view_hint_allowed(bp,f,child.ctx()))
-                            .then(||super::layout_reader_view_hint(&q,room,control_scale,field_note_font.clone())).flatten();
+                            &&enabled&&reader_view_hint_allowed(bp,f,child.ctx()))
+                            .then(||layout_reader_view_hint(&q,room,control_scale,field_note_font.clone())).flatten();
                         let hint_h=reader_hint.as_ref().map_or(0.0,|hint|hint.height+5.0*control_scale);
                         let preview_h = if nickname_preview { (44.0 * row_scale).max(36.0 * control_scale) } else { 0.0 };
                         let h = base_h + preview_h + hint_h;
@@ -6103,7 +6103,7 @@ mod row_renderer {
                             if let Some(hint)=reader_hint.as_ref(){
                                 let origin=pos2(geom.label.left(),action_rect.bottom()+3.0*control_scale);
                                 let clip=Rect::from_min_max(pos2(r.left(),action_rect.bottom()),r.max).intersect(row_clip).intersect(q.clip_rect());
-                                if clip.is_positive(){super::paint_reader_view_hint(&q.with_clip_rect(clip),origin,hint,control_scale,note_col);}
+                                if clip.is_positive(){paint_reader_view_hint(&q.with_clip_rect(clip),origin,hint,control_scale,note_col);}
                             }
                             if nickname_preview {
                                 let example = model::Persona {
