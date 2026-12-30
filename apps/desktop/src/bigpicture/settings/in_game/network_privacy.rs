@@ -135,6 +135,12 @@ impl Gate {
         self.confirmation = None;
         true
     }
+
+    fn accepts_back(&self, visit: Option<Visit>, request: Option<(u64, u64, bool)>) -> bool {
+        request.is_some_and(|(page, opened, armed)| armed
+            && self.confirmation.is_some_and(|old| Some(old.visit) == visit
+                && old.visit.visit == page && old.visit.opened == opened))
+    }
 }
 
 fn gate_key(ctx: &egui::Context) -> Id {
@@ -182,6 +188,7 @@ fn accept_choice(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
         // The option chooser opened a new confirmation, not an immediate
         // write. Start on the non-mutating choice for controller/keyboard.
         focus_row(bp, CANCEL);
+        bp.settings.network_privacy_back = Some((shown.visit.visit, shown.visit.opened, false));
     } else if apply && f.app.request_network_privacy(shown.visit.owner, shown.view, desired, false)
         && key != KEY {
         focus_row(bp, KEY);
@@ -228,11 +235,13 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
         i.pointer.primary_pressed() || i.pointer.primary_released(), i.key_pressed(egui::Key::Escape)));
     let mut gate = ctx.data(|d| d.get_temp::<Gate>(id)).unwrap_or_default();
     let previous = gate.confirmation;
-    let shown = gate.present(visit, frame, view, down, edge, body, escape);
+    let back = gate.accepts_back(visit, bp.settings.network_privacy_back.take());
+    let shown = gate.present(visit, frame, view, down, edge, body, escape || back);
     let confirmation = gate.confirmation;
+    bp.settings.network_privacy_back = confirmation.map(|c| (c.visit.visit, c.visit.opened, false));
     ctx.data_mut(|d| d.insert_temp(id, gate));
     if previous.is_some_and(|old| Some(old.visit) == visit) && confirmation.is_none()
-        && body && bp.focus.current.is_some_and(|id| id == row_id(CONFIRM) || id == row_id(CANCEL)) {
+        && body && (back || bp.focus.current.is_some_and(|id| id == row_id(CONFIRM) || id == row_id(CANCEL))) {
         // A refreshed readback or Escape removed the review. Do not strand
         // focus on a missing action, or restore it into another session.
         focus_row(bp, KEY);
@@ -275,7 +284,10 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
                 d.insert_temp(id, gate);
                 removed
             });
-            if removed { focus_row(bp, KEY); }
+            if removed {
+                bp.settings.network_privacy_back = None;
+                focus_row(bp, KEY);
+            }
             ctx.request_repaint();
         })));
         rows.push(action_row(CONFIRM, "", t!("Confirm"), act(move |bp, f, ctx| {
@@ -292,6 +304,7 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
             });
             if let Some(desired) = desired {
                 f.app.request_network_privacy(shown.visit.owner, shown.view, desired, true);
+                bp.settings.network_privacy_back = None;
                 focus_row(bp, KEY);
             }
             ctx.request_repaint();
@@ -359,6 +372,27 @@ mod tests {
         assert!(gate.cancel(current));
         assert_eq!(gate.take_confirmed(next, current), None);
         assert_eq!(observed_mode(next.view), t!("Never"));
+    }
+
+    #[test]
+    fn m24l_network_privacy_back_cancels_only_the_retained_visit() {
+        let view = NetworkShareView { mode: 1, published: true, ..Default::default() };
+        let mut gate = Gate::default();
+        let v = visit(7, 8);
+        gate.present(Some(v), 1, view, false, false, true, false);
+        let shown = gate.present(Some(v), 2, view, false, false, true, false).unwrap();
+        assert!(gate.accept(shown, view, true) && gate.stage(shown, 3));
+        let previous = gate.confirmation.unwrap();
+        assert!(!gate.accepts_back(Some(v), Some((v.visit, v.opened, false))));
+        assert!(!gate.accepts_back(Some(v), Some((v.visit + 1, v.opened, true))));
+        assert!(!gate.accepts_back(Some(v), Some((v.visit, v.opened + 1, true))));
+        assert!(!gate.accepts_back(Some(visit(7, 9)), Some((v.visit, v.opened, true))));
+        let back = gate.accepts_back(Some(v), Some((v.visit, v.opened, true)));
+        assert!(back);
+        let returned = gate.present(Some(v), 3, view, false, false, true, back).unwrap();
+        assert!(gate.confirmation.is_none());
+        assert_eq!(gate.take_confirmed(returned, previous), None);
+        assert_eq!(observed_mode(returned.view), t!("Never"));
     }
 
     #[test]

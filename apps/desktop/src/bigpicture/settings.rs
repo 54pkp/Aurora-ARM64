@@ -546,6 +546,8 @@ pub struct SettingsState {
     storage_prefs_loaded: bool,
     eject_confirm: Option<EjectConfirmState>,
     eject_back_pending: bool,
+    // (page visit, page opening, an already-routed Back edge).
+    pub(in crate::bigpicture) network_privacy_back: Option<(u64, u64, bool)>,
     /// Wave 26 (`A4`): Native Big Picture Wi-Fi password / hidden-SSID / forget modal state.
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     wifi_modal: Option<WifiModalState>,
@@ -1039,6 +1041,13 @@ pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
         // B and the globally bridged Escape belong to the existing sheet.
         // Consume the entire edge here; its next paint has the Context to clear the exact ticket.
         bp.settings.eject_back_pending = true;
+        return true;
+    }
+    if let Some((visit, opened, false)) = bp.settings.network_privacy_back
+        && visit == bp.page_focus_epoch && opened == bp.page_since.to_bits()
+        && bp.settings.section == OVERLAY && listed_dropdown_root(bp)
+        && bp.w21_settings_body_confirm_scope() {
+        bp.settings.network_privacy_back = Some((visit, opened, true));
         return true;
     }
     if account::consume_signout_review_back(bp) { return true; }
