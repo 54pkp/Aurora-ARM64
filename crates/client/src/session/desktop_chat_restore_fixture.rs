@@ -1,9 +1,10 @@
 use super::friend_request::{FriendRequestBook, FriendRequestScope};
+use crate::{FriendRequestAction, FriendRequestDecision, FriendRequestReceipt};
 use crate::{Event, Link, State};
 use model::{ChatMessage, Relationship};
 use proto::CMsgClientFriendsList;
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // Reserved non-public universe, individual account type and synthetic IDs.
 // No identity, relationship, packet or State is supplied by the observer.
@@ -137,6 +138,74 @@ pub fn replay(mut observe: impl FnMut(&'static str, &State, &Event)) {
         "readded-raw",
         "readded-typed",
     );
+}
+
+/// Replay fixed synthetic outgoing decisions through the real actor book and
+/// state reducer; no observer-controlled identity, transport or send callback.
+pub fn replay_invite_cancel(
+    mut observe: impl FnMut(&'static str, &State, &[FriendRequestReceipt], Option<&Event>),
+) {
+    const PEERS: [u64; 4] = [PEER, PEER + 1, PEER + 2, PEER + 3];
+    const EPOCH: u64 = 7;
+    let now = Instant::now();
+    let scope = FriendRequestScope::live(OWNER, EPOCH, 0, true);
+    let mut state = State::default();
+    let mut book = FriendRequestBook::default();
+    let mut friends = HashMap::new();
+    login(&mut |_, event| state.apply(&event), EPOCH);
+
+    let publish = |state: &mut State, book: &mut FriendRequestBook,
+                   friends: &mut HashMap<u64, Relationship>, list: &CMsgClientFriendsList| {
+        let (touched, valid) = super::apply_friend_list_rows(list, friends, |_| {});
+        assert!(valid);
+        state.apply(&Event::Friends(friends.iter().map(|(&id, &relation)| (id, relation)).collect()));
+        let typed = book.observe(scope, !list.bincremental(), &touched, friends, now).unwrap();
+        state.apply(&Event::FriendRequestRoster(typed));
+    };
+    let mut full = CMsgClientFriendsList { bincremental: Some(false), ..Default::default() };
+    for target in PEERS {
+        let mut row = packet(true, true).friends.remove(0);
+        row.ulfriendid = Some(target);
+        row.efriendrelationship = Some(4); // RequestInitiator, not an established friend.
+        full.friends.push(row);
+    }
+    publish(&mut state, &mut book, &mut friends, &full);
+    let mut actions = Vec::new();
+    let mut receipts = Vec::new();
+    for (index, target) in PEERS.into_iter().enumerate() {
+        let witness = state.friend_request_witness(target).unwrap();
+        let start = if index == 3 { now + Duration::from_secs(10) } else { now };
+        let (action, receipt) = FriendRequestAction::new(witness, FriendRequestDecision::Cancel, start);
+        assert!(book.admit(&action, scope, &friends, start));
+        assert!(!book.admit(&action, scope, &friends, start)); // admission is exactly once
+        if index != 1 {
+            action.submitted(true);
+        }
+        actions.push(action);
+        receipts.push(receipt);
+    }
+    // A failing transport transitions directly from Queued, before submission.
+    // Use its actual actor action accordingly; the first poll must see pending.
+    observe("pending", &state, &receipts, None);
+    actions[1].submitted(false);
+    publish(&mut state, &mut book, &mut friends, &packet(false, false));
+    book.expire(now + Duration::from_secs(21));
+    observe("terminal-away", &state, &receipts, None);
+    observe("reopen", &state, &receipts, None);
+
+    book.retire();
+    let offline = Event::Link(Link::Offline);
+    state.apply(&offline);
+    observe("offline", &state, &receipts, Some(&offline));
+    login(&mut |_, event| {
+        state.apply(&event);
+        observe("relogin", &state, &receipts, Some(&event));
+    }, EPOCH + 1);
+    let other = Event::LoggedIn { steam_id: OWNER + 1, account: "other-synthetic".into() };
+    state.apply(&other);
+    let other_epoch = Event::LaunchEpoch { owner: OWNER + 1, epoch: EPOCH + 2 };
+    state.apply(&other_epoch);
+    observe("other-account", &state, &receipts, Some(&other));
 }
 
 #[cfg(test)]
