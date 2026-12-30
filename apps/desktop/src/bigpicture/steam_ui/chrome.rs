@@ -2140,6 +2140,36 @@ fn collect_home_status_targets(
     }
 }
 
+/// A single already accepted host snapshot supplies both status ink and the
+/// Power link's explanation. The native detail formatter is read-only: it
+/// distinguishes Charging / Full / Stopped / Discharging / Unknown without
+/// inferring an applied charge limit or probing the system again.
+fn header_battery_reading(status: &super::super::system::SystemStatus) -> Option<String> {
+    let percent = status.battery_percent.filter(|pct| *pct <= 100)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let _ = percent;
+        Some(status.battery_detail())
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { Some(format!("{percent}%")) }
+}
+
+/// Reserve the three-digit decimal shape for a present percent reading when text
+/// is enlarged, rather than sliding adjacent controls as it changes digits.
+/// The painter still fits the exact measured current value into its own cell.
+fn header_battery_reserved_ink(
+    ctx: &egui::Context, percent: Option<u8>, enabled: bool, factor: f32, text_unit: f32,
+) -> Option<f32> {
+    if !enabled || !factor.is_finite() || factor <= 1.0 || !text_unit.is_finite() || text_unit <= 0.0
+        || !percent.is_some_and(|pct| pct <= 100)
+    { return None; }
+    Some(ctx.fonts_mut(|fonts| {
+        let g = fonts.layout_no_wrap("100%".into(), w::font_medium(14.0 * text_unit), SpPalette::HIGH_EMPHASIS);
+        primitives::chrome_galley_bounds(&g).width()
+    }))
+}
+
 /// Use the already published geometry and existing Settings gate; expose
 /// static labels without leaking provider values into the QA label.
 fn draw_home_status_links(
@@ -2150,6 +2180,7 @@ fn draw_home_status_links(
     pointer_at: Option<Pos2>,
     now: f64,
     wifi: HeaderWifi,
+    battery_reading: Option<&str>,
 ) -> Option<(Id, Rect)> {
     let mut focused = None;
     for link in [HomeStatusLink::Wifi, HomeStatusLink::Battery] {
@@ -2168,8 +2199,8 @@ fn draw_home_status_links(
                 // tooltip/accessibility text. QA keeps the same navigation ID.
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label} · {reason}")));
                 resp.clone().on_hover_text(format!("{} · {reason}", t!("Wi-Fi")));
-            } else if let Some(percent) = bp.sys_status.battery_percent.filter(|pct| *pct <= 100) {
-                let reading = format!("{label} · {}: {percent}%", t!("Battery"));
+            } else if let Some(detail) = battery_reading {
+                let reading = format!("{label} · {}: {detail}", t!("Battery"));
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, reading.as_str()));
                 resp.clone().on_hover_text(reading);
             } else {
@@ -2459,6 +2490,9 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let bluetooth = HeaderBluetooth::Hidden;
     let battery_percent = bp.sys_status.battery_percent.filter(|pct| *pct <= 100);
+    let battery_reading = matches!(&route_page, Page::Tab(Tab::Home))
+        .then(|| header_battery_reading(&bp.sys_status)).flatten();
+    let battery_charging = battery_percent.is_some() && bp.sys_status.battery_charging;
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
     let battery_full = bp.sys_status.header_battery_full();
     #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
@@ -2555,9 +2589,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         });
         let clock_ink_width = (!clock_text.is_empty() && text_unit.is_finite() && text_unit > 0.0)
             .then(|| ink_width(clock_text.clone(), w::font_medium(16.0 * text_unit)));
-        let battery_ink_width = (text_factor > 1.0 && battery_text)
-            .then(|| battery_percent.map(|pct| ink_width(format!("{pct}%"), w::font_medium(14.0 * text_unit))))
-            .flatten();
+        let battery_ink_width = header_battery_reserved_ink(
+            &frame_ctx, battery_percent, battery_text, text_factor, text_unit);
         let download_ink_width = (text_factor > 1.0 && dl_summary.is_some_and(|d|
             matches!(d.phase, CapsulePhase::Network | CapsulePhase::Disk)))
             .then(|| download_amount.as_ref().map(|(_, label)| ink_width(label.clone(),
@@ -2835,7 +2868,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     if !primary_down { gate.pointer = None; }
     ui.ctx().data_mut(|data| data.insert_temp(gate_id, gate));
     let status_focus = if register_right {
-        draw_home_status_links(bp, ui, &contacts, clip, pointer_at, f.now, header_wifi)
+        draw_home_status_links(bp, ui, &contacts, clip, pointer_at, f.now, header_wifi, battery_reading.as_deref())
     } else {
         None
     };
@@ -3019,7 +3052,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         bluetooth,
         wifi_strength,
         battery_percent,
-        battery_charging: bp.sys_status.battery_charging,
+        battery_charging,
         clock_text: &clock_text,
         avatar_initials: &initials,
         presence,
@@ -4279,7 +4312,7 @@ mod tests {
                                 i.pointer.interact_pos(),
                             ));
                             contacts.show(ui.ctx().cumulative_frame_nr(), (bp.page_focus_epoch, 0, 0), cells, pressed);
-                            draw_home_status_links(bp, ui, &contacts, clip, at, 1.0, HeaderWifi::Unknown);
+                            draw_home_status_links(bp, ui, &contacts, clip, at, 1.0, HeaderWifi::Unknown, None);
                         });
                         out.textures_delta.clear();
                     };
@@ -4341,7 +4374,7 @@ mod tests {
                         assert!(cells.iter().all(Option::is_none));
                         let mut contacts = HeaderStatusGate::default();
                         contacts.show(ui.ctx().cumulative_frame_nr(), (bp.page_focus_epoch, 0, 0), cells, Some(pos));
-                        assert!(draw_home_status_links(&mut bp, ui, &contacts, clip, Some(pos), 1.0, HeaderWifi::Unknown).is_none());
+                        assert!(draw_home_status_links(&mut bp, ui, &contacts, clip, Some(pos), 1.0, HeaderWifi::Unknown, None).is_none());
                     });
                     out.textures_delta.clear();
                 }
@@ -7050,6 +7083,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w52_header_battery_numeric_reservation_keeps_neighbor_targets_across_digits() {
+        let ctx = egui::Context::default();
+        install_chrome_footer_test_fonts(&ctx);
+        for (width, scale) in [(420.0,1.5),(720.0,1.42),(1353.5,1.5),(1920.0,1.5)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width,720.0));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let height = header_height_with_text(screen, scale, 1.5);
+                let nominal = re5_header_nominal_unit(scale, height);
+                let unit = nominal * 1.5;
+                let flags = Re5Indicators { controller:true, download:true, settings:true,
+                    support:true, bell:true, chat:true, recording:true, party:true,
+                    bluetooth:true, battery:true, avatar:true };
+                let reason = Some(600.0 * nominal);
+                let layout = |pct| re5_header_layout_with_text(screen,scale,Re5Left::Icon,flags,true,
+                    reason,Re5Activity::default(),Re5TextSizing { factor:1.5,
+                        battery_ink_width:header_battery_reserved_ink(ui.ctx(),pct,true,1.5,unit),
+                        download_ink_width:None });
+                let l = layout(Some(100));
+                assert!(l.battery_rect.unwrap().is_positive() && l.bell_rect.is_positive());
+                assert!(l.live.unwrap().reason.unwrap().is_positive());
+                for percent in [0, 4, 9, 10, 80, 99] {
+                    let other = layout(Some(percent));
+                    assert_eq!(other.battery_rect,l.battery_rect);
+                    assert_eq!(other.bell_rect,l.bell_rect);
+                    assert_eq!(other.live.unwrap().reason,l.live.unwrap().reason);
+                    assert_eq!(other.wifi_rect,l.wifi_rect);
+                    assert_eq!(other.clock_rect,l.clock_rect);
+                }
+                for percent in [None,Some(101)] {
+                    assert!(header_battery_reserved_ink(ui.ctx(),percent,true,1.5,unit).is_none());
+                }
+                assert!(header_battery_reserved_ink(ui.ctx(),Some(80),false,1.5,unit).is_none());
+                assert!(header_battery_reserved_ink(ui.ctx(),Some(80),true,1.0,nominal).is_none());
+                let absent = re5_header_layout_with_text(screen,scale,Re5Left::Icon,
+                    Re5Indicators { battery:false,..flags }, true,reason,Re5Activity::default(),
+                    Re5TextSizing { factor:1.5,battery_ink_width:None,download_ink_width:None });
+                assert!(absent.battery_rect.is_none() && !absent.live.unwrap().battery_text);
+                assert!(absent.bell_rect.is_positive() && absent.live.unwrap().reason.unwrap().is_positive());
+            });
+            out.textures_delta.clear();
+        }
+        let mut status = super::super::super::system::SystemStatus::default();
+        assert!(header_battery_reading(&status).is_none());
+        status.battery_percent=Some(101);
+        status.battery_charging=true;
+        assert!(header_battery_reading(&status).is_none(), "invalid source cannot create a percentage");
     }
 
     #[test]
