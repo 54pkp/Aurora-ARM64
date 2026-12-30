@@ -1810,6 +1810,9 @@ struct Panel {
     gate: VoiceGate,
     touch_scroll: bool,
     scroll_key: String,
+    member_manual_scroll: bool,
+    member_scroll_in_flight: bool,
+    group_member_focus: Option<GroupMemberFocus>,
 }
 
 impl Panel {
@@ -1844,6 +1847,9 @@ impl Panel {
             left: f.view.left() + pad, width: (f.view.width() - 2.0 * pad).max(1.0),
             y: top + 12.0 * scale, scale, input_blocked: controls.block_panel,
             clip: f.view.intersect(ui.clip_rect()), gate, touch_scroll, scroll_key,
+            member_manual_scroll: wheel || touch_scroll || f.stick_scroll != 0.0,
+            member_scroll_in_flight: in_scroll,
+            group_member_focus: None,
         }
     }
 
@@ -1898,7 +1904,15 @@ impl Panel {
     fn store_paint(&mut self, ui: &Ui) {
         let rows = std::mem::take(&mut self.gate.next.rows);
         let next = VoicePaintFrame { rows, ..self.gate.next.clone() };
-        ui.ctx().data_mut(|d| d.insert_temp(voice_id("visible-actions"), next));
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(voice_id("visible-actions"), next);
+            let key = voice_id("group-member-focus");
+            if let Some(bookmark) = self.group_member_focus {
+                d.insert_temp(key, bookmark);
+            } else {
+                d.remove::<GroupMemberFocus>(key);
+            }
+        });
     }
 
     fn text(&mut self, ui: &Ui, label: &str, heading: bool) {
@@ -2000,11 +2014,36 @@ impl Panel {
         review.union(desc_bounds)
     }
 
+    fn track_group_member(&mut self, bp: &mut BigPicture, ui: &Ui, control: Id,
+        required: Rect, member: Option<(VoiceCallScope, u64, SteamId)>) {
+        let Some((scope, visit, who)) = member else { return };
+        let frame = self.gate.next.frame;
+        if bp.focus.current != Some(control) || bp.focus.by_pointer
+            || self.input_blocked || !ui.is_enabled() || !ui.is_visible() { return; }
+        let key = voice_id("group-member-focus");
+        let prior = ui.ctx().data(|d| d.get_temp::<GroupMemberFocus>(key))
+            .filter(|p| p.current(scope, visit, frame) && p.control == control);
+        let bookmark = GroupMemberFocus { scope, visit, frame, who, control,
+            origin: group_member_origin(scope, visit, who), required, clip: self.clip };
+        self.group_member_focus = Some(bookmark);
+        if self.gate.first_pass && !self.member_manual_scroll
+            && (!self.member_scroll_in_flight || bp.focus.moved)
+            && super::group_voice::member_reveal(prior.map(|p| (p.required, p.clip)),
+                required, self.clip, bp.focus.moved) {
+            let sc = bp.scroll.entry(self.scroll_key.clone()).or_default();
+            let start = required.top() - self.clip.top() + sc.pos;
+            sc.reveal(start, start + required.height(), self.clip.height(), 12.0 * self.scale);
+            // The host's button-only reveal must not overwrite the composite.
+            bp.focus.moved = false;
+            ui.ctx().request_repaint();
+        }
+    }
+
     /// Pointer uses the actual full rail; controller gets independent focusable
     /// decrement/increment targets. Paint/drag previews don't commit an edit.
     fn gain_slider(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, name: &str, original: f32,
         enabled: bool, baseline: Option<SettingsBaseline>, target: GainTarget,
-        member_route: Option<&str>) -> Option<SettingsPress> {
+        member_route: Option<&str>, member: Option<(VoiceCallScope, u64, SteamId)>) -> Option<SettingsPress> {
         let value = sane_volume(original);
         let s = self.scale;
         let layout = MemberGainLayout::new(ui, pos2(self.left, self.y), self.width, self.clip.height(), s, name);
@@ -2060,6 +2099,7 @@ impl Panel {
             for (key, rect, label) in [(id.with("down"), minus, "−"), (id.with("up"), plus, "+")] {
                 if navigable {
                     let _ = bp.focus.item(ui, key, rect, self.clip, Place::Page);
+                    self.track_group_member(bp, ui, key, rect.union(review.unwrap_or(rect)), member);
                 }
                 paint::line(&p, rect.center(), egui::Align2::CENTER_CENTER, label,
                     w::font_medium(16.0 * s), SpPalette::GREYNEUTRAL_10, rect.width());
@@ -2070,6 +2110,9 @@ impl Panel {
             press(Some(step_volume(value, -1.0))).as_ref());
         let up = self.action(bp, ui, id.with("up"), plus, "+", None, None, false, review,
             press(Some(step_volume(value, 1.0))).as_ref());
+        for (key, rect) in [(id.with("down"), minus), (id.with("up"), plus)] {
+            self.track_group_member(bp, ui, key, rect.union(review.unwrap_or(rect)), member);
+        }
         if let Some(activated) = down.or(up) {
             return activated.settings();
         }
@@ -2084,7 +2127,8 @@ impl Panel {
     }
 
     fn member_settings_card(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, name: &str,
-        action: &str, value: Option<&str>, enabled: bool, press: Option<SettingsPress>) -> Option<SettingsPress> {
+        action: &str, value: Option<&str>, enabled: bool, press: Option<SettingsPress>,
+        member: Option<(VoiceCallScope, u64, SteamId)>) -> Option<SettingsPress> {
         let text = VoiceCardLayout::new(ui, self.width, self.clip.height(), self.scale, name, Some(action), value);
         let rect = Rect::from_min_size(pos2(self.left, self.y), vec2(self.width, text.height));
         self.y += text.height + 5.0 * self.scale;
@@ -2093,12 +2137,14 @@ impl Panel {
         if !enabled || !navigable {
             if navigable {
                 let _ = bp.focus.item(ui, id, rect, self.clip, Place::Page);
+                self.track_group_member(bp, ui, id, rect, member);
             }
             text.paint(ui, rect, self.clip, false, false, false);
             return None;
         }
         let hit = sp_row_action(ui, &mut bp.focus, id, rect, self.clip, "", None, None, false, self.scale);
         text.paint(ui, rect, self.clip, true, hit.focused, false);
+        self.track_group_member(bp, ui, id, action_hit_rect(rect), member);
         self.guard_hit(bp, ui, id, VoicePaint { rect: action_hit_rect(rect), clip: self.clip, review: None },
             hit, press.as_ref()).and_then(VoiceActivation::settings)
     }
@@ -2472,8 +2518,22 @@ pub(crate) fn cancel_pending(bp: &mut BigPicture, ctx: &egui::Context,
         d.insert_temp(voice_id("dismissed-review-origin"), (frame, DismissedReview::Confirmation(p).dismissed_at(frame)));
         Some(origin)
     });
-    let Some(origin) = pending else { return false; };
-    return_to_row(bp, origin);
+    if let Some(origin) = pending {
+        return_to_row(bp, origin);
+        ctx.request_repaint();
+        return true;
+    }
+    let View::Group(group) = view else { return false };
+    let key = voice_id("group-member-focus");
+    let origin = ctx.data_mut(|d| {
+        let bookmark = d.get_temp::<GroupMemberFocus>(key)?;
+        let origin = bookmark.back(group, owner, visit, frame, bp.focus.current)?;
+        d.remove::<GroupMemberFocus>(key);
+        d.insert_temp(voice_id("group-member-back"), (frame, bookmark));
+        Some(origin)
+    });
+    let Some(origin) = origin else { return false };
+    restore_dismissed_origin(bp, origin);
     ctx.request_repaint();
     true
 }
@@ -3191,6 +3251,38 @@ fn member_controls_id(scope: VoiceCallScope, visit: u64, who: SteamId) -> Id {
     voice_id((scope, visit, who, "member-controls"))
 }
 
+
+#[derive(Clone, Copy)]
+struct GroupMemberFocus {
+    scope: VoiceCallScope,
+    visit: u64,
+    frame: u64,
+    who: SteamId,
+    control: Id,
+    origin: Id,
+    required: Rect,
+    clip: Rect,
+}
+
+impl GroupMemberFocus {
+    fn current(self, scope: VoiceCallScope, visit: u64, frame: u64) -> bool {
+        self.scope == scope && self.visit == visit
+            && (self.frame == frame || self.frame.checked_add(1) == Some(frame))
+    }
+
+    fn back(self, group: u64, owner: VoiceSessionScope, visit: u64, frame: u64,
+        focused: Option<Id>) -> Option<Id> {
+        (self.current(self.scope, visit, frame)
+            && self.scope.session == owner
+            && matches!(self.scope.target, CallTarget::Room { group: g, .. } if g == group)
+            && focused == Some(self.control)).then_some(self.origin)
+    }
+}
+
+fn group_member_origin(scope: VoiceCallScope, visit: u64, who: SteamId) -> Id {
+    member_controls_id(scope, visit, who).with("readout")
+}
+
 fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel,
     controls: &mut Controls, call: &Call, scope: VoiceCallScope) {
     let state = &f.app.state;
@@ -3264,19 +3356,60 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
     for person in &call.people {
         if !seen.insert(person.steam_id) { ambiguous.insert(person.steam_id); }
     }
-    for person in &call.people {
+    let participants = || call.people.iter().filter(|p| p.steam_id != 0 && !ambiguous.contains(&p.steam_id));
+    let is_group = matches!(controls.view, View::Group(_));
+    let mut labels: Vec<_> = participants().map(|person| {
         let id = person.steam_id;
-        if id == 0 || ambiguous.contains(&id) { continue; }
+        let name = if id == state.steam_id { t!("You").to_string() } else { state.persona(id).display_name() };
+        let label = if is_group { super::group_voice::voice_identity(&name) } else { name };
+        (id, label)
+    }).collect();
+    if is_group {
+        super::group_voice::member_labels(&mut labels);
+    }
+    let baseline = SettingsBaseline::observed(state);
+    // When a selected row disappears, never leave the same A edge on a
+    // neighbor's writable operation. A surviving summary is navigation only.
+    let back = is_group.then(|| ui.ctx().data_mut(|d| {
+        let key = voice_id("group-member-back");
+        let (at, bookmark) = d.get_temp::<(u64, GroupMemberFocus)>(key)?;
+        d.remove::<(u64, GroupMemberFocus)>(key);
+        (at == controls.frame && bookmark.current(scope, controls.visit, controls.frame)
+            && bp.focus.current == Some(bookmark.origin)).then_some(bookmark)
+    })).flatten();
+    // The host begins focus after the B callback and resets moved. Reapply
+    // after the current roster verifies the same member, not the old index.
+    if let Some(back) = back
+        && baseline.is_some() && controls.enabled && !panel.input_blocked
+        && labels.iter().any(|(id, _)| *id == back.who)
+    {
+        restore_dismissed_origin(bp, back.origin);
+    }
+    let prior = back.or_else(|| is_group.then(|| ui.ctx().data(|d|
+        d.get_temp::<GroupMemberFocus>(voice_id("group-member-focus")))).flatten())
+        .filter(|p| p.current(scope, controls.visit, controls.frame));
+    if let Some(prior) = prior
+        && (bp.focus.current == Some(prior.control) || bp.focus.current == Some(prior.origin))
+        && !labels.iter().any(|(id, _)| *id == prior.who)
+        && let Some(&(who, _)) = labels.iter().find(|(id, _)| *id != state.steam_id)
+        && baseline.is_some() && controls.enabled && !panel.input_blocked
+    {
+        bp.focus.take_press();
+        bp.focus.redirect_direction(group_member_origin(scope, controls.visit, who));
+    }
+    for (person, (id, name)) in participants().zip(labels) {
         let own = id == state.steam_id;
-        let name = if own { t!("You").to_string() } else { state.persona(id).display_name() };
         let status = if live { participant_label(state, scope, call, person) }
             else { call_phase_label(call.phase) };
         let sound = participant_sound_status(state, call, person);
-        panel.card(bp, ui, voice_id((scope, id, "participant-readout")), &name, Some(status), sound,
-            false, false);
+        let member = (is_group && !own).then_some((scope, controls.visit, id));
+        let key = member_controls_id(scope, controls.visit, id);
+        let summary = member.map_or_else(|| voice_id((scope, id, "participant-readout")),
+            |(scope, visit, who)| group_member_origin(scope, visit, who));
+        let opened = panel.card(bp, ui, summary, &name, Some(status), sound, false,
+            member.is_some() && baseline.is_some() && controls.enabled && !panel.input_blocked);
         if own { continue; }
         let stream_revision = person.stream_revision;
-        let baseline = SettingsBaseline::observed(state);
         // The roster is still the current call during reconnect. Keep its
         // known preferences and passive focus identity, not a writable stream.
         if baseline.is_none() {
@@ -3286,10 +3419,12 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
         let availability = member_edit_route(state, scope, id, stream_revision);
         let member_route = availability.as_ref().ok().copied();
         let ready = live && enabled && member_route.is_some();
-        let key = member_controls_id(scope, controls.visit, id);
+        if opened {
+            bp.focus.redirect_direction(key.with("volume").with("down"));
+        }
         let target = GainTarget::Member(id, stream_revision);
         if let Some(press) = panel.gain_slider(bp, ui, key.with("volume"), &name, target.original(state),
-            ready, baseline, target, member_route) {
+            ready, baseline, target, member_route, member) {
             controls.choose(Intent::Settings(press));
         }
         let muted = state.voice_settings.muted_for_me(id);
@@ -3298,7 +3433,7 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
         }).with_member_route(member_route));
         if let Some(press) = panel.member_settings_card(bp, ui, key.with("mute"), &name,
             if muted { t!("Unmute for me") } else { t!("Mute for me") },
-            muted.then(|| t!("Muted")), ready, press) {
+            muted.then(|| t!("Muted")), ready, press, member) {
             controls.choose(Intent::Settings(press));
         }
         if let Err(reason) = availability {
@@ -4592,7 +4727,8 @@ mod tests {
                         call: Some(call), call_presentation: Some((CallPhase::InCall, false)), review: None };
                     let mut panel = Panel { reader_offer: None, left: 10.0, width, y: 20.0, scale,
                         input_blocked: false, clip: Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0)),
-                        gate: VoiceGate::new(None, surface, 1, true, false), touch_scroll: false, scroll_key: String::new() };
+                        gate: VoiceGate::new(None, surface, 1, true, false), touch_scroll: false, scroll_key: String::new(),
+                        member_manual_scroll: false, member_scroll_in_flight: false, group_member_focus: None };
                     for label in [selected, applied, "Cette preference est appliquee pour cette session, mais elle reste non enregistree."] {
                         let y = panel.y;
                         let galley = voice_wrapped_text(ui, label, w::font_medium(17.0 * scale), width, 8);
@@ -5163,6 +5299,62 @@ mod tests {
             }
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_group_member_scroll_high_scale_reveals_identity_and_command() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.5);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for width in [254.0, 684.0] {
+                let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 400.0));
+                let name = "#23 · Teste Nom multilingue très long, имя участника, かな名前";
+                let mute = VoiceCardLayout::new(ui, width, clip.height(), 1.5, name,
+                    Some("Mute for me"), Some("Muted"));
+                assert!(!mute.detail.as_ref().unwrap().elided && !mute.value.as_ref().unwrap().elided);
+                let card = Rect::from_min_size(clip.min, vec2(width, mute.height));
+                assert!(clip.contains_rect(card));
+                mute.paint(ui, card, clip, true, true, false);
+                let layout = MemberGainLayout::new(ui, pos2(0.0, -27.0), width, 400.0, 1.5, name);
+                let hit = action_hit_rect(layout.plus);
+                let need = hit.union(layout.name_rect);
+                assert!(clip.contains_rect(hit) && !clip.contains_rect(need));
+                assert!(!VoicePaint { rect: hit, clip, review: Some(layout.name_rect) }.fully_visible());
+                assert!(super::super::group_voice::member_reveal(None, need, clip, true));
+                assert!(!super::super::group_voice::member_reveal(None, need, clip, false));
+                let old = need.translate(vec2(0.0, 35.0));
+                assert!(super::super::group_voice::member_reveal(Some((old, clip)), need, clip, false));
+                let mut scroll = crate::bigpicture::focus::Scroller::default();
+                scroll.pos = 100.0;
+                scroll.target = scroll.pos;
+                let start = need.top() + scroll.pos;
+                scroll.reveal(start, start + need.height(), clip.height(), 18.0);
+                let shift = vec2(0.0, scroll.pos - scroll.target);
+                assert!(VoicePaint { rect: hit.translate(shift), clip,
+                    review: Some(layout.name_rect.translate(shift)) }.fully_visible());
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_group_member_scroll_back_keeps_exact_same_member_visit() {
+        let (_, owner, scope) = w17_state(CallTarget::Room { group: 50, room: 20 });
+        let who = 41;
+        let origin = group_member_origin(scope, 7, who);
+        let key = member_controls_id(scope, 7, who);
+        let control = key.with("volume").with("up");
+        let sibling = member_controls_id(scope, 7, 42).with("volume").with("up");
+        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 100.0));
+        let f = GroupMemberFocus { scope, visit: 7, frame: 40, who,
+            control, origin, required: bounds, clip: bounds };
+        assert_eq!(f.back(50, owner, 7, 41, Some(control)), Some(origin));
+        assert_eq!(f.back(50, owner, 7, 41, Some(sibling)), None);
+        assert_eq!(f.back(50, owner, 7, 41, Some(origin)), None);
+        assert_eq!(f.back(50, owner, 8, 41, Some(control)), None);
+        assert_eq!(f.back(51, owner, 7, 41, Some(control)), None);
+        assert_eq!(f.back(50, owner, 7, 42, Some(control)), None);
+        assert!(!f.current(VoiceCallScope { target: CallTarget::Room { group: 50, room: 22 }, ..scope }, 7, 41));
     }
 
     #[test]
