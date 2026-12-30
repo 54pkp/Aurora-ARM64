@@ -792,27 +792,45 @@ impl ArticleFlow {
         self.set_view_end(measured_height, viewport_height);
         self.forward_end = true;
     }
+    fn locale_changed(&self, old: &Self) -> bool {
+        self.language.is_some() && old.language.is_some() && self.language != old.language
+    }
     fn matching_end(&self, old: &Self) -> Option<(f32, f32)> {
-        if self.scope != old.scope || self.frame <= old.frame
-            || !self.blocks.last()?.same_reading_anchor(old.blocks.last()?)
-        {
+        if self.scope != old.scope || self.frame <= old.frame {
+            return None;
+        }
+        let (last, previous_last) = (self.blocks.last()?, old.blocks.last()?);
+        let same_end = if self.locale_changed(old) {
+            // This also checks that the last block is the same parallel slot
+            // (or the same non-text resource), not merely the same last words.
+            self.parallel_locale(old)
+        } else {
+            last.same_reading_anchor(previous_last)
+        };
+        if !same_end {
             return None;
         }
         Some((old.scroll_end?, self.scroll_end?))
     }
     fn settled_end(&self, old: &Self, pos: f32, target: f32) -> Option<f32> {
-        let (previous_end, end) = self.matching_end(old)?;
-        (previous_end > 0.0 && pos == previous_end && target == previous_end).then_some(end)
+        let previous_end = old.scroll_end?;
+        if previous_end <= 0.0 || pos != previous_end || target != previous_end {
+            return None;
+        }
+        self.matching_end(old).map(|(_, end)| end)
     }
     fn forward_end(&self, old: &Self, pos: f32, target: f32) -> Option<(f32, f32)> {
         if !self.forward_end || !old.forward_end || target <= pos {
             return None;
         }
-        let (previous_end, end) = self.matching_end(old)?;
+        let previous_end = old.scroll_end?;
         // D-pad Down queues its target before the host clamps it. A target
         // at/past the old end means go to the end, not a stale pixel, while a
         // smaller move (or an Up from the end) still follows its own anchor.
-        (previous_end > 0.0 && target >= previous_end).then_some((previous_end, end))
+        if !(previous_end > 0.0 && target >= previous_end) {
+            return None;
+        }
+        self.matching_end(old)
     }
     pub(super) fn text(&mut self,id:Id,start:f32,galley:Arc<egui::Galley>){
         self.parallel_text(id, id, start, galley);
@@ -852,13 +870,7 @@ impl ArticleFlow {
                 pair[0].same_reading_anchor(&old_pair[0])
                     && pair[1].same_reading_anchor(&old_pair[1])
             })?;
-            let gap = new_pair[1].start - new_pair[0].end;
-            if !gap.is_finite() || gap < 0.0 {
-                return None;
-            }
-            let fraction = (scroll - old_pair[0].end) / (old_pair[1].start - old_pair[0].end);
-            let target = new_pair[0].end + fraction * gap;
-            return target.is_finite().then_some(target - scroll);
+            return Self::gap_delta(old_pair, new_pair, scroll);
         };
         let to=self.blocks.iter().find(|b|b.id==from.id && b.relative==from.relative)?;
         let offset=scroll-from.start;
@@ -899,9 +911,18 @@ impl ArticleFlow {
         };
         (target.is_finite()).then_some(target-scroll)
     }
+    fn gap_delta(old_pair: &[FlowBlock], new_pair: &[FlowBlock], scroll: f32) -> Option<f32> {
+        let old_gap = old_pair[1].start - old_pair[0].end;
+        let new_gap = new_pair[1].start - new_pair[0].end;
+        if !old_gap.is_finite() || old_gap <= 0.0 || !new_gap.is_finite() || new_gap < 0.0 {
+            return None;
+        }
+        let fraction = (scroll - old_pair[0].end) / old_gap;
+        let delta = new_pair[0].end + fraction * new_gap - scroll;
+        delta.is_finite().then_some(delta)
+    }
     fn parallel_locale(&self, old: &Self) -> bool {
-        if self.scope != old.scope || self.frame <= old.frame || self.language.is_none()
-            || old.language.is_none() || self.language == old.language
+        if self.scope != old.scope || self.frame <= old.frame || !self.locale_changed(old)
             || self.blocks.len() != old.blocks.len() || self.blocks.len() >= 1024
         { return false; }
         let mut fixed_text = std::collections::HashMap::new();
@@ -912,7 +933,7 @@ impl ArticleFlow {
         }
         self.blocks.iter().zip(&old.blocks).enumerate().all(|(i, (a, b))| {
             match (&a.galley, &b.galley) {
-                (Some(g),Some(_)) => a.parallel == b.parallel
+                (Some(g),Some(_)) => a.parallel.is_some() && a.parallel == b.parallel
                     && fixed_text.get(g.job.text.as_str()).and_then(|p| *p).is_none_or(|p| p == i),
                 (None,None) => a.same_reading_anchor(b),
                 _ => false,
@@ -924,21 +945,32 @@ impl ArticleFlow {
         // provider article/version, a still-parallel block structure proves
         // the paragraph slot; keep progress within it. A changed/reordered
         // structure gets no guessed translation anchor.
-        let i = old.blocks.iter().position(|b| b.galley.is_some()
-            && scroll >= b.start && scroll < b.end)?;
-        let (from, to) = (&old.blocks[i], &self.blocks[i]);
-        let fraction = (scroll - from.start) / (from.end - from.start);
-        let delta = to.start + fraction * (to.end - to.start) - scroll;
-        delta.is_finite().then_some(delta)
+        if let Some(i) = old.blocks.iter().position(|b| scroll >= b.start && scroll < b.end) {
+            let (from, to) = (&old.blocks[i], self.blocks.get(i)?);
+            from.galley.as_ref()?;
+            let fraction = (scroll - from.start) / (from.end - from.start);
+            let delta = to.start + fraction * (to.end - to.start) - scroll;
+            return delta.is_finite().then_some(delta);
+        }
+        // parallel_locale already checked both neighbors at these indices, so
+        // even when their words changed we can preserve the intervening gap.
+        let i = old.blocks.windows(2)
+            .position(|pair| pair[0].end <= scroll && scroll < pair[1].start)?;
+        Self::gap_delta(&old.blocks[i..=i + 1], self.blocks.get(i..=i + 1)?, scroll)
     }
     fn reflow_scroll(&self, old: &Self, pos: f32, target: f32) -> Option<(f32, f32)> {
         if !pos.is_finite() || !target.is_finite() {
             return None;
         }
+        let parallel = self.parallel_locale(old);
+        // During a locale change, even identical individual words do not
+        // prove that the rest of a revised or reordered article is parallel.
+        if self.locale_changed(old) && !parallel {
+            return None;
+        }
         if let Some(end) = self.settled_end(old, pos, target) {
             return (end != pos).then_some((end, end));
         }
-        let parallel = self.parallel_locale(old);
         let mapped = |point| self.delta(old, point)
             .or_else(|| parallel.then(|| self.translated_delta(old, point)).flatten());
         let shift = mapped(pos).filter(|d| d.abs() > 0.5).unwrap_or(0.0);
@@ -2922,8 +2954,24 @@ mod tests {
                 egui::FontId::proportional(30.0), Color32::WHITE, 140.0));
             revised.set_view_end(576.0, view);
             assert_eq!(revised.reflow_scroll(&old, old_end, old_end), None);
+            let mut translated = ArticleFlow::new(scope, 9);
+            old.reader_language("english");
+            translated.reader_language("french");
+            translated.parallel_text(scope.with("translated-body"), id, 110.0, reader_galley(
+                ui.painter(), &"Derniere ligne synthetique ".repeat(210),
+                egui::FontId::proportional(30.0), Color32::WHITE, 140.0));
+            let translated_end = translated.blocks.last().unwrap().end;
+            old.set_home_view_end(wide_body_end + 36.0, view);
+            translated.set_home_view_end(translated_end + 54.0, view);
+            let max = translated.scroll_end.unwrap();
+            assert!(max > new_end && new_end > old_end);
+            assert_eq!(translated.reflow_scroll(&old, old_end, old_end), Some((max, max)));
+            assert_eq!(translated.reflow_scroll(&old, old_end, old_end + 22.0), Some((max, max)));
+            assert_eq!(translated.settled_end(&old, old_end - 1.0, old_end - 1.0), None);
+            assert_eq!(translated.forward_end(&old, old_end, old_end - 35.0), None);
             old.set_view_end(250.0, view);
             assert_eq!(new.reflow_scroll(&old, 0.0, 0.0), None);
+            assert_eq!(translated.settled_end(&old, 0.0, 0.0), None);
         });
         textures.finish(&mut out);
     }
@@ -2947,6 +2995,13 @@ mod tests {
         assert_eq!(resized.delta(&old, 135.0), Some(135.0));
         assert_eq!(resized.delta(&old, 10.0), None);
         assert_eq!(resized.delta(&old, 1008.0), None);
+
+        let mut closed = ArticleFlow::new(scope, 21);
+        closed.extent(header, 30.0, 210.0);
+        closed.extent(body, 210.0, 1500.0);
+        assert_eq!(closed.delta(&old, 120.0), Some(90.0));
+        closed.blocks[1].start = 200.0;
+        assert_eq!(closed.delta(&old, 120.0), None);
 
         let mut replacement = ArticleFlow::new(scope, 21);
         replacement.extent(header, 30.0, 210.0);
@@ -3180,6 +3235,8 @@ mod tests {
                     flow.parallel_text(scope.with(("body", line)), scope.with(("slot", i)),
                         launch + i as f32 * 150.0 * scale, g);
                 }
+                let content = flow.blocks.last().unwrap().end + 30.0;
+                flow.set_home_view_end(content, 85.0);
                 flow
             };
             let old = build(scope, "english", 5, ["first part", "remaining paragraph"], "stable asset", 1.0);
@@ -3188,15 +3245,137 @@ mod tests {
             let new_pos = new.blocks[2].start + (new.blocks[2].end - new.blocks[2].start) * 0.35;
             let (pos, target) = new.reflow_scroll(&old, old_pos, old_pos).expect("same verified slot");
             assert!((pos - new_pos).abs() < 0.05 && (target - new_pos).abs() < 0.05);
-            let replaced = build(scope, "french", 7, ["premiere partie", "paragraphe suivant"], "other asset", 1.4);
-            assert!(replaced.reflow_scroll(&old, old_pos, old_pos).is_none());
+            let gap = |flow: &ArticleFlow, ratio: f32| {
+                let end = flow.blocks[1].end;
+                end + ratio * (flow.blocks[2].start - end)
+            };
+            let new_gap = gap(&new, 0.4);
+            let (pos, goal) = new.reflow_scroll(&old, gap(&old, 0.4), gap(&old, 0.7)).unwrap();
+            assert!((pos - new_gap).abs() < 0.05 && (goal - gap(&new, 0.7)).abs() < 0.05);
+            let replaced = build(scope, "french", 7, ["premiere partie", "remaining paragraph"], "other asset", 1.4);
             let swapped = build(scope, "french", 7, ["remaining paragraph", "autre partie"], "stable asset", 1.4);
-            assert!(!swapped.parallel_locale(&old));
             let revision = build(scope.with("updated"), "french", 7,
                 ["premiere partie", "paragraphe suivant"], "stable asset", 1.4);
-            assert!(revision.reflow_scroll(&old, old_pos, old_pos).is_none());
+            let mut removed = new.clone();
+            removed.blocks.pop();
+            let mut inserted = new.clone();
+            inserted.extent(scope.with("new-block"), 900.0, 910.0);
+            let old_end = old.scroll_end.unwrap();
+            for changed in [replaced, swapped, revision, removed, inserted] {
+                assert!(!changed.parallel_locale(&old));
+                assert_eq!(changed.reflow_scroll(&old, old_pos, old_pos), None);
+                assert_eq!(changed.reflow_scroll(&old, gap(&old, 0.4), gap(&old, 0.7)), None);
+                assert_eq!(changed.reflow_scroll(&old, old_end, old_end), None);
+                assert_eq!(changed.reflow_scroll(&old, old_end, old_end + 50.0), None);
+            }
         });
         textures.finish(&mut out);
+    }
+
+    #[test]
+    fn w53_localized_news_live_flow_keeps_gap_and_real_end_across_frames() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(670.0, 480.0));
+        let short = [
+            "\u{4f8b}\u{6587}\u{7532}".repeat(6),
+            "\u{4f8b}\u{6587}\u{4e59}".repeat(8),
+            "\u{4f8b}\u{6587}\u{4e19}".repeat(80),
+        ];
+        let long = [
+            "Erster synthetischer Abschnitt mit langem Testinhalt. ".repeat(12),
+            "Zweiter Abschnitt fuer einen reproduzierbaren Umbruch. ".repeat(10),
+            "Letzter Testabsatz der mehr Platz zum Lesen braucht. ".repeat(30),
+        ];
+        for (case, mode) in ["gap", "settled", "forward", "reordered", "revised", "changed-image"]
+            .into_iter().enumerate()
+        {
+            let mut bp = BigPicture::default();
+            let scope = Id::new(("synthetic-article-route-and-revision", case));
+            let key = scope.with("flow");
+            let mut before = (0.0, 0.0);
+            let mut previous_end = 0.0;
+            let round_trip = matches!(mode, "gap" | "settled" | "forward");
+            let frames = if round_trip { 3 } else { 2 };
+            for phase in 0..frames {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    let translated = phase == 1;
+                    let (scale, width) = if translated { (1.5, 280.0) } else { (1.0, 420.0) };
+                    let view = Rect::from_min_size(Pos2::ZERO, vec2(width, 145.0));
+                    let column = article_column(view, 18.0 * scale, scale).unwrap();
+                    let painter = ui.painter().with_clip_rect(column);
+                    let scroll = bp.scroller("page").pos;
+                    let revision = if translated && mode == "revised" { scope.with("new-revision") } else { scope };
+                    let mut flow = ArticleFlow::new(revision, ui.ctx().cumulative_frame_nr());
+                    flow.reader_language(if translated { "german" } else { "schinese" });
+
+                    // Use the same reserved image extent and galley/clip path
+                    // as the reader, without fetching any article or media.
+                    let image = if translated && mode == "changed-image" { "replacement" } else { "same" };
+                    let image_end = 98.0 * scale;
+                    flow.image_extent(revision.with(image), 12.0, image_end);
+                    painter.rect_filled(Rect::from_min_max(
+                        pos2(column.left(), 12.0 - scroll),
+                        pos2(column.right(), image_end - scroll)), 0.0, Color32::GRAY);
+                    let mut paragraphs = if translated { [&long[0], &long[1], &long[2]] }
+                        else { [&short[0], &short[1], &short[2]] };
+                    if translated && mode == "reordered" {
+                        paragraphs = [&short[1], &short[0], &short[2]];
+                    }
+                    let mut y = image_end + 18.0 * scale;
+                    for (i, paragraph) in paragraphs.into_iter().enumerate() {
+                        let galley = reader_galley(&painter, paragraph,
+                            egui::FontId::proportional(22.0 * scale), Color32::WHITE, column.width());
+                        let origin = pos2(column.left(), y - scroll);
+                        let (_, visible) = article_paragraph_layout(origin, galley.size(), painter.clip_rect());
+                        flow.parallel_text(revision.with(("body", paragraph)),
+                            revision.with(("slot", i)), y, galley.clone());
+                        if visible { painter.galley(origin, galley.clone(), Color32::WHITE); }
+                        y += galley.size().y + [16.0, 24.0, 36.0][i] * scale;
+                    }
+                    flow.set_home_view_end(y, view.height());
+                    let end = flow.scroll_end.unwrap();
+                    let gap = |i: usize, ratio: f32| {
+                        let left = flow.blocks[i].end;
+                        left + ratio * (flow.blocks[i + 1].start - left)
+                    };
+                    let anchors = (gap(1, 0.30), gap(2, 0.70));
+                    assert!(anchors.0 < anchors.1 && anchors.1 < end);
+                    if phase == 0 {
+                        before = match mode {
+                            "gap" => anchors,
+                            "forward" => (anchors.0, end + 35.0),
+                            _ => (end, end),
+                        };
+                        let scroller = bp.scroller("page");
+                        (scroller.pos, scroller.target) = before;
+                    }
+                    let expected = match (phase, mode) {
+                        (0, _) => before,
+                        (_, "gap") => anchors,
+                        (_, "settled") => (end, end),
+                        (_, "forward") => (anchors.0, end),
+                        _ => before,
+                    };
+                    if round_trip && phase == 1 {
+                        assert!(end > previous_end);
+                    }
+                    if round_trip && phase == 2 {
+                        assert!(end < previous_end);
+                    }
+                    previous_end = end;
+                    flow.apply(&mut bp, ui.ctx(), key, true);
+                    let actual = bp.scroller("page");
+                    assert!((actual.pos - expected.0).abs() < 0.05
+                        && (actual.target - expected.1).abs() < 0.05,
+                        "{mode} frame {phase}: got ({}, {}), expected {expected:?}",
+                        actual.pos, actual.target);
+                });
+                textures.finish(&mut out);
+            }
+        }
     }
 
     #[test]
