@@ -637,8 +637,10 @@ pub(super) struct PipelinePreference {
 pub(super) fn publish_pipeline_preference(ctx: &egui::Context, scope: Option<PipelinePreferenceScope>,
     intent: Option<PipelineIntent>, now: std::time::Instant) {
     let key = egui::Id::unique(PIPELINE_PREFERENCE_KEY);
+    // viewport_id reads the same Context lock that data_mut holds for writing.
+    let scope = scope.filter(|s| s.viewport == ctx.viewport_id());
     ctx.data_mut(|d| {
-        if let Some(scope) = scope.filter(|s| s.viewport == ctx.viewport_id()) {
+        if let Some(scope) = scope {
             d.insert_temp(key, PipelinePreference { scope, intent, sampled_at: now });
         } else {
             d.remove::<PipelinePreference>(key);
@@ -2209,6 +2211,9 @@ mod w21_launch_scope_tests {
         ).unwrap();
         publish_pipeline_preference(&ctx, Some(foreign), Some(intent_2x), now);
         assert!(current_pipeline_preference(&ctx, scope_a, now).is_none());
+        // A foreign publication must evict the slot, not merely hide it from this viewport.
+        let key = egui::Id::unique(PIPELINE_PREFERENCE_KEY);
+        assert!(ctx.data(|d| d.get_temp::<PipelinePreference>(key)).is_none());
 
         // Explicit exit reset clears preference before game B starts.
         publish_pipeline_preference(&ctx, Some(scope_a), Some(intent_2x), now);
