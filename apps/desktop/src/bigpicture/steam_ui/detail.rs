@@ -25,7 +25,11 @@ use egui::{
     Align2, Color32, CornerRadius, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use crate::app::SteamApp;
-use crate::builtin::achievement_summary::completion_stats;
+use crate::builtin::achievement_summary::{
+    PERFECT_GAME_BADGE_EN, PERFECT_GAME_BADGE_ZH, achievement_rarity_number,
+    achievement_unlock_date, completion_stats, model_global_percent,
+    ordered_disclosed_achievements,
+};
 use crate::builtin::store::{StoreShot, StoreShotFeed};
 use i18n::t;
 use model::{AppId, LibraryLogoAnchor, SteamId, art};
@@ -1063,11 +1067,24 @@ impl DetailFriendPlaying {
     }
 }
 
+fn clean_achievement_text(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Compact achievement entry rendered inside `DetailTab::YourStuff`.
 #[derive(Clone, Debug)]
 pub(crate) struct DetailAchievementItem {
     pub name: String,
+    pub description: String,
     pub unlocked: bool,
+    pub hidden: bool,
+    pub unlock_time: Option<u64>,
+    pub global_percent: Option<f32>,
     pub icon: Option<String>,
 }
 
@@ -1097,9 +1114,28 @@ impl DetailAchievementItem {
         } else {
             asset(&a.icon_gray)
         };
+        let name = if hidden {
+            t!("Hidden achievement").to_string()
+        } else {
+            let cleaned = clean_achievement_text(&a.name);
+            if cleaned.is_empty() { a.name.clone() } else { cleaned }
+        };
+        let description = if hidden {
+            t!("Details are revealed once unlocked.").to_string()
+        } else {
+            clean_achievement_text(&a.description)
+        };
         Self {
-            name: if hidden { t!("Hidden achievement").to_string() } else { a.name.clone() },
+            name,
+            description,
             unlocked: a.unlocked,
+            hidden,
+            unlock_time: achievement_unlock_date(a),
+            global_percent: if hidden || !online {
+                None
+            } else {
+                model_global_percent(a.global_percent)
+            },
             icon,
         }
     }
@@ -1525,6 +1561,21 @@ pub(crate) fn draw(
         }
     }
     let achievement = detail_achievement_view(bp, ui, f, model, primary_scope.key);
+    let expanded_achievements: Option<Vec<DetailAchievementItem>> = if achievement.is_some()
+        && detail_achievements_expanded(ui.ctx(), model.app_id, bp.page_focus_epoch)
+    {
+        f.app.state.achievement_list.get(&model.app_id)
+            .and_then(|res| res.as_ref().ok())
+            .map(|rows| {
+                let online = f.app.state.online();
+                ordered_disclosed_achievements(rows)
+                    .into_iter()
+                    .map(|a| DetailAchievementItem::from_cached(model.app_id, a, online))
+                    .collect()
+            })
+    } else {
+        None
+    };
     let note_scope = (steam_launcher && !model.is_soundtrack && model.active_tab == DetailTab::YourStuff
         && !(f.lb ^ f.rb)).then(|| game_notes::game_notes_scope(bp, f.app, model.app_id, true)).flatten();
     let notes = game_notes::observe_game_notes(ui, note_scope);
@@ -1540,6 +1591,7 @@ pub(crate) fn draw(
     let navigation = DetailNavView {
         family_review_binding,
         recent_playtime: recent_playtime.as_deref(),
+        expanded_achievements: expanded_achievements.as_deref(),
         family_availability_retry,
         tab_scope: secondary_scope.is_some().then(|| detail_tab_view_scope(bp, f, model)),
         scope: detail_nav_scope(bp, f, model),
@@ -1849,6 +1901,7 @@ struct DetailNavIntent {
 #[derive(Clone, Copy, Default)]
 struct DetailNavView<'a> {
     recent_playtime: Option<&'a str>,
+    expanded_achievements: Option<&'a [DetailAchievementItem]>,
     scope: Option<DetailNavScope>,
     tab_scope: Option<Id>,
     interactive: bool,
@@ -2033,6 +2086,36 @@ struct AchievementView {
     read: AchievementRead,
     keep_summary: bool,
     retry: Option<Id>,
+    show_rarity: bool,
+    hidden_locked_count: usize,
+    disclosed_total: Option<usize>,
+}
+
+const DETAIL_ACHIEVEMENT_PREVIEW_LIMIT: usize = 6;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DetailAchievementExpand {
+    app: AppId,
+    epoch: u64,
+    expanded: bool,
+}
+
+fn detail_achievement_expand_key(ctx: &egui::Context) -> Id {
+    Id::unique(("bp-detail-achievement-expand", ctx.viewport_id()))
+}
+
+fn detail_achievements_expanded(ctx: &egui::Context, app: AppId, epoch: u64) -> bool {
+    ctx.data(|d| d.get_temp::<DetailAchievementExpand>(detail_achievement_expand_key(ctx)))
+        .is_some_and(|s| s.app == app && s.epoch == epoch && s.expanded)
+}
+
+fn set_detail_achievements_expanded(ctx: &egui::Context, app: AppId, epoch: u64, expanded: bool) {
+    let key = detail_achievement_expand_key(ctx);
+    if expanded {
+        ctx.data_mut(|d| d.insert_temp(key, DetailAchievementExpand { app, epoch, expanded: true }));
+    } else {
+        ctx.data_mut(|d| d.remove::<DetailAchievementExpand>(key));
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2104,16 +2187,32 @@ fn detail_achievement_view(
         remaining
     });
     let Some(key) = key else {
-        return Some(AchievementView { read: AchievementRead::Unavailable, keep_summary: false, retry: None });
+        return Some(AchievementView {
+            read: AchievementRead::Unavailable,
+            keep_summary: false,
+            retry: None,
+            show_rarity: false,
+            hidden_locked_count: 0,
+            disclosed_total: None,
+        });
     };
     let state = &f.app.state;
-    let cache = match state.achievement_list.get(&model.app_id) {
-        None => AchievementCache::Missing,
-        Some(Err(_)) => AchievementCache::Failed,
-        Some(Ok(rows)) => AchievementCache::Ready {
-            empty: rows.is_empty(),
-            refresh_failed: state.achievement_refresh_failed.contains(&model.app_id),
-        },
+    let refresh_failed = state.achievement_refresh_failed.contains(&model.app_id);
+    let (cache, hidden_locked_count, disclosed_total) = match state.achievement_list.get(&model.app_id) {
+        None => (AchievementCache::Missing, 0, None),
+        Some(Err(_)) => (AchievementCache::Failed, 0, None),
+        Some(Ok(rows)) => {
+            let hidden_locked = rows.iter().filter(|a| a.hidden && !a.unlocked).count();
+            let disclosed = rows.len().saturating_sub(hidden_locked);
+            (
+                AchievementCache::Ready {
+                    empty: rows.is_empty(),
+                    refresh_failed,
+                },
+                hidden_locked,
+                Some(disclosed),
+            )
+        }
     };
     let online = state.online();
     if let Some(left) = remaining.filter(|left| online && left.is_finite() && *left > 0.0) {
@@ -2127,6 +2226,9 @@ fn detail_achievement_view(
         // input intent depends on it, not the timeout for this observed read.
         retry: (online && read.retryable() && detail_retry_input(bp, ui, f))
             .then(|| key.with(primary)),
+        show_rarity: online && !refresh_failed,
+        hidden_locked_count,
+        disclosed_total,
     })
 }
 
@@ -2156,9 +2258,54 @@ fn retry_detail_achievements(
     ui.ctx().request_repaint();
 }
 
+fn paint_achievement_empty_card(
+    p: &Painter,
+    left: f32,
+    top: f32,
+    width: f32,
+    clip: Rect,
+    s: f32,
+) -> f32 {
+    let pad_x = (14.0 * s).min((width * 0.1).max(4.0));
+    let pad_y = 12.0 * s;
+    let inner = (width - 2.0 * pad_x).max(1.0);
+    let title_txt = format!("{}  {}", icons::TROPHY, t!("No achievements"));
+    let desc_txt = t!("This game has no achievements.");
+    let title = detail_wrapped_galley(
+        p,
+        title_txt,
+        w::font_bold(SpTypography::FIELD_DESC * s),
+        SpPalette::FIELD_LABEL,
+        inner,
+    );
+    let desc = detail_wrapped_galley(
+        p,
+        desc_txt,
+        w::font(SpTypography::FIELD_DESC * s),
+        SpPalette::GREYNEUTRAL_11,
+        inner,
+    );
+    let h = (pad_y * 2.0 + title.size().y + 5.0 * s + desc.size().y).max(64.0 * s);
+    let card = Rect::from_min_size(pos2(left, top), vec2(width, h));
+    let clipped = clip.intersect(card);
+    if clipped.is_positive() {
+        let p = p.with_clip_rect(clipped);
+        p.rect_filled(card, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_10.gamma_multiply(0.20));
+        let title_y = card.top() + pad_y;
+        let desc_y = title_y + title.size().y + 5.0 * s;
+        p.galley(pos2(card.left() + pad_x, title_y), title, SpPalette::FIELD_LABEL);
+        p.galley(pos2(card.left() + pad_x, desc_y), desc, SpPalette::GREYNEUTRAL_11);
+    }
+    h
+}
+
 fn draw_detail_achievement_read(
     bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, view: AchievementView, s: f32,
-) -> bool {
+) -> (f32, bool) {
+    if view.read == AchievementRead::Empty {
+        let h = paint_achievement_empty_card(ui.painter(), rect.left(), rect.top(), rect.width(), clip, s);
+        return (h, false);
+    }
     let label = match view.read {
         AchievementRead::Unavailable => t!("Achievements are unavailable."),
         AchievementRead::Initial => t!("Achievements have not been loaded."),
@@ -2167,28 +2314,53 @@ fn draw_detail_achievement_read(
         AchievementRead::Refreshing => t!("Refreshing achievements…"),
         AchievementRead::Failed => t!("Could not load achievements."),
         AchievementRead::CachedFailure => t!("Could not refresh achievements. Showing saved results."),
-        AchievementRead::Empty => t!("No achievements"),
         AchievementRead::TimedOut => t!("The achievement request timed out."),
-        AchievementRead::Ready => return false,
+        AchievementRead::Empty | AchievementRead::Ready => return (0.0, false),
     };
     if let Some(key) = view.retry {
         let row = key.with("retry-row");
+        let retry_txt = t!("Retry");
+        let wrapped = photo_meta_wrap(ui.painter(), rect.width(), label, retry_txt, s);
+        let h = wrapped.as_ref().map_or(rect.height(), |(title_g, hint_g)| {
+            rect.height().max(title_g.size().y + 4.0 * s + hint_g.size().y + 18.0 * s)
+        });
+        let row_rect = Rect::from_min_size(rect.min, vec2(rect.width(), h));
         // A controller confirm must already own this row; a pointer hover or
         // directional move in the same frame must not turn it into a retry.
         let controller_eligible = bp.focus.current == Some(row)
             && !bp.focus.by_pointer && !bp.focus.moved;
-        let hit = primitives::sp_row_action(
-            ui, &mut bp.focus, row, rect, clip, label,
-            None, Some(t!("Retry")), false, s,
-        );
-        observe_detail_gesture(
-            ui, "detail-achievement-retry-gesture", Some(key), rect, clip, &hit,
+        let hit = if let Some((title_g, hint_g)) = wrapped {
+            let hit = bp.focus.item(ui, row, row_rect, clip, super::super::focus::Place::Page);
+            let visible = clip.intersect(row_rect);
+            if visible.is_positive() {
+                let p = ui.painter().with_clip_rect(visible);
+                let bg = if hit.focused { SpPalette::FOCUS_BG } else { SpPalette::GREYNEUTRAL_6.gamma_multiply(0.55) };
+                p.rect_filled(row_rect, CornerRadius::ZERO, bg);
+                let ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::GREYNEUTRAL_12 };
+                let hint_ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::BLUE_8 };
+                let pad_x = (14.0 * s).min((row_rect.width() * 0.1).max(4.0));
+                let origin = pos2(row_rect.left() + pad_x, row_rect.top() + 9.0 * s);
+                let hint_y = origin.y + title_g.size().y + 4.0 * s;
+                p.galley(origin, title_g, ink);
+                p.galley(pos2(origin.x, hint_y), hint_g, hint_ink);
+                p.line_segment([row_rect.left_bottom(), row_rect.right_bottom()],
+                    Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR));
+            }
+            hit
+        } else {
+            primitives::sp_row_action(
+                ui, &mut bp.focus, row, row_rect, clip, label,
+                None, Some(retry_txt), false, s,
+            )
+        };
+        let accepted = observe_detail_gesture(
+            ui, "detail-achievement-retry-gesture", Some(key), row_rect, clip, &hit,
             ui.is_visible() && ui.opacity() >= 0.99, controller_eligible,
-        )
+        );
+        (h, accepted)
     } else {
-        let painter = ui.painter().with_clip_rect(clip.intersect(rect));
-        primitives::sp_row_info(&painter, rect, t!("Achievements"), label, s);
-        false
+        let h = draw_photo_meta_row(ui, rect, clip, t!("Achievements"), label, None, s);
+        (h, false)
     }
 }
 
@@ -6746,6 +6918,269 @@ fn detail_achievement_card_progress(unlocked: usize, total: usize) -> Option<(St
     Some((format!("{done} / {total} ({pct}%)"), ratio))
 }
 
+fn detail_achievement_perfect_badge(unlocked: usize, total: usize) -> Option<&'static str> {
+    if total == 0 || unlocked < total {
+        return None;
+    }
+    Some(match i18n::language() {
+        i18n::Lang::SimplifiedChinese => PERFECT_GAME_BADGE_ZH,
+        _ => PERFECT_GAME_BADGE_EN,
+    })
+}
+
+struct AchievementRowLayout {
+    title: std::sync::Arc<egui::Galley>,
+    description: Option<std::sync::Arc<egui::Galley>>,
+    meta: std::sync::Arc<egui::Galley>,
+    art_side: f32,
+    art_offset: f32,
+    pad_x: f32,
+    pad_y: f32,
+    text_width: f32,
+    height: f32,
+}
+
+fn achievement_item_status_text(item: &DetailAchievementItem, show_rarity: bool) -> String {
+    let hidden = item.hidden && !item.unlocked;
+    let status = if item.unlocked {
+        match item.unlock_time.filter(|&ts| ts != 0) {
+            Some(ts) => t!("Unlocked {date}", date = ui::date(ts)),
+            None => t!("Unlocked").to_string(),
+        }
+    } else if hidden {
+        format!("{} · {}", t!("Hidden"), t!("Locked"))
+    } else {
+        t!("Locked").to_string()
+    };
+    let rarity = if show_rarity && !hidden {
+        item.global_percent
+            .and_then(model_global_percent)
+            .map(|pct| t!("{pct}% of players", pct = achievement_rarity_number(pct)))
+    } else {
+        None
+    };
+    match rarity {
+        Some(r) => format!("{status} · {r}"),
+        None => status,
+    }
+}
+
+fn achievement_detail_row_layout(
+    p: &Painter,
+    width: f32,
+    min_row_h: f32,
+    item: &DetailAchievementItem,
+    show_rarity: bool,
+    has_icon: bool,
+    s: f32,
+) -> AchievementRowLayout {
+    let hidden = item.hidden && !item.unlocked;
+    let title_text = if hidden {
+        if item.name.trim().is_empty() {
+            t!("Hidden achievement").to_string()
+        } else {
+            item.name.clone()
+        }
+    } else if item.name.trim().is_empty() {
+        t!("Achievements").to_string()
+    } else {
+        item.name.clone()
+    };
+    let desc_text = if hidden {
+        if item.description.trim().is_empty() {
+            t!("Details are revealed once unlocked.").to_string()
+        } else {
+            item.description.clone()
+        }
+    } else {
+        item.description.trim().to_string()
+    };
+    let meta_text = achievement_item_status_text(item, show_rarity);
+    let pad_x = (14.0 * s).min((width * 0.1).max(4.0));
+    let pad_y = 10.0 * s;
+    let art_side = if has_icon && !hidden && width >= 136.0 * s {
+        (36.0 * s).min(width * 0.22).max(0.0)
+    } else {
+        0.0
+    };
+    let art_offset = if art_side > 0.0 { art_side + 10.0 * s } else { 0.0 };
+    let text_width = (width - art_offset - 2.0 * pad_x).max(1.0);
+    let title = detail_wrapped_galley(
+        p,
+        title_text,
+        w::font_semibold(SpTypography::FIELD_LABEL * s),
+        Color32::PLACEHOLDER,
+        text_width,
+    );
+    let description = (!desc_text.is_empty()).then(|| {
+        detail_wrapped_galley(
+            p,
+            desc_text,
+            w::font(SpTypography::FIELD_DESC * s),
+            Color32::PLACEHOLDER,
+            text_width,
+        )
+    });
+    let meta = detail_wrapped_galley(
+        p,
+        meta_text,
+        w::font(SpTypography::FIELD_DESC * s),
+        Color32::PLACEHOLDER,
+        text_width,
+    );
+    let mut content_h = title.size().y;
+    if let Some(desc) = &description {
+        content_h += 3.0 * s + desc.size().y;
+    }
+    content_h += 4.0 * s + meta.size().y;
+    let height = (content_h + 2.0 * pad_y).max(min_row_h).max(art_side + 2.0 * pad_y);
+    AchievementRowLayout {
+        title,
+        description,
+        meta,
+        art_side,
+        art_offset,
+        pad_x,
+        pad_y,
+        text_width,
+        height,
+    }
+}
+
+fn draw_achievement_detail_row(
+    ui: &Ui,
+    origin: Pos2,
+    width: f32,
+    min_row_h: f32,
+    clip: Rect,
+    item: &DetailAchievementItem,
+    show_rarity: bool,
+    s: f32,
+) -> f32 {
+    let layout = achievement_detail_row_layout(
+        ui.painter(),
+        width,
+        min_row_h,
+        item,
+        show_rarity,
+        item.icon.is_some(),
+        s,
+    );
+    let row = Rect::from_min_size(origin, vec2(width, layout.height));
+    let visible = clip.intersect(row);
+    if visible.is_positive() {
+        let p = ui.painter().with_clip_rect(visible);
+        if layout.art_side > 0.0 && let Some(url) = item.icon.as_deref() {
+            let art = Rect::from_center_size(
+                pos2(row.left() + layout.pad_x + layout.art_side * 0.5, row.center().y),
+                vec2(layout.art_side, layout.art_side),
+            );
+            if clip.contains_rect(art) {
+                w::paint_cover(ui, art, url, primitives::corner_radius(3.0 * s));
+            }
+        }
+        let text_x = row.left() + layout.pad_x + layout.art_offset;
+        let mut ty = row.top() + layout.pad_y;
+        let title_ink = if item.unlocked { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_12 };
+        let title_h = layout.title.size().y;
+        p.galley(pos2(text_x, ty), layout.title, title_ink);
+        ty += title_h;
+        if let Some(desc) = layout.description {
+            ty += 3.0 * s;
+            let desc_h = desc.size().y;
+            p.galley(pos2(text_x, ty), desc, SpPalette::GREYNEUTRAL_11);
+            ty += desc_h;
+        }
+        ty += 4.0 * s;
+        let meta_ink = if item.unlocked { SpPalette::PLAY_GREEN } else { SpPalette::FIELD_LABEL };
+        p.galley(pos2(text_x, ty), layout.meta, meta_ink);
+        p.line_segment(
+            [row.left_bottom(), row.right_bottom()],
+            Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR),
+        );
+    }
+    layout.height
+}
+
+fn register_achievement_read_stops(bp: &mut BigPicture, ui: &Ui, base_id: Id, rect: Rect, s: f32) {
+    let mut had_slice = false;
+    for (slice, stop) in detail_read_slices(rect, s).enumerate() {
+        had_slice = true;
+        passive_detail_read_stop(bp, ui, base_id.with(slice), stop);
+    }
+    if !had_slice && rect.is_positive() && primitives::rect_is_finite(rect) {
+        passive_detail_read_stop(bp, ui, base_id.with(0usize), rect);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_achievement_expand_toggle(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    origin: Pos2,
+    width: f32,
+    min_row_h: f32,
+    clip: Rect,
+    app_id: AppId,
+    expanded: bool,
+    shown_count: usize,
+    total_count: usize,
+    interactive: bool,
+    s: f32,
+) -> (f32, bool) {
+    let label = if expanded { t!("Show less") } else { t!("Show more") };
+    let hint = if expanded {
+        format!("{shown_count} / {total_count}")
+    } else {
+        t!("+{n} more", n = total_count.saturating_sub(shown_count))
+    };
+    let (label_g, hint_g, stacked) = achievement_summary_galleys(ui.painter(), width, s, label, &hint);
+    let pad_x = (14.0 * s).min((width * 0.1).max(4.0));
+    let pad_y = 10.0 * s;
+    let h = if stacked {
+        (pad_y * 2.0 + label_g.size().y + 4.0 * s + hint_g.size().y).max(min_row_h)
+    } else {
+        (pad_y * 2.0 + label_g.size().y.max(hint_g.size().y)).max(min_row_h)
+    };
+    let rect = Rect::from_min_size(origin, vec2(width, h));
+    let toggle_id = Id::unique(("bp-steam-detail-ach-expand", app_id));
+    let controller = detail_secondary_controller(bp, toggle_id);
+    let hit_clip = if interactive { detail_secondary_hit_clip(ui, rect, clip) } else { Rect::NOTHING };
+    let hit = bp.focus.item(ui, toggle_id, rect, hit_clip, super::super::focus::Place::Page);
+    let visible = clip.intersect(rect);
+    if visible.is_positive() {
+        let p = ui.painter().with_clip_rect(visible);
+        let bg = if hit.focused { SpPalette::FOCUS_BG } else { SpPalette::GREYNEUTRAL_10.gamma_multiply(0.16) };
+        p.rect_filled(rect, CornerRadius::ZERO, bg);
+        let ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS };
+        let hint_ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL };
+        if stacked {
+            let ly = rect.top() + pad_y;
+            let hy = ly + label_g.size().y + 4.0 * s;
+            p.galley(pos2(rect.left() + pad_x, ly), label_g, ink);
+            p.galley(pos2(rect.left() + pad_x, hy), hint_g, hint_ink);
+        } else {
+            let cy = rect.center().y;
+            p.galley(pos2(rect.left() + pad_x, cy - label_g.size().y * 0.5), label_g, ink);
+            p.galley(pos2(rect.right() - pad_x - hint_g.size().x, cy - hint_g.size().y * 0.5), hint_g, hint_ink);
+        }
+        p.line_segment([rect.left_bottom(), rect.right_bottom()],
+            Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR));
+    }
+    let binding = private_ui_id(("detail-achievement-expand-binding", app_id, bp.page_focus_epoch, expanded));
+    let toggled = observe_detail_gesture(
+        ui,
+        ("detail-achievement-expand", toggle_id),
+        Some(binding),
+        rect,
+        clip,
+        &hit,
+        interactive && hit_clip.is_positive(),
+        controller,
+    );
+    (h, toggled)
+}
+
 fn draw_your_stuff_tab(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -6788,6 +7223,7 @@ fn draw_your_stuff_tab(
     );
     y += header_h + header_gap;
 
+    let show_rarity = achievement.map_or(true, |view| view.show_rarity);
     if achievement.is_none_or(|view| view.keep_summary)
         && let Some((summary_txt, frac)) = detail_achievement_card_progress(
             model.achievements_unlocked, model.achievements_total,
@@ -6799,14 +7235,35 @@ fn draw_your_stuff_tab(
         let title_txt = format!("{}  {}", icons::TROPHY, t!("Achievements"));
         let (title_galley, summary_galley, stacked) =
             achievement_summary_galleys(ui.painter(), width, s, &title_txt, &summary_txt);
-        let bar_y = if stacked {
-            12.0 * s + title_galley.size().y + 5.0 * s + summary_galley.size().y + 10.0 * s
-        } else { 39.0 * s };
+        let pad_x = 14.0 * s;
+        let inner_w = (width - pad_x * 2.0).max(1.0);
+        let perfect_galley = detail_achievement_perfect_badge(
+            model.achievements_unlocked, model.achievements_total,
+        ).map(|badge| {
+            detail_wrapped_galley(
+                ui.painter(),
+                format!("{}  {badge}", icons::CHECK),
+                w::font_bold(SpTypography::FIELD_DESC * s),
+                SpPalette::PLAY_GREEN,
+                inner_w,
+            )
+        });
+        let header_bottom = if stacked {
+            12.0 * s + title_galley.size().y + 5.0 * s + summary_galley.size().y
+        } else {
+            21.0 * s + title_galley.size().y.max(summary_galley.size().y) * 0.5
+        };
+        let badge_gap = if perfect_galley.is_some() { 6.0 * s } else { 0.0 };
+        let badge_h = perfect_galley.as_ref().map_or(0.0, |g| g.size().y);
+        let bar_y = if stacked || perfect_galley.is_some() {
+            (header_bottom + badge_gap + badge_h + 10.0 * s).max(39.0 * s)
+        } else {
+            39.0 * s
+        };
         let card_h = bar_y + 31.0 * s;
         let card = Rect::from_min_size(pos2(left, y), vec2(width, card_h));
         let p = ui.painter().with_clip_rect(clip.intersect(card));
         p.rect_filled(card, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_10.gamma_multiply(0.20));
-        let pad_x = 14.0 * s;
         if stacked {
             let title_y = card.top() + 12.0 * s;
             let summary_y = title_y + title_galley.size().y + 5.0 * s;
@@ -6819,10 +7276,13 @@ fn draw_your_stuff_tab(
             p.galley(pos2(card.right() - pad_x - summary_galley.size().x,
                 top_y - summary_galley.size().y * 0.5), summary_galley, SpPalette::FIELD_LABEL);
         }
+        if let Some(badge) = perfect_galley {
+            p.galley(pos2(card.left() + pad_x, card.top() + header_bottom + badge_gap), badge, SpPalette::PLAY_GREEN);
+        }
         let bar_h = 8.0 * s;
         let bar_rect = Rect::from_min_size(
             pos2(card.left() + pad_x, card.top() + bar_y),
-            vec2((width - pad_x * 2.0).max(1.0), bar_h),
+            vec2(inner_w, bar_h),
         );
         let bar_cr = primitives::corner_radius(bar_h * 0.5);
         p.rect_filled(bar_rect, bar_cr, SpPalette::GREYNEUTRAL_8);
@@ -6839,33 +7299,131 @@ fn draw_your_stuff_tab(
                 fill_col,
             );
         }
+        if navigation.interactive && ui.is_enabled() {
+            register_achievement_read_stops(
+                bp,
+                ui,
+                private_ui_id(("detail-achievement-summary-read", model.app_id, bp.page_focus_epoch)),
+                card,
+                s,
+            );
+        }
         y = card.bottom() + 8.0 * s;
 
-        for (index, item) in model.achievements.iter().take(6).enumerate() {
-            let state = if item.unlocked {
-                t!("Unlocked")
-            } else {
-                t!("Locked")
-            };
-            let row = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-            let h = draw_photo_meta_row(ui, row, clip, &item.name, state, item.icon.as_deref(), s);
+        let items = navigation.expanded_achievements.unwrap_or(&model.achievements);
+        let total_disclosed = achievement
+            .and_then(|view| view.disclosed_total)
+            .unwrap_or(items.len())
+            .max(items.len());
+        let expandable = total_disclosed > DETAIL_ACHIEVEMENT_PREVIEW_LIMIT;
+        let expanded = expandable && detail_achievements_expanded(ui.ctx(), model.app_id, bp.page_focus_epoch);
+        let shown_count = if expanded {
+            items.len()
+        } else {
+            items.len().min(DETAIL_ACHIEVEMENT_PREVIEW_LIMIT)
+        };
+        let mut listed_hidden = 0usize;
+        for (index, item) in items.iter().take(shown_count).enumerate() {
+            if item.hidden && !item.unlocked {
+                listed_hidden += 1;
+            }
+            let h = draw_achievement_detail_row(ui, pos2(left, y), width, row_h, clip, item, show_rarity, s);
+            let row_rect = Rect::from_min_size(pos2(left, y), vec2(width, h));
             if navigation.interactive && ui.is_enabled() {
-                for (slice, rect) in detail_read_slices(Rect::from_min_size(row.min, vec2(width, h)), s).enumerate() {
-                    let id = private_ui_id(("detail-achievement-read", model.app_id, bp.page_focus_epoch,
-                        index, &item.name, slice));
-                    passive_detail_read_stop(bp, ui, id, rect);
-                }
+                register_achievement_read_stops(
+                    bp,
+                    ui,
+                    private_ui_id(("detail-achievement-read", model.app_id, bp.page_focus_epoch, index, &item.name)),
+                    row_rect,
+                    s,
+                );
             }
             y += h;
         }
+        let extra_hidden = achievement
+            .map_or(0, |view| view.hidden_locked_count)
+            .saturating_sub(listed_hidden);
+        if extra_hidden > 0 {
+            let hidden_item = DetailAchievementItem {
+                name: if extra_hidden == 1 {
+                    t!("Hidden achievement").to_string()
+                } else {
+                    format!("{} ({extra_hidden})", t!("Hidden achievement"))
+                },
+                description: t!("Details are revealed once unlocked.").to_string(),
+                unlocked: false,
+                hidden: true,
+                unlock_time: None,
+                global_percent: None,
+                icon: None,
+            };
+            let h = draw_achievement_detail_row(ui, pos2(left, y), width, row_h, clip, &hidden_item, false, s);
+            let row_rect = Rect::from_min_size(pos2(left, y), vec2(width, h));
+            if navigation.interactive && ui.is_enabled() {
+                register_achievement_read_stops(
+                    bp,
+                    ui,
+                    private_ui_id(("detail-achievement-hidden-read", model.app_id, bp.page_focus_epoch, extra_hidden)),
+                    row_rect,
+                    s,
+                );
+            }
+            y += h;
+        }
+        if expandable {
+            let (toggle_h, toggled) = draw_achievement_expand_toggle(
+                bp,
+                ui,
+                pos2(left, y),
+                width,
+                row_h,
+                clip,
+                model.app_id,
+                expanded,
+                shown_count,
+                total_disclosed,
+                navigation.interactive && ui.is_enabled(),
+                s,
+            );
+            if toggled {
+                set_detail_achievements_expanded(ui.ctx(), model.app_id, bp.page_focus_epoch, !expanded);
+                bp.focus.current = Some(Id::unique(("bp-steam-detail-ach-expand", model.app_id)));
+                bp.focus.moved = true;
+                ui.ctx().request_repaint();
+            }
+            y += toggle_h;
+        }
+    } else if achievement.is_none() {
+        let h = paint_achievement_empty_card(ui.painter(), left, y, width, clip, s);
+        let card = Rect::from_min_size(pos2(left, y), vec2(width, h));
+        if navigation.interactive && ui.is_enabled() {
+            register_achievement_read_stops(
+                bp,
+                ui,
+                private_ui_id(("detail-achievement-empty-read", model.app_id, bp.page_focus_epoch)),
+                card,
+                s,
+            );
+        }
+        y += h;
     }
     let mut retry = None;
     if let Some(view) = achievement.filter(|view| view.read != AchievementRead::Ready) {
         let row = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-        if draw_detail_achievement_read(bp, ui, row, clip, view, s) {
+        let (h, triggered) = draw_detail_achievement_read(bp, ui, row, clip, view, s);
+        if triggered {
             retry = view.retry;
         }
-        y += row_h;
+        if view.retry.is_none() && h > 0.0 && navigation.interactive && ui.is_enabled() {
+            register_achievement_read_stops(
+                bp,
+                ui,
+                private_ui_id(("detail-achievement-status-read", model.app_id, bp.page_focus_epoch)),
+                Rect::from_min_size(row.min, vec2(width, h)),
+                s,
+            );
+        }
+        y += h;
     }
 
     // DLC summary.
@@ -11916,12 +12474,20 @@ mod tests {
             achievements: vec![
                 DetailAchievementItem {
                     name: "Escaped Tartarus".into(),
+                    description: "Clear Tartarus for the first time.".into(),
                     unlocked: true,
+                    hidden: false,
+                    unlock_time: Some(1_735_603_200),
+                    global_percent: Some(42.5),
                     icon: None,
                 },
                 DetailAchievementItem {
                     name: "Godlike".into(),
+                    description: "Defeat the final boss without taking damage.".into(),
                     unlocked: false,
+                    hidden: false,
+                    unlock_time: None,
+                    global_percent: Some(3.2),
                     icon: None,
                 },
             ],
@@ -13621,6 +14187,173 @@ mod tests {
             }
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_m28j_achievement_detail_metadata_hidden_unlock_and_zoom_wrap() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let base = "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/42/";
+        let unlocked_raw = model::Achievement {
+            name: "超长成就标题_VeryLongAchievementTitleWithoutSpaces_0123456789".repeat(2),
+            description: "在单次流程中收集全部古代遗物并在不消耗治疗药水的情况下通关最终神殿。".repeat(2),
+            icon: format!("{base}u.png"),
+            icon_gray: format!("{base}g.png"),
+            hidden: false,
+            unlocked: true,
+            unlock_time: 1_735_603_200,
+            global_percent: 0.04,
+        };
+        let unlocked = DetailAchievementItem::from_cached(42, &unlocked_raw, true);
+        assert_eq!(unlocked.unlock_time, Some(1_735_603_200));
+        assert_eq!(unlocked.global_percent, Some(0.04));
+        assert!(!unlocked.hidden);
+        let status_online = achievement_item_status_text(&unlocked, true);
+        assert!(status_online.contains(&ui::date(1_735_603_200)));
+        assert!(status_online.contains("<0.1"));
+        let status_offline = achievement_item_status_text(&unlocked, false);
+        assert!(status_offline.contains(&ui::date(1_735_603_200)));
+        assert!(!status_offline.contains("<0.1"));
+
+        let hidden_raw = model::Achievement {
+            name: "Secret Boss Name".into(),
+            description: "Spoiler ending detail".into(),
+            icon: format!("{base}secret.png"),
+            icon_gray: format!("{base}secret_gray.png"),
+            hidden: true,
+            unlocked: false,
+            unlock_time: 1_735_603_200,
+            global_percent: 1.5,
+        };
+        let hidden = DetailAchievementItem::from_cached(42, &hidden_raw, true);
+        assert!(hidden.hidden && !hidden.unlocked);
+        assert!(hidden.icon.is_none());
+        assert!(hidden.unlock_time.is_none());
+        assert!(hidden.global_percent.is_none());
+        assert_eq!(hidden.name, t!("Hidden achievement"));
+        assert_eq!(hidden.description, t!("Details are revealed once unlocked."));
+        let hidden_status = achievement_item_status_text(&hidden, true);
+        assert!(hidden_status.contains(t!("Hidden")) && hidden_status.contains(t!("Locked")));
+        assert!(!hidden_status.contains("1.5"));
+
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            for s in [1.0, 1.42, 1.5, 2.0] {
+                for width in [180.0, 260.0, 480.0, 1100.0] {
+                    for item in [&unlocked, &hidden] {
+                        let layout = achievement_detail_row_layout(
+                            ui.painter(),
+                            width,
+                            paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s),
+                            item,
+                            true,
+                            item.icon.is_some(),
+                            s,
+                        );
+                        assert!(!layout.title.elided, "scale {s} width {width}");
+                        assert!(!layout.meta.elided, "scale {s} width {width}");
+                        assert!(layout.title.size().x <= layout.text_width + 0.1);
+                        assert!(layout.meta.size().x <= layout.text_width + 0.1);
+                        assert!(layout.title.rows.iter().all(|r| r.rect().right() <= layout.text_width + 0.1));
+                        assert!(layout.meta.rows.iter().all(|r| r.rect().right() <= layout.text_width + 0.1));
+                        if let Some(desc) = &layout.description {
+                            assert!(!desc.elided);
+                            assert!(desc.size().x <= layout.text_width + 0.1);
+                            assert!(desc.rows.iter().all(|r| r.rect().right() <= layout.text_width + 0.1));
+                        }
+                        assert!(layout.height >= layout.pad_y * 2.0 + layout.title.size().y + layout.meta.size().y);
+                    }
+                }
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_m28j_achievement_states_expand_and_page_bottom_focus_reachable() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 360.0));
+        let area = Rect::from_min_size(pos2(20.0, 20.0), vec2(440.0, 1.0));
+
+        // 1. No achievements state card renders positive height and registers focus stop.
+        let mut empty_model = sample_game_model(DetailTab::YourStuff);
+        empty_model.achievements_unlocked = 0;
+        empty_model.achievements_total = 0;
+        empty_model.achievements.clear();
+        empty_model.dlc_count = 0;
+        empty_model.has_media_page = false;
+        let mut bp_empty = BigPicture::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            bp_empty.focus.begin(ui, None, true);
+            let (h, action, retry) = draw_your_stuff_tab(
+                &mut bp_empty, ui, area, view, &empty_model, 1.5, false, None,
+                DetailNavView { interactive: true, ..Default::default() }, &mut None,
+            );
+            assert!(h > 64.0 * 1.5);
+            assert!(action.is_none() && retry.is_none());
+            assert!(bp_empty.focus.exists(private_ui_id(("detail-achievement-empty-read", empty_model.app_id, bp_empty.page_focus_epoch)).with(0usize)));
+        });
+        out.textures_delta.clear();
+
+        // 2. Perfect game badge + 10 achievements: collapsed shows 6 + toggle, expanded shows all 10,
+        // and the last row at the bottom of the page registers a reachable focus stop.
+        let mut full_model = sample_game_model(DetailTab::YourStuff);
+        full_model.achievements_unlocked = 10;
+        full_model.achievements_total = 10;
+        full_model.dlc_count = 0;
+        full_model.has_media_page = false;
+        full_model.achievements = (0..10).map(|i| DetailAchievementItem {
+            name: format!("Achievement #{i} — Long Milestone Title"),
+            description: format!("Complete trial {i} in record time."),
+            unlocked: true,
+            hidden: false,
+            unlock_time: Some(1_735_603_200 + i as u64 * 86_400),
+            global_percent: Some(12.5 + i as f32),
+            icon: None,
+        }).collect();
+        assert!(detail_achievement_perfect_badge(10, 10).is_some());
+        assert!(detail_achievement_perfect_badge(9, 10).is_none());
+        assert!(detail_achievement_perfect_badge(0, 0).is_none());
+
+        let mut bp = BigPicture::default();
+        let toggle_id = Id::unique(("bp-steam-detail-ach-expand", full_model.app_id));
+        let mut collapsed_h = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, true);
+            let (h, _, _) = draw_your_stuff_tab(
+                &mut bp, ui, area, view, &full_model, 1.5, false, None,
+                DetailNavView { interactive: true, ..Default::default() }, &mut None,
+            );
+            collapsed_h = h;
+            assert!(bp.focus.exists(toggle_id), "expand toggle must be registered when > 6 achievements");
+            let last_collapsed = private_ui_id(("detail-achievement-read", full_model.app_id, bp.page_focus_epoch, 5usize, &full_model.achievements[5].name)).with(0usize);
+            assert!(bp.focus.exists(last_collapsed), "row 5 must register a passive read stop");
+            let row_9 = private_ui_id(("detail-achievement-read", full_model.app_id, bp.page_focus_epoch, 9usize, &full_model.achievements[9].name)).with(0usize);
+            assert!(!bp.focus.exists(row_9), "row 9 must not render while collapsed");
+        });
+        out.textures_delta.clear();
+
+        // Expand for this app/epoch and verify all 10 rows render and the page-bottom row is focus-reachable.
+        set_detail_achievements_expanded(&ctx, full_model.app_id, bp.page_focus_epoch, true);
+        let mut expanded_h = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, true);
+            let (h, _, _) = draw_your_stuff_tab(
+                &mut bp, ui, area, view, &full_model, 1.5, false, None,
+                DetailNavView { interactive: true, ..Default::default() }, &mut None,
+            );
+            expanded_h = h;
+            assert!(bp.focus.exists(toggle_id));
+            let row_9 = private_ui_id(("detail-achievement-read", full_model.app_id, bp.page_focus_epoch, 9usize, &full_model.achievements[9].name)).with(0usize);
+            assert!(bp.focus.exists(row_9), "last expanded achievement row at page bottom must be focus-reachable");
+        });
+        out.textures_delta.clear();
+        assert!(expanded_h > collapsed_h + 100.0, "expanding must increase content height");
+
+        // Navigating to a new page_focus_epoch automatically resets expansion state.
+        assert!(!detail_achievements_expanded(&ctx, full_model.app_id, bp.page_focus_epoch + 1));
+        assert!(!detail_achievements_expanded(&ctx, full_model.app_id + 1, bp.page_focus_epoch));
     }
 
     #[test]
