@@ -635,9 +635,10 @@ fn relocated_reading(
     rows: impl Iterator<Item = AnchorRow> + Clone, reading: ReadingPosition, clip: (f32, f32),
 ) -> Option<Option<f32>> {
     let offset = relocated_scroll(rows, reading.anchors, clip)?;
-    // A matching row with unchanged geometry is resolved, not missing.
-    // Do not reset native scroller animation for an append below it.
-    Some(((offset - reading.pos).abs() > 0.5).then_some(offset))
+    // Ordinary unchanged geometry should not reset native scrolling when
+    // only the tail grew. On the one retry the interim page could have
+    // clamped the live scroller, even if the original row returned in place.
+    Some((reading.retried || (offset - reading.pos).abs() > 0.5).then_some(offset))
 }
 
 fn oldest_cursor(group: u64, room: u64, m: &model::GroupMessage) -> Option<Cursor> {
@@ -783,13 +784,18 @@ impl History {
         self.bookmark
     }
 
+    fn reading_deferred(&self, frame: u64) -> bool {
+        self.reading.is_some_and(|row| row.frame == frame && row.retried)
+    }
+
     fn remember_reading(&mut self, frame: u64, pos: f32, anchors: VisibleAnchors, blocked: bool) {
         if blocked || !pos.is_finite() {
             self.reading = None;
-        } else if anchors.iter().any(Option::is_some) {
-            self.reading = Some(ReadingPosition { frame, pos, anchors, retried: false });
-        } else if !self.reading.is_some_and(|row| row.frame == frame && row.retried) {
-            self.reading = None;
+        } else if !self.reading_deferred(frame) {
+            // A valid but disjoint interim paint is still not the old view.
+            // Let the certified old rows spend their single retry first.
+            self.reading = anchors.iter().any(Option::is_some)
+                .then_some(ReadingPosition { frame, pos, anchors, retried: false });
         }
     }
 
@@ -1048,7 +1054,8 @@ pub(super) fn reader_bookmark_pending(
     let scope = visit_scope(bp, f, target);
     ctx.data(|d| d.get_temp::<History>(history_key(bp, ctx)))
         .is_some_and(|history| history.scope == Some(scope)
-            && (history.bookmark.is_some() || history.bookmark_waiting || history.bookmark_read_hold))
+            && (history.bookmark.is_some() || history.bookmark_waiting || history.bookmark_read_hold
+                || history.reading_deferred(ctx.cumulative_frame_nr())))
 }
 
 pub(super) fn record_prepend(
@@ -1088,10 +1095,15 @@ pub(super) fn record_prepend(
             Some(visible_anchors(laid_reader_rows(bp, &f.app.state, target)?.into_iter(), pos, clip)))
             .unwrap_or_default()
     };
-    history.remember_prepend(anchors);
-    history.remember_reading(ctx.cumulative_frame_nr(), pos, anchors,
-        following || !visible || clip.is_none());
-    if visible && ui.is_enabled() && ctx.current_pass_index() == 0
+    let frame = ctx.cumulative_frame_nr();
+    history.remember_reading(frame, pos, anchors, following || !visible || clip.is_none());
+    let deferred = history.reading_deferred(frame);
+    // Do not persist a transient clamped page as the paging origin or the
+    // in-session bookmark until the old reader has had its one retry.
+    if !deferred {
+        history.remember_prepend(anchors);
+    }
+    if visible && ui.is_enabled() && ctx.current_pass_index() == 0 && !deferred
         && history.bookmark.is_none() && !history.bookmark_waiting {
         let position = (!following && pos.is_finite() && anchors.iter().any(Option::is_some))
             .then_some(crate::app::chat_tab_restore::ReaderPosition { pos, anchors });
@@ -2246,6 +2258,70 @@ mod tests {
         assert!(history.defer_reading_once(13, first));
         history.bind_scope(other);
         assert!(history.take_reading(14, false).is_none()); // re-login/new visit
+    }
+
+    #[test]
+    fn m26w_disjoint_interim_history_does_not_replace_the_visible_reader() {
+        use super::super::ChatTarget;
+        let (owner, peer) = (1, 2);
+        let clip = (2.0, 75.0);
+        for target in [ChatTarget::Friend(peer), ChatTarget::Group(3, 4)] {
+            let mut history = History::default();
+            history.bind_scope(reader_scope(owner, 5, 6, target));
+            let row = |from, time, top| AnchorRow {
+                key: match target {
+                    ChatTarget::Friend(_) => friend_anchor_key(owner, peer, peer, from, time),
+                    ChatTarget::Group(..) => Some(((u32::try_from(time).unwrap(), 1), from)),
+                },
+                top,
+                height: 40.0,
+            };
+            let old = [row(peer, 30, 10.0), row(owner, 31, 52.0)];
+            let old_view = visible_anchors(old.into_iter(), 25.0, clip);
+            history.remember_reading(10, 25.0, old_view, false);
+            let reading = history.take_reading(11, false).unwrap();
+
+            // A valid short snapshot arrives before the earlier page or
+            // echo merge. It paints an unrelated row and clamps pos to zero.
+            let interim = [row(peer, 99, 10.0)];
+            let unrelated = visible_anchors(interim.into_iter(), 0.0, clip);
+            assert!(unrelated[0].is_some());
+            assert_eq!(relocated_reading(interim.into_iter(), reading, clip), None);
+            assert!(history.defer_reading_once(11, reading));
+            history.remember_reading(11, 0.0, unrelated, false);
+            assert!(history.reading_deferred(11));
+            assert!(history.take_reading(11, false).is_none());
+
+            // The first row was withdrawn or did not survive echo merging;
+            // restore the next certified row, not the temporary new tail.
+            let page = [row(peer, 20, 10.0), row(owner, 31, 100.0), row(peer, 99, 150.0)];
+            let retry = history.take_reading(12, false).unwrap();
+            assert_eq!(retry.anchors, old_view);
+            assert_eq!(relocated_reading(page.into_iter(), retry, clip), Some(Some(73.0)));
+            assert!(history.take_reading(12, false).is_none());
+        }
+    }
+
+    #[test]
+    fn m26w_deferred_reader_reasserts_same_offset_after_short_page_clamp() {
+        let mut history = History::default();
+        let clip = (2.0, 75.0);
+        let old = [AnchorRow { key: Some(((30, 1), 7)), top: 10.0, height: 40.0 }];
+        let anchors = visible_anchors(old.into_iter(), 25.0, clip);
+        history.remember_reading(20, 25.0, anchors, false);
+        let reader = history.take_reading(21, false).unwrap();
+        assert_eq!(relocated_reading(old.into_iter(), reader, clip), Some(None));
+        assert!(history.defer_reading_once(21, reader));
+        let retry = history.take_reading(22, false).unwrap();
+        assert_eq!(relocated_reading(old.into_iter(), retry, clip), Some(Some(25.0)));
+        assert!(!history.defer_reading_once(22, retry));
+        assert!(!follow_after_scroll(false, false, 0.0, 0.0));
+
+        history.remember_reading(22, 25.0, anchors, false);
+        let reader = history.take_reading(23, false).unwrap();
+        assert!(history.defer_reading_once(23, reader));
+        assert!(history.take_reading(24, true).is_none(), "new scroll still wins");
+        assert!(history.take_reading(24, false).is_none());
     }
 
     #[test]
