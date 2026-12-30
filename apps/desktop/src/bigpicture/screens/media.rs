@@ -5415,6 +5415,7 @@ pub(in crate::bigpicture) struct Gallery {
     trim_focus_job: Option<u64>,
     trim_child_return_edge: bool,
     fullscreen: bool,
+    fullscreen_view: FullscreenView,
     focus_before_fullscreen: Option<Id>,
     steam_cloud_return: Option<MediaShelfReturn>,
     steam_overlay: Option<SteamMediaOverlay>,
@@ -5554,6 +5555,306 @@ fn steam_overlay_row_id(overlay: SteamMediaOverlay, index: usize) -> Id {
 
 fn fullscreen_close_id() -> Id {
     Id::unique("media-fullscreen-close")
+}
+
+fn fullscreen_zoom_out_id() -> Id {
+    Id::unique("media-fullscreen-zoom-out")
+}
+
+fn fullscreen_zoom_in_id() -> Id {
+    Id::unique("media-fullscreen-zoom-in")
+}
+
+fn fullscreen_rotate_id() -> Id {
+    Id::unique("media-fullscreen-rotate")
+}
+
+fn fullscreen_reset_id() -> Id {
+    Id::unique("media-fullscreen-reset")
+}
+
+fn is_fullscreen_control_id(id: Id) -> bool {
+    id == fullscreen_close_id()
+        || id == fullscreen_zoom_out_id()
+        || id == fullscreen_zoom_in_id()
+        || id == fullscreen_rotate_id()
+        || id == fullscreen_reset_id()
+}
+
+const FULLSCREEN_ZOOM_MIN: f32 = 1.0;
+const FULLSCREEN_ZOOM_MAX: f32 = 4.0;
+const FULLSCREEN_ZOOM_STEP: f32 = 0.5;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FullscreenView {
+    zoom: f32,
+    pan: Vec2,
+    quarter_turns: u8,
+}
+
+impl Default for FullscreenView {
+    fn default() -> Self {
+        Self {
+            zoom: FULLSCREEN_ZOOM_MIN,
+            pan: Vec2::ZERO,
+            quarter_turns: 0,
+        }
+    }
+}
+
+impl FullscreenView {
+    fn is_default(&self) -> bool {
+        (self.zoom - FULLSCREEN_ZOOM_MIN).abs() <= 1e-4
+            && self.quarter_turns % 4 == 0
+            && self.pan.x.abs() <= 1e-3
+            && self.pan.y.abs() <= 1e-3
+    }
+
+    fn is_zoomed(&self) -> bool {
+        self.zoom > FULLSCREEN_ZOOM_MIN + 1e-4
+    }
+
+    fn can_zoom_in(&self) -> bool {
+        self.zoom < FULLSCREEN_ZOOM_MAX - 1e-4
+    }
+
+    fn can_zoom_out(&self) -> bool {
+        self.zoom > FULLSCREEN_ZOOM_MIN + 1e-4
+    }
+
+    fn set_zoom(&mut self, zoom: f32) {
+        let clamped = if zoom.is_finite() {
+            zoom.clamp(FULLSCREEN_ZOOM_MIN, FULLSCREEN_ZOOM_MAX)
+        } else {
+            FULLSCREEN_ZOOM_MIN
+        };
+        if clamped <= FULLSCREEN_ZOOM_MIN + 1e-4 {
+            self.zoom = FULLSCREEN_ZOOM_MIN;
+            self.pan = Vec2::ZERO;
+        } else {
+            self.zoom = clamped;
+        }
+    }
+
+    fn zoom_in(&mut self) {
+        self.set_zoom(self.zoom + FULLSCREEN_ZOOM_STEP);
+    }
+
+    fn zoom_out(&mut self) {
+        self.set_zoom(self.zoom - FULLSCREEN_ZOOM_STEP);
+    }
+
+    fn rotate_cw(&mut self) {
+        self.quarter_turns = (self.quarter_turns + 1) % 4;
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn rotated_size(&self, [w, h]: [usize; 2]) -> [usize; 2] {
+        if self.quarter_turns % 2 == 1 { [h, w] } else { [w, h] }
+    }
+
+    fn scaled_size(&self, tex_size: [usize; 2], viewport: Vec2) -> Vec2 {
+        let eff = self.rotated_size(tex_size);
+        let [fit_w, fit_h] = fit(eff, viewport.x, viewport.y);
+        let zoom = if self.zoom.is_finite() {
+            self.zoom.clamp(FULLSCREEN_ZOOM_MIN, FULLSCREEN_ZOOM_MAX)
+        } else {
+            FULLSCREEN_ZOOM_MIN
+        };
+        vec2(fit_w * zoom, fit_h * zoom)
+    }
+
+    fn max_pan(&self, tex_size: [usize; 2], viewport: Vec2) -> Vec2 {
+        if !self.is_zoomed() || viewport.x <= 0.0 || viewport.y <= 0.0 {
+            return Vec2::ZERO;
+        }
+        let scaled = self.scaled_size(tex_size, viewport);
+        vec2(
+            ((scaled.x - viewport.x) * 0.5).max(0.0),
+            ((scaled.y - viewport.y) * 0.5).max(0.0),
+        )
+    }
+
+    fn clamp_pan(&mut self, tex_size: [usize; 2], viewport: Vec2) -> Vec2 {
+        let limit = self.max_pan(tex_size, viewport);
+        let px = if self.pan.x.is_finite() { self.pan.x.clamp(-limit.x, limit.x) } else { 0.0 };
+        let py = if self.pan.y.is_finite() { self.pan.y.clamp(-limit.y, limit.y) } else { 0.0 };
+        self.pan = vec2(px, py);
+        self.pan
+    }
+
+    fn apply_drag(&mut self, delta: Vec2, tex_size: [usize; 2], viewport: Vec2) -> Vec2 {
+        if !self.is_zoomed() {
+            self.pan = Vec2::ZERO;
+            return Vec2::ZERO;
+        }
+        if delta.x.is_finite() && delta.y.is_finite() {
+            self.pan += delta;
+        }
+        self.clamp_pan(tex_size, viewport)
+    }
+
+    fn image_rect(&mut self, tex_size: [usize; 2], viewport: Rect) -> Rect {
+        let pan = self.clamp_pan(tex_size, viewport.size());
+        let scaled = self.scaled_size(tex_size, viewport.size());
+        Rect::from_center_size(viewport.center() + pan, scaled)
+    }
+
+    fn status_suffix(&self) -> Option<String> {
+        if self.is_default() {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(2);
+        if self.is_zoomed() {
+            parts.push(format!("{}%", (self.zoom * 100.0).round() as u32));
+        }
+        let deg = u16::from(self.quarter_turns % 4) * 90;
+        if deg != 0 {
+            parts.push(format!("{deg}°"));
+        }
+        if parts.is_empty() { None } else { Some(parts.join(" · ")) }
+    }
+}
+
+fn fullscreen_toolbar_labels(lang: i18n::Lang) -> [&'static str; 5] {
+    let (zoom_out, zoom_in, rotate) = match lang {
+        i18n::Lang::English => ("Zoom -", "Zoom +", "Rotate"),
+        i18n::Lang::SimplifiedChinese => ("缩小", "放大", "旋转"),
+        i18n::Lang::Russian => ("Уменьшить", "Увеличить", "Повернуть"),
+        i18n::Lang::French => ("Réduire", "Agrandir", "Pivoter"),
+        i18n::Lang::Spanish => ("Alejar", "Acercar", "Girar"),
+    };
+    [
+        zoom_out,
+        zoom_in,
+        rotate,
+        i18n::tr_for_language(lang, "Reset"),
+        i18n::tr_for_language(lang, "Exit full screen"),
+    ]
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FullscreenToolbarLayout {
+    stage: Rect,
+    viewport: Rect,
+    zoom_out: Rect,
+    zoom_in: Rect,
+    rotate: Rect,
+    reset: Rect,
+    close: Rect,
+}
+
+impl FullscreenToolbarLayout {
+    #[cfg(test)]
+    fn button_rects(self) -> [Rect; 5] {
+        [self.zoom_out, self.zoom_in, self.rotate, self.reset, self.close]
+    }
+}
+
+fn fullscreen_toolbar_layout(
+    ui: &Ui,
+    area: Rect,
+    scale: f32,
+    labels: [&str; 5],
+) -> FullscreenToolbarLayout {
+    let s = scale.min(area.height() / 460.0).min(area.width() / 490.0).max(0.1);
+    let btn_h = (52.0 * s).max(MIN_MEDIA_ACTION_PILL_HEIGHT);
+    let gap = (8.0 * s).max(6.0);
+    let row_gap = (8.0 * s).max(6.0);
+    let font = w::font_bold(15.0 * s);
+    let icons = [icons::MINUS, icons::PLUS, icons::REFRESH, icons::RESTORE, icons::X];
+    let mut desired = [0.0_f32; 5];
+    for i in 0..5 {
+        let text = format!("{}  {}", icons[i], labels[i]);
+        let galley = ui.painter().layout_no_wrap(text, font.clone(), Color32::WHITE);
+        desired[i] = (galley.size().x + 28.0 * s).max((84.0 * s).max(MIN_MEDIA_ACTION_PILL_HEIGHT));
+    }
+    let total_single = desired.iter().sum::<f32>() + gap * 4.0;
+    let (rects, bar_top) = if total_single <= area.width() + 1e-3 {
+        let extra = (area.width() - total_single).max(0.0);
+        let view_bonus = extra * 0.125;
+        let close_bonus = extra * 0.5;
+        let y = area.bottom() - btn_h;
+        let mut x = area.left();
+        let mut out = [Rect::NOTHING; 5];
+        for i in 0..4 {
+            let w = desired[i] + view_bonus;
+            out[i] = Rect::from_min_size(pos2(x, y), vec2(w, btn_h));
+            x += w + gap;
+        }
+        let close_w = (area.right() - x).max(desired[4] + close_bonus).min((area.right() - x).max(1.0));
+        out[4] = Rect::from_min_size(pos2(x, y), vec2(close_w, btn_h));
+        (out, y)
+    } else {
+        let close_y = area.bottom() - btn_h;
+        let row1_y = (close_y - row_gap - btn_h).max(area.top());
+        let avail = (area.width() - gap * 3.0).max(4.0);
+        let sum4 = desired[..4].iter().sum::<f32>().max(1.0);
+        let mut widths = [0.0_f32; 4];
+        if sum4 <= avail {
+            let bonus = (avail - sum4) * 0.25;
+            for i in 0..4 {
+                widths[i] = desired[i] + bonus;
+            }
+        } else {
+            for i in 0..4 {
+                widths[i] = (avail * (desired[i] / sum4)).max(1.0);
+            }
+        }
+        let mut x = area.left();
+        let mut out = [Rect::NOTHING; 5];
+        for i in 0..4 {
+            let w = if i == 3 { (area.right() - x).max(1.0) } else { widths[i] };
+            out[i] = Rect::from_min_size(pos2(x, row1_y), vec2(w, btn_h));
+            x += w + gap;
+        }
+        out[4] = Rect::from_min_size(pos2(area.left(), close_y), vec2(area.width().max(1.0), btn_h));
+        (out, row1_y)
+    };
+    let stage = Rect::from_min_max(
+        area.min,
+        pos2(area.right(), (bar_top - 10.0 * s).max(area.top() + 40.0 * s)),
+    );
+    let viewport = Rect::from_min_max(
+        pos2(stage.left(), (stage.top() + 32.0 * s).min(stage.bottom())),
+        stage.max,
+    );
+    FullscreenToolbarLayout {
+        stage,
+        viewport,
+        zoom_out: rects[0],
+        zoom_in: rects[1],
+        rotate: rects[2],
+        reset: rects[3],
+        close: rects[4],
+    }
+}
+
+fn paint_fullscreen_texture(
+    painter: &egui::Painter,
+    tex: egui::TextureId,
+    dst: Rect,
+    quarter_turns: u8,
+) {
+    if dst.width() <= 0.0 || dst.height() <= 0.0 {
+        return;
+    }
+    let uvs = match quarter_turns % 4 {
+        0 => [pos2(0.0, 0.0), pos2(1.0, 0.0), pos2(1.0, 1.0), pos2(0.0, 1.0)],
+        1 => [pos2(0.0, 1.0), pos2(0.0, 0.0), pos2(1.0, 0.0), pos2(1.0, 1.0)],
+        2 => [pos2(1.0, 1.0), pos2(0.0, 1.0), pos2(0.0, 0.0), pos2(1.0, 0.0)],
+        _ => [pos2(1.0, 0.0), pos2(1.0, 1.0), pos2(0.0, 1.0), pos2(0.0, 0.0)],
+    };
+    let mut mesh = egui::Mesh::with_texture(tex);
+    let corners = [dst.left_top(), dst.right_top(), dst.right_bottom(), dst.left_bottom()];
+    for (pos, uv) in corners.into_iter().zip(uvs) {
+        mesh.vertices.push(egui::epaint::Vertex { pos, uv, color: Color32::WHITE });
+    }
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn local_fullscreen_heading(stage: Rect, scale: f32) -> (Rect, Rect) {
@@ -6345,6 +6646,7 @@ impl Gallery {
         self.asset_return_pending = false;
         self.steam_shelf_return = None;
         self.fullscreen = true;
+        self.fullscreen_view.reset();
         self.cloud_projection.clear();
         self.cloud_fullscreen = None;
         self.steam_cloud_return = None;
@@ -6366,6 +6668,7 @@ impl Gallery {
         self.retire_viewer_preview();
         let local = self.cloud_fullscreen.take().is_none();
         self.fullscreen = false;
+        self.fullscreen_view.reset();
         self.step = 0;
         self.page_step = 0;
         self.select_index = None;
@@ -6710,6 +7013,9 @@ impl Gallery {
         if !carousel_owns_arrow(delta, count, self.media_modal_open(), self.fullscreen,
                                 steam, focused == Some(shot_focus_id())) {
             return false;
+        }
+        if self.fullscreen {
+            self.fullscreen_view.reset();
         }
         self.step = delta;
         true
@@ -7244,6 +7550,7 @@ impl Gallery {
             || self.trim.is_some()
             || self.steam_overlay.is_some();
         self.fullscreen = false;
+        self.fullscreen_view.reset();
         self.cloud_projection.clear();
         self.cloud_fullscreen = None;
         self.steam_cloud_return = None;
@@ -7297,7 +7604,7 @@ impl Gallery {
         self.select_index = None;
         if was_modal
             || focus.current.is_some_and(|id| {
-                id == fullscreen_close_id()
+                is_fullscreen_control_id(id)
                     || id == confirm_cancel_id()
                     || id == confirm_ok_id(ConfirmKind::Delete)
                     || id == confirm_ok_id(ConfirmKind::Share)
@@ -7493,6 +7800,7 @@ impl Gallery {
             self.trim_review=None;
             self.trim_scrub=None;
             self.fullscreen = false;
+            self.fullscreen_view.reset();
             self.cloud_fullscreen = None;
             self.steam_cloud_return = None;
             self.texture = None;
@@ -7777,6 +8085,7 @@ impl Gallery {
         }
         let (step, page_step, select_index) = self.take_carousel_steps();
         if step != 0 || page_step != 0 || select_index.is_some() {
+            self.fullscreen_view.reset();
             let cue = if page_step != 0 {
                 crate::bigpicture::nav_sound::Cue::TabSwitch
             } else {
@@ -9252,58 +9561,144 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             ui.ctx().request_repaint();
         } else {
             let s = f.s.min(area.height() / 460.0).min(area.width() / 490.0).max(0.1);
-            let close_h = (52.0 * s).max(MIN_MEDIA_ACTION_PILL_HEIGHT);
-            let stage = Rect::from_min_max(area.min, pos2(area.right(), (area.bottom() - close_h - 10.0 * s).max(area.top() + 40.0 * s)));
+            let labels = fullscreen_toolbar_labels(i18n::language());
+            let layout = fullscreen_toolbar_layout(ui, area, f.s, labels);
+            let stage = layout.stage;
+            let viewport = layout.viewport;
+            let clip = ui.clip_rect();
             let close_id = fullscreen_close_id();
             bp.preferred = Some(close_id);
-            let close_rect = Rect::from_min_size(pos2(area.left(), area.bottom() - close_h), vec2(area.width(), close_h));
-            let close_hit = bp.focus.item(ui, close_id, close_rect, ui.clip_rect(), Place::Page);
-            let stage_resp = ui.interact(stage.intersect(ui.clip_rect()), Id::unique("media-fullscreen-stage"), egui::Sense::click());
-            let close_now = (close_hit.activated && !bp.focus.moved) || stage_resp.clicked() || f.x;
+
+            let can_zoom_out = bp.media.fullscreen_view.can_zoom_out();
+            let can_zoom_in = bp.media.fullscreen_view.can_zoom_in();
+            let can_reset = !bp.media.fullscreen_view.is_default();
+
+            let zoom_out_hit = bp.focus.item(ui, fullscreen_zoom_out_id(), layout.zoom_out, clip, Place::Page);
+            let zoom_in_hit = bp.focus.item(ui, fullscreen_zoom_in_id(), layout.zoom_in, clip, Place::Page);
+            let rotate_hit = bp.focus.item(ui, fullscreen_rotate_id(), layout.rotate, clip, Place::Page);
+            let reset_hit = if can_reset {
+                bp.focus.item(ui, fullscreen_reset_id(), layout.reset, clip, Place::Page)
+            } else {
+                shelf_hit(false, || unreachable!())
+            };
+            let close_hit = bp.focus.item(ui, close_id, layout.close, clip, Place::Page);
+
+            let stage_resp = ui.interact(
+                stage.intersect(clip),
+                Id::unique("media-fullscreen-stage"),
+                egui::Sense::click_and_drag(),
+            );
+            let stage_close = bp.media.fullscreen_view.is_default()
+                && stage_resp.clicked()
+                && !stage_resp.dragged()
+                && !stage_resp.drag_stopped();
+            let close_now = (close_hit.activated && !bp.focus.moved) || stage_close || f.x;
             if close_now {
                 bp.media.close_fullscreen(&mut bp.focus);
                 ui.ctx().request_repaint();
             } else {
+                if zoom_out_hit.activated && !bp.focus.moved && can_zoom_out {
+                    bp.media.fullscreen_view.zoom_out();
+                    ui.ctx().request_repaint();
+                } else if zoom_in_hit.activated && !bp.focus.moved && can_zoom_in {
+                    bp.media.fullscreen_view.zoom_in();
+                    ui.ctx().request_repaint();
+                } else if rotate_hit.activated && !bp.focus.moved {
+                    bp.media.fullscreen_view.rotate_cw();
+                    ui.ctx().request_repaint();
+                } else if can_reset && reset_hit.activated && !bp.focus.moved {
+                    bp.media.fullscreen_view.reset();
+                    restore_focus(&mut bp.focus, close_id);
+                    ui.ctx().request_repaint();
+                }
+
                 if cloud.is_none() {
-                    if same && f.lt { bp.media.page_step = -1; }
-                    if same && f.rt { bp.media.page_step = 1; }
+                    if same && f.lt {
+                        bp.media.page_step = -1;
+                        bp.media.fullscreen_view.reset();
+                    }
+                    if same && f.rt {
+                        bp.media.page_step = 1;
+                        bp.media.fullscreen_view.reset();
+                    }
                     bp.media.update(f.app, ui.ctx(), id, false, false, None);
                 }
-                let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+
+                let mut cloud_status = None;
+                let presented = if let Some(shot) = &cloud {
+                    match cloud_viewer_texture(ui.ctx(), shot) {
+                        CardThumb::Ready(tex, size) => Some((tex, size)),
+                        CardThumb::Pending => {
+                            cloud_status = Some(t!("Loading…"));
+                            None
+                        }
+                        _ => {
+                            cloud_status = Some(t!("Preview unavailable"));
+                            None
+                        }
+                    }
+                } else {
+                    bp.media.presented_local_texture().map(|tex| (tex.id(), tex.size()))
+                };
+
+                if bp.media.fullscreen_view.is_zoomed()
+                    && (stage_resp.dragged() || stage_resp.drag_delta() != Vec2::ZERO)
+                    && let Some((_, tex_size)) = presented
+                {
+                    bp.media.fullscreen_view.apply_drag(
+                        stage_resp.drag_delta(),
+                        tex_size,
+                        viewport.size(),
+                    );
+                    ui.ctx().request_repaint();
+                }
+
+                let p = ui.painter().with_clip_rect(area.intersect(clip));
                 if steam_skin {
                     p.rect_filled(area, egui::CornerRadius::ZERO, steam_skin_views::STEAM_BG_DEEP);
                 }
-                if let Some(shot) = &cloud {
-                    match cloud_viewer_texture(ui.ctx(), shot) {
-                        CardThumb::Ready(tex, size) => {
-                            let [w, h] = fit(size, stage.width(), stage.height() - 32.0 * s);
-                            let dst = Rect::from_center_size(stage.center(), vec2(w, h));
-                            p.image(tex, dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                        }
-                        CardThumb::Pending => {
-                            paint::line(&p, stage.center(), Align2::CENTER_CENTER, t!("Loading…"), w::font(22.0 * s), steam_skin_views::STEAM_TEXT_SECONDARY, stage.width());
-                        }
-                        _ => {
-                            paint::line(&p, stage.center(), Align2::CENTER_CENTER, t!("Preview unavailable"), w::font(22.0 * s), steam_skin_views::STEAM_TEXT_SECONDARY, stage.width());
-                        }
-                    }
-                } else if let Some(tex) = bp.media.presented_local_texture() {
-                    let [w, h] = fit(tex.size(), stage.width(), stage.height() - 32.0 * s);
-                    let dst = Rect::from_center_size(stage.center(), vec2(w, h));
-                    p.image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                if let Some((tex, size)) = presented {
+                    let dst = bp.media.fullscreen_view.image_rect(size, viewport);
+                    let img_painter = ui.painter().with_clip_rect(viewport.intersect(area).intersect(clip));
+                    paint_fullscreen_texture(
+                        &img_painter,
+                        tex,
+                        dst,
+                        bp.media.fullscreen_view.quarter_turns,
+                    );
+                } else if let Some(msg) = cloud_status {
+                    paint::line(&p, viewport.center(), Align2::CENTER_CENTER, msg, w::font(22.0 * s), steam_skin_views::STEAM_TEXT_SECONDARY, viewport.width());
                 } else {
                     let load_col = if steam_skin { steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
-                    paint::line(&p, stage.center(), Align2::CENTER_CENTER, t!("Loading…"), w::font(22.0 * s), load_col, stage.width());
+                    paint::line(&p, viewport.center(), Align2::CENTER_CENTER, t!("Loading…"), w::font(22.0 * s), load_col, viewport.width());
                 }
                 let local_heading = (steam_skin && cloud.is_none())
                     .then(|| local_fullscreen_heading(stage, s));
+                let view_suffix = bp.media.fullscreen_view.status_suffix();
                 if let Some(shot) = &cloud {
+                    let title = if let Some(suffix) = &view_suffix {
+                        format!("{} · {}", shot.title, suffix)
+                    } else {
+                        shot.title.clone()
+                    };
                     paint::line(&p, pos2(stage.center().x, stage.top() + 14.0 * s), Align2::CENTER_CENTER,
-                        &shot.title, w::font(18.0 * s), steam_skin_views::STEAM_TEXT_SECONDARY, stage.width());
+                        &title, w::font(18.0 * s), steam_skin_views::STEAM_TEXT_SECONDARY, stage.width());
                 } else if let Some(a) = bp.media.album.as_ref().filter(|a| a.at < a.names.len()
                     && (!steam_skin || a.current_kind() != Some(MediaKind::Screenshot) || a.inspected.is_some())) {
-                    let caption = cached_media_caption(ui, "sp-media-fullscreen-caption",
-                        Id::unique(("fullscreen", a.at, a.names.len(), a.label.as_str())), || format!("{} / {} · {}", a.at + 1, a.names.len(), a.label));
+                    let zoom_pct = (bp.media.fullscreen_view.zoom * 100.0).round() as u32;
+                    let turns = bp.media.fullscreen_view.quarter_turns % 4;
+                    let caption = cached_media_caption(
+                        ui,
+                        "sp-media-fullscreen-caption",
+                        Id::unique(("fullscreen", a.at, a.names.len(), a.label.as_str(), zoom_pct, turns)),
+                        || {
+                            if let Some(suffix) = &view_suffix {
+                                format!("{} / {} · {} · {}", a.at + 1, a.names.len(), a.label, suffix)
+                            } else {
+                                format!("{} / {} · {}", a.at + 1, a.names.len(), a.label)
+                            }
+                        },
+                    );
                     let cap_col = if steam_skin { steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
                     let pos = pos2(stage.center().x, stage.top() + 14.0 * s);
                     if let Some((title_clip, _)) = local_heading {
@@ -9315,6 +9710,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                         paint::line(&p, pos, Align2::CENTER_CENTER, &caption, w::font(18.0 * s), cap_col, stage.width());
                     }
                 }
+                let buttons = [
+                    (layout.zoom_out, icons::MINUS, labels[0], &zoom_out_hit, can_zoom_out),
+                    (layout.zoom_in, icons::PLUS, labels[1], &zoom_in_hit, can_zoom_in),
+                    (layout.rotate, icons::REFRESH, labels[2], &rotate_hit, true),
+                    (layout.reset, icons::RESTORE, labels[3], &reset_hit, can_reset),
+                    (layout.close, icons::X, labels[4], &close_hit, true),
+                ];
                 if steam_skin {
                     use super::super::steam_skin::SpPalette;
                     if let Some((_, badge_rect)) = local_heading {
@@ -9325,19 +9727,28 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                             w::font_bold(11.5 * s), SpPalette::HIGH_EMPHASIS, badge_rect.width() - 8.0 * s);
                     }
                     let r = paint::radius(2.0 * s);
-                    let (fill, ink) = if close_hit.focused {
-                        bp.focus.hide_ring();
-                        (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
-                    } else {
-                        (SpPalette::GREYNEUTRAL_7, SpPalette::HIGH_EMPHASIS)
-                    };
-                    p.rect_filled(close_rect, r, fill);
-                    let exit_txt = format!("{}  {}", icons::X, t!("Exit full screen"));
-                    paint::line(&p, close_rect.center(), Align2::CENTER_CENTER, &exit_txt, w::font_bold(16.0 * s), ink, (close_rect.width() - 24.0 * s).max(1.0));
+                    for (rect, icon, label, hit, enabled) in buttons {
+                        let (fill, ink) = if hit.focused && enabled {
+                            bp.focus.hide_ring();
+                            (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
+                        } else if hit.focused {
+                            bp.focus.hide_ring();
+                            (SpPalette::GREYNEUTRAL_7, SpPalette::FIELD_LABEL)
+                        } else if enabled {
+                            (SpPalette::GREYNEUTRAL_7, SpPalette::HIGH_EMPHASIS)
+                        } else {
+                            (SpPalette::GREYNEUTRAL_6, SpPalette::FIELD_LABEL)
+                        };
+                        p.rect_filled(rect, r, fill);
+                        let txt = format!("{icon}  {label}");
+                        paint::line(&p, rect.center(), Align2::CENTER_CENTER, &txt, w::font_bold(15.0 * s), ink, (rect.width() - 20.0 * s).max(1.0));
+                    }
                 } else {
-                    let shown = paint::pill(ui, &f.t, close_rect, Some(icons::X), t!("Exit full screen"), Kind::Secondary, &close_hit, s, None);
-                    if close_hit.focused {
-                        bp.focus.ring_around(shown, shown.height() / 2.0);
+                    for (rect, icon, label, hit, enabled) in buttons {
+                        let shown = paint::pill(ui, &f.t, rect, Some(icon), label, Kind::Secondary, hit, s, None);
+                        if enabled && hit.focused {
+                            bp.focus.ring_around(shown, shown.height() / 2.0);
+                        }
                     }
                 }
                 return f.view.height();
@@ -19050,5 +19461,420 @@ mod tests {
         assert!(!rec_sym_file.join(".assets-v1").join("7-203.json").exists());
         assert!(std::fs::symlink_metadata(&sym_entry).is_ok());
         assert!(outside_target.exists());
+    }
+
+    #[test]
+    fn m29yu_fullscreen_view_zoom_pan_bounds_and_odd_quarter_turn_dimension_swap() {
+        let mut view = FullscreenView::default();
+        assert!(view.is_default());
+        assert!(!view.is_zoomed());
+        assert!(!view.can_zoom_out());
+        assert!(view.can_zoom_in());
+
+        // Zoom clamping on extremes and non-finite values.
+        view.set_zoom(f32::NAN);
+        assert_eq!(view.zoom, FULLSCREEN_ZOOM_MIN);
+        view.set_zoom(-5.0);
+        assert_eq!(view.zoom, FULLSCREEN_ZOOM_MIN);
+        view.set_zoom(99.0);
+        assert_eq!(view.zoom, FULLSCREEN_ZOOM_MAX);
+        assert!(!view.can_zoom_in());
+        assert!(view.can_zoom_out());
+
+        // Step zoom back to 1.0 resets pan to zero.
+        view.reset();
+        let viewport = Rect::from_min_size(pos2(0.0, 32.0), vec2(1280.0, 640.0));
+        let tex = [1600_usize, 900];
+        assert_eq!(view.apply_drag(vec2(500.0, -500.0), tex, viewport.size()), Vec2::ZERO);
+
+        // Zoom in to 2.0x and verify clamped pan bounds.
+        view.zoom_in();
+        view.zoom_in();
+        assert!((view.zoom - 2.0).abs() < 1e-4);
+        assert!(!view.is_default());
+        let expected_max = view.max_pan(tex, viewport.size());
+        assert!(expected_max.x > 0.0 && expected_max.y > 0.0);
+        let p_pos = view.apply_drag(vec2(9999.0, 9999.0), tex, viewport.size());
+        assert!((p_pos.x - expected_max.x).abs() < 1e-3);
+        assert!((p_pos.y - expected_max.y).abs() < 1e-3);
+        let p_neg = view.apply_drag(vec2(-99999.0, -99999.0), tex, viewport.size());
+        assert!((p_neg.x + expected_max.x).abs() < 1e-3);
+        assert!((p_neg.y + expected_max.y).abs() < 1e-3);
+
+        // Odd quarter turns (1 and 3) swap effective width/height and recompute fit + pan.
+        assert_eq!(view.rotated_size(tex), [1600, 900]);
+        let unrot_rect = view.image_rect(tex, viewport);
+        assert!(unrot_rect.width() > unrot_rect.height());
+
+        view.rotate_cw();
+        assert_eq!(view.quarter_turns, 1);
+        assert_eq!(view.rotated_size(tex), [900, 1600]);
+        let rot90_rect = view.image_rect(tex, viewport);
+        assert!(rot90_rect.height() > rot90_rect.width());
+        let max90 = view.max_pan(tex, viewport.size());
+        assert!(view.pan.x.abs() <= max90.x + 1e-3 && view.pan.y.abs() <= max90.y + 1e-3);
+
+        view.rotate_cw();
+        assert_eq!(view.quarter_turns, 2);
+        assert_eq!(view.rotated_size(tex), [1600, 900]);
+        view.rotate_cw();
+        assert_eq!(view.quarter_turns, 3);
+        assert_eq!(view.rotated_size(tex), [900, 1600]);
+        view.rotate_cw();
+        assert_eq!(view.quarter_turns, 0);
+
+        view.reset();
+        assert!(view.is_default());
+        assert_eq!(view.pan, Vec2::ZERO);
+        assert_eq!(view.quarter_turns, 0);
+    }
+
+    #[test]
+    fn m29yu_fullscreen_page_turn_close_and_scope_change_reset_view_and_restore_focus() {
+        let root = tempfile::tempdir().unwrap();
+        let dir_path = location(root.path(), 42, 730).unwrap();
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let shot_a = dir_path.join("shot_a.png");
+        let shot_b = dir_path.join("shot_b.png");
+        std::fs::write(&shot_a, b"shot-a").unwrap();
+        std::fs::write(&shot_b, b"shot-b").unwrap();
+
+        let album = scan(root.path(), 42, 730, false, SortOrder::Name).unwrap().unwrap();
+        let opener = steam_tile_id(1);
+        let mut bp = BigPicture::default();
+        let mut gallery = Gallery {
+            scope: Some((42, 730, root.path().to_path_buf())),
+            scope_login_epoch: 9,
+            album: Some(album),
+            ..Default::default()
+        };
+
+        // Open local Steam fullscreen and mutate zoom/pan/rotation.
+        gallery.open_local_steam_fullscreen(&mut bp.focus, opener, 9, 4);
+        assert!(gallery.fullscreen);
+        assert!(gallery.asset_return.is_some());
+        assert_eq!(bp.focus.current, Some(fullscreen_close_id()));
+
+        gallery.fullscreen_view.zoom_in();
+        gallery.fullscreen_view.rotate_cw();
+        gallery.fullscreen_view.pan = vec2(40.0, -25.0);
+        assert!(!gallery.fullscreen_view.is_default());
+
+        // Stepping carousel resets view while keeping fullscreen open.
+        assert!(gallery.step_carousel(1, Some(fullscreen_close_id()), true));
+        assert!(gallery.fullscreen);
+        assert!(gallery.fullscreen_view.is_default());
+
+        // Close fullscreen resets view, schedules asset_return, and restores focus.
+        gallery.fullscreen_view.zoom_in();
+        gallery.fullscreen_view.rotate_cw();
+        bp.focus.current = Some(fullscreen_rotate_id());
+        gallery.close_fullscreen(&mut bp.focus);
+        assert!(!gallery.fullscreen);
+        assert!(gallery.fullscreen_view.is_default());
+        assert!(gallery.asset_return_pending);
+        assert!(gallery.asset_return.is_some());
+        assert_eq!(bp.focus.current, Some(shot_focus_id()));
+
+        // Non-asset-return fullscreen preserves opener focus cleanly on leave_fullscreen.
+        gallery.open_fullscreen(&mut bp.focus, opener);
+        gallery.fullscreen_view.zoom_in();
+        gallery.fullscreen_view.rotate_cw();
+        let target = gallery.leave_fullscreen();
+        assert_eq!(target, opener);
+        assert!(!gallery.fullscreen);
+        assert!(gallery.fullscreen_view.is_default());
+
+        // Scope change while focused on a fullscreen zoom/rotate control resets view and focus.
+        gallery.open_fullscreen(&mut bp.focus, opener);
+        gallery.fullscreen_view.zoom_in();
+        gallery.fullscreen_view.rotate_cw();
+        bp.focus.current = Some(fullscreen_zoom_in_id());
+        gallery.reset_for_scope_change(&mut bp.focus);
+        assert!(!gallery.fullscreen);
+        assert!(gallery.fullscreen_view.is_default());
+        assert!(gallery.asset_return.is_none());
+        assert_eq!(bp.focus.current, Some(shot_focus_id()));
+    }
+
+    #[test]
+    fn m29yu_fullscreen_toolbar_hit_targets_and_non_overlap_across_scales_and_five_languages() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+
+        let scales = [1.0_f32, 1.25, 1.42, 1.5];
+        let langs = [
+            i18n::Lang::English,
+            i18n::Lang::SimplifiedChinese,
+            i18n::Lang::Russian,
+            i18n::Lang::French,
+            i18n::Lang::Spanish,
+        ];
+        let mut frame = 0.0_f64;
+        for &scale in &scales {
+            // Match realistic Odin 3 (1920x1080 / scale) and compact desktop viewports.
+            let viewport_size = vec2((1920.0 / scale).round(), (1080.0 / scale).round());
+            let area = Rect::from_min_size(pos2(0.0, 0.0), viewport_size);
+            for lang in langs {
+                frame += 0.05;
+                let mut measured = None;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(area),
+                        time: Some(frame),
+                        focused: true,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let labels = fullscreen_toolbar_labels(lang);
+                        measured = Some(fullscreen_toolbar_layout(ui, area, scale, labels));
+                    },
+                );
+                crate::test_textures::finish_frame(&ctx, &mut out);
+
+                let layout = measured.unwrap();
+                let rects = layout.button_rects();
+                let min_btn_top = rects.iter().map(|r| r.top()).fold(f32::INFINITY, f32::min);
+                assert!(
+                    layout.stage.bottom() <= min_btn_top + 1e-3,
+                    "stage overlapped toolbar at scale={scale} lang={}",
+                    lang.code()
+                );
+                for (i, rect) in rects.iter().enumerate() {
+                    assert!(
+                        rect.height() >= MIN_MEDIA_ACTION_PILL_HEIGHT - 1e-3,
+                        "button {i} height {:.2} < 44pt at scale={scale} lang={}",
+                        rect.height(),
+                        lang.code()
+                    );
+                    assert!(
+                        rect.width() > 0.0
+                            && rect.left() >= area.left() - 1e-3
+                            && rect.right() <= area.right() + 1e-3
+                            && rect.top() >= area.top() - 1e-3
+                            && rect.bottom() <= area.bottom() + 1e-3,
+                        "button {i} out of bounds {:?} in {:?} at scale={scale} lang={}",
+                        rect,
+                        area,
+                        lang.code()
+                    );
+                    for (j, other) in rects.iter().enumerate().skip(i + 1) {
+                        assert!(
+                            !rect.intersects(*other),
+                            "buttons {i} ({:?}) and {j} ({:?}) overlap at scale={scale} lang={}",
+                            rect,
+                            other,
+                            lang.code()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m29yu_fullscreen_drag_pan_when_zoomed_does_not_exit_and_reset_only_active_when_non_default() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let tex_size = [1920_usize, 1080];
+        let mut view = FullscreenView::default();
+        let mut fullscreen = true;
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        focus.current = Some(fullscreen_close_id());
+
+        let mut run_step = |now: f64, events: Vec<egui::Event>, press: bool| -> FullscreenToolbarLayout {
+            let mut out_layout = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(area),
+                    time: Some(now),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    focus.begin(ui, None, press);
+                    let labels = fullscreen_toolbar_labels(i18n::Lang::English);
+                    let layout = fullscreen_toolbar_layout(ui, area, 1.0, labels);
+                    let clip = ui.clip_rect();
+                    let can_reset = !view.is_default();
+                    let zoom_in_hit = focus.item(ui, fullscreen_zoom_in_id(), layout.zoom_in, clip, Place::Page);
+                    let reset_hit = if can_reset {
+                        focus.item(ui, fullscreen_reset_id(), layout.reset, clip, Place::Page)
+                    } else {
+                        shelf_hit(false, || unreachable!())
+                    };
+                    let close_hit = focus.item(ui, fullscreen_close_id(), layout.close, clip, Place::Page);
+                    let stage_resp = ui.interact(
+                        layout.stage.intersect(clip),
+                        Id::unique("media-fullscreen-stage"),
+                        egui::Sense::click_and_drag(),
+                    );
+                    let stage_close = view.is_default()
+                        && stage_resp.clicked()
+                        && !stage_resp.dragged()
+                        && !stage_resp.drag_stopped();
+                    if (close_hit.activated && !focus.moved) || stage_close {
+                        fullscreen = false;
+                        view.reset();
+                    } else if zoom_in_hit.activated && !focus.moved && view.can_zoom_in() {
+                        view.zoom_in();
+                    } else if can_reset && reset_hit.activated && !focus.moved {
+                        view.reset();
+                        restore_focus(&mut focus, fullscreen_close_id());
+                    } else if view.is_zoomed()
+                        && (stage_resp.dragged() || stage_resp.drag_delta() != Vec2::ZERO)
+                    {
+                        view.apply_drag(stage_resp.drag_delta(), tex_size, layout.viewport.size());
+                    }
+                    focus.end(&[fullscreen_close_id()], fullscreen_close_id());
+                    out_layout = Some(layout);
+                },
+            );
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            out_layout.unwrap()
+        };
+
+        // Frame 1: measure layout; clicking Reset while in default state must do nothing.
+        let layout = run_step(0.05, Vec::new(), false);
+        let reset_center = layout.reset.center();
+        run_step(
+            0.10,
+            vec![
+                egui::Event::PointerMoved(reset_center),
+                egui::Event::PointerButton {
+                    pos: reset_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            false,
+        );
+        run_step(
+            0.15,
+            vec![egui::Event::PointerButton {
+                pos: reset_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+        );
+        assert!(fullscreen && view.is_default());
+
+        // Zoom in via Zoom+ button -> zoom > 1.0 and Reset becomes active.
+        let zoom_in_center = layout.zoom_in.center();
+        run_step(
+            0.20,
+            vec![
+                egui::Event::PointerMoved(zoom_in_center),
+                egui::Event::PointerButton {
+                    pos: zoom_in_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            false,
+        );
+        run_step(
+            0.25,
+            vec![egui::Event::PointerButton {
+                pos: zoom_in_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+        );
+        assert!(fullscreen && view.is_zoomed() && !view.is_default());
+
+        // Drag on stage while zoomed -> updates pan and MUST NOT exit fullscreen.
+        let drag_start = layout.stage.center();
+        let drag_end = drag_start + vec2(90.0, -45.0);
+        run_step(
+            0.30,
+            vec![
+                egui::Event::PointerMoved(drag_start),
+                egui::Event::PointerButton {
+                    pos: drag_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            false,
+        );
+        run_step(0.35, vec![egui::Event::PointerMoved(drag_end)], false);
+        run_step(
+            0.40,
+            vec![egui::Event::PointerButton {
+                pos: drag_end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+        );
+        assert!(fullscreen, "dragging zoomed stage must not exit fullscreen");
+        assert!(view.pan.x > 0.0 && view.pan.y < 0.0, "expected pan update, got {:?}", view.pan);
+
+        // Plain click on stage while zoomed MUST NOT exit fullscreen either.
+        run_step(
+            0.45,
+            vec![
+                egui::Event::PointerMoved(drag_start),
+                egui::Event::PointerButton {
+                    pos: drag_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            false,
+        );
+        run_step(
+            0.50,
+            vec![egui::Event::PointerButton {
+                pos: drag_start,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+        );
+        assert!(fullscreen, "clicking zoomed stage must not exit fullscreen");
+
+        // Clicking Reset now restores default view and focuses Exit full screen.
+        run_step(
+            0.55,
+            vec![
+                egui::Event::PointerMoved(reset_center),
+                egui::Event::PointerButton {
+                    pos: reset_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            false,
+        );
+        run_step(
+            0.60,
+            vec![egui::Event::PointerButton {
+                pos: reset_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+        );
+        assert!(fullscreen && view.is_default());
+        assert_eq!(focus.current, Some(fullscreen_close_id()));
     }
 }
