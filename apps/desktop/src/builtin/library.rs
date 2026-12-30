@@ -9682,10 +9682,32 @@ impl Library {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         volume: Option<local::odin_storage::LibraryId>,
     ) {
+        self.run_copy_action_with_entry(ctx,id,installed,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))] volume,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))] None);
+    }
+
+    pub(crate) fn run_copy_action_with_entry(
+        &mut self, ctx: &mut Ctx, id: AppId, installed: Option<InstalledGame>,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] volume: Option<local::odin_storage::LibraryId>,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] entry: Option<client::LaunchArgs>,
+    ) {
         if installed.as_ref().is_some_and(|g| g.app_id != id) { return; }
-        match (self.action_for_copy(ctx, id, installed.as_ref()), installed) {
+        let action = self.action_for_copy(ctx,id,installed.as_ref());
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if entry.is_some() && (action != MainAction::Play || installed.is_none()) {
+            ctx.toast(t!("Game is unavailable")); return;
+        }
+        match (action, installed) {
             (MainAction::Play, Some(g)) => {
                 let args = self.launch_args_for(id);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let args = if let Some(entry) = entry {
+                    match args.accept_detail_entry(ctx.state,&g,entry) {
+                        Ok(current) => current,
+                        Err(_) => { ctx.toast(t!("The launch target changed during preparation. Press Play again.")); return; }
+                    }
+                } else { args };
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if ctx.state.online() && ctx.state.account != "demo" {
                     self.send_selected_copy(ctx, &g, volume, args);

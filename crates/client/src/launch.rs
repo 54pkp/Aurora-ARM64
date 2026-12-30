@@ -31,6 +31,11 @@ impl LaunchMode {
     /// the very options they use, even if a caller bypasses the session.
     pub(crate) fn validate_saved_options(&self, args: &LaunchArgs) -> Result<(), String> {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(entry) = &args.detail_entry
+            && (self != &entry.mode || !matches!(self, Self::Aurora | Self::NoSteam { .. })) {
+            return Err(DETAIL_CHOICE_STALE.into());
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if crate::store::qa_play_active() {
             if self != &Self::Aurora { return Err(odin_launch::PRIVATE_PLAY.into()); }
             return odin_launch::private_options(&args.user, &args.prepared_options()?, !args.connect.trim().is_empty());
@@ -1010,10 +1015,15 @@ fn spawn_tracked_render_child(
     cmd: &mut Command,
     app: AppId,
     grant: Option<&LaunchGeneration>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))] require_original: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     origin: &managed_render_launch::CommandOrigin,
 ) -> std::io::Result<Child> {
     let claimed = bind_launch_generation(cmd, app, grant);
+    // A normal launch may omit instrumentation. An explicitly selected entry
+    // must instead still acquire its original generation at the final handoff.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if require_original && claimed.is_none() { return Err(std::io::Error::other(DETAIL_CHOICE_STALE)); }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let native_grant = claimed.filter(|_| odin_display::is_dedicated_wayland_session());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2775,6 +2785,188 @@ mod launch_generation_tests {
     }
 }
 
+// In-process, non-serialized evidence of a PICS launch definition. Display
+// labels and indices are not endpoints and cannot synthesize a command.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, PartialEq, Eq)]
+struct DetailEntryDefinition([String; 6]);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl DetailEntryDefinition {
+    fn of(o: &model::LaunchOption) -> Self {
+        Self([o.executable.clone(), o.arguments.clone(), o.working_dir.clone(),
+              o.description.clone(), o.os_list.clone(), o.beta_key.clone()])
+    }
+
+    fn matches(&self, o: &model::LaunchOption) -> bool {
+        let [exe, args, cwd, name, os, beta] = &self.0;
+        exe == &o.executable && args == &o.arguments && cwd == &o.working_dir &&
+            name == &o.description && os == &o.os_list && beta == &o.beta_key
+    }
+
+    fn catalog_matches(snapshot: &[Self], options: &[model::LaunchOption]) -> bool {
+        snapshot.len() == options.len() &&
+            snapshot.iter().zip(options).all(|(w, option)| w.matches(option))
+    }
+
+    fn unique_in(&self, options: &[model::LaunchOption]) -> Option<usize> {
+        let mut matches = options.iter().enumerate().filter(|(_, o)| self.matches(o));
+        let (i, _) = matches.next()?;
+        matches.next().is_none().then_some(i)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, PartialEq, Eq)]
+struct DetailEntryRuntime {
+    bitness: Option<bool>,
+    tool: Option<(String, PathBuf, Option<AppId>, Option<AppId>)>,
+    runtime: Option<PathBuf>,
+    steam_root: Option<PathBuf>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone)]
+struct DetailEntryChoice {
+    owner: model::SteamId,
+    epoch: u64,
+    app: AppId,
+    dir: PathBuf,
+    canonical: PathBuf,
+    volume: local::odin_storage::LibraryId,
+    branch: String,
+    runtime: DetailEntryRuntime,
+    mode: LaunchMode,
+    controller: u8,
+    online: bool,
+    definition: DetailEntryDefinition,
+    catalog: std::sync::Arc<[DetailEntryDefinition]>,
+    used: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl PartialEq for DetailEntryChoice {
+    fn eq(&self, other: &Self) -> bool { std::sync::Arc::ptr_eq(&self.used, &other.used) }
+}
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl Eq for DetailEntryChoice {}
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl std::fmt::Debug for DetailEntryChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DetailEntryChoice").field("app", &self.app).finish_non_exhaustive()
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn claim_detail_entry(used: &std::sync::atomic::AtomicBool) -> bool {
+    use std::sync::atomic::Ordering;
+    used.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const DETAIL_CHOICE_STALE: &str = "The launch target changed during preparation. Press Play again.";
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl DetailEntryChoice {
+    // Reorder genuine, still-present metadata *only*. Never synthesize an
+    // option, remove its siblings, alter a definition, or choose by index.
+    fn project(&self, app: &OwnedApp, dir: &Path) -> Result<OwnedApp, String> {
+        if self.app != app.app_id || self.dir != dir || !DetailEntryDefinition::catalog_matches(&self.catalog, &app.launch)
+            || dir.canonicalize().ok().as_ref() != Some(&self.canonical)
+            || self.volume.check_launch(dir).is_err()
+            || local::manage::installed_branch_for(app.app_id, dir) != self.branch
+            || odin_launch::private_play_root(app.app_id)?.is_some()
+            || self.used.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(DETAIL_CHOICE_STALE.into());
+        }
+        let i = self.definition.unique_in(&app.launch).ok_or(DETAIL_CHOICE_STALE)?;
+        let mut candidate = app.clone();
+        candidate.launch[..=i].rotate_right(1);
+        // Both complete apps go through the original plan and admission. A
+        // choice cannot change native/Proton, runtime, route, or authentication.
+        let (_, baseline) = linux::detail_entry_plan(app, dir)?;
+        let (resolved, runtime) = linux::detail_entry_plan(&candidate, dir)?;
+        if resolved != self.definition || runtime != self.runtime || baseline != self.runtime
+            || checked_mode_for_launch(app, dir, self.controller, self.online)? != self.mode
+            || checked_mode_for_launch(&candidate, dir, self.controller, self.online)? != self.mode {
+            return Err(DETAIL_CHOICE_STALE.into());
+        }
+        Ok(candidate)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl LaunchArgs {
+    /// Display-only exact-copy choices for local Play. No command or string
+    /// from the dropdown is ever interpreted as a path or command line.
+    pub fn detail_entry_choices(&self, state: &crate::State, game: &model::InstalledGame)
+        -> Result<Vec<(String, Self)>, String> {
+        if game.state != model::InstallState::Installed || state.steam_id == 0 || state.launch_epoch == 0
+            || state.phase != crate::state::Phase::LoggedIn || state.account == "demo" {
+            return Ok(Vec::new());
+        }
+        let Some(app) = state.apps.as_ref().and_then(|a| a.get(&game.app_id)) else { return Ok(Vec::new()); };
+        if app.app_id != game.app_id || app.launch.len() < 2 || odin_launch::private_play_root(app.app_id)?.is_some() {
+            return Ok(Vec::new());
+        }
+        let dir = &game.install_dir;
+        let mode = checked_mode_for_launch(app, dir, self.controller, state.online())?;
+        if !matches!(mode, LaunchMode::Aurora | LaunchMode::NoSteam { .. }) { return Ok(Vec::new()); }
+        let (_, runtime) = linux::detail_entry_plan(app, dir)?;
+        let volume = local::odin_storage::scanned_library(&game.library).map_err(|_| DETAIL_CHOICE_STALE)?;
+        let canonical = dir.canonicalize().map_err(|_| DETAIL_CHOICE_STALE)?;
+        let branch = local::manage::installed_branch_for(app.app_id, dir);
+        let catalog: std::sync::Arc<[DetailEntryDefinition]> = app.launch.iter()
+            .map(DetailEntryDefinition::of).collect::<Vec<_>>().into();
+        let mut rows = Vec::new();
+        for o in &app.launch {
+            let definition = DetailEntryDefinition::of(o);
+            if !o.matches_branch(&branch) || o.executable.is_empty() || definition.unique_in(&app.launch).is_none()
+                || odin_launch::validate(o, dir).is_err() { continue; }
+            let witness = DetailEntryChoice { owner: state.steam_id, epoch: state.launch_epoch, app: app.app_id,
+                dir: dir.to_owned(), canonical: canonical.clone(), volume: volume.clone(), branch: branch.clone(),
+                runtime: runtime.clone(), mode: mode.clone(), controller: self.controller, online: state.online(),
+                definition, catalog: catalog.clone(), used: Default::default() };
+            if witness.project(app, dir).is_err() { continue; }
+            let label: String = o.description.chars().filter(|c| !c.is_control()).take(96).collect();
+            let mut receipt = Self::default();
+            receipt.detail_entry = Some(Box::new(witness));
+            rows.push((label.trim().to_owned(), receipt));
+        }
+        Ok(rows)
+    }
+
+    pub fn accept_detail_entry(mut self, state: &crate::State, game: &model::InstalledGame, mut receipt: Self)
+        -> Result<Self, String> {
+        let entry = receipt.detail_entry.take().ok_or(DETAIL_CHOICE_STALE)?;
+        let current_volume = local::odin_storage::scanned_library(&game.library).map_err(|_| DETAIL_CHOICE_STALE)?;
+        if state.phase != crate::state::Phase::LoggedIn || state.account == "demo"
+            || state.steam_id != entry.owner || state.launch_epoch != entry.epoch
+            || state.online() != entry.online || self.controller != entry.controller || game.app_id != entry.app
+            || game.state != model::InstallState::Installed || entry.volume != current_volume {
+            return Err(DETAIL_CHOICE_STALE.into());
+        }
+        let app = state.apps.as_ref().and_then(|a| a.get(&game.app_id)).ok_or(DETAIL_CHOICE_STALE)?;
+        entry.project(app, &game.install_dir)?;
+        // Only the entry is imported; keep current wrapper, input settings,
+        // conflict, authorization and args from the original Library owner.
+        self.detail_entry = Some(entry);
+        Ok(self)
+    }
+
+    fn take_detail_projection(&self, app: &OwnedApp, dir: &Path, allows_mode: impl FnOnce(&LaunchMode) -> bool)
+        -> Result<Option<OwnedApp>, String> {
+        let Some(entry) = &self.detail_entry else { return Ok(None); };
+        let generation = self.generation.as_ref().ok_or(DETAIL_CHOICE_STALE)?;
+        if generation.owner != entry.owner || generation.login != entry.epoch || generation.app != entry.app
+            || generation.claim.load(std::sync::atomic::Ordering::Acquire) != LAUNCH_AVAILABLE
+            || !allows_mode(&entry.mode) { return Err(DETAIL_CHOICE_STALE.into()); }
+        let chosen = entry.project(app, dir)?;
+        if !claim_detail_entry(&entry.used) { return Err(DETAIL_CHOICE_STALE.into()); }
+        Ok(Some(chosen))
+    }
+}
+
 /// Arguments for starting an installed game: `user` comes from the player's
 /// local Launch Options (eligible for `VAR=val` and `%command%` wrappers),
 /// while `connect` comes from an untrusted remote invite, link, or Rich
@@ -2799,6 +2991,9 @@ pub struct LaunchArgs {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[serde(skip)]
     selected_copy: Option<Box<SelectedCopy<local::odin_storage::LibraryId>>>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[serde(skip)]
+    detail_entry: Option<Box<DetailEntryChoice>>,
 }
 
 impl LaunchArgs {
@@ -2878,6 +3073,9 @@ impl LaunchArgs {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn check_selected_copy(&self, app: AppId, dir: &Path) -> Result<(), String> {
+        if let Some(entry) = &self.detail_entry
+            && (app != entry.app || dir != entry.dir || dir.canonicalize().ok().as_ref() != Some(&entry.canonical)
+                || entry.volume.check_launch(dir).is_err()) { return Err(DETAIL_CHOICE_STALE.into()); }
         check_copy(self.selected_copy.as_deref(), app, dir, |volume, path| volume.check_launch(path).is_ok())
     }
 
@@ -3125,8 +3323,13 @@ pub fn spawn(
     wine_version::check_options(wine_pin.as_ref(), &opts)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     args.check_selected_copy(app.app_id, install_dir)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let detail_view = args.take_detail_projection(app,install_dir, |mode| matches!(mode, LaunchMode::NoSteam { .. }))?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let app = detail_view.as_ref().unwrap_or(app);
     #[allow(unused_mut)]
-    let (mut cmd, _uses_proton) = command(app, install_dir, &opts, &connect, args.controller, &args.user)?;
+    let (mut cmd, _uses_proton) = command_for_detail(app, install_dir, &opts, &connect, args.controller, &args.user,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] args.detail_entry.as_deref())?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut origin = managed_render_launch::CommandOrigin::of(&cmd, _uses_proton);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3164,6 +3367,7 @@ pub fn spawn(
     wine_version::recheck(app.app_id, wine_pin.as_ref(), &cmd)?;
     spawn_tracked_render_child(
         &mut cmd, app.app_id, args.generation.as_ref(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] args.detail_entry.is_some(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         &origin,
     ).map_err(|e| {
@@ -3581,7 +3785,12 @@ pub(crate) fn spawn_with_steamclient_route(
         return Err("Private QA prefix initialization is incomplete; not launching the game.".into());
     }
     #[allow(unused_mut)]
-    let (mut cmd, uses_proton) = command(app, install_dir, &opts, &connect, args.controller, &args.user)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let detail_view = args.take_detail_projection(app,install_dir, |mode| matches!(mode, LaunchMode::Aurora))?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let app = detail_view.as_ref().unwrap_or(app);
+    let (mut cmd, uses_proton) = command_for_detail(app, install_dir, &opts, &connect, args.controller, &args.user,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] args.detail_entry.as_deref())?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut origin = managed_render_launch::CommandOrigin::of(&cmd, uses_proton);
     #[cfg(windows)]
@@ -3727,6 +3936,7 @@ pub(crate) fn spawn_with_steamclient_route(
     let native_readable=false;
     spawn_tracked_render_child(
         &mut cmd, app.app_id, args.generation.as_ref(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] args.detail_entry.is_some(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         &origin,
     ).map(|child|(child,native_readable)).map_err(|e| {
@@ -5078,12 +5288,27 @@ fn command(
     _controller: u8,
     user_launch_options: &str,
 ) -> Result<(Command, bool), String> {
+    command_for_detail(app, install_dir, opts, connect, _controller, user_launch_options,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] None)
+}
+
+fn command_for_detail(
+    app: &OwnedApp,
+    install_dir: &Path,
+    opts: &UserOptions,
+    connect: &[String],
+    _controller: u8,
+    user_launch_options: &str,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))] expected: Option<&DetailEntryChoice>,
+) -> Result<(Command, bool), String> {
     #[cfg(not(windows))]
     {
         if odin_launch::private_play_root(app.app_id)?.is_some() {
             odin_launch::private_options(user_launch_options, opts, !connect.is_empty())?;
         }
         let plan = linux::plan(app, install_dir)?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if expected.is_some_and(|entry| !linux::detail_plan_matches(&plan,install_dir,entry)) { return Err(DETAIL_CHOICE_STALE.into()); }
         plan.preflight(install_dir, user_launch_options)?;
         let mut cmd = plan.command(app, install_dir)?;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6846,6 +7071,7 @@ fn spawn_for_host(
     attach_armada_game_launch_pre_exec(&mut cmd, app.app_id, &opts.wrapper);
     spawn_tracked_render_child(
         &mut cmd, app.app_id, generation,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] false,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         &origin,
     ).map_err(|e| {
@@ -8529,6 +8755,27 @@ mod linux {
         }
         let steam_forced = local::find_steam_root().is_some_and(|r| compat::forced_tool(&r, app.app_id));
         Ok(Some((use_native(steam_forced, native, windows), windows)))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn detail_runtime(plan: &Plan, install_dir: &Path) -> super::DetailEntryRuntime {
+        super::DetailEntryRuntime {
+            bitness: super::pe_is_64bit(&plan.exe(install_dir)),
+            tool: plan.tool.as_ref().map(|t| (t.name.clone(), t.dir.clone(), t.app_id, t.runtime_app)),
+            runtime: plan.runtime.clone(), steam_root: plan.steam_root.clone(),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn detail_entry_plan(app: &OwnedApp, dir: &Path)
+        -> Result<(super::DetailEntryDefinition, super::DetailEntryRuntime),String> {
+        let plan = self::plan(app,dir)?;
+        Ok((super::DetailEntryDefinition::of(&plan.option), detail_runtime(&plan,dir)))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn detail_plan_matches(plan: &Plan, dir: &Path, entry: &super::DetailEntryChoice) -> bool {
+        entry.definition.matches(&plan.option) && entry.runtime == detail_runtime(plan,dir)
     }
 
     pub fn plan(app: &OwnedApp, install_dir: &Path) -> Result<Plan, String> {
@@ -10261,6 +10508,42 @@ mod tests {
         let win = OwnedApp { launch: vec![opt("Game.exe", "windows")], ..app.clone() };
         assert_eq!(native_build(&win, &dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detail_entry_identity_is_metadata_not_a_name_index_or_fallback() {
+        let mk = |arg: &str| model::LaunchOption { executable: "fixture".into(),
+            arguments: arg.into(), description: "Play".into(), working_dir: ".".into(),
+            os_list: "linux".into(), ..Default::default() };
+        let a = mk("alpha");
+        let b = mk("beta");
+        let receipt = DetailEntryDefinition::of(&b);
+        assert_eq!(receipt.unique_in(&[a.clone(),b.clone()]), Some(1));
+        assert_eq!(receipt.unique_in(&[b.clone(),a.clone()]), Some(0));
+        assert_eq!(receipt.unique_in(&[a.clone()]), None);
+        assert_eq!(receipt.unique_in(&[b.clone(),a,b.clone()]), None);
+        for field in 0..6 {
+            let mut changed = b.clone();
+            match field { 0 => changed.executable.push('x'), 1 => changed.arguments.push('x'),
+                2 => changed.working_dir.push('x'), 3 => changed.description.push('x'),
+                4 => changed.os_list.push('x'), _ => changed.beta_key.push('x') }
+            assert_eq!(receipt.unique_in(&[changed]), None);
+        }
+    }
+
+    #[test]
+    fn detail_entry_catalog_is_exact_and_cloned_choice_consumes_once() {
+        let a = model::LaunchOption { executable: "fixture".into(), ..Default::default() };
+        let b = model::LaunchOption { arguments: "variant".into(), ..a.clone() };
+        let snapshot = [DetailEntryDefinition::of(&a), DetailEntryDefinition::of(&b)];
+        assert!(DetailEntryDefinition::catalog_matches(&snapshot,&[a.clone(),b.clone()]));
+        assert!(!DetailEntryDefinition::catalog_matches(&snapshot,&[b.clone(),a.clone()]));
+        assert!(!DetailEntryDefinition::catalog_matches(&snapshot,&[a.clone()]));
+        assert!(!DetailEntryDefinition::catalog_matches(&snapshot,&[a,b.clone(),b]));
+        let claim = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+        let stale = claim.clone();
+        assert!(claim_detail_entry(&claim));
+        assert!(!claim_detail_entry(&stale));
     }
 
     #[test]
