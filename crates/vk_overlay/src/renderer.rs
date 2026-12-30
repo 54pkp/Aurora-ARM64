@@ -9,7 +9,7 @@ use crate::wire::VERTEX_SIZE;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// Pixel layout of a Vulkan swapchain image for F12 screenshots.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -139,6 +139,65 @@ pub struct OverlayRenderer {
     submit_gen: u64,
     submitted_overlay_draw: bool,
     retired_tex: Vec<(u64, Texture)>,
+    native_mesh_proof: NativeMeshProof,
+}
+
+// Only immutable CPU mesh data belongs in this proof, never texture
+// residency, a viewport/clip decision, a GPU buffer or a submitted draw.
+// A weak reference pins the allocation identity (no address reuse while
+// cached) without keeping an obsolete frame's potentially large vectors alive.
+#[derive(Default)]
+struct NativeMeshProof {
+    last: Option<(Weak<Frame>, Option<(usize, usize)>)>,
+    #[cfg(test)]
+    full_validations: usize,
+}
+
+impl NativeMeshProof {
+    fn totals(&mut self, frame: &Arc<Frame>) -> Option<(usize, usize)> {
+        if let Some((key, result)) = &self.last
+            && std::ptr::eq(key.as_ptr(), Arc::as_ptr(frame))
+        {
+            return *result;
+        }
+        #[cfg(test)]
+        { self.full_validations += 1; }
+        let result = validate_mesh_totals(frame);
+        self.last = Some((Arc::downgrade(frame), result));
+        result
+    }
+
+    fn clear(&mut self) {
+        self.last = None;
+    }
+}
+
+// Identical arithmetic/index checks for uncached legacy/public routes and
+// each new native allocation. Aggregate i32/u32 bounds justify later
+// draw-offset casts/additions, not just per-mesh index validation.
+fn validate_mesh_totals(frame: &Frame) -> Option<(usize, usize)> {
+    let mut tv = 0usize;
+    let mut ti = 0usize;
+    let mut total_verts = 0usize;
+    let mut total_indices = 0usize;
+    for m in &frame.meshes {
+        if m.vertices.len() % VERTEX_SIZE != 0 {
+            return None;
+        }
+        let vcount = m.vertices.len() / VERTEX_SIZE;
+        let vcount_u32 = u32::try_from(vcount).ok()?;
+        if m.indices.iter().any(|&idx| idx >= vcount_u32) {
+            return None;
+        }
+        let ib = m.indices.len().checked_mul(4)?;
+        tv = tv.checked_add(m.vertices.len())?;
+        ti = ti.checked_add(ib)?;
+        total_verts = total_verts.checked_add(vcount)?;
+        total_indices = total_indices.checked_add(m.indices.len())?;
+    }
+    i32::try_from(total_verts).ok()?;
+    u32::try_from(total_indices).ok()?;
+    Some((tv, ti))
 }
 
 // A new VkSwapchainKHR has its own immutable extent and image handles. Build only
@@ -747,6 +806,7 @@ impl OverlayRenderer {
                 cmd_pool, render_pass, ds_layout, ds_pool, sampler_linear, sampler_nearest,
                 pipe_layout, pipeline, slots: Vec::new(), textures: HashMap::new(),
                 submit_gen: 0, submitted_overlay_draw: false, retired_tex: Vec::new(),
+                native_mesh_proof: NativeMeshProof::default(),
             };
             r.destroy();
             return None;
@@ -807,6 +867,7 @@ impl OverlayRenderer {
                     cmd_pool, render_pass, ds_layout, ds_pool, sampler_linear, sampler_nearest,
                     pipe_layout, pipeline, slots, textures: HashMap::new(),
                     submit_gen: 0, submitted_overlay_draw: false, retired_tex: Vec::new(),
+                    native_mesh_proof: NativeMeshProof::default(),
                 };
                 r.destroy();
                 return None;
@@ -851,6 +912,7 @@ impl OverlayRenderer {
             submit_gen: 0,
             submitted_overlay_draw: false,
             retired_tex: Vec::new(),
+            native_mesh_proof: NativeMeshProof::default(),
         })
     }
 
@@ -1059,7 +1121,22 @@ impl OverlayRenderer {
         tex_ops: Vec<TexOp>,
         take_shot: bool,
     ) -> (Option<VkSemaphore>, Option<Result<(u32, u32, Vec<u8>), ()>>) {
-        unsafe { self.process_present_inner(queue, image_index, wait_sems, frame, tex_ops, take_shot, None) }
+        unsafe { self.process_present_inner(queue, image_index, wait_sems, frame, tex_ops, take_shot, None, false) }
+    }
+
+    /// Only the present hook's exact SurfaceKind::Wayland route may reuse an
+    /// immutable CPU mesh proof. GPU work, descriptor lookup and clipping are
+    /// still evaluated by the same present implementation on every call.
+    pub(crate) unsafe fn process_native_present(
+        &mut self,
+        queue: VkQueue,
+        image_index: u32,
+        wait_sems: &[VkSemaphore],
+        frame: Option<&Arc<Frame>>,
+        tex_ops: Vec<TexOp>,
+        take_shot: bool,
+    ) -> (Option<VkSemaphore>, Option<Result<(u32, u32, Vec<u8>), ()>>) {
+        unsafe { self.process_present_inner(queue, image_index, wait_sems, frame, tex_ops, take_shot, None, true) }
     }
 
     /// ONLY for a caller that has already verified the live managed game and
@@ -1095,7 +1172,7 @@ impl OverlayRenderer {
         let scope = PublicTextureScope::new(self, slot);
         unsafe {
             scope.renderer.process_present_inner(
-                queue, image_index, wait_sems, Some(frame), full_sets, true, Some((kind, byte_len)),
+                queue, image_index, wait_sems, Some(frame), full_sets, true, Some((kind, byte_len)), false,
             )
         }
     }
@@ -1156,6 +1233,7 @@ impl OverlayRenderer {
         tex_ops: Vec<TexOp>,
         take_shot: bool,
         public_after: Option<(PixelKind, usize)>,
+        native_mesh_cache: bool,
     ) -> (Option<VkSemaphore>, Option<Result<(u32, u32, Vec<u8>), ()>>) {
         self.submitted_overlay_draw = false;
         let mut recorded_overlay_draw = false;
@@ -1181,9 +1259,11 @@ impl OverlayRenderer {
         // Wait & reset only if a previous submit actually used this slot's fence.
         if self.slots[idx].fence_pending {
             if unsafe { (self.dd.wait_for_fences)(self.device, 1, &fence, VK_TRUE, 2_000_000_000) } != VK_SUCCESS {
+                if native_mesh_cache { self.native_mesh_proof.clear(); }
                 return (None, take_shot.then_some(Err(())));
             }
             if unsafe { (self.dd.reset_fences)(self.device, 1, &fence) } != VK_SUCCESS {
+                if native_mesh_cache { self.native_mesh_proof.clear(); }
                 return (None, take_shot.then_some(Err(())));
             }
             self.slots[idx].fence_pending = false;
@@ -1216,6 +1296,7 @@ impl OverlayRenderer {
         }
 
         if unsafe { (self.dd.reset_command_buffer)(cmd, 0) } != VK_SUCCESS {
+            if native_mesh_cache { self.native_mesh_proof.clear(); }
             return (None, take_shot.then_some(Err(())));
         }
         let bi = VkCommandBufferBeginInfo {
@@ -1225,6 +1306,7 @@ impl OverlayRenderer {
             pInheritanceInfo: ptr::null(),
         };
         if unsafe { (self.dd.begin_command_buffer)(cmd, &bi) } != VK_SUCCESS {
+            if native_mesh_cache { self.native_mesh_proof.clear(); }
             return (None, take_shot.then_some(Err(())));
         }
 
@@ -1499,30 +1581,11 @@ impl OverlayRenderer {
                 frame_visible(f, self.width, self.height, has)
             }
         }) {
-            let mesh_totals = (|| -> Option<(usize, usize)> {
-                let mut tv = 0usize;
-                let mut ti = 0usize;
-                let mut total_verts = 0usize;
-                let mut total_indices = 0usize;
-                for m in &frame.meshes {
-                    if m.vertices.len() % VERTEX_SIZE != 0 {
-                        return None;
-                    }
-                    let vcount = m.vertices.len() / VERTEX_SIZE;
-                    let vcount_u32 = u32::try_from(vcount).ok()?;
-                    if m.indices.iter().any(|&idx| idx >= vcount_u32) {
-                        return None;
-                    }
-                    let ib = m.indices.len().checked_mul(4)?;
-                    tv = tv.checked_add(m.vertices.len())?;
-                    ti = ti.checked_add(ib)?;
-                    total_verts = total_verts.checked_add(vcount)?;
-                    total_indices = total_indices.checked_add(m.indices.len())?;
-                }
-                i32::try_from(total_verts).ok()?;
-                u32::try_from(total_indices).ok()?;
-                Some((tv, ti))
-            })();
+            let mesh_totals = if native_mesh_cache && public_after.is_none() {
+                self.native_mesh_proof.totals(frame)
+            } else {
+                validate_mesh_totals(frame)
+            };
             if let Some((total_vbytes, total_ibytes)) = mesh_totals
                 && total_vbytes > 0
                 && total_ibytes > 0
@@ -1588,6 +1651,7 @@ impl OverlayRenderer {
                             if v_ok { unsafe { (self.dd.unmap_memory)(self.device, vb.mem) }; }
                             if i_ok { unsafe { (self.dd.unmap_memory)(self.device, ib.mem) }; }
                             self.slots[idx].uploaded = None;
+                            if native_mesh_cache { self.native_mesh_proof.clear(); }
                         }
                     }
 
@@ -1690,6 +1754,7 @@ impl OverlayRenderer {
         }
 
         if unsafe { (self.dd.end_command_buffer)(cmd) } != VK_SUCCESS {
+            if native_mesh_cache { self.native_mesh_proof.clear(); }
             if let Some((buf, _)) = capture {
                 unsafe { self.destroy_buf(buf) };
             }
@@ -1719,6 +1784,7 @@ impl OverlayRenderer {
             pSignalSemaphores: &done_sem,
         };
         if unsafe { (self.dd.queue_submit)(queue, 1, &submit, fence) } != VK_SUCCESS {
+            if native_mesh_cache { self.native_mesh_proof.clear(); }
             if let Some((buf, _)) = capture {
                 unsafe { self.destroy_buf(buf) };
             }
@@ -1753,6 +1819,7 @@ impl OverlayRenderer {
             } else {
                 // Fence timed out or failed: GPU copy may still be in flight,
                 // so keep `buf` alive until this slot's fence signals.
+                if native_mesh_cache { self.native_mesh_proof.clear(); }
                 self.slots[idx].staging.push(buf);
             }
             Some(rgb_res)
@@ -1766,6 +1833,7 @@ impl OverlayRenderer {
     }
 
     pub fn destroy(&mut self) {
+        self.native_mesh_proof.clear();
         unsafe {
             // A submit fence covers command buffers, not a later present's wait on done_sem.
             // Drain the exact queues that used these slots; do not idle the whole device.
@@ -2105,6 +2173,7 @@ pub(crate) mod tests {
             textures,
             submit_gen: 1,
             submitted_overlay_draw: false,
+            native_mesh_proof: NativeMeshProof::default(),
             retired_tex: vec![(
                 1,
                 Texture { image: 201, mem: 202, view: 203, set: 204, width: 8, height: 8, linear: false },
@@ -2200,6 +2269,172 @@ pub(crate) mod tests {
         assert!(!renderer.submitted_overlay_draw());
     }
 
+
+    fn m29i_mesh_frame(indices: Vec<u32>) -> Arc<Frame> {
+        Arc::new(Frame {
+            pixels_per_point: 1.0,
+            meshes: vec![crate::wire::Mesh {
+                clip: [10.0, 10.0, 20.0, 20.0], texture: 0,
+                vertices: vec![0; VERTEX_SIZE * 3], indices,
+            }],
+        })
+    }
+
+    fn m29i_seed_mesh_slot(r: &mut OverlayRenderer, f: &Arc<Frame>) {
+        r.slots[0].uploaded = Some(Arc::clone(f));
+        r.slots[0].ib = Some(GpuBuf { buf: 29, mem: 30, cap: 256 });
+    }
+
+    #[test]
+    fn w53_m29i_native_arc_mesh_proof_once_across_present_images_and_rejects_new_bad_indices() {
+        let c = MockCounters::new(VK_SUCCESS);
+        let q = (&c as *const MockCounters) as VkQueue;
+        let mut r = mock_renderer(&c);
+        let f = m29i_mesh_frame(vec![0, 1, 2, 2, 1, 0, 0, 2, 1]);
+        m29i_seed_mesh_slot(&mut r, &f);
+        // Different image-local uploads and semaphores share only the proof.
+        r.slots.push(FrameSlot {
+            image: 31, view: 32, fb: 33, cmd: ptr::null_mut(), fence: 34,
+            fence_pending: false, last_submit_gen: 0, done_sem: 35,
+            last_present_queue: ptr::null_mut(),
+            vb: Some(GpuBuf { buf: 36, mem: 37, cap: 256 }),
+            ib: Some(GpuBuf { buf: 38, mem: 39, cap: 256 }),
+            uploaded: Some(Arc::clone(&f)), staging: Vec::new(),
+        });
+        for image in [0u32, 1, 0, 1] {
+            let identical = Arc::clone(&f);
+            let (done, shot) = unsafe { r.process_native_present(q, image, &[], Some(&identical), vec![], false) };
+            assert_eq!(done, Some(if image == 0 { 24 } else { 35 }));
+            assert!(shot.is_none() && r.submitted_overlay_draw());
+        }
+        assert_eq!(r.native_mesh_proof.full_validations, 1);
+        assert_eq!(r.native_mesh_proof.last.as_ref().unwrap().1, Some((VERTEX_SIZE * 3, 36)));
+
+        // Equal lengths do not prove index validity. The bad allocation
+        // preserves the pre-existing no-draw submit, but never an indexed draw.
+        let bad = m29i_mesh_frame(vec![0, 1, 2, 2, 1, 0, 0, 2, 3]);
+        assert!(!Arc::ptr_eq(&bad, &f));
+        assert_eq!(bad.meshes[0].indices.len(), f.meshes[0].indices.len());
+        for _ in 0..2 {
+            let (done, shot) = unsafe { r.process_native_present(q, 0, &[], Some(&bad), vec![], false) };
+            assert_eq!(done, Some(24));
+            assert!(shot.is_none() && !r.submitted_overlay_draw());
+        }
+        assert_eq!(r.native_mesh_proof.full_validations, 2);
+        assert_eq!(r.native_mesh_proof.last.as_ref().unwrap().1, None);
+        assert!(Arc::ptr_eq(r.slots[0].uploaded.as_ref().unwrap(), &f));
+        assert_eq!(unsafe { r.process_native_present(q, 0, &[], Some(&f), vec![], false) }.0, Some(24));
+        assert!(r.submitted_overlay_draw());
+        assert_eq!(r.native_mesh_proof.full_validations, 3);
+
+        let mut proof = NativeMeshProof::default();
+        let ephemeral = m29i_mesh_frame(vec![0, 1, 2]);
+        assert_eq!(proof.totals(&ephemeral), Some((VERTEX_SIZE * 3, 12)));
+        assert_eq!(Arc::strong_count(&ephemeral), 1);
+        drop(ephemeral);
+        assert!(proof.last.as_ref().unwrap().0.upgrade().is_none());
+        let next = m29i_mesh_frame(vec![0, 1, 3]);
+        assert_eq!(proof.totals(&next), None);
+        assert_eq!(proof.full_validations, 2);
+        let malformed = Arc::new(Frame {
+            pixels_per_point: 1.0,
+            meshes: vec![crate::wire::Mesh {
+                clip: [10.0, 10.0, 20.0, 20.0], texture: 0,
+                vertices: vec![0; VERTEX_SIZE * 3 + 1], indices: vec![0, 1, 2],
+            }],
+        });
+        assert_eq!(proof.totals(&malformed), None);
+        assert_eq!(proof.full_validations, 3);
+    }
+
+    #[test]
+    fn w53_m29i_native_cached_mesh_rechecks_live_clip_texture_and_empty_submit() {
+        let c = MockCounters::new(VK_SUCCESS);
+        let q = (&c as *const MockCounters) as VkQueue;
+        let mut r = mock_renderer(&c);
+        let f = m29i_mesh_frame(vec![0, 1, 2]);
+        m29i_seed_mesh_slot(&mut r, &f);
+        assert_eq!(unsafe { r.process_native_present(q, 0, &[], Some(&f), vec![], false) }.0, Some(24));
+        assert!(r.submitted_overlay_draw());
+        let waits = c.wait_calls.load(Ordering::Relaxed);
+        r.width = 5; r.height = 5;
+        assert_eq!(unsafe { r.process_native_present(q, 0, &[], Some(&f), vec![], false) }, (None, None));
+        assert_eq!(c.wait_calls.load(Ordering::Relaxed), waits);
+        assert!(!r.submitted_overlay_draw());
+
+        r.width = 1280; r.height = 720;
+        // Existing texture-only submission still occurs; cached geometry
+        // cannot invent a resident descriptor.
+        assert_eq!(unsafe { r.process_native_present(q, 0, &[], Some(&f), vec![TexOp::Free(0)], false) }.0, Some(24));
+        assert!(!r.submitted_overlay_draw());
+        assert!(!r.textures.contains_key(&0));
+        let waits = c.wait_calls.load(Ordering::Relaxed);
+        assert_eq!(unsafe { r.process_native_present(q, 0, &[], Some(&f), vec![], false) }, (None, None));
+        assert_eq!(c.wait_calls.load(Ordering::Relaxed), waits);
+
+        r.textures.insert(0, Texture { image: 401, mem: 402, view: 403, set: 404,
+                                      width: 16, height: 16, linear: true });
+        assert_eq!(unsafe { r.process_native_present(q, 0, &[], Some(&f), vec![], false) }.0, Some(24));
+        assert!(r.submitted_overlay_draw());
+        let waits = c.wait_calls.load(Ordering::Relaxed);
+        let empty = Arc::new(Frame { pixels_per_point: 1.0, meshes: vec![] });
+        assert_eq!(unsafe { r.process_native_present(q, 0, &[], Some(&empty), vec![], false) }, (None, None));
+        assert_eq!(unsafe { r.process_native_present(q, 0, &[], None, vec![], false) }, (None, None));
+        assert_eq!(c.wait_calls.load(Ordering::Relaxed), waits);
+        assert!(!r.submitted_overlay_draw());
+        // Even a texture-only operation accompanying an empty frame keeps
+        // the original submit behavior without reporting an overlay draw.
+        assert_eq!(unsafe { r.process_native_present(q, 0, &[], Some(&empty), vec![TexOp::Free(999)], false) }.0, Some(24));
+        assert!(!r.submitted_overlay_draw());
+        assert_eq!(r.native_mesh_proof.full_validations, 1);
+    }
+
+    #[test]
+    fn w53_m29i_native_mesh_proof_cannot_bypass_device_errors_legacy_or_public_checks() {
+        unsafe extern "C" fn reject_submit(_: VkQueue, _: u32, _: *const VkSubmitInfo, _: VkFence) -> VkResult {
+            VK_ERROR_DEVICE_LOST
+        }
+        unsafe extern "C" fn mock_copy(_: VkCommandBuffer, _: VkImage, _: i32, _: VkBuffer, _: u32, _: *const VkBufferImageCopy) {}
+        let c = MockCounters::new(VK_SUCCESS);
+        let q = (&c as *const MockCounters) as VkQueue;
+        let mut r = mock_renderer(&c);
+        let f = m29i_mesh_frame(vec![0, 1, 2]);
+        m29i_seed_mesh_slot(&mut r, &f);
+        assert_eq!(unsafe { r.process_present(q, 0, &[], Some(&f), vec![], false) }.0, Some(24));
+        assert!(r.submitted_overlay_draw());
+        assert!(r.native_mesh_proof.last.is_none());
+        // Enable the synthetic copy function and verify all preceding public
+        // preconditions, so this fails at the isolated-texture proof rather
+        // than an earlier unsupported-copy or invisible-frame veto.
+        r.dd.cmd_copy_image_to_buffer = Some(mock_copy);
+        assert!(r.can_copy_src && public_shot_bytes(vk_pixel_kind(r.format).unwrap(), r.width, r.height).is_some());
+        assert!(frame_visible(&f, r.width, r.height, |id| r.textures.contains_key(&id)));
+        assert_eq!(public_full_sets(&[]), Some(HashSet::new()));
+        let waits = c.wait_calls.load(Ordering::Relaxed);
+        assert_eq!(unsafe { r.process_public_shot_present(q, 0, &[], Some(&f), vec![]) }, (None, Some(Err(()))));
+        assert_eq!(c.wait_calls.load(Ordering::Relaxed), waits);
+        assert!(r.native_mesh_proof.last.is_none());
+
+        assert_eq!(unsafe { r.process_native_present(q, 0, &[], Some(&f), vec![], false) }.0, Some(24));
+        assert_eq!(r.native_mesh_proof.full_validations, 1);
+        r.dd.queue_submit = reject_submit;
+        assert_eq!(unsafe { r.process_native_present(q, 0, &[], Some(&f), vec![], false) }, (None, None));
+        assert!(!r.submitted_overlay_draw() && r.native_mesh_proof.last.is_none());
+        r.dd.queue_submit = stub_queue_submit;
+        assert_eq!(unsafe { r.process_native_present(q, 0, &[], Some(&f), vec![], false) }.0, Some(24));
+        assert!(r.submitted_overlay_draw());
+        assert_eq!(r.native_mesh_proof.full_validations, 2);
+
+        c.wait_result.store(VK_ERROR_DEVICE_LOST, Ordering::Relaxed);
+        assert_eq!(unsafe { r.process_native_present(q, 0, &[], Some(&f), vec![], false) }, (None, None));
+        assert!(!r.submitted_overlay_draw() && r.native_mesh_proof.last.is_none());
+        c.wait_result.store(VK_SUCCESS, Ordering::Relaxed);
+        assert_eq!(unsafe { r.process_native_present(q, 0, &[], Some(&f), vec![], false) }.0, Some(24));
+        assert!(r.submitted_overlay_draw());
+        assert_eq!(r.native_mesh_proof.full_validations, 3);
+        r.destroy();
+        assert!(r.native_mesh_proof.last.is_none());
+    }
 
     #[test]
     fn destroy_is_idempotent_zeroes_handles_and_uses_bounded_fence_wait() {
