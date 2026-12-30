@@ -585,6 +585,40 @@ mod tests {
     }
 
     #[test]
+    fn m27v_final_drawer_pixel_then_covered_root_and_first_return_input() {
+        use crate::bigpicture::frame_pacer::{
+            FramePacerState, RepaintPlan, RepaintReason, background_root_plan,
+            root_return_requires_repaint,
+        };
+        // Right-hand QAM, then left-hand Guide, with probe labels disabled.
+        for (moving, terminal) in [([16.0, 32.0], [31.0, 32.0]), ([0.0, 16.0], [0.0, 1.0])] {
+            let mut damage = Damage::default();
+            let mut textures = TexturesDelta::default();
+            let size = [32, 16];
+            let prepare = |d: &mut Damage, [left, right]: [f32; 2], idle| {
+                let mut scene = square();
+                scene[0].clip_rect.min.x = left;
+                scene[0].clip_rect.max.x = right;
+                d.prepare_sized(scene, 1.0, size, &textures, None, idle).is_some()
+            };
+            // A delayed Ready can skip all intermediate positions. The last
+            // one-pixel strip is still different even with no next paint.
+            assert!(prepare(&mut damage, moving, false));
+            assert!(prepare(&mut damage, terminal, true));
+            assert!(!prepare(&mut damage, terminal, true));
+            assert!(damage.discard_unsubmitted_close(&mut textures));
+            let mut root = FramePacerState::new();
+            assert_eq!(background_root_plan(true, true, true, false), Some(RepaintPlan::WaitForEvent));
+            assert!(!root_return_requires_repaint(true, false, true, false, Some(false), Some(true)));
+            // Viewport focus can be the first signal after a long covered
+            // interval; actual input must not wait for a stale drawer timer.
+            assert!(root_return_requires_repaint(true, false, true, false, Some(true), Some(false)));
+            assert_eq!(root.plan_repaint_for(&[RepaintReason::UserInput], 90_000), RepaintPlan::ImmediateNextFrame);
+            assert_eq!(root.plan_repaint_for(&[], 90_008), RepaintPlan::WaitForEvent);
+        }
+    }
+
+    #[test]
     fn w52_held_navigation_reverse_short_pause_keeps_terminal_scene_and_one_retry() {
         use crate::bigpicture::frame_pacer::{FramePacerState, RepaintPlan, RepaintReason};
         use crate::bigpicture::ui_motion::FocusRectSpring;

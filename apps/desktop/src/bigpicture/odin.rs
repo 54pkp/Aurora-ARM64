@@ -2741,7 +2741,7 @@ impl Drawer {
             && app.overlay.ingame.is_none() {
             let notices: Vec<_> = visible_notices(&app.toasts, notice_now, direct_scanout_toast_suppressed()).collect();
             (native_notice_signature(&notices, app.prefs.hide_chat_previews, steam, reduced),
-                native_notice_wait(&notices, steam, reduced))
+                native_notice_wait(&notices, steam, reduced, self.slot))
         } else { (Vec::new(), None) };
         let signature = (notice_sig, corner, critical);
         self.dirty |= self.last_notice_state.as_ref() != Some(&signature);
@@ -3898,8 +3898,12 @@ fn native_notice_signature(notices: &[(&crate::app::Toast, u32)], private: bool,
     }).collect()
 }
 
-fn native_notice_wait(notices: &[(&crate::app::Toast, u32)], steam: bool, reduced: bool) -> Option<Duration> {
-    notices.iter().filter_map(|(_, elapsed)| native_notice_delay(*elapsed, steam, reduced)).min()
+fn native_notice_wait(
+    notices: &[(&crate::app::Toast, u32)], steam: bool, reduced: bool, drawable: bool,
+) -> Option<Duration> {
+    notices.iter().filter_map(|(_, elapsed)| {
+        super::frame_pacer::native_notice_slot_wait(*elapsed, NOTICE_MS, steam, reduced, drawable)
+    }).min()
 }
 
 // Only arm earlier deadlines. The worker keeps the earliest WakeAt: after a stale
@@ -4610,7 +4614,7 @@ impl ToastOverlay {
         // live HUD samples need new meshes. Configure/output/retry stay dirty.
         self.dirty |= sample_due && managed.is_some();
         let delay = [
-            native_notice_wait(&toasts, steam, reduced),
+            native_notice_wait(&toasts, steam, reduced, self.slot && self.size.is_some()),
             hud_delay,
             critical.map(|_| Duration::from_secs(1)),
             managed_delay,
@@ -7298,6 +7302,35 @@ mod tests {
                 crate::shell::steam_notice_elapsed_deadline(until, now));
         }
         assert_eq!(notice_elapsed(f64::NAN, 100.0), None);
+    }
+
+    #[test]
+    fn m27v_worker_keeps_earliest_notice_expiry_and_rearms_on_real_ready() {
+        use crate::app::Toast;
+        let cards = [
+            Toast::feedback_for_test("First", "", 105.0),
+            Toast::feedback_for_test("Second", "", 109.5),
+        ];
+        let start = Instant::now();
+        let mut clock = NoticeClock { root: 104.75, sampled: start };
+        let ms = Duration::from_millis;
+        let mut wait = |elapsed, drawable| {
+            let now = clock.sample(104.75, start + ms(elapsed));
+            let visible: Vec<_> = visible_notices(&cards, now, false).collect();
+            native_notice_wait(&visible, true, false, drawable)
+        };
+        let mut armed = None;
+        let expiry = start + ms(250);
+        assert_eq!(next_layer_wake(&mut armed, start, wait(0, false)), Some(expiry));
+        let ready = start + ms(125);
+        assert_eq!(next_layer_wake(&mut armed, ready, wait(125, false)), None);
+        let active = wait(125, true).unwrap();
+        assert!(active > Duration::ZERO && active < ms(17));
+        assert_eq!(next_layer_wake(&mut armed, ready, Some(active)), Some(ready + active));
+        // Both expiries pass while covered; a later Ready starts no timer.
+        assert_eq!(wait(4_750, true), None);
+        assert_eq!(next_layer_wake(&mut armed, start + ms(4_750), None), None);
+        assert_eq!(armed, None);
     }
 
     #[test]
