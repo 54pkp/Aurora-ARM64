@@ -844,7 +844,13 @@ impl Notifications {
             // Reserve the resting slot even during an almost-transparent fade.
             return Some(skin::compute_toast_rect_in_corner(content, placement.anchor, 0.0));
         }
-        let alpha = crate::bigpicture::steam_skin_overlay::toast_alpha_and_tick(ctx, elapsed_ms, duration_ms);
+        // Reduced motion uses a static card from its first paint, as on Steam.
+        // Its expiry is already scheduled above; only animated cards need fade ticks.
+        let alpha = if reduced_motion {
+            1.0
+        } else {
+            crate::bigpicture::steam_skin_overlay::toast_alpha_and_tick(ctx, elapsed_ms, duration_ms)
+        };
         let _scale = sanitize_scale(ctx.pixels_per_point());
         let max_w = toast_max_width(content.width());
         let max_h = toast_max_height(content.height());
@@ -998,15 +1004,15 @@ mod tests {
                 let slots = notices.active.iter().map(|toast| toast.slot).collect::<Vec<_>>();
                 assert_eq!(slots, [0, 1, 2]);
                 let hud = [crate::app::Toast::feedback_for_test("Extra HUD card", "", 5.0)];
-                let paint = |n: &Notifications, time, height: f32| {
+                let paint_motion = |n: &Notifications, time, height: f32, reduced_motion: bool| {
                     let screen = Rect::from_min_size(egui::pos2(23.0, 31.0), vec2(600.0, height));
                     let mut footprint = StackFootprint::default();
                     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                         let placement = ToastPlacement::new(ui.ctx().content_rect(), corner, false);
-                        footprint = n.show_stack_at_time(ui.ctx(), &theme, placement, true, time);
+                        footprint = n.show_stack_at_time(ui.ctx(), &theme, placement, reduced_motion, time);
                         render_toasts_hud_view_budget(
                             HudQuiet::default().allowed(&hud), false, steam, ui.ctx(), &theme,
-                            1.0, true, placement.after(footprint.occupied), true, false,
+                            1.0, true, placement.after(footprint.occupied), reduced_motion, false,
                             MAX_VISIBLE_TOASTS.saturating_sub(footprint.count),
                         );
                     });
@@ -1025,12 +1031,24 @@ mod tests {
                         Shape::Text(text) if text.galley.job.text == "Extra HUD card"));
                     (footprint, inks, extra_hud)
                 };
+                let paint = |n: &Notifications, time, height| paint_motion(n, time, height, true);
                 let _ = paint(&notices, at, 120.0); // native Area measures on first pass
                 let (tiny, inks, _) = paint(&notices, at, 120.0);
                 assert_eq!(tiny.count, 1);
                 assert!(inks[0].is_some() && inks[1..].iter().all(Option::is_none));
                 assert_eq!(notices.active[0].visible_until.get(), Some(at + TOAST_DURATION));
                 assert!(notices.active.iter().skip(1).all(|toast| toast.visible_until.get().is_none()));
+
+                if !steam {
+                    // At the very same instant the non-reduced native card reserves
+                    // its slot but has no ink yet. It fades in without a new admission.
+                    let (entry, ink, _) = paint_motion(&notices, at, 120.0, false);
+                    assert_eq!(entry.count, tiny.count);
+                    assert!(ink.iter().all(Option::is_none), "normal entry still fades in");
+                    let (_, ink, _) = paint_motion(&notices, at + Duration::from_millis(250), 120.0, false);
+                    assert!(ink[0].is_some() && ink[1..].iter().all(Option::is_none));
+                    assert_eq!(notices.active[0].deadline(), at + TOAST_DURATION);
+                }
 
                 // A larger logical aperture (resolution or DPI change) makes
                 // room for actual sibling cards, each with its own paint clock.
@@ -1153,18 +1171,21 @@ mod tests {
         let screen = Rect::from_min_size(egui::pos2(23.0, 31.0), vec2(500.0, 340.0));
         let placement = ToastPlacement::new(screen, Align2::LEFT_TOP, true);
         let theme = Theme::aurora();
-        let draws_name = |n: &Notifications| {
+        let draws_name = |n: &Notifications, at: Instant| {
             let mut out = game_ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                assert!(n.show_at(ui.ctx(), &theme, placement, true).is_some());
+                assert!(n.show_at_time(ui.ctx(), &theme, placement, true, at).is_some());
             });
             out.textures_delta.clear();
+            assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
+                Shape::Text(t) if t.galley.job.text == "Synthetic successor")),
+                "a privately admitted successor cannot expose its title");
             out.shapes.iter().any(|shape| matches!(&shape.shape,
                 Shape::Text(t) if t.galley.job.text == name))
         };
         // Drain the initial forced egui passes; a stable reduced-motion card
         // schedules only its later expiry in this separate painter context.
         for _ in 0..4 {
-            assert!(draws_name(&n));
+            assert!(draws_name(&n, now));
         }
         wakes.store(0, Ordering::Relaxed);
         assert_eq!(n.active.len(), 2);
@@ -1177,17 +1198,20 @@ mod tests {
             && toast.achievement.global_percent.is_nan()));
         n.set_private(true);
         assert_eq!(wakes.load(Ordering::Relaxed), privacy_wakes, "no recurring wake at the same policy");
+        // Admit through the stored-unlock route in this same private interval,
+        // before draining its repaint. A pending immediate request coalesces
+        // subsequent callbacks and cannot measure whether handoff wakes a sleeping painter.
+        let admitted = now;
+        n.enqueue_stored_at(7, &[Achievement {
+            name: "Synthetic successor".into(), unlocked: true, ..Default::default()
+        }], admitted, unix_seconds());
+        assert_eq!(n.queue.len(), 1);
         n.set_private(false);
         for _ in 0..4 {
-            assert!(!draws_name(&n), "the retired previews may not return");
+            assert!(!draws_name(&n, now), "the retired previews may not return");
         }
 
         let handoff = n.active.front().unwrap().deadline();
-        let admitted = now;
-        n.set_private(true);
-        n.queue_completion(&Achievement { name:"Synthetic successor".into(), ..Default::default() },
-            admitted, Duration::ZERO);
-        n.set_private(false);
         wakes.store(0, Ordering::Relaxed);
         assert_eq!(n.advance(handoff, true), Some(admitted + PENDING_TOAST_TTL));
         assert!(wakes.load(Ordering::Relaxed) >= 1, "stack replaced without an empty visibility edge");
@@ -1195,8 +1219,9 @@ mod tests {
         assert!(n.active.front().unwrap().paint_target.borrow().is_none());
         assert!(n.active.front().unwrap().achievement.global_percent.is_nan());
         for _ in 0..4 {
-            assert!(!draws_name(&n));
+            assert!(!draws_name(&n, handoff));
         }
+        assert_eq!(n.active.front().unwrap().deadline(), handoff + TOAST_DURATION);
         wakes.store(0, Ordering::Relaxed);
         n.start(8);
         assert!(n.active.is_empty() && n.queue.is_empty() && n.waiting.is_empty());
