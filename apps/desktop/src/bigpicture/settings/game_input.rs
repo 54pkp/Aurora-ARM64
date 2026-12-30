@@ -2086,4 +2086,46 @@ mod tests {
         assert_eq!(client::pads::active_game_app_id(), 570);
         client::pads::set_active_game_app_id(prev);
     }
+
+    #[test]
+    fn w52_global_target_and_face_updates_preserve_per_game_overrides_on_disk() {
+        use EmulatedDevice::{DeckUhid, DualSense, Xbox360, XboxSeries};
+        use FaceButtonLayout::{NintendoABXY, XboxABXY};
+
+        let dir = tempfile::tempdir().expect("synthetic controller prefs dir");
+        let path = dir.path().join(VIRTUAL_TARGETS_FILENAME);
+        let mut store = GameVirtualControllerStore {
+            global_target: Some(Xbox360),
+            global_face_layout: XboxABXY,
+            ..Default::default()
+        };
+        assert!(store.set_target(42, DualSense));
+        assert!(store.set_face_layout(42, NintendoABXY));
+        save_virtual_store_to_path(&path, &store).expect("initial save");
+
+        commit_virtual_change_at(&path, &mut store, |s| {
+            s.global_target = Some(XboxSeries);
+            s.global_face_layout = XboxABXY;
+        }).expect("global target update");
+
+        let reloaded = load_virtual_store_from_path(&path);
+        assert_eq!(reloaded.per_game_target_override(42), Some(DualSense));
+        assert_eq!(reloaded.resolved_target(42, DeckUhid), DualSense);
+        assert_eq!(reloaded.get(42).face_layout, Some(NintendoABXY));
+        assert_eq!(reloaded.effective_face_layout(42), NintendoABXY);
+        assert_eq!(reloaded.per_game_target_override(77), None);
+        assert_eq!(reloaded.resolved_target(77, DeckUhid), XboxSeries);
+        assert_eq!(reloaded.effective_face_layout(77), XboxABXY);
+
+        // Clearing game 42 target falls back to updated global without losing its face override.
+        let mut store = reloaded;
+        commit_virtual_change_at(&path, &mut store, |s| {
+            assert!(s.set_target_override(42, None));
+        }).expect("clear per-game target");
+        let after_clear = load_virtual_store_from_path(&path);
+        assert_eq!(after_clear.per_game_target_override(42), None);
+        assert_eq!(after_clear.resolved_target(42, DeckUhid), XboxSeries);
+        assert_eq!(after_clear.get(42).face_layout, Some(NintendoABXY));
+        assert_eq!(after_clear.effective_face_layout(42), NintendoABXY);
+    }
 }
