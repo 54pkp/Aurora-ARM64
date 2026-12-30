@@ -141,12 +141,17 @@ pub enum OskInputLanguage {
     NbNoQwerty,
     SvSeQwerty,
     FiFiQwerty,
+    EnUsDvorak,
+    EnUsColemak,
+    UkUa,
+    ElGr,
 }
 
 impl OskInputLanguage {
-    pub const ALL: [Self; 10] = [Self::ZhCnPinyin, Self::EnUsQwerty, Self::RuRu,
+    pub const ALL: [Self; 14] = [Self::ZhCnPinyin, Self::EnUsQwerty, Self::RuRu,
         Self::DeDeQwertz, Self::FrFrAzerty, Self::EsEsQwerty,
-        Self::DaDkQwerty, Self::NbNoQwerty, Self::SvSeQwerty, Self::FiFiQwerty];
+        Self::DaDkQwerty, Self::NbNoQwerty, Self::SvSeQwerty, Self::FiFiQwerty,
+        Self::EnUsDvorak, Self::EnUsColemak, Self::UkUa, Self::ElGr];
 
     pub const fn bcp47(self) -> &'static str {
         match self {
@@ -160,6 +165,12 @@ impl OskInputLanguage {
             Self::NbNoQwerty => "nb-NO",
             Self::SvSeQwerty => "sv-SE",
             Self::FiFiQwerty => "fi-FI",
+            // Distinct private-use BCP47 variants also identify actual picker rows;
+            // the two English alternatives must not alias existing en-US.
+            Self::EnUsDvorak => "en-US-x-dvorak",
+            Self::EnUsColemak => "en-US-x-colemak",
+            Self::UkUa => "uk-UA",
+            Self::ElGr => "el-GR",
         }
     }
 
@@ -175,6 +186,10 @@ impl OskInputLanguage {
             Self::NbNoQwerty => "NB",
             Self::SvSeQwerty => "SV",
             Self::FiFiQwerty => "FI",
+            Self::EnUsDvorak => "DV",
+            Self::EnUsColemak => "CO",
+            Self::UkUa => "UK",
+            Self::ElGr => "EL",
         }
     }
 
@@ -189,6 +204,10 @@ impl OskInputLanguage {
             Self::NbNoQwerty => Some("Norsk bokmål (QWERTY)"),
             Self::SvSeQwerty => Some("Svenska (QWERTY)"),
             Self::FiFiQwerty => Some("Suomi (QWERTY)"),
+            Self::EnUsDvorak => Some("English (Dvorak)"),
+            Self::EnUsColemak => Some("English (Colemak)"),
+            Self::UkUa => Some("Українська"),
+            Self::ElGr => Some("Ελληνικά"),
             _ => None,
         }
     }
@@ -205,6 +224,10 @@ impl OskInputLanguage {
             Self::NbNoQwerty => "Norsk bokmål (QWERTY)",
             Self::SvSeQwerty => "Svenska (QWERTY)",
             Self::FiFiQwerty => "Suomi (QWERTY)",
+            Self::EnUsDvorak => "English (Dvorak)",
+            Self::EnUsColemak => "English (Colemak)",
+            Self::UkUa => "Українська",
+            Self::ElGr => "Ελληνικά",
         }
     }
 
@@ -1106,7 +1129,7 @@ fn w52_nordic_layout_opt_in_exact_isolated_readback_and_globe_preserve_legacy() 
     use OskInputLanguage::*;
     assert_eq!(&OskInputLanguage::ALL[..6], &[ZhCnPinyin, EnUsQwerty, RuRu, DeDeQwertz, FrFrAzerty, EsEsQwerty]);
     let nordic = [DaDkQwerty, NbNoQwerty, SvSeQwerty, FiFiQwerty];
-    assert_eq!(&OskInputLanguage::ALL[6..], &nordic);
+    assert_eq!(&OskInputLanguage::ALL[6..10], &nordic);
     assert_eq!(nordic.map(OskInputLanguage::bcp47), ["da-DK", "nb-NO", "sv-SE", "fi-FI"]);
     assert_eq!(nordic.map(OskInputLanguage::short_label), ["DA", "NB", "SV", "FI"]);
     let dir = tempfile::tempdir().unwrap();
@@ -1132,4 +1155,54 @@ fn w52_nordic_layout_opt_in_exact_isolated_readback_and_globe_preserve_legacy() 
         assert_eq!(next.opacity_pct, 88);
         assert!(OskPreferences::save_globe_layout_confirmed_at(&path, &old, lang).is_err());
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn w52_alt_direct_stable_identity_and_confirmed_globe_readback() {
+    use OskInputLanguage::*;
+    let legacy = [ZhCnPinyin, EnUsQwerty, RuRu, DeDeQwertz, FrFrAzerty, EsEsQwerty,
+        DaDkQwerty, NbNoQwerty, SvSeQwerty, FiFiQwerty];
+    assert_eq!(&OskInputLanguage::ALL[..10], &legacy);
+    let alt = [EnUsDvorak, EnUsColemak, UkUa, ElGr];
+    assert_eq!(&OskInputLanguage::ALL[10..], &alt);
+    assert_eq!(alt.map(OskInputLanguage::bcp47), ["en-US-x-dvorak", "en-US-x-colemak", "uk-UA", "el-GR"]);
+    let keys = OskInputLanguage::ALL.into_iter().map(OskInputLanguage::bcp47)
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(keys.len(), OskInputLanguage::ALL.len());
+    for (lang, identifier) in OskInputLanguage::ALL.into_iter().zip([
+        "ZhCnPinyin", "EnUsQwerty", "RuRu", "DeDeQwertz", "FrFrAzerty", "EsEsQwerty",
+        "DaDkQwerty", "NbNoQwerty", "SvSeQwerty", "FiFiQwerty",
+        "EnUsDvorak", "EnUsColemak", "UkUa", "ElGr",
+    ]) {
+        assert_eq!(serde_json::to_value(lang).unwrap(), serde_json::json!(identifier));
+        assert_eq!(serde_json::from_value::<OskInputLanguage>(serde_json::json!(identifier)).unwrap(), lang);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(OSK_PREFS_FILENAME);
+    let raw = r#"{"enabled_languages":["ZhCnPinyin","EnUsQwerty"],"current_layout":"EnUsQwerty","opacity_pct":88,"future":{"retain":true}}"#;
+    std::fs::write(&path, raw).unwrap();
+    let before = OskPreferences::try_from_json(raw).unwrap();
+    assert_eq!(before.enabled_languages, OskPreferences::default_enabled_languages());
+    let mut next = before.clone();
+    for lang in alt { next.enable_language(lang); }
+    assert_eq!(&next.enabled_languages[2..], &alt);
+    assert!(next.select_layout(EnUsDvorak));
+    OskPreferences::save_layout_set_confirmed_at(&path, &before, &next).unwrap();
+    for lang in [EnUsColemak, UkUa, ElGr, EnUsDvorak] {
+        let prior = next;
+        next = OskPreferences::save_globe_layout_confirmed_at(&path, &prior, lang).unwrap();
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(next.confirms_exact_readback(&disk));
+        assert_eq!(next.current_layout, Some(lang));
+        assert_eq!(next.selected_layout_for_field(false), Some(lang));
+        assert_eq!(next.enabled_languages, prior.enabled_languages);
+        assert_eq!(next.opacity_pct, 88);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&disk).unwrap()["future"], serde_json::json!({"retain":true}));
+        assert!(OskPreferences::save_globe_layout_confirmed_at(&path, &prior, lang).is_err());
+    }
+    let future = OskPreferences::from_json(r#"{"enabled_languages":["Future","UkUa","EnUsDvorak"],"current_layout":"Future"}"#);
+    assert_eq!(future.enabled_languages, [UkUa, EnUsDvorak]);
+    assert_eq!(future.current_layout, None);
 }

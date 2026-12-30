@@ -1912,6 +1912,10 @@ impl OskState {
             OskInputLanguage::NbNoQwerty => "NbNoQwerty",
             OskInputLanguage::SvSeQwerty => "SvSeQwerty",
             OskInputLanguage::FiFiQwerty => "FiFiQwerty",
+            OskInputLanguage::EnUsDvorak => "EnUsDvorak",
+            OskInputLanguage::EnUsColemak => "EnUsColemak",
+            OskInputLanguage::UkUa => "UkUa",
+            OskInputLanguage::ElGr => "ElGr",
         }
     }
 
@@ -1939,7 +1943,9 @@ impl OskState {
             | OskInputLanguage::DeDeQwertz | OskInputLanguage::FrFrAzerty
             | OskInputLanguage::EsEsQwerty | OskInputLanguage::DaDkQwerty
             | OskInputLanguage::NbNoQwerty | OskInputLanguage::SvSeQwerty
-            | OskInputLanguage::FiFiQwerty => {
+            | OskInputLanguage::FiFiQwerty
+            | OskInputLanguage::EnUsDvorak | OskInputLanguage::EnUsColemak
+            | OskInputLanguage::UkUa | OskInputLanguage::ElGr => {
                 // Sensitive fields (`chinese_layout == false`) strictly block Pinyin.
                 self.pinyin_enabled = false;
                 self.cyrillic = false;
@@ -15185,6 +15191,17 @@ mod tests {
             (FiFiQwerty, 2, 10, 11, 'ä', 'Ä'),
             (DaDkQwerty, 1, 10, 11, 'å', 'Å'),
             (FiFiQwerty, 0, 4, 4, '4', '¤'),
+            (EnUsDvorak, 1, 0, 1, '\'', '"'),
+            (EnUsDvorak, 2, 1, 2, 'o', 'O'),
+            (EnUsColemak, 1, 2, 3, 'f', 'F'),
+            (EnUsColemak, 2, 7, 8, 'e', 'E'),
+            (UkUa, 1, 11, 12, 'ї', 'Ї'),
+            (UkUa, 1, 12, 13, 'ґ', 'Ґ'),
+            (UkUa, 2, 1, 2, 'і', 'І'),
+            (UkUa, 2, 10, 11, 'є', 'Є'),
+            (ElGr, 1, 1, 2, 'ς', 'Σ'),
+            (ElGr, 2, 1, 2, 'σ', 'Σ'),
+            (ElGr, 2, 9, 10, '΄', '¨'),
         ] {
             for scale in [1.0, 1.25, 1.42, 1.5] {
                 for (shift, expected) in [(false, plain), (true, shifted)] {
@@ -15280,6 +15297,66 @@ mod tests {
     }
 
     #[test]
+    fn w52_alt_direct_symbol_pages_emit_visible_precomposed_and_punctuation() {
+        use OskInputLanguage::*;
+        for (lang, row, col, expected) in [
+            (UkUa, 2usize, 0usize, 'ʼ'),
+            (UkUa, 0, 3, '/'),
+            (ElGr, 0, 0, 'ά'),
+            (ElGr, 1, 3, 'Ί'),
+            (ElGr, 2, 3, 'ΰ'),
+            (ElGr, 2, 4, ';'),
+            (ElGr, 2, 5, '·'),
+        ] {
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                let prefs = OskPreferences { enabled_languages: vec![lang], current_layout: Some(lang), ..Default::default() };
+                let ctx = m5_steam_context();
+                let mut state = w41_steam_fixture();
+                state.apply_preferences(prefs.clone());
+                state.sync_target(Id::unique("alt-direct-symbol-anonymous"), "");
+                state.set_steam_extra_page(SteamExtraPage::Symbols);
+                let frame = |state: &mut OskState, at, events| {
+                    w41_steam_synthetic_frame(&ctx, state, scale, at, events, OskInput::default())
+                };
+                frame(&mut state, 1.0, vec![]);
+                let (_, shapes) = frame(&mut state, 1.1, vec![]);
+                let id = SteamExtraPage::Symbols.key_id(row,col);
+                let hit = w41_cap_rect(&state,id);
+                assert!(hit.is_positive());
+                assert!(shapes.iter().any(|painted| matches!(&painted.shape,
+                    egui::Shape::Text(t) if t.galley.job.text == expected.to_string()
+                    && hit.contains(t.pos+t.galley.size()*0.5))));
+                assert!(frame(&mut state,1.2,w18_osk_pointer_edge(hit.center(),true)).0.is_empty());
+                assert_eq!(frame(&mut state,1.3,w18_osk_pointer_edge(hit.center(),false)).0,[OverlayAction::Char(expected)]);
+                assert!(!state.composing());
+                assert!(frame(&mut state,1.4,vec![]).0.is_empty());
+                // The same flat 24 scalars occupy 4 compact rows of six.
+                let mut compact = OskState::default();
+                compact.apply_preferences(prefs);
+                compact.symbols = true;
+                compact.nav_sounds = false;
+                let i = row*8+col;
+                assert_eq!(compact.rows()[i/6].chars().nth(i%6),Some(expected));
+                let cctx=egui::Context::default();
+                let screen=Rect::from_min_size(Pos2::ZERO,vec2(720.0,260.0));
+                let cap=compact.compact_cap_id(i/6,i%6);
+                let mut draw=|at,events|{
+                    let mut result=None;
+                    let mut output=cctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(at),events,..Default::default()},
+                        |ui|result=draw_desktop(ui,&mut compact,&Theme::default(),"Done"));
+                    output.textures_delta.clear();
+                    result
+                };
+                assert!(draw(2.0,vec![]).is_none());
+                let rect=cctx.read_response(cap).unwrap().rect;
+                assert!(screen.contains_rect(rect)&&rect.is_positive());
+                assert!(draw(2.1,w18_osk_pointer_edge(rect.center(),true)).is_none());
+                assert_eq!(draw(2.2,w18_osk_pointer_edge(rect.center(),false)),Some(Key::Char(expected)));
+            }
+        }
+    }
+
+    #[test]
     fn w52_native_catalog_layout_change_retires_old_touch_and_reopens_saved_default() {
         use OskInputLanguage::*;
         let ctx = m5_steam_context();
@@ -15313,6 +15390,51 @@ mod tests {
         state.sync_target(Id::unique("native-catalog-replacement-owner"), "");
         assert_eq!(state.current_language(), DeDeQwertz);
         assert_eq!(state.prefs.current_layout, Some(DeDeQwertz));
+    }
+
+    #[test]
+    fn w52_alt_direct_layout_retires_old_held_touch_and_real_controller_writes_current_key_only() {
+        use OskInputLanguage::*;
+        let ctx=m5_steam_context();
+        let mut state=w41_steam_fixture();
+        let prefs=OskPreferences {
+            enabled_languages:vec![EnUsDvorak,EnUsColemak,UkUa,ElGr],
+            current_layout:Some(EnUsDvorak),..Default::default()
+        };
+        state.apply_preferences(prefs.clone());
+        state.sync_target(Id::unique("alt-direct-original-owner"),"");
+        let frame=|state:&mut OskState,at,events,input|w41_steam_synthetic_frame(&ctx,state,1.42,at,events,input).0;
+        assert!(frame(&mut state,1.0,vec![],OskInput::default()).is_empty());
+        assert!(frame(&mut state,1.1,vec![],OskInput::default()).is_empty());
+        let id=Id::unique(("bp-osk-k",1usize,2usize)); // Dvorak comma/Colemak w/Ukrainian ц/Greek ς.
+        for (i,(to,expected)) in [(EnUsColemak,'w'),(UkUa,'ц'),(ElGr,'ς'),(EnUsDvorak,',')].into_iter().enumerate(){
+            let at=2.0+i as f64;
+            let old=w41_cap_rect(&state,id);
+            assert!(frame(&mut state,at,w18_osk_pointer_edge(old.center(),true),OskInput::default()).is_empty());
+            let rev=state.native_layout_revision;
+            state.switch_layout();
+            assert_eq!(state.current_language(),to);
+            assert_ne!(state.native_layout_revision,rev);
+            assert!(frame(&mut state,at+0.1,vec![],OskInput::default()).is_empty());
+            assert_eq!(old,w41_cap_rect(&state,id));
+            assert!(frame(&mut state,at+0.2,w18_osk_pointer_edge(old.center(),false),OskInput::default()).is_empty());
+            assert!(frame(&mut state,at+0.3,vec![],OskInput::default()).is_empty());
+            state.focus.current=Some(id);
+            state.set_confirm_down(true);
+            // Secondary-face capable real controller keys deliver their primary
+            // on the short A release, never both at press and release.
+            assert!(frame(&mut state,at+0.4,vec![],OskInput{confirm:true,..Default::default()}).is_empty());
+            state.set_confirm_down(false);
+            assert_eq!(frame(&mut state,at+0.5,vec![],OskInput::default()),[OverlayAction::Char(expected)]);
+            assert!(frame(&mut state,at+0.6,vec![],OskInput::default()).is_empty());
+            assert_eq!(frame(&mut state,at+0.7,vec![],OskInput{x:true,..Default::default()}),[OverlayAction::Backspace]);
+            assert!(frame(&mut state,at+0.8,vec![],OskInput::default()).is_empty());
+            assert!(!state.composing());
+        }
+        state.reset_focus();
+        state.sync_target(Id::unique("alt-new-owner"),"");
+        assert_eq!(state.current_language(),EnUsDvorak);
+        assert_eq!(state.prefs,prefs);
     }
 
     #[test]
@@ -16772,6 +16894,52 @@ mod w52_osk_position_visit_tests {
             assert_eq!(state.prefs,saved);
             assert!(frame(&mut state,at+0.3,vec![]).1.is_none());
         }
+    }
+
+    #[test]
+    fn w52_alt_direct_globe_real_touch_and_special_field_never_saves_filtered_choice() {
+        use OskInputLanguage::*;
+        let ctx=m5_steam_context();
+        let mut saved=OskPreferences{enabled_languages:vec![EnUsDvorak,EnUsColemak,UkUa,ElGr],
+            current_layout:Some(EnUsDvorak),..Default::default()};
+        let mut state=w41_steam_fixture();
+        state.apply_preferences(saved.clone());
+        state.sync_target(Id::unique("alt-globe-ordinary"),"");
+        let frame=|state:&mut OskState,at,events|w52_globe_receipt_frame(&ctx,state,at,OskInput::default(),events,false);
+        assert!(frame(&mut state,1.0,vec![]).1.is_none());
+        for (i,to) in [EnUsColemak,UkUa,ElGr,EnUsDvorak].into_iter().enumerate(){
+            let at=2.0+i as f64;
+            assert!(frame(&mut state,at,vec![]).1.is_none());
+            let pos=w41_cap_rect(&state,Id::unique(("bp-osk-k",4usize,1usize))).center();
+            assert!(frame(&mut state,at+0.1,w18_osk_pointer_edge(pos,true)).1.is_none());
+            let(actions,receipt)=frame(&mut state,at+0.2,w18_osk_pointer_edge(pos,false));
+            assert!(actions.is_empty());
+            let receipt=receipt.expect("actual alternative Globe");
+            assert_eq!((receipt.from,receipt.to),(saved.current_layout.unwrap(),to));
+            assert_eq!(state.prefs,saved);
+            assert!(saved.select_layout(to));
+            ctx.data_mut(|d|d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY),saved.clone()));
+            state.accept_globe_confirmation(saved.clone());
+            state.sync_target(Id::unique(("alt-globe-next",i)),"");
+            assert_eq!(state.current_language(),to);
+            assert!(frame(&mut state,at+0.3,vec![]).1.is_none());
+        }
+        let special=OskPreferences{enabled_languages:vec![ZhCnPinyin,UkUa,ElGr],
+            current_layout:Some(ZhCnPinyin),..Default::default()};
+        let ctx=m5_steam_context();
+        let mut protected=w41_steam_fixture();
+        protected.allow_pinyin(false);
+        protected.apply_preferences(special.clone());
+        protected.sync_target(Id::unique("alt-globe-sensitive"),"");
+        assert_eq!(protected.current_language(),UkUa);
+        assert!(w52_globe_receipt_frame(&ctx,&mut protected,1.0,OskInput::default(),vec![],false).1.is_none());
+        protected.focus.current=Some(Id::unique(("bp-osk-k",4usize,1usize)));
+        let (actions,receipt)=w52_globe_receipt_frame(&ctx,&mut protected,1.1,
+            OskInput{confirm:true,..Default::default()},vec![],false);
+        assert!(actions.is_empty()&&receipt.is_none());
+        assert_eq!(protected.current_language(),ElGr);
+        assert_eq!(protected.prefs,special);
+        assert!(!protected.composing());
     }
 
     #[test]
