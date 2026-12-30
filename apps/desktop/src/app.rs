@@ -6436,6 +6436,122 @@ fn instance_link_receiver(
     }
 }
 
+// A saved-account disk read is data, not a fresh login decision. Reconcile
+// only the speculative splash installed by the constructor; never change a
+// manual attempt's form, or a card/notice that now owns the screen.
+fn initial_saved_splash_can_submit(
+    login: &mut crate::login::LoginForm,
+    state: &client::State,
+    preferred: Option<&str>,
+    wants_offline: bool,
+    uninterrupted: bool,
+) -> bool {
+    let Some(preferred) = preferred else { return false };
+    let speculative = login.signing_in.as_deref() == Some(preferred)
+        && login.saved_focus.is_none()
+        && !login.adding && !login.submitted && !login.cancelling
+        && !login.manual_connection_retry
+        && login.offline_once == crate::login::OfflineOnce::Normal
+        && login.loading_offline == wants_offline;
+
+    if !speculative {
+        return false;
+    }
+    if uninterrupted && state.phase == Phase::LoggedOut && state.steam_id == 0
+        && state.link == client::Link::Online
+        && login.connection_error.is_none()
+        && login.recovery_notice.is_none()
+        && login.sign_in_notice.is_none()
+    {
+        // A default Online transport flag is not authentication. This only
+        // admits the original startup attempt; the client decides the result.
+        return true;
+    }
+    login.signing_in = None;
+    login.loading_offline = false;
+    login.splash_offline_ready = false;
+    false
+}
+
+fn interrupts_initial_saved_splash(event: &Event) -> bool {
+    matches!(event,
+        Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+        | Event::QrChallenge { .. } | Event::ConnectionError { .. }
+        | Event::LoginFailed(_) | Event::LoginCancelled
+        | Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }))
+}
+
+#[cfg(test)]
+mod initial_saved_splash_tests {
+    use super::*;
+    use crate::login::{LoginForm, OfflineOnce, RecoveryIntent};
+    use crate::offline_ui::{ConnectionError, SignInNotice};
+
+    fn cold(offline: bool) -> LoginForm {
+        let mut login = LoginForm::default();
+        login.signing_in = Some("fixture".into());
+        login.loading_offline = offline;
+        login
+    }
+
+    #[test]
+    fn w52_saved_load_after_fifo_interruption_cannot_replace_warning_or_restart_login() {
+        let mut state = client::State::default();
+        let mut login = cold(false);
+        assert!(initial_saved_splash_can_submit(&mut login, &state, Some("fixture"), false, true));
+
+        // These events can be drained before a late saved-account disk read;
+        // a LinkOnline event alone does not erase the prior interruption.
+        let dropped = Event::Link(client::Link::Reconnecting { attempt: 1, retry_in: 2 });
+        let online = Event::Link(client::Link::Online);
+        let expired = Event::LoggedOut { reason: "The login session expired, try again".into() };
+        let uninterrupted = [&dropped, &online, &expired].into_iter().all(|e| {
+            !interrupts_initial_saved_splash(e)
+        });
+        assert!(interrupts_initial_saved_splash(&dropped));
+        assert!(interrupts_initial_saved_splash(&expired));
+        assert!(!interrupts_initial_saved_splash(&online));
+        state.apply(&dropped);
+        state.apply(&online);
+        login.sign_in_notice = Some(SignInNotice::Expired);
+        assert!(!initial_saved_splash_can_submit(&mut login, &state, Some("fixture"), false, uninterrupted));
+        assert_eq!(login.sign_in_notice, Some(SignInNotice::Expired));
+        assert!(login.signing_in.is_none());
+        assert!(!initial_saved_splash_can_submit(&mut login, &state, Some("fixture"), false, true));
+    }
+
+    #[test]
+    fn w52_saved_load_cannot_take_over_explicit_retry_back_or_offline_session() {
+        let mut state = client::State::default();
+        let mut recovery = cold(false);
+        recovery.finish_failed_recovery(ConnectionError {
+            account: "fixture".into(), message: "synthetic route failure".into(), offline_ready: true,
+        });
+        let visit = recovery.connection_visit().unwrap();
+        assert!(!initial_saved_splash_can_submit(&mut recovery, &state, Some("fixture"), false, true));
+        assert!(recovery.owns_connection_visit(visit));
+        recovery.back_from_recovery();
+        assert!(!initial_saved_splash_can_submit(&mut recovery, &state, Some("fixture"), false, true));
+
+        let mut manual = cold(false);
+        assert!(manual.enqueue_recovery("fixture".into(), 42, RecoveryIntent::Retry, |_| true));
+        assert!(!initial_saved_splash_can_submit(&mut manual, &state, Some("fixture"), false, false));
+        assert_eq!(manual.signing_in.as_deref(), Some("fixture"));
+        assert!(manual.manual_connection_retry);
+
+        let mut offline = cold(true);
+        assert!(initial_saved_splash_can_submit(&mut offline, &state, Some("fixture"), true, true));
+        state.apply(&Event::LoggedIn { steam_id: 42, account: "fixture".into() });
+        state.apply(&Event::Link(client::Link::Offline));
+        assert!(!initial_saved_splash_can_submit(&mut offline, &state, Some("fixture"), true, true));
+        assert!(!offline.loading_offline);
+        let mut picker = cold(false);
+        picker.offline_once = OfflineOnce::Picker;
+        assert!(!initial_saved_splash_can_submit(&mut picker, &state, Some("fixture"), false, true));
+        assert_eq!(picker.offline_once, OfflineOnce::Picker);
+    }
+}
+
 fn startup_pending_links(link: Option<String>, isolated: bool) -> Vec<String> {
     if isolated { Vec::new() } else { link.into_iter().collect() }
 }
@@ -7389,11 +7505,11 @@ impl SteamApp {
         });
     }
 
-    fn finish_initial_saved_load(&mut self) {
+    fn finish_initial_saved_load(&mut self, can_submit: bool) {
         if !self.saved.is_empty() {
             self.ask_language = None;
         }
-        if self.state.phase == Phase::LoggedIn || self.login.cancelling {
+        if !can_submit {
             return;
         }
         let no_auto = std::env::args().any(|a| a == "--no-auto-login");
@@ -7586,10 +7702,9 @@ impl SteamApp {
             self.saved = saved;
             saved_updated = true;
         }
-        if saved_updated && self.initial_saved_pending {
-            self.initial_saved_pending = false;
-            self.finish_initial_saved_load();
-        }
+        // Publish the disk inventory for the FIFO handlers, but don't let its
+        // initial auto-login side effect jump ahead of current session events.
+        let mut initial_saved_interrupted = false;
         let mut local_updated = false;
         while let Ok(l) = self.local_rx.try_recv() {
             self.local = l;
@@ -7652,6 +7767,9 @@ impl SteamApp {
             if !self.login.admit_event(&e) {
                 self.native_launcher_exit.clear();
                 continue;
+            }
+            if self.initial_saved_pending && interrupts_initial_saved_splash(&e) {
+                initial_saved_interrupted = true;
             }
             // Every admitted raw event consumes or replaces the prior marker
             // before applying State. Never carry it past an intervening event.
@@ -8515,6 +8633,17 @@ impl SteamApp {
                 self.registry.broadcast(&e, env);
             }
             self.bigpicture.on_event(&e, &self.client, self.state.steam_id, actions);
+        }
+        if self.initial_saved_pending {
+            let can_submit = initial_saved_splash_can_submit(
+                &mut self.login, &self.state, self.prefs.auto_login.as_deref(),
+                self.prefs.wants_offline,
+                !initial_saved_interrupted && !self.confirm_exit && !self.exiting && !self.prefs.ask_account,
+            );
+            if saved_updated {
+                self.initial_saved_pending = false;
+                self.finish_initial_saved_load(can_submit);
+            }
         }
         self.sync_active_game_app_id();
         if self.state.steam_id != 0 && !self.prefs.favorite_friends.is_empty() {
