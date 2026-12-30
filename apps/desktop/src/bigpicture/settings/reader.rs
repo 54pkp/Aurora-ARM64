@@ -231,61 +231,103 @@ pub(in crate::bigpicture) fn apply_reader_view(scope:crate::bigpicture::input::R
     apply(panel_scope,scope.before,next,bp,f,ctx);
 }
 
+#[derive(Clone,Copy,Debug)]
+struct ReaderViewHintGates {
+    public_scope: bool,
+    has_snapshot: bool,
+    login_generation: u64,
+    in_game: bool,
+    playback: crate::bigpicture::Playback,
+    playing: bool,
+    launching: bool,
+    overlay_visible: bool,
+    menu_open: bool,
+    qam_open: bool,
+}
+
+impl ReaderViewHintGates {
+    fn allowed(self) -> bool {
+        self.public_scope && self.has_snapshot && self.login_generation != 0
+            && !self.in_game && self.playback == crate::bigpicture::Playback::Idle
+            && !self.playing && !self.launching && !self.overlay_visible
+            && !self.menu_open && !self.qam_open
+    }
+}
+
 pub(in crate::bigpicture) fn reader_view_hint_allowed(bp:&BigPicture,f:&Frame,ctx:&egui::Context)->bool{
     // Visual availability uses the same authenticated public page and
     // confirmed preference, not the transient first-pass action flag.
+    // Odin 3 Game Mode runs with `deck_preview = true`; demo/private
+    // boundaries are enforced by `public_reader_scope` and the guards below.
     // The actual chord still requires the last genuine retained focus.
-    bp.public_reader_scope(ctx,f.app,crate::bigpicture::focus::reader::Layer::Page).is_some()
-        &&reader_view_snapshot(bp,ctx).is_some()&&f.app.qam_identity_epochs().0!=0&&!bp.deck_preview
-        &&!bp.in_game()&&bp.playback==crate::bigpicture::Playback::Idle&&f.app.state.playing.is_none()
-        &&f.app.state.launching.is_none()&&!f.app.overlay.is_visible()
-        &&bp.menu.is_none()&&bp.quick_access.is_none()
+    ReaderViewHintGates {
+        public_scope: bp.public_reader_scope(ctx,f.app,crate::bigpicture::focus::reader::Layer::Page).is_some(),
+        has_snapshot: reader_view_snapshot(bp,ctx).is_some(),
+        login_generation: f.app.qam_identity_epochs().0,
+        in_game: bp.in_game(),
+        playback: bp.playback,
+        playing: f.app.state.playing.is_some(),
+        launching: f.app.state.launching.is_some(),
+        overlay_visible: f.app.overlay.is_visible(),
+        menu_open: bp.menu.is_some(),
+        qam_open: bp.quick_access.is_some(),
+    }.allowed()
 }
 
 pub(in crate::bigpicture) struct ReaderViewHint {
-    keys:[Rect;2],plus:Rect,action:std::sync::Arc<egui::Galley>,
-    at:egui::Pos2,pub(in crate::bigpicture) height:f32,
+    keys:[Rect;2],plus:Rect,
+    pub(in crate::bigpicture) height:f32,
 }
 
-// Same calibrated native Guide/View vector family as the existing recording
-// hint, but this label is explicitly limited to the Accessibility page.
-pub(in crate::bigpicture) fn layout_reader_view_hint(p:&egui::Painter,room:f32,s:f32,font:egui::FontId)->Option<ReaderViewHint>{
+// Official Accessibility row shows only the native circular Steam badge + "+"
+// + compact View pill below "Enable Screen Reader", with no extra caption.
+pub(in crate::bigpicture) fn layout_reader_view_hint(p:&egui::Painter,room:f32,s:f32,_font:egui::FontId)->Option<ReaderViewHint>{
     use crate::bigpicture::steam_ui::glyphs::{measure_glyph,SteamGlyph};
+    const GUIDE_CSS:f32=24.0;
+    const VIEW_H_CSS:f32=15.5;
+    const VIEW_W_REF_CSS:f32=18.5;
+    const GAP_CSS:f32=4.0;
+    const PLUS_W_CSS:f32=8.0;
+    const LEFT_INSET_CSS:f32=2.0;
     let family=paint::GlyphFamily::SteamDeck;
     if !room.is_finite()||room<=0.0||!s.is_finite()||s<=0.0{return None;}
-    let measure=|h|[measure_glyph(p,SteamGlyph::XboxGuide,family,h,s),measure_glyph(p,SteamGlyph::View,family,h,s)];
-    let mut h=22.0*s;
-    let mut widths=measure(h);
-    let mut total=widths[0]+widths[1]+1.08*h;
-    if total>room{
-        h*=room/total;
-        widths=measure(h);
-        total=widths[0]+widths[1]+1.08*h;
+    let metrics=|h:f32|{
+        let u=h/GUIDE_CSS;
+        let inset=LEFT_INSET_CSS*u;
+        let guide_w=measure_glyph(p,SteamGlyph::XboxGuide,family,h,s);
+        let view_h=VIEW_H_CSS*u;
+        let view_w=measure_glyph(p,SteamGlyph::View,family,VIEW_W_REF_CSS*u,s);
+        let gap=GAP_CSS*u;
+        let plus_w=PLUS_W_CSS*u;
+        let total=inset+guide_w+gap+plus_w+gap+view_w;
+        (inset,guide_w,view_h,view_w,gap,plus_w,total)
+    };
+    let mut h=GUIDE_CSS*s;
+    let mut m=metrics(h);
+    if m.6>room{
+        h*=room/m.6;
+        m=metrics(h);
     }
-    if !total.is_finite()||total>room+0.01||h<2.0{return None;}
-    let gap=0.30*h;
-    let first=Rect::from_min_size(pos2(0.0,0.0),vec2(widths[0],h));
-    let plus=Rect::from_min_size(pos2(first.right()+gap,0.0),vec2(0.48*h,h));
-    let last=Rect::from_min_size(pos2(plus.right()+gap,0.0),vec2(widths[1],h));
-    let gap_text=8.0*s;
-    let inline=room-last.right()-gap_text>=140.0*s;
-    let x=if inline{last.right()+gap_text}else{0.0};
-    let action=p.layout(t!("Toggle screen reader on this page").into(),font,egui::Color32::PLACEHOLDER,(room-x).max(1.0));
-    let y=if inline{(h-action.size().y).max(0.0)*0.5}else{h+5.0*s};
-    Some(ReaderViewHint{keys:[first,last],plus,at:pos2(x,y),height:h.max(y+action.size().y),action})
+    let (inset,guide_w,view_h,view_w,gap,plus_w,total)=m;
+    if !total.is_finite()||total>room+0.01||h<2.0||view_h<1.0{return None;}
+    let first=Rect::from_min_size(pos2(inset,0.0),vec2(guide_w,h));
+    let plus=Rect::from_min_size(pos2(first.right()+gap,0.0),vec2(plus_w,h));
+    let last=Rect::from_min_size(pos2(plus.right()+gap,(h-view_h)*0.5),vec2(view_w,view_h));
+    Some(ReaderViewHint{keys:[first,last],plus,height:h})
 }
 pub(in crate::bigpicture) fn paint_reader_view_hint(p:&egui::Painter,origin:egui::Pos2,hint:&ReaderViewHint,s:f32,ink:egui::Color32){
     use crate::bigpicture::steam_ui::glyphs::{GlyphStyle,SteamGlyph,paint_glyph,paint_home_deck_badge};
-    // The actual official Accessibility row uses the circular Steam badge
-    // rather than the rectangular STEAM text pill. Reuse the native vector.
+    // The official Accessibility row uses the circular Steam badge + compact
+    // View capsule pill rather than text pills. Reuse the native vectors.
     paint_home_deck_badge(p,hint.keys[0].translate(origin.to_vec2()),SteamGlyph::XboxGuide,s);
     paint_glyph(p,hint.keys[1].translate(origin.to_vec2()),SteamGlyph::View,paint::GlyphFamily::SteamDeck,GlyphStyle::FooterLight,s);
     let plus=hint.plus.translate(origin.to_vec2());
-    let c=plus.center();let d=plus.width()*0.35;
-    let stroke=egui::Stroke::new(plus.width()*0.14,ink);
+    let c=plus.center();
+    let stroke_w=(plus.width()*0.175).clamp(1.0,2.5).min(plus.width()*0.35);
+    let d=(plus.width()*0.40).min((plus.width()-stroke_w)*0.5).max(0.0);
+    let stroke=egui::Stroke::new(stroke_w,ink);
     p.line_segment([c-vec2(d,0.0),c+vec2(d,0.0)],stroke);
     p.line_segment([c-vec2(0.0,d),c+vec2(0.0,d)],stroke);
-    p.galley(origin+hint.at.to_vec2(),hint.action.clone(),ink);
 }
 
 fn slider_row(which:Slider,current:ReaderSettings,scope:Scope)->Row{
@@ -314,6 +356,10 @@ fn language_row(current:ReaderSettings,scope:Scope)->Row{
         }))
 }
 
+fn enable_row_note(failed:bool)->&'static str{
+    if failed{t!("Screen reader unavailable. Change a setting or disable it to retry.")}else{""}
+}
+
 pub(super) fn rows(bp:&BigPicture,ctx:&egui::Context)->Vec<Row>{
     let Some(scope)=Scope::capture(bp,ctx) else {return Vec::new();};
     if !read_known(ctx,scope){
@@ -331,8 +377,7 @@ pub(super) fn rows(bp:&BigPicture,ctx:&egui::Context)->Vec<Row>{
     // Same settings + locale publish is idempotent; engine owns dispatch.
     // Reading/painting a row never starts the speech worker itself.
     let failed=current.enabled&&reader::failed();
-    let note=if failed{t!("Screen reader unavailable. Change a setting or disable it to retry.")}
-        else{t!("Read public focused controls aloud.")};
+    let note=enable_row_note(failed);
     let mut out=vec![Row::Info{label:heading(),value:String::new()},
         toggle("disp-reader-enabled",&enable_label(),note,current.enabled,act(move|bp,f,ctx|{
             let mut next=current;next.enabled=!next.enabled;apply(scope,current,next,bp,f,ctx);
@@ -616,24 +661,98 @@ mod tests{
     fn w52_reader_view_hint_actual_native_geometry_remains_below_original_toggle(){
         let ctx=egui::Context::default();
         for scale in [1.0,1.25,1.42,1.5]{
-            for room in [110.0,190.0,400.0]{
+            for room in [40.0,60.0,110.0,190.0,400.0]{
                 let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
                     let hint=layout_reader_view_hint(ui.painter(),room,scale,egui::FontId::proportional(14.0*scale)).unwrap();
-                    let base=Rect::from_min_size(pos2(10.0,20.0),vec2(room,76.0*scale));
+                    let base=Rect::from_min_size(pos2(10.0,20.0),vec2(room,46.0*scale));
                     let origin=pos2(base.left(),base.bottom()+3.0*scale);
                     let hint_area=Rect::from_min_size(origin,vec2(room,hint.height));
                     let keys=hint.keys.map(|key|key.translate(origin.to_vec2()));
                     let plus=hint.plus.translate(origin.to_vec2());
-                    let label=Rect::from_min_size(origin+hint.at.to_vec2(),hint.action.size());
                     assert!(keys.into_iter().all(|key|key.is_positive()&&hint_area.expand(0.05).contains_rect(key)&&!base.intersects(key)));
+                    assert!(hint_area.expand(0.05).contains_rect(plus)&&!base.intersects(plus));
                     assert!(keys[0].right()<plus.left()&&plus.right()<keys[1].left());
-                    assert!(!keys[0].intersects(label)&&!keys[1].intersects(label));
-                    assert!(hint_area.expand(0.05).contains_rect(label));
-                    paint_reader_view_hint(&ui.painter().with_clip_rect(hint_area),origin,&hint,scale,SpPalette::GREYNEUTRAL_12);
+                    assert!((keys[0].center().y-plus.center().y).abs()<0.05);
+                    assert!((keys[0].center().y-keys[1].center().y).abs()<0.05);
+                    assert!(keys[1].height()<keys[0].height());
+                    paint_reader_view_hint(&ui.painter().with_clip_rect(hint_area),origin,&hint,scale,SpPalette::HIGH_EMPHASIS);
                 });
                 out.textures_delta.clear();
                 assert!(!out.shapes.is_empty());
+                assert!(out.shapes.iter().all(|s|!matches!(s.shape,egui::Shape::Text(_))),
+                    "official chord hint paints pure native vectors without invented caption text");
             }
+        }
+        ctx.run_ui(egui::RawInput::default(),|ui|{
+            for (room,scale) in [(0.0,1.0),(-10.0,1.0),(f32::NAN,1.0),(100.0,0.0),(100.0,f32::INFINITY),(1.0,1.0)]{
+                assert!(layout_reader_view_hint(ui.painter(),room,scale,egui::FontId::proportional(14.0)).is_none());
+            }
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w53_reader_enable_row_omits_invented_copy_and_admits_odin_deck_preview_surface(){
+        for deck_preview in [true,false]{
+            let ctx=egui::Context::default();
+            let mut bp=BigPicture{active:true,deck_preview,..Default::default()};
+            bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+            bp.stack=vec![Page::Settings];
+            bp.settings.section=ACCESSIBILITY;
+            let scope=Scope::capture(&bp,&ctx).expect("authenticated steam Accessibility scope");
+            assert!(reader_view_snapshot(&bp,&ctx).is_none(),"unknown read must not authorize chord");
+            set_status(&ctx,scope,true);
+            for enabled_pref in [false,true]{
+                let mut prefs=bp.settings.accessibility_cfg.reader_settings();
+                prefs.enabled=enabled_pref;
+                bp.settings.accessibility_cfg.set_reader_settings(prefs);
+                assert_eq!(reader_view_snapshot(&bp,&ctx),Some(prefs));
+                let built=rows(&bp,&ctx);
+                let enable_row=built.iter().find(|row|matches!(row,Row::Toggle{key,..} if key=="disp-reader-enabled"))
+                    .expect("enable reader toggle");
+                let Row::Toggle{note,on,enabled,..}=enable_row else{unreachable!()};
+                let expected_note=enable_row_note(enabled_pref&&reader::failed());
+                assert_eq!((note.as_str(),*on,*enabled),(expected_note,enabled_pref,true),
+                    "healthy toggle must not carry invented subtitle text");
+                let (id,label)=public_row_label(enable_row,&bp.settings.accessibility_cfg,false,100,None,None)
+                    .expect("public toggle label");
+                assert_eq!(id,Id::unique(("bp-set-row",ACCESSIBILITY,"disp-reader-enabled")));
+                assert_eq!(label,format!("{} {}",enable_label(),on_off(enabled_pref)));
+            }
+            assert_eq!(enable_row_note(false),"");
+            assert_eq!(enable_row_note(true),t!("Screen reader unavailable. Change a setting or disable it to retry."));
+            // Unknown readback still fails closed with explicit Unknown/Retry controls.
+            set_status(&ctx,scope,false);
+            assert!(reader_view_snapshot(&bp,&ctx).is_none());
+            assert!(rows(&bp,&ctx).iter().any(|row|matches!(row,Row::Button{key,..} if key=="disp-reader-retry")));
+        }
+        let ready = ReaderViewHintGates {
+            public_scope: true,
+            has_snapshot: true,
+            login_generation: 1,
+            in_game: false,
+            playback: crate::bigpicture::Playback::Idle,
+            playing: false,
+            launching: false,
+            overlay_visible: false,
+            menu_open: false,
+            qam_open: false,
+        };
+        assert!(ready.allowed());
+        for blocked in [
+            ReaderViewHintGates { public_scope: false, ..ready },
+            ReaderViewHintGates { has_snapshot: false, ..ready },
+            ReaderViewHintGates { login_generation: 0, ..ready },
+            ReaderViewHintGates { in_game: true, ..ready },
+            ReaderViewHintGates { playback: crate::bigpicture::Playback::Steam(570), ..ready },
+            ReaderViewHintGates { playback: crate::bigpicture::Playback::Shortcut { serial: 1, profile: None }, ..ready },
+            ReaderViewHintGates { playback: crate::bigpicture::Playback::Multiple, ..ready },
+            ReaderViewHintGates { playing: true, ..ready },
+            ReaderViewHintGates { launching: true, ..ready },
+            ReaderViewHintGates { overlay_visible: true, ..ready },
+            ReaderViewHintGates { menu_open: true, ..ready },
+            ReaderViewHintGates { qam_open: true, ..ready },
+        ] {
+            assert!(!blocked.allowed());
         }
     }
 
