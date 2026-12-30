@@ -235,6 +235,7 @@ fn inline_enabled(ctx: &egui::Context) -> bool {
 
 pub(crate) fn clear_account_ui(ctx: &egui::Context) {
     egui::Popup::close_all(ctx);
+    let current_viewport = ctx.viewport_id();
     ctx.data_mut(|data| {
         // The main and detached Friends windows share an egui context.
         data.remove_by_type::<Option<ChatLightbox>>();
@@ -249,7 +250,7 @@ pub(crate) fn clear_account_ui(ctx: &egui::Context) {
         data.remove_by_type::<super::chat_image_picker::ImageDrafts>();
         data.remove_by_type::<super::chat_image_picker::AttachmentPaint>();
         for viewport in [
-            ctx.viewport_id(),
+            current_viewport,
             egui::ViewportId::ROOT,
             egui::ViewportId::from_hash_of("friends-window"),
         ] {
@@ -1423,16 +1424,26 @@ mod tests {
         let ctx = egui::Context::default();
         let root_err = image_review_error_id(egui::ViewportId::ROOT);
         let friends_err = image_review_error_id(egui::ViewportId::from_hash_of("friends-window"));
+        let current = egui::ViewportId::from_hash_of("m29yg-detached-chat");
+        let current_err = image_review_error_id(current);
         let unrelated = egui::Id::unique("m29yg-unrelated-temp-id");
         let sample = egui::Id::new("synthetic-attachment");
         ctx.data_mut(|d| {
             d.insert_temp(root_err, sample);
             d.insert_temp(friends_err, sample);
+            d.insert_temp(current_err, sample);
             d.insert_temp(unrelated, sample);
         });
-        clear_account_ui(&ctx);
+        let mut input = egui::RawInput { viewport_id: current, ..Default::default() };
+        input.viewports.entry(current).or_default().parent = Some(egui::ViewportId::ROOT);
+        let mut out = ctx.run_ui(input, |ui| {
+            assert_eq!(ui.ctx().viewport_id(), current);
+            clear_account_ui(ui.ctx());
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(ctx.data(|d| d.get_temp::<egui::Id>(root_err)).is_none());
         assert!(ctx.data(|d| d.get_temp::<egui::Id>(friends_err)).is_none());
+        assert!(ctx.data(|d| d.get_temp::<egui::Id>(current_err)).is_none());
         assert_eq!(ctx.data(|d| d.get_temp::<egui::Id>(unrelated)), Some(sample));
     }
 

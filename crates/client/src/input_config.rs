@@ -3980,8 +3980,18 @@ fn w52_gyro_changed_source_is_denial_only_until_exact_reselection(){
         let never=set(&new_base,"C",2);
         assert!(NativeAxisGroup::set(42,&mut inherit_confirmation,&never,default,default));
         assert!(!inherit_confirmation.iter().any(|g|g.scope==never));
-        // Readback of a new explicit choice is the only positive path.
-        assert!(NativeAxisGroup::set(42,&mut groups,&new,default,hold));
+        // A gate edit cannot confirm a changed source. The live review
+        // first writes a behavior for the exact source, then edits its gate.
+        assert!(gyro_source_review_pending(&groups,&new));
+        let before=groups.clone();
+        assert!(!NativeAxisGroup::set(42,&mut groups,&new,default,hold));
+        assert_eq!(groups,before);
+        assert_eq!(gyro_route_tuning(&groups,&new_base,Some(&new)),Some(off));
+        let mouse=ScopedAxisTuning{gyro_mode:GyroBehaviorMode::AsMouse,..default};
+        assert!(NativeAxisGroup::set(42,&mut groups,&new,default,mouse));
+        assert!(!gyro_source_review_pending(&groups,&new));
+        assert_eq!(gyro_route_tuning(&groups,&new_base,Some(&new)),Some(mouse));
+        assert!(NativeAxisGroup::set(42,&mut groups,&new,mouse,hold));
         assert_eq!(gyro_route_tuning(&groups,&new_base,Some(&new)),Some(hold));
         // An explicitly confirmed Inherit remains an exact-source marker,
         // distinct from a never-selected default; old hold is not copied.

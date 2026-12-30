@@ -13402,10 +13402,25 @@ mod tests {
         assert!(!prefs.ask_account);
     }
 
+    // Model the private app configuration root, not the test runner's umask.
+    // Production's ownership/mode checks still apply to every read and write.
+    fn private_calibration_fixture() -> tempfile::TempDir {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("aurora-calibration-test-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir().expect("isolated calibration directory");
+        super::calibration_private_root(dir.path()).expect("private calibration fixture");
+        dir
+    }
+
     #[test]
     fn w30_calibration_cold_restart_reads_durable_revision_not_stale_prefs() {
         use super::{CalibrationAuthority, CalibrationValues};
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_calibration_fixture();
         let root = temp.path().to_path_buf();
         let mut legacy = client::ControllerSettings::default();
         let key_a = "1234:0001";
@@ -13446,7 +13461,7 @@ mod tests {
             CALIBRATION_FILE, CALIBRATION_FORMAT, CalibrationAuthority, CalibrationRecord,
             CalibrationValues, read_calibration_record, replace_calibration_record,
         };
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_calibration_fixture();
         let root = temp.path().to_path_buf();
         let legacy = client::ControllerSettings::default();
         let before = CalibrationValues::from_settings(&legacy);
@@ -13460,10 +13475,11 @@ mod tests {
             calls.get() == 1 // deny after temp staging but before replacement
         }, || panic!("must not publish"));
         assert!(denied.is_err());
+        assert_eq!(calls.get(), 2, "reach staging and deny before replacement");
         assert_eq!(store.values, before);
         assert!(read_calibration_record(&root).unwrap().is_none());
         // A real file-system refusal on the isolated root must never publish.
-        let refused = tempfile::tempdir().unwrap();
+        let refused = private_calibration_fixture();
         let mut refused_store = CalibrationAuthority::load(refused.path().to_path_buf(), &legacy);
         std::fs::create_dir(refused.path().join(CALIBRATION_FILE)).unwrap();
         assert!(refused_store.commit(&before, &after, || true, || panic!("unwritable record")).is_err());
@@ -13477,7 +13493,7 @@ mod tests {
         assert!(cold.commit(&before, &after, || true, || panic!("stale base")).is_err());
         drop(cold);
         // A separate private fixture with an incomplete schema is not absence.
-        let bad = tempfile::tempdir().unwrap();
+        let bad = private_calibration_fixture();
         let mut file = tempfile::NamedTempFile::new_in(bad.path()).unwrap();
         use std::io::Write;
         file.write_all(b"{\"format\":1,\"revision\":1,\"values\":{}}").unwrap();
@@ -13491,7 +13507,7 @@ mod tests {
     fn w30_calibration_loss_after_disk_readback_rolls_back_own_revision_before_cold_restart() {
         use super::{CalibrationAuthority, CalibrationValues};
         for revoke in [true, false] {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = private_calibration_fixture();
             let root = temp.path().to_path_buf();
             let legacy = client::ControllerSettings::default();
             let before = CalibrationValues::from_settings(&legacy);
@@ -13505,11 +13521,50 @@ mod tests {
                 checks.set(checks.get() + 1);
                 !revoke || checks.get() < 3
             }, || { commits.set(commits.get() + 1); false }).is_err());
+            assert_eq!(checks.get(), 3, "reach the post-readback gate");
             assert_eq!(commits.get(), if revoke { 0 } else { 1 });
             assert_eq!(store.values, before);
             assert_eq!(store.confirmed.as_ref().unwrap().revision, 2);
             assert_eq!(CalibrationAuthority::load(root, &changed).values, before);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w53_calibration_nonprivate_root_refuses_even_a_current_record() {
+        use super::{CALIBRATION_FILE, CalibrationAuthority, CalibrationValues};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        // Keep this deliberately over-permissive directory inside a private
+        // parent so the counterexample is isolated even on a shared runner.
+        let fixture = private_calibration_fixture();
+        let root = fixture.path().join("profile");
+        std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let settings = client::ControllerSettings::default();
+        let before = CalibrationValues::from_settings(&settings);
+        let mut changed = settings.clone();
+        changed.calibration.left_deadzone = 0.32;
+        let after = CalibrationValues::from_settings(&changed);
+        assert_ne!(before, after);
+        let mut warm = CalibrationAuthority::load(root.clone(), &settings);
+        warm.commit(&before, &after, || true, || true).unwrap();
+        let record = root.join(CALIBRATION_FILE);
+        let bytes = std::fs::read(&record).unwrap();
+
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(warm.commit(&after, &before, || true, || panic!("revoked private root")).is_err());
+        assert_eq!(warm.values, after);
+        assert_eq!(warm.confirmed.as_ref().unwrap().revision, 1);
+        let mut cold = CalibrationAuthority::load(root.clone(), &settings);
+        assert!(cold.blocked && cold.confirmed.is_none());
+        assert_eq!(cold.values, before);
+        assert!(cold.commit(&before, &after, || true, || panic!("nonprivate cold root")).is_err());
+        assert_eq!(std::fs::read(&record).unwrap(), bytes);
+
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let reopened = CalibrationAuthority::load(root, &settings);
+        assert_eq!(reopened.confirmed.as_ref().unwrap().revision, 1);
+        assert_eq!(reopened.values, after);
     }
 
     #[test]

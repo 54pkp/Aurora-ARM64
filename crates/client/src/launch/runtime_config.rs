@@ -6667,9 +6667,20 @@ mod tests {
             prefer_wayland_proton: true,
             ..AppRuntimeConfig::default()
         };
-        let legacy = resolve_runtime(&windows_input(binary, &legacy_cfg, &tools), true);
+        // This fixture is x86: an ARM-only selector must reject it before driver resolution.
+        let input = windows_input(binary, &legacy_cfg, &tools);
+        let wrong_arch = resolve_runtime(&input, true);
+        assert!(matches!(wrong_arch.effective, EffectiveRuntime::Unavailable { .. }));
+        assert_eq!(wrong_arch.proton_wayland, ProtonWaylandState::NotApplicable);
+        let legacy = resolve_runtime(&input, false);
         assert_eq!(legacy.proton_wayland, ProtonWaylandState::UnsupportedTool);
         assert!(!legacy.proton_wayland.is_enabled());
+
+        tools.push(tool("WC-Proton-9", "WC-Proton 9 (ARM64)", CompatToolOrigin::WineCellar, true));
+        let legacy_arm_cfg = AppRuntimeConfig { compat_tool: Some("WC-Proton-9".into()), ..legacy_cfg };
+        let legacy_arm = resolve_runtime(&windows_input(binary, &legacy_arm_cfg, &tools), true);
+        assert_eq!(legacy_arm.proton_wayland, ProtonWaylandState::UnsupportedTool);
+        assert!(!legacy_arm.proton_wayland.is_enabled());
 
         // Native Linux build -> NotApplicable even if flag was previously set.
         let native_res = resolve_runtime(

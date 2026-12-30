@@ -715,14 +715,37 @@ mod cover_frost_tests {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 500.0));
-        let id = egui::TextureId::User(527);
+        // Distinct end columns make a cropped or mirrored banner observable in
+        // the renderer's uploaded image, not just on a symbolic texture id.
+        let mut source = egui::ColorImage::filled([460, 215], Color32::GREEN);
+        for row in source.pixels.chunks_exact_mut(460) {
+            row[0] = Color32::RED;
+            row[459] = Color32::BLUE;
+        }
+        let handle = ctx.load_texture("w52-synthetic-banner-ends", source, egui::TextureOptions::NEAREST);
+        let id = handle.id();
         let texture = egui::load::SizedTexture::new(id, tex);
         for alpha in [0, 64, 128, 255] {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 assert!(paint_portrait_fallback_banner_at(ui, slot, texture,
                     CornerRadius::same(4), Color32::from_white_alpha(alpha), None));
             });
-            textures.finish(&mut out);
+            let layers = textures.with_frame(&mut out, |frame, output| {
+                output.shapes.iter().filter_map(|shape| {
+                    let egui::Shape::Rect(rect) = &shape.shape else { return None };
+                    let brush = rect.brush.as_ref().filter(|b| b.fill_texture_id == id)?;
+                    let image = frame.image(brush.fill_texture_id).expect("painted banner must be uploaded");
+                    assert_eq!(image.size, [460, 215]);
+                    let pixel = |uv: egui::Pos2| {
+                        let [w, h] = image.size;
+                        let x = ((uv.x * w as f32) as usize).min(w - 1);
+                        let y = ((uv.y * h as f32) as usize).min(h - 1);
+                        image.pixels[y * w + x]
+                    };
+                    Some((rect.rect, brush.uv, rect.fill,
+                        pixel(brush.uv.left_center()), pixel(brush.uv.right_center())))
+                }).collect::<Vec<_>>()
+            });
             let matte = Color32::from_rgba_unmultiplied(20, 24, 30, alpha);
             if alpha != 0 {
                 let gutters = out.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -734,22 +757,62 @@ mod cover_frost_tests {
                     Rect::from_min_max(pos2(slot.left(), banner.bottom()), slot.max),
                 ], "only two non-overlapping matte margins, never an extra alpha layer beneath the banner");
             }
+            let raster = banner.round_to_pixels(out.pixels_per_point);
+            let mut layers = layers.into_iter();
+            if alpha == 0 {
+                assert!(layers.next().is_none(), "zero opacity emits no banner layer");
+            } else {
+                assert_eq!(
+                    layers.next(),
+                    Some((
+                        raster,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::from_white_alpha(alpha),
+                        Color32::RED,
+                        Color32::BLUE,
+                    )),
+                    "sample both uploaded ends over full UVs at the exact centered banner, with one tint",
+                );
+                assert!(layers.next().is_none(), "no extra textured banner layer");
+            }
+
             let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
-            let vertices = meshes.iter().filter_map(|m| match &m.primitive {
-                egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == id => Some(mesh.vertices.iter()),
-                _ => None,
-            }).flatten().collect::<Vec<_>>();
+            let vertices = meshes
+                .iter()
+                .filter_map(|m| match &m.primitive {
+                    egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == id => {
+                        Some(mesh.vertices.iter())
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .collect::<Vec<_>>();
             if alpha == 0 {
                 assert!(vertices.is_empty());
                 continue;
             }
             assert!(!vertices.is_empty());
-            let uv_min = vertices.iter().map(|v| v.uv.x).fold(f32::INFINITY, f32::min);
-            let uv_max = vertices.iter().map(|v| v.uv.x).fold(f32::NEG_INFINITY, f32::max);
-            assert!(uv_min.abs() < 0.0001 && (uv_max - 1.0).abs() < 0.0001, "both full UV ends remain sampled");
+            // Epaint maps UVs at the actual shifted feather vertices, not
+            // the source rectangle corners. [0, 1] is attained at the raster
+            // edges by the affine mapping, not at the transparent fringe.
+            for v in &vertices {
+                let expected_u = (v.pos.x - raster.left()) / raster.width();
+                let expected_v = (v.pos.y - raster.top()) / raster.height();
+                assert!((v.uv.x - expected_u).abs() < 0.0001);
+                assert!((v.uv.y - expected_v).abs() < 0.0001);
+                assert!(v.color.a() == 0 || v.color.a() == alpha);
+            }
             assert_eq!(vertices.iter().map(|v| v.color.a()).max(), Some(alpha));
-            let min_x = vertices.iter().filter(|v| v.color.a() != 0).map(|v| v.pos.x).fold(f32::INFINITY, f32::min);
-            let max_x = vertices.iter().filter(|v| v.color.a() != 0).map(|v| v.pos.x).fold(f32::NEG_INFINITY, f32::max);
+            let min_x = vertices
+                .iter()
+                .filter(|v| v.color.a() != 0)
+                .map(|v| v.pos.x)
+                .fold(f32::INFINITY, f32::min);
+            let max_x = vertices
+                .iter()
+                .filter(|v| v.color.a() != 0)
+                .map(|v| v.pos.x)
+                .fold(f32::NEG_INFINITY, f32::max);
             assert!((min_x - slot.left()).abs() <= 1.0 && (max_x - slot.right()).abs() <= 1.0);
         }
     }

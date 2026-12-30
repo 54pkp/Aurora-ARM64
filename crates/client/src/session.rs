@@ -10167,7 +10167,13 @@ mod reconnect_backoff_tests {
         let cert_err = Error::Net(net::Error::Io(std::io::Error::other(
             "TLS error: certificate verify failed: certificate is not yet valid",
         )));
-        assert!(is_transient_boot_connect_error(&cert_err));
+        // A clock-skew diagnostic is not permission to retry an opaque TLS
+        // rejection in the bounded initial-connect transport/DNS loop.
+        let now = tokio::time::Instant::now();
+        let mut retry = InitialConnectRetry::new(now);
+        assert!(!is_transient_boot_connect_error(&cert_err));
+        assert_eq!(retry.next_delay(&cert_err, now), None);
+        assert_eq!(retry.attempt, 0);
         let formatted = format_connection_error(&cert_err);
         assert!(formatted.contains("clock_skew"), "expected clock_skew marker: {formatted}");
         assert!(
@@ -10182,6 +10188,9 @@ mod reconnect_backoff_tests {
             std::io::ErrorKind::ConnectionRefused,
             "connection refused",
         )));
+        assert!(is_transient_boot_connect_error(&plain_err));
+        assert_eq!(retry.next_delay(&plain_err, now), Some(INITIAL_CONNECT_BACKOFFS[0]));
+        assert_eq!(retry.attempt, 1);
         let plain_formatted = format_connection_error(&plain_err);
         assert!(!plain_formatted.contains("clock_skew"));
         assert!(!is_tls_clock_skew_error(&plain_formatted));

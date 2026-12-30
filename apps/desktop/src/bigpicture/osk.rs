@@ -18783,6 +18783,7 @@ mod w53_m29s_osk_language_anchored_tests {
         input: OskInput,
         clip: Option<Rect>,
     ) -> (Vec<OverlayAction>, Option<Rect>) {
+        let mut input = input;
         let mut actions = Vec::new();
         let mut reserved = None;
         let mut out = ctx.run_ui(
@@ -18796,7 +18797,9 @@ mod w53_m29s_osk_language_anchored_tests {
                 if let Some(clip_rect) = clip {
                     ui.set_clip_rect(clip_rect);
                 }
-                actions = draw_overlay(state, ui, &Theme::default(), scale, screen, now, "Done", input);
+                // A sizing re-pass must neither replay the controller edge nor erase its actions.
+                actions.extend(draw_overlay(state, ui, &Theme::default(), scale, screen, now, "Done",
+                    std::mem::take(&mut input)));
                 reserved = painted_keyboard_rect(ui.ctx());
             },
         );
@@ -18831,7 +18834,8 @@ mod w53_m29s_osk_language_anchored_tests {
             run_overlay_frame(&ctx, &mut textures, &mut state, screen, 1.0, 1.0, OskInput::default(), None);
             run_overlay_frame(&ctx, &mut textures, &mut state, screen, 1.0, 1.3, OskInput::default(), None);
             assert!(!state.last_caps.iter().any(|&(id, _)| id == lang_id), "single Pinyin must not publish ToggleLang");
-            assert!(state.last_caps.iter().any(|&(id, _)| id == space_id));
+            let space = w41_cap_rect(&state, space_id);
+            assert!(space.is_positive() && screen.contains_rect(space));
 
             preedit(&mut state, "ni");
             state.shift = true;
@@ -18840,9 +18844,27 @@ mod w53_m29s_osk_language_anchored_tests {
             assert!(state.composing() && state.pinyin.preedit() == "ni");
             assert!(state.shift);
 
+            // A shifted H is literal: commit the pending word, then deliver H to the editor.
             state.focus.current = Some(key_h);
             let (actions, _) = run_overlay_frame(
                 &ctx, &mut textures, &mut state, screen, 1.0, 1.5,
+                OskInput { confirm: true, ..Default::default() }, None,
+            );
+            assert_eq!(actions, [OverlayAction::Char('你'), OverlayAction::Char('H')]);
+            assert!(!state.composing());
+            let mut text = String::new();
+            for action in actions {
+                apply_overlay_action(&mut state, &mut text, action, None, false);
+            }
+            assert_eq!(text, "你H");
+            assert!(!state.shift);
+
+            // The same cap without Shift extends the preedit and emits no editor action.
+            preedit(&mut state, "ni");
+            assert!(!state.switch_layout());
+            state.focus.current = Some(key_h);
+            let (actions, _) = run_overlay_frame(
+                &ctx, &mut textures, &mut state, screen, 1.0, 1.7,
                 OskInput { confirm: true, ..Default::default() }, None,
             );
             assert!(actions.is_empty());
@@ -18866,6 +18888,8 @@ mod w53_m29s_osk_language_anchored_tests {
             run_overlay_frame(&ctx, &mut textures, &mut sensitive, screen, 1.0, 1.0, OskInput::default(), None);
             run_overlay_frame(&ctx, &mut textures, &mut sensitive, screen, 1.0, 1.3, OskInput::default(), None);
             assert!(!sensitive.last_caps.iter().any(|&(id, _)| id == lang_id), "sensitive single layout must not publish ToggleLang");
+            let space = w41_cap_rect(&sensitive, space_id);
+            assert!(space.is_positive() && screen.contains_rect(space));
 
             sensitive.shift = true;
             assert!(!sensitive.switch_layout());

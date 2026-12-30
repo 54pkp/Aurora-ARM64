@@ -273,10 +273,19 @@ mod tests {
         let same = observe(126, 130, 7, 7);
         assert!(!same.materially_differs(&observe(125, 130, 7, 7)));
         assert!(same.materially_differs(&observe(124, 130, 7, 7)), "one byte matters if insufficient");
-        assert!(same.materially_differs(&observe(4200, 4300, 7, 7)), "material displayed capacity");
+        // 126 reviewed bytes plus exactly one 4 KiB block makes a
+        // material change; even a 4095-byte difference is still noise.
+        assert!(!same.materially_differs(&observe(4221, 4300, 7, 7)), "below the 4 KiB floor");
+        assert!(same.materially_differs(&observe(4222, 4300, 7, 7)), "material displayed capacity");
         let across = observe(100, 45, 7, 8);
-        assert!(!across.materially_differs(&observe(1000, 45, 7, 8)), "unrelated volume not limiting");
+        assert!(!across.materially_differs(&observe(8192, 45, 7, 8)), "unrelated volume not limiting");
+        assert!(observe(8192, 45, 7, 8).materially_differs(&observe(8192, 4141, 7, 8)),
+            "a 4 KiB change on the limiting backup volume is material");
         assert!(across.materially_differs(&observe(100, 39, 7, 8)), "backup shortage");
+        let already_short = observe(85, 30, 7, 8);
+        let both_short = observe(84, 30, 7, 8);
+        assert_eq!(already_short.summary(), both_short.summary());
+        assert!(already_short.materially_differs(&both_short), "a second volume goes short before the displayed summary changes");
         assert!(across.materially_differs(&observe(100, 45, 7, 9)), "same values on a replaced volume");
         assert!(across.materially_differs(&observe(100, 45, 7, 7)), "different grouping");
     }

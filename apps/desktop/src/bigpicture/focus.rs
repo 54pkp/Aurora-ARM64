@@ -3825,7 +3825,7 @@ mod tests {
     fn m29d_focus_ring_actual_wakes_stop_when_entirely_clipped() {
         use std::time::Duration;
         let ctx = ring_fixture_context(Some(ActiveSkin::SteamGameMode));
-        super::super::paint::set_reduced_motion_ctx(&ctx, false);
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 450.0));
         let cover_clip = Rect::from_min_max(screen.min, egui::pos2(75.0, screen.max.y));
         let a = Id::unique("m29d-focus-a");
@@ -3833,30 +3833,100 @@ mod tests {
         let ra = Rect::from_min_size(egui::pos2(300.0, 80.0), egui::vec2(130.0, 45.0));
         let rb = ra.translate(egui::vec2(0.0, 100.0));
         let mut focus = Focus { current: Some(a), ..Default::default() };
-        let mut frame = |tick: u64, clip, next| {
-            let mut out = ctx.run_ui(egui::RawInput {
-                screen_rect: Some(screen), time: Some(1.0 + tick as f64 / 120.0),
-                predicted_dt: 1.0 / 120.0, ..Default::default()
-            }, |ui| {
-                focus.begin(ui, next, false);
-                focus.item(ui, a, ra, screen, Place::Page);
-                focus.item(ui, b, rb, screen, Place::Page);
-                focus.paint_ring(ui, &Theme::default(), 1.42, 4.0, clip);
+        let mut frame = |tick: u64, clip, next, pointer_moved| {
+            let mut previous_ring_wake = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(1.0 + tick as f64 / 120.0),
+                    predicted_dt: 1.0 / 120.0,
+                    // This point is outside both rows. egui still requests its own
+                    // viewport repaint for the raw event, independently of the ring.
+                    events: if pointer_moved {
+                        vec![egui::Event::PointerMoved(egui::pos2(10.0, 10.0))]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                },
+                |ui| {
+                    // egui exposes the preceding pass's real request call sites.
+                    // paint_ring is the only requester in this file in this fixture.
+                    previous_ring_wake = ui.ctx().repaint_causes().iter()
+                        .any(|cause| cause.file == file!());
+                    focus.begin(ui, next, false);
+                    // Keep widget registration steady: only the ring paint clip changes.
+                    focus.item(ui, a, ra, screen, Place::Page);
+                    focus.item(ui, b, rb, screen, Place::Page);
+                    focus.paint_ring(ui, &Theme::default(), 1.42, 4.0, clip);
+                },
+            );
+            textures.finish(&mut out);
+            assert_eq!(out.platform_output.num_completed_passes, 1,
+                "fixture must read the previous frame's causes, not a sizing pass");
+            let animated_ink = out.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Rect(rect)
+                    if rect.stroke.width > 2.0
+                    && rect.rect.expand(rect.stroke.width).intersects(clipped.clip_rect))
             });
-            crate::test_textures::finish_frame(&ctx, &mut out);
-            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+            (
+                out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                previous_ring_wake,
+                focus.current,
+                focus.steam_ring_anim.is_animating(),
+                animated_ink,
+            )
         };
-        // Consume egui's independent startup repaint before counting the ring's.
-        for tick in 0..4 { frame(tick, cover_clip, None); }
-        for tick in 4..124 {
-            let next = (tick == 4).then_some(Dir::Down);
-            assert!(frame(tick, cover_clip, next) > Duration::from_millis(40),
-                "off-clip focus must not keep waking at tick {tick}");
+
+        for tick in 0..4 {
+            frame(tick, cover_clip, None, false);
         }
-        assert_eq!(frame(124, screen, Some(Dir::Up)), Duration::ZERO,
+        let (delay, _, current, animating, ink) = frame(4, cover_clip, Some(Dir::Down), true);
+        assert_eq!(current, Some(b), "clipping must not prevent the logical focus move");
+        assert!(animating && !ink, "the clipped motion must be live but invisible");
+        assert_eq!(delay, Duration::ZERO, "the unrelated pointer event wakes the viewport");
+        for tick in 5..124 {
+            let (delay, previous_ring_wake, _, _, ink) = frame(tick, cover_clip, None, false);
+            assert!(!previous_ring_wake && !ink,
+                "off-clip focus must not request a repaint at tick {}", tick - 1);
+            if tick >= 6 {
+                assert!(delay > Duration::from_millis(40),
+                    "off-clip viewport must settle after egui's one outstanding pass (tick {tick})");
+            }
+        }
+
+        let (delay, previous_ring_wake, current, animating, ink) =
+            frame(124, screen, Some(Dir::Up), false);
+        assert!(!previous_ring_wake);
+        assert_eq!(current, Some(a));
+        assert!(animating && ink);
+        assert_eq!(delay, Duration::ZERO,
             "visible focus still requests an immediate animation sample");
-        for tick in 125..462 { frame(tick, screen, None); }
-        assert!(frame(462, screen, None) > Duration::from_millis(40));
+
+        let (delay, previous_ring_wake, _, animating, ink) = frame(125, cover_clip, None, false);
+        assert!(previous_ring_wake, "attribute the visible wake to the real ring painter");
+        assert!(animating && !ink);
+        assert_eq!(delay, Duration::ZERO, "egui carries the visible wake for one pass");
+        let (delay, previous_ring_wake, _, animating, ink) = frame(126, cover_clip, None, false);
+        assert!(!previous_ring_wake && animating && !ink,
+            "covering a running pulse must not enqueue another ring wake");
+        assert!(delay > Duration::from_millis(40));
+
+        for tick in 127..462 {
+            let (delay, previous_ring_wake, _, _, _) = frame(tick, screen, None, false);
+            if tick == 127 {
+                assert!(!previous_ring_wake);
+                assert_eq!(delay, Duration::ZERO, "uncovering resumes the live entrance");
+            }
+            if tick == 201 {
+                assert!(previous_ring_wake && delay > Duration::ZERO
+                    && delay <= Duration::from_millis(33),
+                    "visible pulse still requests delayed samples");
+            }
+        }
+        let (delay, previous_ring_wake, _, animating, _) = frame(462, screen, None, false);
+        assert!(!previous_ring_wake && !animating);
+        assert!(delay > Duration::from_millis(40));
     }
 
     #[test]
