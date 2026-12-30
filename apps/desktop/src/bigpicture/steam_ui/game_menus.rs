@@ -13143,8 +13143,10 @@ mod tests {
             self.app.state.apply(&client::Event::LaunchEpoch { owner,epoch });
             self.app.prefs.cloud=false;
             // Also drive the manual-scale layout with the same long title.
-            let previous_scale = self.bp.settings.ensure_accessibility_loaded().ui_view_scale;
-            self.bp.settings.ensure_accessibility_loaded().ui_view_scale = Some(ViewScalePreference::Manual(1.25));
+            let previous_accessibility = self.bp.settings.ensure_accessibility_loaded().clone();
+            let mut manual_accessibility = previous_accessibility.clone();
+            manual_accessibility.ui_view_scale = Some(ViewScalePreference::Manual(1.25));
+            self.bp.settings.set_accessibility_for_test(manual_accessibility);
             with_library(self.app, &mut Vec::new(), |lib,cx| {
                 lib.set_game_cloud(cx,id,false);
                 assert!(lib.game_manage_snapshot(id).cloud_off);
@@ -13176,7 +13178,8 @@ mod tests {
             assert!(self.app.state.properties_quota_status(id,off_visit).is_none());
             assert!(!self.last_labels.iter().any(|text| text==&off_label));
             assert!(request(rx).is_none());
-            self.bp.settings.ensure_accessibility_loaded().ui_view_scale = previous_scale;
+            self.bp.settings.set_accessibility_for_test(previous_accessibility.clone());
+            assert_eq!(self.bp.settings.ensure_accessibility_loaded(), &previous_accessibility);
             self.app.state.apps.as_mut().unwrap().get_mut(&id).unwrap().name = previous_title;
         }
 
