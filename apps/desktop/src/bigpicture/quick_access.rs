@@ -4931,7 +4931,8 @@ impl QuickAccess {
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Press::B if !self.help_active && self.section == Section::System && self.controls.dismiss_mixer() => {
-                    self.sections[Section::System.index()].focus.current = Some(host_controls::Panel::mixer_button_id());
+                    app_volume_target::restore_mixer_parent(&mut self.sections[Section::System.index()],
+                        host_controls::Panel::mixer_button_id());
                     self.pending = PendingInput { block_activate: true, ..Default::default() };
                     return;
                 }
