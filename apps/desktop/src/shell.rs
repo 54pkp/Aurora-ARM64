@@ -3063,12 +3063,57 @@ fn w36b_visible_toast_timer_chooses_one_deadline_and_clamps() {
     assert_eq!(toast_expiry_delay([101.].into_iter(), 1.0), Some(Duration::from_secs(60)));
 }
 
+/// Preserve existing newest-first order within the chosen slots. During a
+/// mixed burst with at least two slots, reserve one receipt per competing
+/// download/screenshot/friend source before filling spare slots by recency.
+pub(crate) fn select_visible_toasts(
+    toasts: &[crate::app::Toast], now: f64, count: usize, steam_motion: bool,
+) -> Vec<&crate::app::Toast> {
+    let current = || toasts.iter().enumerate().rev()
+        .filter(move |(_, toast)| if steam_motion {
+            steam_notice_elapsed_ms(toast, now).is_some()
+        } else {
+            toast.until.is_finite() && toast.until > now
+        });
+    let newest: Vec<_> = current().take(count.saturating_add(1)).collect();
+    if count < 2 || newest.len() <= count {
+        return newest.into_iter().take(count).map(|(_, toast)| toast).collect();
+    }
+
+    let mut selected = Vec::with_capacity(count);
+    let mut sources = [false; 3];
+    for (index, toast) in current() {
+        let source = if toast.is_download_complete() { 0 }
+            else if toast.is_screenshot() { 1 }
+            else if toast.is_friend_presence() { 2 }
+            else { continue; };
+        if !sources[source] {
+            sources[source] = true;
+            selected.push((index, toast));
+            if selected.len() == count || sources.iter().all(|seen| *seen) { break; }
+        }
+    }
+    // Reservation is for competition, not promotion of a single source
+    // ahead of an unrelated notice. Leave the old behavior in that case.
+    if selected.len() < 2 {
+        return newest.into_iter().take(count).map(|(_, toast)| toast).collect();
+    }
+    for (index, toast) in newest {
+        if selected.len() == count { break; }
+        if !selected.iter().any(|(picked, _)| *picked == index) {
+            selected.push((index, toast));
+        }
+    }
+    selected.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    selected.into_iter().map(|(_, toast)| toast).collect()
+}
+
 fn measured_toast_stack(
     ctx: &egui::Context, viewport: Rect, v: &ToastVisuals,
-    toasts: &[crate::app::Toast], count: usize, hide_chat_previews: bool,
+    toasts: &[&crate::app::Toast], hide_chat_previews: bool,
 ) -> Rect {
     let height = ctx.fonts_mut(|fonts| {
-        toasts.iter().rev().take(count).map(|toast| {
+        toasts.iter().map(|toast| {
             let (title, body) = toast.display_parts(hide_chat_previews);
             let title_h = fonts.layout(title, w::font_semibold(v.title_size), v.text, v.width).size().y;
             let body_h = if body.is_empty() { 0.0 } else {
@@ -3165,8 +3210,9 @@ fn render_toasts(
     // (and the frame layout's UI rounding) *inside* the clear rectangle.
     // Otherwise a fractional solver boundary can cut off the card's border.
     let area_rounding = 0.5 / ctx.pixels_per_point() + 2.0 * egui::emath::GUI_ROUNDING;
+    let selection = |count| select_visible_toasts(toasts, now, count, steam_skin);
     let preferred_stack = |v: &ToastVisuals, count|
-        measured_toast_stack(ctx, viewport, v, toasts, count, hide_chat_previews)
+        measured_toast_stack(ctx, viewport, v, &selection(count), hide_chat_previews)
             .expand(area_rounding);
     let anchor = v.anchor;
     let notice_pose = |toast: &crate::app::Toast| steam_notice_elapsed_ms(toast, now)
@@ -3195,7 +3241,7 @@ fn render_toasts(
         || controller_view_tabs.is_some() || clock.is_some() || !storage.is_empty()
         || form_first.is_some() || !switches.is_empty() || focused.is_some())).then(|| {
         let placed = hud_fit.map(|(_, slot)| slot).unwrap_or_else(|| preferred_stack(&v, 4));
-        toasts.iter().rev().take(4).filter_map(notice_pose)
+        selection(hud_fit.map_or(4, |(count, _)| count)).into_iter().filter_map(notice_pose)
             .fold(placed, |bounds, pose| bounds.union(placed.translate(vec2(pose.dx, 0.0))))
             .expand(v.card_gap)
     });
@@ -3207,7 +3253,7 @@ fn render_toasts(
     let mut count = if scoped_slot { 1 } else { 4 };
     // Solve the animated position once for all visible paint constraints.
     let scoped_motion = scoped_slot && steam_skin;
-    let scoped_pose = scoped_motion.then(|| toasts.last()).flatten().and_then(notice_pose);
+    let scoped_pose = scoped_motion.then(|| selection(1).into_iter().next()).flatten().and_then(notice_pose);
     let offset = vec2(if desktop_collision { 0.0 }
         else { scoped_pose.as_ref().map_or(0.0, |pose| pose.dx) }, 0.0);
     let mut moved = None;
@@ -3289,8 +3335,8 @@ fn render_toasts(
             }
         }
     } else if hud.is_some() {
-        // Keep the measured newest-first prefix of complete cards, with the
-        // same corner priority used for protected forms and controller rows.
+        // The measured selection and paint use the same slot budget, with
+        // the same corner priority as protected forms and controller rows.
         if let Some((n, slot)) = hud_fit {
             count = n;
             moved = Some(slot);
@@ -3299,7 +3345,7 @@ fn render_toasts(
         }
     }
     if count == 0 || (scoped_slot && moved.is_none()) {
-        if let Some(delay) = toast_expiry_delay(toasts.iter().rev().take(if count == 0 { 4 } else { count }).map(|toast| toast.until), now) {
+        if let Some(delay) = toast_expiry_delay(selection(if count == 0 { 4 } else { count }).into_iter().map(|toast| toast.until), now) {
             ctx.request_repaint_after(delay);
         }
         return;
@@ -3332,9 +3378,10 @@ fn render_toasts(
         }
         area.anchor(v.anchor, offset)
     };
+    let visible = selection(count);
     area.show(ctx, |ui| {
             if let Some(clear) = moved { ui.set_clip_rect(ui.clip_rect().intersect(clear)); }
-            for toast in toasts.iter().rev().take(count) {
+            for &toast in &visible {
                 if moved.is_some_and(|clear| ui.cursor().top() >= clear.bottom()) { break; }
                 let (title, body) = toast.display_parts(hide_chat_previews);
                 let paint_card = |ui: &mut egui::Ui| {
@@ -3386,7 +3433,7 @@ fn render_toasts(
                 ui.add_space(v.card_gap);
             }
         });
-    if let Some(delay) = toast_expiry_delay(toasts.iter().rev().take(count).map(|toast| toast.until), now) {
+    if let Some(delay) = toast_expiry_delay(visible.iter().map(|toast| toast.until), now) {
         crate::perf_trace::wake(crate::perf_trace::Wake::Toast);
         ctx.request_repaint_after(delay);
     }
@@ -3630,7 +3677,7 @@ fn w52_global_toast_corner_uses_actual_header_first_row_switch_and_hud() {
                     48.0_f32.max(viewport.bottom() - lower), scale, true, corner, inset);
                 visual.title_size *= steam_notice_text_factor(ui.ctx());
                 visual.body_size *= steam_notice_text_factor(ui.ctx());
-                measured = measured_toast_stack(ui.ctx(), viewport, &visual, &cards, 1, true);
+                measured = measured_toast_stack(ui.ctx(), viewport, &visual, &select_visible_toasts(&cards, now, 1, true), true);
                 pixels_per_point = ui.ctx().pixels_per_point();
                 render_toasts(&mut cards, ui.ctx(), &theme, 48.0, scale, true, true, true,
                     corner, now, cover.then_some(screen));
