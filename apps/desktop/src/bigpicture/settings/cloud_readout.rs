@@ -418,11 +418,8 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
         presentation.map(|(ctx, _, now)| attempts_for(ctx, &visit, pending).into_iter()
             .map(|(id, attempt)| {
                 let installed = local.and_then(|local| crate::offline_ui::cloud_review_install(state, local, id));
-                let progress = match installed {
-                    Some(dir) if dir.as_path() == attempt.source.install_dir() => attempt.progress(state, now),
-                    Some(_) => changed_copy_progress(attempt.sequence, attempt.progress(state, now)),
-                    None => CheckProgress::Review { request: attempt.sequence, label: t!("Not yet verified") },
-                };
+                let progress = project_copy_progress(&attempt.source, installed.as_deref(),
+                    attempt.sequence, attempt.progress(state, now));
                 (id, (progress, attempt.prior_turn))
             }).collect::<BTreeMap<_,_>>())
             .unwrap_or_default()
@@ -553,14 +550,15 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
         game_row(online, active.contains(&id), id, action, || game_action(&visit, id, action, None))
     };
     for (&id, &turn) in &receipts.conflicts {
-        let has_unique_install = local.is_none_or(|local|
-            crate::offline_ui::cloud_review_install(state, local, id).is_some());
+        let has_current_install = local.is_none_or(|local|
+            crate::offline_ui::cloud_review_install(state, local, id).is_some_and(|dir|
+                state.cloud.get(&id).is_some_and(|report| review_source_current(state, id, &dir, report))));
         rows.push(review_conflict_row(
             online,
             active.contains(&id),
             id,
             turn,
-            has_unique_install,
+            has_current_install,
             current_check(id),
             |turn| game_action(&visit, id, GameAction::Review(turn), None),
         ));
@@ -823,6 +821,22 @@ fn changed_copy_progress(request: u64, previous: CheckProgress) -> CheckProgress
     else { CheckProgress::NewCopy { request } }
 }
 
+fn project_copy_progress(source: &client::CloudReportSource, installed: Option<&std::path::Path>,
+    request: u64, progress: CheckProgress) -> CheckProgress {
+    match installed {
+        Some(dir) if source.install_dir() == dir && source.still_current() => progress,
+        Some(_) => changed_copy_progress(request, progress),
+        None => CheckProgress::Review { request, label: t!("Not yet verified") },
+    }
+}
+
+fn review_source_current(state: &State, id: AppId, dir: &std::path::Path, report: &model::CloudReport) -> bool {
+    match state.cloud_source_for_manual_review(id, dir, report) {
+        Some((source, _)) => source.still_current(),
+        None => !client::STANDALONE_ARM,
+    }
+}
+
 // This is a point-in-time restore measurement, not a transfer, quota, or
 // permission result. Missing or stale review proof does not imply low space.
 fn low_space_label(report: &model::CloudReport) -> Option<&'static str> {
@@ -853,10 +867,7 @@ fn current_low_space_for_copy(
     let label = current_low_space(state, id, turn)?;
     if let Some(local) = local {
         let dir = crate::offline_ui::cloud_review_install(state, local, id)?;
-        if client::STANDALONE_ARM
-            && !state.cloud.get(&id).is_some_and(|report|
-                state.cloud_source_for_manual_review(id, &dir, report).is_some())
-        {
+        if !state.cloud.get(&id).is_some_and(|report| review_source_current(state, id, &dir, report)) {
             return None;
         }
     }
@@ -1100,10 +1111,7 @@ fn game_action(visit: &Visit, id: AppId, action: GameAction, check: Option<Check
                 if super::super::cloud_conflict::verified_origin(&f.app.state, &r) != Some(None) {
                     unavailable(f); return;
                 }
-                let bound_source = f.app.state.cloud_source_for_manual_review(id, &dir, &r);
-                if (client::STANDALONE_ARM && bound_source.is_none())
-                    || bound_source.is_some_and(|(source, _)| !source.still_current())
-                {
+                if !review_source_current(&f.app.state, id, &dir, &r) {
                     unavailable(f); return;
                 }
                 // Settings has no Properties copy selection. The native modal
@@ -1753,6 +1761,52 @@ mod tests {
         assert_eq!(prior_check(true, true), PriorCheck::Rejected);
         assert_eq!(waiting_check_label(12.0, 10.0), t!("Waiting for confirmation"));
         assert_eq!(waiting_check_label(40.0, 10.0), t!("Not confirmed"));
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn w53_same_path_replacement_retires_check_space_and_review_button() {
+        let id = 41;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("game");
+        std::fs::create_dir(&dir).unwrap();
+        let source = client::CloudReportSource::capture(7, 8, id, &dir).unwrap();
+        let mut state = online_state(7, 8);
+        state.apps = Some([(id, model::OwnedApp { app_id: id, name: "Game".into(),
+            cloud: Some(Default::default()), ..Default::default() })].into());
+        let mut report = model::CloudReport { app_id: id, review: Some(Arc::new(())),
+            conflicts: vec![model::CloudConflict { name: "slot".into(), ..Default::default() }],
+            ..Default::default() };
+        report.bind_restore_space(model::RestoreSpace::Measured { required: 768, available: 510 });
+        state.apply(&Event::CloudSyncing { app_id: id });
+        state.apply(&Event::CloudQuotaReadStarted { owner: 7, epoch: 8, app_id: id, read: 1 });
+        state.apply(&Event::CloudReviewOrigin { owner: 7, epoch: 8, app_id: id,
+            report: report.review.clone().unwrap(), origin: None });
+        state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        state.apply(&Event::CloudSourceRead { source: source.clone(), read: 1, request: Some(2), report: report.clone() });
+        let turn = state.cloud_readout_stamp(id).unwrap().turn;
+        let mut local = local::LocalState::default();
+        local.games.push(model::InstalledGame { app_id: id, name: "Game".into(), install_dir: dir.clone(),
+            library: tmp.path().to_owned(), size_on_disk: 0, last_updated: None, last_update_bytes: None,
+            last_played: None, playtime_minutes: None, state: model::InstallState::Installed });
+        let checked = CheckProgress::Checked { request: 2 };
+        assert_eq!(project_copy_progress(&source, Some(&dir), 2, checked), checked);
+        assert!(review_source_current(&state, id, &dir, &report));
+        assert!(current_low_space_for_copy(&state, Some(&local), id, turn, None).is_some());
+
+        // Preserve the old object separately; this is a different directory at the same spelling.
+        let replacement = tmp.path().join("new-game");
+        #[cfg(windows)]
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::rename(&dir, tmp.path().join("retained-game")).unwrap();
+        std::fs::rename(replacement, &dir).unwrap();
+        assert_eq!(project_copy_progress(&source, Some(&dir), 2, checked), CheckProgress::NewCopy { request: 2 });
+        assert!(current_low_space_for_copy(&state, Some(&local), id, turn, None).is_none());
+        let current = review_source_current(&state, id, &dir, &report);
+        assert!(!current);
+        assert!(matches!(review_conflict_row(true, false, id, Some(turn), current, None,
+            |_| panic!("no action for retired copy")), Row::Info { value, .. } if value == t!("Cloud action unavailable")));
     }
 
     #[test]
