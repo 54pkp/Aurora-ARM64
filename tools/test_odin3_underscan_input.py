@@ -219,6 +219,63 @@ def release_contract(owner,cursor,down,seat):
             "contacts.pointer_surface==surface","contacts.poisoned=true","forget_pointer()")
 
 
+def gesture_contract(owner,cursor,default,seat):
+    ordered(owner,"current.kind==stamp->kind","current.epoch==stamp->epoch")
+    scope=only_body(owner,"static bool gesture_scope(","bool odin_viewport_gesture_mapped(")
+    ordered(scope,"odin_viewport_input_current","odin_menu_default_op","odin_menu_shields",
+            "seat->seatop_data!=g->seatop","config->current_mode!=g->mode",
+            "p->focused_surface!=g->surface","p->focused_client!=g->client",
+            "seat_is_input_allowed","node_at_coords","surface==g->surface")
+    mapped=only_body(owner,"bool odin_viewport_gesture_mapped(","bool odin_viewport_gesture_begin_local(")
+    ordered(mapped,"g && g->mapped","odin_viewport_input_stamp(seat,&current)!=ODIN_VIEWPORT_NATIVE")
+    retire=only_body(owner,"static void gesture_retire(","static void gesture_clear(")
+    ordered(retire,"gesture_detach_focus","g->local","g->seatop==g->seat->seatop_data",
+            "odin_viewport_cancel_local_gesture","g->local=false;g->retired=true")
+    leave=only_body(owner,"static void gesture_leave_seat(","static bool gesture_scope(")
+    ordered(leave,"g->seat!=seat","gesture_retire(g)","g->seat=NULL")
+    finish=only_body(owner,"void odin_viewport_gesture_finish_local(","bool odin_viewport_filter_gesture(")
+    ordered(finish,"g->seat!=seat","g->local=false;gesture_retire(g);g->closed=true")
+    gate=only_body(owner,"bool odin_viewport_filter_gesture(","static bool contact_stamp(")
+    ordered(gate,"odin_viewport_input_stamp","gesture_find(device,kind)",
+            "g && !g->closed && g->mapped","gesture_retire(g);return true",
+            "route!=ODIN_VIEWPORT_MAPPED","gesture_scope(g)",
+            "p->events.focus_change","keyboard_state.events.focus_change",
+            "if (!g->mapped && route==ODIN_VIEWPORT_NATIVE)",
+            "g->prior_mapped","if (g->closed) return true",
+            "(int32_t)(time-g->last)<0","seat!=g->seat","!g->local",
+            "fingers!=g->fingers","!gesture_scope(g)","g->closed=true")
+    if "wlr_pointer_gestures_v1_send_" in gate:
+        raise ValueError("mapped client multicast has no begin-recipient proof")
+    if "!gestures_neutral()" not in owner:
+        raise ValueError("physical native/mapped gesture neutrality missing")
+    for kind,steps in (("hold",("begin","end")),("pinch",("begin","update","end")),
+                       ("swipe",("begin","update","end"))):
+        for step in steps:
+            start=f"static void handle_pointer_{kind}_{step}("
+            b=cursor[cursor.index(start):].split("\n}",1)[0]
+            ordered(b,"odin_menu_input","odin_viewport_filter_gesture(cursor->seat",
+                    f"ODIN_VIEWPORT_{kind.upper()}","return;",
+                    "cursor_handle_activity_from_device",f"seatop_{kind}_{step}")
+            start=f"static void handle_{kind}_{step}("
+            b=default[default.index(start):].split("\n}",1)[0]
+            if step=="begin":
+                ordered(b,"odin_viewport_gesture_mapped","gesture_binding_check",
+                        "if (mapped && !odin_viewport_gesture_begin_local","gesture_tracker_begin",
+                        "} else if (!mapped) {",f"wlr_pointer_gestures_v1_send_{kind}_begin")
+            elif step=="update":
+                ordered(b,"odin_viewport_gesture_mapped","gesture_tracker_update",
+                        "} else if (!mapped) {",f"wlr_pointer_gestures_v1_send_{kind}_update")
+            else:
+                ordered(b,"odin_viewport_gesture_mapped","if (mapped) {",
+                        "odin_viewport_gesture_finish_local","return;",
+                        f"wlr_pointer_gestures_v1_send_{kind}_end",
+                        "gesture_tracker_cancel","if (mapped) odin_viewport_gesture_finish_local",
+                        "gesture_tracker_end_and_match",
+                        "if (mapped) odin_viewport_gesture_finish_local","gesture_binding_execute")
+    ordered(seat[seat.index("void seatop_end("):],"odin_viewport_gesture_retire(seat);",
+            "seat->seatop_impl->end","free(seat->seatop_data)")
+
+
 class ActualInputPatch(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -287,6 +344,35 @@ class ActualInputPatch(unittest.TestCase):
         release,touched=patch_units(signed_input,raw[INPUT_PREFIX_BYTES:])
         self.assertEqual(touched,INPUT_TOUCHED)
         self.assertEqual(release,self.final)
+
+    def test_exact_gesture_layer_and_source_negative_controls(self):
+        raw=PATCH.read_bytes()
+        signed=raw[:106562]
+        self.assertEqual(hashlib.sha256(signed).hexdigest(),
+                         "1171c0b3bcaa343e0c380517f4f22a4eea0b15c4960a9502a50e466789717174")
+        prior,paths=patch_units(self.base,signed)
+        self.assertEqual(paths,TOUCHED)
+        result,touched=patch_units(prior,raw[106562:])
+        self.assertEqual(touched,{OWNER,HEADER,CURSOR,DEFAULT,DRAG})
+        self.assertEqual(result,self.final)
+        gesture_contract(self.code[OWNER],self.code[CURSOR],self.code[DEFAULT],self.code[DRAG])
+        for path,needle in (
+                (OWNER,"current.kind==stamp->kind"),
+                (OWNER,"p->focused_client!=g->client"),
+                (OWNER,"odin_viewport_input_stamp(seat,&current)!=ODIN_VIEWPORT_NATIVE"),
+                (OWNER,"seat!=g->seat"),
+                (OWNER,"g->seat=NULL"),
+                (OWNER,"g->local=false;gesture_retire(g);g->closed=true"),
+                (OWNER,"!gestures_neutral()"),
+                (CURSOR,"odin_viewport_filter_gesture(cursor->seat"),
+                (DEFAULT,"if (mapped && !odin_viewport_gesture_begin_local"),
+                (DEFAULT,"if (mapped) odin_viewport_gesture_finish_local"),
+                (DRAG,"odin_viewport_gesture_retire(seat);")):
+            bad=dict(self.code)
+            bad[path]=bad[path].replace(needle,"INVALID",1)
+            self.assertNotEqual(bad[path],self.code[path])
+            with self.assertRaises(ValueError):
+                gesture_contract(bad[OWNER],bad[CURSOR],bad[DEFAULT],bad[DRAG])
 
     def test_actual_seatop_and_drag_no_raw_fallback(self):
         seat_contract(self.code[DEFAULT],self.code[DOWN],self.code[DRAG])
@@ -461,6 +547,75 @@ class IndependentReleaseOracle(unittest.TestCase):
         o=ReleaseOracle();self.assertFalse(o.down_button(a,0,1))
         self.assertFalse(o.retire_buttons({272:1}))
         self.assertEqual(o.sent,[])
+
+
+class GestureOracle:
+    def __init__(self):
+        self.entries={}
+        self.emitted=[]
+    def begin(self,key,scope,t,local):
+        old=self.entries.get(key)
+        if old and (not old["closed"] or t<=old["last"]):
+            old["live"]=False
+            return False
+        self.entries[key]={"scope":scope,"began":t,"last":t,"live":local,"closed":False}
+        return local
+    def revoke(self,scope):
+        for e in self.entries.values():
+            if e["scope"]==scope:e["live"]=False
+    def tail(self,key,scope,t,terminal=False,cancel=False):
+        e=self.entries.get(key)
+        if not e or e["closed"] or t<e["last"]:return False
+        if t<=e["began"]:
+            e["live"]=False
+            return False
+        e["last"]=t
+        if scope!=e["scope"]:e["live"]=False
+        allowed=e["live"]
+        if terminal:
+            e["closed"]=True
+            e["live"]=False
+            if allowed and not cancel:self.emitted.append((key,scope))
+        return allowed
+
+
+class IndependentGestureOracle(unittest.TestCase):
+    def test_three_gestures_terminal_cancel_and_unbound_client(self):
+        for kind in ("hold","pinch","swipe"):
+            o=GestureOracle();key=("pad1",kind);scope=("seat1","focus-a",1)
+            self.assertTrue(o.begin(key,scope,10,True))
+            if kind!="hold":self.assertTrue(o.tail(key,scope,11))
+            self.assertTrue(o.tail(key,scope,12,True))
+            self.assertFalse(o.tail(key,scope,13,True))
+            self.assertTrue(o.begin(key,scope,20,True))
+            self.assertFalse(o.tail(key,scope,19,True))
+            self.assertTrue(o.tail(key,scope,21,True,True))
+            self.assertFalse(o.begin(key,scope,30,False))
+            self.assertFalse(o.tail(key,scope,31,True))
+            self.assertEqual(o.emitted,[(key,scope)])
+    def test_revoke_focus_aba_seat_move_old_tail_and_duplicates(self):
+        for kind in ("hold","pinch","swipe"):
+            o=GestureOracle();key=("same-device",kind)
+            a=("seat1","focus-a",1);b=("seat2","focus-b",2)
+            self.assertTrue(o.begin(key,a,10,True))
+            o.revoke(a)
+            self.assertFalse(o.tail(key,a,11))
+            self.assertFalse(o.begin(key,b,12,True))
+            self.assertFalse(o.tail(key,b,13,True))
+            self.assertTrue(o.begin(key,b,20,True))
+            self.assertFalse(o.tail(key,a,19,True))
+            self.assertTrue(o.tail(key,b,21,True))
+            self.assertFalse(o.tail(key,b,22,True))
+            self.assertEqual(o.emitted,[(key,b)])
+    def test_equal_time_tail_never_executes_and_fresh_neutral_required(self):
+        o=GestureOracle();key=("pad","swipe");a=("seat","focus",1)
+        self.assertTrue(o.begin(key,a,100,True))
+        self.assertFalse(o.tail(key,a,100,True))
+        self.assertFalse(o.begin(key,a,101,True))
+        self.assertFalse(o.tail(key,a,102,True))
+        self.assertTrue(o.begin(key,a,103,True))
+        self.assertTrue(o.tail(key,a,104,True))
+        self.assertEqual(o.emitted,[(key,a)])
 
 
 if __name__=="__main__": unittest.main()
