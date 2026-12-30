@@ -603,11 +603,11 @@ impl Bridge {
         Some(crate::odin_layer::Navigation::new(game, proof.0.clone()))
     }
 
-    pub(super) fn next_scoped_press(
+    pub(super) fn next_scoped_press_with_direction(
         &mut self,
         swap: bool,
     ) -> std::result::Result<Option<(Press, Option<CaptureEpoch>, Option<super::super::ReplayQueueStamp>,
-        Option<crate::overlay::shot_route::PadStamp>)>, ()> {
+        Option<crate::overlay::shot_route::PadStamp>, bool)>, ()> {
         loop {
             match self.events.try_recv() {
                 Ok(Event::Ended) => return Err(()),
@@ -619,15 +619,17 @@ impl Bridge {
                 }
                 Ok(Event::Press(code, capture)) if self.reset.accepts() => {
                     self.reset.opening_press(code, capture.as_ref());
-                    return Ok(decode(code, swap).map(|press| (press, capture, None, None)));
+                    let fresh = (code == Key::FreshLeft as u8 || code == Key::FreshRight as u8)
+                        && capture.as_ref().is_some_and(|epoch| self.accepts_capture(epoch));
+                    return Ok(decode(code, swap).map(|press| (press, capture, None, None, fresh)));
                 }
                 Ok(Event::Replay(queued, capture)) if self.reset.accepts() => {
                     self.reset.opening_press(Key::SaveClip as u8, capture.as_ref());
-                    return Ok(Some((Press::SaveClip, capture, queued, None)));
+                    return Ok(Some((Press::SaveClip, capture, queued, None, false)));
                 }
                 Ok(Event::Screenshot(queued, capture)) if self.reset.accepts() => {
                     self.reset.opening_press(Key::Screenshot as u8, capture.as_ref());
-                    return Ok(Some((Press::Screenshot, capture, None, queued)));
+                    return Ok(Some((Press::Screenshot, capture, None, queued, false)));
                 }
                 Ok(Event::Press(..) | Event::Replay(..) | Event::Screenshot(..)) => continue,
                 Err(mpsc::TryRecvError::Empty) => return Ok(None),
@@ -635,6 +637,16 @@ impl Bridge {
             }
             self.flush_reset();
         }
+    }
+
+    #[cfg(test)]
+    fn next_scoped_press(
+        &mut self,
+        swap: bool,
+    ) -> std::result::Result<Option<(Press, Option<CaptureEpoch>, Option<super::super::ReplayQueueStamp>,
+        Option<crate::overlay::shot_route::PadStamp>)>, ()> {
+        self.next_scoped_press_with_direction(swap)
+            .map(|result| result.map(|(press, capture, replay, shot, _)| (press, capture, replay, shot)))
     }
 
     #[cfg(test)]
@@ -711,8 +723,8 @@ pub(super) fn decode(code: u8, swap: bool) -> Option<Press> {
         k if k == Key::West as u8 => Press::X,
         k if k == Key::Up as u8 => Press::Move(Dir::Up),
         k if k == Key::Down as u8 => Press::Move(Dir::Down),
-        k if k == Key::Left as u8 => Press::Move(Dir::Left),
-        k if k == Key::Right as u8 => Press::Move(Dir::Right),
+        k if k == Key::Left as u8 || k == Key::FreshLeft as u8 => Press::Move(Dir::Left),
+        k if k == Key::Right as u8 || k == Key::FreshRight as u8 => Press::Move(Dir::Right),
         k if k == Key::L1 as u8 => Press::Lb,
         k if k == Key::R1 as u8 => Press::Rb,
         k if k == Key::L2 as u8 => Press::Lt,
@@ -946,6 +958,8 @@ mod tests {
                 (Key::Down as u8, Press::Move(Dir::Down)),
                 (Key::Left as u8, Press::Move(Dir::Left)),
                 (Key::Right as u8, Press::Move(Dir::Right)),
+                (Key::FreshLeft as u8, Press::Move(Dir::Left)),
+                (Key::FreshRight as u8, Press::Move(Dir::Right)),
                 (Key::L1 as u8, Press::Lb),
                 (Key::L2 as u8, Press::Lt),
                 (Key::L3 as u8, Press::L3),
@@ -986,6 +1000,28 @@ mod tests {
                     assert_eq!(decode(byte, swap), None, "unknown byte {byte} must return None");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn m29zt_guard_direction_proof_requires_live_capture_without_changing_nav() {
+        let (socket, _guard) = UnixStream::pair().unwrap();
+        let (tx, events) = mpsc::channel();
+        let mut bridge = Bridge { socket, events, reset: Reset::default(), lost: Arc::default(), pause_sync: None };
+        let live = CaptureEpoch::new();
+        let retired = CaptureEpoch::new();
+        retired.revoke();
+        tx.send(Event::Ready).unwrap();
+        for (key, epoch, want) in [
+            (Key::Right, Some(live.clone()), false),
+            (Key::FreshRight, Some(retired), false),
+            (Key::FreshRight, None, false),
+            (Key::FreshRight, Some(live), true),
+        ] {
+            tx.send(Event::Press(key as u8, epoch)).unwrap();
+            let (press, _, _, _, fresh) = bridge.next_scoped_press_with_direction(false).unwrap().unwrap();
+            assert_eq!(press, Press::Move(Dir::Right));
+            assert_eq!(fresh, want);
         }
     }
 
