@@ -127,6 +127,8 @@ impl Store {
         if self.discovery.as_ref().is_some_and(Result::is_ok) {
             // No old action lease can consume a card while account preference
             // evidence is being refreshed. Raw server order is retained.
+            // A previous projection's timeout must not poison fresh evidence.
+            self.discovery_asked = None;
             self.discovery_visible = Some(Vec::new());
             self.discovery_bp_instance = self.discovery_bp_instance.wrapping_add(1);
             self.revoke_bp_discovery_card();
@@ -891,9 +893,20 @@ fn native_discovery_retires_prior_country_and_connection_reads() {
     with_ctx(&state, &tx, |ctx| store.bp_discovery_ask(ctx, false));
     let retry = take_read(rx.try_recv().unwrap(), "jp");
     assert!(!with_ctx(&state, &tx, |ctx| store.finish_queue_read(ctx, 7, 11, &failed, &Ok(vec![99]))));
-    assert!(with_ctx(&state, &tx, |ctx| store.finish_queue_read(ctx, 7, 11, &retry, &Ok(vec![94, 95]))));
+    assert!(with_ctx(&state, &tx, |ctx| store.finish_queue_read(ctx, 7, 11, &retry, &Ok(vec![94, 94, 95, 95]))));
     assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), Some(Ok(vec![94, 95])));
-    assert_ne!(store.bp_discovery_card(0).unwrap().focus_id("details"), before_back.focus_id("details"));
+    let projected = store.bp_discovery_card(0).unwrap();
+    assert_ne!(projected.focus_id("details"), before_back.focus_id("details"));
+
+    // A previous projection clock may have elapsed while preference evidence
+    // was absent. Invalidation from new evidence must reproject the cached
+    // unique rows, without another load/rebuild/skip or accepting a stale card.
+    store.discovery_asked = Some(std::time::Instant::now() - QUEUE_WAIT);
+    store.invalidate_discovery_projection();
+    assert!(store.bp_discovery_card(0).is_none());
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), Some(Ok(vec![94, 95])));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, projected)), None);
+    assert!(rx.try_recv().is_err());
 
     let take_step = |command| match command {
         client::Command::SkipDiscoveryQueueItem { app_id: 95, owner: 7, request } => request.upgrade().unwrap(),
@@ -911,6 +924,21 @@ fn native_discovery_retires_prior_country_and_connection_reads() {
     assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, last)), Some(2));
     assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, last)), None);
     assert!(rx.try_recv().is_err());
+
+    // Local completion from an exact step is not an empty queue read.
+    assert!(store.bp_discovery_enter_visit(62));
+    with_ctx(&state, &tx, |ctx| store.bp_discovery_ask(ctx, true));
+    let restart = match rx.try_recv().unwrap() {
+        client::Command::LoadDiscoveryQueueScoped {
+            country, rebuild: true, owner: 7, launch_epoch: 11, request,
+        } if country == "jp" => request,
+        _ => panic!("expected exact explicit rebuild"),
+    };
+    assert!(with_ctx(&state, &tx, |ctx| store.finish_queue_read(ctx, 7, 11, &restart, &Ok(vec![]))));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), Some(Ok(vec![])));
+    assert!(store.bp_discovery_card(0).is_none());
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, last)), None);
+    assert!(rx.try_recv().is_err()); // Empty is published, not retried or advanced.
 }
 
 #[test]
