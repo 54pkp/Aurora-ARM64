@@ -516,33 +516,49 @@ fn safe_install_rel(install_dir: &Path, rel: &str) -> Option<PathBuf> {
     pushed.then_some(out)
 }
 
-/// Pick the best launch option from `candidates` for the installed `branch`:
-/// 1. Only options matching `branch` (unkeyed or matching `beta_key`).
-/// 2. Prefer options explicitly keyed to a non-`public` installed branch over
-///    unkeyed default options.
-/// 3. Within the same tier, prefer an option whose executable exists on disk,
-///    falling back to the first matching option if none exist on disk.
+/// Fold the winning branch/presence tier without introducing a second OS,
+/// privilege, or compatibility policy. The caller already owns the platform
+/// candidate set. A strictly better tier discards the whole old accumulator;
+/// equal candidates retain their original metadata and declaration order.
+/// A single-default caller uses an Option (no allocation). A chooser can
+/// retain all installed ties without trusting labels, array indices or paths.
+fn preferred_launch_tier<'a, T: Default>(
+    candidates: impl IntoIterator<Item = &'a model::LaunchOption>,
+    branch: &str,
+    mut installed: impl FnMut(&model::LaunchOption) -> bool,
+    mut record: impl FnMut(&mut T, &'a model::LaunchOption, bool),
+) -> T {
+    let mut best = None;
+    let mut winners = T::default();
+    for option in candidates {
+        if option.executable.is_empty() || !option.matches_branch(branch) {
+            continue;
+        }
+        let present = installed(option);
+        let rank = (option.is_beta_specific(branch), present);
+        if best.is_some_and(|old| rank < old) {
+            continue;
+        }
+        if best != Some(rank) {
+            winners = T::default();
+            best = Some(rank);
+        }
+        record(&mut winners, option, present);
+    }
+    winners
+}
+
 fn select_launch_option<'a>(
     candidates: impl IntoIterator<Item = &'a model::LaunchOption>,
     install_dir: &Path,
     branch: &str,
 ) -> Option<&'a model::LaunchOption> {
-    let mut best: Option<(&'a model::LaunchOption, bool, bool)> = None;
-    for opt in candidates {
-        if opt.executable.is_empty() || !opt.matches_branch(branch) {
-            continue;
-        }
-        let beta_match = opt.is_beta_specific(branch);
-        let on_disk = safe_install_rel(install_dir, &opt.executable).is_some_and(|p| p.is_file());
-        let better = match best {
-            None => true,
-            Some((_, best_beta, best_disk)) => (beta_match, on_disk) > (best_beta, best_disk),
-        };
-        if better {
-            best = Some((opt, beta_match, on_disk));
-        }
-    }
-    best.map(|(opt, _, _)| opt)
+    preferred_launch_tier(
+        candidates,
+        branch,
+        |o| safe_install_rel(install_dir, &o.executable).is_some_and(|p| p.is_file()),
+        |first: &mut Option<_>, option, _| { first.get_or_insert(option); },
+    )
 }
 
 fn launch_option<'a>(app: &'a OwnedApp, install_dir: &Path) -> Option<&'a model::LaunchOption> {
@@ -10245,6 +10261,51 @@ mod tests {
         let win = OwnedApp { launch: vec![opt("Game.exe", "windows")], ..app.clone() };
         assert_eq!(native_build(&win, &dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_choice_tier_keeps_distinct_installed_ties_not_display_labels() {
+        let opt = |arg: &str, branch: &str, exe: &str| model::LaunchOption {
+            executable: exe.into(), arguments: arg.into(), description: "Play".into(),
+            beta_key: branch.into(), ..Default::default()
+        };
+        let options = [
+            opt("ignored", "other", "exists"),
+            opt("a", "", "exists"), opt("not a choice", "", "absent"),
+            opt("b", "", "exists"), opt("invalid", "", ""),
+            opt("beta", "preview", "exists"), opt("beta2", "preview", "exists"),
+        ];
+        for (branch, expected) in [("public", vec!["a", "b"]), ("PREVIEW", vec!["beta", "beta2"])] {
+            let ranked = |input: Vec<&model::LaunchOption>| -> Vec<String> {
+                preferred_launch_tier(
+                    input, branch, |o| o.executable == "exists",
+                    |out: &mut Vec<String>, opt, present| {
+                        if present { out.push(opt.arguments.clone()); }
+                    },
+                )
+            };
+            assert_eq!(ranked(options.iter().collect()), expected);
+            assert_eq!(ranked(options.iter().rev().collect()), expected.into_iter().rev().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn launch_choice_tier_does_not_promote_a_lower_branch_when_the_winner_is_missing() {
+        let opt = |branch: &str, exe: &str| model::LaunchOption {
+            executable: exe.into(), beta_key: branch.into(), ..Default::default()
+        };
+        let options = [opt("", "good"), opt("preview", "missing"), opt("other", "other")];
+        let present = |o: &model::LaunchOption| o.executable == "good";
+        let defaults: Option<&model::LaunchOption> = preferred_launch_tier(
+            &options, "preview", present,
+            |out: &mut Option<_>, opt, _| { out.get_or_insert(opt); },
+        );
+        assert_eq!(defaults.unwrap().executable, "missing"); // preserve the old default and its error
+        let choices: Vec<&model::LaunchOption> = preferred_launch_tier(
+            &options, "preview", present,
+            |out: &mut Vec<_>, opt, installed| { if installed { out.push(opt); } },
+        );
+        assert!(choices.is_empty());
     }
 
     #[test]
