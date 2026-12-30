@@ -350,7 +350,7 @@ impl StagedChunk {
     }
     fn reject_stale(
         &mut self, at: PcmTime, staged: &mut StagedFrame, source: &PresentedQueue, pcm: &mut [i16],
-    ) {
+    ) -> bool {
         use crate::engine::PresentedReference;
         if self.mix_expired(at) {
             // Only unsubmitted bytes are ours to discard. Queue fresh zeros
@@ -359,7 +359,9 @@ impl StagedChunk {
             source.discard();
             pcm.fill(0);
             *self = Self { cut_stale: true, ..Self::silent() };
+            return true;
         }
+        false
     }
 }
 impl StagedFrame {
@@ -427,6 +429,12 @@ impl StagedFrame {
                     pcm.fill(0);
                     return silent();
                 };
+                // A short suffix may have been fresh at entry but reached
+                // its limit while copying. Do not dequeue a fresh codec
+                // frame for a quantum we already know cannot be submitted.
+                if result.reject_stale(mixed_at, self, source, pcm) {
+                    return result;
+                }
                 self.samples.fill(0.0);
                 self.ticket = source.begin_window(); // before Pull, never retrospectively
                 let Some(_permit) = signal.admit_playback_callback(epoch) else {
@@ -1417,6 +1425,45 @@ mod tests {
             ).media_ok);
             assert_eq!(calls.load(Ordering::Relaxed), 2);
             assert!(pcm.iter().all(|&v| v == -8192));
+        }
+    }
+
+    #[test]
+    fn w52_m25g_expired_prefix_does_not_dequeue_the_next_fresh_mix() {
+        use super::super::{Pull, Signal};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        for left in [1, 17, FRAME - 1] {
+            let signal = Signal::default();
+            assert!(signal.verify());
+            let q = PresentedQueue::new();
+            assert!(q.attach_once() && q.arm_scope(scope(14)));
+            let called = Arc::new(AtomicUsize::new(0));
+            let calls = called.clone();
+            let mut pull: Pull = Box::new(move |out| {
+                let n = calls.fetch_add(1, Ordering::Relaxed);
+                out.fill([0.25, -0.5][n]);
+            });
+            let base = PcmTime::now();
+            let mut staged = StagedFrame::new();
+            let mut pcm = [0i16; FRAME * 2];
+            assert!(staged.fill_checked(&mut pull, &signal, &q, 0, true,
+                &mut pcm[..(FRAME - left) * 2], || base).media_ok);
+            let mut read = 0;
+            let gap = staged.fill_checked(&mut pull, &signal, &q, 0, true,
+                &mut pcm[..(left + 1) * 2], || {
+                    read += 1;
+                    at(base, if read == 1 { 119 } else { 120 })
+                });
+            assert!(gap.cut_stale && !gap.media_ok && gap.ticket.is_none());
+            assert!(pcm[..(left + 1) * 2].iter().all(|&x| x == 0));
+            assert_eq!(called.load(Ordering::Relaxed), 1);
+            assert!(signal.playback_current(0) && q.begin_window().is_none());
+            assert!(q.arm_scope(scope(14)));
+            let next = staged.fill_checked(&mut pull, &signal, &q, 0, true, &mut pcm,
+                || at(base, 121));
+            assert!(next.media_ok && next.contiguous && next.ticket.is_some());
+            assert_eq!(called.load(Ordering::Relaxed), 2);
+            assert!(pcm.iter().all(|&x| x == -16384));
         }
     }
 

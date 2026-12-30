@@ -62,6 +62,38 @@ struct Endpoint {
     // Optional endpoint layout as actually advertised; never infer it from
     // the requested mono/stereo pw-cat format or the device display name.
     layout: ChannelLayout,
+    sink_rate: SinkRate,
+}
+
+// The endpoint's negotiated raw rate, not EnumFormat, an advertised
+// node.audio.rate, the graph tick rate or our fixed 48 kHz app format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SinkRate {
+    #[default]
+    Unreported,
+    Hz(u32),
+    Unusable,
+}
+
+impl SinkRate {
+    fn read(info: &Value) -> Self {
+        let mut seen = None;
+        for row in info["params"]["Format"].as_array().into_iter().flatten() {
+            if row["mediaType"].as_str() != Some("audio") || row["mediaSubtype"].as_str() != Some("raw") {
+                continue;
+            }
+            let rate = match row.get("rate") {
+                None => Self::Unreported,
+                Some(v) => match number(v).and_then(|n| u32::try_from(n).ok()).filter(|n| *n != 0) {
+                    Some(hz) => Self::Hz(hz),
+                    None => return Self::Unusable,
+                },
+            };
+            if seen.is_some_and(|old| old != rate) { return Self::Unusable; }
+            seen = Some(rate);
+        }
+        seen.unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -263,6 +295,9 @@ impl Graph {
                         node,
                         direction,
                         layout: ChannelLayout::read(&entry["info"]),
+                        sink_rate: if direction == Direction::Output {
+                            SinkRate::read(&entry["info"])
+                        } else { SinkRate::Unreported },
                     });
                 }
                 Some("PipeWire:Interface:Metadata")
@@ -547,6 +582,7 @@ impl Drop for MediaAdmission<'_> {
 struct RouteWiring {
     wires: Vec<Wire>,
     layout: Option<ChannelLayout>,
+    sink_rate: SinkRate,
 }
 
 #[derive(Default)]
@@ -651,29 +687,39 @@ impl Signal {
             Direction::Output => (stream, endpoint),
         };
         let wires = graph.links.iter().filter(|l| l.from == from && l.to == to).map(|l| l.wire);
-        let layout = graph.endpoints.iter().find(|p| p.direction == direction && p.node == endpoint)
-            .map(|p| &p.layout);
+        let endpoint = graph.endpoints.iter().find(|p| p.direction == direction && p.node == endpoint);
+        let layout = endpoint.map(|p| &p.layout);
+        let rate = endpoint.map(|p| p.sink_rate).unwrap_or_default();
         let mut expected = self.route_wiring.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prior) = expected.as_ref() {
-            if layout != prior.layout.as_ref() || !prior.wires.iter().copied().eq(wires) {
+        if let Some(prior) = expected.as_mut() {
+            // First positive evidence pins the rate. Once pinned, loss or
+            // change cannot bridge old PCM into a newly negotiated sink.
+            let rate_ok = rate == prior.sink_rate
+                || (prior.sink_rate == SinkRate::Unreported && matches!(rate, SinkRate::Hz(_)));
+            if !rate_ok || layout != prior.layout.as_ref() || !prior.wires.iter().copied().eq(wires) {
                 drop(expected);
-                let reason = format!("PipeWire {} port wiring or channel map changed; reopen explicitly", direction.label());
+                let reason = if !rate_ok {
+                    "PipeWire playback negotiated sink rate changed or became ambiguous; reopen explicitly".to_owned()
+                } else {
+                    format!("PipeWire {} port wiring or channel map changed; reopen explicitly", direction.label())
+                };
                 self.fail(reason.clone());
                 return Err(reason);
             }
+            prior.sink_rate = rate;
         } else {
             let wires: Vec<_> = wires.collect();
             // An absent channel map is not a fallback or a reason to invent
             // FL/FR. Require separately identifiable wires. During discovery
             // incomplete data remains pending, never proof of recovery.
-            if layout.is_some_and(|l| l.current.len() > 1)
+            if rate == SinkRate::Unusable || layout.is_some_and(|l| l.current.len() > 1)
                 || wires.is_empty() || wires.windows(2).any(|w| w[0] == w[1])
                 || wires.iter().any(|&(out, input, serial)| {
                     serial.unwrap_or(0) == 0 && (out.unwrap_or(0) == 0 || input.unwrap_or(0) == 0)
                 }) {
                 return Ok(false);
             }
-            *expected = Some(RouteWiring { wires, layout: layout.cloned() });
+            *expected = Some(RouteWiring { wires, layout: layout.cloned(), sink_rate: rate });
         }
         Ok(true)
     }
@@ -1760,6 +1806,7 @@ mod tests {
         let b = Endpoint {
             device: Device { id: "sink.other".into(), name: a.device.name.clone() },
             serial: 29, node: 19, direction: Direction::Output, layout: ChannelLayout::default(),
+            sink_rate: SinkRate::Unreported,
         };
         graph.endpoints.push(b.clone());
         graph.clients.push((31, 9001));
@@ -2010,6 +2057,71 @@ mod tests {
             assert_eq!(frames.load(Ordering::Relaxed), 1);
             assert!(!old.signal.verify());
         }
+    }
+
+    #[test]
+    fn w52_m25g_negotiated_sink_rate_fences_old_output_and_reprimes_only_a_new_session() {
+        use serde_json::json;
+        let mut entries = rebind_fixture(Direction::Output, 13, "sink.usb");
+        let sink = entries.iter().position(|e| number(&e["id"]) == Some(13)).unwrap();
+        let raw = json!({"mediaType":"audio", "mediaSubtype":"raw", "position":["FL","FR"]});
+        entries[sink]["info"]["params"]["Format"] = json!([raw]);
+        let old = rebind_pipe(&rebind_graph(&entries), Direction::Output, Some("sink.usb"));
+        // The old map-and-link proof still works without a reported rate.
+        // A later exact rate pins this same generation, not its capability list.
+        entries[sink]["info"]["params"]["Format"][0]["rate"] = json!(48000);
+        old.check_live_graph(&rebind_graph(&entries), old.link.unwrap()).unwrap();
+        entries[sink]["info"]["params"]["EnumFormat"] = json!([{"rate":96000}]);
+        entries[sink]["info"]["params"]["Format"][0]["rate"] = json!("48000");
+        old.check_live_graph(&rebind_graph(&entries), old.link.unwrap()).unwrap();
+        for replacement in [json!(44100), Value::Null, json!(0), json!(4294967296_u64), json!({"min":44100, "max":48000})] {
+            let mut bad = entries.clone();
+            bad[sink]["info"]["params"]["Format"][0]["rate"] = replacement;
+            let prior = rebind_pipe(&rebind_graph(&entries), Direction::Output, Some("sink.usb"));
+            assert!(prior.check_live_graph(&rebind_graph(&bad), prior.link.unwrap()).is_err());
+            assert!(!prior.signal.verify());
+        }
+        let mut ambiguous = entries.clone();
+        let mut second = raw.clone();
+        second["rate"] = json!(44100);
+        ambiguous[sink]["info"]["params"]["Format"].as_array_mut().unwrap().push(second);
+        let undecided = Signal::default();
+        assert!(!undecided.check_wiring(&rebind_graph(&ambiguous), Direction::Output, 32, 13).unwrap());
+        assert!(!undecided.live());
+        entries[sink]["info"]["params"]["Format"][0]["rate"] = json!(44100);
+        let changed = rebind_graph(&entries);
+        // Simulate the graph update between short writes; only the already
+        // admitted odd prefix is irreversible. No old suffix or retry.
+        struct Cut<'a>(&'a Running, &'a Graph, usize);
+        impl Write for Cut<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert_eq!(self.2, 0);
+                assert!(!bytes.is_empty());
+                self.2 += 1;
+                assert!(self.0.check_live_graph(self.1, self.0.link.unwrap()).is_err());
+                Ok(1)
+            }
+            fn flush(&mut self) -> io::Result<()> { panic!("no old flush") }
+        }
+        let mut output = Cut(&old, &changed, 0);
+        let mut mix: Pull = Box::new(|pcm| pcm.fill(0.25));
+        let mut bytes = [0; PLAYBACK_BYTES];
+        let mut frame = [0.0; FRAME];
+        assert!(!playback_one_frame(&mut output, &mut mix, &old.signal, &mut bytes, &mut frame, || false).unwrap());
+        assert_eq!(output.2, 1);
+        assert!(!old.signal.verify());
+
+        let fresh = Signal::default();
+        let mut new_mix: Pull = Box::new(|pcm| pcm.fill(-0.5));
+        let mut written = Vec::new();
+        assert!(playback_one_frame(&mut written, &mut new_mix, &fresh, &mut bytes, &mut frame, || false).unwrap());
+        assert_eq!(written, vec![0; PLAYBACK_BYTES]);
+        assert_eq!(fresh.pulse.load(Ordering::Relaxed), 0);
+        assert!(fresh.check_wiring(&changed, Direction::Output, 32, 13).unwrap() && fresh.verify());
+        assert!(playback_one_frame(&mut written, &mut new_mix, &fresh, &mut bytes, &mut frame, || false).unwrap());
+        assert_eq!(written.len(), 2 * PLAYBACK_BYTES);
+        assert!(written[PLAYBACK_BYTES..].chunks_exact(2).all(|s| s == (-16384_i16).to_ne_bytes().as_slice()));
+        assert!(!old.signal.verify());
     }
 
     #[test]
