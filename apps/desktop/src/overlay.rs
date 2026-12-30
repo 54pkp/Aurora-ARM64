@@ -2335,6 +2335,7 @@ pub struct Overlay {
     achievements: crate::builtin::hub::HubView,
     achievement_notifications: achievement_notifications::Notifications,
     achievement_window_visible: bool,
+    achievement_window_signature: [u64; achievement_notifications::MAX_VISIBLE_TOASTS],
     /// `--overlay-open=guides|discussions|hub|store|achievements`: a window to
     /// open for previews.
     preview: Option<String>,
@@ -2399,7 +2400,7 @@ pub struct Overlay {
     recording_toolbar_open: bool,
     /// Last rendered in-game toast signature, used to wake `ingame::Session` when toasts change.
     last_toast_sig: Vec<(String, String, u64, bool)>,
-    last_achievement_visible: bool,
+    last_achievement_signature: [u64; achievement_notifications::MAX_VISIBLE_TOASTS],
     achievement_cues: AchievementCueGate,
     hud_quiet: HudQuiet,
 }
@@ -2501,6 +2502,7 @@ impl Overlay {
             achievements: Default::default(),
             achievement_notifications: Default::default(),
             achievement_window_visible: false,
+            achievement_window_signature: [0; achievement_notifications::MAX_VISIBLE_TOASTS],
             preview: std::env::args().find_map(|a| a.strip_prefix("--overlay-open=").map(String::from)),
             ingame: None,
             next_renderer: None,
@@ -2539,7 +2541,7 @@ impl Overlay {
             guide_toc_selected: None,
             recording_toolbar_open: false,
             last_toast_sig: Vec::new(),
-            last_achievement_visible: false,
+            last_achievement_signature: [0; achievement_notifications::MAX_VISIBLE_TOASTS],
             achievement_cues: Default::default(),
             hud_quiet: Default::default(),
         }
@@ -2715,7 +2717,7 @@ impl Overlay {
         self.take_shot_requested = false;
         self.shot_pressed.store(false, Ordering::Relaxed);
         self.last_toast_sig.clear();
-        self.last_achievement_visible = false;
+        self.last_achievement_signature = [0; achievement_notifications::MAX_VISIBLE_TOASTS];
         self.notes = OverlayNotes::default();
         // A matching route may have arrived just before GameStarted. Do not
         // carry another game's route or receipt into this game.
@@ -2817,6 +2819,7 @@ impl Overlay {
         self.flush_notes();
         self.retire_presentation(0, session_isolation::PresentationBoundary::LaunchOrAccount);
         self.achievement_window_visible = false;
+        self.achievement_window_signature = [0; achievement_notifications::MAX_VISIBLE_TOASTS];
         self.achievements = Default::default();
         self.game = None;
         self.achievement_cues = Default::default();
@@ -2848,7 +2851,7 @@ impl Overlay {
         self.take_shot_requested = false;
         self.shot_pressed.store(false, Ordering::Relaxed);
         self.last_toast_sig.clear();
-        self.last_achievement_visible = false;
+        self.last_achievement_signature = [0; achievement_notifications::MAX_VISIBLE_TOASTS];
         self.retire_game_tools();
         self.chat_with = None;
         self.group_ui = Default::default();
@@ -3233,8 +3236,9 @@ impl Overlay {
         self.shot_pressed.store(false, Ordering::Release);
         self.pending.clear();
         self.achievement_window_visible = false;
+        self.achievement_window_signature = [0; achievement_notifications::MAX_VISIBLE_TOASTS];
         self.last_toast_sig.clear();
-        self.last_achievement_visible = false;
+        self.last_achievement_signature = [0; achievement_notifications::MAX_VISIBLE_TOASTS];
     }
 
     fn claim_capture(&mut self, key: screenshot_receipts::CaptureKey, now: Instant) -> bool {
@@ -3463,7 +3467,7 @@ impl Overlay {
         self.take_shot_requested = false;
         self.shot_pressed.store(false, Ordering::Relaxed);
         self.last_toast_sig.clear();
-        self.last_achievement_visible = false;
+        self.last_achievement_signature = [0; achievement_notifications::MAX_VISIBLE_TOASTS];
         // Preserve the running game, hotkeys, and controller routing while isolating
         // per-account notes and overlay panel state.
         self.notes = OverlayNotes::default();
@@ -5683,7 +5687,7 @@ fn hud_candidates<'a>(view: HudView<'a>, feedback_only: bool) -> impl Iterator<I
             t.feedback_priority() == tier && (tier.survives_quiet() ||
                 (!feedback_only && !view.quiet.muted &&
                  view.quiet.hidden_through.is_none_or(|cut| t.until > cut)))
-        })).take(3)
+        })).take(achievement_notifications::MAX_VISIBLE_TOASTS)
 }
 
 fn hud_copy(toast: &crate::app::Toast, hide_chat_previews: bool) -> (String, String) {
@@ -5790,11 +5794,16 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
         app.overlay.last_toast_sig = toast_sig;
         s.wake_now();
     }
-    let notifications_visible = enabled && popups.achievements && app.overlay.achievement_notifications.visible();
-    // An achievement arrives on the main context, not the game's repaint gate.
-    // Wake the renderer on appearance and dismissal even when a pinned HUD is idle.
-    if notifications_visible != app.overlay.last_achievement_visible {
-        app.overlay.last_achievement_visible = notifications_visible;
+    let notification_signature = if enabled && popups.achievements {
+        app.overlay.achievement_notifications.visible_signature()
+    } else {
+        [0; achievement_notifications::MAX_VISIBLE_TOASTS]
+    };
+    let notifications_visible = notification_signature.iter().any(|&id| id != 0);
+    // Appearance/dismissal alone misses a sibling arriving or expiring while
+    // another card remains visible in a reduced-motion or sleeping viewport.
+    if notification_signature != app.overlay.last_achievement_signature {
+        app.overlay.last_achievement_signature = notification_signature;
         s.wake_now();
     }
     let draw = session_ok && (active || (enabled && app.overlay.any_pinned()) || fps_visible || has_toasts || notifications_visible);
@@ -5938,11 +5947,19 @@ pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
     }
     let can_show = app.overlay.ingame.is_some() || app.overlay.is_visible() || app.overlay.game_front;
     app.overlay.achievement_notifications.update(notifications_enabled && can_show, ctx);
-    let fallback_visible = notifications_enabled && app.overlay.ingame.is_none() && app.overlay.game_front
-        && app.overlay.achievement_notifications.visible();
-    if fallback_visible != app.overlay.achievement_window_visible {
+    let fallback_signature = if notifications_enabled && app.overlay.ingame.is_none() && app.overlay.game_front {
+        app.overlay.achievement_notifications.visible_signature()
+    } else {
+        [0; achievement_notifications::MAX_VISIBLE_TOASTS]
+    };
+    let fallback_visible = fallback_signature.iter().any(|&id| id != 0);
+    if fallback_visible != app.overlay.achievement_window_visible
+        || fallback_signature != app.overlay.achievement_window_signature
+    {
         app.overlay.achievement_window_visible = fallback_visible;
+        app.overlay.achievement_window_signature = fallback_signature;
         repaint_fallback(ctx);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
     if app.overlay.ingame.is_none() {
         if is_odin_session() {
@@ -6729,27 +6746,28 @@ fn content(
         );
         let placement = ToastPlacement::from_policy(ctx.content_rect(), corner, app.overlay.open);
         let feedback_only = app.overlay.game.is_some() && suppress_passive_in_drm();
-        // A routine achievement must not reserve the only card's space ahead
+        // Routine achievements cannot reserve the shared card budget ahead
         // of visible, higher-priority typed feedback. Both skins use this gate.
         let preemption = (award_visible && placement.bounds.is_positive()
             && (in_game_renderer || !is_odin_session()))
             .then(|| award_preemption(hud_toasts, app.prefs.hide_chat_previews, main_now, feedback_only))
             .flatten();
-        let occupied = if let Some(preemption) = preemption {
+        let stack = if let Some(preemption) = preemption {
             if preemption == AwardPreemption::ScopedScreenshot && app.overlay.game.is_some() {
                 app.overlay.achievement_notifications.yield_to_verified_screenshot_at(Instant::now());
             } else {
                 app.overlay.achievement_notifications.yield_to_priority_feedback();
             }
-            None
+            achievement_notifications::StackFootprint::default()
         } else if award_visible {
-            app.overlay.achievement_notifications.show_at(&ctx, chrome_t, placement, reduced_motion)
+            app.overlay.achievement_notifications.show_stack(&ctx, chrome_t, placement, reduced_motion)
         } else {
-            None
+            achievement_notifications::StackFootprint::default()
         };
-        render_toasts_hud_view(
+        render_toasts_hud_view_budget(
             hud_toasts, app.prefs.hide_chat_previews, steam_skin, &ctx, chrome_t,
-            main_now, in_game_renderer, placement.after(occupied), reduced_motion, feedback_only,
+            main_now, in_game_renderer, placement.after(stack.occupied), reduced_motion, feedback_only,
+            achievement_notifications::MAX_VISIBLE_TOASTS.saturating_sub(stack.count),
         );
     }
     overview_window(app, &ctx, chrome_t);
@@ -9038,8 +9056,19 @@ fn render_toasts_hud(
         ctx, t, main_now, in_game_renderer, placement, reduced_motion, feedback_only);
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn render_toasts_hud_view(
+    toasts: HudView<'_>, hide_chat_previews: bool, steam_skin: bool,
+    ctx: &egui::Context, t: &Theme, main_now: f64, in_game_renderer: bool,
+    placement: ToastPlacement, reduced_motion: bool, feedback_only: bool,
+) {
+    render_toasts_hud_view_budget(toasts, hide_chat_previews, steam_skin, ctx, t, main_now,
+        in_game_renderer, placement, reduced_motion, feedback_only, achievement_notifications::MAX_VISIBLE_TOASTS);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_toasts_hud_view_budget(
     toasts: HudView<'_>,
     hide_chat_previews: bool,
     steam_skin: bool,
@@ -9050,9 +9079,10 @@ fn render_toasts_hud_view(
     placement: ToastPlacement,
     reduced_motion: bool,
     feedback_only: bool,
+    budget: usize,
 ) {
     let content = placement.bounds;
-    if toasts.is_empty() || !content.is_positive() || (!in_game_renderer && is_odin_session()) {
+    if budget == 0 || toasts.is_empty() || !content.is_positive() || (!in_game_renderer && is_odin_session()) {
         return;
     }
     let max_w = achievement_notifications::toast_max_width(content.width());
@@ -9065,6 +9095,7 @@ fn render_toasts_hud_view(
         let step = skin::TOAST_HEIGHT + 20.0;
         for (idx, spec) in hud_candidates(toasts, feedback_only)
             .filter_map(|toast| steam_hud_toast_spec(toast, hide_chat_previews, main_now))
+            .take(budget)
             .enumerate()
         {
             let card = skin::compute_toast_rect_in_corner(content, placement.anchor, step * idx as f32);
@@ -9079,7 +9110,7 @@ fn render_toasts_hud_view(
         .show(ctx, |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(content));
             ui.set_max_width(max_w);
-            for toast in hud_candidates(toasts, feedback_only) {
+            for toast in hud_candidates(toasts, feedback_only).take(budget) {
                 let Some(elapsed) = hud_elapsed_ms(toast.until, main_now) else { continue };
                 let alpha = crate::bigpicture::steam_skin_overlay::toast_alpha_and_tick(ctx, elapsed, HUD_TOAST_MS);
                 let (title, body) = hud_copy(toast, hide_chat_previews);
