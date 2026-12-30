@@ -88,7 +88,7 @@ fn point_reward_readback(state: &client::State, item: &RewardItem) -> PointRewar
     // This guard validates the same existing authenticated owned-items RPC
     // and its actor-captured epoch, even when there were no startup movies.
     // Do not open the profile editor or ask for additional account data.
-    if state.owned_startup_movies().is_none() {
+    if !state.profile_owned_items_current() {
         return PointRewardReadback::Unknown;
     }
     state.profile_edit.as_ref().and_then(|edit| edit.as_ref().ok())
@@ -872,6 +872,46 @@ mod tests {
         assert_eq!(point_reward_readback(&s, &reward), PointRewardReadback::Owned);
         s.apply(&client::Event::ProfileEdit(Err("fixture read failed".into())));
         assert_eq!(point_reward_readback(&s, &reward), PointRewardReadback::Unknown);
+    }
+
+    #[test]
+    fn m29yd_points_guard_requires_its_own_profile_receipt_not_movie_inventory() {
+        use model::{PointRewardInventoryEntry, ProfileEdit, StartupMovieEntry,
+            StartupMovieFailure, StartupMovieInventory, StartupMovieTicket};
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 31 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        let item = RewardItem {
+            defid: 81, app_id: 440, class: class::STARTUP_MOVIE,
+            community_item_type: 7, ..Default::default()
+        };
+        let ticket = StartupMovieTicket { owner: 7, epoch: 31, generation: 1 };
+        state.apply(&client::Event::StartupMoviesStarted { ticket });
+        let entry = StartupMovieEntry::from_owned(model::ProfileItemChoice {
+            id: 991, app_id: 440, ..Default::default()
+        }, "items/440/clip.mp4", "").unwrap();
+        state.apply(&client::Event::StartupMoviesFinished {
+            ticket, result: Ok(StartupMovieInventory::from_entries(vec![entry], 1).unwrap()),
+        });
+        assert!(state.owned_startup_movies().is_some());
+        assert_eq!(point_reward_readback(&state, &item), PointRewardReadback::Unknown);
+        state.apply(&client::Event::ProfileEdit(Ok(ProfileEdit {
+            startup_movies_owner: 7, startup_movies_epoch: 31,
+            point_reward_inventory: vec![PointRewardInventoryEntry {
+                key: item.community_key().unwrap(), equipped: false,
+            }],
+            ..Default::default()
+        })));
+        let ticket = StartupMovieTicket { generation: 2, ..ticket };
+        state.apply(&client::Event::StartupMoviesStarted { ticket });
+        state.apply(&client::Event::StartupMoviesFinished {
+            ticket, result: Err(StartupMovieFailure::Timeout),
+        });
+        assert!(state.owned_startup_movies().is_none());
+        assert_eq!(point_reward_readback(&state, &item), PointRewardReadback::Owned);
+        state.apply(&client::Event::ProfileEdit(Err("synthetic web failure".into())));
+        assert_eq!(point_reward_readback(&state, &item), PointRewardReadback::Unknown);
     }
 
     #[test]
