@@ -11314,7 +11314,13 @@ fn draw_properties_inner(
                 }
             }
         }
-        GamePropertiesTab::InstalledFiles => include!("properties_installed.rs"),
+        GamePropertiesTab::InstalledFiles => {
+            // The compact Manage option is measured in egui points. Its
+            // Installed Files action gate requires both sides to reach the
+            // logical minimum, even when the wide profile uses a DPR floor.
+            let hit_floor = hit_floor.max(paint::MIN_HIT_TARGET_PX);
+            include!("properties_installed.rs")
+        }
         GamePropertiesTab::Betas => include!("properties_betas.rs"),
         GamePropertiesTab::Controller => include!("properties_controller.rs"),
         GamePropertiesTab::Dlc => {
@@ -12974,6 +12980,12 @@ mod tests {
                     let manage_picker = Id::unique(("bp-installed-manage-picker", id));
                     let manage_back = manage_picker.with("back");
                     reveal_fixture_row!(manage_picker, "Steam Manage picker entry");
+                    let (target, _) = bp.focus.focused().expect("actual Steam Manage target");
+                    assert!(
+                        target.width() + 0.01 >= paint::MIN_HIT_TARGET_PX
+                            && target.height() + 0.01 >= paint::MIN_HIT_TARGET_PX,
+                        "Manage target {target:?} is below the logical action minimum at {w}x{h} / {dpi} DPI",
+                    );
                     assert!(!bp.focus.exists(opener), "uninstall must not precede its owner");
                     tick(&mut bp, true);
                     tick(&mut bp, false);
