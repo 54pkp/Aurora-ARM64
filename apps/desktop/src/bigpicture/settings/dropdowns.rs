@@ -5368,7 +5368,7 @@ pub(super) fn draw_choice(
             let witnessed = bp.settings.keyboard_preview.observe_button(child.ctx(),
                 scope.filter(|_| eligible), button, clip);
             let edge = body_input.activate_scoped(child, preview_id, &preview_hit, button, Some(button),
-                clip, scope.map(|scope| scope.pointer_id()));
+                clip, scope.filter(|_| eligible).map(|scope| scope.pointer_id(child.ctx(), clip)));
             if eligible && witnessed && clip.contains_rect(button) && edge != Activation::None
                 && keyboard_preview::open(bp, f, child.ctx()) {
                 body_input.confirm(child.ctx(), edge);
