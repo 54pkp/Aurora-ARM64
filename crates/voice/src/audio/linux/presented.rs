@@ -140,7 +140,7 @@ impl PresentedQueue {
         let Ok(mut s)=self.slot.try_lock() else {return false;};
         if !self.sync(&mut s) || ticket.epoch!=s.epoch || s.origin!=Some(ticket.origin) {return false;}
         let step=if let Some((last,ended))=s.last {
-            let Some(delta)=window.first_sample.checked_sub(last) else{return false;};
+            let Some(delta)=window.first_sample.checked_sub(last) else{self.cut_locked(&mut s,ticket.epoch);return false;};
             if delta==0 {return false;}
             if delta%(FRAME as u64)!=0 {self.cut_locked(&mut s,ticket.epoch);return false;}
             // Missing blocks advance the sequence by their actual position gap.
@@ -326,5 +326,44 @@ mod tests {
             assert!(fresh.try_copy(s2, first.observed, &mut out).is_some());
             assert_eq!(out, muted);
         }
+    }
+    #[test]
+    fn w53_m29d_backward_sample_rollback_scrubs_slot_and_rejects_prior_channel_replay() {
+        let q = PresentedQueue::new();
+        let ch1 = scope(14);
+        let ch2 = scope(15);
+        assert!(q.attach_once() && q.arm_scope(ch1));
+        let base = PcmTime::now();
+        let t1 = q.begin_at(base).unwrap();
+        let w1 = window(base, 2 * FRAME as u64, Duration::from_millis(40));
+        let ch1_pcm = [0.5; PLAYED_WINDOW];
+        assert!(q.publish_clocked(t1, w1, &ch1_pcm));
+
+        // Backward sample-position rollback across a drop/reset must scrub the
+        // buffered window under the same lock and cut the broken ticket.
+        let rolled_back = window(base, FRAME as u64, Duration::from_millis(60));
+        assert!(!q.publish_clocked(t1, rolled_back, &ch1_pcm));
+        {
+            let slot = q.slot.lock().unwrap();
+            assert!(slot.receipt.is_none() && slot.origin.is_none() && slot.last.is_none());
+            assert!(slot.pcm.iter().all(|&v| v == 0.0));
+        }
+        let mut out = [f32::NAN; PLAYED_WINDOW];
+        assert!(q.try_copy(ch1, w1.observed, &mut out).is_none());
+        assert!(q.begin_at(base).is_none());
+
+        // Reconnecting on a new channel scope isolates fresh silent PCM from
+        // any delayed publication on the retired ticket.
+        assert!(q.arm_scope(ch2));
+        let t2 = q.begin_at(base).unwrap();
+        assert!(!t1.same_scope(t2));
+        let w2 = window(base, 0, Duration::from_millis(80));
+        let silent = [0.0; PLAYED_WINDOW];
+        assert!(q.publish_clocked(t2, w2, &silent));
+        let stale_next = window(base, 3 * FRAME as u64, Duration::from_millis(100));
+        assert!(!q.publish_clocked(t1, stale_next, &ch1_pcm));
+        let receipt = q.try_copy(ch2, w2.observed, &mut out).unwrap();
+        assert_eq!(receipt.origin, ch2);
+        assert_eq!(out, silent);
     }
 }

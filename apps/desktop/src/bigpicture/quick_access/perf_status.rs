@@ -36,9 +36,9 @@ const MIN_REPAINT_DELAY: Duration = Duration::from_millis(100);
 const MAX_SYSFS_BYTES: usize = 8 * 1024;
 #[cfg(target_os = "linux")]
 const MAX_POWER_SUPPLIES: usize = 32;
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
 const MAX_THERMAL_ZONES: usize = 128;
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
 const MAX_HWMON_DEVS: usize = 64;
 #[cfg(target_os = "linux")]
 const MAX_DRM_CONNECTORS: usize = 64;
@@ -156,9 +156,10 @@ impl FullBatteryHit {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn current_qam_system_battery() -> Option<BatteryTelemetry> {
+fn current_qam_system_battery() -> Option<(Option<BatteryTelemetry>, Duration)> {
     use super::super::system::SystemStatus;
-    SystemStatus::latest_qam_battery_readback().map(|pack| BatteryTelemetry {
+    let (_, pack, remaining) = SystemStatus::latest_ui_battery_readback()?;
+    let battery = pack.map(|pack| BatteryTelemetry {
         percent: pack.percent,
         state: match (pack.full, pack.stopped, pack.direction) {
             (true, _, _) => ChargeState::Full,
@@ -174,7 +175,21 @@ fn current_qam_system_battery() -> Option<BatteryTelemetry> {
         fault: pack.fault,
         ac: pack.ac,
         low: pack.low,
-    })
+    });
+    Some((battery, remaining))
+}
+
+/// Use a complete accepted pack or a display-only percentage. In particular,
+/// an accepted absence/unknown result must not revive a previous pack.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn compatibility_qam_battery(
+    accepted: Option<Option<BatteryTelemetry>>,
+    percent: Option<u8>,
+) -> BatteryTelemetry {
+    accepted.map_or_else(
+        || BatteryTelemetry { percent, ..Default::default() },
+        |pack| pack.unwrap_or_default(),
+    )
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1357,7 +1372,8 @@ pub(super) fn scanout_from_counts(frames: u8, confirmed: u8) -> DirectScanoutSta
     }
 }
 
-/// Merge cached `SystemStatus` battery fallback when sysfs hasn't provided a reading yet.
+/// Non-Odin fallback when the platform collector hasn't provided a reading yet.
+#[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
 fn merge_sys_battery(mut battery: BatteryTelemetry, percent: Option<u8>, charging: bool) -> BatteryTelemetry {
     if battery.percent.is_none() && percent.is_some() {
         battery.percent = percent;
@@ -1533,7 +1549,7 @@ fn format_battery_summary_for(battery: &BatteryTelemetry, steam: bool) -> String
     if battery.fault {
         parts.push(t!("Battery fault").to_owned());
     } else if let Some(secs) = battery.remaining_secs
-        && (!steam || matches!(battery.state, ChargeState::Charging | ChargeState::Discharging))
+        && matches!(battery.state, ChargeState::Charging | ChargeState::Discharging)
     {
         let compact = format_duration_compact(secs);
         let eta = match battery.state {
@@ -1903,7 +1919,7 @@ fn read_sysfs_readonly(path: &std::path::Path, max_bytes: usize) -> Option<Strin
     String::from_utf8(buf).ok()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 fn scan_linux_battery_uevents() -> Vec<(String, std::path::PathBuf)> {
     let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") else {
         return Vec::new();
@@ -1927,7 +1943,7 @@ fn scan_linux_battery_uevents() -> Vec<(String, std::path::PathBuf)> {
         .collect()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 fn collect_linux_battery() -> BatteryTelemetry {
     static BATTERY_UEVENTS: std::sync::OnceLock<Vec<(String, std::path::PathBuf)>> =
         std::sync::OnceLock::new();
@@ -1945,26 +1961,6 @@ fn collect_linux_battery() -> BatteryTelemetry {
     let mut rows = Vec::with_capacity(paths.len());
     for (name, path) in paths {
         let content = read_sysfs_readonly(path, MAX_SYSFS_BYTES);
-        #[cfg(all(target_arch = "aarch64", not(test)))]
-        if name == "battery" {
-            // If one uevent property fails, the literal Odin battery's separate
-            // attributes may still be available. Stay in this background collector.
-            let mut row = format!("POWER_SUPPLY_NAME={name}\n");
-            if let Some(fields) = content.as_ref().filter(|s| s.lines().any(|l| l.starts_with("POWER_SUPPLY_TYPE="))) {
-                row.push_str(fields);
-            } else if let Some(dir) = path.parent() {
-                for key in ["type", "scope", "present", "status", "capacity", "health"] {
-                    if let Some(value) = read_sysfs_readonly(&dir.join(key), 64) {
-                        let value = value.trim();
-                        if !value.contains(['\n', '\r']) {
-                            row.push_str(&format!("POWER_SUPPLY_{}={value}\n", key.to_ascii_uppercase()));
-                        }
-                    }
-                }
-            }
-            rows.push(super::super::system::SystemStatus::supplement_odin_pack_row(&row).into_owned());
-            continue;
-        }
         use super::super::perf_hud_layout::ExternalInput;
         if let Some(dir) = path.parent() {
             let field = |key: &str| read_sysfs_readonly(&dir.join(key), 64);
@@ -1982,101 +1978,286 @@ fn collect_linux_battery() -> BatteryTelemetry {
     select_system_battery(rows.iter().map(String::as_str))
 }
 
-#[cfg(target_os = "linux")]
-struct ThermalSensorPath {
-    domain: ThermalDomain,
-    path: std::path::PathBuf,
+#[cfg(any(test, target_os = "linux"))]
+enum ThermalSensorIdentity {
+    Zone(std::path::PathBuf),
+    Hwmon {
+        name: std::path::PathBuf,
+        label: std::path::PathBuf,
+    },
 }
 
-#[cfg(target_os = "linux")]
-fn discover_linux_thermal_sensors() -> Vec<ThermalSensorPath> {
-    let mut sensors = Vec::new();
-    let mut has_cpu = false;
-    let mut has_gpu = false;
-    if let Ok(entries) = std::fs::read_dir("/sys/class/thermal") {
-        for entry in entries.flatten().take(MAX_THERMAL_ZONES) {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if !name.starts_with("thermal_zone") {
-                continue;
-            }
-            let dir = entry.path();
-            let Some(kind) = read_sysfs_readonly(&dir.join("type"), 128) else {
-                continue;
-            };
-            let Some(domain) = classify_thermal_zone(&kind) else {
-                continue;
-            };
-            let temp_path = dir.join("temp");
-            if read_sysfs_readonly(&temp_path, 64).is_some() {
-                match domain {
-                    ThermalDomain::Cpu => has_cpu = true,
-                    ThermalDomain::Gpu => has_gpu = true,
-                }
-                sensors.push(ThermalSensorPath { domain, path: temp_path });
-            }
-        }
-    }
-    if has_cpu && has_gpu {
-        return sensors;
-    }
+#[cfg(any(test, target_os = "linux"))]
+struct ThermalSensorPath {
+    input: std::path::PathBuf,
+    identity: ThermalSensorIdentity,
+}
 
-    // Fallback to hwmon for platforms where CPU/GPU sensors are exposed under hwmon.
-    if let Ok(entries) = std::fs::read_dir("/sys/class/hwmon") {
-        for entry in entries.flatten().take(MAX_HWMON_DEVS) {
-            let dir = entry.path();
-            let Some(dev_name) = read_sysfs_readonly(&dir.join("name"), 128) else {
-                continue;
-            };
-            let dev_name = dev_name.trim().to_owned();
-            for idx in 1..=8 {
-                let input = dir.join(format!("temp{idx}_input"));
-                if read_sysfs_readonly(&input, 64).is_none() {
-                    continue;
-                }
-                let label = read_sysfs_readonly(&dir.join(format!("temp{idx}_label")), 128)
-                    .map(|l| l.trim().to_owned())
-                    .filter(|l| !l.is_empty());
-                let domain = label
+#[cfg(any(test, target_os = "linux"))]
+impl ThermalSensorPath {
+    fn domain(&self, read: &impl Fn(&std::path::Path, usize) -> Option<String>) -> Option<ThermalDomain> {
+        match &self.identity {
+            ThermalSensorIdentity::Zone(kind) => classify_thermal_zone(&read(kind, 128)?),
+            ThermalSensorIdentity::Hwmon { name, label } => {
+                let name = read(name, 128)?;
+                read(label, 128)
                     .as_deref()
                     .and_then(classify_thermal_zone)
-                    .or_else(|| classify_thermal_zone(&dev_name));
-                let Some(domain) = domain else {
-                    continue;
-                };
-                if (domain == ThermalDomain::Cpu && !has_cpu)
-                    || (domain == ThermalDomain::Gpu && !has_gpu)
-                {
-                    sensors.push(ThermalSensorPath { domain, path: input });
-                }
+                    .or_else(|| classify_thermal_zone(&name))
             }
         }
     }
-    sensors
+
+    fn sample(
+        &self, expected: Option<ThermalDomain>,
+        read: &impl Fn(&std::path::Path, usize) -> Option<String>,
+    ) -> Option<(ThermalDomain, i16)> {
+        let domain = self.domain(read)?;
+        if expected.is_some_and(|expected| expected != domain) {
+            return None;
+        }
+        let tenths = parse_thermal_millic(&read(&self.input, 64)?)?;
+        // A class index may be rebound during the read. Never report a
+        // temperature if the metadata disagrees with this sample's domain.
+        (self.domain(read) == Some(domain)).then_some((domain, tenths))
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn record_thermal_sample(readings: &mut ThermalTelemetry, domain: ThermalDomain, tenths: i16) {
+    let hotspot = match domain {
+        ThermalDomain::Cpu => &mut readings.cpu_tenths_c,
+        ThermalDomain::Gpu => &mut readings.gpu_tenths_c,
+    };
+    *hotspot = Some(hotspot.map_or(tenths, |prev| prev.max(tenths)));
+}
+
+#[cfg(any(test, target_os = "linux"))]
+const THERMAL_RESCAN_INTERVAL: Duration = Duration::from_secs(6);
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Default)]
+struct ThermalProbe {
+    sensors: Vec<(ThermalSensorPath, ThermalDomain)>,
+    last_scan: Option<Instant>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl ThermalProbe {
+    fn collect(
+        &mut self, now: Instant, thermal: &std::path::Path, hwmon: &std::path::Path,
+        read: &impl Fn(&std::path::Path, usize) -> Option<String>,
+    ) -> ThermalTelemetry {
+        let mut readings = ThermalTelemetry::default();
+        let mut invalid = false;
+        for (sensor, expected) in &self.sensors {
+            if let Some((domain, tenths)) = sensor.sample(Some(*expected), read) {
+                record_thermal_sample(&mut readings, domain, tenths);
+            } else {
+                invalid = true;
+            }
+        }
+        let needs_scan = invalid || readings.cpu_tenths_c.is_none() || readings.gpu_tenths_c.is_none();
+        if needs_scan && self.last_scan.is_none_or(|at| now.duration_since(at) >= THERMAL_RESCAN_INTERVAL) {
+            self.last_scan = Some(now);
+            return self.rediscover(thermal, hwmon, read);
+        }
+        readings
+    }
+
+    fn rediscover(
+        &mut self, thermal: &std::path::Path, hwmon: &std::path::Path,
+        read: &impl Fn(&std::path::Path, usize) -> Option<String>,
+    ) -> ThermalTelemetry {
+        self.sensors.clear();
+        let mut readings = ThermalTelemetry::default();
+        if let Ok(entries) = std::fs::read_dir(thermal) {
+            for entry in entries.take(MAX_THERMAL_ZONES).flatten() {
+                if !entry.file_name().to_str().is_some_and(|name| name.starts_with("thermal_zone")) {
+                    continue;
+                }
+                let dir = entry.path();
+                let sensor = ThermalSensorPath {
+                    input: dir.join("temp"),
+                    identity: ThermalSensorIdentity::Zone(dir.join("type")),
+                };
+                if let Some((domain, tenths)) = sensor.sample(None, read) {
+                    record_thermal_sample(&mut readings, domain, tenths);
+                    self.sensors.push((sensor, domain));
+                }
+            }
+        }
+
+        let has_cpu = readings.cpu_tenths_c.is_some();
+        let has_gpu = readings.gpu_tenths_c.is_some();
+        if has_cpu && has_gpu {
+            return readings;
+        }
+
+        // Thermal zones keep priority, but sentinel or unreadable zones
+        // should not mask a usable hwmon channel of the same domain.
+        if let Ok(entries) = std::fs::read_dir(hwmon) {
+            for entry in entries.take(MAX_HWMON_DEVS).flatten() {
+                let dir = entry.path();
+                for idx in 1..=8 {
+                    let input = dir.join(format!("temp{idx}_input"));
+                    if !input.is_file() {
+                        continue;
+                    }
+                    let sensor = ThermalSensorPath {
+                        input,
+                        identity: ThermalSensorIdentity::Hwmon {
+                            name: dir.join("name"),
+                            label: dir.join(format!("temp{idx}_label")),
+                        },
+                    };
+                    if let Some((domain, tenths)) = sensor.sample(None, read) {
+                        if (domain == ThermalDomain::Cpu && !has_cpu)
+                            || (domain == ThermalDomain::Gpu && !has_gpu)
+                        {
+                            record_thermal_sample(&mut readings, domain, tenths);
+                            self.sensors.push((sensor, domain));
+                        }
+                    }
+                }
+            }
+        }
+        readings
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn collect_linux_thermals() -> ThermalTelemetry {
-    static THERMAL_SENSORS: std::sync::OnceLock<Vec<ThermalSensorPath>> =
-        std::sync::OnceLock::new();
-    let sensors = THERMAL_SENSORS.get_or_init(discover_linux_thermal_sensors);
-    let mut cpu: Option<i16> = None;
-    let mut gpu: Option<i16> = None;
-    for sensor in sensors {
-        let Some(raw) = read_sysfs_readonly(&sensor.path, 64) else {
-            continue;
-        };
-        let Some(tenths) = parse_thermal_millic(&raw) else {
-            continue;
-        };
-        match sensor.domain {
-            ThermalDomain::Cpu => cpu = Some(cpu.map_or(tenths, |prev| prev.max(tenths))),
-            ThermalDomain::Gpu => gpu = Some(gpu.map_or(tenths, |prev| prev.max(tenths))),
+    use std::{path::Path, sync::Mutex};
+    // Keep the throttle shared across blocking workers, not tied to a frame
+    // or to the lifetime of one tab visit.
+    static PROBE: Mutex<ThermalProbe> = Mutex::new(ThermalProbe { sensors: Vec::new(), last_scan: None });
+    let Ok(mut probe) = PROBE.lock() else { return ThermalTelemetry::default() };
+    probe.collect(Instant::now(), Path::new("/sys/class/thermal"), Path::new("/sys/class/hwmon"), &read_sysfs_readonly)
+}
+
+#[cfg(test)]
+mod thermal_probe_tests {
+    use super::*;
+    use std::{fs, path::{Path, PathBuf}};
+
+    #[cfg(target_os = "linux")]
+    use super::read_sysfs_readonly as read_fixture;
+
+    #[cfg(not(target_os = "linux"))]
+    fn read_fixture(path: &Path, limit: usize) -> Option<String> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        fs::File::open(path).ok()?.take(limit as u64).read_to_end(&mut bytes).ok()?;
+        String::from_utf8(bytes).ok()
+    }
+
+    struct Fixture {
+        _root: tempfile::TempDir,
+        thermal: PathBuf,
+        hwmon: PathBuf,
+        probe: ThermalProbe,
+        start: Instant,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let thermal = root.path().join("thermal");
+            let hwmon = root.path().join("hwmon");
+            fs::create_dir(&thermal).unwrap();
+            fs::create_dir(&hwmon).unwrap();
+            Self { _root: root, thermal, hwmon, probe: ThermalProbe::default(), start: Instant::now() }
+        }
+
+        fn zone(&self, id: usize, kind: &str, temp: &str) -> PathBuf {
+            let path = self.thermal.join(format!("thermal_zone{id}"));
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("type"), kind).unwrap();
+            fs::write(path.join("temp"), temp).unwrap();
+            path
+        }
+
+        fn hwmon(&self, name: &str, label: &str, temp: &str) {
+            let dir = self.hwmon.join("hwmon0");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("name"), name).unwrap();
+            fs::write(dir.join("temp1_label"), label).unwrap();
+            fs::write(dir.join("temp1_input"), temp).unwrap();
+        }
+
+        fn collect(&mut self, elapsed: Duration) -> ThermalTelemetry {
+            self.probe.collect(self.start + elapsed, &self.thermal, &self.hwmon, &read_fixture)
         }
     }
-    ThermalTelemetry {
-        cpu_tenths_c: cpu,
-        gpu_tenths_c: gpu,
+
+    #[test]
+    fn empty_start_recovers_once_after_cooldown() {
+        let mut f = Fixture::new();
+        assert_eq!(f.collect(Duration::ZERO), ThermalTelemetry::default());
+        f.zone(0, "cpu-thermal", "51200");
+        f.zone(1, "gpu-thermal", "40800");
+        for ms in [1, 10, 100, 500, 1_000, 5_999] {
+            assert_eq!(f.collect(Duration::from_millis(ms)), ThermalTelemetry::default());
+            assert_eq!(f.probe.last_scan, Some(f.start));
+        }
+        let due = THERMAL_RESCAN_INTERVAL;
+        assert_eq!(f.collect(due), ThermalTelemetry { cpu_tenths_c: Some(512), gpu_tenths_c: Some(408) });
+        assert_eq!(f.probe.last_scan, Some(f.start + due));
+        assert_eq!(f.collect(2 * due).gpu_tenths_c, Some(408));
+        assert_eq!(f.probe.last_scan, Some(f.start + due), "healthy samples do not scan");
+    }
+
+    #[test]
+    fn resume_renumbers_a_missing_zone_without_losing_cpu() {
+        let mut f = Fixture::new();
+        f.zone(2, "cpuss-0", "50000");
+        let gpu = f.zone(3, "gpuss-0", "45000");
+        assert_eq!(f.collect(Duration::ZERO).gpu_tenths_c, Some(450));
+        fs::rename(gpu, f.thermal.join("thermal_zone17")).unwrap();
+        assert_eq!(f.collect(Duration::from_secs(1)), ThermalTelemetry { cpu_tenths_c: Some(500), gpu_tenths_c: None });
+        assert_eq!(f.collect(THERMAL_RESCAN_INTERVAL).gpu_tenths_c, Some(450));
+    }
+
+    #[test]
+    fn reused_index_is_never_reported_as_the_old_domain() {
+        let mut f = Fixture::new();
+        f.zone(0, "cpu-thermal", "49000");
+        f.zone(1, "gpu-thermal", "46500");
+        assert_eq!(f.collect(Duration::ZERO).gpu_tenths_c, Some(465));
+        f.zone(1, "cpuss-1", "78100");
+        assert_eq!(f.collect(Duration::from_secs(1)), ThermalTelemetry { cpu_tenths_c: Some(490), gpu_tenths_c: None });
+        assert_eq!(f.collect(THERMAL_RESCAN_INTERVAL), ThermalTelemetry { cpu_tenths_c: Some(781), gpu_tenths_c: None });
+    }
+
+    #[test]
+    fn cpu_continues_while_gpu_recovers_via_hwmon_and_revalidates_label() {
+        let mut f = Fixture::new();
+        f.zone(0, "cpu-thermal", "43000");
+        f.zone(1, "gpu-thermal", "-273000");
+        assert_eq!(f.collect(Duration::ZERO), ThermalTelemetry { cpu_tenths_c: Some(430), gpu_tenths_c: None });
+        f.hwmon("generic", "adreno-thermal", "59200");
+        let due = THERMAL_RESCAN_INTERVAL;
+        assert_eq!(f.collect(due), ThermalTelemetry { cpu_tenths_c: Some(430), gpu_tenths_c: Some(592) });
+        f.hwmon("generic", "cpu-thermal", "86300");
+        assert_eq!(f.collect(due + Duration::from_secs(1)), ThermalTelemetry { cpu_tenths_c: Some(430), gpu_tenths_c: None });
+        assert_eq!(f.collect(2 * due), ThermalTelemetry { cpu_tenths_c: Some(430), gpu_tenths_c: None });
+    }
+
+    #[test]
+    fn discards_reading_if_domain_changes_during_the_sample() {
+        let mut f = Fixture::new();
+        f.zone(0, "cpuss-0", "47300");
+        let gpu = f.zone(1, "gpuss-0", "43000");
+        assert_eq!(f.collect(Duration::ZERO).gpu_tenths_c, Some(430));
+        let sample = f.probe.collect(f.start + Duration::from_secs(1), &f.thermal, &f.hwmon, &|path, limit| {
+            if path == gpu.join("temp") {
+                fs::write(gpu.join("type"), "cpuss-1").unwrap();
+                return Some("79300".to_owned());
+            }
+            read_fixture(path, limit)
+        });
+        assert_eq!(sample, ThermalTelemetry { cpu_tenths_c: Some(473), gpu_tenths_c: None });
     }
 }
 
@@ -2165,7 +2346,6 @@ fn collect_snapshot_blocking(
     isolated: bool,
     playing: Option<model::AppId>,
     scope: Option<((model::AppId, u64), std::time::SystemTime)>,
-    steam_skin: bool,
 ) -> TelemetrySnapshot {
     let compositor = detect_compositor_from_env();
     if isolated {
@@ -2202,13 +2382,12 @@ fn collect_snapshot_blocking(
             #[cfg(target_arch = "aarch64")]
             plane_observed_at: None,
             armada: read_armada_sample(),
-            // Native Steam QAM consumes the existing SystemStatus worker's
-            // battery ticket. Do not independently poll the pack here.
-            battery: if qam_uses_system_battery(steam_skin, compositor) {
-                BatteryTelemetry::default()
-            } else {
-                collect_linux_battery()
-            },
+            // Both Odin QAM skins consume the existing SystemStatus worker
+            // ticket. Do not start a second independent battery sample.
+            #[cfg(target_arch = "aarch64")]
+            battery: BatteryTelemetry::default(),
+            #[cfg(not(target_arch = "aarch64"))]
+            battery: collect_linux_battery(),
             thermals: collect_linux_thermals(),
             display: DisplayTelemetry {
                 topology,
@@ -2222,7 +2401,7 @@ fn collect_snapshot_blocking(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (playing, steam_skin);
+        let _ = playing;
         let topology = if virtual_env {
             DisplayTopology::Virtual
         } else {
@@ -2397,7 +2576,7 @@ impl Panel {
                 self.snapshot.as_ref()?.battery
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            FullBatterySource::NativeSystem => current_qam_system_battery()?,
+            FullBatterySource::NativeSystem => current_qam_system_battery()?.0?,
         };
         steam_battery_hero(&battery).shows_full()
             .then(|| format_battery_summary_for(&battery, true))
@@ -2641,10 +2820,9 @@ impl Panel {
         let scope = self.framegen_visit.as_ref().map(|visit| (visit.key.launch, visit.since));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let mut evidence = self.framegen_visit.as_ref().map(|visit| visit.counter).unwrap_or_default();
-        let steam_skin = super::is_steam_skin(&ctx);
         let task = frame.app._rt.spawn(async move {
             #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(unused_mut))]
-            let Ok(mut snap) = tokio::task::spawn_blocking(move || collect_snapshot_blocking(isolated, playing, scope, steam_skin))
+            let Ok(mut snap) = tokio::task::spawn_blocking(move || collect_snapshot_blocking(isolated, playing, scope))
                 .await else {
                     // Dropping the sender selects the explicit failure path.
                     // A fabricated default would claim there was no request.
@@ -2762,21 +2940,26 @@ impl Panel {
             ..Default::default()
         });
         let steam_battery = qam_uses_system_battery(super::is_steam_skin(&ctx), view.compositor);
-        if steam_battery {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if active && diagnostic_allowed {
-                view.battery = current_qam_system_battery().unwrap_or_default();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let accepted = if active && diagnostic_allowed {
+                current_qam_system_battery().map(|(pack, remaining)| {
+                    ctx.request_repaint_after(remaining);
+                    pack
+                })
             } else {
-                view.battery = BatteryTelemetry::default();
-            }
-        } else {
+                None
+            };
+            view.battery = if steam_battery {
+                // Preserve the native Steam drawer's no-fallback sample gate.
+                accepted.flatten().unwrap_or_default()
+            } else {
+                compatibility_qam_battery(accepted, bp.sys_status.battery_percent)
+            };
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
             view.battery = merge_sys_battery(view.battery, bp.sys_status.battery_percent, bp.sys_status.battery_charging);
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !view.battery.fault
-                && let Some(eta_secs) = bp.sys_status.charging_eta_secs(Some(rows.ui.ctx()))
-            {
-                view.battery.remaining_secs = Some(eta_secs);
-            }
         }
         #[cfg(target_os = "linux")]
         {
@@ -2862,17 +3045,17 @@ impl Panel {
         let decky_text = format_decky_summary(view.decky);
         let battery_source = if active && diagnostic_allowed && super::is_steam_skin(&ctx)
             && steam_battery_hero(&view.battery).shows_full() {
-            if steam_battery {
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                { Some(FullBatterySource::NativeSystem) }
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                { None }
-            } else if snapshot_current && self.snapshot.as_ref()
-                .is_some_and(|snap| steam_battery_hero(&snap.battery).shows_full())
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { Some(FullBatterySource::NativeSystem) }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             {
-                self.last_updated.map(FullBatterySource::Snapshot)
-            } else {
-                None
+                if snapshot_current && self.snapshot.as_ref()
+                    .is_some_and(|snap| steam_battery_hero(&snap.battery).shows_full())
+                {
+                    self.last_updated.map(FullBatterySource::Snapshot)
+                } else {
+                    None
+                }
             }
         } else {
             None
@@ -3231,6 +3414,66 @@ fn w19_qam_steam_battery_controls_then_telemetry_and_default_keeps_its_order() {
             assert_eq!(profile_calls, 0, "legacy profile is still rendered later by the host");
             assert!(y("perf-profile-overlay").is_none());
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m29j_compat_qam_renders_only_current_directional_battery_eta() {
+    use crate::bigpicture::focus::{Focus, Place};
+    use crate::bigpicture::steam_skin_switch::ActiveSkin;
+    use egui::{Id, Rangef, Rect};
+
+    fn contains(shape: &egui::Shape, needle: &str) -> bool {
+        match shape {
+            egui::Shape::Text(text) => text.galley.text().contains(needle),
+            egui::Shape::Vec(shapes) => shapes.iter().any(|s| contains(s, needle)),
+            _ => false,
+        }
+    }
+
+    let old = BatteryTelemetry { percent: Some(40), state: ChargeState::Discharging,
+        remaining_secs: Some(2280), ..Default::default() };
+    let charging = BatteryTelemetry { percent: Some(56), state: ChargeState::Charging,
+        remaining_secs: Some(1140), ..Default::default() };
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+    let mut focus = Focus::default();
+    let theme = ui::Theme::daylight();
+    let ctx = egui::Context::default();
+    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::AuroraDefault));
+    let remaining = t!("Estimated battery remaining: {eta}", eta = "38m");
+    let to_full = t!("Estimated charging time: {eta}", eta = "19m");
+    let wrong = t!("{time} left", time = "19m");
+    for (ticket, percent, note) in [
+        (Some(Some(old)), "40%", Some(remaining.as_str())),
+        (Some(Some(charging)), "56%", Some(to_full.as_str())),
+        (Some(Some(BatteryTelemetry { remaining_secs: None, ..charging })), "56%", None),
+        (Some(Some(BatteryTelemetry { state: ChargeState::Unknown, ..charging })), "56%", None),
+        (Some(Some(BatteryTelemetry { state: ChargeState::NotCharging, ..charging })), "56%", None),
+        (None, "70%", None),
+        (Some(None), t!("Unavailable"), None),
+    ] {
+        let battery = compatibility_qam_battery(ticket, Some(70));
+        let summary = format_battery_summary(&battery);
+        let eta_note = format_battery_eta_note(&battery);
+        assert!(!summary.contains(&wrong), "{summary}");
+        if note.is_none() {
+            assert!(!summary.contains("19m") && !summary.contains("38m"), "{summary}");
+        }
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen,
+                span: Rangef::new(80.0, 630.0), y: 98.0, s: 1.35, active: true,
+                place: Place::Page, open_style: true };
+            render_performance_heading(&mut rows, &battery, &summary, eta_note.as_deref(), None,
+                |_| panic!("compatibility drawer does not use native heading callback"));
+        });
+        out.textures_delta.clear();
+        let paints = |needle: &str| out.shapes.iter().any(|s| contains(&s.shape, needle));
+        assert!(paints(percent), "expected {percent} for {summary}");
+        assert_eq!(paints(&remaining), note == Some(remaining.as_str()));
+        assert_eq!(paints(&to_full), note == Some(to_full.as_str()));
+        assert!(!paints(&wrong));
     }
 }
 
@@ -4882,7 +5125,7 @@ POWER_SUPPLY_HEALTH=Good";
         assert!(text.contains("34.2\u{00a0}°C"), "{text}");
 
         let eta_only = BatteryTelemetry { remaining_secs: Some(3600), ..Default::default() };
-        assert!(format_battery_summary(&eta_only).contains("1h"));
+        assert_eq!(format_battery_summary(&eta_only), t!("Unavailable"));
 
         let power_and_temp = BatteryTelemetry {
             power_mw: Some(5000),
@@ -4964,6 +5207,16 @@ POWER_SUPPLY_HEALTH=Good";
         let no_fallback = merge_sys_battery(BatteryTelemetry::default(), None, true);
         assert_eq!(no_fallback.percent, None);
         assert_eq!(no_fallback.state, ChargeState::Unknown);
+
+        let current = BatteryTelemetry {
+            percent: Some(56), state: ChargeState::Charging, remaining_secs: None,
+            ..Default::default()
+        };
+        assert_eq!(compatibility_qam_battery(Some(Some(current)), Some(70)), current);
+        assert_eq!(compatibility_qam_battery(Some(None), Some(70)), BatteryTelemetry::default());
+        let percent_only = compatibility_qam_battery(None, Some(70));
+        assert_eq!((percent_only.percent, percent_only.state, percent_only.remaining_secs),
+            (Some(70), ChargeState::Unknown, None));
     }
 
     #[test]
@@ -5631,7 +5884,7 @@ POWER_SUPPLY_POWER_NOW=72433729";
     #[test]
     fn telemetry_snapshot_integrates_readonly_framegen_status_and_direct_scanout_guard() {
         use super::super::framegen_status::{FrameGenEnv, FrameGenState, detect_framegen_from};
-        let isolated = collect_snapshot_blocking(true, None, None, false);
+        let isolated = collect_snapshot_blocking(true, None, None);
         assert_eq!(isolated.framegen, FrameGenSnapshot::default());
         assert_eq!(isolated.framegen.report, None);
         let cfg = FrameGenEnv { enable_lsfg_vk: Some("1".into()), ..Default::default() };

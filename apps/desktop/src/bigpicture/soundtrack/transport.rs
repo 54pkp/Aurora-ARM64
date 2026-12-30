@@ -409,6 +409,40 @@ enum PlaybackRead {
     Eof,
 }
 
+fn rpc_exchange<S: Read + Write>(
+    ipc: &mut BufReader<S>, serial: &mut u64, events: &mut PlaybackEvents, command: Value,
+) -> io::Result<Option<Value>> {
+    *serial = serial.checked_add(1).ok_or_else(denied)?;
+    let mut bytes = serde_json::to_vec(&json!({"command":command,"request_id":*serial}))
+        .map_err(|_| denied())?;
+    bytes.push(b'\n');
+    ipc.get_mut().write_all(&bytes)?;
+    for _ in 0..64 {
+        let mut line = Vec::new();
+        let n = (&mut *ipc).take(32769).read_until(b'\n', &mut line)?;
+        if n == 0 || n > 32768 || line.last() != Some(&b'\n') {
+            return Err(denied());
+        }
+        let msg: Value = serde_json::from_slice(&line).map_err(|_| denied())?;
+        events.observe(&msg, ClockStamp::now());
+        if msg.get("request_id").and_then(Value::as_u64) != Some(*serial) {
+            continue;
+        }
+        let error = msg.get("error").and_then(Value::as_str)
+            .filter(|e| !e.trim().is_empty()).ok_or_else(denied)?;
+        return Ok((error == "success").then(|| msg.get("data").cloned().unwrap_or(Value::Null)));
+    }
+    Err(denied())
+}
+
+fn pause_peer<S: Read + Write>(
+    ipc: &mut BufReader<S>, serial: &mut u64, events: &mut PlaybackEvents, on: bool,
+) -> io::Result<bool> {
+    // Neither acceptance nor refusal re-arms EOF. Require unpaused readback.
+    events.playing_at = None;
+    Ok(rpc_exchange(ipc, serial, events, json!(["set_property", "pause", on]))?.is_some())
+}
+
 struct Player {
     child: Process,
     ipc: BufReader<UnixStream>,
@@ -527,7 +561,7 @@ impl Player {
         if !live() {
             return Err(denied());
         }
-        player.pause(start_paused)?;
+        if !player.pause(start_paused)? { return Err(denied()); }
         Ok(player)
     }
     // A manual replacement needs positive termination of the former child
@@ -545,41 +579,15 @@ impl Player {
     }
 
     fn rpc(&mut self, command: Value) -> io::Result<Option<Value>> {
-        self.serial = self.serial.checked_add(1).ok_or_else(denied)?;
-        let mut bytes = serde_json::to_vec(&json!({"command":command,"request_id":self.serial}))
-            .map_err(|_| denied())?;
-        bytes.push(b'\n');
-        self.ipc.get_mut().write_all(&bytes)?;
-        for _ in 0..64 {
-            let mut line = Vec::new();
-            let n = (&mut self.ipc).take(32769).read_until(b'\n', &mut line)?;
-            if n == 0 || n > 32768 || line.last() != Some(&b'\n') {
-                return Err(denied());
-            }
-            let msg: Value = serde_json::from_slice(&line).map_err(|_| denied())?;
-            self.events.observe(&msg, ClockStamp::now());
-            if msg.get("request_id").and_then(Value::as_u64) != Some(self.serial) {
-                continue;
-            }
-            return Ok(
-                (msg.get("error").and_then(Value::as_str) == Some("success"))
-                    .then(|| msg.get("data").cloned().unwrap_or(Value::Null)),
-            );
-        }
-        Err(denied())
+        rpc_exchange(&mut self.ipc, &mut self.serial, &mut self.events, command)
     }
     fn get(&mut self, name: &str) -> io::Result<Value> {
         Ok(self
             .rpc(json!(["get_property", name]))?
             .unwrap_or(Value::Null))
     }
-    fn pause(&mut self, on: bool) -> io::Result<()> {
-        // Explicit Pause/Resume owns this transition. Re-arm only from a
-        // subsequent unpaused output readback, not an accepted RPC.
-        self.events.playing_at = None;
-        self.rpc(json!(["set_property", "pause", on]))?
-            .map(|_| ())
-            .ok_or_else(denied)
+    fn pause(&mut self, on: bool) -> io::Result<bool> {
+        pause_peer(&mut self.ipc, &mut self.serial, &mut self.events, on)
     }
     fn truth(&mut self) -> io::Result<PlaybackRead> {
         if self.child.0.try_wait()?.is_some() {
@@ -880,7 +888,17 @@ impl Playing {
         };
         match action {
             Transport::Pause | Transport::Resume => {
-                this.player.pause(action == Transport::Pause)?;
+                // A matched negative reply proves refusal, not loss of the
+                // pinned peer. Keep the ticket pending for independent same-
+                // track readback; a broken/malformed peer still retires.
+                let accepted = this.player.pause(action == Transport::Pause)?;
+                if !accepted {
+                    let mut slot = s.lock().map_err(|_| denied())?;
+                    let matching = slot.as_mut().is_some_and(|a| {
+                        a.reject_toggle(this.token, &this.grant, ticket, Instant::now())
+                    });
+                    if !matching { return Err(denied()); }
+                }
                 Ok(this)
             }
             Transport::Next | Transport::Previous => this.skip(s,ticket,was_paused),
@@ -1078,6 +1096,50 @@ mod tests {
             );
         }
         assert_eq!(probe(Some((21, true, current.stamp))).unwrap(), 21);
+    }
+
+    #[test]
+    fn m29j_pause_peer_distinguishes_refusal_io_and_unproven_eof() {
+        struct FakePeer { replies: io::Cursor<Vec<u8>>, requests: Vec<u8>, write_fails: bool }
+        impl Read for FakePeer {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.replies.read(buf) }
+        }
+        impl Write for FakePeer {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.write_fails { return Err(io::ErrorKind::BrokenPipe.into()); }
+                self.requests.extend_from_slice(buf); Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        let peer = |reply: &str, write_fails| BufReader::new(FakePeer {
+            replies: io::Cursor::new(reply.as_bytes().to_vec()), requests: Vec::new(), write_fails,
+        });
+        for on in [true, false] {
+            let mut ipc = peer("{\"request_id\":99,\"error\":\"success\"}\n{\"request_id\":1,\"error\":\"property error\"}\n{\"request_id\":2,\"error\":\"success\",\"data\":false}\n", false);
+            let mut serial = 0;
+            let mut events = PlaybackEvents::default();
+            events.note_readback(Some(false), ClockStamp::now());
+            assert!(!pause_peer(&mut ipc, &mut serial, &mut events, on).unwrap());
+            assert!(events.playing_at.is_none() && !events.end().unwrap());
+            assert_eq!(rpc_exchange(&mut ipc, &mut serial, &mut events, json!(["get_property", "pause"])).unwrap(),
+                Some(json!(false)));
+            assert_eq!(serial, 2);
+            let writes = String::from_utf8(ipc.get_ref().requests.clone()).unwrap();
+            assert_eq!(writes.lines().count(), 2, "no replay");
+        }
+        for (reply, write_fails) in [
+            ("", false), ("", true), ("{\"request_id\":1}\n", false),
+            ("{\"request_id\":2,\"error\":\"success\"}\n", false),
+        ] {
+            let mut ipc = peer(reply, write_fails);
+            assert!(pause_peer(&mut ipc, &mut 0, &mut PlaybackEvents::default(), true).is_err());
+        }
+        let mut ipc = peer("{\"event\":\"end-file\",\"playlist_entry_id\":7,\"reason\":\"eof\"}\n{\"request_id\":1,\"error\":\"property error\"}\n", false);
+        let mut events = PlaybackEvents::default();
+        events.bind_entry(Some(7));
+        events.note_readback(Some(false), ClockStamp::now());
+        assert!(!pause_peer(&mut ipc, &mut 0, &mut events, false).unwrap());
+        assert!(events.end().is_err(), "unconfirmed playback must not advance on EOF");
     }
 
     #[test]

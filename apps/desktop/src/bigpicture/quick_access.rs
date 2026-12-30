@@ -2011,7 +2011,9 @@ struct SectionState {
     scroll: Scroller,
     // Once the user scrolls away, don't pull this row back until focus moves.
     steam_manual_row: Option<Id>,
+    perf_focus_owner: Option<Id>,
     soundtrack_presented: QamPresentedGate<QamSoundtrackPaintKey>,
+    soundtrack_resume: Option<QamSoundtrackResume>,
     soundtrack_return_seed: Option<(QamSoundtrackScope, QamSoundtrackBookmark)>,
 }
 
@@ -2112,6 +2114,19 @@ fn take_steam_sticky_header(ctx: &egui::Context) -> Option<StickyDeckyHeader> {
 }
 
 impl SectionState {
+    // The same widget IDs are re-used by different games. A fresh edit gate
+    // blocks the last click, but cannot by itself retire logical focus/scroll.
+    fn bind_performance_focus(&mut self, owner: Id) -> bool {
+        if self.perf_focus_owner.replace(owner).is_none_or(|old| old == owner) {
+            return false;
+        }
+        self.focus.clear_page_geometry();
+        self.focus.current = self.focus.current.filter(|id| is_qa_tab(*id));
+        self.scroll = Scroller::default();
+        self.steam_manual_row = None;
+        true
+    }
+
     fn finish_performance_view(&mut self, was_basic: bool, basic: bool) {
         // The per-game switch above this button is added/removed on the next
         // paint. A manual offset for the old face must not suppress its reveal.
@@ -3023,6 +3038,7 @@ fn settle_qam_soundtrack_return(
 #[derive(Clone, Copy, PartialEq)]
 struct QamSoundtrackPaintKey {
     scope: QamSoundtrackScope,
+    token: u64,
     shown: QamSoundtrackWitness,
     card: Rect,
     clip: Rect,
@@ -3034,7 +3050,7 @@ struct QamSoundtrackPaintKey {
 impl QamSoundtrackPaintKey {
     fn identity(self) -> Id {
         Id::unique((
-            "bp-qa", "soundtrack-live", self.scope, self.shown.app_id, self.shown.generation,
+            "bp-qa", "soundtrack-live", self.scope, self.token, self.shown.app_id, self.shown.generation,
         ))
     }
 
@@ -3082,6 +3098,140 @@ fn retire_qam_soundtrack_focus(
     rows.focus.take_press();
     rows.focus.retire_drawer_pointer_for_repaint();
     rows.focus.redirect_direction(browse);
+}
+
+#[derive(Clone, Copy)]
+struct QamSoundtrackResume {
+    key: QamSoundtrackPaintKey,
+    focus: Id,
+    may_switch: bool,
+}
+
+impl QamSoundtrackResume {
+    fn capture(key: QamSoundtrackPaintKey, focus: Option<Id>, may_switch: bool) -> Option<Self> {
+        Some(Self { key, focus: focus.filter(|id| key.has_action_focus(*id))?, may_switch })
+    }
+
+    fn matches(self, scope: QamSoundtrackScope, token: u64, app_id: AppId, generation: u64) -> bool {
+        self.key.scope == scope && self.key.token == token && self.key.shown.app_id == app_id
+            && self.key.shown.generation == generation
+    }
+
+    fn target(self, next: QamSoundtrackPaintKey) -> Option<Id> {
+        if self.key.scope != next.scope || self.key.token != next.token
+            || self.key.shown.app_id != next.shown.app_id
+            || !(next.shown.generation == self.key.shown.generation
+                || (self.may_switch && next.shown.generation > self.key.shown.generation))
+        {
+            return None;
+        }
+        if self.key.detail_id() == Some(self.focus) {
+            return next.detail_id().filter(|id| *id == self.focus);
+        }
+        if let Some(n) = self.key.shown.controls().into_iter().position(|(action, available)| {
+            available && self.key.identity().with(action) == self.focus
+        }) {
+            // Pause and Resume share a semantic slot but never an activation.
+            let (action, available) = next.shown.controls()[n];
+            return available.then(|| next.identity().with(action));
+        }
+        (0..5).find_map(|n| {
+            let id = next.field_id(n);
+            (self.key.field_id(n) == self.focus && next.has_action_focus(id)).then_some(id)
+        })
+    }
+}
+
+fn retire_qam_soundtrack_resume(
+    rows: &mut DrawerRows<'_>, resume: &mut Option<QamSoundtrackResume>, admit_input: bool,
+) {
+    if let Some(old) = resume.take() && admit_input {
+        retire_qam_soundtrack_focus(rows, Some(old.key), None);
+    }
+}
+
+fn paint_qam_soundtrack_wait(
+    rows: &mut DrawerRows<'_>, resume: Option<QamSoundtrackResume>, first: bool,
+) {
+    let id = resume.map(|hold| hold.focus).filter(|id| rows.focus.current == Some(*id));
+    if first {
+        // Idle Browse moves while the live card is withheld. Suppress the
+        // old edge even when it was not from this drawer.
+        rows.focus.take_press();
+        rows.focus.retire_drawer_pointer_for_repaint();
+    }
+    let y = rows.y;
+    rows.caption(t!("Pending"));
+    if let Some(id) = id {
+        rows.focus.take_press();
+        // Preserve logical focus with an inert, metadata-free row.
+        let rect = Rect::from_min_max(pos2(rows.span.min, y), pos2(rows.span.max, rows.y));
+        let _ = rows.focus.item(rows.ui, id, rect, Rect::NOTHING, rows.place);
+        rows.focus.hide_ring();
+    }
+}
+
+fn show_qam_soundtrack_pending(
+    rows: &mut DrawerRows<'_>, gate: &mut QamPresentedGate<QamSoundtrackPaintKey>,
+    resume: &mut Option<QamSoundtrackResume>, scope: QamSoundtrackScope,
+    token: u64, app_id: AppId, generation: u64, may_switch: bool, frame: u64,
+    admit_input: bool,
+) {
+    if !admit_input || !rows.active || !rows.ui.is_enabled() || !rows.ui.is_visible()
+        || rows.ui.is_sizing_pass() || rows.ui.ctx().will_discard()
+    {
+        retire_qam_soundtrack_resume(rows, resume, admit_input);
+        retire_qam_soundtrack_source(rows, gate, frame, admit_input, false);
+        return;
+    }
+    if resume.is_some_and(|old| !old.matches(scope, token, app_id, generation)) {
+        retire_qam_soundtrack_resume(rows, resume, admit_input);
+    }
+    if let Some(key) = gate.scope {
+        if key.scope == scope && key.token == token && key.shown.app_id == app_id
+            && key.shown.generation == generation
+        {
+            *resume = QamSoundtrackResume::capture(key, rows.focus.current, may_switch);
+        } else {
+            retire_qam_soundtrack_focus(rows, Some(key), None);
+        }
+    }
+    let first = gate.scope.is_some();
+    gate.observe(None, frame);
+    paint_qam_soundtrack_wait(rows, *resume, first);
+}
+
+// Only the confirmed, visible replacement may recover semantic focus. In
+// particular, an old held/released edge cannot follow a new gen or Pause/Resume.
+fn prepare_qam_soundtrack_ready_focus(
+    rows: &mut DrawerRows<'_>, gate: &mut QamPresentedGate<QamSoundtrackPaintKey>,
+    resume: &mut Option<QamSoundtrackResume>, key: QamSoundtrackPaintKey, frame: u64,
+    visible: bool, neutral: bool, admit_input: bool,
+) -> bool {
+    let Some(old) = resume.take() else {
+        if admit_input { retire_qam_soundtrack_focus(rows, gate.scope, Some(key)); }
+        return true;
+    };
+    if rows.focus.current != Some(old.focus) {
+        return true;
+    }
+    let Some(target) = old.target(key).filter(|_| visible) else {
+        if admit_input { retire_qam_soundtrack_focus(rows, Some(old.key), None); }
+        return true;
+    };
+    if !neutral {
+        *resume = Some(old);
+        rows.y = key.card.top();
+        gate.observe(None, frame);
+        paint_qam_soundtrack_wait(rows, *resume, false);
+        return false;
+    }
+    rows.focus.take_press();
+    rows.focus.retire_drawer_pointer_for_repaint();
+    if target != old.focus {
+        rows.focus.redirect_direction(target);
+    }
+    true
 }
 
 fn retire_qam_soundtrack_source(
@@ -3203,6 +3353,7 @@ fn draw_qam_soundtrack(
     rows: &mut DrawerRows<'_>,
     app: &crate::app::SteamApp,
     gate: &mut QamPresentedGate<QamSoundtrackPaintKey>,
+    resume: &mut Option<QamSoundtrackResume>,
     return_seed: &mut Option<(QamSoundtrackScope, QamSoundtrackBookmark)>,
     scope: Option<QamSoundtrackScope>,
     admit_input: bool,
@@ -3215,6 +3366,7 @@ fn draw_qam_soundtrack(
     let frame = ctx.cumulative_frame_nr();
     let Some(scope) = scope else {
         settle_qam_soundtrack_return(rows, return_seed, None, None);
+        retire_qam_soundtrack_resume(rows, resume, admit_input);
         retire_qam_soundtrack_source(rows, gate, frame, admit_input, false);
         return None;
     };
@@ -3222,11 +3374,22 @@ fn draw_qam_soundtrack(
     if cfg!(target_os = "linux") {
         ctx.request_repaint_after(Duration::from_millis(250));
     }
-    let Some(snapshot) = super::soundtrack::snapshot(app) else {
-        settle_qam_soundtrack_return(rows, return_seed, Some(scope), None);
-        retire_qam_soundtrack_source(rows, gate, frame, admit_input, false);
-        if super::soundtrack::qam_output_unconfirmed(app) { rows.caption(t!("Player output not confirmed")); }
-        return None;
+    use super::soundtrack::{QamReadback, Transport};
+    let (token, snapshot) = match super::soundtrack::qam_readback(app) {
+        Some(QamReadback::Ready { token, snapshot }) => (token, snapshot),
+        Some(QamReadback::Pending { token, app_id, generation, may_switch }) => {
+            show_qam_soundtrack_pending(
+                rows, gate, resume, scope, token, app_id, generation, may_switch, frame, admit_input,
+            );
+            return None;
+        }
+        None => {
+            settle_qam_soundtrack_return(rows, return_seed, Some(scope), None);
+            retire_qam_soundtrack_resume(rows, resume, admit_input);
+            retire_qam_soundtrack_source(rows, gate, frame, admit_input, false);
+            if super::soundtrack::qam_output_unconfirmed(app) { rows.caption(t!("Player output not confirmed")); }
+            return None;
+        }
     };
     let shown = QamSoundtrackWitness::from_snapshot(&snapshot);
     let metadata = qam_soundtrack_metadata(&app.state, &snapshot);
@@ -3234,6 +3397,7 @@ fn draw_qam_soundtrack(
     let card = rows.next_rect(if detail.is_some() { 138.0 } else { 90.0 });
     let Some(layout) = qam::panel_paint::SoundtrackCardLayout::new(card, rows.s, detail.is_some()) else {
         settle_qam_soundtrack_return(rows, return_seed, Some(scope), None);
+        retire_qam_soundtrack_resume(rows, resume, admit_input);
         retire_qam_soundtrack_source(rows, gate, frame, admit_input, false);
         return None;
     };
@@ -3245,9 +3409,9 @@ fn draw_qam_soundtrack(
         qam::rail::complete_activity_row(rect, clip).is_some());
     let detail_full = detail.is_some() && qam::rail::complete_activity_row(layout.title, clip).is_some();
     let visible = admit_input && (transport_full || detail_full || field_full) && rows.active && rows.ui.is_enabled()
-        && rows.ui.is_visible() && !ctx.will_discard();
+        && rows.ui.is_visible() && !rows.ui.is_sizing_pass() && !ctx.will_discard();
     let key = QamSoundtrackPaintKey {
-        scope, shown, card, clip, detail,
+        scope, token, shown, card, clip, detail,
         settings: extra.as_ref().map(|(c,s)|(*s,c.duration_ms,c.seekable)),
         paint_metrics: (rows.s.to_bits(), ctx.pixels_per_point().to_bits()),
     };
@@ -3259,15 +3423,35 @@ fn draw_qam_soundtrack(
     let confirmed = (key.settings == super::soundtrack::qam_controls(app, snapshot.generation)
         .map(|(c,s)|(s,c.duration_ms,c.seekable))).then(||super::soundtrack::snapshot(app)).flatten();
     let Some(cover) = qam_soundtrack_confirm_paint(&snapshot, candidate, confirmed) else {
-        settle_qam_soundtrack_return(rows, return_seed, Some(scope), None);
-        retire_qam_soundtrack_source(rows, gate, frame, admit_input, true);
-        // Discard the speculative card layout before registering idle Browse.
+        // Discard speculative geometry. A command may have entered pending
+        // during the independent paint recheck.
         rows.y = card.top();
+        if let Some(QamReadback::Pending { token, app_id, generation, may_switch }) =
+            super::soundtrack::qam_readback(app)
+        {
+            show_qam_soundtrack_pending(
+                rows, gate, resume, scope, token, app_id, generation, may_switch, frame, admit_input,
+            );
+        } else {
+            settle_qam_soundtrack_return(rows, return_seed, Some(scope), None);
+            retire_qam_soundtrack_resume(rows, resume, admit_input);
+            retire_qam_soundtrack_source(rows, gate, frame, admit_input, true);
+        }
         ctx.request_repaint();
         return None;
     };
+    let pointer_neutral = rows.ui.input(|i| {
+        !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
+            && !i.events.iter().any(|e| matches!(e, egui::Event::Touch {
+                phase: egui::TouchPhase::Start | egui::TouchPhase::End | egui::TouchPhase::Cancel, ..
+            }))
+    });
+    if !prepare_qam_soundtrack_ready_focus(
+        rows, gate, resume, key, frame, visible, input_neutral && pointer_neutral, admit_input,
+    ) {
+        return None;
+    }
     settle_qam_soundtrack_return(rows, return_seed, Some(scope), detail);
-    if admit_input { retire_qam_soundtrack_focus(rows, gate.scope, Some(key)); }
     let armed = gate.observe(visible.then_some(key), frame);
     let (intent, pressed) = qam::activity::soundtrack_card(
         rows, card, layout, &snapshot.title, metadata.as_ref().map(|m| m.album), cover,
@@ -3282,7 +3466,9 @@ fn draw_qam_soundtrack(
         ctx.request_repaint();
         if key.settings == super::soundtrack::qam_controls(app, snapshot.generation).map(|(c,s)|(s,c.duration_ms,c.seekable))
             && super::soundtrack::snapshot(app).as_ref() == Some(&snapshot) {
-            let _accepted = super::soundtrack::transport(app, snapshot.generation, change);
+            if super::soundtrack::transport(app, snapshot.generation, change) {
+                *resume = QamSoundtrackResume::capture(key, rows.focus.current, false);
+            }
         }
         return None;
     }
@@ -3299,15 +3485,16 @@ fn draw_qam_soundtrack(
             }
             Intent::Transport(action) => {
                 if let Some(command) = qam_soundtrack_command(shown, QamSoundtrackWitness::from_snapshot(&current), action) {
-                    let _accepted = super::soundtrack::transport(app, shown.generation, command);
+                    if super::soundtrack::transport(app, shown.generation, command) {
+                        *resume = QamSoundtrackResume::capture(
+                            key, rows.focus.current, matches!(command, Transport::Next | Transport::Previous),
+                        );
+                    }
                 }
                 None
             }
         }
     } else {
-        let pointer_neutral = rows.ui.input(|i| {
-            !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
-        });
         if gate.presented(frame, visible, pointer_neutral && input_neutral && !pressed && !field_pressed) {
             ctx.request_repaint();
         }
@@ -3632,7 +3819,7 @@ fn w52_qam_soundtrack_only_retires_focus_from_the_obsolete_card_action() {
         app_id: 1, generation: 7, paused: false, can_previous: false, can_next: true,
     };
     let key = QamSoundtrackPaintKey {
-        scope, shown, card: Rect::from_min_size(pos2(10.0, 20.0), vec2(260.0, 90.0)),
+        scope, token: 1, shown, card: Rect::from_min_size(pos2(10.0, 20.0), vec2(260.0, 90.0)),
         clip: Rect::EVERYTHING, paint_metrics: (0, 0), detail: None, settings: None,
     };
     let focused = Some(key.identity().with(A::Pause));
@@ -3683,7 +3870,7 @@ fn w44_qam_soundtrack_requires_current_neutral_paint_and_retires_covered_input()
         app_id: 1, generation: 7, paused: false, can_previous: true, can_next: true,
     };
     let card = Rect::from_min_size(pos2(10.0, 20.0), vec2(260.0, 90.0));
-    let key = QamSoundtrackPaintKey { scope, shown, card, clip: Rect::EVERYTHING, paint_metrics: (0, 0), detail: None, settings: None };
+    let key = QamSoundtrackPaintKey { scope, token: 1, shown, card, clip: Rect::EVERYTHING, paint_metrics: (0, 0), detail: None, settings: None };
     let mut gate = QamPresentedGate::default();
     assert!(!gate.observe(Some(key), 30));
     assert!(!gate.presented(30, true, false));
@@ -3702,6 +3889,80 @@ fn w44_qam_soundtrack_requires_current_neutral_paint_and_retires_covered_input()
     assert!(!gate.observe(Some(replaced), 35));
 }
 
+
+#[test]
+fn m29j_qam_soundtrack_wait_requires_new_neutral_and_visible_press() {
+    use qam::activity::{SoundtrackAction as A, SoundtrackCardIntent};
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let theme = ui::Theme::daylight();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(540.0, 350.0));
+    let scope = QamSoundtrackScope { owner: 9, login: 1, drawer: 6, visit: 2, page: 3,
+        wake: 4, viewport: egui::ViewportId::ROOT };
+    let key = QamSoundtrackPaintKey {
+        scope, token: 17, shown: QamSoundtrackWitness {
+            app_id: 8, generation: 1, paused: false, can_previous: true, can_next: true,
+        },
+        card: Rect::from_min_size(pos2(36.0, 36.0), vec2(268.0, 135.0)),
+        clip: screen, paint_metrics: (0, 0), detail: None, settings: None,
+    };
+    let next = QamSoundtrackPaintKey { shown: QamSoundtrackWitness { generation: 2, ..key.shown }, ..key };
+    let from = key.identity().with(A::Next);
+    let to = next.identity().with(A::Next);
+    let pause = QamSoundtrackResume::capture(key, Some(key.identity().with(A::Pause)), false).unwrap();
+    let paused = QamSoundtrackPaintKey { shown: QamSoundtrackWitness { paused: true, ..key.shown }, ..key };
+    assert_eq!(pause.target(paused), Some(paused.identity().with(A::Resume)));
+    assert_eq!(pause.target(next), None);
+    let hold = QamSoundtrackResume::capture(key, Some(from), true).unwrap();
+    assert_eq!(hold.target(next), Some(to));
+    for other in [
+        QamSoundtrackPaintKey { token: 99, ..next },
+        QamSoundtrackPaintKey { scope: QamSoundtrackScope { login: 2, ..scope }, ..next },
+        QamSoundtrackPaintKey { scope: QamSoundtrackScope { drawer: 7, ..scope }, ..next },
+        QamSoundtrackPaintKey { scope: QamSoundtrackScope { visit: 3, ..scope }, ..next },
+        QamSoundtrackPaintKey { shown: QamSoundtrackWitness { can_next: false, ..next.shown }, ..next },
+    ] {
+        assert_eq!(hold.target(other), None, "no replacement/foreign/unavailable focus");
+    }
+    let mut gate = QamPresentedGate::default();
+    let mut resume = None;
+    let mut focus = Focus::default();
+    focus.current = Some(from);
+    let mut draw = |view: Option<QamSoundtrackPaintKey>, a: bool, neutral: bool| {
+        let mut result = (None, None);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let frame = ui.ctx().cumulative_frame_nr();
+            focus.begin(ui, None, a);
+            let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen,
+                span: Rangef::new(key.card.left(), key.card.right()), y: key.card.top(),
+                s: 1.5, active: true, place: Place::Page, open_style: true };
+            if let Some(view) = view {
+                if prepare_qam_soundtrack_ready_focus(&mut rows, &mut gate, &mut resume, view, frame, true, neutral, true) {
+                    let layout = qam::panel_paint::SoundtrackCardLayout::new(view.card, rows.s, false).unwrap();
+                    let armed = gate.observe(Some(view), frame);
+                    let (intent, pressed) = qam::activity::soundtrack_card(
+                        &mut rows, view.card, layout, "Synthetic", None, None, view.identity(), None,
+                        view.shown.controls(), false, armed,
+                    );
+                    gate.presented(frame, true, neutral && !pressed);
+                    result.0 = intent;
+                }
+            } else {
+                show_qam_soundtrack_pending(&mut rows, &mut gate, &mut resume, scope, key.token,
+                    key.shown.app_id, key.shown.generation, true, frame, true);
+                assert!(rows.focus.exists(from));
+            }
+            result.1 = rows.focus.current;
+        });
+        out.textures_delta.clear();
+        result
+    };
+    assert_eq!(draw(Some(key), false, true), (None, Some(from)));
+    assert_eq!(draw(None, true, false), (None, Some(from)));
+    assert_eq!(draw(Some(next), true, false), (None, Some(from)));
+    assert_eq!(draw(Some(next), false, true), (None, Some(to)));
+    assert_eq!(draw(Some(next), true, false), (Some(SoundtrackCardIntent::Transport(A::Next)), Some(to)));
+}
 
 // A queued input must not authorize a replacement game, account, or cover.
 // The new owner must paint a separate neutral frame before accepting input.
@@ -7212,6 +7473,31 @@ fn w21_native_qam_footer_witness_rejects_another_pass_or_viewport() {
 }
 
 #[test]
+fn w53_performance_owner_change_retires_content_focus_and_manual_scroll_only_on_handoff() {
+    let mut section = SectionState::default();
+    let game = |app: u32, revision: u64| Id::new((app, revision));
+    let row = qa_id("perf-cpu-scheduler-override");
+    let rail = SteamRailTab::Performance.tab_id();
+    for (old, next) in [(game(10, 1), game(20, 2)), (game(20, 2), game(20, 3))] {
+        assert!(!section.bind_performance_focus(old));
+        section.focus.current = Some(row);
+        section.steam_manual_row = Some(row);
+        section.scroll.pos = 200.0;
+        section.scroll.target = 220.0;
+        assert!(!section.bind_performance_focus(old));
+        assert_eq!(section.focus.current, Some(row));
+        assert_eq!(section.scroll.target, 220.0);
+        assert!(section.bind_performance_focus(next));
+        assert_eq!(section.focus.current, None);
+        assert_eq!(section.steam_manual_row, None);
+        assert_eq!((section.scroll.pos, section.scroll.target), (0.0, 0.0));
+    }
+    section.focus.current = Some(rail);
+    assert!(section.bind_performance_focus(game(0, 4)));
+    assert_eq!(section.focus.current, Some(rail));
+}
+
+#[test]
 fn w21_qam_reveal_uses_content_coords_and_stays_clamped() {
     let mut section = SectionState::default();
     let view = Rect::from_min_max(pos2(1260.0, 500.0), pos2(1910.0, 600.0));
@@ -7723,6 +8009,21 @@ fn show_with_geometry(
         section.focus.by_pointer = false;
     }
     let playing = f.app.state.playing;
+    let perf_app = if active_section != Section::Performance || help_active || voice_active {
+        None
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        perf_profile_app_for_playback(playing, &bp.page(), bp.playback)
+    } else { perf_profile_app(playing, &bp.page()) };
+    let perf_owner_changed = steam_skin && active_steam_tab == SteamRailTab::Performance
+        && section.bind_performance_focus(Id::new((preset_scope.owner, preset_scope.launch_epoch,
+            scope_login, playing, perf_app, preset_scope.revision, scope_game_instance)));
+    let active = active && !perf_owner_changed;
+    if perf_owner_changed {
+        // Retire the old game's disclosure, not its saved profile or view preference.
+        drawer.perf_profile.retire_profile_controls();
+        input.suppress_body_actions();
+        ui.ctx().request_repaint();
+    }
     if steam_skin && !rail_ready {
         if !rail_focus_handoff { input.enter_decky_body = false; }
         if section.focus.current.is_some_and(is_qa_tab) { input.press = false; }
@@ -7969,10 +8270,10 @@ fn show_with_geometry(
     let mut body_ui = clipped_child(ui, viewport, body_clip);
     let wheel_in_body = body_ui.rect_contains_pointer(viewport.intersect(body_ui.clip_rect()))
         && body_ui.input(|i| i.smooth_scroll_delta.y != 0.0);
-    let manual_scroll = !native_recalling && !settings_recalling && (input.stick != 0.0 || wheel_in_body);
+    let manual_scroll = !perf_owner_changed && !native_recalling && !settings_recalling && (input.stick != 0.0 || wheel_in_body);
     let mut pending_row_reveal = None;
     let mut revealed_row_focused = false;
-    let body_active = qam_body_input_active(&mut body_ui, active, body_input_blocked || !scoped_input_active);
+    let body_active = qam_body_input_active(&mut body_ui, active, body_input_blocked || !scoped_input_active || perf_owner_changed);
     let mut close = header_close;
     let mut voice_origin = None;
     let mut soundtrack_opened = false;
@@ -8302,9 +8603,6 @@ fn show_with_geometry(
                 }
             }
             Section::Performance => {
-                let perf_app = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-                    perf_profile_app_for_playback(playing, &bp.page(), bp.playback)
-                } else { perf_profile_app(playing, &bp.page()) };
                 let launch = perf_profile::launch_preference(&rows, bp, f, perf_app);
                 // A visible QAM covers the actual game: an old presented
                 // receipt cannot remain a current success under that cover.
@@ -8465,7 +8763,8 @@ fn show_with_geometry(
                     && input.dir.is_none() && input.stick == 0.0;
                 let neutral = !input.press && input.dir.is_none() && input.stick == 0.0;
                 let detail = draw_qam_soundtrack(
-                    &mut rows, f.app, &mut section.soundtrack_presented, &mut section.soundtrack_return_seed,
+                    &mut rows, f.app, &mut section.soundtrack_presented, &mut section.soundtrack_resume,
+                    &mut section.soundtrack_return_seed,
                     scope, admit, detail_admit, neutral, step,
                 );
                 if let Some(detail) = detail
@@ -8480,6 +8779,7 @@ fn show_with_geometry(
                     ).0;
                     if browse && bp.browse_soundtracks_from_qam(f.now) {
                         section.soundtrack_presented = QamPresentedGate::default();
+                        section.soundtrack_resume = None;
                         play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
                         true
                     } else {
@@ -10063,6 +10363,7 @@ struct QamPerfEditFrame {
     // Painted mode and filter track, including the exact selected and admissible stops.
     profile_rails: [Option<(Id, Rect, Rect, usize, u8)>; 2],
     half_rate_proof: Option<Id>,
+    reset_contact: Option<super::RecordingContactDown>,
     boundary: Option<QamPerfBoundary>,
 }
 
@@ -10090,7 +10391,7 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             color_output: None,
             color_rails: [None; 2], gpu_proof: None, gpu_rail: None, profile_rails: [None; 2],
-            half_rate_proof: None, boundary: None,
+            half_rate_proof: None, reset_contact: None, boundary: None,
         });
     });
 }
@@ -10123,6 +10424,7 @@ fn fence_qam_perf_boundary(rows: &mut DrawerRows<'_>, boundary: QamPerfBoundary)
         frame.gpu_rail = None;
         frame.profile_rails = [None; 2];
         frame.half_rate_proof = None;
+        frame.reset_contact = None;
         gate.reveal = None;
         true
     });
@@ -10176,6 +10478,7 @@ fn qam_perf_edit_profile(
                 frame.gpu_rail = None;
                 frame.profile_rails = [None; 2];
                 frame.half_rate_proof = None;
+                frame.reset_contact = None;
                 frame.profile = profile;
             }
         }
@@ -10306,7 +10609,10 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
     let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
     let primary = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
     let down = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
-    let (number, capture_owner, field, stable, touch_enabled, wake, a, delta) = ctx.data_mut(|data| {
+    let reset = item == qa_id("perf-profile-reset");
+    let reset_surface = !reset || (rows.ui.is_visible() && super::handoff::focused(ctx));
+    let now = ctx.cumulative_frame_nr();
+    let (number, capture_owner, field, stable, touch_enabled, wake, a, delta, prior_contact) = ctx.data_mut(|data| {
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
         let frame = gate.current.as_mut()?;
         // The field paint intentionally bleeds past the pane by one scaled
@@ -10320,7 +10626,8 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
         let is_color = item == qa_id("display-color-preset");
         let is_gpu = is_gpu_perf_edit(item);
         let is_half_rate = is_half_rate_perf_edit(item);
-        let eligible = full && frame.input.eligible && !discard
+        let eligible = full && frame.input.eligible && !discard && reset_surface
+            && (!reset || (frame.number == now && frame.profile.is_some_and(|(_, basic, _)| !basic)))
             && (!is_half_rate || frame.half_rate_proof.is_some())
             && (!is_color || frame.color_revision.is_some())
             && (!is_gpu || frame.gpu_proof.as_ref().is_some_and(|proof|
@@ -10347,16 +10654,32 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
         let owner = if is_color { owner.with(frame.color_revision) } else { owner };
         let owner = if is_half_rate { owner.with(frame.half_rate_proof) } else { owner };
         Some((frame.number, owner, field, stable,
-            frame.input.touch, wake, a, delta))
+            frame.input.touch, wake, a, delta, gate.previous.as_ref().and_then(|f| f.reset_contact)))
     })?;
     if wake {
         ctx.request_repaint();
     }
     // Egui's clicked flag (or controller Focus) alone is not a touch proof:
     // the press, path and release must stay on the same settled scoped field.
-    let (touch, _) = primitives::visible_selection_pointer(
-        rows.ui, capture_owner, field, clip, stable && touch_enabled, primary, down,
-    );
+    let touch = if reset {
+        // A destructive footer must also retain the physical finger, not just
+        // its projected primary button (another finger may lift at the same spot).
+        let global_field = ctx.layer_transform_to_global(rows.ui.layer_id()).unwrap_or_default() * field;
+        let (held, released) = rows.ui.input(|i| super::recording_contact_edges(
+            &i.raw.events, global_field, prior_contact, stable && touch_enabled,
+        ));
+        ctx.data_mut(|data| {
+            let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+            if let Some(frame) = &mut gate.current {
+                frame.reset_contact = held.filter(|_| down);
+            }
+        });
+        primary && released
+    } else {
+        primitives::visible_selection_pointer(
+            rows.ui, capture_owner, field, clip, stable && touch_enabled, primary, down,
+        ).0
+    };
     if !stable || !(a || touch || delta != 0) {
         return Some(0);
     }
@@ -10789,7 +11112,7 @@ pub(super) fn qa_button(
         rows.s,
         &palette,
     );
-    if is_gpu_perf_edit(id) {
+    if is_gpu_perf_edit(id) || id == qa_id("perf-profile-reset") {
         return qam_perf_row_edit(rows, Step { item: None, delta: 0 }, id, rect, &hit)
             .is_some_and(|direction| direction > 1);
     }

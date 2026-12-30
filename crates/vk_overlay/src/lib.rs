@@ -1040,7 +1040,13 @@ mod layer {
                 }
                 return None;
             };
-            let (done_sem, shot_res) = with_queue(queue, || renderer.process_present(queue, img_idx, wait_sems, frame.as_ref(), tex_ops, take_shot));
+            let (done_sem, shot_res) = with_queue(queue, || {
+                if matches!(target, Some(SurfaceKind::Wayland)) {
+                    renderer.process_native_present(queue, img_idx, wait_sems, frame.as_ref(), tex_ops, take_shot)
+                } else {
+                    renderer.process_present(queue, img_idx, wait_sems, frame.as_ref(), tex_ops, take_shot)
+                }
+            });
             drew_overlay = done_sem.is_some() && renderer.submitted_overlay_draw();
             match shot_res {
                 Some(Ok((w, h, rgb))) => net::shared().send_screenshot_rgb(w, h, rgb),

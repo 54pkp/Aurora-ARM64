@@ -320,6 +320,7 @@ impl Host {
             surface_epoch: 0,
             input_epoch:0,
             navigation: Default::default(),
+            navigation_first_frame_pending: false,
             first_menu_callback: false,
             menu_keyboard_entered: std::cell::Cell::new(false),
             menu_keyboard_revoked: std::cell::Cell::new(false),
@@ -482,6 +483,9 @@ struct State {
     surface_epoch: u64,
     input_epoch:u64,
     navigation: navigation::Route,
+    // Grant messages may precede the sync receipt. No native input is sent
+    // from this pending surface until its first confirmed buffer is committed.
+    navigation_first_frame_pending: bool,
     first_menu_callback: bool,
     // Actual keyboard Enter/Leave of our native menu surface. A former
     // exclusive lease cannot be revived when another layer takes the seat.
@@ -502,7 +506,15 @@ struct State {
     clipboard: text::ClipboardState,
 }
 
+fn surface_input_current(phase: WorkerPhase, navigation_pending: bool, configured: bool, input_epoch: u64) -> bool {
+    phase == WorkerPhase::Active && !navigation_pending && configured && input_epoch != 0
+}
+
 impl State {
+    fn input_current(&self) -> bool {
+        surface_input_current(self.phase, self.navigation_first_frame_pending, self.size.is_some(), self.input_epoch)
+    }
+
     fn finish_commit(&self, ok: bool) {
         if let Some(result) = self.commit_latch.finish(ok) { self.send(result); }
     }
@@ -510,7 +522,7 @@ impl State {
     fn media_key(&self, key: eframe::NativeMediaKey) {
         use crate::odin_resume::Input;
         let wake = Input::current_stamp(&self.repaint.main);
-        if self.phase == WorkerPhase::Active && self.size.is_some() && self.input_epoch != 0
+        if self.input_current()
             && Input::queued_native_edge_current(&self.repaint.main, wake)
             && let Some(ticket) = crate::bigpicture::soundtrack::capture_media_key(key)
         {
@@ -520,7 +532,7 @@ impl State {
 
     fn send(&self, message: Message) {
         let message=match message {
-            Message::Input(event) if self.phase==WorkerPhase::Active && self.size.is_some() && self.input_epoch!=0=>
+            Message::Input(event) if self.input_current()=>
                 Message::InputStamped(self.input_epoch,event),
             Message::Input(_)=>return,
             other=>other,
@@ -915,6 +927,171 @@ fn commit_acknowledged(
     }
 }
 
+// The same worker owns navigation, configure, input and teardown. Never use
+// a blocking roundtrip for the first-frame acquire: the compositor may not
+// answer, or a Hide/physical capture revocation may happen while it waits.
+const NAVIGATION_SYNC_TIMEOUT: Duration = Duration::from_millis(320);
+const NAVIGATION_TEARDOWN_TIMEOUT: Duration = Duration::from_millis(120);
+const NAVIGATION_POLL_SLICE_MS: u128 = 20;
+const NAVIGATION_DEFERRED_LIMIT: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavigationSyncStep { Wait, Confirmed, Abort }
+fn navigation_sync_step(ack: bool, current: bool, controls_live: bool,
+    deadline_elapsed: bool, quiescent: bool) -> NavigationSyncStep {
+    // Cancellation/timeout has priority over a confirmation already queued
+    // in the same dispatch. Confirmation is not authority after revocation.
+    if !current || !controls_live || deadline_elapsed {
+        NavigationSyncStep::Abort
+    } else if ack && quiescent {
+        NavigationSyncStep::Confirmed
+    } else {
+        NavigationSyncStep::Wait
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavigationFirstFrame { Granted, Refused, Abort }
+fn navigation_first_frame(confirmed: bool, granted: bool) -> NavigationFirstFrame {
+    if !confirmed { NavigationFirstFrame::Abort }
+    else if granted { NavigationFirstFrame::Granted }
+    else { NavigationFirstFrame::Refused }
+}
+
+// Preserve harmless commands and their texture order. A bounded deferred
+// backlog is enough for one first-frame negotiation; pressure aborts rather
+// than growing the worker or dropping individual texture updates on a warm pool.
+fn drain_navigation_controls(frames: &Receiver<Work>, deferred: &mut std::collections::VecDeque<Work>) -> bool {
+    loop {
+        match frames.try_recv() {
+            Ok(Work::Hide) | Err(mpsc::TryRecvError::Disconnected) => return false,
+            Err(mpsc::TryRecvError::Empty) => return true,
+            Ok(work) if deferred.len() < NAVIGATION_DEFERRED_LIMIT => deferred.push_back(work),
+            Ok(_) => return false,
+        }
+    }
+}
+
+// Recheck the actual wake socket immediately before acquire and before swap:
+// Host::close may shut it down without sending Work::Hide or dropping Sender.
+fn navigation_controls_current(wake: &mut UnixStream, frames: &Receiver<Work>,
+    deferred: &mut std::collections::VecDeque<Work>) -> bool {
+    use std::io::Read;
+    if !drain_navigation_controls(frames, deferred) { return false; }
+    let mut fd = libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: the only descriptor remains live; poll writes revents only.
+    let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+    if ready < 0 { return false; }
+    if ready == 0 { return drain_navigation_controls(frames, deferred); }
+    if fd.revents != libc::POLLIN { return false; }
+    let mut bytes = [0u8; 16];
+    match wake.read(&mut bytes) {
+        Ok(n) if n > 0 => drain_navigation_controls(frames, deferred),
+        _ => false,
+    }
+}
+
+fn navigation_frame_current(state: &State, ticket: &Navigation, epoch: u64, size: [u32; 2]) -> bool {
+    state.phase == WorkerPhase::Active && !state.closed && !state.menu_keyboard_revoked.get()
+        && state.input_epoch == epoch && state.size == Some(size)
+        && ticket.live() && !state.navigation.revoked()
+}
+
+fn navigation_acknowledged(
+    conn: &Connection, queue: &mut wayland_client::EventQueue<State>, state: &mut State,
+    wake: &mut UnixStream, frames: &Receiver<Work>, deferred: &mut std::collections::VecDeque<Work>,
+    ticket: &Navigation, epoch: u64, size: [u32; 2],
+) -> bool {
+    use std::io::Read;
+    let ack = Arc::new(AtomicBool::new(false));
+    let until = Instant::now() + NAVIGATION_SYNC_TIMEOUT;
+    conn.display().sync(&queue.handle(), CommitAck(Arc::clone(&ack)));
+    if queue.flush().is_err() { return false; }
+    loop {
+        let current = navigation_frame_current(state, ticket, epoch, size);
+        let controls_live = drain_navigation_controls(frames, deferred);
+        if navigation_sync_step(false, current, controls_live, Instant::now() >= until, false)
+            == NavigationSyncStep::Abort { return false; }
+        if queue.dispatch_pending(state).is_err() || queue.flush().is_err() { return false; }
+        let current = navigation_frame_current(state, ticket, epoch, size);
+        let controls_live = drain_navigation_controls(frames, deferred);
+        if navigation_sync_step(false, current, controls_live, Instant::now() >= until, false)
+            == NavigationSyncStep::Abort { return false; }
+        let acknowledged = ack.load(Ordering::Acquire);
+        let Some(guard) = queue.prepare_read() else { continue; };
+        let mut fds = [conn.as_fd().as_raw_fd(), wake.as_raw_fd()].map(|fd| libc::pollfd {
+            fd, events: libc::POLLIN, revents: 0,
+        });
+        // After an ack, zero-poll both descriptors so a simultaneous close or
+        // revocation wins. Otherwise periodically observe the independent pad
+        // capture even if it is withdrawn without a wake notification.
+        let ms = if acknowledged { 0 } else {
+            until.saturating_duration_since(Instant::now()).as_millis().clamp(1, NAVIGATION_POLL_SLICE_MS) as i32
+        };
+        // SAFETY: two borrowed live descriptors and a stack pollfd array; no
+        // external control or input is generated by this readiness check.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) };
+        if ready < 0 {
+            drop(guard);
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted { continue; }
+            return false;
+        }
+        if ready == 0 {
+            drop(guard);
+            match navigation_sync_step(acknowledged,
+                navigation_frame_current(state, ticket, epoch, size),
+                drain_navigation_controls(frames, deferred), Instant::now() >= until, true) {
+                NavigationSyncStep::Confirmed => return true,
+                NavigationSyncStep::Abort => return false,
+                NavigationSyncStep::Wait => continue,
+            }
+        }
+        // The control channel wins over a simultaneously readable peer.
+        if fds[1].revents != 0 {
+            if fds[1].revents != libc::POLLIN { drop(guard); return false; }
+            let mut bytes = [0u8; 16];
+            match wake.read(&mut bytes) {
+                Ok(0) => { drop(guard); return false; }
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {
+                    drop(guard); continue;
+                }
+                Err(_) => { drop(guard); return false; }
+            }
+            if !drain_navigation_controls(frames, deferred) { drop(guard); return false; }
+        }
+        if fds[0].revents != 0 {
+            if fds[0].revents != libc::POLLIN { drop(guard); return false; }
+            if guard.read().is_err() { return false; }
+        } else { drop(guard); }
+    }
+}
+
+// A cancelled first-frame route closes cold. If a responsive peer really
+// confirms destruction, preserve the established nested release receipt;
+// otherwise drop the connection without inventing that receipt. No second
+// unbounded roundtrip, and no new grant/first frame in Teardown.
+fn navigation_teardown_acknowledged(
+    conn: &Connection, queue: &mut wayland_client::EventQueue<State>, state: &mut State,
+) -> bool {
+    let ack = Arc::new(AtomicBool::new(false));
+    let until = Instant::now() + NAVIGATION_TEARDOWN_TIMEOUT;
+    conn.display().sync(&queue.handle(), CommitAck(Arc::clone(&ack)));
+    if queue.flush().is_err() { return false; }
+    loop {
+        if queue.dispatch_pending(state).is_err() || queue.flush().is_err() { return false; }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() { return false; }
+        if ack.load(Ordering::Acquire) { return true; }
+        let Some(guard) = queue.prepare_read() else { continue; };
+        let mut fd = libc::pollfd { fd: conn.as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: the descriptor remains live and poll only writes revents.
+        let ready = unsafe { libc::poll(&mut fd, 1, left.as_millis().max(1) as i32) };
+        if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted { continue; }
+        if ready <= 0 || fd.revents != libc::POLLIN || guard.read().is_err() { return false; }
+    }
+}
+
 fn worker(
     state: &mut State,
     mut wake: UnixStream,
@@ -966,6 +1143,7 @@ fn worker(
         state.phase = WorkerPhase::Active;
         state.surface_epoch = state.surface_epoch.wrapping_add(1);
         state.input_epoch=0;
+        state.navigation_first_frame_pending = false;
         state.first_menu_callback = namespace == "aurora-game-menu"
             && crate::odin_session::is_drm_session();
         state.menu_keyboard_entered.set(false);
@@ -1022,6 +1200,7 @@ fn worker(
         let mut shutdown = !warm;
         let mut reopen = None;
         let mut logic_deadline: Option<Instant> = None;
+        let mut aborted_navigation = false;
 
         // A render/configure error must take the same resource teardown as
         // an explicit hide. Propagate it only after the native owners retire.
@@ -1162,7 +1341,8 @@ fn worker(
                     }
                     ActiveBatchAction::Process => {}
                 }
-                for work in pending {
+                let mut pending = std::collections::VecDeque::from(pending);
+                while let Some(work) = pending.pop_front() {
                     let frame = match work {
                         Work::WakeAt(at) => {
                             logic_deadline = Some(logic_deadline.map_or(at, |old| old.min(at)));
@@ -1298,20 +1478,47 @@ fn worker(
                                 .map_err(|_| "protocol_unavailable")?;
                             Ok((menu, pid))
                         });
+                        // The peer proof above has its own finite budget. Do
+                        // not send acquire when a Hide or capture retirement
+                        // reached the worker in that interval.
+                        if !navigation_frame_current(state, ticket, frame.input_epoch, size)
+                            || !navigation_controls_current(&mut wake, &frames, &mut pending)
+                        {
+                            if let Ok((menu, _)) = request { menu.destroy(); }
+                            aborted_navigation = true;
+                            shutdown = true;
+                            break 'active Ok(());
+                        }
                         match request {
                             Err(reason) => eprintln!("aurora-layer: native menu navigation unavailable reason={reason}"),
                             Ok((menu, pid)) => {
+                                state.navigation_first_frame_pending = true;
                                 menu.acquire(&surface, pid, ticket.game.1);
                                 state.navigation.binding = Some((menu, ticket.clone()));
-                                queue.roundtrip(state)?;
-                                if state.navigation.active() {
-                                    fullscreen_return = None;
-                                    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-                                    eprintln!("aurora-layer: native menu navigation granted");
-                                } else {
-                                    let reason = state.navigation.refusal();
-                                    eprintln!("aurora-layer: native menu navigation unavailable reason={reason}");
-                                    state.navigation.destroy();
+                                let confirmed = navigation_acknowledged(&conn, &mut queue, state, &mut wake, &frames,
+                                    &mut pending, ticket, frame.input_epoch, size);
+                                match navigation_first_frame(confirmed, state.navigation.active()) {
+                                    NavigationFirstFrame::Abort => {
+                                        // Retire the exact route before dispatch or
+                                        // teardown. Any later Grant/Action has no
+                                        // binding; the unconfirmed frame never maps.
+                                        state.navigation.revoke();
+                                        state.navigation.destroy();
+                                        eprintln!("aurora-layer: native menu navigation first-frame barrier aborted");
+                                        aborted_navigation = true;
+                                        shutdown = true;
+                                        break 'active Ok(());
+                                    }
+                                    NavigationFirstFrame::Granted => {
+                                        fullscreen_return = None;
+                                        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                                        eprintln!("aurora-layer: native menu navigation granted");
+                                    }
+                                    NavigationFirstFrame::Refused => {
+                                        let reason = state.navigation.refusal();
+                                        eprintln!("aurora-layer: native menu navigation unavailable reason={reason}");
+                                        state.navigation.destroy();
+                                    }
                                 }
                             }
                         }
@@ -1320,6 +1527,11 @@ fn worker(
                     if state.closed || revoked {
                         if revoked {
                             eprintln!("aurora-layer: native menu navigation revoked");
+                        }
+                        if state.navigation_first_frame_pending {
+                            state.navigation.revoke();
+                            state.navigation.destroy();
+                            aborted_navigation = true;
                         }
                         shutdown = true;
                         break 'active Ok(());
@@ -1340,6 +1552,17 @@ fn worker(
                             shutdown = true; break 'active Ok(());
                         }
                         state.shortcut_hud_drawn = true;
+                    }
+                    if state.navigation_first_frame_pending
+                        && (!frame.navigation.as_ref().is_some_and(|ticket|
+                            navigation_frame_current(state, ticket, frame.input_epoch, size))
+                            || !navigation_controls_current(&mut wake, &frames, &mut pending))
+                    {
+                        state.navigation.revoke();
+                        state.navigation.destroy();
+                        aborted_navigation = true;
+                        shutdown = true;
+                        break 'active Ok(());
                     }
                     surface.frame(&q, state.surface_epoch);
                     // Only the isolated test drawer supplies a label. Normal sessions
@@ -1371,12 +1594,18 @@ fn worker(
                         state.repaint.request();
                     }
                     has_buffer = true;
+                    state.navigation_first_frame_pending = false;
                 }
             }
         })();
         drop(shortcut_battery);
         if active_result.is_err() {
             shutdown = true;
+            if state.navigation_first_frame_pending && !has_buffer {
+                state.navigation.revoke();
+                state.navigation.destroy();
+                aborted_navigation = true;
+            }
         }
 
         // Observe the actual 1->0 under our still-mapped exclusive layer.
@@ -1460,6 +1689,16 @@ fn worker(
         drop(surface);
         // Even compositor-closed roles must drain their destroy requests;
         // the protocol barrier is not evidence of physical presentation.
+        if aborted_navigation {
+            // The peer just failed (or was cancelled inside) a bounded sync.
+            // Flush destruction and give a responsive peer a short bounded
+            // chance to confirm release; never park or reopen the old route.
+            // Timeout/disconnect leaves the nested guard uncommitted.
+            if navigation_teardown_acknowledged(&conn, &mut queue, state) {
+                if let Some(layer) = return_layer { layer.released(); }
+            }
+            return active_result;
+        }
         queue.roundtrip(state)?;
         // The compositor has released interactivity and destroyed the native
         // surface. Only an exact, directly focused original game can be
@@ -1702,7 +1941,12 @@ mod tests {
         ActiveBatchAction, CommitLatch, FloatingPlacement, FloatingRefresh, Frame, Host, Message,
         ParkedOutcome, SurfaceInputPolicy, TeardownPlan, TextRequestKey, UnixStream, Work,
         classify_active_batch, fold_parked_work, mpsc, passive_toast_suppressed_for_scanout,
+        NavigationSyncStep, NavigationFirstFrame, NAVIGATION_DEFERRED_LIMIT, navigation_sync_step,
+        navigation_first_frame, surface_input_current, WorkerPhase,
+        drain_navigation_controls, navigation_controls_current, navigation_acknowledged,
+        NAVIGATION_SYNC_TIMEOUT, Navigation, State, Wake,
     };
+    use std::{io::{Read, Write}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 
     fn dummy_frame() -> Frame {
         Frame {
@@ -1716,6 +1960,158 @@ mod tests {
             primitives: std::sync::Arc::from([]),
             textures: egui::TexturesDelta::default(),
             probe_label: None,
+        }
+    }
+
+    #[test]
+    fn w53_m29i_navigation_barrier_confirmation_never_beats_hide_revoke_or_timeout() {
+        use NavigationSyncStep::*;
+        // Actual worker decision: pre-ack or a readable descriptor remains
+        // pending. Only a live, current, quiescent acknowledged visit maps.
+        assert_eq!(navigation_sync_step(false, true, true, false, true), Wait);
+        assert_eq!(navigation_sync_step(true, true, true, false, false), Wait);
+        assert_eq!(navigation_sync_step(true, true, true, false, true), Confirmed);
+        for ack in [false, true] {
+            assert_eq!(navigation_sync_step(ack, false, true, false, true), Abort); // seat/capture/epoch
+            assert_eq!(navigation_sync_step(ack, true, false, false, true), Abort); // hide/disconnect
+            assert_eq!(navigation_sync_step(ack, true, true, true, true), Abort); // no/late ack
+        }
+    }
+
+    #[test]
+    fn w53_m29i_only_confirmed_route_can_map_and_no_pending_input_is_delivered() {
+        assert_eq!(navigation_first_frame(true, true), NavigationFirstFrame::Granted);
+        assert_eq!(navigation_first_frame(true, false), NavigationFirstFrame::Refused);
+        assert_eq!(navigation_first_frame(false, false), NavigationFirstFrame::Abort);
+        // A real grant notification without the sync receipt is historical
+        // provenance only: no first buffer or pending input may escape it.
+        assert_eq!(navigation_first_frame(false, true), NavigationFirstFrame::Abort);
+        assert!(!surface_input_current(WorkerPhase::Active, true, true, 17));
+        assert!(surface_input_current(WorkerPhase::Active, false, true, 17));
+        assert!(!surface_input_current(WorkerPhase::Teardown, false, true, 17));
+        assert!(!surface_input_current(WorkerPhase::Active, false, true, 0));
+    }
+
+    #[test]
+    fn w53_m29i_navigation_control_drain_preserves_order_and_hide_wins() {
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut pending = std::collections::VecDeque::new();
+        let first = Instant::now();
+        let second = first + Duration::from_millis(1);
+        pending.push_back(Work::WakeAt(first));
+        assert!(tx.try_send(Work::Render(dummy_frame())).is_ok());
+        assert!(tx.try_send(Work::WakeAt(second)).is_ok());
+        assert!(drain_navigation_controls(&rx, &mut pending));
+        assert!(matches!(pending.pop_front(), Some(Work::WakeAt(at)) if at == first));
+        assert!(matches!(pending.pop_front(), Some(Work::Render(_))));
+        assert!(matches!(pending.pop_front(), Some(Work::WakeAt(at)) if at == second));
+        assert!(tx.try_send(Work::Render(dummy_frame())).is_ok());
+        assert!(tx.try_send(Work::Hide).is_ok());
+        assert!(!drain_navigation_controls(&rx, &mut pending));
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(tx);
+        assert!(!drain_navigation_controls(&rx, &mut pending));
+    }
+
+    #[test]
+    fn w53_m29i_navigation_wake_closure_and_deferred_pressure_abort_without_peer() {
+        // Actual wake check on synthetic socketpair/channel only, not a
+        // compositor, input seat or live surface.
+        let (mut wake, mut peer) = UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::sync_channel(2);
+        let mut pending = std::collections::VecDeque::new();
+        assert!(navigation_controls_current(&mut wake, &rx, &mut pending));
+        assert!(tx.try_send(Work::WakeAt(Instant::now())).is_ok());
+        peer.write_all(&[1]).unwrap();
+        assert!(navigation_controls_current(&mut wake, &rx, &mut pending));
+        assert_eq!(pending.len(), 1);
+        // Host close may leave its Sender alive. HUP/EOF still aborts.
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
+        assert!(!navigation_controls_current(&mut wake, &rx, &mut pending));
+        while pending.len() < NAVIGATION_DEFERRED_LIMIT { pending.push_back(Work::WakeAt(Instant::now())); }
+        assert!(tx.try_send(Work::WakeAt(Instant::now())).is_ok());
+        assert!(!drain_navigation_controls(&rx, &mut pending));
+        assert_eq!(pending.len(), NAVIGATION_DEFERRED_LIMIT);
+    }
+
+    #[test]
+    fn w53_m29i_navigation_real_sync_helper_with_synthetic_wayland_peer() {
+        // The actual Wayland event queue/poll/dispatch helper is exercised
+        // against an isolated socketpair, not the compositor or any input seat.
+        #[derive(Clone, Copy, Debug)]
+        enum Case { Confirm, NoConfirm, LateConfirm, HideWithConfirm, RevokeWithConfirm }
+        for case in [Case::Confirm, Case::NoConfirm, Case::LateConfirm,
+            Case::HideWithConfirm, Case::RevokeWithConfirm]
+        {
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let conn = wayland_client::Connection::from_socket(client).unwrap();
+            let mut queue = conn.new_event_queue::<State>();
+            let (sender, _events) = mpsc::channel();
+            let mut state = State {
+                trace: false, sender, commit_latch: Default::default(),
+                repaint: Wake::new(&egui::Context::default()), phase: WorkerPhase::Active,
+                surface_epoch: 1, input_epoch: 17, navigation: Default::default(),
+                navigation_first_frame_pending: true, first_menu_callback: false,
+                menu_keyboard_entered: Default::default(), menu_keyboard_revoked: Default::default(),
+                closed: false, size: Some([640, 480]), exact_size: Some([640, 480]),
+                watch_outputs: false, watch_managed_output: false, placement_outputs: Vec::new(),
+                output_epoch: 1, clock_id: None, shortcut_hud: None, shortcut_hud_drawn: false,
+                seat: Default::default(), text: None, clipboard: Default::default(),
+            };
+            let capture = Arc::new(AtomicBool::new(true));
+            let ticket = Navigation::new((1, 42, 3), Arc::clone(&capture));
+            let (mut wake, mut signal) = UnixStream::pair().unwrap();
+            let (tx, frames) = mpsc::sync_channel(8);
+            let (finished, finish_rx) = mpsc::channel();
+            let server = std::thread::spawn(move || {
+                // wl_display.sync(object=1, opcode=0, size=12, callback id).
+                // The synthetic peer only recognizes this fixed request.
+                let mut request = [0u8; 12];
+                peer.read_exact(&mut request).unwrap();
+                let word = |at: usize| u32::from_ne_bytes(request[at..at + 4].try_into().unwrap());
+                assert_eq!(word(0), 1);
+                assert_eq!(word(4), 12u32 << 16);
+                let callback = word(8);
+                let confirm = |peer: &mut UnixStream| {
+                    // wl_callback.done + wl_display.delete_id for precisely
+                    // the received callback, no surface or input protocol.
+                    for value in [callback, 12u32 << 16, 1, 1, (12u32 << 16) | 1, callback] {
+                        peer.write_all(&value.to_ne_bytes()).unwrap();
+                    }
+                };
+                match case {
+                    Case::Confirm => confirm(&mut peer),
+                    Case::HideWithConfirm => {
+                        assert!(tx.try_send(Work::Hide).is_ok());
+                        signal.write_all(&[1]).unwrap();
+                        confirm(&mut peer);
+                    }
+                    Case::RevokeWithConfirm => {
+                        capture.store(false, Ordering::Release);
+                        confirm(&mut peer);
+                    }
+                    Case::NoConfirm | Case::LateConfirm => {}
+                }
+                // Keep both synthetic endpoints alive while waiting: no
+                // accidental HUP can masquerade as a genuine timeout.
+                finish_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                if matches!(case, Case::LateConfirm) { confirm(&mut peer); }
+            });
+            let mut pending = std::collections::VecDeque::new();
+            let start = Instant::now();
+            let confirmed = navigation_acknowledged(&conn, &mut queue, &mut state, &mut wake,
+                &frames, &mut pending, &ticket, 17, [640, 480]);
+            let elapsed = start.elapsed();
+            finished.send(()).unwrap();
+            server.join().unwrap();
+            assert_eq!(confirmed, matches!(case, Case::Confirm), "{case:?}");
+            if matches!(case, Case::NoConfirm | Case::LateConfirm) {
+                assert!(elapsed >= NAVIGATION_SYNC_TIMEOUT.saturating_sub(Duration::from_millis(10)), "{case:?}: {elapsed:?}");
+            }
+            assert!(elapsed < Duration::from_secs(2), "{case:?}: {elapsed:?}");
+            // No fake input or map, even if the peer wrote a late confirmation.
+            assert!(_events.try_recv().is_err());
         }
     }
 

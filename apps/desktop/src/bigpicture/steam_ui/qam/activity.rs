@@ -961,6 +961,24 @@ fn qam_soundtrack_scrub_needs_same_visible_geometry_and_consecutive_contact() {
     }
 }
 
+// Inspect the trajectory, not just the begin/end coordinates. Other activity
+// rows deliberately keep their existing click policy.
+fn soundtrack_rail_excursion(events: &[egui::Event], band: Rect, mut tracking: bool) -> bool {
+    use egui::{Event, PointerButton, TouchPhase};
+    for event in events {
+        match *event {
+            Event::PointerButton { button: PointerButton::Primary, pressed, .. } => {
+                tracking = pressed;
+            }
+            Event::Touch { phase: TouchPhase::Start, .. } => tracking = true,
+            Event::PointerMoved(pos) | Event::Touch { phase: TouchPhase::Move, pos, .. }
+                if tracking && !band.contains(pos) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 pub(crate) fn soundtrack_rail_release(
     ui: &Ui, id: Id, row: Rect, track: Rect, scale: f32, live: bool, response: Option<&egui::Response>,
 ) -> Option<f64> {
@@ -968,8 +986,14 @@ pub(crate) fn soundtrack_rail_release(
         pos2(row.right(), track.center().y + 14.0 * scale)).intersect(row);
     let key = ui.id().with(("qam-soundtrack-rail", ui.ctx().viewport_id(), id));
     let frame = ui.ctx().cumulative_frame_nr();
-    let (input, down, point) = ui.input(|i| (NoticeContact::from_events(&i.events, band),
-        i.pointer.primary_down(), i.pointer.interact_pos()));
+    // Take the input snapshot before the context data write lock.
+    let (input, down, point, excursions) = ui.input(|i| (
+        NoticeContact::from_events(&i.events, band),
+        i.pointer.primary_down(),
+        i.pointer.interact_pos(),
+        [soundtrack_rail_excursion(&i.events, band, false),
+         soundtrack_rail_excursion(&i.events, band, true)],
+    ));
     let eligible = live && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard()
         && track.is_finite() && track.width() > 0.0 && !input.invalid;
     ui.ctx().data_mut(|data| {
@@ -977,6 +1001,9 @@ pub(crate) fn soundtrack_rail_release(
         data.remove::<SoundtrackRailHold>(key);
         if !eligible { return None; }
         let same = previous.filter(|old| old.same(row, band, frame, input.touch));
+        if excursions[usize::from(same.is_some())] {
+            return None;
+        }
         let start = input.press.is_some_and(|p| band.contains(p)) && (input.touch.is_none() || input.touch_start)
             && response.is_some_and(|r| r.is_pointer_button_down_on() || r.clicked());
         let contact = if start { Some(input.touch) } else if input.press.is_none() { same.map(|h| h.touch) } else { None }?;
@@ -989,6 +1016,64 @@ pub(crate) fn soundtrack_rail_release(
         }
         None
     })
+}
+
+#[test]
+fn m29j_soundtrack_rail_cancels_same_frame_vertical_excursion() {
+    use egui::{Event, Modifiers, PointerButton, Sense, TouchDeviceId, TouchId, TouchPhase};
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 350.0));
+    let row = Rect::from_min_max(pos2(30.0, 30.0), pos2(300.0, 100.0));
+    let track = Rect::from_min_max(pos2(40.0, 60.0), pos2(290.0, 64.0));
+    let inside = track.center();
+    let outside = pos2(inside.x, 88.0);
+    let end = pos2(inside.x + 2.0, inside.y);
+    let id = Id::new("m29j-real-rail");
+    let touch = |phase, id, pos| Event::Touch {
+        device_id: TouchDeviceId(1), id: TouchId(id), phase, pos, force: None,
+    };
+    let button = |pressed, pos| Event::PointerButton {
+        pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+    };
+    let start = || vec![Event::PointerMoved(inside), button(true, inside), touch(TouchPhase::Start, 1, inside)];
+    let release = |id| vec![button(false, end), touch(TouchPhase::End, id, end), Event::PointerGone];
+    let draw = |events, id| {
+        let mut result = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            let response = ui.interact(row, id, Sense::click());
+            result = soundtrack_rail_release(ui, id, row, track, 1.0, true, Some(&response));
+        });
+        out.textures_delta.clear();
+        result
+    };
+    assert_eq!(draw(vec![], id), None);
+    for travel in [
+        vec![touch(TouchPhase::Move, 1, outside), touch(TouchPhase::Move, 1, end)],
+        vec![Event::PointerMoved(outside), Event::PointerMoved(end)],
+    ] {
+        let mut batched = start();
+        batched.extend(travel.clone());
+        batched.extend(release(1));
+        assert_eq!(draw(batched, id), None);
+        assert_eq!(draw(start(), id), None);
+        let mut returning = travel;
+        returning.extend(release(1));
+        assert_eq!(draw(returning, id), None);
+    }
+    assert_eq!(draw(start(), id), None);
+    let mut horizontal = vec![Event::PointerMoved(end), touch(TouchPhase::Move, 1, end)];
+    horizontal.extend(release(1));
+    assert!(draw(horizontal, id).is_some(), "only an independent in-band release commits");
+    assert_eq!(draw(vec![], id), None);
+    assert_eq!(draw(start(), id), None);
+    assert_eq!(draw(release(2), id), None);
+    assert_eq!(draw(start(), id), None);
+    assert_eq!(draw(release(1), id.with("replacement")), None);
+    assert_eq!(draw(vec![], id), None);
+    assert_eq!(draw(start(), id), None);
+    let mut lost = vec![Event::WindowFocused(false)];
+    lost.extend(release(1));
+    assert_eq!(draw(lost, id), None);
 }
 
 pub(crate) fn soundtrack_toggle_allows(ui: &Ui, id: Id, row: Rect, live: bool,
