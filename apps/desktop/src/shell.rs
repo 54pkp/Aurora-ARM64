@@ -3019,8 +3019,14 @@ fn render_toasts(
     let focused = chrome.and_then(|c| c.focused).map(|r| r.intersect(viewport))
         .filter(|r| r.is_finite() && r.is_positive());
     let base_scoped = protected || notice.is_some() || keyboard.is_some() || qam.is_some();
+    // egui Area first rounds its fixed origin to UI coordinates, then to
+    // physical pixels and UI coordinates again. Reserve that displacement
+    // (and the frame layout's UI rounding) *inside* the clear rectangle.
+    // Otherwise a fractional solver boundary can cut off the card's border.
+    let area_rounding = 0.5 / ctx.pixels_per_point() + 2.0 * egui::emath::GUI_ROUNDING;
     let preferred_stack = |v: &ToastVisuals, count|
-        measured_toast_stack(ctx, viewport, v, toasts, count, hide_chat_previews);
+        measured_toast_stack(ctx, viewport, v, toasts, count, hide_chat_previews)
+            .expand(area_rounding);
     let anchor = v.anchor;
     let notice_pose = |toast: &crate::app::Toast| steam_notice_elapsed_ms(toast, now)
         .and_then(|elapsed| crate::bigpicture::steam_skin_overlay::SteamToastPose::for_frame(
@@ -3141,8 +3147,13 @@ fn render_toasts(
         .fade_in(!steam_skin)
         .interactable(false)
         .order(egui::Order::Foreground);
-    let area = if let Some(clear) = moved { area.fixed_pos(clear.min) }
-        else { area.anchor(v.anchor, v.anchor_offset) };
+    let area = if let Some(clear) = moved {
+        // The complete measured slot already respects the viewport and every
+        // obstacle. Do not allow Area's previous size to move this origin
+        // back across its clip when the card width or count changes.
+        area.fixed_pos(clear.min + vec2(area_rounding, area_rounding))
+            .constrain(false)
+    } else { area.anchor(v.anchor, v.anchor_offset) };
     area.show(ctx, |ui| {
             if let Some(clear) = moved { ui.set_clip_rect(ui.clip_rect().intersect(clear)); }
             for toast in toasts.iter().rev().take(count) {
@@ -3698,7 +3709,8 @@ fn w52_controller_top_single_painted_control_avoids_toast(control: ControllerNot
                 let (card, card_clip) = out.shapes.iter().find_map(|shape|
                     painted_card(&shape.shape, ink).map(|r| (r, shape.clip_rect)))
                     .expect("actual framed card containing both real text meshes");
-                assert!(card_clip.expand(0.01).contains_rect(card));
+                assert!(card_clip.expand(0.01).contains_rect(card),
+                    "complete framed card at {now}s, protected={protected:?}, reduced={reduced}, card={card:?}, clip={card_clip:?}, ppp={}", out.pixels_per_point);
                 Some(Painted { card, card_clip, title_clip, body_clip, title_ink, body_ink })
             }
             (None, None) => None,
