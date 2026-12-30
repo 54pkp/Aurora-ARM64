@@ -1784,7 +1784,9 @@ fn vpower_sample(mut get: impl FnMut(&str) -> Option<String>, fallback: Battery)
     let same_charge = matches!(fallback, Battery::Present { charge: c, .. } if c == charge);
     if !same_charge { details.power_mw = None; }
     if !same_charge || !ac { details.ac_input_mw = None; }
-    details.seconds = seconds.or(if same_charge { details.seconds } else { None });
+    // A matching direction does not prove the separately selected sysfs pack
+    // is this vpower pack. If vpower owns the observation, it owns its ETA.
+    details.seconds = seconds;
     details.vpower_ac = Some(ac);
     Some(Battery::Present { percent: Some(percent), charge, details })
 }
@@ -2207,14 +2209,20 @@ fn supplies<'a>(samples: impl IntoIterator<Item = Option<&'a str>>) -> Battery {
     sample_battery(samples)
 }
 
+fn accept_battery_readback(latest: &mut Option<BatteryReadback>, sample: BatteryReadback) {
+    if latest.as_ref().is_none_or(|old| sample.stamp.started >= old.stamp.started) {
+        *latest = Some(sample);
+    }
+}
+
 pub(super) fn publish_battery_readback(started: Instant, battery: Battery) {
     #[cfg(not(test))]
     {
         let mut cache = PACK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.as_ref().is_none_or(|old| started >= old.stamp.started) {
-            let wake_epoch = crate::odin_resume::recovery::global_wake_epoch();
-            *cache = Some(BatteryReadback { stamp: HostReadStamp { started, wake_epoch }, battery });
-        }
+        let wake_epoch = crate::odin_resume::recovery::global_wake_epoch();
+        accept_battery_readback(&mut cache, BatteryReadback {
+            stamp: HostReadStamp { started, wake_epoch }, battery,
+        });
     }
     #[cfg(test)]
     { let _ = (started, battery); }
@@ -2783,7 +2791,40 @@ mod pack_power_tests {
         assert!(full.full && full.direction.is_none() && full.seconds.is_none());
         let fault = make(Charge::Discharging, None, 3600, true).qam_at(now, 2).unwrap();
         assert!(fault.fault && fault.seconds.is_none() && fault.ac_input_mw.is_none());
+        let stopped = make(Charge::Stopped, Some(true), 900, false).qam_at(now, 2).unwrap();
+        assert!(stopped.stopped && stopped.direction.is_none() && stopped.seconds.is_none());
+        let next = BatteryReadback { stamp: HostReadStamp { started: expired, wake_epoch: 2 },
+            ..make(Charge::Charging, Some(true), 1140, false) };
+        let mut latest = None;
+        super::accept_battery_readback(&mut latest, next);
+        super::accept_battery_readback(&mut latest, make(Charge::Discharging, Some(false), 1190, false));
+        let current = latest.unwrap().qam_at(expired, 2).expect("late older pack cannot replace current");
+        assert_eq!((current.direction, current.seconds), (Some(true), Some(1140)));
+        assert!(latest.unwrap().qam_at(expired + Duration::from_secs(15), 2).is_none());
         assert!(BatteryReadback { stamp, battery: Battery::Unknown }.qam_at(now, 2).is_none());
+    }
+
+    #[test]
+    fn m29j_vpower_does_not_use_another_packs_eta_even_in_the_same_direction() {
+        use super::{Battery, BatteryReadback, Charge, Details, HostReadStamp, vpower_sample};
+        let other = Battery::Present { percent: Some(40), charge: Charge::Charging,
+            details: Details { seconds: Some(780), ..Default::default() } };
+        let now = std::time::Instant::now();
+        let project = |eta: Option<&str>| {
+            let pack = vpower_sample(|name| match name {
+                "ac_status" => Some("1".to_owned()),
+                "battery_status" => Some("Charging".to_owned()),
+                "battery_percent" => Some("56".to_owned()),
+                "secs_until_battery_full" => eta.map(str::to_owned),
+                _ => None,
+            }, other).expect("valid vpower pack");
+            BatteryReadback { stamp: HostReadStamp { started: now, wake_epoch: 7 }, battery: pack }
+                .qam_at(now, 7).expect("current worker sample")
+        };
+        let without = project(None);
+        assert_eq!((without.percent, without.direction, without.seconds), (Some(56), Some(true), None));
+        let with = project(Some("1140"));
+        assert_eq!((with.percent, with.direction, with.seconds), (Some(56), Some(true), Some(1140)));
     }
 
     #[test]
