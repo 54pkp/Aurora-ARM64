@@ -1594,6 +1594,7 @@ pub(crate) fn draw(
         tab_scope: (secondary_scope.is_some() && bp.menu.is_none() && bp.quick_access.is_none())
             .then(|| detail_tab_view_scope(bp, f, model)),
         scope: detail_nav_scope(bp, f, model),
+        achievement_scope: detail_achievement_nav_scope(bp, f, model),
         interactive: notes_interact,
         cards: detail_has_cards(f, model, steam_launcher),
         dlc: detail_has_dlc(f, model, steam_launcher),
@@ -1784,9 +1785,13 @@ pub(crate) fn draw(
                 }
             }
             Some(DetailAuxiliary::Navigate(intent)) => {
+                let scope_current = if intent.target == DetailNavTarget::Achievements {
+                    navigation.achievement_scope == Some((intent.scope, f.app.state.online()))
+                        && detail_achievement_nav_scope(bp, f, model) == navigation.achievement_scope
+                } else { detail_nav_scope(bp, f, model) == Some(intent.scope) };
                 if detail_retry_input(bp, ui, f)
                     && bp.focus.current == Some(intent.scope.focus_id(intent.target))
-                    && detail_nav_scope(bp, f, model) == Some(intent.scope)
+                    && scope_current
                 {
                     let destination = match intent.target {
                         DetailNavTarget::Activity(target) if activity_enabled
@@ -1797,9 +1802,7 @@ pub(crate) fn draw(
                         }
                         DetailNavTarget::Achievements if row_surface_current && bp.menu.is_none() && bp.quick_access.is_none()
                             && navigation.tab_scope == Some(detail_tab_view_scope(bp, f, model))
-                            && achievement.is_some_and(AchievementView::has_destination)
-                            && f.app.state.achievement_list.get(&model.app_id)
-                                .is_some_and(|rows| matches!(rows, Ok(rows) if !rows.is_empty())) =>
+                            && achievement.is_some_and(AchievementView::has_destination) =>
                             intent.achievement_page(),
                         DetailNavTarget::Cards if detail_has_cards(f, model, steam_launcher) =>
                             Some(Page::ProfileCards(intent.scope.owner, model.app_id, false)),
@@ -1937,6 +1940,9 @@ struct DetailNavView<'a> {
     community_read: DetailCommunityRead,
     recent_playtime: Option<&'a str>,
     expanded_achievements: Option<&'a [DetailAchievementItem]>,
+    // Only the achievement Hub can use this receipt offline. Other personal
+    // destinations keep their existing online scope.
+    achievement_scope: Option<(DetailNavScope, bool)>,
     scope: Option<DetailNavScope>,
     tab_scope: Option<Id>,
     interactive: bool,
@@ -2004,9 +2010,27 @@ pub(in crate::bigpicture) fn current_presented_tab(bp:&BigPicture,app:&SteamApp,
 }
 
 fn detail_nav_scope(bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel) -> Option<DetailNavScope> {
+    if !f.app.state.online() { return None; }
+    detail_personal_scope(bp, f, model)
+}
+
+fn detail_achievement_nav_scope(bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel)
+    -> Option<(DetailNavScope, bool)> {
+    if model.active_tab != DetailTab::YourStuff { return None; }
+    Some((detail_personal_scope(bp, f, model)?, achievement_entry_receipt(&f.app.state, model.app_id)?))
+}
+
+fn achievement_entry_receipt(state: &client::State, app: AppId) -> Option<bool> {
+    if app == 0 || (!state.online() && !matches!(state.link, client::Link::Offline))
+        || !state.achievement_list.get(&app).is_some_and(|rows| matches!(rows, Ok(rows) if !rows.is_empty()))
+    { return None; }
+    Some(state.online())
+}
+
+fn detail_personal_scope(bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel) -> Option<DetailNavScope> {
     let state = &f.app.state;
     let owner = crate::offline_ui::session_owner(state)?;
-    if !bp.is_steam_skin() || bp.in_game() || f.app.demo || !state.online()
+    if !bp.is_steam_skin() || bp.in_game() || f.app.demo
         || state.launch_epoch == 0 || model.app_id == 0 || model.is_soundtrack
         || model.full_game.is_some() || bp.page() != Page::Game(model.app_id)
         || bp.steam_detail_tab != model.active_tab
@@ -7474,14 +7498,14 @@ fn draw_your_stuff_tab(
         y += h;
     }
 
-    if let Some(scope) = navigation.scope.filter(|_| achievement.is_some_and(AchievementView::has_destination)) {
+    if let Some((scope, online)) = navigation.achievement_scope.filter(|_| achievement.is_some_and(AchievementView::has_destination)) {
         let intent = DetailNavIntent { scope, target: DetailNavTarget::Achievements };
         let id = scope.focus_id(intent.target);
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h.max(paint::MIN_HIT_TARGET_PX)));
         let controller = detail_secondary_controller(bp, id);
         let navigated = bp.focus.last_dir.is_some();
         let hit = bp.focus.item(ui, id, rect, clip, super::super::focus::Place::Page);
-        let open = body_detail_hit(bp, ui, id, navigation.tab_scope.map(|tab| tab.with(scope)),
+        let open = body_detail_hit(bp, ui, id, navigation.tab_scope.map(|tab| tab.with((scope, online))),
             DetailSecondaryAction::Achievements, rect, clip, &hit, navigation.interactive && retry.is_none(),
             controller, navigated);
         paint_detail_profile_entry(ui, rect, clip, t!("Achievements"), t!("Open"), hit.focused, hit.glow, s);
@@ -10085,6 +10109,24 @@ mod tests {
     }
 
     #[test]
+    fn m29g_achievement_entry_uses_successful_app_readback_not_summary_or_connection() {
+        let mut state = client::State::default();
+        state.link = client::Link::Offline;
+        assert_eq!(achievement_entry_receipt(&state, 11), None);
+        state.achievement_list.insert(11, Err("synthetic failure".into()));
+        assert_eq!(achievement_entry_receipt(&state, 11), None);
+        state.achievement_list.insert(11, Ok(vec![]));
+        assert_eq!(achievement_entry_receipt(&state, 11), None);
+        state.achievement_list.insert(11, Ok(vec![model::Achievement { name: "Synthetic".into(), ..Default::default() }]));
+        assert_eq!(achievement_entry_receipt(&state, 11), Some(false));
+        assert_eq!(achievement_entry_receipt(&state, 12), None);
+        state.link = client::Link::Reconnecting { attempt: 1, retry_in: 2 };
+        assert_eq!(achievement_entry_receipt(&state, 11), None);
+        state.link = client::Link::Online;
+        assert_eq!(achievement_entry_receipt(&state, 11), Some(true));
+    }
+
+    #[test]
     fn m29g_detail_body_routes_require_full_genuine_input_and_restore_opener() {
         use egui::{Event, Modifiers, PointerButton};
         for kind in 0..3 {
@@ -10124,7 +10166,8 @@ mod tests {
                             false, tab_scope).1 == Some(GameDetailAction::OpenCompatibilityDetails);
                     } else {
                         let mut aux = None;
-                        let nav = DetailNavView { scope: Some(scope), tab_scope, interactive: true, ..Default::default() };
+                        let nav = DetailNavView { scope: Some(scope), achievement_scope: Some((scope, false)), tab_scope,
+                            interactive: true, ..Default::default() };
                         let (_, action, _) = draw_your_stuff_tab(bp, ui, area, clip, &model, 1.25, false,
                             Some(view), nav, &mut aux);
                         opened = if kind == 1 { action == Some(GameDetailAction::OpenMedia) }
