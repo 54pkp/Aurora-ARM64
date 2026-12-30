@@ -5820,7 +5820,7 @@ mod tests {
             assert_eq!(merge_progress_actions(cancel, skip), cancel);
             assert_eq!(merge_progress_actions(None, skip), skip);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]

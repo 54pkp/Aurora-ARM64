@@ -18769,9 +18769,10 @@ mod layout_tests {
         };
         let ctx = egui::Context::default();
         let observe = |bp: &mut BigPicture, events| {
-            ctx.run_ui(egui::RawInput { focused: true, events, ..Default::default() }, |_| {
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, events, ..Default::default() }, |_| {
                 bp.observe_steam_hint_input(&ctx);
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
         };
 
         observe(&mut bp, vec![touch(TouchPhase::Start), Event::PointerMoved(finger), primary(finger, true)]);
