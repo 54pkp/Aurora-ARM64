@@ -65,6 +65,19 @@ struct Album {
     dir: File,
     tracks: Vec<Track>,
 }
+
+// Probe only the selected relative path. The returned handle stays pinned to
+// the inspected inode; neither the display title nor the queue index is proof.
+fn validate_entry<T>(
+    track: &Track,
+    inspect: impl FnOnce(&Path) -> io::Result<(T, bool, Stamp)>,
+) -> io::Result<T> {
+    let (entry, regular, current) = inspect(&track.rel)?;
+    if !regular || current.2 == 0 || current != track.stamp {
+        return Err(denied());
+    }
+    Ok(entry)
+}
 fn format(path: &Path) -> Option<&'static str> {
     use local::soundtrack::AudioFormat::*;
     Some(match local::soundtrack::AudioFormat::from_path(path)? {
@@ -200,41 +213,50 @@ fn presented_queue(
 }
 
 impl Album {
-    fn verify_root(&self, root: &Path) -> io::Result<()> {
+    fn current_root(&self, root: &Path) -> io::Result<File> {
         let pinned = self.dir.metadata()?;
-        let current = root_dir(root)?.metadata()?;
+        let dir = root_dir(root)?;
+        let current = dir.metadata()?;
         if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
             return Err(denied());
         }
-        Ok(())
+        Ok(dir)
     }
 
-    fn file(&self, track: &Track) -> io::Result<File> {
-        let mut dir = self.dir.try_clone()?;
-        let mut parts = track.rel.components().peekable();
-        while let Some(c) = parts.next() {
-            let Component::Normal(n) = c else {
-                return Err(denied());
-            };
-            if parts.peek().is_some() {
-                dir = open_at(&dir, n, true)?;
-            } else {
-                let f = open_at(&dir, n, false)?;
-                let m = f.metadata()?;
-                if !m.is_file() || m.len() == 0 || stamp(&m) != track.stamp {
+    fn pinned_entry(mut dir: File, track: &Track) -> io::Result<File> {
+        validate_entry(track, |relative| {
+            let mut parts = relative.components().peekable();
+            while let Some(c) = parts.next() {
+                let Component::Normal(n) = c else {
                     return Err(denied());
-                }
-                // Check file type with O_PATH before opening it for input; a replaced device node
-                // must never receive an open, nor can a symlink change this pinned inode.
-                let readable = File::open(format!("/proc/self/fd/{}", f.as_raw_fd()))?;
-                return if stamp(&readable.metadata()?) == track.stamp {
-                    Ok(readable)
-                } else {
-                    Err(denied())
                 };
+                if parts.peek().is_some() {
+                    dir = open_at(&dir, n, true)?;
+                } else {
+                    let entry = open_at(&dir, n, false)?;
+                    let m = entry.metadata()?;
+                    return Ok((entry, m.is_file(), stamp(&m)));
+                }
             }
+            Err(denied())
+        })
+    }
+
+    fn verify_source(&self, root: &Path, track: &Track) -> io::Result<()> {
+        // O_PATH + metadata only: do not re-open the audio stream on readback.
+        Self::pinned_entry(self.current_root(root)?, track).map(drop)
+    }
+
+    fn file(&self, root: &Path, track: &Track) -> io::Result<File> {
+        let entry = Self::pinned_entry(self.current_root(root)?, track)?;
+        // Only open the exact inode already checked as regular; a replaced
+        // device node is never opened for input, and symlinks are not followed.
+        let readable = File::open(format!("/proc/self/fd/{}", entry.as_raw_fd()))?;
+        if stamp(&readable.metadata()?) == track.stamp {
+            Ok(readable)
+        } else {
+            Err(denied())
         }
-        Err(denied())
     }
 }
 // This handle identifies the exact spawned process, not a reusable PID. Dropping
@@ -733,9 +755,10 @@ impl Playing {
             return Err(denied());
         }
         let track = album.tracks.get(idx).ok_or_else(denied)?;
-        let f = album.file(track)?;
+        let f = album.file(&grant.root, track)?;
         let generation = next_id().ok_or_else(denied)?;
-        let player = Player::start(f, track.format, s, token, mix, false, live, || true)?;
+        let before_spawn = || album.verify_source(&grant.root, track).is_ok();
+        let player = Player::start(f, track.format, s, token, mix, false, live, before_spawn)?;
         Ok(Self {
             token,
             grant,
@@ -761,10 +784,9 @@ impl Playing {
             }
         }
         self.player.retire_for_handoff()?;
-        self.album.verify_root(&self.grant.root)?;
         // The outgoing entry and the immediate successor must still belong
         // to this pinned list. select revalidates the next file; no skip/rescan.
-        self.album.file(&self.album.tracks[self.idx])?;
+        self.album.verify_source(&self.grant.root, &self.album.tracks[self.idx])?;
         Self::select(s, self.token, self.grant, self.album, idx, self.intent, true, self.plan, self.mix).map(Some)
     }
 
@@ -774,8 +796,18 @@ impl Playing {
             can_shuffle: self.intent == PlaybackIntent::Album && self.plan.order.len() > 1 }
     }
 
+    fn verify_source(&self) -> io::Result<()> {
+        let track = self.album.tracks.get(self.idx).ok_or_else(denied)?;
+        self.album.verify_source(&self.grant.root, track)
+    }
+
     fn update(mut self, s: &Shared) -> io::Result<Option<Self>> {
-        let read = match self.player.truth()? {
+        let truth = self.player.truth()?;
+        // An opened decoder may outlive its directory entry. Do not publish
+        // its clock under the same path after a rescan, or treat its EOF as
+        // permission to advance. The worker retires this generation on error.
+        self.verify_source()?;
+        let read = match truth {
             PlaybackRead::State(read) => read,
             PlaybackRead::Eof => {
                 let defer = s.lock().map_err(|_| denied())?.as_mut().is_some_and(|a| {
@@ -827,6 +859,7 @@ impl Playing {
         if generation != this.generation {
             return Ok(this);
         }
+        this.verify_source()?;
         let (ticket,was_paused) = {
             let mut slot = s.lock().map_err(|_| denied())?;
             let a = slot
@@ -855,6 +888,7 @@ impl Playing {
                 // Re-read the pinned child and output, then recheck the exact pending
                 // command and original grant. A queue receipt cannot change a mode.
                 let PlaybackRead::State(Some((_,_,mix))) = this.player.truth()? else { return Ok(this); };
+                this.verify_source()?;
                 let live = s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a|
                     a.token == this.token && a.grant == this.grant && a.pending == Some(ticket)
                     && a.latest_generation == Some(generation) && a.closed_generation != Some(generation)
@@ -878,10 +912,13 @@ impl Playing {
             Transport::Seek(target) => {
                 let token = this.token;
                 let grant = &this.grant;
+                let album = &this.album;
+                let track = album.tracks.get(this.idx).ok_or_else(denied)?;
                 let origin = this.player.seek(target, |clock| {
-                    s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a| {
-                        a.seek_preflight_current(token, grant, ticket, clock, ClockStamp::now())
-                    }))
+                    album.verify_source(&grant.root, track).is_ok()
+                        && s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a| {
+                            a.seek_preflight_current(token, grant, ticket, clock, ClockStamp::now())
+                        }))
                 })?;
                 if let Some(origin) = origin {
                     let mut slot = s.lock().map_err(|_| denied())?;
@@ -903,11 +940,11 @@ impl Playing {
         let rank = self.plan.rank(self.idx).ok_or_else(denied)?;
         let prepared = prepare_skip(rank, self.plan.order.len(), ticket.action,
             &preflight_live, |position| {
-                self.album.verify_root(&self.grant.root)?;
                 let idx = *self.plan.order.get(position).ok_or_else(denied)?;
                 let track = self.album.tracks.get(idx).ok_or_else(denied)?;
-                self.album.file(track)
+                self.album.file(&self.grant.root, track)
             }).and_then(|p| Some(PreparedSkip {idx: *self.plan.order.get(p.idx)?, handle: p.handle}));
+        self.verify_source()?;
         let prepared = prepared.filter(|p| {
             // The same readable descriptor must still have the frozen identity.
             p.handle.metadata().is_ok_and(|m| m.is_file()
@@ -941,8 +978,9 @@ impl Playing {
             if !handle.metadata().is_ok_and(|m| m.is_file() && stamp(&m) == track.stamp) {
                 return Err(denied()); // Post-handoff failure; never revive old evidence.
             }
-            let before_spawn = || s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a|
-                a.skip_preflight_current(token, &grant, ticket, Instant::now())));
+            let before_spawn = || album.verify_source(&grant.root, track).is_ok()
+                && s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a|
+                    a.skip_preflight_current(token, &grant, ticket, Instant::now())));
             let live = || s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a|
                 a.skip_ticket_current(token, &grant, ticket, Instant::now())));
             Player::start(handle, track.format, s, token, mix, was_paused, live, before_spawn)
@@ -1000,6 +1038,48 @@ pub(super) fn run(s: Shared, rx: Receiver<Request>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_soundtrack_source_is_exact_disc_path_and_stamp_after_rescan() {
+        // Synthetic metadata only: no paths are opened and there is no player.
+        let current = Track {
+            rel: "Disc 2/01.flac".into(),
+            title: "Overture".into(),
+            format: "flac",
+            stamp: Stamp(1, 21, 42, 7, 8),
+        };
+        let other_disc = Track {
+            rel: "Disc 1/01.flac".into(),
+            title: current.title.clone(),
+            format: current.format,
+            stamp: Stamp(1, 11, 42, 7, 8),
+        };
+        let probe = |observed: Option<(u64, bool, Stamp)>| {
+            validate_entry(&current, |path| {
+                assert_eq!(path, Path::new("Disc 2/01.flac"));
+                assert_ne!(path, other_disc.rel.as_path());
+                observed.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+            })
+        };
+        assert_eq!(probe(Some((21, true, current.stamp))).unwrap(), 21);
+        // A missing entry cannot fall back to the identically titled first disc.
+        assert_eq!(probe(None).unwrap_err().kind(), io::ErrorKind::NotFound);
+        for (regular, observed) in [
+            (true, other_disc.stamp),
+            (true, Stamp(1, 22, 42, 7, 8)), // same path and length, new inode
+            (true, Stamp(2, 21, 42, 7, 8)), // same inode number, different device
+            (true, Stamp(1, 21, 42, 7, 9)), // same inode and length, modified
+            (true, Stamp(1, 21, 0, 7, 8)),
+            (false, current.stamp),
+        ] {
+            assert_eq!(
+                probe(Some((21, regular, observed))).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        assert_eq!(probe(Some((21, true, current.stamp))).unwrap(), 21);
+    }
+
     #[test]
     fn w52_soundtrack_eof_freshness_uses_virtual_boottime_and_real_entry(){
         let start=Instant::now();
