@@ -254,16 +254,32 @@ fn m25l_paged_candidate_replaces_one_mixed_selection() {
 
         let mut expected = state.pinyin.clone();
         let word = expected.commit(0).expect("painted candidate on page 2");
-        let old_space = vec![
+        let old_space = || vec![
             event(Key::Space, true, false), Event::Text(" ".into()),
             event(Key::Space, true, true), Event::Text(" ".into()),
             event(Key::Space, false, false),
         ];
-        assert!(tick(&mut state, &mut text, 2.2, old_space).is_none());
+        assert!(tick(&mut state, &mut text, 2.2, old_space()).is_none());
         assert_eq!(text, format!("前{word}TAIL后"));
         assert_eq!(state.caret, 1 + word.chars().count());
         assert_eq!(state.activity_selection_range(&text), None);
         assert_eq!(state.pinyin.preedit(), expected.preedit());
+
+        assert!(!state.composing(), "first candidate on this full-spelling page consumes shi");
+        let undo = |pressed, repeat| Event::Key {
+            key: Key::Z, physical_key: None, pressed, repeat, modifiers: Modifiers::COMMAND,
+        };
+        assert!(tick(&mut state, &mut text, 2.23, vec![undo(true, false)]).is_none());
+        assert_eq!(text, original);
+        assert_eq!(state.activity_selection_range(&text), Some(1..1 + selected.chars().count()));
+        assert!(tick(&mut state, &mut text, 2.24, vec![undo(true, true), undo(false, false)]).is_none());
+        assert_eq!(text, original, "held Undo cannot perform any second edit");
+
+        preedit(&mut state, "shi");
+        assert!(tick(&mut state, &mut text, 2.25, vec![event(Key::ArrowRight, false, false), event(Key::ArrowRight, true, false)]).is_none());
+        assert_eq!(state.pinyin.page(), 2);
+        assert!(tick(&mut state, &mut text, 2.26, old_space()).is_none());
+        assert_eq!(text, format!("前{word}TAIL后"));
 
         // A Backspace that erased the last local syllable cannot continue into
         // the selected word after the layout switch; a new press can edit it.
