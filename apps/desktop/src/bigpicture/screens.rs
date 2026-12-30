@@ -1824,11 +1824,11 @@ pub(super) fn steam_views_scale(bp: &mut BigPicture, ui: &Ui, f: &Frame) -> f32 
 // OwnedApp can also come from saved snapshots, not just the validated PICS decoder.
 // enums.proto: Steam Deck is 0..=3; SteamOS is 0..=2. Unrecognized is untested.
 pub(super) fn library_deck_rating(category: u8) -> Option<u8> {
-    matches!(category, 0..=3).then_some(category)
+    client::collections::facets::deck_rating(category)
 }
 
 pub(super) fn library_steamos_rating(category: u8) -> Option<u8> {
-    matches!(category, 0..=2).then_some(category)
+    client::collections::facets::steamos_rating(category)
 }
 
 /// The SteamOS tab and its count use the same rating as the SteamOS facet.
@@ -1891,7 +1891,7 @@ fn matches_steam_library_filter(
     let entry = library_search::LibraryFacetEntry {
         deck_compat: app.and_then(|o| library_deck_rating(o.deck)),
         steamos_compat: app.and_then(|o| library_steamos_rating(o.steamos_compat)),
-        controller_full: app.is_some_and(|o| o.categories.contains(&client::collections::local::FULL_CONTROLLER_CATEGORY)),
+        controller_full: app.is_some_and(|o| o.categories.contains(&client::collections::facets::FULL_CONTROLLER_CATEGORY)),
         installed_local,
         installed_remote,
         genres_and_tags: &tags,
@@ -31033,8 +31033,13 @@ mod steam_skin_screens_tests {
     #[test]
     fn w52_saved_compat_rule_matches_live_library_for_each_rating_category_and_install() {
         use library_search::{LibraryFilterState,LibraryInstallScope,SteamOsFilter};
+        use client::collections::facets::{self,FacetInstall};
+        use std::collections::BTreeSet;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         use client::collections::local::Member;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         use crate::bigpicture::collections::{dynamic_rule,catalog_facet_facts};
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let member=Member::Steam(7);
         for verified in [false,true] {
             for playable in [false,true] {
@@ -31045,7 +31050,21 @@ mod steam_skin_screens_tests {
                                 steamos,controller_full:controller,install_scope:install,..Default::default()};
                             filter.extra.categories=vec![2,29];
                             filter.extra.language=Some("schinese".into());
+                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                             let rule=dynamic_rule(&filter).unwrap();
+                            // The exact pure V2/V3 predicate used by the
+                            // native rule also runs on desktop Windows.
+                            let categories=BTreeSet::from([2,29]);
+                            let languages=BTreeSet::from(["schinese".to_owned()]);
+                            let native_install=match install {
+                                LibraryInstallScope::All=>BTreeSet::new(),
+                                LibraryInstallScope::InstalledLocal=>BTreeSet::from([FacetInstall::Local]),
+                                LibraryInstallScope::NotInstalled=>BTreeSet::from([FacetInstall::NotInstalled]),
+                                LibraryInstallScope::InstalledRemote=>unreachable!("not a persisted native rule"),
+                            };
+                            let compat=filter.compatibility();
+                            let version=if compat.active(){3}else{2};
+                            let compat=compat.active().then_some(compat);
                             for deck in [0,1,2,3,255] {
                                 for os in [0,1,2,255] {
                                     for cats in [vec![2],vec![2,29],vec![2,29,28]] {
@@ -31053,11 +31072,21 @@ mod steam_skin_screens_tests {
                                             supported_languages:vec![" SCHINESE ".into()],..Default::default()};
                                         for local in [false,true] {
                                             for remote in [false,true] {
-                                                let mut facts=catalog_facet_facts(&app);
+                                                let mut facts=facets::catalog_facts(&app);
                                                 facts.installed_local=Some(local);facts.installed_remote=Some(remote);
-                                                let saved=rule.project(41,[(&member,&facts)]).unwrap().contains(&member);
+                                                let expected=facets::metadata_matches(version,&categories,&languages,compat,&facts)
+                                                    && facets::install_matches(&native_install,facts.installed_local,facts.installed_remote);
                                                 let live=matches_steam_library_filter(&filter,false,Some(&app),local,remote);
-                                                assert_eq!(saved,live,"deck={deck} os={os} local={local} remote={remote} filter={filter:?}");
+                                                assert_eq!(expected,live,"pure deck={deck} os={os} local={local} remote={remote} filter={filter:?}");
+                                                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                                                {
+                                                    let mut native_facts=catalog_facet_facts(&app);
+                                                    native_facts.installed_local=Some(local);native_facts.installed_remote=Some(remote);
+                                                    assert_eq!(native_facts,facts);
+                                                    let saved=rule.project(41,[(&member,&native_facts)]).unwrap().contains(&member);
+                                                    assert_eq!(saved,live,"deck={deck} os={os} local={local} remote={remote} filter={filter:?}");
+                                                    assert_eq!(saved,expected);
+                                                }
                                             }
                                         }
                                     }

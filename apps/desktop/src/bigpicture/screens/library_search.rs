@@ -231,8 +231,8 @@ pub(crate) struct LibrarySortKey<'a> {
 
 /// Library and persisted dynamic collections evaluate the exact same
 /// provider ratings. SteamOS is independent of the Steam Deck category.
-pub(crate) use client::collections::local::FacetSteamOs as SteamOsFilter;
-use client::collections::local::{FacetCompatibility,FacetDeck};
+pub(crate) use client::collections::facets::FacetSteamOs as SteamOsFilter;
+use client::collections::facets::{FacetCompatibility,FacetDeck};
 
 /// Multi-facet filter and sort state for the Steam Library Filter & Sort drawer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
