@@ -286,4 +286,69 @@ mod tests {
         assert!(!r.fresh_at(r.sampled_at + Duration::from_millis(121), r.sampled_wall + Duration::from_millis(121)));
         assert!(change(&State::default(), true, true, r.scope).is_none());
     }
+
+    #[test]
+    fn m27u_duplex_friend_room_handoff_retires_old_capture_and_echo_reference() {
+        let base = sample();
+        let friend_call = base.scope.call;
+        let friend_read = VoiceDuplexReadback { echo_applied: true, ..base };
+        let mut state = State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.steam_id = friend_call.session.account;
+        state.account = "synthetic".into();
+        state.friends.insert(3, Relationship::Friend);
+        state.chat_groups.insert(11, model::ChatGroup {
+            id: 11,
+            rooms: vec![model::ChatRoomChannel { id: 12, voice_allowed: true, ..Default::default() }],
+            ..Default::default()
+        });
+        state.voice_session_scope = Some(friend_call.session);
+        state.voice_call_scope = Some(friend_call);
+        state.voice.call = Some(Call {
+            target: friend_call.target, phase: CallPhase::InCall, muted: false, deaf: false,
+            people: vec![], mic_problem: None, speaker_problem: None,
+        });
+        state.voice_settings.output_volume = 1.0;
+        state.voice_settings.readback.session = Some(friend_call.session);
+        state.voice_settings.readback.capture = Some((friend_call, friend_read.scope.capture));
+        state.voice_settings.readback.duplex_stream = friend_read.scope.stream;
+        state.voice_settings.readback.duplex = Some(friend_read);
+        state.voice_settings.readback.input_device.verified_route = Some((friend_call, "mic".into()));
+        state.voice_settings.readback.output_device.verified_route = Some((friend_call, "out".into()));
+        assert!(observed_at(&state, friend_read.sampled_at, friend_read.sampled_wall).is_some());
+        assert!(reference_current(&state, friend_read));
+
+        // Switch to a group room: old friend duplex readback and echo reference must not carry over.
+        let room_call = VoiceCallScope {
+            generation: friend_call.generation + 1,
+            target: CallTarget::Room { group: 11, room: 12 },
+            ..friend_call
+        };
+        state.voice_call_scope = Some(room_call);
+        state.voice.call.as_mut().unwrap().target = room_call.target;
+        state.voice.call.as_mut().unwrap().muted = true;
+        assert!(observed_at(&state, friend_read.sampled_at, friend_read.sampled_wall).is_none());
+        assert!(!reference_current(&state, friend_read));
+        assert!(!change_allowed_at(&state, true, false, friend_read.scope,
+            friend_read.sampled_at, friend_read.sampled_wall));
+
+        // Even after unmuting and opening room capture, old friend duplex scope stays rejected
+        // until a room-scoped duplex readback and output reference arrive.
+        let room_scope = VoiceDuplexScope { call: room_call, capture: 7, stream: 8 };
+        let room_read = VoiceDuplexReadback { scope: room_scope, echo_applied: true, ..friend_read };
+        state.voice.call.as_mut().unwrap().muted = false;
+        state.voice_settings.readback.capture = Some((room_call, room_scope.capture));
+        state.voice_settings.readback.input_device.verified_route = Some((room_call, "mic".into()));
+        assert!(observed_at(&state, room_read.sampled_at, room_read.sampled_wall).is_none());
+        state.voice_settings.readback.duplex_stream = room_scope.stream;
+        state.voice_settings.readback.duplex = Some(room_read);
+        assert!(observed_at(&state, room_read.sampled_at, room_read.sampled_wall).is_some());
+        assert!(!reference_current(&state, room_read), "friend output route is not room echo reference");
+        assert_eq!(detail(room_read, true, reference_current(&state, room_read)),
+            Some(t!("Waiting for echo processing")));
+        state.voice_settings.readback.output_device.verified_route = Some((room_call, "out".into()));
+        assert!(reference_current(&state, room_read));
+        assert_eq!(detail(room_read, true, reference_current(&state, room_read)), Some(t!("Active")));
+    }
 }
