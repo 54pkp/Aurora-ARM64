@@ -3955,6 +3955,126 @@ mod w34_bt_row_ticket_tests {
         }
     }
 
+
+    #[test]
+    fn w52_bluetooth_discovery_dropout_returns_only_original_device_and_no_old_press() {
+        let at = Instant::now();
+        let missing_at = at + Duration::from_millis(1);
+        let back_at = missing_at + Duration::from_millis(1);
+        let scope = RadioSettingsVisit { page_epoch: 3, viewport: egui::ViewportId::ROOT,
+            owner: Some(5), login_epoch: 2, online: true };
+        let initial = w52_focus_snapshot(at, false, false);
+        let mac = &initial.devices[0].mac;
+        let old = BtRowTicket::capture(&initial, mac, at).unwrap();
+        let mut missing = w52_focus_snapshot(missing_at, false, false);
+        missing.devices.remove(0);
+        missing.witnesses.remove(0);
+        assert_eq!(missing.devices[0].name, initial.devices[0].name);
+        let mut back = w52_focus_snapshot(back_at, true, true);
+        back.devices.reverse();
+        back.witnesses.reverse();
+        let new = BtRowTicket::capture(&back, mac, back_at).unwrap();
+
+        for press_on_refresh in [false, true] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(BLUETOOTH, 0.0);
+            bp.focus.current = Some(old.id());
+            bp.settings.last_focus = Some(old.id());
+            let refresh = bt_forget_refresh_origin();
+            let mut submit = |snapshot: &BluetoothProbeSnapshot, now, press| {
+                let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                    bp.focus.begin(ui, None, press);
+                    publish_bluetooth_discovery_rows(&mut bp, ui.ctx(),
+                        w52_focus_visit(snapshot, scope), false, Some(snapshot), now);
+                });
+                out.textures_delta.clear();
+                (bp.focus.current, bp.focus.controller_press_on(new.id()))
+            };
+            assert_eq!(submit(&initial, at, false).0, Some(old.id()));
+            assert_eq!(submit(&missing, missing_at, false).0, Some(refresh));
+            assert_eq!(submit(&missing, missing_at + Duration::from_micros(1), false).0, Some(refresh));
+            assert_eq!(submit(&back, back_at, press_on_refresh),
+                (Some(if press_on_refresh { refresh } else { new.id() }), false));
+        }
+    }
+
+    #[test]
+    fn w52_bluetooth_discovery_dropout_retires_on_replacement_expiry_and_pair_retirement() {
+        let at = Instant::now();
+        let absent_at = at + Duration::from_millis(2);
+        let old_snap = w52_focus_snapshot(at, false, false);
+        let mac = old_snap.devices[0].mac.clone();
+        let ticket = BtRowTicket::capture(&old_snap, &mac, at).unwrap();
+        let row = BtPresentedRow::Device(ticket);
+        let start = BtParkedFocus::Row(row.clone());
+        let mut absent = w52_focus_snapshot(absent_at, false, false);
+        absent.devices.remove(0);
+        absent.witnesses.remove(0);
+        let scope = RadioSettingsVisit { page_epoch: 3, viewport: egui::ViewportId::ROOT,
+            owner: Some(5), login_epoch: 2, online: true };
+        let returned = |sampled| w52_focus_visit(&w52_focus_snapshot(sampled, false, false), scope).rows;
+        let park = start.continue_discovery(&absent, absent_at).unwrap();
+        // A stale publication predating the first gap cannot silently rebind.
+        assert!(park.resume(&returned(at + Duration::from_millis(1)), absent_at).is_none());
+        let later = absent_at + Duration::from_millis(40);
+        let mut replacement = w52_focus_snapshot(later, false, false);
+        replacement.witnesses[0].path.push_str("_different");
+        assert!(park.resume(&w52_focus_visit(&replacement, scope).rows, later).is_none());
+        assert!(park.continue_discovery(&replacement, later).is_none());
+        replacement.devices.remove(0); // Witness alone rules out an absence.
+        assert!(park.continue_discovery(&replacement, later).is_none());
+        let mut changed_radio = absent.clone();
+        changed_radio.adapter.powered = false;
+        assert!(park.continue_discovery(&changed_radio, later).is_none());
+        changed_radio.adapter.powered = true;
+        changed_radio.witnesses[0].owner = ":1.42".into();
+        assert!(park.continue_discovery(&changed_radio, later).is_none());
+        assert!(park.resume(&returned(later), later).is_some());
+        let end = absent_at + BT_DISCOVERY_RETURN_TTL;
+        absent.sampled_at = Some(end - Duration::from_millis(1));
+        let twice = park.continue_discovery(&absent, end - Duration::from_millis(1)).unwrap();
+        assert!(!twice.live_at(end));
+        assert!(twice.resume(&returned(end), end).is_none());
+
+        let pair = bluez_manager::BtPairSession::new(mac, "Synthetic".to_owned());
+        let pairing = BtParkedFocus::Pair(row, pair.clone()).continue_discovery(&absent, end).unwrap();
+        pair.retire_target();
+        assert!(!pairing.live_at(end));
+        assert!(pairing.resume(&returned(end), end).is_none());
+    }
+
+    #[test]
+    fn w52_bluetooth_expired_confirmation_feedback_cannot_cover_new_readback() {
+        let at = Instant::now();
+        let done = at + Duration::from_millis(1);
+        let expires = done + BT_DEVICE_FEEDBACK_TTL;
+        let scope = RadioSettingsVisit { page_epoch: 3, viewport: egui::ViewportId::ROOT,
+            owner: Some(5), login_epoch: 2, online: true };
+        let initial = w52_focus_snapshot(at, false, false);
+        let mac = &initial.devices[0].mac;
+        let original = BtRowTicket::capture(&initial, mac, at).unwrap();
+        let attempt = BtDeviceAttempt::new(scope, 9, original).unwrap();
+        attempt.finish(attempt.operation, done, BtDeviceOutcome::PromptExpired);
+        let sampled = expires - Duration::from_millis(1);
+        let same = w52_focus_snapshot(sampled, false, false);
+        let row = BtRowTicket::capture(&same, mac, sampled).unwrap();
+        assert_eq!(attempt.matching_display(scope, 9, sampled, BT_FORGET_TTL, &row),
+            Some(BtDeviceDisplay::PromptExpired));
+        assert!(attempt.allows_new_request(&row));
+        let rejoined = w52_focus_snapshot(sampled, true, true);
+        let connected = BtRowTicket::capture(&rejoined, mac, sampled).unwrap();
+        assert!(attempt.matching_display(scope, 9, sampled, BT_FORGET_TTL, &connected).is_none());
+        let mut missing = same;
+        missing.devices.remove(0);
+        missing.witnesses.remove(0);
+        assert_eq!(attempt.detached_display(scope, Some(9), &missing, sampled, BT_FORGET_TTL),
+            Some(BtDeviceDisplay::PromptExpired));
+        assert!(attempt.detached_display(scope, Some(9), &missing, expires, BT_FORGET_TTL).is_none());
+        assert!(attempt.matching_display(scope, 9, expires, BT_FORGET_TTL, &row).is_none());
+        assert!(attempt.terminal_notice(scope, 9, expires, BT_FORGET_TTL, &row).is_none());
+    }
+
     fn w52_focus_visit(snapshot: &BluetoothProbeSnapshot, scope: RadioSettingsVisit) -> BtPresentedVisit {
         let at = snapshot.sampled_at.unwrap();
         let rows = bt_grouped_devices(&snapshot.devices, true).into_iter().flatten()
@@ -4450,6 +4570,8 @@ impl BtPresentedRow {
                 && new.observed_at >= old.observed_at,
             (Self::Forget(old), Self::Forget(new)) => old.row.same_state(&new.row)
                 && new.row.observed_at >= old.row.observed_at,
+            // Focus only. A different Scan/Stop ID still retires the old input
+            // in publish_bluetooth_rows and keeps the original worker check.
             (Self::Scan(_), Self::Scan(_)) => true,
             _ => false,
         }
@@ -4488,6 +4610,29 @@ fn bluetooth_focus_destination(current: Id, old: &BtPresentedVisit, new: &BtPres
 enum BtParkedFocus {
     Row(BtPresentedRow),
     Pair(BtPresentedRow, std::sync::Arc<bluez_manager::BtPairSession>),
+    Discovery {
+        row: BtPresentedRow,
+        pair: Option<std::sync::Arc<bluez_manager::BtPairSession>>,
+        until: Instant,
+        absent_at: Instant,
+    },
+}
+
+// One normal-list interval, measured from the first verified absence.
+// A poll, another absence, or a temporary wait cannot extend this lease.
+const BT_DISCOVERY_RETURN_TTL: Duration = Duration::from_secs(6);
+
+fn bt_discovery_absence(snap: &BluetoothProbeSnapshot, ticket: &BtRowTicket, now: Instant) -> Option<Instant> {
+    let observed = snap.sampled_at?;
+    (snap.available && snap.failure.is_none() && snap.adapter.powered && !bt_radio_blocked(snap)
+        && observed > ticket.observed_at
+        && now.checked_duration_since(observed).is_some_and(|age| age < BT_DISCOVERY_RETURN_TTL)
+        && bt_controller(&snap.rfkill).as_ref() == Some(&ticket.controller)
+        && !snap.devices.iter().any(|device| device.mac.eq_ignore_ascii_case(&ticket.target.mac))
+        && !snap.witnesses.iter().any(|witness| witness.mac.eq_ignore_ascii_case(&ticket.target.mac)
+            || witness.adapter == ticket.target.adapter && (witness.owner != ticket.target.owner
+                || witness.adapter_address != ticket.target.adapter_address)))
+        .then_some(observed)
 }
 
 impl BtParkedFocus {
@@ -4495,7 +4640,38 @@ impl BtParkedFocus {
         match self {
             Self::Row(row) => Some(row),
             Self::Pair(row, session) => (!session.target_retired()).then_some(row),
+            Self::Discovery { row, pair, .. } =>
+                pair.as_ref().is_none_or(|session| !session.target_retired()).then_some(row),
         }
+    }
+
+    fn live_at(&self, now: Instant) -> bool {
+        self.current().is_some()
+            && !matches!(self, Self::Discovery { until, .. } if now >= *until)
+    }
+
+    fn continue_discovery(&self, snap: &BluetoothProbeSnapshot, now: Instant) -> Option<Self> {
+        if !self.live_at(now) { return None; }
+        let BtPresentedRow::Device(ticket) = self.current()? else { return None; };
+        let observed = bt_discovery_absence(snap, ticket, now)?;
+        let (pair, until, absent_at) = match self {
+            Self::Row(_) => (None, now.checked_add(BT_DISCOVERY_RETURN_TTL)?, observed),
+            Self::Pair(_, session) => (Some(session.clone()), now.checked_add(BT_DISCOVERY_RETURN_TTL)?, observed),
+            Self::Discovery { pair, until, absent_at, .. } => (pair.clone(), *until, (*absent_at).max(observed)),
+        };
+        Some(Self::Discovery { row: BtPresentedRow::Device(ticket.clone()), pair, until, absent_at })
+    }
+
+    fn resume(&self, rows: &[BtPresentedRow], now: Instant) -> Option<Id> {
+        if !self.live_at(now) { return None; }
+        let origin = self.current()?;
+        if let Self::Discovery { absent_at, .. } = self {
+            let BtPresentedRow::Device(ticket) = origin else { return None; };
+            let target = refreshed_bluetooth_device_ticket(ticket, rows)?;
+            return (target.observed_at > *absent_at && target.fresh(now, BT_DISCOVERY_RETURN_TTL))
+                .then(|| target.id());
+        }
+        resumed_bluetooth_focus(origin, rows)
     }
 }
 
@@ -4588,7 +4764,13 @@ fn refreshed_bluetooth_device_focus(
         .map(BtRowTicket::id)
 }
 
+#[cfg(test)]
 fn publish_bluetooth_rows(bp: &mut BigPicture, ctx: &egui::Context, visit: BtPresentedVisit, waiting: bool) {
+    publish_bluetooth_discovery_rows(bp, ctx, visit, waiting, None, Instant::now());
+}
+
+fn publish_bluetooth_discovery_rows(bp: &mut BigPicture, ctx: &egui::Context, visit: BtPresentedVisit,
+    waiting: bool, snapshot: Option<&BluetoothProbeSnapshot>, now: Instant) {
     let key = Id::unique(("bp-bt-presented-root", ctx.viewport_id()));
     let frame = ctx.cumulative_frame_nr();
     let mut parked = None;
@@ -4614,9 +4796,12 @@ fn publish_bluetooth_rows(bp: &mut BigPicture, ctx: &egui::Context, visit: BtPre
                 if pressed {
                     parked = None;
                 } else if waiting {
-                    parked = previous.parked.filter(|park| park.current().is_some());
-                } else if let Some(origin) = previous.parked.as_ref().and_then(BtParkedFocus::current) {
-                    resumed = resumed_bluetooth_focus(origin, &visit.rows);
+                    parked = previous.parked.filter(|park| park.live_at(now));
+                } else if let Some(origin) = previous.parked.as_ref() {
+                    resumed = origin.resume(&visit.rows, now);
+                    if resumed.is_none() {
+                        parked = snapshot.and_then(|snap| origin.continue_discovery(snap, now));
+                    }
                 }
             } else if waiting {
                 if !pressed {
@@ -4628,6 +4813,14 @@ fn publish_bluetooth_rows(bp: &mut BigPicture, ctx: &egui::Context, visit: BtPre
                 // focus from the old A. All old activation edges are consumed
                 // by the retarget below, never inherited by the new action.
                 resumed = refreshed_bluetooth_device_focus(current, &old.rows, &visit.rows, pressed);
+                if !pressed && resumed.is_none() && let Some(snap) = snapshot {
+                    let mut origins = old.rows.iter().filter(|row| row.id() == current);
+                    if let Some(origin @ BtPresentedRow::Device(_)) = origins.next()
+                        && origins.next().is_none()
+                    {
+                        parked = BtParkedFocus::Row(origin.clone()).continue_discovery(snap, now);
+                    }
+                }
             }
         }
         let remap = |id| bluetooth_focus_destination(id, old, &visit);
@@ -4655,6 +4848,9 @@ fn publish_bluetooth_rows(bp: &mut BigPicture, ctx: &egui::Context, visit: BtPre
             bp.settings.pending_step = None;
             restore_modal_origin(bp, id);
         }
+    }
+    if let Some(BtParkedFocus::Discovery { until, .. }) = &parked {
+        ctx.request_repaint_after(until.saturating_duration_since(now));
     }
     ctx.data_mut(|d| d.insert_temp(key, BtPublication { visit, frame, parked }));
 }
@@ -4699,6 +4895,13 @@ impl RadioSettingsVisit {
 // the writer and validates its original command. Even worker success is
 // not a new UI link state; that comes only from a fresh observed device.
 static BT_DEVICE_OPERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+// Ordinary device feedback expires independently of continuously refreshed inventory.
+const BT_DEVICE_FEEDBACK_TTL: Duration = Duration::from_secs(4);
+
+fn bt_device_feedback_remaining(at: Instant, now: Instant) -> Option<Duration> {
+    BT_DEVICE_FEEDBACK_TTL.checked_sub(now.checked_duration_since(at)?)
+        .filter(|remaining| !remaining.is_zero())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BtDeviceOutcome { Succeeded, Failed, TimedOut, Cancelled, Rejected, PromptExpired, PermissionDenied, TargetChanged, Unconfirmed }
@@ -4855,11 +5058,11 @@ impl BtDeviceAttempt {
         Some(match self.phase() {
             BtDevicePhase::Requested => BtDeviceDisplay::Requested,
             BtDevicePhase::Accepted(action) => BtDeviceDisplay::Accepted(action),
-            BtDevicePhase::Terminal { at, .. } if observed.observed_at <= at => BtDeviceDisplay::AwaitingReadback,
-            BtDevicePhase::Terminal { outcome, .. } => {
-                if let Some(display) = outcome.failure_display() { display }
-                else if self.expected_state(observed) { return None; } // Actual readback owns label.
-                else { BtDeviceDisplay::Unconfirmed }
+            BtDevicePhase::Terminal { at, outcome } => {
+                bt_device_feedback_remaining(at, now)?;
+                if observed.observed_at <= at { BtDeviceDisplay::AwaitingReadback }
+                else if self.expected_state(observed) { return None; } // Current state owns the row.
+                else { outcome.failure_display().unwrap_or(BtDeviceDisplay::Unconfirmed) }
             }
         })
     }
@@ -4877,7 +5080,7 @@ impl BtDeviceAttempt {
     {
         if !self.matches_observation(scope, visit, now, ttl, observed) { return None; }
         let BtDevicePhase::Terminal { at, outcome } = self.phase() else { return None; };
-        if observed.observed_at <= at
+        if observed.observed_at <= at || bt_device_feedback_remaining(at, now).is_none()
             || self.terminal_reported.swap(true, std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
@@ -4896,6 +5099,7 @@ impl BtDeviceAttempt {
         let BtDevicePhase::Terminal { at, outcome } = self.phase() else { return None; };
         let sampled = snap.sampled_at?;
         if self.scope != scope || Some(self.visit) != visit || sampled <= at
+            || bt_device_feedback_remaining(at, now).is_none()
             || !now.checked_duration_since(sampled).is_some_and(|age| age <= ttl) { return None; }
         if snap.devices.iter().filter_map(|dev| BtRowTicket::capture(snap, &dev.mac, sampled))
             .any(|ticket| self.matches_observation(scope, self.visit, now, ttl, &ticket)) { return None; }
@@ -5897,6 +6101,13 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     let can_power = observed_radio.is_some_and(|r| !r.hard_blocked)
         && (snap.available || observed_radio.is_some_and(|r| r.soft_blocked));
     let attempt = current_bt_device_attempt(ctx);
+    if let Some(attempt) = attempt.as_ref()
+        && body_visit == Some(attempt.visit) && scope == attempt.scope
+        && let BtDevicePhase::Terminal { at, .. } = attempt.phase()
+        && let Some(expires_in) = bt_device_feedback_remaining(at, now.max(Instant::now()))
+    {
+        ctx.request_repaint_after(expires_in);
+    }
     let scan_handle = bp.settings.bt_scan.as_ref().map(|session| session.worker());
     let scan_key = if scan_handle.is_some() { BT_SCAN_STOP_KEY } else { BT_SCAN_KEY };
     let quiet_off = steam_launcher && bluetooth_quiet_off(known_snapshot.then_some(&snap),
@@ -5990,7 +6201,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
             if scan_handle_is_rendered(&out, scan_key) {
                 visit.rows.push(BtPresentedRow::Scan(scan_key));
             }
-            publish_bluetooth_rows(bp, ctx, visit, waiting);
+            publish_bluetooth_discovery_rows(bp, ctx, visit, waiting, known_snapshot.then_some(&snap), now.max(Instant::now()));
             return out;
         }
     }
@@ -6026,7 +6237,12 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
             let observed_now = Instant::now();
             let own_readout = attempt.as_ref().and_then(|attempt| {
                 let body_visit = body_visit?;
-                if let Some(notice) = attempt.terminal_notice(scope, body_visit, observed_now, poll_ttl, &ticket) {
+                // Failures already have a bounded inline readout owned by the
+                // observed device. Do not also cover the list with a stale toast.
+                if matches!(attempt.phase(), BtDevicePhase::Terminal { outcome: BtDeviceOutcome::Succeeded, .. })
+                    && attempt.expected_state(&ticket)
+                    && let Some(notice) = attempt.terminal_notice(scope, body_visit, observed_now, poll_ttl, &ticket)
+                {
                     f.actions.push(Action::Toast(notice.into()));
                 }
                 attempt.readout(scope, body_visit, observed_now, poll_ttl, &ticket)
@@ -6105,7 +6321,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
             }
         }
     }
-    publish_bluetooth_rows(bp, ctx, visit, waiting);
+    publish_bluetooth_discovery_rows(bp, ctx, visit, waiting, known_snapshot.then_some(&snap), now.max(Instant::now()));
     out
 }
 
