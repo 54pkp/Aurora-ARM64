@@ -47,6 +47,9 @@ struct Witness {
     prefs: ColorEditWitness,
     feedback: RuntimeOutputFeedback,
     wake: u64,
+    // Existing authenticated SDR output/context revision; distinct from the
+    // coarse HDR/mapping flags and the global preference CAS revision.
+    output_identity: Option<(u64, u64)>,
     editable: bool,
 }
 
@@ -55,6 +58,7 @@ struct Presentation {
     frame: u64,
     witness: Witness,
     targets: [Rect; 5],
+    visible: [bool; 5],
     focus: Option<Control>,
     active: bool,
 }
@@ -82,7 +86,8 @@ impl InputGate {
     fn begin(&mut self, shown: Presentation, pointer: PointerInput) -> bool {
         let stable = self.prior.is_some_and(|prior|
             prior.frame.checked_add(1) == Some(shown.frame) && prior.active && shown.active
-            && prior.witness == shown.witness && prior.targets == shown.targets);
+            && prior.witness == shown.witness && prior.targets == shown.targets
+            && prior.visible == shown.visible);
         if !stable { self.contact = None; self.neutral = false; }
         let ready = stable && self.neutral;
         if !pointer.pressed && !pointer.down && !pointer.released { self.neutral = shown.active; }
@@ -93,11 +98,13 @@ impl InputGate {
     {
         if !ready { self.contact = None; return None; }
         if pointer.pressed {
-            self.contact = hit.filter(|c| *c == Control::Back || shown.witness.editable)
+            self.contact = hit.filter(|c| shown.visible[c.index()]
+                && (*c == Control::Back || shown.witness.editable))
                 .map(|control| Contact { control, target: shown.targets[control.index()] });
         }
         let valid = self.contact.is_some_and(|contact| {
             contact.target == shown.targets[contact.control.index()]
+                && shown.visible[contact.control.index()]
                 && (contact.control == Control::Back || shown.witness.editable)
                 && pointer.position.is_some_and(|position| contact.target.contains(position))
         });
@@ -159,14 +166,36 @@ fn close(bp: &mut BigPicture, ctx: &egui::Context) {
     if SettingsPageLayout::close_display_color_readout(bp) { ctx.request_repaint(); }
 }
 
+fn current_sdr_identity(wake: u64) -> Option<(u64, u64)> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { crate::odin_sway::feedback::live_night_sdr_identity(wake) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = wake; None }
+}
+
+fn stable_output_identity(
+    feedback: RuntimeOutputFeedback, wake: u64, current_wake: u64,
+    before: Option<(u64, u64)>, after: Option<(u64, u64)>,
+) -> bool {
+    // The existing unmanaged fallback stays available; managed SDR needs a
+    // current matching observation on both sides of the preference read.
+    wake == current_wake && (!feedback.managed || (before.is_some() && before == after))
+}
+
 fn witness(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context) -> (Witness, Option<&'static str>) {
+    let wake = current_wake_epoch();
+    let before = current_sdr_identity(wake);
     let (prefs, reason) = if f.app.demo || f.app.exiting {
         (bp.settings.color_edit_witness(), Some(t!("Unavailable")))
     } else { bp.settings.qam_color_preference(ctx) };
     let reason = if !bp.settings.color_loaded { Some(t!("Unavailable")) } else {
         reason.or_else(|| bp.settings.display_hdr_protected().then_some(t!("Display color adjustment is paused to preserve HDR color.")))
     };
-    (Witness { prefs, feedback: scoped_output_feedback(), wake: current_wake_epoch(),
+    let feedback = scoped_output_feedback_for_wake(wake);
+    let after = current_sdr_identity(wake);
+    let stable = stable_output_identity(feedback, wake, current_wake_epoch(), before, after);
+    let reason = reason.or_else(|| (!stable).then_some(t!("Unavailable")));
+    (Witness { prefs, feedback, wake, output_identity: after,
         editable: reason.is_none() }, reason)
 }
 
@@ -305,7 +334,12 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) {
     let painter = child.painter().clone();
     painter.rect_filled(area, 0.0, Color32::from_rgb(21, 24, 29));
     let captions = Control::ALL.map(|control| label(control, colors));
-    let unscrolled = layout(&painter, area, unit, &font, &captions, reason);
+    // The saved preset below is not a current applied HDR mapping. Display
+    // both existing broker readouts together, including honest unknowns.
+    let mut readouts = format!("{}\n{}", shown_witness.feedback.signaling_readout(),
+        shown_witness.feedback.mapping_readout());
+    if let Some(reason) = reason { readouts.push('\n'); readouts.push_str(reason); }
+    let unscrolled = layout(&painter, area, unit, &font, &captions, Some(&readouts));
     let wheel = if ui.rect_contains_pointer(area) { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
     let (scroll_pos, scrolling) = {
         let sc = bp.scroller("rows");
@@ -320,6 +354,8 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) {
     let visit = editor.visit;
     let mut shown = Presentation { frame: ctx.cumulative_frame_nr(), witness: shown_witness,
         targets: unscrolled.targets.map(|r| r.translate(offset)),
+        visible: std::array::from_fn(|i| area.contains_rect(unscrolled.cards[i].translate(offset))
+            && child.clip_rect().contains_rect(unscrolled.targets[i].translate(offset))),
         focus: Control::ALL.into_iter().find(|c| bp.focus.current == Some(c.id())),
         active: ui.is_visible() && ui.is_enabled() && crate::bigpicture::handoff::focused(&ctx) && !f.app.exiting
         && !f.app.demo && !ctx.will_discard() && listed_dropdown_root(bp)
@@ -341,8 +377,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) {
     } else if primary && ready && let (Some(dir), Some(source), Some(control)) = (dir, source, focused_before)
         && source == control.id() && allowed(control)
     {
-        let target = shown.targets[control.index()];
-        if area.contains_rect(target) && control.steppable() && matches!(dir, Dir::Left | Dir::Right) && !pointer.down && !pointer.released {
+        if shown.visible[control.index()] && control.steppable() && matches!(dir, Dir::Left | Dir::Right) && !pointer.down && !pointer.released {
             bp.focus.redirect_direction(control.id());
             bp.focus.take_press();
             if shown_witness.editable { intent = Some(Intent::Step(control, if dir == Dir::Right { 1 } else { -1 })); }
@@ -361,7 +396,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) {
     };
     put_text(unscrolled.title.translate(offset), t!("Display colors"), Color32::WHITE);
     paint_chart(&mut child, unscrolled.chart.translate(offset), bp, shown_witness);
-    if let Some(reason) = reason { put_text(unscrolled.reason.translate(offset), reason, Color32::from_gray(190)); }
+    put_text(unscrolled.reason.translate(offset), &readouts, Color32::from_gray(190));
     let mut pointer_control = None;
     let mut actual_focus = None;
     for control in Control::ALL {
@@ -369,8 +404,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) {
         let card = unscrolled.cards[i].translate(offset);
         let target = shown.targets[i];
         let focus = allowed(control) && bp.focus.current == Some(control.id());
-        let visible = area.contains_rect(target) && child.clip_rect().contains_rect(target);
-        let full = visible && area.contains_rect(card);
+        let full = shown.visible[i];
         let enabled = allowed(control);
         let mut clicked = false;
         if enabled {
@@ -433,7 +467,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) {
     if let Some(c) = shown.focus {
         bp.settings.last_focus = Some(c.id());
         if primary && !pointer.down && (dir.is_some() || editor.gate.prior.is_none()) && !scrolling
-            && !area.contains_rect(shown.targets[c.index()]) {
+            && !shown.visible[c.index()] {
             let rect = unscrolled.cards[c.index()];
             let sc = bp.scroller("rows");
             sc.reveal(rect.top()-area.top(), rect.bottom()-area.top(), area.height(), 12.0*unit);
@@ -445,7 +479,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) {
         // A retained sizing pass can certify the geometry for the next
         // frame, but never consume the same-frame gesture again.
         if editor.gate.prior.is_none_or(|p| p.frame != shown.frame || p.witness != shown.witness
-            || p.targets != shown.targets || p.active != shown.active) {
+            || p.targets != shown.targets || p.visible != shown.visible || p.active != shown.active) {
             editor.gate.contact = None;
             editor.gate.neutral = shown.active && !pointer.pressed && !pointer.down && !pointer.released;
         }
@@ -478,13 +512,14 @@ mod tests {
         Witness { prefs: SettingsState::default().color_edit_witness(),
             feedback: RuntimeOutputFeedback { managed: true, hdr: Some(false), direct_scanout: Some(false),
                 mapping: color_pass::OutputColorMapping::Legacy },
-            wake: 7, editable: true }
+            wake: 7, output_identity: Some((12, 3)), editable: true }
     }
     fn screen_targets() -> [Rect; 5] {
         std::array::from_fn(|i| Rect::from_min_size(pos2(10.0, 10.0+50.0*i as f32), vec2(160.0, 40.0)))
     }
     fn shot(frame: u64, witness: Witness) -> Presentation {
-        Presentation { frame, witness, targets: screen_targets(), focus: Some(Control::Vibrance), active: true }
+        Presentation { frame, witness, targets: screen_targets(), visible: [true; 5],
+            focus: Some(Control::Vibrance), active: true }
     }
     fn idle() -> PointerInput {
         PointerInput { down: false, pressed: false, released: false, position: None }
@@ -543,6 +578,86 @@ mod tests {
             assert!(g.pointer(shot(11, locked), true, p, Some(control)).is_none());
             assert!(g.contact.is_none());
         }
+    }
+
+    #[test]
+    fn w52_color_editor_stale_same_sdr_output_or_preset_cannot_complete_old_press() {
+        let old = sample_witness();
+        assert!(stable_output_identity(old.feedback, 7, 7, Some((12, 3)), Some((12, 3))));
+        assert!(!stable_output_identity(old.feedback, 7, 7, Some((12, 3)), Some((13, 3))));
+        assert!(!stable_output_identity(old.feedback, 7, 7, Some((12, 3)), None));
+        assert!(!stable_output_identity(old.feedback, 7, 8, Some((12, 3)), Some((12, 3))));
+        assert!(stable_output_identity(RuntimeOutputFeedback::default(), 7, 7, None, None));
+
+        let target = screen_targets()[0].center();
+        let press = PointerInput { down: true, pressed: true, released: false, position: Some(target) };
+        let hold = PointerInput { pressed: false, ..press };
+        let release = PointerInput { down: false, pressed: false, released: true, ..press };
+        let mut changed_preset = old;
+        let preset = if old.prefs.settings.preset == color_pass::ColorPreset::Srgb {
+            color_pass::ColorPreset::Native
+        } else { color_pass::ColorPreset::Srgb };
+        changed_preset.prefs.settings.apply_preset(preset);
+        for changed in [
+            shot(3, Witness { output_identity: Some((13, 3)), ..old }),
+            shot(3, Witness { output_identity: Some((12, 4)), ..old }),
+            shot(3, changed_preset),
+            shot(3, Witness { output_identity: None, editable: false, ..old }),
+            // Clipping changes even if the old track geometry remains.
+            Presentation { visible: [false, true, true, true, true], ..shot(3, old) },
+            Presentation { active: false, ..shot(3, old) },
+        ] {
+            let mut g = InputGate::default();
+            g.begin(shot(1, old), idle()); g.finish(shot(1, old));
+            assert!(g.begin(shot(2, old), press));
+            assert!(g.pointer(shot(2, old), true, press, Some(Control::Vibrance)).is_none());
+            g.finish(shot(2, old));
+            assert!(!g.begin(changed, hold)); g.finish(changed);
+            // A→B→A cannot re-arm a finger that never went neutral.
+            assert!(!g.begin(shot(4, old), hold)); g.finish(shot(4, old));
+            assert!(!g.begin(shot(5, old), release));
+            assert!(g.pointer(shot(5, old), false, release, None).is_none());
+            g.finish(shot(5, old));
+            g.begin(shot(6, old), idle()); g.finish(shot(6, old));
+            assert!(g.begin(shot(7, old), press));
+            g.pointer(shot(7, old), true, press, Some(Control::Vibrance));
+            g.finish(shot(7, old));
+            assert!(g.begin(shot(8, old), release));
+            assert_eq!(g.pointer(shot(8, old), true, release, None), Some((Control::Vibrance, 0.5)));
+        }
+    }
+
+    #[test]
+    fn w52_color_editor_close_reopen_drops_unconfirmed_contact_and_retains_actual_preset() {
+        let old = sample_witness();
+        let target = screen_targets()[Control::Preset.index()].center();
+        let press = PointerInput { down: true, pressed: true, released: false, position: Some(target) };
+        let release = PointerInput { down: false, pressed: false, released: true, ..press };
+        let mut gate = InputGate::default();
+        gate.begin(shot(1, old), idle()); gate.finish(shot(1, old));
+        assert!(gate.begin(shot(2, old), press));
+        assert!(gate.pointer(shot(2, old), true, press, Some(Control::Preset)).is_none());
+        // Same route close/reopen creates a new gate. Neither rolling back
+        // the old preview nor committing its unconfirmed touch is allowed.
+        let mut fresh = old;
+        let preset = if old.prefs.settings.preset == color_pass::ColorPreset::Srgb {
+            color_pass::ColorPreset::Native
+        } else { color_pass::ColorPreset::Srgb };
+        fresh.prefs.settings.apply_preset(preset);
+        let mut confirmed = fresh.prefs.settings;
+        let mut reopened = InputGate::default();
+        assert!(!reopened.begin(shot(3, fresh), release));
+        assert!(reopened.pointer(shot(3, fresh), false, release, None).is_none());
+        edit(&mut confirmed, Intent::Back);
+        assert_eq!(confirmed, fresh.prefs.settings);
+        assert_eq!(confirmed.preset, preset);
+        reopened.finish(shot(3, fresh));
+        reopened.begin(shot(4, fresh), idle()); reopened.finish(shot(4, fresh));
+        assert!(reopened.begin(shot(5, fresh), press));
+        assert!(reopened.pointer(shot(5, fresh), true, press, Some(Control::Preset)).is_none());
+        reopened.finish(shot(5, fresh));
+        assert!(reopened.begin(shot(6, fresh), release));
+        assert_eq!(reopened.pointer(shot(6, fresh), true, release, None), Some((Control::Preset, 0.5)));
     }
 
     #[test]

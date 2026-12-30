@@ -23,6 +23,18 @@ struct ReadScope {
     demo: bool,
 }
 
+// A scoped broker read can complete just before the UI wake changes. Never
+// paint the prior wake's signaling or mapping as if it belonged to this menu.
+fn sampled_labels(
+    scope: ReadScope,
+    sample: impl FnOnce(u64) -> Option<LiveDisplayFeedback>,
+    wake_now: impl FnOnce() -> u64,
+) -> (u64, (String, String)) {
+    let receipt = sample(scope.wake);
+    let wake = wake_now();
+    (wake, current_color_labels(if wake == scope.wake { receipt } else { None }))
+}
+
 struct ScopedRead<T> {
     scope: ReadScope,
     receiver: oneshot::Receiver<Option<T>>,
@@ -235,10 +247,15 @@ impl Panel {
         qa_caption(rows, t!("Direct scanout and color"));
         let painted_scope = self.poll_check(frame.app.demo, crate::odin_resume::recovery::global_wake_epoch);
         if !frame.app.demo {
-            let sampled = scoped_color_feedback_for_wake(painted_scope.wake);
-            let (signaling, mapping) = current_color_labels(sampled);
+            let (wake, (signaling, mapping)) = sampled_labels(painted_scope,
+                scoped_color_feedback_for_wake, crate::odin_resume::recovery::global_wake_epoch);
             rows.note(&signaling);
             rows.note(&mapping);
+            if wake != painted_scope.wake {
+                self.prepare_view(frame.app.demo, wake);
+                rows.ui.ctx().request_repaint();
+                return;
+            }
         }
         if self.pending.is_some() {
             rows.note(t!("Reading display capabilities…"));
@@ -376,6 +393,32 @@ mod tests {
             assert_eq!(same_signal, signaling);
             assert_eq!(not_confirmed, format!("{} · {}", t!("Applied color mapping"), t!("Unknown")));
         }
+    }
+
+    #[test]
+    fn w52_qam_reopen_samples_only_current_mapping_and_rejects_midpaint_retired_wake() {
+        use crate::odin_sway::feedback::DsiAppliedMode;
+        let old = LiveDisplayFeedback { managed: true, hdr: Some(false),
+            dsi_applied: Some(DsiAppliedMode::Auto), ..Default::default() };
+        let new = LiveDisplayFeedback { managed: true, hdr: Some(true),
+            dsi_applied: Some(DsiAppliedMode::StandardPq), ..Default::default() };
+        let mut panel = Panel::default();
+        let first = panel.prepare_view(false, 7);
+        panel.record_before_menu(Some(summary_of("DSI-1", false)));
+        assert_eq!(sampled_labels(first, |w| { assert_eq!(w, 7); Some(old) }, || 7).1,
+            current_color_labels(Some(old)));
+        panel.clear_check();
+        panel.invalidate_at(7);
+        let reopened = panel.prepare_view(false, 7);
+        assert!(panel.summary().is_none() && panel.report().is_none());
+        assert_eq!(sampled_labels(reopened, |_| Some(new), || 7).1,
+            current_color_labels(Some(new)));
+        let (wake, labels) = sampled_labels(reopened, |_| Some(new), || 8);
+        assert_eq!(wake, 8);
+        assert_eq!(labels, current_color_labels(None));
+        let fresh = panel.prepare_view(false, 8);
+        assert_eq!(sampled_labels(fresh, |_| Some(new), || 8).1,
+            current_color_labels(Some(new)));
     }
 
     #[test]
