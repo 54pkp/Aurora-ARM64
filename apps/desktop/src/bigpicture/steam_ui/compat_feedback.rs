@@ -19,16 +19,24 @@ struct Scope {
     viewport: egui::ViewportId,
 }
 impl Scope {
+    fn owns_client(self, state: &client::State) -> bool {
+        state.online() && state.launch_epoch == self.launch
+            && crate::offline_ui::session_owner(state) == Some(self.owner)
+    }
     fn current(bp: &BigPicture, app: &crate::app::SteamApp, ctx: &egui::Context, id: AppId) -> Option<Self> {
+        if bp.steam_detail_tab != DetailTab::Activity || !app.state.online()
+            || !uncovered(bp) || app.overlay.is_visible()
+            || app.launch_popup.is_some() || !super::super::handoff::focused(ctx) { return None; }
+        Self::detail(bp, app, ctx, id)
+    }
+    fn detail(bp: &BigPicture, app: &crate::app::SteamApp, ctx: &egui::Context, id: AppId) -> Option<Self> {
         let state = &app.state;
         let owner = crate::offline_ui::session_owner(state)?;
         let login = app.qam_identity_epochs().0;
-        (id != 0 && owner != 0 && login != 0 && state.launch_epoch != 0 && state.online()
+        (id != 0 && owner != 0 && login != 0 && state.launch_epoch != 0
             && !app.demo && !app.exiting && state.account != "demo"
             && bp.active && bp.is_steam_skin() && !bp.in_game()
-            && bp.page() == Page::Game(id) && bp.steam_detail_tab == DetailTab::Activity
-            && uncovered(bp) && !app.overlay.is_visible() && app.launch_popup.is_none()
-            && super::super::handoff::focused(ctx))
+            && bp.page() == Page::Game(id))
             .then_some(Self { owner, login, launch: state.launch_epoch, app: id,
                 visit: bp.page_focus_epoch, viewport: ctx.viewport_id() })
     }
@@ -51,10 +59,13 @@ fn properties_uncovered(bp: &BigPicture) -> bool {
     uncovered(bp) && bp.manage.launch.is_none() && !bp.manage.confirm_uninstall
         && bp.manage.cleanup_plan.is_none() && bp.manage.beta_preview.is_none() && bp.manage.dlc_plan.is_none()
 }
-fn properties_live(bp: &BigPicture, app: &crate::app::SteamApp, ctx: &egui::Context, scope: Scope) -> bool {
-    Scope::properties(bp, app, ctx, scope.app) == Some(scope) && app.state.online()
+fn properties_visible(bp: &BigPicture, app: &crate::app::SteamApp, ctx: &egui::Context, scope: Scope) -> bool {
+    Scope::properties(bp, app, ctx, scope.app) == Some(scope)
         && properties_uncovered(bp) && !app.overlay.is_visible() && app.launch_popup.is_none()
         && super::super::handoff::focused(ctx)
+}
+fn properties_live(bp: &BigPicture, app: &crate::app::SteamApp, ctx: &egui::Context, scope: Scope) -> bool {
+    app.state.online() && properties_visible(bp, app, ctx, scope)
 }
 fn uncovered(bp: &BigPicture) -> bool {
     bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
@@ -136,8 +147,8 @@ fn observed(event: Event) -> Option<State> {
         _ => None,
     }
 }
-// A new read may replace a definitively failed visit, never an ambiguous
-// write or a retired scope. This is not permission to replay a submission.
+// A definitively failed visit can use the normal fresh-read path. An
+// ambiguous write instead uses a strictly read-only projection below.
 fn can_recheck(stage: Stage, event: Event) -> bool {
     stage == Stage::Result && matches!(event, Event::Failed(
         Error::Busy | Error::Changed | Error::InvalidResponse | Error::Unavailable | Error::Rejected(_)
@@ -173,6 +184,10 @@ pub(crate) struct DetailVisit {
     // Properties may carry this choice through a same-scope read-only recheck.
     draft: Option<Choice>,
     event: Event,
+    // A subsequent read is an observation, never a receipt for the old SET.
+    unverified: bool,
+    readback_opinion: Option<Opinion>,
+    dismissed: bool,
     offered: bool,
     stage: Stage,
     revision: u64,
@@ -189,6 +204,7 @@ impl DetailVisit {
     }
     fn for_host(scope: Scope, view: View, host: Host) -> Self {
         Self { host, scope, view: Some(view), review: None, draft: None, event: Event::Loading,
+            unverified: false, readback_opinion: None, dismissed: false,
             offered: false, stage: Stage::Hidden, revision: 0, presented: None,
             intent: None, opener: None, current_rows: Vec::new(), owned_ids: Vec::new(), visible: false }
     }
@@ -205,22 +221,59 @@ impl DetailVisit {
     }
     pub(crate) fn withdraw(&mut self) {
         if let Some(mut view) = self.view.take() { self.event = view.withdraw(); }
+        self.unverified |= self.event == Event::Failed(Error::Unverified);
+        if self.unverified { self.event = Event::Failed(Error::Unverified); }
         self.review = None;
         self.draft = None;
+        self.readback_opinion = None;
         self.set_stage(Stage::Hidden);
+        self.retire_rows();
         self.current_rows.clear();
         self.owned_ids.clear();
         self.visible = false;
+    }
+    fn show_unverified(&mut self, live_scope: Option<Scope>) {
+        if self.unverified && !self.dismissed && live_scope == Some(self.scope)
+            && self.stage == Stage::Hidden
+        {
+            self.set_stage(Stage::Result);
+        }
     }
     fn owns_focus(&self, current: Option<Id>) -> bool {
         current.is_some_and(|id| self.owned_ids.contains(&id))
     }
     fn poll(&mut self, state: &client::State, ctx: &egui::Context) {
         let Some(view) = self.view.as_mut() else { return; };
-        let event = view.poll(state, self.scope.app);
+        let mut event = view.poll(state, self.scope.app);
+        if self.event == Event::Submitting && event == Event::Failed(Error::Expired) {
+            // Scope loss may return Expired while the retired write reports Unverified.
+            event = view.withdraw();
+        }
         self.project_event(event, ctx);
     }
     fn project_event(&mut self, event: Event, ctx: &egui::Context) {
+        if self.unverified {
+            // A new View can legally return Ready even when Steam no longer
+            // prompts or accepts edits. Read only that opinion; discard the lease.
+            if self.stage == Stage::Rechecking && event != Event::Loading {
+                let opinion = match event { Event::Ready(s) => s.existing, _ => None };
+                self.withdraw();
+                self.readback_opinion = opinion;
+                self.set_stage(Stage::Result);
+            } else if self.stage == Stage::Rechecking {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+            return;
+        }
+        if event == Event::Failed(Error::Unverified) || (self.host == Host::Properties
+            && self.event == Event::Submitting
+            && matches!(event, Event::Failed(Error::Expired) | Event::Cancelled))
+        {
+            self.unverified = true;
+            self.withdraw();
+            self.set_stage(Stage::Result);
+            return;
+        }
         self.event = event;
         match self.event {
             Event::Ready(seen) if !self.offered && self.host.accepts(seen) => {
@@ -299,8 +352,13 @@ impl DetailVisit {
         self.controls().into_iter().enumerate()
             .any(|(index, (_, _, intent))| self.action_row_id(index, intent) == id)
     }
-    fn recheck(&mut self, state: &client::State) -> Option<client::Command> {
-        if !can_recheck(self.stage, self.event) { return None; }
+    fn recheck(&mut self, state: &client::State, live_scope: Option<Scope>) -> Option<client::Command> {
+        if live_scope != Some(self.scope) || !self.scope.owns_client(state)
+            || !(can_recheck(self.stage, self.event)
+            || (self.unverified && self.stage == Stage::Result))
+        {
+            return None;
+        }
         let (view, command) = state.open_compatibility_feedback(self.scope.app)?;
         let scope = self.scope;
         let host = self.host;
@@ -308,10 +366,13 @@ impl DetailVisit {
         let draft = self.draft;
         let revision = self.revision.wrapping_add(1);
         self.withdraw();
+        let unverified = self.unverified;
         // The former inbox, opinion, review proof and painted rows are
         // dropped. Properties carries only the local selection, not consent.
         *self = Self::for_host(scope, view, host);
-        self.draft = draft;
+        self.unverified = unverified;
+        if unverified { self.event = Event::Failed(Error::Unverified); }
+        else { self.draft = draft; }
         self.stage = Stage::Rechecking;
         self.opener = opener;
         self.revision = revision;
@@ -327,7 +388,7 @@ impl DetailVisit {
     fn apply(&mut self, state: &client::State, intent: Intent) -> Option<client::Command> {
         // The real service projection remains current independently of the
         // local choice. There is no write on selection or reason toggling.
-        if !observed(self.event).is_some_and(|seen| self.host.accepts(seen)) { return None; }
+        if self.unverified || !observed(self.event).is_some_and(|seen| self.host.accepts(seen)) { return None; }
         match (self.stage, intent) {
             (Stage::Offer, Intent::Agree) => self.begin_review(state, Choice::Agree),
             (Stage::Offer, Intent::Ignore) => self.begin_review(state, Choice::Ignore),
@@ -377,6 +438,7 @@ impl DetailVisit {
                 (t!("Confirm"), None, Intent::Confirm), (t!("Back"), None, Intent::EditReasons),
             ],
             Stage::Confirm(_) => vec![(t!("Confirm"), None, Intent::Confirm)],
+            Stage::Result if self.unverified => vec![(t!("Refresh"), None, Intent::Retry)],
             Stage::Result if can_recheck(self.stage, self.event) => vec![(t!("Retry"), None, Intent::Retry)],
             Stage::Result | Stage::Rechecking => Vec::new(),
             Stage::Hidden => return Vec::new(),
@@ -436,10 +498,16 @@ impl DetailVisit {
             *y += galley.size().y + 8.0 * s;
         };
         text_line(self.title(), ui::widgets::font_semibold(20.0 * s), SpPalette::HIGH_EMPHASIS, &mut y);
-        if let Some(seen) = observed(self.event) {
-            let label = seen.existing.map(opinion_label).unwrap_or(t!("Unknown"));
+        if let Some(label) = if self.unverified {
+            self.readback_opinion.map(opinion_label)
+        } else {
+            observed(self.event).map(|seen| seen.existing.map(opinion_label).unwrap_or(t!("Unknown")))
+        } {
             text_line(&format!("{}: {}", t!("Recorded opinion"), label),
                 ui::widgets::font(16.0 * s), SpPalette::GREYNEUTRAL_12, &mut y);
+        }
+        if self.unverified && self.stage == Stage::Rechecking {
+            text_line(t!("Checking…"), ui::widgets::font(18.0 * s), SpPalette::HIGH_EMPHASIS, &mut y);
         }
         if let Some(text) = self.confirmation() {
             text_line(&text, ui::widgets::font(18.0 * s), SpPalette::HIGH_EMPHASIS, &mut y);
@@ -503,7 +571,9 @@ fn restore(bp: &mut BigPicture, visit: &DetailVisit) {
 }
 fn close(bp: &mut BigPicture, visit: &mut DetailVisit) {
     let submitting = visit.event == Event::Submitting;
+    let was_unverified = visit.unverified;
     visit.withdraw();
+    if was_unverified { visit.dismissed = true; }
     // A past wire boundary is not cancelled. Keep its honest result locally
     // for this still-current visit; no action can send it again.
     if submitting && visit.event == Event::Failed(Error::Unverified) {
@@ -548,7 +618,8 @@ pub(in crate::bigpicture) fn retire(bp: &mut BigPicture) {
 pub(in crate::bigpicture) fn reconcile(bp: &mut BigPicture, app: &crate::app::SteamApp, ctx: &egui::Context) {
     reconcile_properties(bp, app, ctx);
     let Some(mut visit) = bp.detail_compat_feedback.take() else { return; };
-    if Scope::current(bp, app, ctx, visit.scope.app) != Some(visit.scope) {
+    let same_scope = Scope::detail(bp, app, ctx, visit.scope.app) == Some(visit.scope);
+    if !same_scope || Scope::current(bp, app, ctx, visit.scope.app) != Some(visit.scope) {
         let focused = visit.owns_focus(bp.focus.current);
         visit.withdraw();
         if focused {
@@ -558,7 +629,7 @@ pub(in crate::bigpicture) fn reconcile(bp: &mut BigPicture, app: &crate::app::St
             bp.preferred = None;
         }
     }
-    bp.detail_compat_feedback = Some(visit);
+    if same_scope { bp.detail_compat_feedback = Some(visit); }
 }
 pub(super) fn prepare(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, app: AppId, candidate: bool) {
     reconcile(bp, f.app, ui.ctx());
@@ -574,7 +645,9 @@ pub(super) fn prepare(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, app: AppI
     if let Some(mut visit) = bp.detail_compat_feedback.take() {
         if !candidate || !ui.is_enabled() || !ui.is_visible() || ui.opacity() < 0.99 {
             visit.withdraw();
-        } else {
+        } else if feedback_ui_clear(ui) {
+            let live = Scope::current(bp, f.app, ui.ctx(), app);
+            visit.show_unverified(live);
             visit.poll_detail(bp, &f.app.state, ui.ctx());
         }
         bp.detail_compat_feedback = Some(visit);
@@ -599,14 +672,16 @@ pub(super) fn finish(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, allow: boo
         let revision = visit.revision;
         visit.poll_detail(bp, &f.app.state, ui.ctx());
         if visit.revision == revision && !handle_detail_exit(bp, &mut visit, intent) {
-            apply_current_intent(bp, f, &mut visit, intent, revision);
+            let live = Scope::current(bp, f.app, ui.ctx(), visit.scope.app);
+            apply_current_intent(bp, f, &mut visit, intent, revision, live);
         }
         ui.ctx().request_repaint();
     }
     bp.detail_compat_feedback = Some(visit);
 }
 
-fn apply_current_intent(bp: &mut BigPicture, f: &mut Frame<'_>, visit: &mut DetailVisit, intent: Intent, revision: u64) {
+fn apply_current_intent(bp: &mut BigPicture, f: &mut Frame<'_>, visit: &mut DetailVisit, intent: Intent, revision: u64, live: Option<Scope>) {
+    if live != Some(visit.scope) { return; }
     if intent == Intent::EditReasons {
         edit_reasons(bp, visit);
         return;
@@ -614,7 +689,7 @@ fn apply_current_intent(bp: &mut BigPicture, f: &mut Frame<'_>, visit: &mut Deta
     let command = if intent == Intent::Retry {
         // Only reached after the host's exact-live scope and freshly painted
         // input checks, and a fresh poll of the terminal event.
-        visit.recheck(&f.app.state)
+        visit.recheck(&f.app.state, live)
     } else {
         visit.apply(&f.app.state, intent)
     };
@@ -641,19 +716,60 @@ pub(crate) struct PropertiesVisit {
     eligible: bool,
     selected: bool,
     blocked: bool,
-    unverified: bool,
+    surface_clear: bool,
 }
 impl PropertiesVisit {
-    fn withdraw(&mut self) {
-        self.flow.withdraw();
-        self.unverified |= self.flow.event == Event::Failed(Error::Unverified);
-    }
-    fn block(&mut self, bp: &mut BigPicture) {
-        if self.blocked { return; }
+    fn withdraw(&mut self) { self.flow.withdraw(); }
+    fn block(&mut self, bp: &mut BigPicture) { self.suspend(bp, false); }
+    fn suspend(&mut self, bp: &mut BigPicture, offline_same_tab: bool) {
+        if self.blocked {
+            if !offline_same_tab { self.flow.draft = None; }
+            return;
+        }
+        let draft = if offline_same_tab && !self.flow.unverified && self.flow.view.is_some()
+            && observed(self.flow.event).is_some_and(|seen| Host::Properties.accepts(seen))
+        {
+            match self.flow.stage {
+                Stage::Reasons(bits) => Some(choice_for_reasons(bits)),
+                Stage::Confirm(choice) => Some(choice),
+                _ => None,
+            }
+        } else { None };
         let focus = self.flow.owns_focus(bp.focus.current);
         self.withdraw();
+        if !self.flow.unverified { self.flow.draft = draft; }
         self.blocked = true;
         if focus || self.selected { retire_feedback_press(bp, None); }
+    }
+    fn offline_draft(&self) -> Option<String> {
+        self.blocked.then(|| self.flow.draft_label()).flatten().map(|draft| {
+            format!("{}\n{draft}", t!("Your optional draft stays local and is not submitted."))
+        })
+    }
+    fn reopen(&mut self, state: &client::State, live: Option<Scope>) -> Option<client::Command> {
+        if live != Some(self.flow.scope) || !self.flow.scope.owns_client(state) { return None; }
+        if self.flow.unverified {
+            self.flow.dismissed = false;
+            self.flow.show_unverified(live);
+            self.blocked = false;
+            return self.flow.recheck(state, live);
+        }
+        if !self.blocked && can_recheck(self.flow.stage, self.flow.event) {
+            return self.flow.recheck(state, live);
+        }
+        if !(self.blocked || self.flow.view.is_none()
+            || matches!(self.flow.event, Event::Failed(_) | Event::Cancelled)) { return None; }
+        let draft = self.blocked.then_some(self.flow.draft).flatten();
+        let revision = self.flow.revision.wrapping_add(1);
+        self.withdraw();
+        // A withdrawal can discover a SET already on the wire.
+        if self.flow.unverified { return None; }
+        let (view, command) = state.open_compatibility_feedback(self.flow.scope.app)?;
+        self.flow = DetailVisit::for_host(self.flow.scope, view, Host::Properties);
+        self.flow.revision = revision;
+        self.flow.draft = draft;
+        self.blocked = false;
+        Some(command)
     }
     fn offered(&self, active: bool) -> bool {
         // An already displayed tab can show an honest terminal or offline
@@ -661,9 +777,8 @@ impl PropertiesVisit {
         (self.eligible && !self.blocked) || (active && self.selected)
     }
     fn poll(&mut self, bp: &mut BigPicture, state: &client::State, ctx: &egui::Context) {
-        let before = self.flow.event;
         let stage = self.flow.stage;
-        let was_unverified = self.unverified;
+        let was_unverified = self.flow.unverified;
         let revision = self.flow.revision;
         let old_rows = self.flow.controls();
         let old_focus = if self.selected {
@@ -671,23 +786,22 @@ impl PropertiesVisit {
                 (bp.focus.current == Some(self.flow.action_row_id(index, *action))).then_some(*action))
         } else { None };
         self.flow.poll(state, ctx);
-        if let Some(seen) = observed(self.flow.event) {
+        if self.flow.unverified {
+            self.eligible = false;
+        } else if let Some(seen) = observed(self.flow.event) {
             self.eligible = Host::Properties.accepts(seen);
         } else if self.flow.event == Event::Failed(Error::NotEligible) {
             self.eligible = false;
         }
-        self.unverified |= self.flow.event == Event::Failed(Error::Unverified)
-            || (before == Event::Submitting && matches!(self.flow.event,
-                Event::Failed(Error::Expired) | Event::Cancelled));
         let rows = self.flow.controls();
-        if old_rows != rows || self.flow.revision != revision || was_unverified != self.unverified {
+        if old_rows != rows || self.flow.revision != revision || was_unverified != self.flow.unverified {
             if self.flow.revision == revision { self.flow.retire_rows(); }
             if let Some(old_focus) = old_focus {
                 // Match the action, not the old ordinal: Retry can move Close.
                 // A completed recheck returns focus to the newly available review.
                 let index = if stage == Stage::Rechecking && self.flow.stage == Stage::Offer { 0 }
                     else { rows.iter().position(|(_, _, action)| *action == old_focus).unwrap_or(0) };
-                let next = rows.get(index).filter(|_| !self.unverified)
+                let next = rows.get(index)
                     .map(|(_, _, action)| self.flow.action_row_id(index, *action))
                     .unwrap_or_else(|| GamePropertiesTab::Feedback.id());
                 retire_feedback_press(bp, Some(next));
@@ -697,11 +811,21 @@ impl PropertiesVisit {
 }
 fn reconcile_properties(bp: &mut BigPicture, app: &crate::app::SteamApp, ctx: &egui::Context) {
     let Some(mut visit) = bp.properties_compat_feedback.take() else { return; };
-    if !properties_live(bp, app, ctx, visit.flow.scope) { visit.block(bp); }
+    if Scope::properties(bp, app, ctx, visit.flow.scope.app) != Some(visit.flow.scope) {
+        visit.block(bp);
+        return;
+    }
+    if !properties_live(bp, app, ctx, visit.flow.scope) {
+        let offline_same_tab = !app.state.online() && visit.selected
+            && bp.manage.property_tab == GamePropertiesTab::Feedback
+            && properties_visible(bp, app, ctx, visit.flow.scope);
+        visit.suspend(bp, offline_same_tab);
+    }
     bp.properties_compat_feedback = Some(visit);
 }
 pub(super) fn pause_properties(bp: &mut BigPicture) {
     if let Some(mut visit) = bp.properties_compat_feedback.take() {
+        visit.surface_clear = false;
         visit.block(bp);
         bp.properties_compat_feedback = Some(visit);
     }
@@ -720,7 +844,7 @@ pub(super) fn prepare_properties(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>
     {
         bp.properties_compat_feedback = Some(PropertiesVisit {
             flow: DetailVisit::for_host(scope, view, Host::Properties),
-            eligible: false, selected: false, blocked: false, unverified: false,
+            eligible: false, selected: false, blocked: false, surface_clear: true,
         });
         f.app.client.send(command); // read-only discovery, no choice or write
     }
@@ -728,7 +852,14 @@ pub(super) fn prepare_properties(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>
     let scope = Scope::properties(bp, f.app, ui.ctx(), app);
     let Some(mut visit) = bp.properties_compat_feedback.take() else { return false; };
     let eligible = visit.eligible;
-    if scope == Some(visit.flow.scope) && !visit.blocked && feedback_ui_clear(ui) {
+    visit.surface_clear = allowed && feedback_ui_clear(ui);
+    if visit.surface_clear && active && visit.selected && visit.flow.unverified
+        && properties_live(bp, f.app, ui.ctx(), visit.flow.scope)
+    {
+        visit.flow.show_unverified(scope);
+        if !visit.flow.dismissed { visit.blocked = false; }
+    }
+    if visit.surface_clear && scope == Some(visit.flow.scope) && !visit.blocked {
         visit.poll(bp, &f.app.state, ui.ctx());
     }
     if eligible != visit.eligible {
@@ -737,7 +868,8 @@ pub(super) fn prepare_properties(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>
         retire_feedback_press(bp, focus);
     }
     let offered = scope == Some(visit.flow.scope) && (visit.offered(active)
-        || (visit.eligible && properties_live(bp, f.app, ui.ctx(), visit.flow.scope)));
+        || ((visit.eligible || visit.flow.unverified)
+            && properties_live(bp, f.app, ui.ctx(), visit.flow.scope)));
     bp.properties_compat_feedback = Some(visit);
     offered
 }
@@ -748,31 +880,13 @@ pub(super) fn properties_tab(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, ac
         visit.withdraw();
         let rail = bp.manage.property_tab.id();
         retire_feedback_press(bp, Some(rail));
-    } else if active && reopen && visit.selected && !visit.blocked && !visit.unverified
-        && feedback_ui_clear(ui) && properties_live(bp, f.app, ui.ctx(), scope)
-        && let Some(command) = visit.flow.recheck(&f.app.state)
+    } else if active && (!visit.selected || reopen)
+        && visit.surface_clear && feedback_ui_clear(ui) && properties_live(bp, f.app, ui.ctx(), scope)
+        && let Some(command) = visit.reopen(&f.app.state, Some(scope))
     {
-        // Selecting the current failed tab is the same explicit fresh read
-        // as Retry; keep only the same-scope local draft.
         retire_feedback_press(bp, Some(GamePropertiesTab::Feedback.id()));
-        f.app.client.send(command);
+        f.app.client.send(command); // explicit fresh read, never a write
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-    } else if active && (!visit.selected || reopen) && !visit.unverified
-        && (visit.blocked || visit.flow.view.is_none() || matches!(visit.flow.event, Event::Failed(_) | Event::Cancelled))
-        && feedback_ui_clear(ui) && properties_live(bp, f.app, ui.ctx(), scope)
-        && let Some((view, command)) = f.app.state.open_compatibility_feedback(scope.app)
-    {
-        let revision = visit.flow.revision.wrapping_add(1);
-        visit.withdraw();
-        // The old lease may have crossed the write boundary. In that case
-        // retaining the truthful terminal notice beats opening a new editor.
-        if !visit.unverified {
-            visit.flow = DetailVisit::for_host(scope, view, Host::Properties);
-            visit.flow.revision = revision;
-            visit.blocked = false;
-            f.app.client.send(command); // explicit return to the tab, fresh read only
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-        }
     } else if active && visit.selected
         && matches!(visit.flow.stage, Stage::Reasons(_) | Stage::Confirm(_))
         && bp.focus.current.is_some_and(|id| !visit.flow.stage_owns_focus(id))
@@ -803,43 +917,49 @@ fn properties_status(online: bool, unverified: bool, event: Event) -> Vec<&'stat
 pub(super) fn paint_properties(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, app: AppId, area: Rect, clip: Rect, s: f32) -> f32 {
     let Some(mut visit) = bp.properties_compat_feedback.take() else { return 0.0; };
     let scope_ok = Scope::properties(bp, f.app, ui.ctx(), app) == Some(visit.flow.scope);
-    let active = scope_ok && !visit.blocked && !visit.unverified && visit.selected && feedback_ui_clear(ui)
-        && properties_live(bp, f.app, ui.ctx(), visit.flow.scope);
-    let height = if scope_ok && !visit.blocked && !visit.unverified && visit.flow.stage != Stage::Hidden {
+    let visible = scope_ok && visit.selected && visit.surface_clear
+        && properties_visible(bp, f.app, ui.ctx(), visit.flow.scope);
+    let active = visible && !visit.blocked && feedback_ui_clear(ui) && f.app.state.online();
+    let height = if active && visit.flow.stage != Stage::Hidden {
         visit.flow.paint(bp, ui, app, area, clip, s, active)
     } else {
-        let painter = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
-        let mut y = area.top();
-        for message in properties_status(f.app.state.online(), scope_ok && visit.unverified,
-            if scope_ok && !visit.blocked { visit.flow.event } else { Event::Cancelled }) {
-            let ink = wrapped(&painter, message, ui::widgets::font(18.0 * s), area.width(), SpPalette::HIGH_EMPHASIS);
-            painter.galley(pos2(area.left(), y), ink.clone(), SpPalette::HIGH_EMPHASIS);
-            y += ink.size().y + 8.0 * s;
-        }
-        if scope_ok && !visit.blocked && let Some(draft) = visit.flow.draft_label() {
-            let ink = wrapped(&painter, &draft, ui::widgets::font(16.0 * s), area.width(), SpPalette::GREYNEUTRAL_12);
-            painter.galley(pos2(area.left(), y), ink.clone(), SpPalette::GREYNEUTRAL_12);
-            y += ink.size().y + 8.0 * s;
-        }
-        y - area.top()
+        paint_properties_readout(&visit, ui, area, clip, s, f.app.state.online(), visible)
     };
     bp.properties_compat_feedback = Some(visit);
     height
 }
+fn paint_properties_readout(visit: &PropertiesVisit, ui: &Ui, area: Rect, clip: Rect, s: f32, online: bool, visible: bool) -> f32 {
+    let painter = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
+    let mut y = area.top();
+    for message in properties_status(online, visible && visit.flow.unverified,
+        if visible && !visit.blocked { visit.flow.event } else { Event::Cancelled }) {
+        let ink = wrapped(&painter, message, ui::widgets::font(18.0 * s), area.width(), SpPalette::HIGH_EMPHASIS);
+        painter.galley(pos2(area.left(), y), ink.clone(), SpPalette::HIGH_EMPHASIS);
+        y += ink.size().y + 8.0 * s;
+    }
+    if visible && let Some(draft) = visit.offline_draft() {
+        let ink = wrapped(&painter, &draft, ui::widgets::font(16.0 * s), area.width(), SpPalette::GREYNEUTRAL_12);
+        painter.galley(pos2(area.left(), y), ink.clone(), SpPalette::GREYNEUTRAL_12);
+        y += ink.size().y + 8.0 * s;
+    }
+    y - area.top()
+}
 pub(super) fn finish_properties(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>) {
+    reconcile_properties(bp, f.app, ui.ctx());
     let Some(mut visit) = bp.properties_compat_feedback.take() else { return; };
     let intent = visit.flow.intent.take();
-    if !properties_live(bp, f.app, ui.ctx(), visit.flow.scope) { visit.block(bp); }
-    if visit.selected && !visit.blocked && !visit.unverified && feedback_ui_clear(ui)
+    let live = properties_live(bp, f.app, ui.ctx(), visit.flow.scope).then_some(visit.flow.scope);
+    if live.is_some() && visit.selected && !visit.blocked && visit.surface_clear && feedback_ui_clear(ui)
         && bp.manage.property_tab == GamePropertiesTab::Feedback && let Some(intent) = intent
     {
         let revision = visit.flow.revision;
         visit.poll(bp, &f.app.state, ui.ctx());
-        if visit.flow.revision == revision && !visit.unverified {
+        if visit.flow.revision == revision {
             if intent == Intent::Close {
+                visit.flow.dismissed = visit.flow.unverified;
                 visit.withdraw();
                 retire_feedback_press(bp, Some(GamePropertiesTab::Feedback.id()));
-            } else { apply_current_intent(bp, f, &mut visit.flow, intent, revision); }
+            } else { apply_current_intent(bp, f, &mut visit.flow, intent, revision, live); }
         }
         ui.ctx().request_repaint();
     }
@@ -852,6 +972,7 @@ fn consume_properties_back(bp: &mut BigPicture) -> bool {
         && bp.manage.property_tab == GamePropertiesTab::Feedback && visit.flow.visible
         && matches!(visit.flow.stage, Stage::Reasons(_) | Stage::Confirm(_) | Stage::Rechecking | Stage::Result);
     if owns && !edit_reasons(bp, &mut visit.flow) {
+        visit.flow.dismissed = visit.flow.unverified;
         visit.withdraw();
         retire_feedback_press(bp, Some(GamePropertiesTab::Feedback.id()));
     }
@@ -877,7 +998,7 @@ mod tests {
         let (view, opening) = state.open_compatibility_feedback(42).unwrap();
         drop(opening); // All tests discard the real read command; no network.
         let flow = DetailVisit::for_host(scope, view, Host::Properties);
-        (bp, state, PropertiesVisit { flow, eligible: true, selected: true, blocked: false, unverified: false })
+        (bp, state, PropertiesVisit { flow, eligible: true, selected: true, blocked: false, surface_clear: true })
     }
 
 
@@ -1001,7 +1122,7 @@ mod tests {
         for (outcome, close_index) in [
             (Event::Failed(Error::Rejected(15)), 1),
             (Event::Failed(Error::Busy), 1),
-            (Event::Failed(Error::Unverified), 0),
+            (Event::Failed(Error::Unverified), 1),
             (Event::ConfirmedOpinion(confirmed), 0),
         ] {
             for keep_outside in [false, true] {
@@ -1042,24 +1163,236 @@ mod tests {
             for error in [Error::Unverified, Error::Expired, Error::NotEligible, Error::AlreadyHandled] {
                 v.event = Event::Failed(error);
                 assert!(v.controls().iter().all(|(_, _, action)| *action != Intent::Retry));
-                assert!(v.recheck(&state).is_none());
+                assert!(v.recheck(&state, Some(scope)).is_none());
             }
             v.event = Event::Failed(Error::Changed);
             assert!(v.controls().iter().any(|(_, _, action)| *action == Intent::Retry));
-            let read = v.recheck(&state).expect("synthetic read only");
+            let read = v.recheck(&state, Some(scope)).expect("synthetic read only");
             drop(read);
             assert!(v.scope == scope && v.host == host);
             assert!(v.stage == Stage::Rechecking);
             assert_eq!(v.opener, Some(opener));
             assert!(v.event == Event::Loading && v.review.is_none() && !v.offered);
             assert!(v.intent.is_none() && v.presented.is_none());
-            assert!(v.recheck(&state).is_none());
+            assert!(v.recheck(&state, Some(scope)).is_none());
             assert!(v.apply(&state, Intent::Confirm).is_none());
+            v.project_event(Event::Failed(Error::Unverified), &egui::Context::default());
+            assert!(v.unverified && v.draft.is_none() && v.review.is_none());
+            assert!(v.recheck(&state, Some(Scope { login: scope.login + 1, ..scope })).is_none());
             let offline = client::State::default();
             v.stage = Stage::Result;
             v.event = Event::Failed(Error::Busy);
-            assert!(v.recheck(&offline).is_none());
+            assert!(v.recheck(&offline, Some(scope)).is_none());
         }
+    }
+
+    fn feedback_frame(
+        ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
+        events: Vec<egui::Event>,
+        mut draw: impl FnMut(&mut egui::Ui, Rect, Rect),
+    ) -> String {
+        const WIDTH: f32 = 960.0;
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, 800.0));
+        let area = Rect::from_min_size(pos2(260.0, 44.0), vec2(300.0, 1.0));
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(viewport), events, ..Default::default()
+        }, |ui| draw(ui, area, viewport));
+        textures.finish(&mut out);
+        fn append_text(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(s) => { out.push_str(s.galley.text()); out.push('\n'); }
+                egui::Shape::Vec(shapes) => for shape in shapes { append_text(shape, out); },
+                _ => {}
+            }
+        }
+        let mut text = String::new();
+        for shape in &out.shapes { append_text(&shape.shape, &mut text); }
+        text
+    }
+
+    fn different_scopes(scope: Scope) -> [Scope; 6] {
+        [
+            Scope { owner: scope.owner + 1, ..scope },
+            Scope { login: scope.login + 1, ..scope },
+            Scope { launch: scope.launch + 1, ..scope },
+            Scope { app: scope.app + 1, ..scope },
+            Scope { visit: scope.visit + 1, ..scope },
+            Scope { viewport: egui::ViewportId::from_hash_of("other-feedback-viewport"), ..scope },
+        ]
+    }
+
+    #[test]
+    fn w53_feedback_offline_same_visit_keeps_local_choice_not_consent() {
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let (mut bp, mut state, mut visit) = property_fixture();
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let scope = visit.flow.scope;
+            let seen = State { prompt: Some(false), eligible: Some(true), existing: None };
+            let choice = choice_for_reasons(0b0_1100);
+            visit.flow.project_event(Event::Ready(seen), &ctx);
+            assert!(visit.flow.apply(&state, Intent::Disagree).is_none());
+            assert!(visit.flow.apply(&state, Intent::Toggle(2)).is_none());
+            assert!(visit.flow.apply(&state, Intent::Toggle(3)).is_none());
+            for reviewed in [false, true] {
+                if reviewed {
+                    // A synthetic receipt can exercise the host's reviewed
+                    // projection, but cannot mint a real client Review.
+                    visit.flow.event = Event::Reviewing { observed: seen, choice };
+                    visit.flow.set_stage(Stage::Confirm(choice));
+                }
+                feedback_frame(&ctx, &mut textures, vec![], |ui, area, clip| {
+                    bp.focus.begin(ui, None, false);
+                    visit.flow.paint(&mut bp, ui, 42, area, clip, 1.42, true);
+                });
+                let old = visit.flow.action_row_id(0, if reviewed { Intent::Confirm } else { Intent::Toggle(0) });
+                visit.flow.intent = Some(Intent::Confirm);
+                state.link = client::Link::Offline;
+                visit.suspend(&mut bp, true);
+                assert!(visit.flow.view.is_none() && visit.flow.review.is_none());
+                assert!(visit.flow.presented.is_none() && visit.flow.intent.is_none() && visit.flow.current_rows.is_empty());
+                assert_eq!(visit.flow.draft, Some(choice));
+                assert!(visit.reopen(&state, None).is_none());
+                assert!(visit.reopen(&state, Some(scope)).is_none());
+                assert_eq!(visit.flow.draft, Some(choice));
+                let offline = feedback_frame(&ctx, &mut textures, vec![], |ui, area, clip| {
+                    paint_properties_readout(&visit, ui, area, clip, 1.42, false, true);
+                });
+                assert!(offline.contains(t!("Offline")));
+                assert!(offline.contains(t!("Your optional draft stays local and is not submitted.")));
+                assert!(offline.contains(reason_label(Reason::Legibility)) && offline.contains(reason_label(Reason::Input)));
+                assert!(!offline.contains(t!("Steam confirmed your opinion.")));
+                state.link = client::Link::Online;
+                assert!(visit.flow.controls().is_empty() && visit.flow.view.is_none()); // no auto read
+                for other in different_scopes(scope) {
+                    assert!(visit.reopen(&state, Some(other)).is_none());
+                }
+                drop(visit.reopen(&state, Some(scope)).expect("explicit fresh read"));
+                assert!(visit.flow.stage == Stage::Hidden && visit.flow.review.is_none());
+                assert!(visit.flow.apply(&state, Intent::Confirm).is_none());
+                visit.flow.project_event(Event::Ready(seen), &ctx);
+                let recovered = feedback_frame(&ctx, &mut textures, vec![], |ui, area, clip| {
+                    bp.focus.begin(ui, None, false);
+                    visit.flow.paint(&mut bp, ui, 42, area, clip, 1.42, true);
+                });
+                assert!(recovered.contains(t!("Review")) && !recovered.contains(t!("Steam confirmed your opinion.")));
+                assert!(visit.flow.current_rows.iter().all(|row| row.id != old));
+                assert!(visit.flow.controls().iter().any(|row| row.2 == Intent::ReviewDraft));
+                assert!(visit.flow.controls().iter().all(|row| row.2 != Intent::Confirm));
+                assert!(visit.flow.apply(&state, Intent::Confirm).is_none());
+            }
+            visit.flow.set_stage(Stage::Reasons(0b0_1100));
+            visit.suspend(&mut bp, true);
+            assert!(visit.offline_draft().is_some());
+            visit.block(&mut bp); // a real cover or scope loss while already offline
+            assert!(visit.offline_draft().is_none());
+            let clean = feedback_frame(&ctx, &mut textures, vec![], |ui, area, clip| {
+                paint_properties_readout(&visit, ui, area, clip, 1.42, false, false);
+            });
+            assert!(!clean.contains(reason_label(Reason::Input)));
+            assert!(visit.flow.apply(&state, Intent::Confirm).is_none());
+            drop(visit.reopen(&state, Some(scope)).expect("fresh read after actual cover"));
+            visit.flow.draft = Some(choice);
+            visit.flow.project_event(Event::Ready(State { eligible: Some(false), ..seen }), &ctx);
+            assert!(visit.flow.draft.is_none() && visit.flow.controls().is_empty());
+            assert!(visit.flow.apply(&state, Intent::Confirm).is_none());
+        });
+    }
+
+    #[test]
+    fn w53_feedback_unverified_can_only_request_scoped_readback() {
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            for host in [Host::Properties, Host::Detail] {
+                let (mut bp, mut state, mut visit) = property_fixture();
+                if host == Host::Detail {
+                    bp.stack.pop();
+                    bp.stack.push(Page::Game(42));
+                    bp.steam_detail_tab = DetailTab::Activity;
+                    visit.flow.host = host;
+                }
+                let flow = &mut visit.flow;
+                let scope = flow.scope;
+                flow.set_stage(Stage::Confirm(Choice::Ignore));
+                flow.draft = Some(Choice::Ignore);
+                let old_confirm = flow.action_row_id(0, Intent::Confirm);
+                feedback_frame(&ctx, &mut textures, vec![], |ui, area, clip| {
+                    bp.focus.begin(ui, None, false);
+                    flow.paint(&mut bp, ui, 42, area, clip, 1.42, true);
+                });
+                let pos = flow.current_rows[0].rect.center();
+                let pointer = |pressed| egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                };
+                feedback_frame(&ctx, &mut textures, vec![pointer(true)], |ui, area, clip| {
+                    bp.focus.begin(ui, None, false);
+                    flow.paint(&mut bp, ui, 42, area, clip, 1.42, true);
+                });
+                flow.set_stage(Stage::Result);
+                flow.event = Event::Submitting;
+                flow.project_event(Event::Failed(Error::Unverified), &ctx);
+                flow.withdraw(); // host/lane is not live
+                state.link = client::Link::Offline;
+                flow.show_unverified(None);
+                assert!(flow.controls().is_empty());
+                assert!(flow.recheck(&state, None).is_none());
+                state.link = client::Link::Online;
+                flow.show_unverified(Some(scope));
+                assert!(flow.unverified && flow.view.is_none() && flow.review.is_none() && flow.draft.is_none());
+                assert!(flow.readback_opinion.is_none() && !flow.controls().is_empty());
+                assert_ne!(old_confirm, flow.action_row_id(0, Intent::Retry));
+                feedback_frame(&ctx, &mut textures, vec![pointer(false)], |ui, area, clip| {
+                    bp.focus.current = Some(old_confirm);
+                    bp.recording_fresh_a = true;
+                    bp.focus.begin(ui, None, true);
+                    flow.paint(&mut bp, ui, 42, area, clip, 1.42, true);
+                    assert!(flow.intent.is_none(), "old controller and pointer cannot arm new READ");
+                });
+                bp.recording_fresh_a = false;
+                for other in different_scopes(scope) {
+                    assert!(flow.recheck(&state, Some(other)).is_none());
+                }
+                state.steam_id = 2;
+                assert!(flow.recheck(&state, Some(scope)).is_none());
+                state.steam_id = scope.owner;
+                let read = flow.recheck(&state, Some(scope)).expect("one explicit read-only command");
+                assert!(matches!(read, client::Command::CompatibilityFeedback(_)));
+                assert!(flow.recheck(&state, Some(scope)).is_none(), "do not open a second read in flight");
+                assert!(flow.apply(&state, Intent::Confirm).is_none());
+                let known = Event::Ready(State { prompt: Some(false), eligible: Some(false), existing: Some(Opinion::Agree) });
+                flow.project_event(known, &ctx);
+                assert_eq!(flow.readback_opinion, Some(Opinion::Agree));
+                assert!(flow.view.is_none() && flow.review.is_none() && flow.draft.is_none());
+                let painted = feedback_frame(&ctx, &mut textures, vec![], |ui, area, clip| {
+                    bp.focus.begin(ui, None, false);
+                    flow.paint(&mut bp, ui, 42, area, clip, 1.42, true);
+                });
+                assert!(painted.contains(t!("Recorded opinion")) && painted.contains(opinion_label(Opinion::Agree)));
+                assert!(painted.contains(result_label(Event::Failed(Error::Unverified)).unwrap()));
+                assert!(!painted.contains(t!("Steam confirmed your opinion.")));
+                assert!(flow.controls().iter().all(|row| matches!(row.2, Intent::Retry | Intent::Close)));
+                assert!(flow.apply(&state, Intent::ReviewDraft).is_none());
+                assert!(flow.apply(&state, Intent::Confirm).is_none());
+                for missing in [
+                    Event::Ready(State { prompt: None, eligible: None, existing: None }),
+                    Event::Failed(Error::Unavailable),
+                ] {
+                    drop(flow.recheck(&state, Some(scope)).expect("explicit repeat read"));
+                    flow.project_event(missing, &ctx);
+                    assert!(flow.unverified && flow.readback_opinion.is_none());
+                }
+                drop(flow.recheck(&state, Some(scope)).expect("read open when scope is lost"));
+                flow.withdraw();
+                flow.show_unverified(Some(Scope { app: 99, ..scope }));
+                flow.project_event(known, &ctx); // simulated late old response
+                assert!(flow.stage == Stage::Hidden && flow.readback_opinion.is_none());
+                assert!(flow.apply(&state, Intent::Confirm).is_none());
+            }
+        });
     }
 
     #[test]
@@ -1074,7 +1407,7 @@ mod tests {
         assert!(label.contains(reason_label(Reason::Input)) && label.contains(reason_label(Reason::Legibility)));
         assert!(observed(visit.flow.event).is_none(), "draft is not recorded opinion");
         assert!(visit.flow.apply(&state, Intent::Confirm).is_none());
-        drop(visit.flow.recheck(&state).expect("new read-only request"));
+        drop(visit.flow.recheck(&state, Some(visit.flow.scope)).expect("new read-only request"));
         assert!(visit.flow.stage == Stage::Rechecking && visit.flow.event == Event::Loading);
         assert!(visit.flow.review.is_none() && visit.flow.draft == Some(choice));
         assert_ne!(prior_retry, visit.flow.action_row_id(0, Intent::Retry));
@@ -1182,6 +1515,14 @@ mod tests {
         assert!(!consume_back(&mut bp)); // no hidden/past inner catcher
         retire(&mut bp);
         assert!(bp.properties_compat_feedback.is_none() && bp.detail_compat_feedback.is_none());
+
+        let (mut bp, state, mut props) = property_fixture();
+        props.flow.event = Event::Ready(seen);
+        props.flow.set_stage(Stage::Confirm(Choice::Disagree(Reasons::selected([Reason::Input]))));
+        props.suspend(&mut bp, true);
+        props.block(&mut bp);
+        assert!(props.flow.draft.is_none() && props.flow.review.is_none());
+        assert!(props.flow.apply(&state, Intent::Confirm).is_none());
     }
 
     #[test]

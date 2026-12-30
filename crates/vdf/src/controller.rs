@@ -299,6 +299,26 @@ impl LayoutDocument {
         self.legacy_map_for_set(None, &[]).unwrap_or_default()
     }
 
+    /// The legacy default can be an explicit document option or id zero,
+    /// independently of native preset order. Admission must use this very
+    /// selection, not guess from a row number or a translated title.
+    fn legacy_startup_preset(&self) -> Option<&Obj> {
+        let m = self.mappings();
+        let bases = || m.iter().filter(|(k, _)| k.eq_ignore_ascii_case("preset"))
+            .filter_map(|(_, v)| v.as_obj()).filter(|p| !p.str("name").is_some_and(|name|
+                m.iter().any(|(k, v)| k.eq_ignore_ascii_case("action_layers")
+                    && v.as_obj().is_some_and(|defs| defs.get(name).is_some()))));
+        let selected = self.custom_legacy_startup_set().filter(|wanted|
+            self.editable_action_sets().is_ok_and(|sets| sets.iter().any(|(id, _)| id == *wanted)));
+        selected.and_then(|key| bases().find(|p| p.str("name") == Some(key)))
+            .or_else(|| bases().find(|p| p.str("id") == Some("0")))
+            .or_else(|| bases().next())
+    }
+
+    pub fn effective_legacy_startup_key(&self) -> Option<&str> {
+        self.legacy_startup_preset()?.str("name")
+    }
+
     /// Compile the named base set (or startup base) and explicitly active
     /// layers, in activation order. Later layers replace earlier groups for
     /// the same source. This is a read-only projection, not a VDF edit.
@@ -320,14 +340,7 @@ impl LayoutDocument {
             if is_layer(name) { return None; }
             Some(named(name)?)
         } else {
-            // Only a valid, unambiguous base set may override the startup
-            // default. A layer isn't a base even if its id is 0 or it's first.
-            let selected = self.custom_legacy_startup_set().filter(|wanted|
-                self.editable_action_sets().is_ok_and(|sets| sets.iter().any(|(id, _)| id == *wanted)));
-            let bases = || presets().filter(|p| !p.str("name").is_some_and(is_layer));
-            selected.and_then(named)
-                .or_else(|| bases().find(|p| p.str("id") == Some("0")))
-                .or_else(|| bases().next())
+            self.legacy_startup_preset()
         };
 
         let mut active = base_preset.map_or_else(Vec::new, |p| legacy_group_links(p, &groups));
@@ -338,8 +351,9 @@ impl LayoutDocument {
                 let Some(layer) = is_layer(name).then(|| named(name)).flatten() else { continue };
                 // The parent field is only our private authored contract. Old
                 // imports retain the existing explicit-layer projection.
-                let authored=self.authored_layer_marker(name);
-                if authored && self.authored_layer_parent(name).is_none_or(|parent|Some(parent.as_str())!=base.str("name")){continue;}
+                let scope = self.action_layer_scope(name);
+                if !scope.permits(base.str("name")) { continue; }
+                let authored = matches!(scope, ActionLayerScope::Private(_));
                 let links = legacy_group_links(layer, &groups);
                 let sources: std::collections::HashSet<_> = links.iter().map(|(source, _)| *source).collect();
                 active.retain(|(source, _)| !sources.contains(source));
@@ -863,6 +877,24 @@ const LAYER_COUNTER: &str = "aurora_layer_serial";
 const LAYER_VERSION: &str = "aurora_layer_author_version";
 const ORDINARY_BINDINGS: &str = "aurora_ordinary_bindings";
 
+/// A missing/ambiguous private parent is not a marker-free imported layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActionLayerScope {
+    Imported,
+    Private(String),
+    Unverified,
+}
+
+impl ActionLayerScope {
+    pub fn permits(&self, base: Option<&str>) -> bool {
+        match self {
+            Self::Imported => true,
+            Self::Private(parent) => Some(parent.as_str()) == base,
+            Self::Unverified => false,
+        }
+    }
+}
+
 impl LayoutDocument {
     pub fn editable_action_layers(&self) -> SetEditResult<Vec<(String, String, String)>> {
         let bases = self.editable_action_sets()?;
@@ -896,8 +928,16 @@ impl LayoutDocument {
     }
 
     fn authored_layer_marker(&self, key: &str) -> bool {
-        self.mappings().obj("action_layers").and_then(|defs| defs.obj(key)).is_some_and(|d|
-            d.get(LAYER_VERSION).is_some() || d.get(LAYER_PARENT).is_some())
+        self.mappings().iter().filter(|(k, _)| k.eq_ignore_ascii_case("action_layers"))
+            .filter_map(|(_, defs)| defs.as_obj()).flat_map(Obj::iter)
+            .filter(|(name, _)| name.eq_ignore_ascii_case(key))
+            .filter_map(|(_, def)| def.as_obj())
+            .any(|d| d.get(LAYER_VERSION).is_some() || d.get(LAYER_PARENT).is_some())
+    }
+
+    pub fn action_layer_scope(&self, key: &str) -> ActionLayerScope {
+        if !self.authored_layer_marker(key) { return ActionLayerScope::Imported; }
+        self.authored_layer_parent(key).map_or(ActionLayerScope::Unverified, ActionLayerScope::Private)
     }
 
     fn authored_layer_parent(&self, key: &str) -> Option<String> {

@@ -7,6 +7,16 @@ use crate::bigpicture::{
 };
 use std::sync::{Arc, Mutex};
 use ::ui::Theme;
+#[cfg(any(test,target_os="linux"))]
+use crate::bigpicture::osk_draft_text::DraftTextInput;
+#[cfg(not(any(test,target_os="linux")))]
+#[derive(Clone,Default)]
+struct DraftTextInput;
+#[cfg(not(any(test,target_os="linux")))]
+impl DraftTextInput {
+    fn take_native_ime(&mut self,_:&egui::Context,_:bool)->(String,bool){(String::new(),false)}
+    fn composing(&self)->bool {false}
+}
 
 const KEYS: [&str; 8] = [
     "osk-quick-chat-1", "osk-quick-chat-2", "osk-quick-chat-3", "osk-quick-chat-4",
@@ -65,8 +75,26 @@ struct Draft {
     keyboard: Arc<Mutex<osk::OskState>>,
     opened_frame: u64,
     preedit_back_frame: Option<u64>,
+    native_ime: DraftTextInput,
+    ime_offered: Option<u64>,
+    pending_save: Option<PendingSave>,
     failed: bool,
     swap: Option<SwapEdit>,
+}
+
+#[derive(Clone)]
+struct PendingSave { receipt:prefs::SaveReceipt, retry_at:std::time::Instant }
+impl PendingSave {
+    fn new(receipt:prefs::SaveReceipt)->Self {
+        Self{receipt,retry_at:std::time::Instant::now()+std::time::Duration::from_millis(250)}
+    }
+}
+
+fn retire_draft_ownership(ctx:&egui::Context,draft:&mut Draft) {
+    let _=draft.native_ime.take_native_ime(ctx,false);
+    draft.ime_offered=None;
+    ctx.output_mut(|out|out.ime=None);
+    if let Some(pending)=draft.pending_save.take() { prefs::abandon(&pending.receipt); }
 }
 
 // A deliberate Back may suspend one unsaved edit while the same private
@@ -82,6 +110,7 @@ struct ParkedDraft {
 
 impl ParkedDraft {
     fn capture(draft: &Draft) -> Option<Self> {
+        if draft.pending_save.is_some() || draft.native_ime.composing() { return None; }
         let swap = draft.swap.as_ref().map(|edit| SwapEdit {
             first: edit.first, second: edit.second, focus: edit.focus,
             ..SwapEdit::default()
@@ -107,6 +136,7 @@ struct Visit {
     current: Option<QuickSet>,
     draft: Option<Draft>,
     parked: Option<ParkedDraft>,
+    parked_cover: bool,
     changed: bool,
 }
 
@@ -153,6 +183,7 @@ fn write(ctx: &egui::Context, visit: Visit) {
 
 /// Call on every root pass, including a page that no longer shows Settings.
 pub(in crate::bigpicture) fn retire(ctx: &egui::Context) {
+    if let Some(mut draft)=read(ctx).and_then(|v|v.draft) { retire_draft_ownership(ctx,&mut draft); }
     let id = visit_id(ctx);
     let host = host_id(ctx);
     ctx.data_mut(|data| {
@@ -161,7 +192,7 @@ pub(in crate::bigpicture) fn retire(ctx: &egui::Context) {
     });
 }
 
-pub(super) fn surface_live(bp: &BigPicture, ctx: &egui::Context) -> bool {
+fn base_surface_live(bp: &BigPicture, ctx: &egui::Context) -> bool {
     bp.active && bp.is_steam_skin() && !bp.in_game()
         && bp.page() == Page::Settings && bp.settings.section == KEYBOARD
         && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
@@ -169,7 +200,18 @@ pub(super) fn surface_live(bp: &BigPicture, ctx: &egui::Context) -> bool {
         && !bp.activate_product.is_open() && !bp.pin_modal_open()
         && !bp.is_lock_screen_active() && !bp.launch_dialog && !bp.launch_modal_owns_input()
         && !bp.guide_chord_sheet && bp.shortcut_picker.is_none()
-        && !bp.osk_open() && !settings_dropdown_visible(bp) && handoff::focused(ctx)
+        && !bp.osk_open() && handoff::focused(ctx)
+}
+
+pub(super) fn surface_live(bp: &BigPicture, ctx: &egui::Context) -> bool {
+    base_surface_live(bp,ctx) && !settings_dropdown_visible(bp)
+}
+
+fn parked_preview_cover(bp: &BigPicture, ctx: &egui::Context) -> bool {
+    base_surface_live(bp,ctx)
+        && matches!(super::dropdowns::visible_settings_dropdown(bp),
+            Some(super::dropdowns::VisibleSettingsDropdown::KeyboardPreview))
+        && !bp.settings.listed_dropdown.is_open()
 }
 
 fn scope_for(bp: &BigPicture, state: &client::State, demo: bool, exiting: bool,
@@ -201,6 +243,26 @@ pub(in crate::bigpicture) fn prepare(bp: &mut BigPicture, f: &Frame, ctx: &egui:
 /// routing. This is the authoritative current login, not a viewed profile.
 pub(in crate::bigpicture) fn prepare_state(bp: &mut BigPicture, state: &client::State,
     demo: bool, exiting: bool, ctx: &egui::Context) {
+    if !demo && !exiting && parked_preview_cover(bp,ctx) {
+        let pass = Pass::read(ctx);
+        let scope = identity::viewer(state).filter(|_| state.launch_epoch != 0).map(|owner| Scope {
+            owner,epoch:state.launch_epoch,visit:bp.page_focus_epoch,viewport:ctx.viewport_id()
+        });
+        let previous = read(ctx);
+        if let Some(scope) = scope
+            && let Some(previous) = previous.filter(|v| v.scope == scope && pass.follows(v.pass)
+                && v.draft.is_none() && v.parked.is_some() && !v.changed) {
+            let mut parked = refresh_visit(scope,pass,prefs::snapshot(scope.owner),Some(previous));
+            parked.parked_cover=true;
+            // Preserve only a committed, suspended text/slot witness. Neither
+            // editor/keyboard nor host input, focus or write permission lives
+            // under this separate theme preview.
+            let host = host_id(ctx);
+            ctx.data_mut(|d| d.remove::<(Pass,u64)>(host));
+            if parked.parked.is_some() { write(ctx,parked); } else { retire(ctx); }
+        } else { retire(ctx); }
+        return;
+    }
     if !surface_live(bp, ctx) || demo || exiting {
         retire(ctx);
         if identity::viewer(state).is_none() { let _ = prefs::snapshot(0); }
@@ -212,20 +274,40 @@ pub(in crate::bigpicture) fn prepare_state(bp: &mut BigPicture, state: &client::
     ctx.data_mut(|data| data.insert_temp(host,(pass,visit)));
     let Some(scope) = scope_for(bp, state, demo, exiting, ctx) else {
         let id = visit_id(ctx);
+        if let Some(mut draft)=read(ctx).and_then(|v|v.draft) { retire_draft_ownership(ctx,&mut draft); }
         ctx.data_mut(|data| data.remove::<Visit>(id));
         if identity::viewer(state).is_none() { let _ = prefs::snapshot(0); }
         return;
     };
-    let previous = read(ctx);
+    let mut previous = read(ctx);
     if previous.as_ref().is_some_and(|v| v.scope == scope && v.pass == pass) { return; }
-    write(ctx, refresh_visit(scope, pass, prefs::snapshot(scope.owner), previous));
+    if previous.as_ref().is_some_and(|v|v.scope!=scope || !pass.follows(v.pass)) {
+        if let Some(mut draft)=previous.take().and_then(|v|v.draft) { retire_draft_ownership(ctx,&mut draft); }
+        previous=None;
+    }
+    if let Some(prior)=previous.as_mut().filter(|v|v.parked_cover)
+        && let Some(parked)=prior.parked.as_ref() {
+        if !prefs::refresh_parked_after_cover(scope.owner,&parked.before) {
+            let mut waiting=refresh_visit(scope,pass,None,previous);
+            waiting.parked_cover=true;
+            write(ctx,waiting);
+            ctx.request_repaint_after(std::time::Duration::from_millis(240));
+            return;
+        }
+    }
+    let next=refresh_visit(scope,pass,prefs::snapshot(scope.owner),previous);
+    if next.parked.is_some() && next.current.is_none() {ctx.request_repaint_after(std::time::Duration::from_millis(240));}
+    write(ctx,next);
 }
 
 fn refresh_visit(scope: Scope, pass: Pass, current: Option<QuickSet>, previous: Option<Visit>) -> Visit {
     let (draft, parked, changed) = previous.filter(|v| v.scope == scope && pass.follows(v.pass))
         .map_or((None, None, false), |v| {
-            let changed = v.draft.as_ref().is_some_and(|d| v.changed ||
-                draft_witness(&d.before, current.as_ref()) == DraftWitness::Superseded);
+            // A durable readback may arrive before its single receipt is
+            // consumed by this visit. Don't call it external conflict until
+            // the exact receipt itself resolves.
+            let changed = v.draft.as_ref().is_some_and(|d| v.changed || (d.pending_save.is_none() &&
+                draft_witness(&d.before, current.as_ref()) == DraftWitness::Superseded));
             // A failed explicit CAS can be followed by a successful read of a
             // different revision. Keep the user's local edit visible for this
             // live visit; never update its before-image or reauthorize Save.
@@ -233,7 +315,7 @@ fn refresh_visit(scope: Scope, pass: Pass, current: Option<QuickSet>, previous: 
                 draft_witness(&d.before, current.as_ref()) != DraftWitness::Superseded);
             (v.draft, parked, changed)
         });
-    Visit { scope, pass, current, draft, parked, changed }
+    Visit { scope, pass, current, draft, parked, parked_cover:false, changed }
 }
 
 pub(in crate::bigpicture) fn is_field_key(key: &str) -> bool {
@@ -285,7 +367,7 @@ fn open(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, slot: usize, sw
     view.draft = Some(Draft {
         slot, return_scroll, text, before,
         keyboard: Arc::new(Mutex::new(osk::OskState::local_draft())),
-        opened_frame: view.pass.frame, preedit_back_frame: None, failed: false, swap,
+        opened_frame: view.pass.frame, preedit_back_frame: None, native_ime: Default::default(), ime_offered: None, pending_save: None, failed: false, swap,
     });
     view.changed = false;
     write(ctx, view);
@@ -381,7 +463,7 @@ fn consume_draft_back(bp: &mut BigPicture, ctx: &egui::Context, force: bool) -> 
     let frame = ctx.cumulative_frame_nr();
     let keyboard = draft.keyboard.clone();
     let mut state = keyboard.lock().unwrap_or_else(|e| e.into_inner());
-    match back_disposition(frame, draft.preedit_back_frame, state.composing(), force) {
+    match back_disposition(frame, draft.preedit_back_frame, state.composing() || draft.native_ime.composing(), force) {
         BackDisposition::AlreadyConsumed => {
             // ROOT and the editor can see the same Escape/re-pass.
             drop(state);
@@ -389,6 +471,8 @@ fn consume_draft_back(bp: &mut BigPicture, ctx: &egui::Context, force: bool) -> 
             write(ctx, view);
         }
         BackDisposition::ClearPreedit => {
+            let _=draft.native_ime.take_native_ime(ctx,false);
+            draft.ime_offered=None;
             state.retire_for_physical_text();
             state.discard_presses();
             state.reserve_physical_draft_frame(ctx);
@@ -401,7 +485,9 @@ fn consume_draft_back(bp: &mut BigPicture, ctx: &egui::Context, force: bool) -> 
         }
         BackDisposition::Close => {
             drop(state);
-            view.park_on_back(&draft, force);
+            let uncertain=draft.pending_save.is_some();
+            retire_draft_ownership(ctx,&mut draft);
+            view.park_on_back(&draft, force || uncertain);
             view.changed = false;
             write(ctx, view);
             restore(bp, ctx, &draft);
@@ -435,6 +521,20 @@ fn edit_physical_draft(
         // and other soft presses before they can compose or publish.
         state.reserve_physical_draft_frame(ctx);
     }
+}
+
+// Native commits are already literal. Do not feed them to the local
+// Pinyin parser. An invalid commit must leave the exact caret/selection,
+// text and local spelling intact.
+fn native_literal(state:&mut osk::OskState,text:&mut String,commit:&str)->bool {
+    if commit.is_empty() { return true; }
+    let used_chars=if state.selected_all {0} else {text.chars().count()};
+    let used_bytes=if state.selected_all {0} else {text.len()};
+    if !valid_phrase(commit) || used_chars+commit.chars().count()>MAX_CHARS
+        || used_bytes+commit.len()>MAX_BYTES { return false; }
+    if !osk::insert_text_at_caret(state,text,commit,None,false) { return false; }
+    state.retire_for_physical_text();
+    true
 }
 
 fn apply_draft_actions(
@@ -486,7 +586,8 @@ fn reject_invalid_edit(
     true
 }
 
-fn save_draft(view: &Visit, draft: &Draft) -> std::io::Result<()> {
+fn save_draft(view: &Visit, draft: &Draft) -> std::io::Result<prefs::SaveOutcome> {
+    if draft.pending_save.is_some() || draft.native_ime.composing() { return Err(std::io::ErrorKind::WouldBlock.into()); }
     if !valid_phrase(&draft.text) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
@@ -693,7 +794,8 @@ impl SwapEdit {
     }
 }
 
-fn save_swap(view: &Visit,draft: &Draft,edit: &SwapEdit) -> std::io::Result<()> {
+fn save_swap(view: &Visit,draft: &Draft,edit: &SwapEdit) -> std::io::Result<prefs::SaveOutcome> {
+    if draft.pending_save.is_some() { return Err(std::io::ErrorKind::WouldBlock.into()); }
     if view.changed || draft_witness(&draft.before,view.current.as_ref()) != DraftWitness::Current {
         return Err(std::io::ErrorKind::WouldBlock.into());
     }
@@ -822,7 +924,7 @@ fn draw_swap_editor(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,mut view:Visit,
     if submit {
         if scope(bp,f,ctx)!=Some(view.scope)||ctx.will_discard(){retire(ctx);return;}
         match save_swap(&view,&draft,&edit) {
-            Ok(())=>{
+            Ok(prefs::SaveOutcome::Confirmed)=>{
                 draft.swap=Some(edit);
                 view.current=prefs::snapshot(view.scope.owner);
                 view.parked = None;
@@ -831,7 +933,15 @@ fn draw_swap_editor(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,mut view:Visit,
                 restore(bp,ctx,&draft);
                 return;
             }
-            Err(_)=>{
+            Ok(prefs::SaveOutcome::Pending(receipt))=>{
+                draft.pending_save=Some(PendingSave::new(receipt));
+                let _=draft.native_ime.take_native_ime(ctx,false);draft.ime_offered=None;ctx.output_mut(|out|out.ime=None);
+                f.actions.push(Action::Toast(t!("Quick chat save is awaiting confirmation.").into()));
+            }
+            Ok(prefs::SaveOutcome::Conflict)=>{
+                view.changed=true; f.actions.push(Action::Toast(t!("Quick chat options changed. Reopen to edit.").into()));
+            }
+            Ok(prefs::SaveOutcome::NotPublished)|Err(_)=>{
                 let message=if view.changed {t!("Quick chat options changed. Reopen to edit.")}
                     else {t!("Quick chat option was not saved. Try again.")};
                 f.actions.push(Action::Toast(message.into()));
@@ -860,6 +970,39 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
         return;
     }
     let Some(mut draft) = view.draft.take() else { return; };
+    // One original action is awaiting durable readback, not another Save.
+    // Keep its exact draft/number/scroll parked in the active editor.
+    let was_pending=draft.pending_save.is_some();
+    if let Some(pending)=draft.pending_save.clone() {
+        if view.changed {
+            prefs::abandon(&pending.receipt);
+            draft.pending_save=None;
+        } else if !ctx.will_discard() && ctx.current_pass_index()==0 && std::time::Instant::now()>=pending.retry_at {
+            match prefs::confirm(&pending.receipt) {
+                prefs::SaveOutcome::Confirmed=>{
+                    draft.pending_save=None;
+                    view.current=prefs::snapshot(view.scope.owner);
+                    view.parked=None;view.changed=false;
+                    retire_draft_ownership(ctx,&mut draft);
+                    write(ctx,view);restore(bp,ctx,&draft);return;
+                }
+                prefs::SaveOutcome::Pending(receipt)=>{
+                    draft.pending_save=Some(PendingSave{receipt,retry_at:std::time::Instant::now()+std::time::Duration::from_secs(1)});
+                }
+                prefs::SaveOutcome::NotPublished=>{
+                    draft.pending_save=None;view.current=prefs::snapshot(view.scope.owner);
+                    draft.failed=false;
+                    f.actions.push(Action::Toast(t!("Quick chat option was not saved. Try again.").into()));
+                }
+                prefs::SaveOutcome::Conflict=>{
+                    draft.pending_save=None;view.changed=true;
+                    f.actions.push(Action::Toast(t!("Quick chat options changed. Reopen to edit.").into()));
+                }
+            }
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    let input_draining=input_draining || was_pending || draft.pending_save.is_some();
     if draft.swap.is_some() {
         draw_swap_editor(bp, ui, f, view, draft, nav, input_draining || preedit_back_draining);
         return;
@@ -888,8 +1031,19 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
         state.reserve_physical_draft_frame(ctx);
         state.discard_presses();
     }
-    // Local composition without external clipboard or chat assets.
-    if can_input {
+    // System IME and local Pinyin are distinct streams. The platform
+    // requires the previous visible, same-draft painted caret offer.
+    let mut rejected_native=false;
+    let native_accept=can_input && draft.ime_offered.is_some_and(|at|at==view.pass.frame || at.checked_add(1)==Some(view.pass.frame));
+    if !ctx.will_discard() && ctx.current_pass_index()==0 {
+        let (commit,blocked)=draft.native_ime.take_native_ime(ctx,native_accept);
+        if blocked {
+            state.reserve_physical_draft_frame(ctx);state.cancel_confirm();state.discard_presses();
+        }
+        if native_accept && !native_literal(&mut state,&mut draft.text,&commit) { draft.failed=true;rejected_native=true; }
+    }
+    // Ordinary physical Text retains the pre-existing local Pinyin path.
+    if can_input && !draft.native_ime.composing() && !rejected_native {
         edit_physical_draft(&mut state, &mut draft.text, ctx,
             i18n::language() == i18n::Lang::SimplifiedChinese);
     }
@@ -908,6 +1062,7 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     let keyboard = osk::painted_keyboard_rect(ctx).map_or(keyboard, |painted| keyboard.union(painted));
     if can_input && actions.iter().any(|a| matches!(a, osk::OverlayAction::Hide | osk::OverlayAction::Escape)) {
         drop(state);
+        retire_draft_ownership(ctx,&mut draft);
         view.changed = false;
         write(ctx, view);
         restore(bp, ctx, &draft);
@@ -920,7 +1075,8 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
         if !actions.is_empty() {
             ctx.request_repaint();
         }
-        submit = apply_draft_actions(&mut state, &mut draft.text, ctx, actions);
+        submit = apply_draft_actions(&mut state, &mut draft.text, ctx, actions)
+            && !draft.native_ime.composing() && draft.pending_save.is_none();
     } else {
         draft.text = prior.clone();
         // Render-only/discarded passes cannot leave a press or deferred
@@ -938,10 +1094,25 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
         state.reserve_physical_draft_frame(ctx);
     }
     let (caret, selected_all) = (state.caret, state.selected_all);
+    let offer_ime = cfg!(any(test,target_os="linux")) && can_input && !state.has_extended_popup();
     drop(state);
     let preview = draft_card_rect(screen, keyboard, top, f.s).and_then(|card|
         paint_draft_card(surface.painter(), &f.t, f.now, f.s, card,
             &option_label(draft.slot), &draft.text, caret, selected_all));
+    if offer_ime && let Some(content)=preview {
+        let field=content.field.intersect(surface.clip_rect()).intersect(screen);
+        if field.is_positive() && field.is_finite() && field.width()>=4.0 && field.height()>=4.0 {
+            let font_px=(16.0*f.s).min(content.field.height()*if content.stacked {0.85} else {0.72});
+            let cursor=osk::single_line_ime_cursor_rect(&surface.painter().with_clip_rect(field),
+                content.field,&draft.text,egui::FontId::proportional(font_px),f.t.text,caret);
+            let global=ctx.layer_transform_to_global(surface.layer_id()).unwrap_or_default();
+            ctx.output_mut(|out|out.ime=Some(egui::output::IMEOutput {
+                purpose:egui::IMEPurpose::Normal,rect:global*field,cursor_rect:global*cursor,
+                should_interrupt_composition:false,
+            }));
+            draft.ime_offered=Some(view.pass.frame);
+        } else { draft.ime_offered=None; }
+    } else if ctx.current_pass_index()==0 { draft.ime_offered=None;ctx.output_mut(|out|out.ime=None); }
     if submit && !visible_save_request(submit, preview) {
         // A later resize may restore the preview, but not this old Save
         // gesture. Keep the draft and require a newly armed physical edge.
@@ -961,7 +1132,8 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
             return;
         }
         match save_draft(&view, &draft) {
-            Ok(()) => {
+            Ok(prefs::SaveOutcome::Confirmed) => {
+                retire_draft_ownership(ctx,&mut draft);
                 view.current = prefs::snapshot(view.scope.owner);
                 view.parked = None;
                 view.changed = false;
@@ -969,7 +1141,13 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
                 restore(bp, ctx, &draft);
                 return;
             }
-            Err(_) => { draft.failed = true; }
+            Ok(prefs::SaveOutcome::Pending(receipt))=>{
+                draft.pending_save=Some(PendingSave::new(receipt));
+                let _=draft.native_ime.take_native_ime(ctx,false);draft.ime_offered=None;ctx.output_mut(|out|out.ime=None);
+                f.actions.push(Action::Toast(t!("Quick chat save is awaiting confirmation.").into()));
+            }
+            Ok(prefs::SaveOutcome::Conflict)=>{ view.changed=true;draft.failed=true; }
+            Ok(prefs::SaveOutcome::NotPublished)|Err(_) => { draft.failed=true; }
         }
     }
     if draft.failed && (submit || draft.text == prior) {
@@ -988,6 +1166,283 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
 mod tests {
     use crate::test_textures::FrameTextures;
     use super::*;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum QuickChatCase { Native, Preview, HotSwitch, ScopeChange }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum QuickChatStep { Open, Paint, Back, ForceCancel, PreviewOpen, PreviewPaint, PreviewBack, Owner, Epoch, Visit }
+
+    fn quick_chat_login(owner: u64, epoch: u64) -> client::State {
+        let mut state = client::State::default();
+        for event in [
+            client::Event::ConnectingScoped { attempt: 9 },
+            client::Event::LoggedIn { steam_id: owner, account: "synthetic-quick-chat".into() },
+            client::Event::LaunchEpoch { owner, epoch },
+            client::Event::Link(client::Link::Online),
+        ] { state.apply(&event); }
+        state
+    }
+
+    fn w53_private_native_quick_chat(case: QuickChatCase) {
+        use QuickChatStep as Step;
+        use crate::bigpicture::osk_prefs::OskInputLanguage::{EnUsQwerty, ZhCnPinyin};
+        use crate::bigpicture::steam_skin_switch;
+        use egui::{Event,ImeEvent,Key,Modifiers};
+        // Reuse the same isolated demo profile scheme as the original
+        // actual Settings modal harness. No host owner/preferences IO.
+        const CHILD:&str="AURORA_W53_QC_NATIVE_PREVIEW_FIXTURE";
+        const DONE:&str="w53-qc-native-preview-finished";
+        if std::env::var_os(CHILD).is_none() {
+            let thread=std::thread::current();let exact=thread.name().expect("named test");
+            let out=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact",exact,"--nocapture","--skip","--demo","--skip","--no-local","--skip","--no-auto-login"])
+                .env(CHILD,"1").output().expect("isolated offline quick-chat fixture");
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE),
+                "{}\n{}",String::from_utf8_lossy(&out.stdout),String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let _profile=client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("isolated profile");
+        store::disable_for_preview().unwrap();
+        let cc=eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app=crate::app::SteamApp::new(&cc,None);app.demo=false;
+        let screen=Rect::from_min_size(pos2(0.,0.),vec2(1280.,720.));
+        let enter=||Event::Key{key:Key::Enter,physical_key:Some(Key::Enter),pressed:true,repeat:false,modifiers:Modifiers::NONE};
+        let preedit=|s:&str|Event::Ime(ImeEvent::Preedit{text:s.into(),active_range_chars:None});
+        for scale in [1.0,1.5] {
+            app.state = quick_chat_login(17, 3);
+            let ctx=egui::Context::default();
+            let mut textures=FrameTextures::default();
+            let mut bp=BigPicture::default();bp.active=true;
+            steam_skin_switch::publish_active_skin(&ctx,steam_skin_switch::ActiveSkin::SteamGameMode);
+            bp.sync_skin_with_ctx(&ctx);bp.open_settings_at(KEYBOARD,1.0);
+            bp.settings.osk_prefs_loaded=true;
+            if case == QuickChatCase::HotSwitch {
+                bp.settings.osk_prefs.enabled_languages = vec![EnUsQwerty, ZhCnPinyin];
+                bp.settings.osk_prefs.current_layout = Some(ZhCnPinyin);
+            }
+            let scope=Scope{owner:17,epoch:3,visit:bp.page_focus_epoch,viewport:egui::ViewportId::ROOT};
+            let before=prefs::synthetic_snapshot(scope.owner,41,"");
+            let phrase="粵語e\u{301}👩‍💻".repeat(10);
+            let mut now=1.0;
+            let mut render=|bp:&mut BigPicture,events:Vec<Event>,step:Step,mut nav:osk::OskInput| {
+                now+=0.24;
+                let mut actions=Vec::new();
+                let mut raw=egui::RawInput{focused:true,screen_rect:Some(screen),time:Some(now),events,..Default::default()};
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(scale);
+                let mut first=true;
+                let mut output=ctx.run_ui(raw,|ui|{
+                    if !std::mem::take(&mut first){return;}
+                    let ctx=ui.ctx();
+                    let prior = read(ctx).map(|view| view.scope);
+                    match step {
+                        Step::Owner => app.state = quick_chat_login(29, 3),
+                        Step::Epoch => {
+                            let owner = app.state.steam_id;
+                            app.state.apply(&client::Event::LaunchEpoch { owner, epoch: 4 });
+                        }
+                        Step::Visit => {
+                            bp.open(Page::Tab(Tab::Library), now);
+                            bp.open_settings_at(KEYBOARD, now);
+                        }
+                        _ => {}
+                    }
+                    super::super::notifications::publish_osk_prefs(ctx,&bp.settings.osk_prefs);
+                    prepare_state(bp,&app.state,app.demo,app.exiting,ctx);
+                    let mut f=Frame{app:&mut app,actions:&mut actions,t: ::ui::Theme::default(),
+                        s:scale,view:screen,pad:24.0,now,x:false,y:false,lt:false,rt:false,lb:false,rb:false,start:false,stick_scroll:0.0};
+                    if matches!(step, Step::PreviewOpen | Step::PreviewPaint | Step::PreviewBack) {
+                        if step==Step::PreviewOpen {assert!(super::super::keyboard_preview::open(bp,&f,ctx));}
+                        if step==Step::PreviewBack {assert!(super::super::keyboard_preview::reserve_back(bp));}
+                        // Run actual root admission under the actual cover,
+                        // followed by its real preview A/paint/B consumption.
+                        prepare(bp,&f,ctx);
+                        assert!(!host_prepared(bp,ctx));
+                        assert!(read(ctx).is_some_and(|v|v.draft.is_none()&&v.parked.is_some()));
+                        super::super::keyboard_preview::draw(bp,ui,&f,screen);
+                        return;
+                    }
+                    // Test writer intentionally denies all actual IO. Supply
+                    // the fixture readback to the normal Visit projection.
+                    let live = super::scope(bp, &f, ctx).expect("live synthetic Settings owner");
+                    if matches!(step, Step::Owner | Step::Epoch | Step::Visit) {
+                        assert!(prior.is_some_and(|old| old != live));
+                        let retired = read(ctx).expect("root admitted the new scope");
+                        assert!(retired.scope == live && retired.draft.is_none() && retired.parked.is_none(),
+                            "root must retire the old editor before any test readback");
+                    }
+                    let snapshot = if live.owner == scope.owner { before.clone() }
+                        else { prefs::synthetic_snapshot(live.owner, 41, "") };
+                    write(ctx,refresh_visit(live,Pass::read(ctx),Some(snapshot),read(ctx)));
+                    if step==Step::Open {
+                        open(bp,&mut f,ctx,7,false);
+                        let k=read(ctx).unwrap().draft.unwrap().keyboard;
+                        k.lock().unwrap().nav_sounds=false;
+                    }
+                    if step==Step::Back {assert!(consume_back(bp,ctx));return;}
+                    if step==Step::ForceCancel {assert!(cancel_editor(bp,ctx));return;}
+                    for press in crate::bigpicture::input::keyboard(ctx,true){nav.handle_press(press,true);}
+                    draw_editor(bp,ui,&mut f,nav,false,false);
+                    // Access the public field while its host pass is current.
+                    assert_eq!(field_value(bp,ctx,KEYS[7]).as_deref(),Some(""),
+                        "the field shows the supplied readback, never the unsaved draft");
+                });
+                let offered=output.platform_output.ime.is_some();
+                textures.finish(&mut output);
+                (offered,actions)
+            };
+            let idle=osk::OskInput::default();
+            render(&mut bp,vec![],Step::Open,idle);
+            let mut offered=false;
+            for _ in 0..4 {offered|=render(&mut bp,vec![],Step::Paint,idle).0;}
+            assert!(offered,"real visible field must offer native caret geometry");
+            let attempts = prefs::denied_save_attempts();
+            if case == QuickChatCase::HotSwitch {
+                // A real local Pinyin spelling must not be reinterpreted as literal text
+                // when the live Settings layout switches before the next physical edit.
+                // Ordinary platform Text is already literal. Compose with the real
+                // focused N / I keycaps and distinct controller A edges instead.
+                let keyboard = read(&ctx).unwrap().draft.unwrap().keyboard;
+                let press = osk::OskInput { confirm: true, ..Default::default() };
+                keyboard.lock().unwrap().focus.current = Some(Id::unique(("bp-osk-k", 3usize, 6usize)));
+                render(&mut bp, vec![], Step::Paint, press);
+                render(&mut bp, vec![], Step::Paint, idle);
+                keyboard.lock().unwrap().focus.current = Some(Id::unique(("bp-osk-k", 1usize, 8usize)));
+                render(&mut bp, vec![], Step::Paint, press);
+                let local = read(&ctx).unwrap().draft.unwrap();
+                assert_eq!(local.keyboard.lock().unwrap().demo_composition().map(|(text, _)| text), Some("ni"));
+                assert!(local.text.is_empty());
+                assert!(bp.settings.osk_prefs.select_layout(EnUsQwerty));
+                render(&mut bp, vec![], Step::Paint, idle);
+                assert!(!read(&ctx).unwrap().draft.unwrap().keyboard.lock().unwrap().composing());
+                render(&mut bp, vec![Event::Text("a".into())], Step::Paint, idle);
+                render(&mut bp, vec![preedit("discard")], Step::Paint, idle);
+                let old = read(&ctx).unwrap().draft.unwrap();
+                assert_eq!(old.text, "a");
+                assert!(old.native_ime.composing());
+                render(&mut bp, vec![], Step::ForceCancel, idle);
+                let closed = read(&ctx).unwrap();
+                assert!(closed.draft.is_none() && closed.parked.is_none());
+                assert_eq!(bp.focus.current, Some(field_id(7)));
+                render(&mut bp, vec![], Step::Open, idle);
+                assert!(render(&mut bp, vec![], Step::Paint, idle).0);
+                let (_, a) = render(&mut bp, vec![Event::Ime(ImeEvent::Commit("late".into())),
+                    Event::Text("late".into()), enter()], Step::Paint,
+                    osk::OskInput { rt: true, ..Default::default() });
+                assert!(a.is_empty() && read(&ctx).unwrap().draft.unwrap().text.is_empty());
+                let up = Event::Key { key: Key::Enter, physical_key: Some(Key::Enter),
+                    pressed: false, repeat: false, modifiers: Modifiers::NONE };
+                render(&mut bp, vec![up.clone(), preedit("nouveau")], Step::Paint, idle);
+                let value = "e\u{301}\u{65e5}\u{672c}\u{8a9e}";
+                let (_, a) = render(&mut bp, vec![Event::Text(value.into()),
+                    Event::Ime(ImeEvent::Commit(value.into())), enter()], Step::Paint, idle);
+                assert!(a.is_empty());
+                let kept = read(&ctx).unwrap().draft.unwrap();
+                assert_eq!(kept.text, value);
+                assert!(!kept.native_ime.composing());
+                assert_eq!(prefs::denied_save_attempts(), attempts, "no write on IME or stale terminal");
+                render(&mut bp, vec![up], Step::Paint, idle);
+                let (_, a) = render(&mut bp, vec![enter()], Step::Paint, idle);
+                assert!(a.iter().any(|act| matches!(act, Action::Toast(message)
+                    if message.as_str() == t!("Quick chat option was not saved. Try again."))));
+                assert_eq!(prefs::denied_save_attempts(), attempts + 1, "one explicit writer attempt");
+                let v = read(&ctx).unwrap();
+                assert_eq!(v.current.as_ref().unwrap().slots[7], "");
+                assert_eq!(v.draft.unwrap().text, value);
+                render(&mut bp, vec![], Step::Paint, idle);
+                assert_eq!(prefs::denied_save_attempts(), attempts + 1, "no retry on paint");
+                retire(&ctx);
+                continue;
+            }
+            if case == QuickChatCase::ScopeChange {
+                for transition in [Step::Owner, Step::Epoch, Step::Visit] {
+                    render(&mut bp, vec![preedit("first")], Step::Paint, idle);
+                    render(&mut bp, vec![Event::Ime(ImeEvent::Commit("private".into()))], Step::Paint, idle);
+                    render(&mut bp, vec![preedit("unfinished")], Step::Paint, idle);
+                    let old = read(&ctx).unwrap().draft.unwrap();
+                    assert_eq!(old.text, "private");
+                    assert!(old.native_ime.composing());
+                    render(&mut bp, vec![], transition, idle);
+                    render(&mut bp, vec![], Step::Open, idle);
+                    assert!(render(&mut bp, vec![], Step::Paint, idle).0);
+                    let (_, a) = render(&mut bp, vec![Event::Ime(ImeEvent::Commit("old".into())),
+                        Event::Text("old".into())], Step::Paint, osk::OskInput { rt: true, ..Default::default() });
+                    let new = read(&ctx).unwrap();
+                    let clean = new.draft.unwrap();
+                    assert!(a.is_empty() && clean.text.is_empty() && clean.pending_save.is_none());
+                    assert!(new.parked.is_none() && !clean.native_ime.composing());
+                    assert_eq!(prefs::denied_save_attempts(), attempts);
+                }
+                retire(&ctx);
+                continue;
+            }
+            render(&mut bp,vec![preedit("ni")],Step::Paint,idle);
+            assert!(read(&ctx).unwrap().draft.unwrap().native_ime.composing());
+            let (_,actions)=render(&mut bp,vec![Event::Ime(ImeEvent::Commit(phrase.clone())),Event::Text(phrase.clone()),enter()],Step::Paint,
+                osk::OskInput{rt:true,..Default::default()});
+            let draft=read(&ctx).unwrap().draft.unwrap();
+            assert_eq!(draft.text,phrase,"commit without Text path and adjacent echo applied exactly once");
+            assert!(draft.pending_save.is_none() && actions.is_empty(),"no implicit Save or feedback");
+            render(&mut bp,vec![preedit("old")],Step::Paint,idle);
+            render(&mut bp,vec![],Step::Back,idle);
+            assert!(!read(&ctx).unwrap().draft.unwrap().native_ime.composing());
+            render(&mut bp,vec![Event::Ime(ImeEvent::Commit("retired".into())),Event::Text("retired".into())],Step::Paint,idle);
+            assert_eq!(read(&ctx).unwrap().draft.unwrap().text,phrase);
+            if case == QuickChatCase::Preview {
+                render(&mut bp,vec![],Step::Back,idle);
+                assert!(read(&ctx).is_some_and(|v|v.draft.is_none()&&v.parked.is_some()));
+                render(&mut bp,vec![],Step::PreviewOpen,idle);
+                render(&mut bp,vec![],Step::PreviewPaint,idle);
+                render(&mut bp,vec![],Step::PreviewBack,idle);
+                assert!(!bp.settings.keyboard_preview.is_open());
+                render(&mut bp,vec![],Step::Open,idle);
+                let v=read(&ctx).unwrap();let d=v.draft.unwrap();
+                assert_eq!((d.slot,d.text.as_str()),(7,phrase.as_str()));
+                assert!(!d.native_ime.composing()&&d.pending_save.is_none());
+                // Scope version and owner negative cases use exactly the
+                // same refresh projection as prepare_state.
+                let v=read(&ctx).unwrap();let mut suspended=v.clone();
+                let draft=suspended.draft.take().unwrap();suspended.park_on_back(&draft,false);
+                for changed in [Scope{epoch:scope.epoch+1,..scope},Scope{owner:29,..scope},
+                    Scope{visit:scope.visit+1,..scope}] {
+                    let pass=Pass{frame:suspended.pass.frame+1,pass:suspended.pass.pass+1};
+                    let retired=refresh_visit(changed,pass,Some(before.clone()),Some(suspended.clone()));
+                    assert!(retired.parked.is_none());
+                }
+                let next=prefs::synthetic_snapshot(scope.owner,42,"other");
+                let pass=Pass{frame:suspended.pass.frame+1,pass:suspended.pass.pass+1};
+                assert!(refresh_visit(scope,pass,Some(next),Some(suspended)).parked.is_none());
+            } else {
+                // Whole invalid native commit preserves the exact local draft.
+                render(&mut bp,vec![preedit("new")],Step::Paint,idle);
+                render(&mut bp,vec![Event::Ime(ImeEvent::Commit("bad\nline".into())),enter()],Step::Paint,
+                    osk::OskInput{rt:true,..Default::default()});
+                assert_eq!(read(&ctx).unwrap().draft.unwrap().text,phrase);
+            }
+            retire(&ctx);
+        }
+        println!("{DONE}");
+    }
+
+    #[test]
+    fn w53_quick_chat_parked_text_survives_only_same_theme_preview_visit() {
+        w53_private_native_quick_chat(QuickChatCase::Preview);
+    }
+
+    #[test]
+    fn w53_quick_chat_accepts_current_native_ime_commit_without_save() {
+        w53_private_native_quick_chat(QuickChatCase::Native);
+    }
+
+    #[test]
+    fn m30f_quick_chat_hot_layout_forced_cancel_reopen_and_single_denied_save() {
+        w53_private_native_quick_chat(QuickChatCase::HotSwitch);
+    }
+
+    #[test]
+    fn m30f_quick_chat_owner_epoch_and_visit_drop_old_ime_before_reentry() {
+        w53_private_native_quick_chat(QuickChatCase::ScopeChange);
+    }
 
     #[test]
     fn w53_m29yu_quick_chat_idle_modals_settle_and_keep_fresh_input() {
@@ -1340,7 +1795,7 @@ mod tests {
         let mut view=refresh_visit(scope,pass(1),Some(before.clone()),None);
         view.draft=Some(Draft { slot:7,return_scroll:(321.0,328.0),before:before.clone(),
             text:String::new(), keyboard:Arc::new(Mutex::new(osk::OskState::local_draft())),
-            opened_frame:1,preedit_back_frame:None,failed:false,swap:None });
+            opened_frame:1,preedit_back_frame:None,native_ime:Default::default(),ime_offered:None,pending_save:None,failed:false,swap:None });
         let view=refresh_visit(scope,pass(2),Some(reordered.clone()),Some(view));
         assert!(view.changed);
         let mut view=refresh_visit(scope,pass(3),None,Some(view));
@@ -1593,7 +2048,7 @@ mod tests {
             view.draft = Some(Draft {
                 slot: 7, return_scroll: (235.0, 241.0), before: before.clone(), text: edit.to_owned(),
                 keyboard: Arc::new(Mutex::new(osk::OskState::local_draft())), opened_frame: 0,
-                preedit_back_frame: None, failed: false, swap: None,
+                preedit_back_frame: None, native_ime: Default::default(), ime_offered: None, pending_save: None, failed: false, swap: None,
             });
             assert_eq!(save_draft(&view, view.draft.as_ref().unwrap()).unwrap_err().kind(),
                 std::io::ErrorKind::PermissionDenied, "the test preference writer fails without disk I/O");
@@ -1653,7 +2108,7 @@ mod tests {
                         slot: 7, return_scroll: (0.0, 0.0), before: before.clone(),
                         text: "synthetic unsaved".into(),
                         keyboard: Arc::new(Mutex::new(osk::OskState::local_draft())),
-                        opened_frame: 0, preedit_back_frame: None, failed: false, swap: None,
+                        opened_frame: 0, preedit_back_frame: None, native_ime: Default::default(), ime_offered: None, pending_save: None, failed: false, swap: None,
                     });
                     assert_eq!(save_draft(&view, view.draft.as_ref().unwrap()).unwrap_err().kind(),
                         std::io::ErrorKind::PermissionDenied);
@@ -1731,7 +2186,7 @@ mod tests {
         edit.choose(0); edit.choose(7);
         let draft=Draft{slot:0,return_scroll:(320.0,340.0),before:before.clone(),text:before.slots[0].clone(),
             keyboard:Arc::new(Mutex::new(osk::OskState::local_draft())),opened_frame:0,
-            preedit_back_frame:None,failed:false,swap:Some(edit.clone())};
+            preedit_back_frame:None,native_ime:Default::default(),ime_offered:None,pending_save:None,failed:false,swap:Some(edit.clone())};
         let mut visit=refresh_visit(scope,Pass{frame:1,pass:1},Some(before.clone()),None);
         assert_eq!(save_swap(&visit,&draft,&edit).unwrap_err().kind(),std::io::ErrorKind::PermissionDenied);
         visit.current=None;
@@ -1756,7 +2211,7 @@ mod tests {
             let draft = Draft {
                 slot: 7, return_scroll: (235.0, 241.0), before: before.clone(),
                 text: text.to_owned(), keyboard: Arc::new(Mutex::new(osk::OskState::local_draft())),
-                opened_frame: 0, preedit_back_frame: None, failed: false, swap: None,
+                opened_frame: 0, preedit_back_frame: None, native_ime: Default::default(), ime_offered: None, pending_save: None, failed: false, swap: None,
             };
             let mut visit = refresh_visit(scope, pass(1), Some(before.clone()), None);
             visit.park_on_back(&draft, false);
@@ -1790,7 +2245,7 @@ mod tests {
         let draft = Draft {
             slot: 0, return_scroll: (0.0, 0.0), before: before.clone(),
             text: before.slots[0].clone(), keyboard: Arc::new(Mutex::new(osk::OskState::local_draft())),
-            opened_frame: 4, preedit_back_frame: None, failed: false,
+            opened_frame: 4, preedit_back_frame: None, native_ime: Default::default(), ime_offered: None, pending_save: None, failed: false,
             swap: Some(SwapEdit {
                 first: Some(7), second: Some(1), focus: 8,
                 painted: Some((10, [Rect::NOTHING; 10])), press: Some(8),

@@ -3,7 +3,7 @@
 //! for explicit edits. This module neither inserts nor sends chat content.
 use std::fmt;
 use std::io;
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use crate::bigpicture::system::accessibility::label_for;
 use std::time::{Duration, Instant};
@@ -79,11 +79,22 @@ fn defaults(language: i18n::Lang) -> [String; SLOT_COUNT] {
     std::array::from_fn(|i| default_for(i, language))
 }
 
+#[derive(Clone)]
+pub(crate) struct SaveReceipt(Arc<PublicationWitness>);
+struct PublicationWitness { owner:u64, epoch:u64, before:store::Record, expected:store::Record }
+impl fmt::Debug for SaveReceipt {
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result { f.write_str("SaveReceipt([redacted])") }
+}
+#[derive(Debug)]
+pub(crate) enum SaveOutcome { Confirmed, Pending(SaveReceipt), NotPublished, Conflict }
+
+enum WorkerRequest { Load(u64,u64), Confirm(SaveReceipt) }
 enum Phase {
     Idle,
     Loading,
     Ready(store::Record),
     Saving,
+    AwaitingPublication(SaveReceipt),
     Failed(Instant),
 }
 
@@ -91,13 +102,16 @@ struct Cache {
     owner: u64,
     epoch: u64,
     phase: Phase,
-    pending: Option<(u64, u64)>,
+    pending: Option<WorkerRequest>,
+    confirm_in_flight: bool,
+    completed_receipt: Option<(SaveReceipt,SaveOutcome)>,
     worker_started: bool,
 }
 
 impl Default for Cache {
     fn default() -> Self {
-        Self { owner: 0, epoch: 0, phase: Phase::Idle, pending: None, worker_started: false }
+        Self { owner: 0, epoch: 0, phase: Phase::Idle, pending: None, confirm_in_flight:false,
+            completed_receipt:None, worker_started: false }
     }
 }
 
@@ -108,6 +122,8 @@ impl Cache {
             self.epoch = self.epoch.wrapping_add(1);
             self.phase = Phase::Idle;
             self.pending = None;
+            self.confirm_in_flight=false;
+            self.completed_receipt=None;
         }
     }
 
@@ -123,7 +139,7 @@ impl Cache {
             || matches!(&self.phase, Phase::Failed(at) if now >= *at)
         {
             self.phase = Phase::Loading;
-            self.pending = Some((self.owner, self.epoch));
+            self.pending = Some(WorkerRequest::Load(self.owner,self.epoch));
             return true;
         }
         false
@@ -135,6 +151,34 @@ impl Cache {
                 Ok(record) if record.owner == owner => Phase::Ready(record),
                 _ => Phase::Failed(now + RETRY),
             };
+        }
+    }
+
+    fn receipt_matches(&self,receipt:&SaveReceipt)->bool {
+        self.matches(receipt.0.owner,receipt.0.epoch)
+            && matches!(&self.phase,Phase::AwaitingPublication(active) if Arc::ptr_eq(&active.0,&receipt.0))
+    }
+
+    fn reconcile(&mut self,receipt:&SaveReceipt,result:io::Result<store::Record>)->SaveOutcome {
+        if !self.receipt_matches(receipt) { return SaveOutcome::Conflict; }
+        let Ok(record)=result else { return SaveOutcome::Pending(receipt.clone()); };
+        if record.owner != receipt.0.owner {
+            self.phase=Phase::Failed(Instant::now()+RETRY);
+            return SaveOutcome::Conflict;
+        }
+        let outcome=if record==receipt.0.expected { SaveOutcome::Confirmed }
+            else if record==receipt.0.before { SaveOutcome::NotPublished }
+            else { SaveOutcome::Conflict };
+        self.phase=Phase::Ready(record);
+        outcome
+    }
+
+    fn finish_confirmation(&mut self,receipt:&SaveReceipt,result:io::Result<store::Record>) {
+        if !self.receipt_matches(receipt) {return;}
+        self.confirm_in_flight=false;
+        let outcome=self.reconcile(receipt,result);
+        if !matches!(outcome,SaveOutcome::Pending(_)) {
+            self.completed_receipt=Some((receipt.clone(),outcome));
         }
     }
 
@@ -159,7 +203,7 @@ fn engine() -> &'static Engine {
 
 fn worker(engine: &'static Engine) {
     loop {
-        let (owner, epoch) = {
+        let request = {
             let Ok(mut cache) = engine.cache.lock() else { return };
             loop {
                 if let Some(request) = cache.pending.take() { break request; }
@@ -167,9 +211,22 @@ fn worker(engine: &'static Engine) {
                 cache = next;
             }
         };
-        let result = store::load(owner);
-        let Ok(mut cache) = engine.cache.lock() else { return };
-        cache.finish_load(owner, epoch, result, Instant::now());
+        match request {
+            WorkerRequest::Load(owner,epoch)=>{
+                let result=store::load(owner);
+                let Ok(mut cache)=engine.cache.lock() else{return;};
+                cache.finish_load(owner,epoch,result,Instant::now());
+            }
+            WorkerRequest::Confirm(receipt)=>{
+                // Cancel an already retired request before directory IO.
+                let live=engine.cache.lock().ok().is_some_and(|cache|cache.receipt_matches(&receipt));
+                if live {
+                    let result=store::confirm(receipt.0.owner);
+                    let Ok(mut cache)=engine.cache.lock() else{return;};
+                    cache.finish_confirmation(&receipt,result);
+                }
+            }
+        }
     }
 }
 
@@ -192,6 +249,7 @@ pub(crate) fn snapshot(owner: u64) -> Option<QuickSet> {
         if engine.start_failed.swap(false, Ordering::AcqRel) {
             cache.worker_started = false;
             cache.pending = None;
+            cache.confirm_in_flight=false;
             if matches!(&cache.phase, Phase::Loading) {
                 cache.phase = Phase::Failed(Instant::now() + RETRY);
             }
@@ -217,13 +275,40 @@ pub(crate) fn snapshot(owner: u64) -> Option<QuickSet> {
     }
 }
 
+/// The parked theme preview may have lasted across an external file edit.
+/// Retire the exact old Ready cache before reopening the field; the existing
+/// worker refreshes it, no new privilege or write.
+pub(crate) fn refresh_parked_after_cover(owner:u64,before:&QuickSet)->bool {
+    #[cfg(test)] { let _=(owner,before); true }
+    #[cfg(not(test))] {
+        let Ok(mut cache)=engine().cache.try_lock() else{return false;};
+        if cache.matches(owner,before.stamp.epoch) && cache.ready(i18n::language()).as_ref()==Some(before) {
+            cache.phase=Phase::Idle;
+        }
+        true
+    }
+}
+
+// Count only calls that reach the synthetic denied writer, not paint frames,
+// UI Save gestures, CAS rejections, or anything from another test thread.
+#[cfg(test)]
+std::thread_local! {
+    static DENIED_SAVE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::bigpicture) fn denied_save_attempts() -> usize {
+    DENIED_SAVE_ATTEMPTS.with(|attempts| attempts.get())
+}
+
 /// Explicit commit only. Compare both the active snapshot's private
 /// revision/owner/epoch and the independently locked on-disk record before
 /// replacement. Failure never populates a speculative new cache value.
-pub(crate) fn save(owner: u64, before: &QuickSet, after: &QuickSet) -> io::Result<()> {
+pub(crate) fn save(owner: u64, before: &QuickSet, after: &QuickSet) -> io::Result<SaveOutcome> {
     #[cfg(test)]
     {
         let _ = (owner, before, after);
+        DENIED_SAVE_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
         Err(denied(io::ErrorKind::PermissionDenied))
     }
     #[cfg(not(test))]
@@ -248,16 +333,32 @@ pub(crate) fn save(owner: u64, before: &QuickSet, after: &QuickSet) -> io::Resul
         // matches disk. Verify without creating a file or advancing revision.
         let result = match &desired {
             Some(next) => store::commit(owner, &base, next, engine, epoch),
-            None => store::verify_unchanged(&base, store::load),
+            None => store::verify_unchanged(&base, store::load).map(store::Publication::Verified),
         };
         let mut cache = engine.cache.lock().map_err(|_| denied(io::ErrorKind::Other))?;
         if !cache.matches(owner, epoch) || !matches!(&cache.phase, Phase::Saving) {
             return Err(denied(io::ErrorKind::WouldBlock));
         }
         match result {
-            Ok(verified) => {
+            Ok(store::Publication::Verified(verified)) => {
                 cache.phase = Phase::Ready(verified);
-                Ok(())
+                Ok(SaveOutcome::Confirmed)
+            }
+            Ok(store::Publication::Uncertain) => {
+                let Some(expected)=desired else {
+                    cache.phase=Phase::Failed(Instant::now()+RETRY);
+                    return Err(denied(io::ErrorKind::WouldBlock));
+                };
+                let receipt=SaveReceipt(Arc::new(PublicationWitness {owner,epoch,before:base,expected}));
+                cache.phase=Phase::AwaitingPublication(receipt.clone());
+                cache.confirm_in_flight=false;
+                cache.completed_receipt=None;
+                Ok(SaveOutcome::Pending(receipt))
+            }
+            Ok(store::Publication::Replaced(observed)) => {
+                let outcome=if observed==base { SaveOutcome::NotPublished } else { SaveOutcome::Conflict };
+                cache.phase=Phase::Ready(observed);
+                Ok(outcome)
             }
             Err(error) => {
                 // External edit, malformed/replaced file, or failed readback:
@@ -269,9 +370,74 @@ pub(crate) fn save(owner: u64, before: &QuickSet, after: &QuickSet) -> io::Resul
     }
 }
 
+/// Only the live UI action receipt may resolve its single original CAS.
+/// A failed durable read leaves it pending. Neither branch rewrites.
+pub(crate) fn confirm(receipt:&SaveReceipt)->SaveOutcome {
+    #[cfg(test)] { let _=receipt; SaveOutcome::Conflict }
+    #[cfg(not(test))] {
+        let engine=engine();
+        let Ok(mut cache)=engine.cache.try_lock() else{return SaveOutcome::Pending(receipt.clone());};
+        if let Some((_,outcome))=cache.completed_receipt.take_if(|(completed,_)|Arc::ptr_eq(&completed.0,&receipt.0)) {return outcome;}
+        if !cache.receipt_matches(receipt){return SaveOutcome::Conflict;}
+        if !cache.confirm_in_flight && cache.pending.is_none() {
+            cache.confirm_in_flight=true;
+            cache.pending=Some(WorkerRequest::Confirm(receipt.clone()));
+            engine.wake.notify_one();
+        }
+        SaveOutcome::Pending(receipt.clone())
+    }
+}
+pub(crate) fn abandon(receipt:&SaveReceipt) {
+    #[cfg(test)] { let _=receipt; }
+    #[cfg(not(test))] {
+        if let Ok(mut cache)=engine().cache.lock() {
+            cache.completed_receipt.take_if(|(r,_)|Arc::ptr_eq(&r.0,&receipt.0));
+            if cache.receipt_matches(receipt) {
+                // Fresh visit can reload, but cannot claim this retired receipt.
+                cache.phase=Phase::Failed(Instant::now());
+                cache.confirm_in_flight=false;
+                cache.pending.take_if(|pending|matches!(pending,WorkerRequest::Confirm(r) if Arc::ptr_eq(&r.0,&receipt.0)));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_quick_chat_post_rename_readback_reconciles_without_rewrite() {
+        let before=store::Record::blank(17);
+        let view=before.snapshot(1,i18n::Lang::English);
+        let mut desired=view.clone();desired.slots[7]="synthetic private receipt".into();
+        let expected=before.edited(&view,&desired).unwrap().unwrap();
+        let pending=|cache:&mut Cache| {
+            cache.select(17);
+            let ticket=SaveReceipt(Arc::new(PublicationWitness {owner:17,epoch:cache.epoch,
+                before:before.clone(),expected:expected.clone()}));
+            cache.phase=Phase::AwaitingPublication(ticket.clone());
+            ticket
+        };
+        let mut cache=Cache::default();
+        let receipt=pending(&mut cache);
+        assert!(cache.ready(i18n::Lang::English).is_none());
+        assert!(!cache.queue(Instant::now()+RETRY));
+        assert!(matches!(cache.reconcile(&receipt,Err(denied(io::ErrorKind::Other))),SaveOutcome::Pending(_)));
+        assert!(matches!(cache.reconcile(&receipt,Ok(expected.clone())),SaveOutcome::Confirmed));
+        assert!(matches!(cache.reconcile(&receipt,Ok(expected.clone())),SaveOutcome::Conflict));
+        let ticket=pending(&mut cache);
+        assert!(matches!(cache.reconcile(&ticket,Ok(before.clone())),SaveOutcome::NotPublished));
+        let ticket=pending(&mut cache);
+        let newer=expected.snapshot(cache.epoch,i18n::Lang::English);
+        let mut edit=newer.clone(); edit.slots[6]="replacement".into();
+        let external=expected.edited(&newer,&edit).unwrap().unwrap();
+        assert!(matches!(cache.reconcile(&ticket,Ok(external)),SaveOutcome::Conflict));
+        let old=pending(&mut cache); cache.select(29); cache.select(17);
+        let fresh=pending(&mut cache);
+        assert!(matches!(cache.reconcile(&old,Ok(expected.clone())),SaveOutcome::Conflict));
+        assert!(cache.receipt_matches(&fresh));
+    }
 
     #[test]
     fn w50_quick_chat_owner_epoch_fences_old_load_and_redacts_debug() {

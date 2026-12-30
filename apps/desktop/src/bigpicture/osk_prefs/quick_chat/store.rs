@@ -143,7 +143,30 @@ pub(super) fn verify_unchanged(
     Ok(current)
 }
 
-pub(super) fn commit(owner: u64, before: &Record, after: &Record, engine: &Engine, epoch: u64) -> io::Result<Record> {
+/// Once rename has succeeded, an error is not a failed publication.
+pub(super) enum Publication {
+    Verified(Record),
+    Uncertain,
+    Replaced(Record),
+}
+fn finish_published(expected: &Record, sync: impl FnOnce()->io::Result<()>,
+    read: impl FnOnce()->io::Result<Record>) -> Publication {
+    if sync().is_err() { return Publication::Uncertain; }
+    match read() {
+        Ok(record) if &record == expected => Publication::Verified(record),
+        Ok(record) => Publication::Replaced(record),
+        Err(_) => Publication::Uncertain,
+    }
+}
+
+pub(super) fn confirm(owner: u64) -> io::Result<Record> {
+    if owner == 0 { return Err(denied(io::ErrorKind::PermissionDenied)); }
+    #[cfg(target_os="linux")]
+    { native::confirm(owner) }
+    #[cfg(not(target_os="linux"))]
+    { Err(denied(io::ErrorKind::Unsupported)) }
+}
+pub(super) fn commit(owner: u64, before: &Record, after: &Record, engine: &Engine, epoch: u64) -> io::Result<Publication> {
     if owner == 0 || before.owner != owner || after.owner != owner {
         return Err(denied(io::ErrorKind::PermissionDenied))
     }
@@ -244,6 +267,10 @@ mod native {
         let path = crate::bigpicture::osk_prefs::OskPreferences::default_store_path()
             .ok_or_else(|| denied(io::ErrorKind::NotFound))?;
         let base = path.parent().and_then(Path::parent).ok_or_else(invalid)?;
+        locked_under(base, create, exclusive)
+    }
+
+    fn locked_under(base: &Path, create: bool, exclusive: bool) -> io::Result<Option<File>> {
         let Some(base) = pinned_base(base, create)? else { return Ok(None) };
         let Some(app) = child_dir(&base, c"aurora", false, create)? else { return Ok(None) };
         let Some(dir) = child_dir(&app, c"quick-chat", true, create)? else { return Ok(None) };
@@ -308,8 +335,12 @@ mod native {
         }
     }
 
-    pub(super) fn commit(owner: u64, before: &Record, after: &Record, engine: &Engine, epoch: u64) -> io::Result<Record> {
+    pub(super) fn commit(owner: u64, before: &Record, after: &Record, engine: &Engine, epoch: u64) -> io::Result<Publication> {
         let dir = locked(true, true)?.ok_or_else(invalid)?;
+        publish_locked(dir, owner, before, after, engine, epoch)
+    }
+
+    fn publish_locked(dir: File, owner: u64, before: &Record, after: &Record, engine: &Engine, epoch: u64) -> io::Result<Publication> {
         if read_at(&dir, owner)? != *before { return Err(denied(io::ErrorKind::WouldBlock)) }
         let bytes = after.bytes()?;
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -340,10 +371,75 @@ mod native {
             }
             pending.kept = true;
         }
+        Ok(finish_published(after, || dir.sync_all().map_err(io_failed), || read_at(&dir, owner)))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn m30f_quick_chat_native_before_rename_rejects_aba_without_replacing_record() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Use the real pin/no-follow + mkdir + flock path, never the default
+        // store location, logged-in owner, shared worker or real preferences.
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir().unwrap();
+        let engine = Engine::default();
+        let arm = |owner| {
+            let mut cache = engine.cache.lock().unwrap();
+            cache.select(owner);
+            cache.phase = Phase::Saving;
+            cache.epoch
+        };
+        let publish = |before: &Record, after: &Record, epoch| {
+            let locked = locked_under(temp.path(), true, true).unwrap().unwrap();
+            publish_locked(locked, 17, before, after, &engine, epoch)
+        };
+        let edit = |before: &Record, epoch, text: &str| {
+            let view = before.snapshot(epoch, i18n::Lang::English);
+            let mut next = view.clone();
+            next.slots[7] = text.to_owned();
+            before.edited(&view, &next).unwrap().unwrap()
+        };
+        let blank = Record::blank(17);
+        let old_epoch = arm(17);
+        let first = edit(&blank, old_epoch, "first fixture");
+        assert!(matches!(publish(&blank, &first, old_epoch), Ok(Publication::Verified(r)) if r == first));
+        let dir = temp.path().join("aurora").join("quick-chat");
+        let path = dir.join("17.json");
+        let evidence = || (fs::metadata(&path).unwrap().ino(), fs::read(&path).unwrap());
+        let original = evidence();
+        arm(29);
+        let new_epoch = arm(17);
+        assert_ne!(old_epoch, new_epoch);
+        let second = edit(&first, new_epoch, "second fixture");
+
+        // Same account and same on-disk record after ABA, but the cached
+        // gesture is not current. Temp bytes may stage; rename may not occur.
+        let expect_refusal = |result: io::Result<Publication>| match result {
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+            Ok(_) => panic!("a stale scope or before-image cannot publish"),
+        };
+        expect_refusal(publish(&first, &second, old_epoch));
+        assert_eq!(evidence(), original, "no rename or bytes changed");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "failed temp retired");
+        assert!(matches!(publish(&first, &second, new_epoch), Ok(Publication::Verified(r)) if r == second));
+        let delivered = evidence();
+        let record = Record::decode(17, &delivered.1).unwrap();
+        assert!(record == second && record.revision == 2);
+        // A duplicate explicit call against the retired revision cannot
+        // install the same bytes again under a different inode.
+        expect_refusal(publish(&first, &second, new_epoch));
+        assert_eq!(evidence(), delivered);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    // Durable confirmation only: pin and lock the existing directory,
+    // synchronize it, and read the exact record. Never create or rename.
+    pub(super) fn confirm(owner: u64) -> io::Result<Record> {
+        let dir = locked(false, false)?.ok_or_else(invalid)?;
         dir.sync_all().map_err(io_failed)?;
-        let verified = read_at(&dir, owner)?;
-        if verified != *after { return Err(invalid()) }
-        Ok(verified)
+        read_at(&dir,owner)
     }
 }
 
@@ -351,6 +447,23 @@ mod native {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn w53_quick_chat_publication_stage_preserves_exact_post_rename_status() {
+        use std::cell::Cell;
+        let base=Record::blank(17);
+        let before=base.snapshot(1,i18n::Lang::English);
+        let mut desired=before.clone(); desired.slots[7]="synthetic fixture".into();
+        let expected=base.edited(&before,&desired).unwrap().unwrap();
+        let reads=Cell::new(0);
+        assert!(matches!(finish_published(&expected,||Err(denied(io::ErrorKind::Other)),||{
+            reads.set(reads.get()+1); Ok(expected.clone())
+        }),Publication::Uncertain));
+        assert_eq!(reads.get(),0);
+        assert!(matches!(finish_published(&expected,||Ok(()),||Err(denied(io::ErrorKind::Other))),Publication::Uncertain));
+        assert!(matches!(finish_published(&expected,||Ok(()),||Ok(expected.clone())),Publication::Verified(r) if r==expected));
+        assert!(matches!(finish_published(&expected,||Ok(()),||Ok(base.clone())),Publication::Replaced(r) if r==base));
+    }
 
     #[test]
     fn w50_quick_chat_private_schema_revision_owner_and_unknown_retention() {
