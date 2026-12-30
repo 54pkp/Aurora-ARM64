@@ -6,7 +6,7 @@ use client::Command;
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::{Ctx, Extension, Manifest, PageSpec};
 use i18n::t;
-use model::{Relationship, SteamId, Visibility, art};
+use model::{Persona, Relationship, SteamId, Visibility, art};
 use std::collections::{HashMap, HashSet};
 use ui::{Theme, icons, widgets as w};
 
@@ -68,7 +68,7 @@ enum GameSort {
 
 /// A cached successful profile page or list is not proof of current access.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ProfileContentAccess { Open, Unconfirmed, FriendsOnly, Private, Offline }
+pub(crate) enum ProfileContentAccess { Open, Unconfirmed, FriendsOnly, Private, Offline }
 
 fn profile_content_access(
     viewer: Option<SteamId>, subject: SteamId, live: bool, visibility: Visibility, friend: bool,
@@ -83,6 +83,25 @@ fn profile_content_access(
         Visibility::Private => Private,
         Visibility::Unknown => Unconfirmed,
     }
+}
+
+/// The existing authenticated ProfileInfo event also records the exact
+/// subject in the current animation receipt, even when both animation
+/// fields are absent. Thus an old profile surviving Reconnecting or
+/// same-owner reauth is not a readback for the replacement transport.
+pub(crate) fn current_profile_info(state: &client::State, subject: SteamId) -> Option<&model::ProfileInfo> {
+    let info = state.profiles.get(&subject).filter(|info| info.steam_id == subject)?;
+    (state.account == "demo" || state.current_profile_avatar_motion(subject).is_some()).then_some(info)
+}
+
+/// Use profile content only from the exact, current subject. A missing or
+/// mismatched projection is not proof of public visibility.
+pub(crate) fn profile_subject_access(
+    state: &client::State, viewer: Option<SteamId>, subject: SteamId, live: bool,
+) -> ProfileContentAccess {
+    let visibility = current_profile_info(state, subject).map(|profile| profile.visibility).unwrap_or_default();
+    let friend = state.friends.get(&subject) == Some(&Relationship::Friend);
+    profile_content_access(viewer, subject, live, visibility, friend)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -404,12 +423,12 @@ impl Extension for Profile {
             ui.label(w::text(t!("This page needs a connection to Steam."), 13.5, t.text_dim));
             return;
         }
-        if online && id != 0 && !ctx.state.profiles.contains_key(&id) && self.requested.insert(id) {
+        if online && current_profile_info(ctx.state, id).is_none()
+            && self.requested.insert(id)
+        {
             ctx.send(Command::LoadProfile { steam_id: id });
         }
-        let friend = ctx.state.friends.get(&id) == Some(&Relationship::Friend);
-        let visibility = ctx.state.profiles.get(&id).map(|i| i.visibility).unwrap_or_default();
-        let access = profile_content_access(viewer, id, online, visibility, friend);
+        let access = profile_subject_access(ctx.state, viewer, id, online);
         let changed = self.bind_surface(ProfileSurface {
             viewer, epoch: ctx.state.launch_epoch, subject: id, access, steam_layout: steam_profile_ui,
         });
@@ -451,8 +470,8 @@ impl Extension for Profile {
             return;
         }
         let persona = profile_persona(ctx.state, id);
-        let info = ctx.state.profiles.get(&id).cloned();
-        let display_name = if mine && !ctx.state.persona_name.is_empty() { ctx.state.persona_name.clone() } else { persona.name.clone() };
+        let info = current_profile_info(ctx.state, id).cloned();
+        let display_name = profile_public_name(ctx.state, &persona, mine).to_owned();
 
         // The profile's own Steam theme or game profile colors its panels,
         // like on Steam. Profiles without one keep Aurora's look.
@@ -519,10 +538,11 @@ impl Extension for Profile {
                 let right_w = RIGHT_W.min(scale_w * 0.32);
                 let left_w = (scale_w - right_w - GUTTER * 3.0).max(200.0);
                 let right_x = col.left() + GUTTER * 2.0 + left_w;
-                let header_side_w = right_w;
+                let lanes = ProfileHeaderLanes::measure(scale_w, right_x - col.left(), right_w);
                 let header_top = col.top();
                 // ---- header ----
-                let avatar_box = Rect::from_min_size(pos2(col.left() + 24.0, header_top + 24.0), vec2(166.0, 166.0));
+                let avatar_box = Rect::from_min_size(pos2(col.left() + 24.0, header_top + 24.0),
+                    egui::Vec2::splat(lanes.avatar_size));
                 {
                     // Steam: a 166 px box, the picture inset 2 px (162 px) on
                     // the status color's border, and the frame drawn over the
@@ -542,9 +562,14 @@ impl Extension for Profile {
                         w::paint_cover_animated(ui, Rect::from_center_size(img.center(), img.size() * 1.22), frame, CornerRadius::ZERO, AVATAR_FPS);
                     }
                 }
-                let name_x = col.left() + 228.0;
-                let name_w = (right_x - GUTTER - name_x).max(160.0);
+                let name_x = col.left() + lanes.name_x;
+                let name_w = lanes.name_width;
                 let mut name_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(name_x, header_top + 28.0), vec2(name_w, col_h))).layout(Layout::top_down(Align::Min)));
+                // Child layout may still report requested widths (e.g. a long
+                // unbroken real name). Never paint into the action lane.
+                let name_clip = name_ui.clip_rect();
+                name_ui.set_clip_rect(name_clip.intersect(Rect::from_min_max(
+                    pos2(name_x, name_clip.top()), pos2(name_x + name_w, name_clip.bottom()))));
                 {
                     let ui = &mut name_ui;
                     ui.set_width(name_w);
@@ -565,23 +590,20 @@ impl Extension for Profile {
                                 // when there's no location line).
                                 let persona_block = ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
-                                    // A long name must not push the aliases control out of the heading.
-                                    // Keep a separate scroll position per subject and viewer generation.
+                                    // Pin the alias control at the end of the actual
+                                    // heading width; the name cannot claim that space.
                                     let caret_width = ui.available_width().clamp(0.0, 26.0);
                                     let name_width = (ui.available_width() - caret_width - ui.spacing().item_spacing.x).max(0.0);
                                     if name_width > 0.0 {
-                                        egui::ScrollArea::horizontal()
-                                            .id_salt(("profile-name", id, self.edit_epoch, &name))
-                                            .max_width(name_width)
-                                            .auto_shrink([true, true])
-                                            .show(ui, |ui| {
-                                                ui.add(egui::Label::new(w::text(&name, 30.0, Color32::WHITE))
-                                                    .wrap_mode(egui::TextWrapMode::Extend)
-                                                    .selectable(false)).on_hover_text(&name);
-                                            });
+                                        // Measure the full title against the reserved text lane,
+                                        // without introducing a second focusable scroll surface.
+                                        ui.add_sized(vec2(name_width, 30.0), egui::Label::new(
+                                            w::text(&name, 30.0, Color32::WHITE)).truncate()
+                                            .selectable(false)).on_hover_text(&name);
                                     }
-                                    // Cached aliases are readable offline; an uncached read needs a live session.
-                                    let menu_available = online || ctx.state.aliases.contains_key(&id);
+                                    // Alias history belongs to the live viewer and
+                                    // is not revived by a cache left at reconnect.
+                                    let menu_available = online && current_profile_info(ctx.state, id).is_some();
                                     ui.push_id(("profile-aliases", id, self.alias_menu_epoch), |ui| {
                                         ui.add_enabled_ui(menu_available, |ui| {
                                             let chevron = ui.add_sized(vec2(caret_width, 22.0), egui::Label::new(
@@ -649,8 +671,16 @@ impl Extension for Profile {
                 }
                 // Level, featured badge, actions and Member since, at the
                 // right column's x like Steam.
-                let mut side_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(right_x, header_top + 28.0), vec2(header_side_w, col_h))).layout(Layout::top_down(Align::Min)));
-                side_ui.set_width(header_side_w);
+                let action_top = if lanes.stacked {
+                    avatar_box.bottom().max(name_ui.min_rect().bottom()) + GUTTER
+                } else {
+                    header_top + 28.0
+                };
+                let action_at = pos2(col.left() + lanes.action_x, action_top);
+                let mut side_ui = ui.new_child(egui::UiBuilder::new()
+                    .max_rect(Rect::from_min_size(action_at, vec2(lanes.action_width, col_h)))
+                    .layout(Layout::top_down(Align::Min)));
+                side_ui.set_width(lanes.action_width);
                 let since = info.as_ref().and_then(|i| i.member_since);
                 self.header_side(&mut side_ui, &t, ctx, id, mine, since);
                 // Steam's header is at least 230 px tall; taller when its text runs longer.
@@ -1227,12 +1257,47 @@ const SUMMARY_TEXT: f32 = 13.0;
 const SUMMARY_FITS: f32 = 76.0;
 const SUMMARY_CLIPPED: f32 = 57.0;
 
-/// The profile summary, cut to Steam's height. When it runs longer,
-/// "View more info" opens the whole of it in an "Info" dialog, like Steam.
+/// The display name is public persona data, not the account login or a
+/// free-floating, possibly earlier AccountInfo display string.
+fn profile_public_name<'a>(state: &client::State, persona: &'a Persona, mine: bool) -> &'a str {
+    let name = persona.name.trim();
+    if name.is_empty() || (mine && name.eq_ignore_ascii_case(state.account.trim())) {
+        t!("Unknown")
+    } else {
+        name
+    }
+}
+
+struct ProfileHeaderLanes {
+    avatar_size: f32,
+    name_x: f32,
+    name_width: f32,
+    action_x: f32,
+    action_width: f32,
+    stacked: bool,
+}
+
+impl ProfileHeaderLanes {
+    fn measure(width: f32, right_x: f32, right_width: f32) -> Self {
+        let inline_name = right_x - GUTTER - 228.0;
+        if inline_name >= 160.0 {
+            Self { avatar_size: 166.0, name_x: 228.0, name_width: inline_name,
+                action_x: right_x, action_width: right_width, stacked: false }
+        } else {
+            let avatar_size = (width * 0.25).min(100.0);
+            let name_x = avatar_size + GUTTER * 3.0;
+            Self { avatar_size, name_x, name_width: (width - name_x - GUTTER).max(0.0),
+                action_x: GUTTER, action_width: (width - GUTTER * 2.0).max(0.0), stacked: true }
+        }
+    }
+}
+
 fn profile_summary_bounds(width: f32, height: f32) -> (f32, f32) {
     ((width - 48.0).clamp(1.0, 620.0), (height - 92.0).clamp(1.0, 480.0))
 }
 
+/// The profile summary, cut to Steam's height. When it runs longer,
+/// "View more info" opens the whole of it in an "Info" dialog, like Steam.
 fn summary(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, generation: u64, visit: u64, text: &str) {
     let open_id = egui::Id::unique(("aurora-profile-summary-open", id, generation, visit));
     let top = ui.cursor().min;
@@ -1449,6 +1514,37 @@ mod tests {
         assert!(profile.bind_surface(ProfileSurface { subject: 10, ..scope }));
         assert!(profile.bind_surface(ProfileSurface { subject: 10, epoch: 2, ..scope }));
         assert!(profile.bind_surface(ProfileSurface { viewer: Some(8), subject: 10, epoch: 2, ..scope }));
+    }
+
+    #[test]
+    fn w53_m28v_profile_header_lanes_do_not_intersect_at_zoom() {
+        for width in [100.0_f32, 250.0, 430.0, 550.0, 700.0, PAGE_W] {
+            let right_width = RIGHT_W.min(width * 0.32);
+            let right_x = GUTTER * 2.0 + (width - right_width - GUTTER * 3.0).max(200.0);
+            let lanes = ProfileHeaderLanes::measure(width, right_x, right_width);
+            assert!(lanes.name_width > 0.0);
+            assert!(lanes.name_x + lanes.name_width <= width);
+            assert!(lanes.action_x + lanes.action_width <= width);
+            if lanes.stacked {
+                assert!(24.0 + lanes.avatar_size <= lanes.name_x);
+            } else {
+                assert!(lanes.name_x + lanes.name_width < lanes.action_x);
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m28v_profile_name_does_not_show_an_old_account_info_string() {
+        let mut state = client::State::default();
+        state.account = "current-login".into();
+        state.persona_name = "previous viewer".into();
+        let mut persona = Persona::default();
+        assert_eq!(profile_public_name(&state, &persona, true), t!("Unknown"));
+        persona.name = "CURRENT-LOGIN".into();
+        assert_eq!(profile_public_name(&state, &persona, true), t!("Unknown"));
+        persona.name = "current public name".into();
+        persona.nickname = Some("private alias".into());
+        assert_eq!(profile_public_name(&state, &persona, true), "current public name");
     }
 
     #[test]
