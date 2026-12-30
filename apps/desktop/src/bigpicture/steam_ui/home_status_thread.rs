@@ -73,12 +73,26 @@ pub(in crate::bigpicture) fn draw_scoped_with_prefix(
     prefix: impl FnOnce(&mut BigPicture, &Ui, &Frame, f32, f32, f32, Rect) -> f32,
     activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
 ) -> (f32, Option<Action>) {
-    draw_with_prefix(bp,ui,f,top,scope,revision,stage,rows,has_next,active,false,prefix,activate)
+    draw_with_prefix(bp,ui,f,top,scope,revision,stage,rows,has_next,active,true,prefix,activate)
 }
 
 /// Stable *focus* only for Home's exact thread visit. Action admission
 /// continues to be witnessed independently against revision and geometry.
-pub(in crate::bigpicture) fn home_history_anchor(scope:Id)->Id {scope.with("home-reader-history-anchor")}
+pub(in crate::bigpicture) fn history_anchor(scope: Id) -> Id { scope.with("friend-thread-history-anchor") }
+
+/// A read receipt can reposition only the history control that still owns
+/// focus. A user who has moved to the reply or a comment keeps that focus.
+pub(in crate::bigpicture) fn history_receipt_focus(
+    scope: Id, previous: Stage, previous_count: usize, stage: Stage,
+    rows: &[FriendThreadComment], anchor_focused: bool,
+) -> Option<Id> {
+    if !anchor_focused || !matches!(previous, Stage::LoadingOlder | Stage::LoadingFirst) {
+        return None;
+    }
+    if !stage.has_verified_content() { return Some(scope.with("heading")); }
+    rows.get(previous_count).map(|row| scope.with((row.id, 0)))
+        .or(Some(history_anchor(scope)))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::bigpicture) fn draw_home_scoped_with_prefix(
@@ -93,7 +107,7 @@ pub(in crate::bigpicture) fn draw_home_scoped_with_prefix(
 #[allow(clippy::too_many_arguments)]
 fn draw_with_prefix(
     bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, scope: Id, revision: u64,
-    stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool, home_anchor:bool,
+    stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool, stable_history:bool,
     prefix: impl FnOnce(&mut BigPicture, &Ui, &Frame, f32, f32, f32, Rect) -> f32,
     mut activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
 ) -> (f32, Option<Action>) {
@@ -137,11 +151,11 @@ fn draw_with_prefix(
         let notice_rect=paint::wrapped(&p,pos2(left,y),&notice,w::font(20.0*s),f.t.text_dim,
             width,usize::MAX);
         y=notice_rect.bottom()+10.0*s;
-        if home_anchor && control.is_none() && notice_rect.is_positive() {
+        if stable_history && control.is_none() && notice_rect.is_positive() {
             // Keep the actual pending/terminal notice as a passive focus
             // destination where the prior Load Older/Retry control lived.
             // It has no click/confirm path; retire its old gesture witness.
-            let id=home_history_anchor(scope);
+            let id=history_anchor(scope);
             let rect=Rect::from_min_max(notice_rect.min,pos2(left+width,notice_rect.bottom()));
             if bp.focus.current==Some(id){bp.focus.take_press();}
             let hit=bp.focus.item(ui,id,rect,Rect::NOTHING,Place::Page);
@@ -157,7 +171,7 @@ fn draw_with_prefix(
         let galley = p.layout_job(job);
         let height = (48.0 * s).max(galley.size().y + 16.0 * s);
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, height));
-        let id = if home_anchor {home_history_anchor(scope)}
+        let id = if stable_history {history_anchor(scope)}
             else{scope.with(("thread-button", stage as u8, revision))};
         let controller = bp.recording_fresh_a && bp.focus.controller_press_on(id)
             && bp.focus.last_dir.is_none() && !bp.focus.moved;
