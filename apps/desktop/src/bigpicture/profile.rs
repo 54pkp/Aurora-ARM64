@@ -1217,15 +1217,37 @@ fn ensure_profile_loaded(bp: &mut BigPicture, f: &Frame, id: SteamId) -> (bool, 
     (mine, open, visibility)
 }
 
-fn profile_display_name(state: &client::State, id: SteamId) -> String {
-    if id != 0 && id == state.steam_id && !state.persona_name.trim().is_empty() {
-        return state.persona_name.trim().to_string();
+fn profile_identity_persona(state: &client::State, id: SteamId) -> model::Persona {
+    if id != 0 && id == state.steam_id && super::settings::account_avatar_snapshot(
+        state, state.account == "demo", false,
+    ).and_then(|(_, me)| me).is_none() {
+        return model::Persona { steam_id: id, ..Default::default() };
     }
+    profile_persona(state, id)
+}
+
+fn profile_avatar_motion(state: &client::State, id: SteamId) -> Option<(Option<&str>, Option<&str>)> {
+    // The preview fixture has no CM epoch. Preserve its explicitly synthetic
+    // assets without letting it serve as a fallback for a real login.
+    if state.account == "demo" && profile_viewer(state) != 0 && id != 0 {
+        let p = state.profiles.get(&id).filter(|p| p.steam_id == id)?;
+        return Some((p.animated_avatar.as_deref(), p.avatar_frame.as_deref()));
+    }
+    state.current_profile_avatar_motion(id)
+}
+
+fn profile_display_name(state: &client::State, id: SteamId) -> String {
     if id == 0 {
         return t!("Unknown").to_string();
     }
-    let display = profile_persona(state, id).display_name();
+    let persona = profile_identity_persona(state, id);
+    // An unscoped AccountInfo string / a contact's local alias is not the
+    // confirmed public profile name of the current account.
+    let display = if id == state.steam_id { persona.name } else { persona.display_name() };
     let trimmed = display.trim();
+    if id == state.steam_id && !trimmed.is_empty() && trimmed.eq_ignore_ascii_case(state.account.trim()) {
+        return t!("Unknown").to_string();
+    }
     if !trimmed.is_empty() && trimmed != "0" && trimmed != id.to_string() {
         trimmed.to_string()
     } else {
@@ -1315,6 +1337,11 @@ fn profile_running_game_target(subject: SteamId, persona: &model::Persona) -> Op
 }
 
 pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, raw_id: SteamId) -> f32 {
+    // The overlay owns input and identity while a PIN/authentication transition
+    // covers this card. Do not rebind the original visit or request anything.
+    if bp.pin_modal_open() || f.app.login.cancelling || f.app.login.signing_in.is_some() {
+        return 360.0 * f.s;
+    }
     let id = profile_surface_subject(bp, ui, f, Page::Profile(raw_id), raw_id);
     let s = f.s;
     if id == 0 {
@@ -1329,8 +1356,8 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
     let width = (f.view.width() - 2.0 * f.pad).min(1380.0 * s);
     let mut y = top + 24.0 * s;
 
-    let persona = profile_persona(&f.app.state, id);
-    let info = f.app.state.profiles.get(&id).cloned();
+    let persona = profile_identity_persona(&f.app.state, id);
+    let info = f.app.state.profiles.get(&id).filter(|p| p.steam_id == id).cloned();
     let name = profile_display_name(&f.app.state, id);
     let level = if mine {
         f.app.state.level.or_else(|| f.app.state.badges.get(&id).and_then(|r| r.as_ref().ok()).map(|b| b.level))
@@ -1367,14 +1394,17 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
 
         let av_outer = hero.avatar;
         let av_inner = av_outer.shrink((12.0 * s).min(av_outer.width() * 0.12));
-        let still = art::avatar_full(persona.avatar_hash.as_deref());
-        let avatar_url = info.as_ref().and_then(|i| i.animated_avatar.as_deref()).unwrap_or(&still);
+        let (animated, frame) = profile_avatar_motion(&f.app.state, id).unwrap_or_default();
+        let still = persona.avatar_hash.as_deref()
+            .filter(|hash| !hash.is_empty() && !hash.bytes().all(|b| b == b'0'))
+            .map(|hash| art::avatar_full(Some(hash)));
+        let avatar_url = animated.or(still.as_deref());
         let av_rad = paint::radius(surface_radius(10.0, steam_skin, s));
-        if !w::paint_cover(ui, av_inner, avatar_url, av_rad) {
+        if !avatar_url.is_some_and(|url| w::paint_cover(ui, av_inner, url, av_rad)) {
             paint::skeleton(ui, pt, av_inner, av_rad);
         }
         let status_col = profile_presence_color(&persona, &f.t, steam_skin);
-        if let Some(frame) = info.as_ref().and_then(|i| i.avatar_frame.as_deref()) {
+        if let Some(frame) = frame {
             w::paint_cover(ui, av_outer, frame, CornerRadius::ZERO);
         } else {
             ui.painter().rect_stroke(
@@ -4590,6 +4620,66 @@ mod tests {
     }
 
     #[test]
+    fn w52_account_avatar_header_and_hero_use_the_same_admitted_self_persona() {
+        use super::super::settings::{SettingsState, account_avatar_snapshot};
+        use client::Link;
+        let mut state = client::State::default();
+        let mut settings = SettingsState::default();
+        let apply = |state: &mut client::State, settings: &mut SettingsState, event: Event| {
+            state.apply(&event);
+            settings.observe_family_event(state, &event, None);
+        };
+        let login = |id| Event::LoggedIn { steam_id: id, account: format!("fixture-{id}") };
+        let persona = |id, name: &str, hash: &str| Event::Personas(vec![model::Persona {
+            steam_id: id, name: name.into(), avatar_hash: Some(hash.into()), ..Default::default()
+        }]);
+        let art = |id| Event::Profile(model::ProfileInfo {
+            steam_id: id, animated_avatar: Some("fixture://motion".into()),
+            avatar_frame: Some("fixture://frame".into()), ..Default::default()
+        });
+        let shown = |s: &client::State| account_avatar_snapshot(s, false, false)
+            .map(|((owner,_), p)| (owner, p.and_then(|p| p.avatar_hash.clone())));
+        let long_name = "Synthetic 昵称 ".repeat(80);
+        assert_eq!(shown(&state), None);
+        apply(&mut state, &mut settings, login(7));
+        apply(&mut state, &mut settings, Event::LaunchEpoch { owner: 7, epoch: 4 });
+        apply(&mut state, &mut settings, Event::Link(Link::Online));
+        apply(&mut state, &mut settings, persona(7, &long_name, "first-avatar"));
+        apply(&mut state, &mut settings, art(7));
+        state.persona_name = "retained account-info".into();
+        assert_eq!(shown(&state), Some((7, Some("first-avatar".into()))));
+        assert_eq!(profile_display_name(&state,7), long_name.trim());
+        assert_eq!(profile_avatar_motion(&state,7), Some((Some("fixture://motion"), Some("fixture://frame"))));
+        assert!(account_avatar_snapshot(&state, false, true).is_none(), "covered card has no route");
+        assert!(account_avatar_snapshot(&state, true, false).is_none(), "demo cannot adopt real owner");
+        apply(&mut state, &mut settings, login(7));
+        assert!(state.me().is_some() && state.profiles.contains_key(&7), "legacy caches really survived");
+        assert_eq!(shown(&state), None, "same owner before fresh login epoch is not a current target");
+        assert!(profile_identity_persona(&state,7).avatar_hash.is_none());
+        assert_ne!(profile_display_name(&state,7), "retained account-info");
+        assert_eq!(profile_avatar_motion(&state,7), None);
+        apply(&mut state, &mut settings, Event::LaunchEpoch { owner: 7, epoch: 5 });
+        assert_eq!(shown(&state), Some((7,None)), "known route, neutral portrait");
+        apply(&mut state, &mut settings, persona(8, "Other", "other"));
+        assert_eq!(shown(&state), Some((7,None)));
+        apply(&mut state, &mut settings, persona(7,"Fresh owner","fresh"));
+        apply(&mut state, &mut settings, Event::Link(Link::Offline));
+        assert_eq!(shown(&state), Some((7,Some("fresh".into()))), "confirmed same owner offline");
+        apply(&mut state, &mut settings, Event::Link(Link::Reconnecting {attempt:1,retry_in:1}));
+        assert_eq!(shown(&state), None);
+        apply(&mut state, &mut settings, Event::Link(Link::Online));
+        assert_eq!(shown(&state), Some((7,None)), "transport alone must not restore a picture");
+        apply(&mut state, &mut settings, login(8));
+        apply(&mut state, &mut settings, Event::LaunchEpoch { owner: 8, epoch: 6 });
+        apply(&mut state, &mut settings, persona(7,"Late old name","old"));
+        assert_eq!(shown(&state), Some((8,None)));
+        apply(&mut state, &mut settings, persona(8, "Second owner","second"));
+        assert_eq!(shown(&state), Some((8,Some("second".into()))));
+        assert_eq!(profile_display_name(&state,8),"Second owner");
+        assert!(profile_avatar_motion(&state,7).is_none());
+    }
+
+    #[test]
     fn w52_profile_editor_and_comment_drafts_require_current_account_data() {
         let mut profile = ProfileState::default();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -4749,7 +4839,7 @@ mod tests {
     fn w52_profile_hero_keeps_long_name_and_level_in_their_lanes() {
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            for scale in [1.0, 1.42, 1.5] {
+            for scale in [1.0, 1.25, 1.42, super::super::settings::clamp_bp_scale(f32::MAX)] {
                 for width in [240.0, 364.0, 550.0, 940.0] {
                     for level in [false, true] {
                         let g = ProfileHeroGeometry::measure(pos2(20.0, 30.0), width, scale, 3, level);
