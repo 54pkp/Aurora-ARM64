@@ -65,6 +65,38 @@ pub(in crate::bigpicture) fn recording_property_presentation(
     }
 }
 
+/// A master-Off card may disclose an independently observed saved override,
+/// without changing its effective disabled face or offering a mutation.
+pub(in crate::bigpicture) fn recording_property_off_saved_choice(
+    master_off: bool,
+    observed: Option<Result<GameRecordingPolicy, &'static str>>,
+) -> Option<GameRecordingPolicy> {
+    if !master_off { return None; }
+    observed.and_then(Result::ok).filter(|choice| *choice != GameRecordingPolicy::Inherit)
+}
+
+/// Only the current game's own pending/terminal feedback belongs in its
+/// disabled card. The master ceiling still owns all authorization actions.
+pub(in crate::bigpicture) fn recording_property_off_feedback(
+    master_off: bool,
+    same_game: bool,
+    state: Option<&RecordingState>,
+    recent: Option<RecentRecordingState>,
+) -> Option<RecentRecordingState> {
+    recording_property_feedback(master_off && same_game, state, recent)
+}
+
+/// A disabled dropdown stays explanatory. Append only a known real saved
+/// override; absent/corrupt cache data is not an extra "Unavailable" row.
+pub(in crate::bigpicture) fn recording_property_card_cue(
+    base: &str,
+    saved: Option<(&str, &str)>,
+) -> String {
+    match saved {
+        Some((label, value)) => format!("{base}\n{label}: {value}"),
+        None => base.to_owned(),
+    }
+}
 /// Internal no-action projection only. A busy pane never displays Off/Idle
 /// or any of these absent values as a recording observation.
 pub(in crate::bigpicture) fn recording_property_unknown() -> RecordingControlSnapshot {
@@ -951,6 +983,50 @@ mod tests {
             "a previously ready paint is not a submit receipt while busy");
         drop(held);
         assert_eq!(observe(Some(&ready), |value| *value),Some((1,15)));
+    }
+
+    #[test]
+    fn w52_property_off_card_shows_only_known_saved_override_and_current_feedback() {
+        use super::{GameRecordingPolicy as P, RecordingState as State, RecentRecordingState as Recent,
+            recording_property_off_saved_choice as choice, recording_property_off_feedback as feedback,
+            recording_property_card_cue as cue};
+        for observed in [None, Some(Err("not loaded")), Some(Ok(P::Inherit))] {
+            assert_eq!(choice(true, observed), None);
+        }
+        for policy in [P::Disabled, P::RequestManual, P::RequestBackground] {
+            assert_eq!(choice(true, Some(Ok(policy))), Some(policy));
+            assert_eq!(choice(false, Some(Ok(policy))), None);
+        }
+        assert_eq!(feedback(true, false, Some(&State::Saving), Some(Recent::Saving)), None);
+        assert_eq!(feedback(true, true, Some(&State::Saving), None), Some(Recent::Saving));
+        assert_eq!(feedback(true, true, None, None), None);
+        assert_eq!(feedback(false, true, Some(&State::Saving), None), None);
+        let saved = Recent::Saved { duration_ms: 33 };
+        assert_eq!(feedback(true, true, Some(&State::Idle), Some(saved)), Some(saved));
+        assert_eq!(feedback(true, true, Some(&State::Saving), Some(saved)), Some(Recent::Saving));
+        assert_eq!(feedback(true, false, None, Some(saved)), None);
+        assert_eq!(cue("Disabled", None), "Disabled");
+        assert_eq!(cue("Disabled",Some(("Saved preference","Manual"))),
+            "Disabled\nSaved preference: Manual");
+    }
+
+    #[test]
+    fn w52_property_off_card_wraps_full_saved_preference_at_large_text() {
+        use super::recording_property_card_cue as cue;
+        use super::super::property_input::recording_wrapped_galley as wrap;
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let label = "Synthetic saved recording preference".repeat(8);
+            let text = cue("This game will not be recorded.", Some((&label,"Manual recording")));
+            for s in [1.0, 1.25, 1.5] {
+                let galley = wrap(ui.painter(), &text, egui::FontId::proportional(14.0*s), 180.0);
+                assert_eq!(galley.job.text, text);
+                assert!(!galley.elided);
+                assert!(galley.size().x <= 181.0);
+                assert!(galley.rows.len() > 2);
+            }
+        });
+        output.textures_delta.clear();
     }
 
     #[test]
