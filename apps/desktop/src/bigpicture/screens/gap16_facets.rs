@@ -59,7 +59,7 @@ impl Extra {
                 .language
                 .as_deref()
                 .map(str::trim).filter(|wanted| !wanted.is_empty())
-                .is_none_or(|wanted| languages.iter().any(|v| v.trim().eq_ignore_ascii_case(wanted)))
+                .is_none_or(|wanted| languages.iter().any(|v| i18n::library_languages_match(v, wanted)))
     }
     pub fn history_matches(&self, minutes: Option<u64>, last: Option<u64>, never: bool) -> bool {
         match self.played {
@@ -139,5 +139,34 @@ mod tests {
         assert!(f.history_matches(Some(1), None, false));
         assert!(f.history_matches(None, Some(1), false));
         assert!(!f.history_matches(Some(0), None, true));
+    }
+
+    #[test]
+    fn m27n_language_aliases_match_canonically_without_cross_variant_leak() {
+        for saved in ["koreana", "korean", "KO", "  Korean "] {
+            let f = Extra { categories: vec![2], language: Some(saved.into()), played: None };
+            assert!(f.catalog_matches(&[2], &["koreana".into()]));
+            assert!(f.catalog_matches(&[2], &["korean".into()]));
+            assert!(f.catalog_matches(&[2], &["ko".into()]));
+            assert!(!f.catalog_matches(&[2], &["韩语".into()]));
+            assert!(!f.catalog_matches(&[2], &["japanese".into()]));
+            assert!(!f.catalog_matches(&[2], &[]));
+            assert!(!f.catalog_matches(&[], &["koreana".into()]));
+        }
+        let sc = Extra { language: Some("zh-cn".into()), ..Default::default() };
+        assert!(sc.catalog_matches(&[], &["schinese".into()]));
+        assert!(sc.catalog_matches(&[], &["Simplified Chinese".into()]));
+        assert!(!sc.catalog_matches(&[], &["tchinese".into()]));
+        assert!(!sc.catalog_matches(&[], &["zh-tw".into()]));
+        assert!(!sc.catalog_matches(&[], &["zh".into()]));
+
+        let pt_br = Extra { language: Some("pt-br".into()), ..Default::default() };
+        assert!(pt_br.catalog_matches(&[], &["brazilian".into()]));
+        assert!(!pt_br.catalog_matches(&[], &["portuguese".into()]));
+        assert!(!pt_br.catalog_matches(&[], &["pt-pt".into()]));
+
+        let unknown = Extra { language: Some("foo_bar".into()), ..Default::default() };
+        assert!(unknown.catalog_matches(&[], &["FOO_BAR".into()]));
+        assert!(!unknown.catalog_matches(&[], &["foo bar".into()]));
     }
 }

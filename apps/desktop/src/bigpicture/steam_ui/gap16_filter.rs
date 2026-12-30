@@ -444,8 +444,10 @@ struct Choice {
 }
 fn unique_language_choices(values: &[String]) -> impl Iterator<Item = &str> {
     let mut identities = std::collections::HashSet::new();
-    values.iter().map(String::as_str).map(str::trim).filter(move |lang| !lang.is_empty()
-        && identities.insert(lang.to_ascii_lowercase()))
+    values.iter().map(String::as_str).map(str::trim).filter(move |lang| {
+        let key = i18n::library_language_key(lang);
+        !key.is_empty() && identities.insert(key.into_owned())
+    })
 }
 
 fn deck_filter_options(selected: DeckFilter) -> [Choice; 2] {
@@ -3794,7 +3796,8 @@ mod w40_library_filter_tests {
         let mut m=model(LibraryTab::AllGames,"");
         let long="Հայերեն العربية हिन्दी ქართული ".repeat(8);
         m.gap16_languages=vec!["turkmen".into(),"UKRAINIAN".into(),"  ukrainian ".into(),
-            "schinese".into(),"Simplified Chinese".into(),long.clone(),"uyghur".into()];
+            "schinese".into(),"Simplified Chinese".into(),"foo_bar".into(),"foo bar".into(),
+            long.clone(),"uyghur".into()];
         let mut selection=FilterValues::from_model(&m,None);
         let id=Id::unique(("gap16-language","ukrainian"));
         let chinese=language_names::choices(&m,&selection,i18n::Lang::SimplifiedChinese);
@@ -3809,9 +3812,13 @@ mod w40_library_filter_tests {
         assert_eq!(lookup(&chinese,id).label,"乌克兰语");
         assert_eq!(lookup(&english,id).label,"Ukrainian");
         let choice=lookup(&chinese,id);
-        assert_eq!(choice.action,Some(LibraryAction::SetFacetLanguage(Some("UKRAINIAN".into()))));
-        // Same display caption does not merge two separately matchable keys.
-        let keys=[Id::unique(("gap16-language","schinese")),Id::unique(("gap16-language","simplified chinese"))];
+        assert_eq!(choice.action,Some(LibraryAction::SetFacetLanguage(Some("ukrainian".into()))));
+        // Known aliases merge to one canonical key, while distinct unknown keys
+        // that happen to format to the same display caption stay separate.
+        assert_eq!(chinese.iter().filter(|row| row.label == "简体中文").count(), 1);
+        assert_eq!(lookup(&chinese, Id::unique(("gap16-language", "schinese"))).action,
+            Some(LibraryAction::SetFacetLanguage(Some("schinese".into()))));
+        let keys=[Id::unique(("gap16-language","foo bar")),Id::unique(("gap16-language","foo_bar"))];
         assert_eq!(lookup(&chinese,keys[0]).label,lookup(&chinese,keys[1]).label);
         assert_ne!(lookup(&chinese,keys[0]).action,lookup(&chinese,keys[1]).action);
         let mut drawer=LibraryFilterDrawerState::new(1.0);
@@ -3819,7 +3826,7 @@ mod w40_library_filter_tests {
         drawer.draft_for_live(&m,None).unwrap();
         drawer.stage_filter(choice.action.unwrap());
         let draft=drawer.draft_for_live(&m,None).unwrap();
-        assert_eq!(draft.gap16_facets.language.as_deref(),Some("UKRAINIAN"));
+        assert_eq!(draft.gap16_facets.language.as_deref(),Some("ukrainian"));
         let filter=filter_for_draft(&draft,m.sort_mode);
         assert!(filter.extra.catalog_matches(&[],&["ukrainian".into()]));
         assert!(!filter.extra.catalog_matches(&[],&["乌克兰语".into()]));
@@ -3867,7 +3874,7 @@ mod w40_library_filter_tests {
         use i18n::Lang::{English, French, SimplifiedChinese};
         let mut m = model(LibraryTab::AllGames, "");
         let rtl = "\u{0644}\u{063a}\u{0629} \u{0645}\u{062d}\u{0644}\u{064a}\u{0629} ".repeat(9);
-        m.gap16_languages = ["german", "english", "french", "zh-cn", "schinese"]
+        m.gap16_languages = ["german", "english", "french", "zh-cn", "schinese", "custom_lang", "custom lang"]
             .map(str::to_owned).to_vec();
         m.gap16_languages.push(rtl.clone());
         let id = |key: &str| Id::unique(("gap16-language", key));
@@ -3881,10 +3888,14 @@ mod w40_library_filter_tests {
             let unknown = rows.iter().find(|row| row.id == id(rtl.trim())).unwrap();
             assert_eq!(unknown.label, rtl.trim());
             assert_eq!(unknown.action, Some(LibraryAction::SetFacetLanguage(Some(rtl.trim().into()))));
-            let same_caption: Vec<_> = rows.iter().filter(|row|
+            let merged_sc: Vec<_> = rows.iter().filter(|row|
                 row.id == id("zh-cn") || row.id == id("schinese")).collect();
-            assert_eq!(same_caption[0].id, id("schinese"));
-            assert_eq!(same_caption[1].id, id("zh-cn"));
+            assert_eq!(merged_sc.len(), 1);
+            assert_eq!(merged_sc[0].id, id("schinese"));
+            let same_caption: Vec<_> = rows.iter().filter(|row|
+                row.id == id("custom lang") || row.id == id("custom_lang")).collect();
+            assert_eq!(same_caption[0].id, id("custom lang"));
+            assert_eq!(same_caption[1].id, id("custom_lang"));
             assert_eq!(same_caption[0].label, same_caption[1].label);
         }
 
@@ -3961,6 +3972,127 @@ mod w40_library_filter_tests {
         assert_eq!(ids.len(), rows.len());
         assert!(ids.contains(&Id::unique(("gap16-language", "english"))));
         assert!(rows.iter().any(|row| row.label.len() == 300));
+    }
+
+    #[test]
+    fn m27n_korean_and_known_aliases_merge_preserving_saved_focus_matching_sort_locale_and_clear() {
+        use i18n::Lang::{English, French, SimplifiedChinese};
+        let mut m = model(LibraryTab::Installed, "");
+        m.gap16_languages = [
+            "korean", "koreana", "KO", "  Korean ",
+            "schinese", "zh-cn", "Simplified Chinese",
+            "tchinese", "zh-tw",
+            "spanish", "es", "latam", "es-419",
+            "portuguese", "pt-pt", "brazilian", "pt-br",
+            "en-us", "en-gb", "english",
+            "foo_bar", "foo bar",
+        ].map(str::to_owned).to_vec();
+        // Old saved alias value must bind to the single canonical Korean row.
+        m.gap16_facets.language = Some("korean".into());
+        let id = |key: &str| Id::unique(("gap16-language", key));
+        let selection = FilterValues::from_model(&m, None);
+
+        let zh = language_names::choices(&m, &selection, SimplifiedChinese);
+        assert_eq!(zh.iter().filter(|r| r.label == "韩语").count(), 1);
+        assert_eq!(zh.iter().filter(|r| r.label == "简体中文").count(), 1);
+        assert_eq!(zh.iter().filter(|r| r.label == "繁体中文").count(), 1);
+        assert_eq!(zh.iter().filter(|r| r.label == "西班牙语（西班牙）").count(), 1);
+        assert_eq!(zh.iter().filter(|r| r.label == "西班牙语（拉丁美洲）").count(), 1);
+        assert_eq!(zh.iter().filter(|r| r.label == "葡萄牙语（葡萄牙）").count(), 1);
+        assert_eq!(zh.iter().filter(|r| r.label == "葡萄牙语（巴西）").count(), 1);
+        // Regional and unknown variants with same or similar captions stay separate.
+        for distinct in ["schinese", "tchinese", "spanish", "latam", "portuguese", "brazilian",
+            "english", "en-us", "en-gb", "foo bar", "foo_bar"] {
+            assert!(zh.iter().any(|r| r.id == id(distinct)), "missing distinct key {distinct}");
+        }
+        let ko_row = zh.iter().find(|r| r.id == id("koreana")).unwrap();
+        assert_eq!(ko_row.label, "韩语");
+        assert!(ko_row.checked);
+        assert_eq!(ko_row.action, Some(LibraryAction::SetFacetLanguage(None)));
+
+        // Real grid predicate matches all Korean aliases for both the old saved
+        // value and the canonicalized value, without leaking to other languages.
+        let catalog = [
+            (1, vec!["koreana".to_owned()]),
+            (2, vec!["korean".to_owned()]),
+            (3, vec!["ko".to_owned()]),
+            (4, vec!["japanese".to_owned()]),
+            (5, vec!["韩语".to_owned()]),
+        ];
+        let matched = |draft: &FilterDraft| {
+            let filter = filter_for_draft(draft, m.sort_mode);
+            catalog.iter().filter(|(_, langs)| filter.extra.catalog_matches(&[], langs))
+                .map(|(app, _)| *app).collect::<Vec<_>>()
+        };
+        assert_eq!(matched(&FilterDraft::from_model(&m)), [1, 2, 3]);
+
+        // Drive the real centered drawer at 150% on Installed: open Language
+        // group with old saved "korean", switch UI language, add a new item,
+        // verify focus identity survives, then toggle to clear and re-select canonical.
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(440.0, 510.0));
+        let mut drawer = LibraryFilterDrawerState::new(1.0);
+        drawer.bind_scope(m.filter_scope.unwrap());
+        let mut now = 1.0;
+        let mut frame = |drawer: &mut LibraryFilterDrawerState, m: &LibraryModel, lang| {
+            now += 0.1;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default()
+            }, |ui| {
+                assert_eq!(draw_centered_live_for_language(drawer, ui, screen, 1.5, m, lang),
+                    (None, false));
+            });
+            out.textures_delta.clear();
+        };
+        frame(&mut drawer, &m, SimplifiedChinese);
+        drawer.focus.current = Some(Group::Language.id());
+        for _ in 0..4 {
+            drawer.scroll.pos = drawer.scroll.target;
+            frame(&mut drawer, &m, SimplifiedChinese);
+        }
+        assert!(!drawer.handle_press(Press::A, now + 0.05));
+        frame(&mut drawer, &m, SimplifiedChinese);
+        assert_eq!(drawer.gap16.edit, Some(Group::Language));
+        assert_eq!(drawer.focus.current, Some(id("koreana")),
+            "old saved alias must focus the canonical Korean row");
+
+        // Add a new language and switch UI language; rows re-sort and focus stays on koreana.
+        m.gap16_languages.push("japanese".into());
+        for lang in [English, French, SimplifiedChinese] {
+            let rows = language_names::choices(&m, &selection, lang);
+            assert!(rows[1..].windows(2).all(|pair|
+                pair[0].label.to_lowercase() <= pair[1].label.to_lowercase()));
+            assert!(rows.iter().any(|r| r.id == id("japanese")));
+            for _ in 0..3 {
+                drawer.scroll.pos = drawer.scroll.target;
+                frame(&mut drawer, &m, lang);
+            }
+            assert_eq!(drawer.focus.current, Some(id("koreana")));
+        }
+
+        // Toggle the focused Korean row to clear the old saved alias.
+        assert!(!drawer.handle_press(Press::A, now + 0.05));
+        frame(&mut drawer, &m, SimplifiedChinese);
+        let cleared = drawer.draft_for_live(&m, None).unwrap();
+        assert_eq!(cleared.gap16_facets.language, None);
+        assert_eq!(matched(&cleared), [1, 2, 3, 4, 5]);
+
+        // Re-select Korean: emits canonical "koreana" regardless of raw input order.
+        for _ in 0..2 {
+            drawer.scroll.pos = drawer.scroll.target;
+            frame(&mut drawer, &m, SimplifiedChinese);
+        }
+        assert!(!drawer.handle_press(Press::A, now + 0.05));
+        frame(&mut drawer, &m, SimplifiedChinese);
+        let canonical = drawer.draft_for_live(&m, None).unwrap();
+        assert_eq!(canonical.gap16_facets.language.as_deref(), Some("koreana"));
+        assert_eq!(matched(&canonical), [1, 2, 3]);
+
+        // ClearFilters resets back to All languages.
+        drawer.stage_filter(LibraryAction::ClearFilters);
+        let reset = drawer.draft_for_live(&m, None).unwrap();
+        assert_eq!(reset.gap16_facets.language, None);
+        assert_eq!(matched(&reset), [1, 2, 3, 4, 5]);
     }
 }
 

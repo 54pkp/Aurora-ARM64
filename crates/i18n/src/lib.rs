@@ -14,7 +14,10 @@
 
 mod steam_loc;
 mod language_names;
-pub use language_names::library_language_name;
+pub use language_names::{
+    canonical_library_language, library_language_key, library_language_name,
+    library_languages_match,
+};
 pub use steam_loc::{steam_loc, steam_loc_or, steam_loc_upper, steam_loc_args, steam_loc_for_lang};
 
 use std::collections::HashMap;
