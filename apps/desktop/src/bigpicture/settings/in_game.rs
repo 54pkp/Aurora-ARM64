@@ -94,6 +94,172 @@ impl crate::bigpicture::settings::SettingsPageLayout {
     }
 }
 
+// The recording page links to the *existing* editor, never a second
+// editor or recording command. All stages remain scoped to the same owner,
+// page and root viewport.
+pub(super) const RECORDING_HOTKEY_LINK: &str = "recording-configure-hotkeys";
+
+fn route_scope(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<RecordingHotkeyRoute> {
+    if !bp.active || !bp.is_steam_skin() || bp.in_game() || bp.page() != Page::Settings
+        || ctx.viewport_id() != egui::ViewportId::ROOT
+        || !crate::bigpicture::handoff::focused(ctx)
+        || bp.pin_modal_open() || bp.is_lock_screen_active()
+        || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
+        || bp.menu.is_some() || bp.quick_access.is_some()
+        || f.app.overlay.is_visible() || f.app.recording_private_surface()
+        || f.app.recording_ui.has_review() || f.app.recording_ui.awaiting_return()
+        || !listed_dropdown_root(bp)
+    { return None; }
+    Some(RecordingHotkeyRoute { owner: EditAccess::current(f.app).owner()?,
+        visit: bp.page_focus_epoch, opened: bp.page_since.to_bits(), viewport: ctx.viewport_id(),
+        stage: RecordingHotkeyStage::Reveal })
+}
+
+fn same_route(route: RecordingHotkeyRoute, scope: Option<RecordingHotkeyRoute>) -> bool {
+    scope.is_some_and(|scope| RecordingHotkeyRoute { stage: scope.stage, ..route } == scope)
+}
+
+fn route_row_id(section: usize, key: &str) -> Id { Id::unique(("bp-set-row", section, key)) }
+
+pub(super) fn recording_hotkey_rows() -> [Id; 2] {
+    [route_row_id(OVERLAY, hotkeys::MANUAL), route_row_id(OVERLAY, hotkeys::RECENT)]
+}
+
+fn fence_route_input(bp: &mut BigPicture) {
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    bp.settings.pending_step = None;
+    bp.settings.rows_paused = None;
+}
+
+fn switch_route_section(bp: &mut BigPicture, section: usize) {
+    bp.settings.open_at(section);
+    bp.settings.root_rendered = false;
+    bp.settings.root_row_ids.clear();
+    bp.settings.choice_ids.clear();
+    bp.settings.choice_can_step_left.clear();
+    fence_route_input(bp);
+    focus_current_section_rail(bp);
+    let sc = bp.scroller("rows");
+    sc.pos = 0.0;
+    sc.target = 0.0;
+}
+
+pub(super) fn append_recording_hotkey_link(rows: &mut Vec<Row>, bp: &BigPicture, f: &Frame,
+    ctx: &egui::Context)
+{
+    if bp.in_game() { return; }
+    let label = format!("{} · {}", t!("Game Recording"), t!("Hotkeys"));
+    let scope = route_scope(bp, f, ctx).filter(|scope| bp.settings.section == GAME_RECORDING
+        && listed_dropdown_root(bp) && !settings_dropdown_open(bp)
+        && !f.app.prefs.menu_chord_view(Some(scope.owner)).pending);
+    let Some(scope) = scope else {
+        rows.push(Row::Info { label, value: match EditAccess::current(f.app) {
+            EditAccess::Busy => t!("Busy").into(),
+            EditAccess::Ready(owner) if f.app.prefs.menu_chord_view(Some(owner)).pending => t!("Pending").into(),
+            _ => t!("Unavailable").into(),
+        }});
+        return;
+    };
+    let frame = ctx.cumulative_frame_nr();
+    rows.push(action_row(RECORDING_HOTKEY_LINK, "", &label, act(move |bp, f, ctx| {
+        if bp.settings.section != GAME_RECORDING || ctx.cumulative_frame_nr() != frame
+            || ctx.current_pass_index() != 0 || ctx.will_discard()
+            || settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ctx)
+            || crate::bigpicture::input::menu_chords::modal_fenced(ctx)
+            || !bp.w21_settings_body_confirm_scope()
+            || bp.focus.current != Some(route_row_id(GAME_RECORDING, RECORDING_HOTKEY_LINK))
+            || !bp.settings.root_row_ids.contains(&route_row_id(GAME_RECORDING, RECORDING_HOTKEY_LINK))
+            || !same_route(scope, route_scope(bp, f, ctx))
+            || f.app.prefs.menu_chord_view(Some(scope.owner)).pending
+        { return; }
+        switch_route_section(bp, OVERLAY);
+        bp.settings.recording_hotkey_route = Some(scope);
+        ctx.request_repaint();
+    })));
+}
+
+// Context-free B can only request a return for the exact live page visit.
+// The next actual paint rechecks the owner and source row before restoring.
+pub(super) fn queue_recording_hotkey_back(bp: &mut BigPicture) -> bool {
+    let Some(mut route) = bp.settings.recording_hotkey_route else { return false; };
+    if bp.page() != Page::Settings || bp.in_game() || bp.settings.section != OVERLAY
+        || route.visit != bp.page_focus_epoch || route.opened != bp.page_since.to_bits()
+        || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
+    { bp.settings.recording_hotkey_route = None; return false; }
+    if matches!(route.stage, RecordingHotkeyStage::Reveal | RecordingHotkeyStage::Active
+        | RecordingHotkeyStage::ReturnRequested)
+    {
+        route.stage = RecordingHotkeyStage::ReturnRequested;
+        bp.settings.recording_hotkey_route = Some(route);
+        fence_route_input(bp);
+        return true;
+    }
+    false
+}
+
+pub(super) fn prepare_recording_hotkey_route(bp: &mut BigPicture, f: &Frame,
+    ctx: &egui::Context)
+{
+    let Some(mut route) = bp.settings.recording_hotkey_route else { return; };
+    let expected = if route.stage == RecordingHotkeyStage::ReturnReveal { GAME_RECORDING } else { OVERLAY };
+    if bp.settings.section != expected {
+        bp.settings.recording_hotkey_route = None;
+        return; // user selected another category; do not steal its focus.
+    }
+    if !same_route(route, route_scope(bp, f, ctx)) {
+        bp.settings.recording_hotkey_route = None;
+        if bp.page() == Page::Settings {
+            fence_route_input(bp);
+            focus_current_section_rail(bp);
+        }
+        return;
+    }
+    if route.stage == RecordingHotkeyStage::ReturnRequested {
+        switch_route_section(bp, GAME_RECORDING);
+        route.stage = RecordingHotkeyStage::ReturnReveal;
+        bp.settings.recording_hotkey_route = Some(route);
+    }
+    if route.stage != RecordingHotkeyStage::Active {
+        // Retire the open/return edge before either rail or body sees it.
+        fence_route_input(bp);
+        focus_current_section_rail(bp);
+    }
+}
+
+// Called after the real current-pass row builders (not the previous layout).
+// Missing targets fail closed; no capturing gesture is carried into either page.
+pub(super) fn select_recording_hotkey_route(bp: &mut BigPicture, f: &Frame,
+    ctx: &egui::Context, rows: &[Row]) -> Option<(Id, bool)>
+{
+    let route = bp.settings.recording_hotkey_route?;
+    if ctx.will_discard() || ctx.current_pass_index() != 0 { return None; }
+    let (expected, keys, next): (usize, &[&str], Option<RecordingHotkeyStage>) = match route.stage {
+        RecordingHotkeyStage::Reveal => (OVERLAY, &[hotkeys::MANUAL, hotkeys::RECENT][..],
+            Some(RecordingHotkeyStage::Active)),
+        RecordingHotkeyStage::ReturnReveal => (GAME_RECORDING, &[RECORDING_HOTKEY_LINK][..], None),
+        _ => return None,
+    };
+    if bp.settings.section != expected || !same_route(route, route_scope(bp, f, ctx))
+        || settings_dropdown_open(bp)
+        || f.app.prefs.menu_chord_view(Some(route.owner)).pending
+        || !keys.iter().all(|key| rows.iter().any(|row| matches!(row, Row::Button { key: found, .. } if found.as_str() == *key)))
+    {
+        bp.settings.recording_hotkey_route = None;
+        fence_route_input(bp);
+        focus_current_section_rail(bp);
+        return Some((nav_id(bp.settings.section), false));
+    }
+    let id = route_row_id(expected, keys[0]);
+    fence_route_input(bp);
+    bp.focus.redirect_direction(id);
+    bp.settings.last_focus = Some(id);
+    bp.settings.last_row_index = None;
+    bp.settings.recording_hotkey_route = next.map(|stage| RecordingHotkeyRoute { stage, ..route });
+    ctx.request_repaint();
+    Some((id, expected == OVERLAY))
+}
+
 pub(super) fn hotkey_card_geometry(card: Rect,scale:f32)->Option<(Rect,Rect)> {
     hotkeys::card_geometry(card,scale)
 }

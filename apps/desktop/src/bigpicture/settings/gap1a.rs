@@ -1635,7 +1635,8 @@ pub(super) mod rail {
     pub(in crate::bigpicture::settings) fn draw(
         bp: &mut BigPicture, ui: &mut Ui, f: &Frame, steam_layout: Option<SteamSettingsLayout>,
         body_top: f32, list: &[(&str, &str)], semantic_rows: bool, skin_overlay: bool,
-    ) -> (f32, f32, bool) {
+        require_whole_entry: bool, right_source: Option<Id>,
+    ) -> (f32, f32, bool, bool) {
         let s = f.s;
         let steam_skin = steam_layout.is_some();
         let reduced_motion = f.app.prefs.bigpicture_instant_menus;
@@ -1735,7 +1736,9 @@ pub(super) mod rail {
                 f.app.overlay.is_visible(),
             );
         let mut enter_rows = false;
-        for slot in nav_slots {
+        let mut right_admitted = false;
+        let mut reveal_only = None;
+        for (slot_index, slot) in nav_slots.iter().copied().enumerate() {
             let r = crate::bigpicture::steam_ui::settings_paint::rail_row(
                 rail, nav_top + (slot.top - nav_pos), slot.height);
             let Some(i) = slot.entry.section() else {
@@ -1828,9 +1831,45 @@ pub(super) mod rail {
                     bp.focus.ring_around_clipped(r, 12.0 * s, nav_clip);
                 }
             }
-            enter_rows |= hit.activated;
+            if reference_rail_icons && require_whole_entry {
+                // The logical Focus item remains a D-pad target, but an A
+                // edge or an explicit Right may enter only its exact, wholly
+                // painted row in this pass. A scrollable fragment is reveal-only.
+                let right = right_source == Some(id) && hit.focused;
+                if hit.focused && (hit.activated || right) {
+                    if hit_clip.is_positive() && nav_child.is_enabled() && nav_child.is_visible()
+                        && crate::bigpicture::handoff::focused(nav_child.ctx())
+                    {
+                        enter_rows |= hit.activated;
+                        right_admitted |= right;
+                    } else if nav_active {
+                        reveal_only = Some((slot_index, id));
+                    }
+                }
+            } else {
+                enter_rows |= hit.activated;
+            }
+        }
+        right_admitted &= right_source == bp.focus.current;
+        if let Some((index, id)) = reveal_only.filter(|(_, id)| bp.focus.current == Some(*id)) {
+            // Consume the original activation, including an A+Right mixed
+            // edge. Retarget the *same* actual slot after painting, never
+            // resurrect an entry when its scroll animation finishes.
+            bp.focus.take_press();
+            bp.settings.nav_paused = None;
+            let slot = nav_slots[index];
+            debug_assert_eq!(slot.entry.section().map(nav_id), Some(id));
+            let margin = 16.0 * s;
+            let end = launcher_rail_context_end(&nav_slots, index, nav_view, margin);
+            let sc = bp.scroller("nav");
+            sc.reveal(slot.top, end, nav_view, margin);
+            sc.clamp(nav_extent + 40.0 * s, nav_view);
+            if reduced_motion { sc.pos = sc.target; }
+            ui.ctx().request_repaint();
+            enter_rows = false;
+            right_admitted = false;
         }
         bp.preferred = Some(nav_id(bp.settings.section));
-        (x, width, enter_rows)
+        (x, width, enter_rows, right_admitted)
     }
 }

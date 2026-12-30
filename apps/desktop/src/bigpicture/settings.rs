@@ -412,6 +412,18 @@ struct HdrDraft {
     steps: [usize; 4],
 }
 
+/// Local, same-visit navigation only; no preference or capture authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecordingHotkeyStage { Reveal, Active, ReturnRequested, ReturnReveal }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RecordingHotkeyRoute {
+    owner: crate::app::ScreenshotUiScope,
+    visit: u64,
+    opened: u64,
+    viewport: egui::ViewportId,
+    stage: RecordingHotkeyStage,
+}
+
 /// What Big Picture's settings remember while open (including cached probes).
 #[derive(Default)]
 pub struct SettingsState {
@@ -577,6 +589,7 @@ pub struct SettingsState {
     eject_back_pending: bool,
     // (page visit, page opening, an already-routed Back edge).
     pub(in crate::bigpicture) network_privacy_back: Option<(u64, u64, bool)>,
+    recording_hotkey_route: Option<RecordingHotkeyRoute>,
     /// Wave 26 (`A4`): Native Big Picture Wi-Fi password / hidden-SSID / forget modal state.
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     wifi_modal: Option<WifiModalState>,

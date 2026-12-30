@@ -8292,6 +8292,9 @@ mod categories {
                     ctx.request_repaint();
                 }
             })));
+            // Appended after the native mode/status/FAQ layout. Also visible
+            // in Off; unsupported/unauthenticated visits get real read-only text.
+            super::in_game::append_recording_hotkey_link(&mut out, bp, f, ctx);
             out
         }
 
@@ -9581,15 +9584,18 @@ mod columns {
                 gap18_inventory::restore_flat(bp);
             }
             let restoring_color_focus = steam_skin && super::readout::apply_display_color_transition(bp);
+            let recording_hotkey_transition = bp.settings.recording_hotkey_route.is_some_and(|route|
+                matches!(route.stage, RecordingHotkeyStage::Reveal | RecordingHotkeyStage::ReturnReveal));
             let semantic_rows = gap1a::has_semantic_rows(steam_skin, steam_launcher);
             let list = SettingsPageLayout::active_sections(bp, semantic_rows, steam_skin);
             let cur = bp.focus.current;
             // begin() has already taken its geometric step. Use the registered
             // pre-step item, not a tentative top-bar/same-column neighbour.
-            let source = if restoring_color_focus { None } else { bp.focus.direction_source().map(|(id, _)| id) };
+            let source = if restoring_color_focus || recording_hotkey_transition { None }
+                else { bp.focus.direction_source().map(|(id, _)| id) };
             let is_nav = |id: Option<Id>| (0..list.len()).any(|i| id == Some(nav_id(i)));
             let is_tab = |id: Option<Id>| crate::bigpicture::TABS.iter().any(|tab| id == Some(crate::bigpicture::tab_id(*tab)));
-            let dir = if restoring_color_focus { None } else { bp.focus.last_dir };
+            let dir = if restoring_color_focus || recording_hotkey_transition { None } else { bp.focus.last_dir };
             let skin_overlay = settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ui.ctx())
                 || quick_chat::is_editing(bp,ctx) || quick_chat_host::fenced(ctx)
                 || (section == OVERLAY && crate::bigpicture::input::menu_chords::modal_fenced(ctx));
@@ -9676,8 +9682,12 @@ mod columns {
 
             let reduced_motion = f.app.prefs.bigpicture_instant_menus;
 
-            let (x, width, enter_rows) =
-                gap1a::rail::draw(bp, ui, f, steam_layout, body_top, &list, semantic_rows, skin_overlay);
+            let native_root_right = steam_skin && steam_launcher && root_owns_input
+                && column_move == SettingsColumnMove::EnterRows;
+            let (x, width, enter_rows, right_admitted) =
+                gap1a::rail::draw(bp, ui, f, steam_layout, body_top, &list, semantic_rows, skin_overlay,
+                    root_owns_input && steam_launcher, if native_root_right { was } else { None });
+            let into_rows = into_rows && (!native_root_right || right_admitted);
 
             quick_chat::prepare(bp,f,ctx);
             // Read section *after* processing the rail hit, so drawing and input agree on the same frame.
@@ -9828,6 +9838,10 @@ mod columns {
             let gap18_inventory = reference.is_some() && controller_inventory && bp.settings.input_test.is_none();
             let gap18_advanced = gap18_inventory && bp.settings.gap18_advanced_parent.is_some();
             let list_rows = if gap18_inventory { gap18_inventory::project(list_rows, gap18_advanced) } else { list_rows };
+            let hotkey_route = if steam_skin && steam_launcher && !mixed_section && !skin_overlay {
+                super::in_game::select_recording_hotkey_route(bp, f, ctx, &list_rows)
+            } else { None };
+            let hotkey_route_block = recording_hotkey_transition || hotkey_route.is_some();
             // A prior queue app can survive reordered rows and both renderer
             // layouts, but a removed or different-login app cannot transfer
             // its old directional/confirm edge to a replacement.
@@ -10080,8 +10094,8 @@ mod columns {
             // geometry and directional source were chosen. Keep the
             // destination title/content current, but discard motion and
             // cached row witnesses from the departing section.
-            let body_scroll_blocked = mixed_section || storage_block_input;
-            let body_direction = if body_scroll_blocked || queue_focus_retargeted || movie_return_block {
+            let body_scroll_blocked = mixed_section || storage_block_input || hotkey_route_block;
+            let body_direction = if body_scroll_blocked || queue_focus_retargeted || movie_return_block || hotkey_route_block {
                 None
             } else {
                 dir
@@ -10096,7 +10110,7 @@ mod columns {
                 native: steam_skin || movie_return_block,
                 active: !mixed_section && !skin_overlay && ui.is_enabled()
                     && !controller_block_input && !storage_block_input && !queue_focus_retargeted
-                    && !movie_return_block
+                    && !movie_return_block && !hotkey_route_block
                     && matches!(bp.page(), Page::Settings) && crate::bigpicture::handoff::focused(ctx),
                 scrolling,
                 direction: body_direction,
@@ -10175,8 +10189,20 @@ mod columns {
                 }
             }
             let view = if display_pane { area.height() } else { area.height() - 8.0 * s };
+            if let Some((target, recording_pair)) = hotkey_route {
+                reveal = rendered_rows.iter().find(|(id, _, _)| *id == target).copied();
+                let next = recording_pair.then(|| rendered_rows.iter()
+                    .find(|(id, _, _)| *id == super::in_game::recording_hotkey_rows()[1]).copied()).flatten();
+                if reveal.is_none() || (recording_pair && next.is_none()) {
+                    bp.settings.recording_hotkey_route = None;
+                    focus_current_section_rail(bp);
+                    reveal = None;
+                } else if let (Some((id, top, bottom)), Some((_, _, next_bottom))) = (reveal, next)
+                    && next_bottom - top <= view - 40.0 * s
+                { reveal = Some((id, top, bottom.max(next_bottom))); }
+            }
             // Keep gamepad focus inside the right pane if a conditional or theme-option row vanished.
-            if !mixed_section && column_move == SettingsColumnMove::Stay && from_row
+            if !hotkey_route_block && !mixed_section && column_move == SettingsColumnMove::Stay && from_row
                 && !is_nav(bp.focus.current)
                 && !is_tab(bp.focus.current)
                 && !(root_owns_input && bp.focus.current.is_some_and(crate::bigpicture::is_bar_id))
@@ -10222,7 +10248,7 @@ mod columns {
             // A deliberate activation on the new rail item still enters its
             // body. An inferred Right step from the old column does not.
             let mut entry = first_row.filter(|_| (enter_rows || (!mixed_section && into_rows))
-                && !controller_retargeted && !storage_retargeted && !storage_block_input && !queue_focus_retargeted && !movie_return_block);
+                && !controller_retargeted && !storage_retargeted && !storage_block_input && !queue_focus_retargeted && !movie_return_block && !hotkey_route_block);
             // User explicitly entered Notifications' body. A previously
             // focused real account cell is restored only for this login and
             // when current rows actually contain it; never submit on return.
@@ -10266,13 +10292,13 @@ mod columns {
                 bp.settings.last_row_index = rendered_rows.iter().position(|(row,_,_)|*row==id);
             }
             let activated_row = picked.is_some() || picked_step.is_some();
-            let manual = !body_scroll_blocked && !queue_focus_retargeted && !movie_return_block
+            let manual = !body_scroll_blocked && !queue_focus_retargeted && !movie_return_block && !hotkey_route_block
                 && (wheel != 0.0 || f.stick_scroll != 0.0 || f.lt || f.rt || bp.focus.by_pointer);
             let reveal = Self::follow_row(
                 &mut bp.settings.rows_paused,
                 entry.or(reveal),
                 entry.is_none() && !activated_row && reveal_only.is_none() && manual,
-                entry.is_some() || storage_retargeted || queue_focus_retargeted || movie_return_block
+                entry.is_some() || storage_retargeted || queue_focus_retargeted || movie_return_block || hotkey_route_block
                     || (body_direction.is_some() && !controller_block_input)
                     || activated_row || reveal_only.is_some(),
             );
@@ -10304,7 +10330,7 @@ mod columns {
                 sc.pos = sc.target;
             }
             let animating = sc.step(ui);
-            if super::settings_final_scroll_paint_scope(display_pane,root_owns_input,steam_launcher,final_section)
+            if (hotkey_route_block || super::settings_final_scroll_paint_scope(display_pane,root_owns_input,steam_launcher,final_section))
                 && Self::display_needs_final_scroll_paint(painted_scroll_pos, sc.pos, animating) {
                 ui.ctx().request_repaint();
             }
@@ -10561,6 +10587,7 @@ mod page_session {
         /// A new Settings visit starts on the selected rail, not the previous visit's body.
         /// The per-frame skin fallback must not call this visit-boundary reset.
         pub(in crate::bigpicture) fn reset_for_reopen(&mut self) {
+            self.recording_hotkey_route = None;
             self.retire_chat_filter_visit();
             self.cancel_bt_pair();
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -10625,7 +10652,6 @@ mod page_session {
             if system::consume_os_check_back(bp) { return true; }
             if !matches!(bp.page(), Page::Settings)
                 || !bp.is_steam_skin()
-                || !bp.settings.root_rendered
                 || bp.settings.eject_confirm.is_some()
                 || bp.settings.input_test.is_some()
                 || settings_dropdown_open(bp)
@@ -10643,6 +10669,8 @@ mod page_session {
             if bp.settings.wifi_modal.is_some() {
                 return false;
             }
+            if super::in_game::queue_recording_hotkey_back(bp) { return true; }
+            if !bp.settings.root_rendered { return false; }
             if bp.settings.section == STORAGE && !bp.in_game()
                 && let Some(info) = bp.settings.storage_other_info.take()
                 && info.can_restore(bp.page_focus_epoch, bp.page_since.to_bits(),
@@ -10698,6 +10726,7 @@ mod page_session {
                     scroll.target = 0.0;
                 }
             }
+            super::in_game::prepare_recording_hotkey_route(bp, f, ui.ctx());
             observe_saver_power_return(bp, f, ui.ctx());
             if steam_skin {
                 downloads::restore_storage_media_visit(bp, f, ui.ctx());
@@ -10811,6 +10840,233 @@ mod page_session {
             }
             h
         }
+    }
+}
+
+#[cfg(test)]
+mod m29zm_reveal_tests {
+    use super::{host::*, in_game};
+    use crate::bigpicture::input::menu_chords;
+
+    fn isolated_child(name: &str, done: &str) -> bool {
+        if std::env::var_os(name).is_some() { return true; }
+        let thread = std::thread::current();
+        let exact = thread.name().expect("named Rust test");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", exact, "--nocapture", "--skip", "--demo", "--skip", "--no-local",
+                "--skip", "--no-auto-login"])
+            .env(name, "1").env("RUST_MIN_STACK", "8388608").output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains(done), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        false
+    }
+
+    #[test]
+    fn w53_settings_rail_clipped_confirm_and_right_only_reveal() {
+        const DONE: &str = "m29zm-rail-reveal-done";
+        if !isolated_child("AURORA_M29ZM_RAIL_PREVIEW", DONE) { return; }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("private profile");
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        assert!(app.demo);
+        app.prefs.bigpicture_instant_menus = false;
+        let mut now = 1.0;
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::French, i18n::Lang::Russian] {
+            i18n::set_language(lang);
+            for scale in [1.42, 2.07] {
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 610.0));
+                let view = Rect::from_min_max(pos2(0.0, 55.0), pos2(1280.0, 550.0));
+                let layout = steam_settings_paint_layout(view, scale, true, None);
+                let h = layout.rail_row_height(1.0);
+                let (slots, _) = steam_theme_nav::layout_launcher_rail_rows(
+                    steam_theme_nav::launcher_rail_entries().map(|entry| gap1a::reference_slot(entry, true)),
+                    h, layout.rail_scale);
+                for section in [APPEARANCE, slots.iter().rev().find_map(|slot| slot.entry.section()).unwrap()] {
+                    let slot = slots.iter().find(|slot| slot.entry.section() == Some(section)).unwrap();
+                    let mut bp = BigPicture { active: true, ..Default::default() };
+                    bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                    bp.open_settings_at(section, now);
+                    let id = nav_id(section);
+                    let mut frame = |bp: &mut BigPicture, confirm: bool, right: bool| {
+                        now += 1.0/120.0;
+                        let mut accepted = (false,false);
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                            focused: true, time: Some(now), ..Default::default() }, |ui| {
+                            let mut actions = Vec::new();
+                            let f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
+                                s: scale, view, pad: 24.0, now, x:false,y:false,lt:false,rt:false,
+                                lb:false,rb:false,start:false,stick_scroll:0.0 };
+                            let list = SettingsPageLayout::active_sections(bp, true, true);
+                            bp.focus.current = Some(id);
+                            bp.focus.begin(ui, right.then_some(Dir::Right), confirm);
+                            // The actual host restores the source before drawing on Right.
+                            if right { bp.focus.redirect_direction(id); }
+                            let (_,_,a,r) = gap1a::rail::draw(bp,ui,&f,Some(layout),layout.list.top(),
+                                &list,true,false,true,right.then_some(id));
+                            accepted = (a,r);
+                            bp.focus.end(&[id],id);
+                            assert!(actions.is_empty());
+                        });
+                        crate::test_textures::finish_frame(&ctx,&mut out);
+                        accepted
+                    };
+                    for (a,right) in [(true,false),(false,true),(true,true)] {
+                        // The earlier wheel left the still-focused category visibly clipped.
+                        bp.settings.nav_paused = Some(id);
+                        let offset = if section == APPEARANCE { slot.top + h * 0.8 }
+                            else { (slot.top - layout.list.height() + h * 0.4).max(0.0) };
+                        bp.scroller("nav").pos = offset;
+                        bp.scroller("nav").target = offset;
+                        frame(&mut bp,false,false);
+                        assert_eq!(frame(&mut bp,a,right),(false,false));
+                        assert_eq!(bp.settings.nav_paused,None);
+                        // The retarget must place its exact row inside the aperture.
+                        let target = bp.scroller("nav").target;
+                        bp.scroller("nav").pos = target;
+                        assert_eq!(frame(&mut bp,false,false),(false,false));
+                        let accepted = frame(&mut bp,a,right);
+                        assert!(accepted.0 || accepted.1, "fresh whole row edge: {section}");
+                        assert_eq!(bp.focus.current,Some(id));
+                    }
+                }
+            }
+        }
+        println!("{DONE}");
+    }
+
+    #[test]
+    fn w53_recording_settings_reveals_real_hotkey_rows_then_returns() {
+        const DONE: &str = "m29zm-recording-reveal-done";
+        if !isolated_child("AURORA_M29ZM_RECORDING_PREVIEW", DONE) { return; }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("private profile");
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        assert!(app.demo);
+        // Isolated in-memory actor: no login, recording manager or persistence.
+        // Only the actual link builder and existing In-Game row builder render.
+        app.demo = false;
+        app.state.phase = client::state::Phase::LoggedIn;
+        app.state.account = "m29zm-fixture".into();
+        app.state.steam_id = 76561198000000001;
+        app.state.launch_epoch = 7;
+        app.state.connection_attempt = Some(4);
+        let screen = Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0,1080.0));
+        let view = Rect::from_min_max(pos2(0.0,57.0),pos2(1920.0,992.0));
+        let opener = Id::unique(("bp-set-row", GAME_RECORDING, in_game::RECORDING_HOTKEY_LINK));
+        let [manual,recent] = in_game::recording_hotkey_rows();
+        let mut now = 1.0;
+        for (lang, factor, mode) in [(i18n::Lang::English,1.0,"Off"),
+            (i18n::Lang::SimplifiedChinese,1.5,"Manual")] {
+            i18n::set_language(lang);
+            // Load a synthetic owner's prior binding through the same
+            // serialized Prefs shape, entirely in memory (never commit).
+            let mut pair = menu_chords::MenuChords::default();
+            if mode == "Manual" {
+                let chord = serde_json::from_value(serde_json::json!({
+                    "key":"R","shift":true,"ctrl":true,"alt":false
+                })).unwrap();
+                pair.set(menu_chords::Which::Manual,Some(chord));
+                assert!(pair.valid());
+            }
+            let mut prefs = serde_json::to_value(&app.prefs).unwrap();
+            prefs["bp_menu_chords"] = serde_json::json!({"76561198000000001":pair});
+            app.prefs = serde_json::from_value(prefs).unwrap();
+            let saved = app.prefs.menu_chord_view(crate::app::ScreenshotUiScope::current(&app.state));
+            assert_eq!(saved.pair.get(menu_chords::Which::Manual).is_some(), mode=="Manual");
+            let s = 1.42 * factor;
+            let layout = steam_settings_paint_layout(view,s,true,None);
+            let area = Rect::from_min_max(pos2(layout.content_x-12.0*s,layout.rows_top-8.0*s),
+                pos2(layout.content_x+layout.content_w+12.0*s,view.bottom()));
+            let mut bp = BigPicture { active:true, ..Default::default() };
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+            bp.open_settings_at(GAME_RECORDING,now);
+            bp.focus.current=Some(opener);
+            let mut frame = |bp: &mut BigPicture, app: &mut crate::app::SteamApp,
+                press: bool, focused: bool, events: Vec<egui::Event>| {
+                now += 1.0/60.0;
+                let mut result = (Vec::new(),None,false);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused,
+                    time:Some(now),events,..Default::default() }, |ui| {
+                    let mut actions=Vec::new();
+                    let mut f=Frame { app:&mut *app,actions:&mut actions,t:ui::Theme::default(),s,view,pad:24.0,now,
+                        x:false,y:false,lt:false,rt:false,lb:false,rb:false,start:false,stick_scroll:0.0 };
+                    bp.focus.begin(ui,None,press);
+                    in_game::prepare_recording_hotkey_route(bp,&f,ui.ctx());
+                    let mut rows=if bp.settings.section==GAME_RECORDING {
+                        let mut rows=vec![Row::Info{label:t!("Game Recording").into(),value:mode.into()}];
+                        in_game::append_recording_hotkey_link(&mut rows,bp,&f,ui.ctx());
+                        rows
+                    } else {
+                        let mut rows=Vec::new();
+                        in_game::append_rows(bp,&mut f,ui.ctx(),&mut rows);
+                        rows
+                    };
+                    let route=in_game::select_recording_hotkey_route(bp,&f,ui.ctx(),&rows);
+                    let pass = SettingsRowPass {area,rows_top:layout.rows_top,x:layout.content_x,width:layout.content_w,
+                        header_scrolls:false,reduced_motion:true,steam_skin:true,steam_launcher:true,
+                        launcher_page_scale:Some(s),reference:None,gap_style:None,gap_group:None,gap2:false,gap2_system:false,
+                        gap7_screen:false,gap8_downloads:false,download_unit:None,gap1b_cards:false,gap19_security:false,
+                        controller_inventory:false,visible_controller_cards:0,gap18_inventory:false,gap18_advanced:false,
+                        security_grouped:false,security_more_open:false,security_more_id:Id::new("m29zm-test-security"),
+                        skin_overlay:false,dir:None};
+                    let body=dropdowns::W21BodyInput {native:true,active:focused&&route.is_none(),
+                        scrolling:false,direction:None,clip:area.intersect(ui.clip_rect()),
+                        reveal:std::cell::Cell::new(None)};
+                    let rendered=pass.render(bp,ui,&mut f,std::mem::take(&mut rows),&body);
+                    bp.settings.root_rendered=true;
+                    bp.settings.root_row_ids=rendered.rendered_rows.iter().map(|(id,_,_)|*id).collect();
+                    let picked=rendered.picked.is_some();
+                    result=(rendered.rendered_rows,route,picked);
+                    // Actual action, only through the visible body gate.
+                    SettingsPageLayout::dispatch_row_action(rendered.picked,rendered.picked_step,bp,&mut f,ui.ctx().clone());
+                    assert!(f.actions.is_empty());
+                    let rail=nav_id(bp.settings.section);
+                    bp.focus.end(&[rail],rail);
+                    assert!(menu_chords::draft(ui.ctx()).is_none());
+                });
+                crate::test_textures::finish_frame(&ctx,&mut out);
+                result
+            };
+            let (source,_,_)=frame(&mut bp,&mut app,false,true,vec![]);
+            assert!(source.iter().any(|(id,_,_)|*id==opener));
+            if factor==1.0 {
+                assert!(frame(&mut bp,&mut app,true,true,vec![]).2);
+            } else {
+                let (_,top,bottom)=source.iter().copied().find(|(id,_,_)|*id==opener).unwrap();
+                let at=pos2(layout.content_x+layout.content_w-48.0*s,layout.rows_top+(top+bottom)/2.0);
+                let button=|pressed|egui::Event::PointerButton{pos:at,button:egui::PointerButton::Primary,
+                    pressed,modifiers:Default::default()};
+                frame(&mut bp,&mut app,false,true,vec![egui::Event::PointerMoved(at),button(true)]);
+                assert!(frame(&mut bp,&mut app,false,true,vec![button(false)]).2);
+            }
+            assert_eq!(bp.settings.section,OVERLAY);
+            let (target,route,picked)=frame(&mut bp,&mut app,true,true,vec![]);
+            assert_eq!(route,Some((manual,true)));
+            assert!(!picked);
+            assert!(target.iter().any(|(id,_,_)|*id==manual) && target.iter().any(|(id,_,_)|*id==recent));
+            assert_eq!(bp.focus.current,Some(manual));
+            assert!(consume_active_settings_back(&mut bp));
+            assert!(consume_active_settings_back(&mut bp)); // duplicate edge before paint
+            assert_eq!(frame(&mut bp,&mut app,true,true,vec![]).1,Some((opener,false)));
+            assert_eq!(bp.settings.section,GAME_RECORDING);
+            assert_eq!(bp.focus.current,Some(opener));
+            assert_eq!(app.prefs.menu_chord_view(crate::app::ScreenshotUiScope::current(&app.state)), saved);
+
+            // A fresh visible source edge, then account generation change and focus loss.
+            frame(&mut bp,&mut app,false,true,vec![]);
+            frame(&mut bp,&mut app,true,true,vec![]);
+            assert_eq!(bp.settings.section,OVERLAY);
+            app.state.launch_epoch+=1;
+            assert_eq!(frame(&mut bp,&mut app,true,false,vec![]).1,None);
+            assert!(bp.settings.recording_hotkey_route.is_none());
+            assert_eq!(frame(&mut bp,&mut app,false,true,vec![]).1,None);
+            assert!(menu_chords::draft(&ctx).is_none());
+        }
+        println!("{DONE}");
     }
 }
 
