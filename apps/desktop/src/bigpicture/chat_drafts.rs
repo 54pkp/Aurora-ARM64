@@ -428,10 +428,12 @@ pub(super) fn fence_composer_input(
         keyboard_open: target.is_some() && bp.chat_keys,
         keyboard_epoch: bp.osk.chat_keyboard_epoch(),
     };
-    if bp.drafts.observe_composer_input(ctx, scope)
-        && target.is_some_and(|target| super::typing_target_id(bp, &super::Page::Chat(target))
-            == Some(egui::Id::unique(("bp-osk-chat", target))))
-    {
+    let chat_editor = target.map_or_else(
+        || bp.page().chat_target().is_some(),
+        |target| super::typing_target_id(bp, &super::Page::Chat(target))
+            == Some(egui::Id::unique(("bp-osk-chat", target))),
+    );
+    if bp.drafts.observe_composer_input(ctx, scope) && chat_editor {
         // Clear the uncommitted Pinyin word, not the committed draft, mark, or
         // selection. The edit frame cannot be reinterpreted by overlay caps.
         bp.osk.retire_for_physical_text();
@@ -954,11 +956,19 @@ impl Drafts {
         self.wake = Some(ctx.clone());
         let confirm_held = ctx.input(|i| i.pointer.any_down()
             || i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space));
-        self.observe_reader_frame(
+        let frame = ctx.cumulative_frame_nr();
+        let changed = self.observe_reader_frame(
             ReaderView { target, owner: self.owner, login, epoch: state.launch_epoch, visit, online },
-            ctx.cumulative_frame_nr(),
+            frame,
             confirm_held,
-        )
+        );
+        // Settle a released reader/overlay fence promptly so Pinyin candidate
+        // admission does not stall on idle/reduced-motion frames until another
+        // input event arrives. Never spin while a physical confirm key is held.
+        if !confirm_held && !self.reader_wait_for_neutral && self.retired_reader_frame == Some(frame) {
+            ctx.request_repaint();
+        }
+        changed
     }
 
     fn observe_reader_frame(&mut self, view: ReaderView, frame: u64, confirm_held: bool) -> bool {
@@ -1405,6 +1415,7 @@ impl Drafts {
     // Record only the committed edit. The concrete release/Enter that chose
     // a token must go neutral before the restored composer can confirm Send.
     pub(super) fn finish_emoticon_pick(&mut self, target: ChatTarget, visit: u64, caret: usize) {
+        self.quick_undo = None;
         self.remember_caret(target, caret);
         let _ = self.take_overlay_opener(target, visit, ChatOverlay::Emoticons);
         self.retire_chat_handoff();
@@ -3750,5 +3761,91 @@ mod quick_chat_regressions {
         assert!(!quick_neutral_after(&mut armed, 12, false));
         assert!(!quick_neutral_after(&mut armed, 12, true));
         assert!(quick_neutral_after(&mut armed, 13, true));
+    }
+
+    #[test]
+    fn m28e_pinyin_chat_switch_and_signout_isolate_drafts_and_settle_candidate_reachability() {
+        use super::super::{BigPicture, Page};
+        let friend = ChatTarget::Friend(2);
+        let group = ChatTarget::Group(3, 4);
+        let mut state = client::State::default();
+        state.steam_id = 1;
+        state.launch_epoch = 9;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.friends.insert(2, model::Relationship::Friend);
+        state.chat_groups.insert(3, model::ChatGroup {
+            id: 3, rooms: vec![model::ChatRoomChannel { id: 4, ..Default::default() }],
+            ..Default::default()
+        });
+        for (origin, other) in [(friend, group), (group, friend)] {
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.drafts.bind(1);
+            bp.open(Page::Chat(origin), 1.0);
+            bp.chat_for = Some(origin);
+            bp.chat_follow = false;
+            bp.drafts.select(Some(origin));
+            bp.drafts.text = "合成草稿".into();
+            bp.osk.sync_target(egui::Id::unique(("bp-osk-chat", origin)), &bp.drafts.text);
+            bp.osk.configure_launcher_pinyin(true, false, true);
+            bp.chat_keys = true;
+            let ctx = egui::Context::default();
+            // Frame 0: establish reader and start Pinyin preedit on origin.
+            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                fence_composer_input(&mut bp, ui.ctx(), &state, 10, Some(origin));
+                bp.drafts.observe_reader(ui.ctx(), &state, 10, bp.page_focus_epoch, origin, true);
+                bp.drafts.render_connected(origin, true);
+                bp.drafts.system_preedit(true);
+            }).textures_delta.clear();
+            // Frame 1: switch to other chat while composing; late IME commit must not leak.
+            assert!(bp.drafts.try_select(Some(other)));
+            bp.stack.push(Page::Chat(other));
+            bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
+            bp.chat_for = Some(other);
+            bp.chat_keys = false;
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true,
+                events: vec![egui::Event::Ime(egui::ImeEvent::Commit("泄漏".into()))],
+                ..Default::default()
+            }, |ui| {
+                fence_composer_input(&mut bp, ui.ctx(), &state, 10, Some(other));
+                assert!(ui.ctx().input(|i| i.events.is_empty()));
+                bp.drafts.observe_reader(ui.ctx(), &state, 10, bp.page_focus_epoch, other, true);
+                bp.drafts.render_connected(other, true);
+                assert!(bp.drafts.text.is_empty());
+            });
+            out.textures_delta.clear();
+            assert!(
+                out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero()),
+                "neutral boundary frame must request settle repaint"
+            );
+            // Frame 2: settled on other chat -> editor input and candidate bar are reachable.
+            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                fence_composer_input(&mut bp, ui.ctx(), &state, 10, Some(other));
+                bp.drafts.observe_reader(ui.ctx(), &state, 10, bp.page_focus_epoch, other, true);
+                bp.drafts.render_connected(other, true);
+                assert!(bp.drafts.accepts_editor_input_for(&state, other));
+                assert!(!bp.drafts.has(other));
+            }).textures_delta.clear();
+            // Return to origin: original committed draft is intact, reading mode preserved.
+            assert!(bp.drafts.try_select(Some(origin)));
+            bp.stack.pop();
+            bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
+            bp.chat_for = Some(origin);
+            assert_eq!(bp.drafts.text, "合成草稿");
+            assert!(!bp.chat_follow);
+            // Phase loss while on chat page retires OSK preedit even when target filters to None.
+            bp.osk.sync_target(egui::Id::unique(("bp-osk-chat", origin)), &bp.drafts.text);
+            bp.osk.configure_launcher_pinyin(true, false, true);
+            bp.chat_keys = true;
+            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                fence_composer_input(&mut bp, ui.ctx(), &state, 10, Some(origin));
+                state.phase = client::state::Phase::LoggedOut;
+                fence_composer_input(&mut bp, ui.ctx(), &state, 10, Some(origin));
+                state.phase = client::state::Phase::LoggedIn;
+                assert!(!bp.osk.composing());
+            }).textures_delta.clear();
+        }
     }
 }

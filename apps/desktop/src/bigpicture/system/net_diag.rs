@@ -1118,8 +1118,26 @@ pub(super) fn project_ethernet(
                 let claims_default = witness.default4 || witness.default6;
                 let has_default_config = (witness.default4 && witness.ip4.is_some())
                     || (witness.default6 && witness.ip6.is_some());
+                let has_usable_v4 = witness.ip4.is_some() && ipv4_host_rank(&scoped.ipv4).is_some();
+                let has_usable_v6 = witness.ip6.is_some()
+                    && scoped.ipv6.is_some_and(|(ip, bits)| bits <= 128 && ipv6_scope_rank(ip).is_some());
+                let single_family_no_internet = match (&witness.ip4, &witness.ip6) {
+                    (Some(_), None) => has_usable_v4
+                        && witness.connectivity[0] == 1
+                        && !witness.default6
+                        && matches!(witness.connectivity[1], 0 | 1),
+                    (None, Some(_)) => has_usable_v6
+                        && witness.connectivity[1] == 1
+                        && !witness.default4
+                        && matches!(witness.connectivity[0], 0 | 1),
+                    _ => false,
+                };
                 routes.push((scoped, claims_default, has_default_config));
-                if witness.connectivity == [1, 1] { NoInternet } else { Connected }
+                if witness.connectivity == [1, 1] || single_family_no_internet {
+                    NoInternet
+                } else {
+                    Connected
+                }
             }
             (40..=99, true, _) => Connecting,
             _ => Unknown,
@@ -1431,6 +1449,58 @@ mod w49_ethernet_projection_tests {
         let result = project_ethernet(two_ports, vec![witness(true, [4, 4]), witness(true, [4, 4])]).unwrap();
         assert_eq!(result.status, EthernetStatus::Connected);
         assert!(result.routes.is_none(), "multiple leases must not share addresses or gateways");
+    }
+
+    #[test]
+    fn w52_m28e_ethernet_single_family_no_internet_and_incomplete_dhcp() {
+        let sample = ethernet_samples(WIRED).unwrap();
+        // IPv4-only Ethernet with explicit NONE on IPv4 and UNKNOWN on absent IPv6.
+        let mut v4_only = EthernetWitness {
+            carrier: true,
+            ip4: Some("/org/freedesktop/NetworkManager/IP4Config/10".into()),
+            ip6: None,
+            default4: false,
+            default6: false,
+            connectivity: [1, 0],
+        };
+        let res = project_ethernet(sample.clone(), vec![v4_only.clone()]).unwrap();
+        assert_eq!(res.status, EthernetStatus::NoInternet);
+        assert_eq!(res.routes.as_ref().unwrap().ipv4, "192.0.2.10/24");
+        assert!(res.routes.as_ref().unwrap().gateway4.is_empty());
+
+        // Contradictory default or positive connectivity on the absent family stays Connected.
+        for contradiction in [
+            EthernetWitness { default6: true, ..v4_only.clone() },
+            EthernetWitness { connectivity: [1, 4], ..v4_only.clone() },
+            EthernetWitness { ip6: Some("/org/freedesktop/NetworkManager/IP6Config/20".into()), ..v4_only.clone() },
+        ] {
+            assert_eq!(project_ethernet(sample.clone(), vec![contradiction]).unwrap().status, EthernetStatus::Connected);
+        }
+
+        // IPv6-only Ethernet with explicit NONE on IPv6 and UNKNOWN on absent IPv4.
+        let v6_only = EthernetWitness {
+            carrier: true,
+            ip4: None,
+            ip6: Some("/org/freedesktop/NetworkManager/IP6Config/20".into()),
+            default4: false,
+            default6: false,
+            connectivity: [0, 1],
+        };
+        let res = project_ethernet(sample.clone(), vec![v6_only]).unwrap();
+        assert_eq!(res.status, EthernetStatus::NoInternet);
+        assert!(res.routes.as_ref().unwrap().ipv4.is_empty());
+        assert_eq!(res.routes.as_ref().unwrap().ipv6.unwrap().0.to_string(), "2001:db8::2");
+
+        // Incomplete DHCP (link-local IPv4 only, no gateway) with IPv4 NONE -> NoInternet.
+        let link_local = WIRED.replace("192.0.2.10/24", "169.254.10.2/16");
+        let ll_sample = ethernet_samples(&link_local).unwrap();
+        assert_eq!(project_ethernet(ll_sample, vec![v4_only.clone()]).unwrap().status, EthernetStatus::NoInternet);
+
+        // Incomplete DHCP with no usable IPv4 address yet and [1, 0] does not claim NoInternet.
+        let no_ip4 = WIRED.replace("IP4.ADDRESS[1]:192.0.2.10/24\n", "");
+        let no_ip4_sample = ethernet_samples(&no_ip4).unwrap();
+        v4_only.connectivity = [1, 0];
+        assert_eq!(project_ethernet(no_ip4_sample, vec![v4_only]).unwrap().status, EthernetStatus::Connected);
     }
 }
 

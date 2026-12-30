@@ -22,6 +22,7 @@ struct View{
     focused_child:Option<AppId>,
     suspended_child:Option<AppId>,
     drawn_frame:Option<u64>,
+    editor_closed_frame:Option<u64>,
     editor:Option<Editor>,
 }
 struct Editor{
@@ -29,6 +30,7 @@ struct Editor{
     painted:u64,
     draft:String,
     keyboard:osk::OskState,
+    keyboard_shown:Option<PropertiesInputShown>,
 }
 
 fn handle(ctx:&egui::Context)->Handle{
@@ -51,10 +53,12 @@ fn publish(ctx:&egui::Context,h:&Handle,scope:Binding,ed:&Editor){
             v.scope==Some(scope)&&v.editor.as_ref().is_some_and(|e|e.opened==opened
                 && (e.painted..=e.painted.saturating_add(1)).contains(&frame))
         })),
-        close:Arc::new(move|_|weak.upgrade().is_some_and(|h|{
+        close:Arc::new(move|close_frame|weak.upgrade().is_some_and(|h|{
             let mut v=h.lock().unwrap_or_else(|e|e.into_inner());
             if v.scope==Some(scope)&&v.editor.as_ref().is_some_and(|e|e.opened==opened){
-                v.editor=None;true
+                v.editor=None;
+                v.editor_closed_frame=Some(close_frame);
+                true
             }else{false}
         })),
     });
@@ -138,44 +142,70 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
         v.suspended_child = None;
     }
     v.drawn_frame = Some(frame);
-    // The previous genuine focus is also evidence when the catalog has just
-    // removed that child. Never decode another app/row or use a list index.
-    let focused = rows.iter().map(|row| row.0).chain(v.focused_child)
-        .find(|&child| bp.focus.current == Some(dlc_payload_row_id(app, child)));
-    v.focused_child = focused;
-    if focused.is_some() { v.anchor = focused; }
     let mut blocked=private_beta_input_fenced(&ctx);
     let mut changed=false;
     let l=controls(left,*y,width,s);
-    let ready=loaded&&!rows.is_empty()&&!review&&clear;
+    let controls_visible=loaded&&!rows.is_empty()&&!review;
+    let interactive=controls_visible&&clear;
     let visible=complete_row_clip(l.field,clip.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect()));
     let stable=ctx.current_pass_index()==0&&!ctx.will_discard();
     let field=field_id(scope);
-    if v.editor.is_some()&&(!ready||!visible){
-        v.editor=None;finish_private_beta_editor_back(bp,&ctx,field);blocked=true;
+    let fallback=if controls_visible{field}else{GamePropertiesTab::Dlc.id()};
+    if v.editor_closed_frame.take().is_some_and(|closed|closed==frame){
+        let _=take_enter(&ctx);
+        restore_focus(bp,&ctx,fallback);
+        blocked=true;
+    }
+    if v.editor.is_some()&&(!interactive||!visible){
+        v.editor=None;
+        let _=take_enter(&ctx);
+        finish_private_beta_editor_back(bp,&ctx,fallback);blocked=true;
         bp.focus.retire_drawer_pointer_for_repaint();
     }
+    // The previous genuine focus is also evidence when the catalog has just
+    // removed that child. Never decode another app/row or use a list index,
+    // and never let an open OSK or unfocused cover overwrite the anchor.
+    let focused=if v.editor.is_none()&&interactive&&stable&&!blocked{
+        let hit=rows.iter().map(|row|row.0).chain(v.focused_child)
+            .find(|&child|bp.focus.current==Some(dlc_payload_row_id(app,child)));
+        v.focused_child=hit;
+        if hit.is_some(){v.anchor=hit;}
+        hit
+    }else{
+        None
+    };
     // In the review, controls are not another editable surface. Keep the
     // current projection without touching any full-corpus choices.
-    if ready {
+    if controls_visible {
+        if !interactive { blocked=true; }
         let opened_now;
         if v.editor.is_none(){
             let sig=Id::new((scope,&v.query,v.sort,rows,s.to_bits(),ctx.pixels_per_point().to_bits()));
-            opened_now=guarded_complete_property_row(ui,&mut bp.focus,field,l.field,clip,
-                (stable&&!blocked).then_some(sig),|ui,focus|{
-                    let hit=focus.item(ui,field,l.field,clip,Place::Page);
+            let field_clip=if interactive{clip}else{Rect::NOTHING};
+            opened_now=guarded_complete_property_row(ui,&mut bp.focus,field,l.field,field_clip,
+                (interactive&&stable&&!blocked).then_some(sig),|ui,focus|{
+                    let hit=focus.item(ui,field,l.field,field_clip,Place::Page);
                     if hit.focused{focus.hide_ring();}
-                    if let Some(r)=hit.response{r.on_hover_cursor(egui::CursorIcon::Text);}
-                    hit.activated
+                    if interactive {
+                        if let Some(r)=hit.response{r.on_hover_cursor(egui::CursorIcon::Text);}
+                    }
+                    interactive&&hit.activated
                 });
             if opened_now{
                 let mut keyboard=osk::OskState::local_draft();
                 keyboard.sync_target(field,&v.query);keyboard.reset_focus();
-                v.editor=Some(Editor{opened:frame,painted:frame,draft:v.query.clone(),keyboard});
+                v.editor=Some(Editor{opened:frame,painted:frame,draft:v.query.clone(),keyboard,keyboard_shown:None});
                 fence_private_beta_input(&ctx);discard_private_beta_events(&ctx);bp.focus.take_press();
                 blocked=true;ctx.request_repaint();
             }
-        }else{opened_now=false;bp.focus.current=Some(field);bp.focus.take_press();blocked=true;}
+        }else{
+            opened_now=false;
+            // Keep the opener registered (without a pointer hit target) so
+            // Focus::end never falls back to a DLC row and clobbers the anchor.
+            let _=bp.focus.item(ui,field,l.field,Rect::NOTHING,Place::Page);
+            bp.focus.hide_ring();
+            bp.focus.current=Some(field);bp.preferred=Some(field);bp.focus.take_press();blocked=true;
+        }
         let p=ui.painter().with_clip_rect(clip.intersect(l.field));
         let editing=v.editor.is_some();let focused=bp.focus.current==Some(field);
         let fill=if focused||editing{SpPalette::FOCUS_BG}else{SpPalette::GREYNEUTRAL_6};
@@ -190,7 +220,7 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
         let clear_id=field.with("clear");let sort_id=field.with("sort");
         let sort_label=match v.sort{Sort::NameAsc=>format!("{} \u{2191}",t!("Name")),
             Sort::NameDesc=>format!("{} \u{2193}",t!("Name")),Sort::DiskDesc=>format!("{} \u{2193}",t!("Size on disk"))};
-        if !editing {
+        if !editing && interactive {
             let sig=Id::new((scope,&v.query,v.sort,rows,s.to_bits(),ctx.pixels_per_point().to_bits()));
             let clear_hit=guarded_complete_property_row(ui,&mut bp.focus,clear_id,l.clear,clip,
                 (stable&&!blocked).then_some(sig.with("clear")),|ui,focus|primitives::sp_button(
@@ -201,7 +231,7 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
             if clear_hit {v.query.clear();changed=true;}
             else if sort_hit {v.sort=v.sort.next();changed=true;}
         }else{
-            // No underlying control is registered as clickable under the keyboard.
+            // No underlying control is registered as clickable under the keyboard or unfocused cover.
             for (rect,label) in [(l.clear,t!("Clear")),(l.sort,sort_label.as_str())]{
                 let p=ui.painter().with_clip_rect(rect.intersect(clip));
                 p.rect_filled(rect,primitives::corner_radius(2.0*s),SpPalette::GREYNEUTRAL_6);
@@ -212,15 +242,27 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
         let mut cancel=false;
         if let Some(ed)=v.editor.as_mut(){
             ed.painted=frame;ed.keyboard.field_rect=Some(l.field);
-            let armed=stable&&!opened_now&&frame>ed.opened;
+            let bounds=ctx.content_rect();
+            let geometry=Id::new((
+                s.to_bits(),
+                ctx.pixels_per_point().to_bits(),
+                [bounds.min,bounds.max,l.field.min,l.field.max].map(|p|(p.x.to_bits(),p.y.to_bits())),
+            ));
+            let touching=ctx.input(|i|i.pointer.any_down()||i.pointer.any_released()
+                ||i.events.iter().any(|e|matches!(e,egui::Event::Touch{..})));
+            let shown=PropertiesInputShown::observe(ed.keyboard_shown,geometry,frame,touching);
+            ed.keyboard_shown=Some(shown);
+            if !shown.ready||(shown.wait_pointer_up&&!touching){ctx.request_repaint();}
+            let armed=stable&&!opened_now&&frame>ed.opened&&bounds.is_positive()&&shown.ready&&!shown.wait_pointer_up;
             let before=ed.draft.clone();
+            let was_composing=ed.keyboard.composing();
+            let had_popup=ed.keyboard.has_extended_popup();
             let (dir,confirm)=take_private_beta_edges(&ctx,Some(scope));
             let enter=take_enter(&ctx);
             if armed{osk::edit_alias_physical(&mut ed.keyboard,&mut ed.draft,&ctx,96);}
             else{discard_private_beta_events(&ctx);ed.keyboard.discard_presses();}
             let editing=before!=ed.draft;
             let composing=ed.keyboard.composing();
-            let bounds=ctx.content_rect();
             let mut overlay=ui.new_child(egui::UiBuilder::new().id_salt(field.with("osk")).max_rect(bounds));
             overlay.set_clip_rect(bounds);
             let actions=osk::draw_overlay(&mut ed.keyboard,&overlay,&f.t,s,bounds,f.now,t!("Search"),
@@ -228,7 +270,7 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
                     rt:enter&&composing,..Default::default()}}else{Default::default()});
             if !armed{ed.keyboard.discard_presses();}
             if armed{
-                if enter&&!composing&&!editing&&dir.is_none()&&!confirm{submit=Some(ed.draft.clone());}
+                if enter&&!was_composing&&!composing&&!had_popup&&!editing&&dir.is_none()&&!confirm{submit=Some(ed.draft.clone());}
                 for op in actions{
                     let out=osk::apply_overlay_action(&mut ed.keyboard,&mut ed.draft,op,Some(96),false);
                     if out.hide{cancel=true;break;}
@@ -238,7 +280,8 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
         }
         if cancel||submit.is_some(){
             if !cancel{if let Some(text)=submit{v.query=text;changed=true;}}
-            v.editor=None;finish_private_beta_editor_back(bp,&ctx,field);blocked=true;
+            v.editor=None;finish_private_beta_editor_back(bp,&ctx,field);
+            bp.focus.retire_drawer_pointer_for_repaint();blocked=true;
         }else if let Some(ed)=v.editor.as_ref(){publish(&ctx,&h,scope,ed);blocked=true;}
         *y=l.bottom;
     }
@@ -248,13 +291,21 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
     if changed {
         // A deliberate filter/sort command owns this transition over any
         // suspended selection. Display-only changes never edit the draft.
-        v.suspended_child = None;
-        next_focus = Some(rows_actionable.then(|| dlc_filter::restore_anchor(v.anchor, rows, &indices))
-            .flatten().map(|child| dlc_payload_row_id(app, child)).unwrap_or(field));
+        let anchor_target = dlc_filter::restore_anchor(v.anchor, rows, &indices);
+        if rows_actionable {
+            v.suspended_child = None;
+            next_focus = Some(anchor_target.map(|child| dlc_payload_row_id(app, child)).unwrap_or(field));
+        } else {
+            v.suspended_child = transient_lock.then_some(anchor_target).flatten();
+            next_focus = Some(field);
+        }
     } else if !stable {
         // Discarded/repeated layout passes cannot acquire a restoration.
-    } else if !clear || review || v.editor.is_some() {
+    } else if review || v.editor.is_some() {
         v.suspended_child = None;
+    } else if !clear {
+        // Focus loss or a temporary cover pauses restoration without dropping
+        // a suspended selection waiting on a transient download lock.
     } else if let Some(child) = focused {
         let visible_child = dlc_filter::restore_anchor(Some(child), rows, &indices);
         if !rows_actionable || visible_child.is_none() {
@@ -262,14 +313,14 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
             // can be restored. Removal, an unverified copy, and complete loss
             // of the catalog go to a real control or the tab.
             v.suspended_child = transient_lock.then_some(visible_child).flatten();
-            next_focus = Some(if ready { field } else { GamePropertiesTab::Dlc.id() });
+            next_focus = Some(if controls_visible { field } else { GamePropertiesTab::Dlc.id() });
         }
     } else if let Some(child) = v.suspended_child {
         let (new_pointer, contact) = ui.input(|i| (
             i.pointer.primary_pressed() || i.smooth_scroll_delta != Vec2::ZERO,
             i.pointer.primary_down() || i.pointer.primary_released(),
         ));
-        let keep = ready && (transient_lock || rows_actionable)
+        let keep = interactive && (transient_lock || rows_actionable)
             && bp.focus.current == Some(field) && !bp.focus.moved
             && bp.focus.last_dir.is_none() && !new_pointer
             && dlc_filter::restore_anchor(Some(child), rows, &indices).is_some();
@@ -298,7 +349,11 @@ pub(super) fn remember_painted_child(ctx:&egui::Context,bp:&BigPicture,app:AppId
     let Some(scope) = binding(bp,owner,epoch) else { return; };
     let h = handle(ctx);
     let mut v = h.lock().unwrap_or_else(|e| e.into_inner());
-    if v.scope != Some(scope) { return; }
+    if v.scope != Some(scope) || v.editor.is_some()
+        || private_beta_input_fenced(ctx) || !crate::bigpicture::handoff::focused(ctx)
+    {
+        return;
+    }
     v.focused_child = indices.iter().filter_map(|&i| rows.get(i)).map(|row| row.0)
         .find(|&child| bp.focus.current == Some(dlc_payload_row_id(app,child)));
     if v.focused_child.is_some() { v.anchor = v.focused_child; }
@@ -307,8 +362,12 @@ pub(super) fn remember_painted_child(ctx:&egui::Context,bp:&BigPicture,app:AppId
 #[cfg(test)]
 pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:AppId,sibling:AppId){
     use crate::bigpicture::steam_skin_switch::ActiveSkin;
+    use model::DownloadPhase;
     let owner=app.state.steam_id;
-    for scale in [1.0,1.5]{
+    let deep=catalog(&app.state,parent).and_then(|rows|rows.last().map(|r|r.0))
+        .filter(|&id|id!=child).unwrap_or(sibling);
+    let enter_event=||egui::Event::Key{key:egui::Key::Enter,physical_key:None,pressed:true,repeat:false,modifiers:egui::Modifiers::NONE};
+    for base_scale in [1.0,1.5]{
         let ctx=egui::Context::default();
         ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,900.0));
@@ -319,9 +378,9 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
         bp.skin.set_skin(ActiveSkin::SteamGameMode);
         bp.sync_skin_with_ctx(&ctx);
         bp.open(Page::GameManage(parent),0.0);
-        let tick=|app:&mut crate::app::SteamApp,bp:&mut BigPicture,accept:bool,back:bool,events:Vec<egui::Event>|{
+        let tick_full=|app:&mut crate::app::SteamApp,bp:&mut BigPicture,scale:f32,focused:bool,accept:bool,back:bool,events:Vec<egui::Event>|{
             let now=1.0+ctx.cumulative_frame_nr() as f64/60.0;
-            ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),focused:true,events,..Default::default()},|ui|{
+            ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),focused,events,..Default::default()},|ui|{
                 let editing=prepare_private_beta_input(bp,ui.ctx(),Some(owner),app.state.launch_epoch,true);
                 if back{
                     assert!(consume_private_beta_editor_back(bp,ui.ctx(),Some(owner),app.state.launch_epoch));
@@ -335,6 +394,9 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
                 bp.focus.end(&[preferred],preferred);
                 assert!(actions.is_empty());
             }).textures_delta.clear();
+        };
+        let tick=|app:&mut crate::app::SteamApp,bp:&mut BigPicture,accept:bool,back:bool,events:Vec<egui::Event>|{
+            tick_full(app,bp,base_scale,true,accept,back,events);
         };
         tick(app,&mut bp,false,false,vec![]);
         bp.manage.property_tab=GamePropertiesTab::Dlc;
@@ -350,8 +412,7 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
         assert!(handle(&ctx).lock().unwrap().editor.is_some());
         tick(app,&mut bp,false,false,vec![egui::Event::Text(child.to_string())]);
         assert_eq!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().draft,child.to_string());
-        let enter=egui::Event::Key{key:egui::Key::Enter,physical_key:None,pressed:true,repeat:false,modifiers:egui::Modifiers::NONE};
-        tick(app,&mut bp,false,false,vec![enter]);
+        tick(app,&mut bp,false,false,vec![enter_event()]);
         tick(app,&mut bp,false,false,vec![]);
         assert_eq!(handle(&ctx).lock().unwrap().query,child.to_string());
         assert!(bp.focus.exists(dlc_payload_row_id(parent,child)));
@@ -385,6 +446,111 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
         assert_eq!(handle(&ctx).lock().unwrap().sort,Sort::NameDesc);
         assert_eq!(bp.manage.dlc_draft.as_ref().map(|d|(d.enabled.clone(),d.disabled.clone())),before);
         assert!(bp.manage.dlc_plan.is_none());
+
+        // Select a non-first item deep in the long list. Opening OSK and losing
+        // window focus must cancel unpublished text without clobbering the opener,
+        // losing the anchored row, or toggling any DLC checkbox.
+        let deep_row=dlc_payload_row_id(parent,deep);
+        bp.focus.current=Some(deep_row);
+        tick(app,&mut bp,false,false,vec![]);
+        assert_eq!(handle(&ctx).lock().unwrap().anchor,Some(deep));
+        bp.focus.current=Some(field);
+        tick(app,&mut bp,false,false,vec![]);tick(app,&mut bp,true,false,vec![]);
+        assert!(handle(&ctx).lock().unwrap().editor.is_some());
+        tick(app,&mut bp,false,false,vec![egui::Event::Text("draft".into())]);
+        tick(app,&mut bp,false,false,vec![]);
+        assert_eq!(bp.focus.current,Some(field));
+        assert_eq!(handle(&ctx).lock().unwrap().anchor,Some(deep),"OSK frames must not overwrite anchor with first row");
+        tick_full(app,&mut bp,base_scale,false,true,false,vec![egui::Event::Text("!".into()),enter_event()]);
+        assert!(handle(&ctx).lock().unwrap().editor.is_none(),"focus loss cancels OSK");
+        assert!(handle(&ctx).lock().unwrap().query.is_empty(),"focus loss discards unpublished draft");
+        assert_eq!(bp.focus.current,Some(field),"focus loss keeps Search opener");
+        assert_eq!(handle(&ctx).lock().unwrap().anchor,Some(deep),"focus loss preserves anchored row");
+        assert_eq!(bp.manage.dlc_draft.as_ref().map(|d|(d.enabled.clone(),d.disabled.clone())),before);
+        tick(app,&mut bp,false,false,vec![]);
+        assert_eq!(bp.focus.current,Some(field));
+        assert_eq!(handle(&ctx).lock().unwrap().anchor,Some(deep));
+
+        // No-match query -> B-cancel inside OSK -> Clear returns to the long list
+        // at the exact previously anchored row with zero checkbox mutations.
+        tick(app,&mut bp,true,false,vec![]);
+        tick(app,&mut bp,false,false,vec![egui::Event::Text("no-such-dlc-xyz".into())]);
+        tick(app,&mut bp,false,false,vec![enter_event()]);
+        tick(app,&mut bp,false,false,vec![]);
+        assert_eq!(handle(&ctx).lock().unwrap().query,"no-such-dlc-xyz");
+        assert!(!bp.focus.exists(deep_row));
+        assert_eq!(bp.focus.current,Some(field));
+        assert_eq!(handle(&ctx).lock().unwrap().anchor,Some(deep));
+        tick(app,&mut bp,true,false,vec![]);
+        tick(app,&mut bp,false,false,vec![egui::Event::Text("2".into())]);
+        tick(app,&mut bp,false,true,vec![]);
+        assert_eq!(bp.page(),Page::GameManage(parent));
+        assert_eq!(bp.focus.current,Some(field));
+        assert_eq!(handle(&ctx).lock().unwrap().query,"no-such-dlc-xyz");
+        bp.focus.current=Some(clear);
+        tick(app,&mut bp,false,false,vec![]);tick(app,&mut bp,false,false,vec![]);
+        tick(app,&mut bp,true,false,vec![]);
+        tick(app,&mut bp,false,false,vec![]);
+        assert!(handle(&ctx).lock().unwrap().query.is_empty());
+        assert!(bp.focus.exists(deep_row)&&bp.focus.exists(dlc_payload_row_id(parent,child)));
+        assert_eq!(bp.focus.current,Some(deep_row),"Clear restores anchored row in long list");
+        assert_eq!(bp.manage.dlc_draft.as_ref().map(|d|(d.enabled.clone(),d.disabled.clone())),before);
+        assert!(bp.manage.dlc_plan.is_none());
+
+        // Screen scale change mid-OSK disarms the reflow frame so stray text/Enter
+        // cannot corrupt or prematurely submit the draft; the next settled frame accepts input.
+        let other_scale=if base_scale>1.25{1.0}else{1.5};
+        bp.focus.current=Some(field);
+        tick(app,&mut bp,false,false,vec![]);tick(app,&mut bp,true,false,vec![]);
+        tick(app,&mut bp,false,false,vec![egui::Event::Text(deep.to_string())]);
+        assert_eq!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().draft,deep.to_string());
+        ctx.set_pixels_per_point(other_scale);
+        tick_full(app,&mut bp,other_scale,true,false,false,vec![egui::Event::Text("9".into()),enter_event()]);
+        assert!(handle(&ctx).lock().unwrap().editor.is_some(),"scale change keeps OSK open while disarming reflow frame");
+        assert_eq!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().draft,deep.to_string());
+        assert!(handle(&ctx).lock().unwrap().query.is_empty());
+        assert_eq!(handle(&ctx).lock().unwrap().anchor,Some(deep));
+        tick_full(app,&mut bp,other_scale,true,false,false,vec![enter_event()]);
+        tick_full(app,&mut bp,other_scale,true,false,false,vec![]);
+        assert_eq!(handle(&ctx).lock().unwrap().query,deep.to_string());
+        assert_eq!(bp.focus.current,Some(deep_row));
+        assert_eq!(bp.manage.dlc_draft.as_ref().map(|d|(d.enabled.clone(),d.disabled.clone())),before);
+        ctx.set_pixels_per_point(base_scale);
+        bp.focus.current=Some(clear);
+        tick(app,&mut bp,false,false,vec![]);tick(app,&mut bp,false,false,vec![]);
+        tick(app,&mut bp,true,false,vec![]);
+        tick(app,&mut bp,false,false,vec![]);
+        assert_eq!(bp.focus.current,Some(deep_row));
+
+        // Downloading read-only -> available while filtering/clearing preserves the
+        // anchored row and never toggles a checkbox on the release transition frame.
+        let old_download=app.state.downloads.insert(parent,model::DownloadStatus{
+            app_id:parent,phase:DownloadPhase::Downloading,downloaded:50,download_total:100,
+            disk_done:50,disk_total:100,..Default::default()
+        });
+        tick(app,&mut bp,false,false,vec![]);
+        assert_eq!(bp.focus.current,Some(field));
+        assert!(!bp.focus.exists(deep_row));
+        tick(app,&mut bp,false,false,vec![]);tick(app,&mut bp,true,false,vec![]);
+        tick(app,&mut bp,false,false,vec![egui::Event::Text(deep.to_string())]);
+        tick(app,&mut bp,false,false,vec![enter_event()]);
+        tick(app,&mut bp,false,false,vec![]);
+        assert_eq!(handle(&ctx).lock().unwrap().query,deep.to_string());
+        assert_eq!(bp.focus.current,Some(field));
+        app.state.downloads.get_mut(&parent).unwrap().phase=DownloadPhase::Done;
+        tick(app,&mut bp,false,false,vec![touch(egui::TouchPhase::End),pointer(false)]);
+        assert_eq!(bp.focus.current,Some(field),"pointer release on download-done transition must not refocus or toggle");
+        assert_eq!(bp.manage.dlc_draft.as_ref().map(|d|(d.enabled.clone(),d.disabled.clone())),before);
+        tick(app,&mut bp,false,false,vec![]);
+        assert_eq!(bp.focus.current,Some(deep_row),"neutral frame after download restores anchored DLC row");
+        assert_eq!(bp.manage.dlc_draft.as_ref().map(|d|(d.enabled.clone(),d.disabled.clone())),before);
+        assert!(bp.manage.dlc_plan.is_none());
+        app.state.downloads.remove(&parent);
+        if let Some(prev)=old_download{app.state.downloads.insert(parent,prev);}
+        bp.focus.current=Some(clear);
+        tick(app,&mut bp,false,false,vec![]);tick(app,&mut bp,false,false,vec![]);
+        tick(app,&mut bp,true,false,vec![]);
+        tick(app,&mut bp,false,false,vec![]);
 
         // A real owned-row refresh can remove the focused child. Current
         // corpus membership alone cannot identify the previous focus.

@@ -386,6 +386,21 @@ fn active_language_phase(
     })
 }
 
+fn active_phase_hold(phase: ContentPhase) -> Option<LanguageHold> {
+    match phase {
+        ContentPhase::Submitted => Some(LanguageHold::Downloading),
+        ContentPhase::Accepted => Some(LanguageHold::QueuedOrPaused),
+        _ => None,
+    }
+}
+
+pub(super) fn active_language_hold(
+    f: &Frame<'_>, id: AppId, saved: &str, catalog: Option<&OwnedApp>, copy: Option<&InstalledGame>,
+) -> Option<LanguageHold> {
+    let scope = preference_scope(f, id)?;
+    active_language_phase(scope, saved, catalog, copy).and_then(active_phase_hold)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LanguageHold {
     Playing,
@@ -539,15 +554,20 @@ pub(super) fn choice_readback(
     }
 }
 
+fn choice_epoch_build(manage: &super::manage::ManageState, id: AppId) -> Option<&(u64, String)> {
+    (manage.app_id == Some(id)).then_some(&manage.installed_build)
+}
+
 pub(super) fn choice_epoch(bp: &BigPicture, f: &Frame<'_>, id: AppId) -> Id {
     let copy = bp.installation(f.app, id);
     let catalog = catalog_language_title(&f.app.state, id);
     let receipt = catalog.zip(copy).zip(preference_scope(f, id)).and_then(|((app, game), scope)|
         bp.manage.language_scope(app, game, Some(scope.owner)));
+    let build = choice_epoch_build(&bp.manage, id);
     Id::new((
         preference_scope(f, id), f.app.state.online(), f.app.state.has_current_catalog_license(id),
         copy.map(|g| (g.app_id, &g.library, &g.install_dir)),
-        &bp.manage.installed_build,
+        build,
         receipt.map(|(r, platform)| (&r.mounted, &r.depots, &r.platform, platform)),
     ))
 }
@@ -2175,5 +2195,35 @@ mod tests {
         assert_eq!(count_ring_shapes(true, true), 0);
         assert!(count_ring_shapes(false, true) > 0);
         assert!(count_ring_shapes(true, false) > 0);
+    }
+
+    #[test]
+    fn m28e_active_phase_hold_and_choice_epoch_build_isolate_foreign_app_ids() {
+        use ContentPhase::*;
+        assert_eq!(active_phase_hold(Submitted), Some(LanguageHold::Downloading));
+        assert_eq!(active_phase_hold(Accepted), Some(LanguageHold::QueuedOrPaused));
+        for terminal in [Rejected, Failed, Cancelled, Unverified, Mounted] {
+            assert_eq!(active_phase_hold(terminal), None);
+        }
+
+        let mut manage = ManageState::default();
+        manage.app_id = Some(43);
+        manage.installed_build = (9001, "beta".into());
+        assert_eq!(
+            choice_epoch_build(&manage, 42),
+            None,
+            "a late/cached build from another AppID must not pollute this title's choice_epoch"
+        );
+        assert_eq!(
+            choice_epoch_build(&manage, 43),
+            Some(&(9001, "beta".to_owned()))
+        );
+        manage.app_id = Some(42);
+        manage.installed_build = (1002, "public".into());
+        assert_eq!(
+            choice_epoch_build(&manage, 42),
+            Some(&(1002, "public".to_owned()))
+        );
+        assert_eq!(choice_epoch_build(&manage, 43), None);
     }
 }
