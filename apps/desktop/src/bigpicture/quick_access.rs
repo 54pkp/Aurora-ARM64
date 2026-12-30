@@ -17714,7 +17714,8 @@ fn qam_notice_effect(
         A::MarkAllRead if activity::mark_all_allowed(
             actor == state.steam_id, state.notification_live(), demo,
             state.notifications.as_ref().map_or(0, |inbox| inbox.unread),
-        ) && qam_notification_read_ready(state, None) =>
+        ) && qam_notification_read_ready(state, None)
+            && state.notifications.as_ref().is_some_and(activity::unread_cohort_in_notice_window) =>
         {
             QamNoticeEffect::MarkAll
         }
@@ -17737,7 +17738,12 @@ fn qam_notice_effect(
         }
         A::OpenNotification { id, index } => {
             let inbox = state.notifications.as_ref()?;
-            let notice = activity::matching_notice(actor == state.steam_id, &inbox.items, id, index, |n| n.id)?;
+            let notice = activity::matching_visible_notice(actor == state.steam_id, &inbox.items, id, index)?;
+            // Live raw readback retains ambiguity even where the cache
+            // deduplicated the display rows; do not navigate an ambiguous ID.
+            if state.notification_live() && state.notification_refresh != 0
+                && state.notification_read_status(Some(id)) == client::NotificationReadStatus::Unknown
+            { return None; }
             QamNoticeEffect::OpenRow {
                 id,
                 index,
@@ -17782,7 +17788,17 @@ fn qam_incoming_rows(
     let state = &f.app.state;
     // A service row, if it actually correlates, already links to this card.
     // Remaining local typed records require no fabricated notification/read state.
-    let notices = || state.notifications.iter().flat_map(|n| n.items.iter()).take(notice_limit);
+    use super::steam_ui::qam::activity;
+    let window: Vec<_> = state.notifications.as_ref().map_or_else(Vec::new, |n| {
+        if notice_limit == activity::MAX_NOTIFICATIONS {
+            activity::notice_window_indices(&n.items, notice_limit, |n| n.time)
+                .into_iter().map(|i| &n.items[i]).collect()
+        } else {
+            // Legacy drawer still paints its original bounded source rows.
+            n.items.iter().take(notice_limit).collect()
+        }
+    });
+    let notices = || window.iter().copied();
     let index = QamInviteNoticeIndex::new(state, notices());
     let covered: Vec<_> = notices().filter(|_| state.notification_live())
         .filter_map(|n| match index.resolve(n, &cards) {
@@ -17842,8 +17858,11 @@ fn steam_notification_rows(
     let flags = *shared.lock().unwrap_or_else(|e| e.into_inner());
     let privacy = QamChatPrivacy::current(flags.hide_chat_previews);
     let incoming = chat_invites::qam_incoming(&*f.app, rows.ui.ctx(), bp.in_game());
+    let window = data.map_or_else(Vec::new, |n| activity::notice_window_indices(
+        &n.items, activity::MAX_NOTIFICATIONS, |n| n.time));
+    let visible_slots: std::collections::HashSet<_> = window.iter().copied().collect();
     let invite_index = QamInviteNoticeIndex::new(state,
-        data.into_iter().flat_map(|n| n.items.iter()).take(activity::MAX_NOTIFICATIONS));
+        data.into_iter().flat_map(|n| window.iter().map(move |&i| &n.items[i])));
     let read_scope = QamNotificationReadScope::capture(state);
     let unread = data.map_or(0, |inbox| inbox.unread);
     if *preferences_open {
@@ -17859,15 +17878,25 @@ fn steam_notification_rows(
         refresh: state.notification_refresh,
         unread,
         can_mark_all: activity::mark_all_allowed(read_scope.current(state), state.notification_live(), f.app.demo, unread)
-            && qam_notification_read_ready(state, None),
+            && qam_notification_read_ready(state, None)
+            && data.is_some_and(activity::unread_cohort_in_notice_window),
         do_not_disturb: flags.do_not_disturb,
         toast_messages: flags.toast_messages,
         hide_chat_previews: privacy.hidden(),
         pending_gifts: data.map_or(0, |inbox| inbox.pending_gifts),
         pending_friends: data.map_or(0, |inbox| inbox.pending_friends),
         confirmations: data.map_or(0, |inbox| inbox.confirmations),
-        items: data.into_iter().flat_map(|inbox| &inbox.items).take(activity::MAX_NOTIFICATIONS).enumerate()
+        // Preserve every original slot/ID for duplicate detection and
+        // selection validation, but do not resolve content outside the window.
+        items: data.into_iter().flat_map(|inbox| &inbox.items).enumerate()
             .map(|(index, notice)| {
+                if !visible_slots.contains(&index) {
+                    return NotificationRowItem {
+                        id: notice.id, index, time: notice.time, read: notice.read,
+                        is_chat: notice.kind == 13, invite_identity: None,
+                        preview_text: String::new(), age_label: String::new(),
+                    };
+                }
                 let invite = invite_index.resolve(notice, &incoming);
                 let (_, preview_text) = qam_invite_preview(state, notice, invite, privacy);
                 let age = ui::ago(notice.time);
@@ -17894,8 +17923,8 @@ fn steam_notification_rows(
         rows.ui, rows.focus, rows.clip, rows.span, rows.y, scale, rows.active, rows.place,
         &model, *preferences_open,
         |ui, id, index, rect| {
-            if let Some(notice) = data.and_then(|inbox| activity::matching_notice(
-                actor == state.steam_id, &inbox.items, id, index, |n| n.id,
+            if let Some(notice) = data.and_then(|inbox| activity::matching_visible_notice(
+                actor == state.steam_id, &inbox.items, id, index,
             )).filter(|notice| !privacy.hides_preview(notice.kind)
                 && invite_index.resolve(notice, &incoming) != QamInviteNotice::Uncertain)
             {
@@ -17964,8 +17993,8 @@ fn steam_notification_rows(
         }
         QamNoticeEffect::OpenRow { id, index, mark_one } => {
             let data = f.app.state.notifications.as_ref();
-            let Some(notice) = data.and_then(|inbox| activity::matching_notice(
-                actor == f.app.state.steam_id, &inbox.items, id, index, |n| n.id,
+            let Some(notice) = data.and_then(|inbox| activity::matching_visible_notice(
+                actor == f.app.state.steam_id, &inbox.items, id, index,
             )) else {
                 return false;
             };
@@ -18139,6 +18168,74 @@ fn m4_notifications_host_resolves_current_actor_index_permissions_and_summary() 
     assert_eq!(qam_notice_effect(actor, &state, false, A::MarkAllRead), None);
     assert_eq!(state.notifications.as_ref().unwrap().unread, 1);
     assert!(!state.notifications.as_ref().unwrap().items[1].read, "the fixture never sends or marks anything");
+}
+
+#[cfg(test)]
+#[test]
+fn m27u_notice_host_scope_requires_visible_original_id_and_complete_read_cohort() {
+    use super::steam_ui::qam::activity::{self, ActivityAction as A};
+    let actor = 76561197965010010;
+    let mut state = client::State::default();
+    state.apply(&client::Event::Link(client::Link::Online));
+    state.apply(&client::Event::LoggedIn { steam_id: actor, account: "synthetic".into() });
+    state.apply(&client::Event::LaunchEpoch { owner: actor, epoch: 3 });
+    let ticket = std::sync::Arc::new(());
+    let mut inbox = model::Notifications {
+        unread: 1,
+        items: (0..activity::MAX_NOTIFICATIONS + 3).map(|i| model::Notification {
+            id: i as u64 + 1, time: 2000 - i as u64, read: true, ..Default::default()
+        }).collect(),
+        ..Default::default()
+    };
+    let newest_id = 9_000;
+    let tail = inbox.items.len() - 1;
+    inbox.items[tail] = model::Notification { id: newest_id, time: 3000, ..Default::default() };
+    state.apply(&client::Event::NotificationSnapshot {
+        owner: actor, login_epoch: 3, refresh: 1, ticket: std::sync::Arc::downgrade(&ticket), data: inbox.clone(),
+    });
+    state.apply(&client::Event::NotificationReadCohort {
+        owner: actor, login_epoch: 3, refresh: 1, ticket: std::sync::Arc::downgrade(&ticket), ids: vec![newest_id],
+    });
+    // Deliberately preserve source order in the synthetic host snapshot,
+    // while keeping the genuine raw readback's owner, ID and receipt evidence.
+    state.notifications.as_mut().unwrap().items = inbox.items.clone();
+    let newest = A::OpenNotification { id: newest_id, index: tail };
+    let hidden = A::OpenNotification { id: (tail - 1) as u64 + 1, index: tail - 1 };
+    assert_eq!(qam_notice_effect(actor, &state, false, newest),
+        Some(QamNoticeEffect::OpenRow { id: newest_id, index: tail, mark_one: true }));
+    assert_eq!(qam_notice_effect(actor, &state, false, hidden), None);
+    assert_eq!(qam_notice_effect(actor+1, &state, false, newest), None);
+    assert_eq!(qam_notice_effect(actor, &state, false, A::MarkAllRead), Some(QamNoticeEffect::MarkAll));
+    let old_scope = QamNotificationReadScope::capture(&state);
+    let Some(client::Command::MarkNotificationsRead { read, ids, .. }) = state.notification_read(Some(newest_id))
+        else { panic!("synthetic visible unread should admit its exact ticket"); };
+    assert_eq!(ids, vec![newest_id]);
+    state.apply(&client::Event::NotificationReadPending(read.clone()));
+
+    // Pagination/reorder and an older unread outside the window: the
+    // authenticated all-inbox cohort is valid but this QAM must not consume it.
+    let next_ticket = std::sync::Arc::new(());
+    let hidden_id = inbox.items[tail-1].id;
+    inbox.items[tail-1].read = false;
+    inbox.unread = 2;
+    state.apply(&client::Event::NotificationSnapshot {
+        owner: actor, login_epoch: 3, refresh: 2, ticket: std::sync::Arc::downgrade(&next_ticket), data: inbox,
+    });
+    state.apply(&client::Event::NotificationReadCohort {
+        owner: actor, login_epoch: 3, refresh: 2, ticket: std::sync::Arc::downgrade(&next_ticket), ids: vec![hidden_id, newest_id],
+    });
+    state.apply(&client::Event::NotificationReadReceipt { request: read.clone(), confirmed: false });
+    assert!(!old_scope.current(&state));
+    assert_eq!(qam_notice_effect(actor, &state, false, newest), None);
+    assert_eq!(qam_notice_effect(actor, &state, false, A::MarkAllRead), None);
+    assert!(matches!(state.notification_read_status(None), client::NotificationReadStatus::Unread | client::NotificationReadStatus::Failed));
+    assert_eq!(qam_notice_effect(actor, &state, false, A::OpenNotification { id: hidden_id, index: tail }), None);
+
+    state.apply(&client::Event::LoggedIn { steam_id: actor+1, account: "other-synthetic".into() });
+    state.apply(&client::Event::LaunchEpoch { owner: actor+1, epoch: 4 });
+    state.apply(&client::Event::NotificationReadReceipt { request: read, confirmed: true });
+    assert_eq!(qam_notice_effect(actor, &state, false, newest), None);
+    assert_eq!(qam_notice_effect(actor+1, &state, false, A::MarkAllRead), None);
 }
 
 #[cfg(test)]

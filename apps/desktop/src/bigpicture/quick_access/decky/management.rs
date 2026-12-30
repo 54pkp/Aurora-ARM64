@@ -360,6 +360,17 @@ impl Catalog {
             self.local.apply_order(saved_order);
         }
     }
+
+    fn unique_plugin_name(&self, selected: Selection) -> bool {
+        let Some(name) = (match selected {
+            Selection::Loader(i) => self.entries.get(i).map(|e| e.name.as_str()),
+            Selection::Local(i) => self.local.plugins.get(i).map(|p| p.name.as_str()),
+        }) else {
+            return false;
+        };
+        self.entries.iter().filter(|e| e.name == name).count() <= 1
+            && self.local.plugins.iter().filter(|p| p.name == name).count() <= 1
+    }
 }
 
 pub(super) enum PendingChange {
@@ -1604,11 +1615,14 @@ fn catalog_navigation_rows<'a>(
     filter: &'a controls::SearchTerms,
 ) -> impl Iterator<Item = (Selection, Id)> + 'a {
     // Follow the renderer: Loader rows, then local-only rows. The shared
-    // visibility check excludes ambiguous and filtered rows from navigation.
+    // visibility check excludes ambiguous, duplicate-name, and filtered rows.
     (0..catalog.entries().len()).map(Selection::Loader)
         .chain((0..catalog.local.plugins.len()).map(Selection::Local))
         .filter_map(move |selection| {
-            catalog.visible_plugin_row(selection, filter).map(|id| (selection, id))
+            catalog.unique_plugin_name(selection)
+                .then(|| catalog.visible_plugin_row(selection, filter))
+                .flatten()
+                .map(|id| (selection, id))
         })
 }
 
@@ -2662,9 +2676,15 @@ impl Grants {
 pub(super) fn apply_to_picker(local: &mut Inventory, state: &manage::Snapshot, saved_order: &[String]) {
     let entries = state.plugins();
     local.version = Some(state.loader_version().to_owned());
+    let mut local_counts = std::collections::HashMap::<String, usize>::new();
+    for plugin in &local.plugins {
+        *local_counts.entry(plugin.name.clone()).or_default() += 1;
+    }
     let mut hidden_count = 0usize;
     local.plugins.retain_mut(|plugin| {
-        let entry = entries.iter().find(|p| p.name == plugin.name);
+        let local_unique = local_counts.get(&plugin.name).copied().unwrap_or(0) == 1;
+        let mut matches = entries.iter().filter(|p| p.name == plugin.name);
+        let entry = matches.next().filter(|_| local_unique && matches.next().is_none());
         plugin.loaded_version = entry.and_then(|p| p.version.clone());
         plugin.status = match entry {
             None => Status::Missing,
@@ -2682,9 +2702,13 @@ pub(super) fn apply_to_picker(local: &mut Inventory, state: &manage::Snapshot, s
     if !state.alphabetical() && !saved_order.is_empty() {
         local.apply_order(saved_order);
     } else {
-        local
-            .plugins
-            .sort_by_cached_key(|p| entries.iter().position(|e| e.name == p.name).unwrap_or(usize::MAX));
+        local.plugins.sort_by_cached_key(|p| {
+            (
+                entries.iter().position(|e| e.name == p.name).unwrap_or(usize::MAX),
+                p.name.to_lowercase(),
+                p.name.clone(),
+            )
+        });
     }
 }
 
@@ -3107,7 +3131,11 @@ impl Management {
     fn catalog_return_target(&self, refreshed_row: Option<Id>) -> Id {
         let filter = self.catalog_search.filter();
         self.catalog.as_ref().and_then(|catalog| {
-            refreshed_row.and_then(|row| catalog.visible_row_id(row, &filter))
+            refreshed_row.and_then(|row| {
+                let mut rows = catalog_navigation_rows(catalog, &filter).filter(|(_, id)| *id == row);
+                let (_, first) = rows.next()?;
+                rows.next().is_none().then_some(first)
+            })
                 .or_else(|| self.catalog_opener.as_ref()?.target(catalog, &filter))
         }).unwrap_or_else(|| if self.catalog.is_some() && !filter.is_empty() {
             controls::catalog_search_id()
@@ -3162,6 +3190,21 @@ impl Management {
         Navigation::Back
     }
 
+    fn qam_return_target(current: Option<Id>, default_key: &'static str) -> Id {
+        match current {
+            Some(id)
+                if id == qa_id("decky-manage")
+                    || id == qa_id("decky-store")
+                    || id == qa_id("decky-refresh") =>
+            {
+                id
+            }
+            // Returning from Management/Store to QAM must never land on a tab
+            // rail, close button, or a potentially uninstalled/reordered plugin row.
+            _ => qa_id(default_key),
+        }
+    }
+
     pub(super) fn back(&mut self, section: &mut SectionState) -> bool {
         if !self.is_open() {
             return false;
@@ -3213,16 +3256,8 @@ impl Management {
             self.store.close();
             if std::mem::take(&mut self.store_direct_entry) {
                 *section = self.parent.take().unwrap_or_default();
-                if section
-                    .focus
-                    .current
-                    .is_none_or(|id| super::super::is_qa_tab(id) || id == qa_id("close"))
-                {
-                    section.focus.current = Some(qa_id("decky-store"));
-                }
-                if let Some(target) = section.focus.current {
-                    Self::restore_landing(section, target);
-                }
+                let target = Self::qam_return_target(section.focus.current, "decky-store");
+                Self::restore_landing(section, target);
                 self.leave();
             } else {
                 self.restore_catalog_list(section, qa_id("decky-manage-install-store"));
@@ -3247,16 +3282,8 @@ impl Management {
             self.restore_catalog_list(section, target);
         } else {
             *section = self.parent.take().unwrap_or_default();
-            if section
-                .focus
-                .current
-                .is_none_or(|id| super::super::is_qa_tab(id) || id == qa_id("close"))
-            {
-                section.focus.current = Some(qa_id("decky-manage"));
-            }
-            if let Some(target) = section.focus.current {
-                Self::restore_landing(section, target);
-            }
+            let target = Self::qam_return_target(section.focus.current, "decky-manage");
+            Self::restore_landing(section, target);
             self.leave();
         }
         true
@@ -3619,7 +3646,10 @@ impl Management {
         // An aborted read or a write must not republish old local metadata.
         self.catalog = None;
         self.review_parent = None;
-        if self.moved_row.is_none() { self.list = None; }
+        if self.moved_row.is_none() {
+            self.list = None;
+            self.catalog_opener = None;
+        }
         let active_app = active_app_for(f, &ctx);
         let saved_order = f.app.prefs.decky_plugin_order.clone();
         let (tx, rx) = mpsc::channel();
@@ -3972,6 +4002,7 @@ impl Management {
         self.suppress = true;
         self.catalog = None;
         self.list = None;
+        self.catalog_opener = None;
         let (rt, active_app, saved_order) = inputs(&ctx);
         let (tx, rx) = mpsc::channel();
         let stage_view = Arc::new(AtomicBool::new(true));
@@ -4188,6 +4219,7 @@ impl Management {
                 self.armada_tweaks_active = armada_tweaks_active;
                 self.selected = None;
                 self.list = None;
+                self.catalog_opener = None;
                 self.refresh_error = None;
                 self.upgrade_refresh_target = None;
                 self.stage_receipt = StageReceipt { synced: true };
@@ -4208,6 +4240,7 @@ impl Management {
                 self.armada_tweaks_active = armada_tweaks_active;
                 self.selected = None;
                 self.list = None;
+                self.catalog_opener = None;
                 self.refresh_error = None;
                 self.stage_receipt = StageReceipt::default();
                 self.notice = Notice::ReloadWrittenHealthUnknown;
@@ -4847,6 +4880,7 @@ impl Management {
                         DetailRefreshLanding::Catalog(_) => {
                             // The owner of SectionState restores the saved list
                             // on this transition, with no newly activated row.
+                            ctx.request_repaint();
                             return Some(Navigation::Back);
                         }
                     }
@@ -4875,8 +4909,7 @@ impl Management {
                     }
                 }
                 if let Some(id) = focus {
-                    rows.focus.current = Some(id);
-                    rows.focus.by_pointer = false;
+                    rows.focus.redirect_direction(id);
                 }
                 ctx.request_repaint();
             }
@@ -5935,6 +5968,135 @@ mod refresh_return_tests {
         page.list = Some(SectionState::default());
         assert_eq!(page.prepare_frame(Some(20), true, true, true), FrameAction::FocusBack);
         assert!(page.detail_refresh.is_none() && page.list.is_none() && page.selected.is_none());
+    }
+
+    #[test]
+    fn w52_m28e_same_name_different_version_duplicates_never_anchor_catalog_or_picker() {
+        let same_v1 = plugin("Same", "1.0");
+        let same_v2 = plugin("Same", "2.0");
+        let clean = plugin("Clean", "1.0");
+        let mut local = Inventory {
+            plugins: vec![same_v1.clone(), clean.clone()],
+            ..Default::default()
+        };
+        let dup_snapshot = manage::Snapshot::test_snapshot(
+            "v3.3.1",
+            vec![entry(&same_v1), entry(&same_v2), entry(&clean)],
+            false,
+        );
+        let dup_catalog = Catalog::new(
+            Inventory { plugins: vec![same_v1.clone(), clean.clone()], ..Default::default() },
+            dup_snapshot.clone(),
+            None,
+            &[],
+        );
+        let filter = controls::PluginSearch::fixture("").filter();
+        let nav_ids: Vec<Id> = catalog_navigation_rows(&dup_catalog, &filter).map(|(_, id)| id).collect();
+        let clean_id = Selection::Loader(2).id(&dup_catalog).unwrap();
+        let dup_v1_id = Selection::Loader(0).id(&dup_catalog).unwrap();
+        let dup_v2_id = Selection::Loader(1).id(&dup_catalog).unwrap();
+        assert_eq!(nav_ids, vec![clean_id]);
+        assert!(!nav_ids.contains(&dup_v1_id) && !nav_ids.contains(&dup_v2_id));
+
+        let mut page = Management::default();
+        page.catalog = Some(dup_catalog);
+        assert_eq!(page.catalog_return_target(Some(dup_v1_id)), controls::list_refresh_id());
+        assert_eq!(page.catalog_return_target(Some(dup_v2_id)), controls::list_refresh_id());
+        assert_eq!(page.catalog_return_target(Some(clean_id)), clean_id);
+
+        // Picker projection must never mark a duplicate-name Loader entry as Loaded,
+        // and unlisted local plugins must sort deterministically.
+        local.plugins.push(plugin("unlisted", "1.0"));
+        local.plugins.push(plugin("Unlisted", "1.0"));
+        apply_to_picker(&mut local, &dup_snapshot, &[]);
+        let same = local.plugins.iter().find(|p| p.name == "Same").unwrap();
+        assert_eq!(same.status, Status::Missing);
+        let clean_picker = local.plugins.iter().find(|p| p.name == "Clean").unwrap();
+        assert_eq!(clean_picker.status, Status::Loaded);
+        let names: Vec<&str> = local.plugins.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Same", "Clean", "Unlisted", "unlisted"]);
+    }
+
+    #[test]
+    fn w52_m28e_qam_back_from_loading_uninstalled_or_empty_list_never_lands_on_plugin_row() {
+        let plugin_row = qa_id("decky-plugin").with("UninstalledPlugin");
+        for direct_store in [false, true] {
+            let mut page = Management::default();
+            let mut section = SectionState::default();
+            section.focus.current = Some(plugin_row);
+            section.focus.by_pointer = true;
+            section.scroll.pos = 96.0;
+            section.scroll.target = 210.0;
+            section.steam_manual_row = Some(plugin_row);
+            if direct_store {
+                page.open_store(&mut section);
+            } else {
+                page.open(&mut section);
+                // Simulate returning to QAM while catalog is empty (e.g. all plugins uninstalled).
+                page.catalog = Some(catalog(&[]));
+            }
+            assert!(page.back(&mut section));
+            assert!(!page.is_open());
+            let expected = qa_id(if direct_store { "decky-store" } else { "decky-manage" });
+            assert_eq!(section.focus.current, Some(expected));
+            assert!(section.focus.moved && !section.focus.by_pointer);
+            assert!(section.steam_manual_row.is_none());
+            assert_eq!((section.scroll.pos, section.scroll.target), (96.0, 96.0));
+            let mut picker = None;
+            assert!(page.sync_picker(&mut picker, &[]));
+            if !direct_store {
+                let synced = picker.expect("empty catalog synced back to picker");
+                assert!(synced.runtime.is_ok() && synced.local.plugins.is_empty());
+            }
+            assert!(!page.sync_picker(&mut picker, &[]));
+        }
+    }
+
+    #[test]
+    fn w52_m28e_multiframe_refresh_reorder_uninstall_and_empty_list_keep_safe_anchor() {
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        page.open(&mut section);
+        page.catalog = Some(catalog(&["Alpha", "Target", "Gamma"]));
+        page.select_management_item(Selection::Loader(1));
+        page.remember_list(&mut section);
+
+        // Frame 1: in-flight detail refresh while list reorders; Target moves from 1 -> 2.
+        let selected = page.selected.take().unwrap();
+        let before = page.catalog.take().unwrap();
+        page.detail_refresh = Some(DetailRefresh {
+            plugin: RefreshPlugin::capture(before.entries(), &before.local, selected),
+            stay_in_detail: true,
+        });
+        page.catalog = Some(catalog(&["Gamma", "Alpha", "Target"]));
+        let refresh = page.detail_refresh.take().unwrap();
+        assert_eq!(page.settle_detail_refresh(refresh), DetailRefreshLanding::Detail(Selection::Loader(2)));
+        assert_eq!(page.selected, Some(Selection::Loader(2)));
+
+        // Frame 2: Target is uninstalled and the catalog becomes empty; refresh must
+        // exit detail cleanly to list_refresh_id and fence same-frame secondary actions.
+        let selected = page.selected.take().unwrap();
+        let before = page.catalog.take().unwrap();
+        page.detail_refresh = Some(DetailRefresh {
+            plugin: RefreshPlugin::capture(before.entries(), &before.local, selected),
+            stay_in_detail: true,
+        });
+        page.catalog = Some(catalog(&[]));
+        let refresh = page.detail_refresh.take().unwrap();
+        assert_eq!(
+            page.settle_detail_refresh(refresh),
+            DetailRefreshLanding::Catalog(controls::list_refresh_id()),
+        );
+        assert!(page.selected.is_none());
+        assert!(page.back(&mut section));
+        assert_eq!(section.focus.current, Some(controls::list_refresh_id()));
+        assert!(section.focus.moved && !section.focus.by_pointer);
+        assert!(page.catalog_opener.is_none());
+        // Multi-frame fence: protected/secondary pass cannot fire a second action.
+        assert!(page.main_input_blocked(true, 10, true));
+        assert!(page.main_input_blocked(false, 10, false));
+        assert!(page.main_input_blocked(false, 11, true));
+        assert!(!page.main_input_blocked(false, 12, true));
     }
 }
 

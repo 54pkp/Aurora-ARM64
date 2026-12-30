@@ -149,10 +149,14 @@ pub(super) fn shortcut_title_row_height(
     let (left, right) = MenuPane::Root.row_insets(width, g);
     let mark_w = disclosure_width(p, width, g, mark);
     let mark_gap = if mark_w > 0.0 { 8.0 * g } else { 0.0 };
-    let room = width - mark_w - mark_gap - (left + menu_label_gap(MenuPane::Root, g, 1.0));
+    let (room, trailing_pad) = if mark_w > 0.0 {
+        (width - right - mark_w - mark_gap - (left + menu_label_gap(MenuPane::Root, g, 1.0)), 0.0)
+    } else {
+        (width - (left + menu_label_gap(MenuPane::Root, g, 1.0)), right)
+    };
     let size = SpTypography::MENU_ITEM * s * 1.1;
     let measured = paint::text_width(p, label, w::font(size));
-    let (width, fitted) = menu_label_fit(room, measured, size, right, g, g < s);
+    let (width, fitted) = menu_label_fit(room, measured, size, trailing_pad, g, g < s);
     if measured * fitted / size <= width + 0.01 {
         return base;
     }
@@ -415,9 +419,15 @@ pub(super) fn paint_main_menu_row_face(
     };
     let size = SpTypography::MENU_ITEM * s * content_scale;
     let measured = paint::text_width(p, label, label_font(size));
-    let room = rect.right() - mark_w - mark_gap - label_x;
+    let (room, trailing_pad) = if mark_w > 0.0 {
+        // Reserve pad_right + caret + mark_gap upfront so a long running title
+        // can never borrow from the caret's right gutter and overlap the glyph.
+        (rect.right() - pad_right - mark_w - mark_gap - label_x, 0.0)
+    } else {
+        (rect.right() - label_x, pad_right)
+    };
     let (width, fitted) = menu_label_fit(
-        room, measured, size, pad_right, geometry_s, compressed && running_title,
+        room, measured, size, trailing_pad, geometry_s, compressed && running_title,
     );
     let label_bounds = Rect::from_min_max(
         pos2(label_x, rect.top()),
@@ -564,6 +574,47 @@ mod dark_tint_tests {
             assert!(clip.width()>10.0 && clip.left()>=icon.right());
             assert!(rect.contains_rect(clip));
             assert!(clip.right()<=caret_left.expect("caret") + 0.01);
+        }
+    }
+
+    #[test]
+    fn m28c_long_running_title_preserves_gap_before_caret_at_142_and_150() {
+        let ctx = egui::Context::default();
+        let title = "超长运行游戏名称 Super Long Running Game Title ".repeat(16);
+        for s in [1.42_f32, 1.50_f32] {
+            for title_kind in [MenuTitle::SteamGame, MenuTitle::Shortcut] {
+                for width in [240.0 * s, 160.0 * s] {
+                    let g = menu_content_geometry_scale(width, s);
+                    let (_, pad_right) = MenuPane::Root.row_insets(width, g);
+                    let rect = Rect::from_min_size(pos2(12.0, 28.0), vec2(width, 48.0 * s));
+                    let mut icon = None;
+                    let mut mark_w = 0.0;
+                    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        let p = ui.painter().with_clip_rect(rect);
+                        mark_w = disclosure_width(&p, rect.width(), g, icons::CARET_RIGHT);
+                        paint_main_menu_row_face(
+                            &p, rect, MenuPane::Root, s, &title, icons::CARET_RIGHT,
+                            icons::PLAY, false, true, title_kind, true, 1.0, false, 1.1,
+                            |r| { icon = Some(r); true },
+                        );
+                    });
+                    out.textures_delta.clear();
+                    let icon = icon.expect("running icon");
+                    let title_clip = out.shapes.iter().find_map(|sh| match &sh.shape {
+                        Shape::Text(t) if t.galley.job.text == title => Some(sh.clip_rect),
+                        _ => None,
+                    }).expect("running title");
+                    let caret_left = rect.right() - pad_right - mark_w;
+                    let gap = 8.0 * g;
+                    assert!(title_clip.left() >= icon.right(), "s={s} width={width}");
+                    assert!(
+                        title_clip.right() <= caret_left - gap + 0.01,
+                        "s={s} width={width}: title_clip.right={} exceeded caret_left-gap={}",
+                        title_clip.right(),
+                        caret_left - gap
+                    );
+                }
+            }
         }
     }
 

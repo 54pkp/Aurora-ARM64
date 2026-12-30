@@ -184,6 +184,69 @@ pub(in crate::bigpicture) fn recording_property_card_cue(
         None => base.to_owned(),
     }
 }
+
+pub(in crate::bigpicture) fn recording_policy_option_label(choice: GameRecordingPolicy) -> &'static str {
+    match choice {
+        GameRecordingPolicy::Inherit => i18n::t!("Use global settings"),
+        GameRecordingPolicy::Disabled => i18n::t!("Off"),
+        GameRecordingPolicy::RequestManual => i18n::t!("Manual recording"),
+        GameRecordingPolicy::RequestBackground => i18n::t!("Background recording"),
+    }
+}
+
+pub(in crate::bigpicture) fn recording_mode_short_label(mode: RecordingMode) -> &'static str {
+    match mode {
+        RecordingMode::Off => i18n::t!("Off"),
+        RecordingMode::Manual => i18n::t!("Manual"),
+        RecordingMode::Background => i18n::t!("Background"),
+    }
+}
+
+/// Read-only Default/Custom detail for the per-game recording policy card.
+/// Master Off stays disabled and only surfaces a known saved override.
+pub(in crate::bigpicture) fn recording_property_policy_detail(
+    presentation: RecordingPropertyPresentation,
+    global_mode: RecordingMode,
+    policy: Option<Result<GameRecordingPolicy, &'static str>>,
+) -> Option<(&'static str, String)> {
+    match presentation {
+        RecordingPropertyPresentation::MasterOff => recording_property_off_saved_choice(true, policy)
+            .map(|choice| (
+                i18n::t!("Saved recording preference"),
+                format!("{} · {}", i18n::t!("Custom"), recording_policy_option_label(choice)),
+            )),
+        RecordingPropertyPresentation::Unavailable => None,
+        RecordingPropertyPresentation::GamePolicy => match policy {
+            Some(Ok(GameRecordingPolicy::Inherit)) => Some((
+                i18n::t!("Recording mode"),
+                format!("{} · {}", i18n::t!("Default"), recording_mode_short_label(global_mode)),
+            )),
+            Some(Ok(custom)) => {
+                let effective = super::property_input::recording_preference_readout(global_mode, Ok(custom)).effective;
+                Some((
+                    i18n::t!("Recording mode"),
+                    format!("{} · {}", i18n::t!("Custom"), recording_mode_short_label(effective)),
+                ))
+            }
+            _ => None,
+        },
+    }
+}
+
+pub(in crate::bigpicture) fn recording_property_hotkey_info(
+    app: &SteamApp,
+    viewer: Option<u64>,
+    mode: RecordingMode,
+) -> Option<(String, String)> {
+    super::in_game::recording_property_hotkey_info(app, viewer, mode)
+}
+
+pub(in crate::bigpicture) fn recording_property_recent_shortcut(
+    app: &SteamApp,
+    viewer: Option<u64>,
+) -> Option<String> {
+    super::in_game::recording_property_recent_shortcut(app, viewer)
+}
 /// Internal no-action projection only. A busy pane never displays Off/Idle
 /// or any of these absent values as a recording observation.
 pub(in crate::bigpicture) fn recording_property_unknown() -> RecordingControlSnapshot {
@@ -427,6 +490,24 @@ pub(in crate::bigpicture) fn recording_replay_instruction(
         ))
 }
 
+/// Same gating as `recording_replay_instruction`, appending a committed custom
+/// keyboard shortcut when configured without altering the default Guide chord.
+pub(in crate::bigpicture) fn recording_replay_instruction_with_shortcut(
+    target: Option<AppId>,
+    mode: RecordingMode,
+    state: Option<&RecordingState>,
+    source: Option<RecordingCapabilityReadback>,
+    recent: Option<RecentRecordingState>,
+    custom_shortcut: Option<&str>,
+) -> Option<(&'static str, String)> {
+    let (label, base) = recording_replay_instruction(target, mode, state, source, recent)?;
+    let detail = match custom_shortcut.filter(|s| !s.is_empty()) {
+        Some(shortcut) => format!("{base} ({shortcut})"),
+        None => base.to_owned(),
+    };
+    Some((label, detail))
+}
+
 /// Preferences still use their original account/visit/policy CAS. Language
 /// is presentation provenance, not permission: an old painted choice must
 /// not send a confirmation after either language changes.
@@ -573,6 +654,23 @@ pub(in crate::bigpicture) fn recording_property_exit_focus(
     view_clear: bool, policy_ready: bool, policy: Id, settings: Id,
 ) -> Option<Id> {
     view_clear.then_some(if policy_ready {policy} else {settings})
+}
+
+/// Reconcile stale focus on controls whose availability depends on the latest
+/// recording state (e.g. after returning from Manage Game Recording).
+pub(in crate::bigpicture) fn recording_property_stale_focus_target(
+    current: Option<Id>,
+    view_clear: bool,
+    policy_ready: bool,
+    media_available: bool,
+    policy_id: Id,
+    settings_id: Id,
+    media_id: Id,
+) -> Option<Option<Id>> {
+    let stale_policy = !policy_ready && current == Some(policy_id);
+    let stale_media = !media_available && current == Some(media_id);
+    (stale_policy || stale_media)
+        .then(|| recording_property_exit_focus(view_clear, policy_ready, policy_id, settings_id))
 }
 
 /// Actual row geometry for narrow or magnified recording action labels.
@@ -1795,5 +1893,73 @@ mod tests {
         assert!(!Rows::None.should_retire(focus, 43, old, None));
         assert!(Rows::Confirm { audio_available: false, audio: false }
             .should_retire(Some(Row::Audio.id(42)), 42, new, new));
+    }
+
+    #[test]
+    fn m28c_policy_detail_and_focus_follow_global_off_to_manage_return_path() {
+        use super::{
+            GameRecordingPolicy as P, RecordingCapabilityReadback, RecordingMode as M,
+            RecordingPropertyPresentation as Pres, RecordingReadbackPhase as Phase, RecordingState,
+            recording_property_card_cue, recording_property_policy_detail as detail,
+            recording_property_stale_focus_target as stale_focus,
+            recording_replay_instruction_with_shortcut as replay_with_shortcut,
+        };
+        // 1. Global Off: Inherit stays clean; Custom surfaces saved preference.
+        assert_eq!(detail(Pres::MasterOff, M::Off, Some(Ok(P::Inherit))), None);
+        assert_eq!(detail(Pres::MasterOff, M::Off, None), None);
+        let (_, saved) = detail(Pres::MasterOff, M::Off, Some(Ok(P::RequestBackground))).unwrap();
+        assert!(saved.contains(i18n::t!("Custom")) && saved.contains(i18n::t!("Background recording")));
+
+        // 2. After Manage -> Background / Manual -> Return: Default vs Custom follow latest mode.
+        let (_, inherit_bg) = detail(Pres::GamePolicy, M::Background, Some(Ok(P::Inherit))).unwrap();
+        assert!(inherit_bg.contains(i18n::t!("Default")) && inherit_bg.contains(i18n::t!("Background")));
+        let (_, inherit_manual) = detail(Pres::GamePolicy, M::Manual, Some(Ok(P::Inherit))).unwrap();
+        assert!(inherit_manual.contains(i18n::t!("Default")) && inherit_manual.contains(i18n::t!("Manual")));
+        let (_, custom_off) = detail(Pres::GamePolicy, M::Background, Some(Ok(P::Disabled))).unwrap();
+        assert!(custom_off.contains(i18n::t!("Custom")) && custom_off.contains(i18n::t!("Off")));
+        let (_, custom_bg) = detail(Pres::GamePolicy, M::Manual, Some(Ok(P::RequestBackground))).unwrap();
+        assert!(custom_bg.contains(i18n::t!("Custom")) && custom_bg.contains(i18n::t!("Background")));
+        assert_eq!(detail(Pres::Unavailable, M::Background, None), None);
+
+        // 3. Replay hint appends committed custom shortcut while preserving default Guide + Select.
+        let active = RecordingState::Recording { app_id: Some(7), started_unix_secs: 1 };
+        let ready = Some(RecordingCapabilityReadback {
+            phase: Phase::Healthy { started_unix_secs: 1 },
+            sealed_replay_ms: Some(4_000),
+        });
+        let (_, default_hint) = replay_with_shortcut(Some(7), M::Background, Some(&active), ready, None, None).unwrap();
+        assert!(default_hint.contains("Guide + Select") && !default_hint.contains("Shift+Ctrl+K"));
+        let (_, custom_hint) = replay_with_shortcut(
+            Some(7), M::Background, Some(&active), ready, None, Some("Shift+Ctrl+K"),
+        ).unwrap();
+        assert!(custom_hint.contains("Guide + Select") && custom_hint.contains("Shift+Ctrl+K"));
+
+        // 4. Stale focus reconciliation follows latest policy_ready & media_available.
+        let policy_id = Id::new("policy");
+        let settings_id = Id::new("settings");
+        let media_id = Id::new("media");
+        assert_eq!(stale_focus(Some(settings_id), true, false, false, policy_id, settings_id, media_id), None);
+        assert_eq!(stale_focus(Some(settings_id), true, true, true, policy_id, settings_id, media_id), None);
+        assert_eq!(stale_focus(Some(policy_id), true, true, true, policy_id, settings_id, media_id), None);
+        assert_eq!(stale_focus(Some(policy_id), true, false, false, policy_id, settings_id, media_id),
+            Some(Some(settings_id)));
+        assert_eq!(stale_focus(Some(media_id), true, false, false, policy_id, settings_id, media_id),
+            Some(Some(settings_id)));
+        assert_eq!(stale_focus(Some(media_id), true, true, false, policy_id, settings_id, media_id),
+            Some(Some(policy_id)));
+        assert_eq!(stale_focus(Some(media_id), false, true, false, policy_id, settings_id, media_id),
+            Some(None));
+
+        // 5. Multi-scale wrapping check (100% / 125% / 150%) for Default/Custom cue.
+        let ctx = egui::Context::default();
+        let cue = recording_property_card_cue(i18n::t!("Capture settings"), Some((i18n::t!("Recording mode"), &inherit_bg)));
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            for scale in [1.0f32, 1.25, 1.5] {
+                let galley = super::super::property_input::recording_wrapped_galley(
+                    ui.painter(), &cue, egui::FontId::proportional(14.0 * scale), 200.0,
+                );
+                assert!(!galley.elided && galley.size().x <= 201.0 && galley.size().y > 0.0);
+            }
+        }).textures_delta.clear();
     }
 }

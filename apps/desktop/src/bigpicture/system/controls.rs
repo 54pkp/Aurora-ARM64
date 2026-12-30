@@ -2955,6 +2955,32 @@ struct State {
 }
 
 impl State {
+    fn queue_snapshot_sysfs(
+        &mut self,
+        want_audio: bool,
+        was_saver: bool,
+        actual: SnapshotDemand,
+        now: Instant,
+    ) {
+        if was_saver && actual == SnapshotDemand::Visible {
+            // Retire any in-flight slow sysfs light read from low-power saver
+            // mode so a late dimmed sample cannot jump the restored display
+            // value, and schedule one fresh post-saver readback.
+            self.light_gen = self.light_gen.wrapping_add(1);
+            if !self.has_light_work() {
+                self.queued.read_sysfs = true;
+            }
+        }
+        if actual != SnapshotDemand::PaintedSaver
+            || self.refresh.last.is_none()
+            || self.report.light.is_none()
+            || self.network_recheck_at.is_some()
+            || self.light_retry.is_some()
+        {
+            self.queue_sysfs_snapshot(want_audio, now);
+        }
+    }
+
     fn queue_sysfs_snapshot(&mut self, want_audio: bool, now: Instant) {
         if self.active.read_sysfs {
             return;
@@ -3765,10 +3791,14 @@ impl State {
             let source=sample.as_ref().ok().map(|sample|sample.source);
             self.ambient.complete(ticket, at, now, sample);
             if admitted {
-                self.adaptive.probe=source.zip(report.adaptive_panel.take()).and_then(|(source,panel)|
-                    self.ambient.adaptive_sample(now).filter(|(actual,sample,_)|
-                        *actual==source && sample.sampled_at==at)
-                        .map(|_|adaptive::Probe{sampled:at,source,panel}));
+                self.adaptive.probe = if self.manual_light_blocked() {
+                    None
+                } else {
+                    source.zip(report.adaptive_panel.take()).and_then(|(source,panel)|
+                        self.ambient.adaptive_sample(now).filter(|(actual,sample,_)|
+                            *actual==source && sample.sampled_at==at)
+                            .map(|_|adaptive::Probe{sampled:at,source,panel}))
+                };
                 if self.adaptive.probe.is_none() && self.adaptive.has_session(){
                     self.revoke_adaptive();
                 }
@@ -3859,7 +3889,9 @@ impl State {
         // Even an obsolete output reply may have crossed the physical route.
         if job.changes_output_route() { self.retire_track_route(Instant::now()); }
         let stale_audio = obsolete_qam || started_gens.is_some_and(|(ag, _)| ag != self.audio_gen);
-        let stale_light = started_gens.is_some_and(|(_, lg)| lg != self.light_gen);
+        let stale_light = started_gens.is_some_and(|(_, lg)| {
+            lg != self.light_gen || self.active_fast.light.is_some() || self.queued.light.is_some()
+        });
         if (job.read_audio || job.read_levels || job.audio.is_some()) && !stale_audio {
             let had_audio = self.report.audio.is_some();
             let had_outputs = self.report.audio.as_ref().is_some_and(|a| !a.outputs.is_empty());
@@ -5477,8 +5509,9 @@ impl SystemMonitor {
             // Check an explicit recheck before the slow scheduler consumes
             // its pending marker. Everything except hidden periodic link
             // demand keeps the original scheduling and worker path.
+            let was_saver = s.saver_link_cached;
             actual = s.queue_snapshot_wifi(demand, now);
-            s.queue_sysfs_snapshot(want_audio, now);
+            s.queue_snapshot_sysfs(want_audio, was_saver, actual, now);
             s.queue_health_live(now);
             let qam_probe_due = s.qam_audio_owner.as_ref()
                 .is_some_and(|(_, lease)| lease.load(Ordering::Acquire))

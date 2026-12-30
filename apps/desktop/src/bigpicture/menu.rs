@@ -1811,6 +1811,12 @@ impl Menu {
     }
 
     fn retire_stale_running_card(&mut self, state: &client::State, steam_skin: bool) -> bool {
+        self.retire_stale_running_card_to_route(state, steam_skin, View::Main.default_item())
+    }
+
+    fn retire_stale_running_card_to_route(
+        &mut self, state: &client::State, steam_skin: bool, fallback: Id,
+    ) -> bool {
         let app = match self.view {
             View::RunningGame(app) | View::RunningRecording(app) | View::RunningNotes(app) => app,
             View::ConfirmStop(app) if self.stop_from_running_menu => app,
@@ -1819,11 +1825,11 @@ impl Menu {
         if steam_skin && self.running_card_current(state, app) {
             return false;
         }
-        let retiring_stop = matches!(self.view, View::ConfirmStop(_));
         self.set_view(View::Main);
-        self.wait_pointer_up = true;
-        self.cancelled = true;
-        if retiring_stop { self.fence_after_back(true); }
+        self.focus.current = Some(fallback);
+        self.focus.by_pointer = false;
+        self.focus.moved = true;
+        self.fence_after_back(true);
         true
     }
 
@@ -2886,7 +2892,9 @@ impl RunningControllerOrigin {
             && state.phase==client::state::Phase::LoggedIn
             && state.steam_id==self.owner && state.launch_epoch==self.login
             && state.playing==Some(self.app) && state.playing_revision==self.revision
-            && state.launching.is_none() && ui_epochs==self.ui_epochs && viewport==self.viewport
+            && state.launching.is_none()
+            && state.game_exit_status(self.app) != client::GameExitStatus::Closing
+            && ui_epochs==self.ui_epochs && viewport==self.viewport
     }
     fn child_surface(&self)->super::PictureSurface {
         if self.surface==super::PictureSurface::Drawer {super::PictureSurface::Pages} else {self.surface}
@@ -3586,7 +3594,7 @@ fn w52_guide_recording_covered_settings_route_keeps_seal_and_review_unspent() {
             let parent = bp.page();
             let mut game = MainMenuRunningGame {
                 app_id: scope.app, name: "Fixture game".into(), icon_uri: None,
-                in_game: true, can_resume: true, guides: Ok(None), achievement_notice: None, notes_available: false,
+                in_game: true, can_resume: true, closing: false, guides: Ok(None), achievement_notice: None, notes_available: false,
                 recording_available: true, recording: None, can_switch_windows: false,
             };
             game.recording_available = running_recording_destination(surface, false, identity, Some(identity)).is_some();
@@ -3720,6 +3728,60 @@ fn w38_running_card_retires_children_on_exit_relaunch_and_same_account_relogin()
 
 #[cfg(test)]
 #[test]
+fn m28c_retire_stale_running_card_restores_active_route_and_fences_pre_draw_input() {
+    let mut baseline = client::State::default();
+    baseline.phase = client::state::Phase::LoggedIn;
+    baseline.steam_id = 101;
+    baseline.launch_epoch = 2;
+    baseline.playing = Some(42);
+    baseline.playing_revision = 17;
+    let scope = RunningCardScope::current(&baseline, 42).unwrap();
+
+    for (page, expected_key) in [
+        (Page::Tab(Tab::Home), "home"),
+        (Page::Tab(Tab::Library), "library"),
+        (Page::Tab(Tab::Store), "store"),
+        (Page::Tab(Tab::Friends), "friends"),
+        (Page::Tab(Tab::Downloads), "downloads"),
+        (Page::Settings, "settings"),
+    ] {
+        let route_id = active_route_menu_id(page);
+        assert_eq!(route_id, steam_ui::main_menu::main_menu_item_id(expected_key));
+        for view in [
+            View::RunningGame(42),
+            View::RunningNotes(42),
+            View::RunningRecording(42),
+            View::ConfirmStop(42),
+        ] {
+            for transition in [0u8, 1, 2] {
+                let mut next_state = baseline.clone();
+                match transition {
+                    0 => next_state.playing = None,
+                    1 => {
+                        next_state.playing = Some(43);
+                        next_state.playing_revision += 1;
+                    }
+                    _ => next_state.playing_revision += 1,
+                }
+                let mut menu = Menu::restored_running_card(1.0, scope, menu_id("stop"), None);
+                menu.nav_sounds = false;
+                menu.set_view(view);
+                menu.take_frame_cancellation();
+                assert!(menu.retire_stale_running_card_to_route(&next_state, true, route_id));
+                assert_eq!(menu.view, View::Main);
+                assert_eq!(menu.focus.current, Some(route_id));
+                assert!(menu.focus.moved && !menu.focus.by_pointer);
+                assert!(menu.running_back_wait_for_draw && menu.wait_pointer_up && menu.cancelled);
+                // Stray B or A before the newly restored Main paints must be fenced.
+                assert!(menu.input(&[(Press::B, false), (Press::A, false)], 1.1) == Outcome::None);
+                assert!(menu.closing.is_none() && !menu.press);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn w29_running_achievement_ticket_rejects_login_owner_revision_and_wrong_game(){
     let ctx=egui::Context::default();
     let mut state=client::State::default();
@@ -3820,9 +3882,10 @@ pub(super) fn show_with_picture_scale(
     if menu.retire_stale_guide_power_scope(guide_power_scope(bp, f, steam_skin)) {
         ui.ctx().request_repaint();
     }
+    let route_fallback = active_route_menu_id(bp.page());
     // Expiry is checked before painting every child, including a running
     // Stop review. The independent detail/force-quit reviews keep their gates.
-    if menu.retire_stale_running_card(&f.app.state, steam_skin) {
+    if menu.retire_stale_running_card_to_route(&f.app.state, steam_skin, route_fallback) {
         ui.ctx().request_repaint();
     }
     if !steam_skin {
@@ -3837,14 +3900,20 @@ pub(super) fn show_with_picture_scale(
         && !running_shortcut.as_ref().is_some_and(|running| running.identity == identity)
     {
         menu.set_view(View::Main);
-        menu.wait_pointer_up = true;
-        menu.cancelled = true;
+        menu.focus.current = Some(route_fallback);
+        menu.focus.by_pointer = false;
+        menu.focus.moved = true;
+        menu.fence_after_back(true);
     }
     if let View::RunningNotes(_) = menu.view
         && (!steam_skin || f.app.demo || !menu.running_notes.as_ref().is_some_and(|n| n.matches(&f.app.state)))
     {
         // Drop all draft text and UI state, without writing, on change of account or launch.
         menu.set_view(View::Main);
+        menu.focus.current = Some(route_fallback);
+        menu.focus.by_pointer = false;
+        menu.focus.moved = true;
+        menu.fence_after_back(true);
     }
     let (t, s, now) = (f.t.clone(), f.s, f.now);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4067,17 +4136,33 @@ pub(super) fn show_with_picture_scale(
         if let View::RunningRecording(id) = menu.view {
             let (dir, press) = menu.take_navigation(active);
             if menu.running_recorder.draw(ui, f.app, id, dir, press, active, f.now) {
-                menu.set_view(if f.app.state.playing == Some(id) { View::RunningGame(id) } else { View::Main });
-                if menu.view == View::RunningGame(id) { menu.focus.current = Some(menu_id("running-recording")); }
+                if menu.running_card_current(&f.app.state, id) {
+                    menu.set_view(View::RunningGame(id));
+                    menu.focus.current = Some(menu_id("running-recording"));
+                } else {
+                    menu.set_view(View::Main);
+                    menu.focus.current = Some(route_fallback);
+                    menu.focus.by_pointer = false;
+                    menu.focus.moved = true;
+                    menu.fence_after_back(true);
+                }
                 ui.ctx().request_repaint();
             }
             None
         } else if let View::RunningNotes(id) = menu.view {
             let (dir, press) = menu.take_navigation(active);
             if menu.running_notes.as_mut().is_some_and(|n| n.draw(ui, overlay_screen, overlay_scale, &f.app.state, dir, press, active)) {
-                // Explicit discard/save or no draft. Restore the exact child opener.
-                menu.set_view(View::RunningGame(id));
-                menu.focus.current = Some(menu_id("running-notes"));
+                // Explicit discard/save or no draft. Restore the exact child opener only while the same launch is live.
+                if menu.running_card_current(&f.app.state, id) {
+                    menu.set_view(View::RunningGame(id));
+                    menu.focus.current = Some(menu_id("running-notes"));
+                } else {
+                    menu.set_view(View::Main);
+                    menu.focus.current = Some(route_fallback);
+                    menu.focus.by_pointer = false;
+                    menu.focus.moved = true;
+                    menu.fence_after_back(true);
+                }
                 ui.ctx().request_repaint();
             }
             None
@@ -4460,8 +4545,25 @@ pub(super) fn show_with_picture_scale(
             }else{None};
             // Cancel/blur/stale paths derive the restored row from the view.
             if view == View::ConfirmDesktop && desktop_target.is_none() { return; }
+            let running_scope = match view {
+                View::RunningGame(id) => {
+                    let Some(scope) = RunningCardScope::current(&f.app.state, id) else {
+                        bp.menu = Some(menu);
+                        ui.ctx().request_repaint();
+                        return;
+                    };
+                    Some(scope)
+                }
+                _ => None,
+            };
             let stop_target = match view {
                 View::ConfirmStop(id) => {
+                    if matches!(menu.view, View::RunningGame(_)) && !menu.running_card_current(&f.app.state, id) {
+                        menu.retire_stale_running_card_to_route(&f.app.state, steam_skin, route_fallback);
+                        bp.menu = Some(menu);
+                        ui.ctx().request_repaint();
+                        return;
+                    }
                     let Some(target) = StopScope::current(bp, f, id)
                         .and_then(|scope| GameStopReview::capture_with_info(&f.app.state, id).map(|route| (scope, route))) else {
                         f.actions.push(Action::Toast(t!("Unavailable").into()));
@@ -4480,8 +4582,8 @@ pub(super) fn show_with_picture_scale(
             if guide_power.is_some() {
                 menu.guide_power_scope = guide_power;
             }
-            if let View::RunningGame(id) = view {
-                menu.running_origin = RunningCardScope::current(&f.app.state, id);
+            if let Some(scope) = running_scope {
+                menu.running_origin = Some(scope);
             }
             if let View::ConfirmClient { restart } = view {
                 // Capture the opening frame too. A same-account relog or a start/stop
@@ -4577,7 +4679,9 @@ pub(super) fn show_with_picture_scale(
             menu.closing = Some(now);
         }
         Some(MenuAction::RunningNotes(id)) => {
-            if has_running_overlay(f.app, id) {
+            if !menu.running_card_current(&f.app.state, id) {
+                menu.retire_stale_running_card_to_route(&f.app.state, steam_skin, route_fallback);
+            } else if has_running_overlay(f.app, id) {
                 f.app.overlay.open_for_game_request(ui.ctx());
                 f.app.overlay.open_ingame_panel(super::steam_skin_overlay::OverlayMenuItem::Notes, id);
                 menu.closing = Some(now);
@@ -4649,7 +4753,7 @@ pub(super) fn show_with_picture_scale(
             ui.ctx().request_repaint();
         }
         Some(MenuAction::SwitchRunningWindow(id)) => {
-            if f.app.state.playing == Some(id) {
+            if menu.running_card_current(&f.app.state, id) && f.app.state.playing == Some(id) {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if let Some(scope)=WindowMenuScope::current(bp,f,id){
                     menu.game_windows.request_switch(scope,ui.ctx());
@@ -5711,6 +5815,21 @@ fn running_achievement_notice(state: &client::State, app: AppId, unavailable: bo
     }
 }
 
+fn active_route_menu_id(page: Page) -> Id {
+    let key = match page {
+        Page::Tab(Tab::Home) => "home",
+        Page::Tab(Tab::Library) => "library",
+        Page::Tab(Tab::Store) => "store",
+        Page::Tab(Tab::Friends) => "friends",
+        Page::Tab(Tab::Downloads) => "downloads",
+        Page::Settings => "settings",
+        #[cfg(target_os = "linux")]
+        Page::Media(_) => "media",
+        _ => "home",
+    };
+    steam_ui::main_menu::main_menu_item_id(key)
+}
+
 fn build_main_menu_model(
     bp: &BigPicture,
     app: &super::SteamApp,
@@ -5743,6 +5862,7 @@ fn build_main_menu_model(
             .map(|hash| model::art::icon(app_id, hash)),
         in_game: bp.in_game(),
         can_resume: running_resume_scope(state, bp.playback, bp.in_game(), app_id).is_some(),
+        closing: state.game_exit_status(app_id) == client::GameExitStatus::Closing,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         guides: if app.demo || app.exiting {
             Err(steam_ui::main_menu::RunningGuidesBlock::Session)
@@ -9090,7 +9210,7 @@ mod power_tests {
             active_route: MainMenuRoute::Home,
             running_game: running.map(|app_id| MainMenuRunningGame {
                 app_id, name: "Game".into(), icon_uri: None,
-                in_game: true, can_resume: true, guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false, recording: None,
+                in_game: true, can_resume: true, closing: false, guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false, recording: None,
                 can_switch_windows: false,
             }),
             settings_update_pending: false,
@@ -9397,7 +9517,7 @@ mod power_tests {
             active_route: MainMenuRoute::Home,
             running_game: Some(MainMenuRunningGame {
                 app_id, name: "Anonymous game".into(), icon_uri: None,
-                in_game: true, can_resume: true, guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
+                in_game: true, can_resume: true, closing: false, guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
             }),
             settings_update_pending: false,
         };
