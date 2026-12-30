@@ -960,13 +960,8 @@ impl Focus {
             target_rect
         } else {
             if self.ring_spring_id == self.current {
-                if self.ring_spring.is_animating() {
-                    // Continue active glide toward the focused item (and retarget if scrolling shifts it).
-                    self.ring_spring.set_target(target_rect, false);
-                } else {
-                    // Same settled focused item scrolling or resizing in place: track 1:1 with zero lag.
-                    self.ring_spring.snap_to(target_rect);
-                }
+                // Scroll or reflow moves the geometry, not the focus identity.
+                self.ring_spring.track_current_target(target_rect);
             } else {
                 self.ring_spring_id = self.current;
                 self.ring_spring.set_target(target_rect, false);

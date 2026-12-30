@@ -144,8 +144,11 @@ impl InputPermit {
 
     fn independent_navigation(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.epoch, &other.epoch)
-            && self.navigation_frame.is_some() && other.navigation_frame.is_some()
-            && self.navigation_frame != other.navigation_frame
+            && matches!(self.navigation_frame.zip(other.navigation_frame), Some((older, newer)) if older < newer)
+    }
+
+    fn at_or_before_navigation(&self, other: &Self) -> bool {
+        self.same_navigation_owner(other) && self.navigation_frame <= other.navigation_frame
     }
 
     fn current(&self) -> bool {
@@ -864,6 +867,8 @@ pub fn encode_wav_pcm16(samples: &[i16], sample_rate: u32) -> Vec<u8> {
 pub(crate) struct RateLimiter {
     last_played: Option<(Cue, Instant)>,
     last_owner: Option<InputPermit>,
+    // An intervening action must not let a retained focus frame play twice.
+    last_focus_owner: Option<InputPermit>,
     last_per_cue: [Option<Instant>; 4],
     focus_window: [Option<Instant>; MAX_FOCUS_CUES_PER_WINDOW],
     focus_head: usize,
@@ -876,6 +881,7 @@ impl Default for RateLimiter {
         Self {
             last_played: None,
             last_owner: None,
+            last_focus_owner: None,
             last_per_cue: [None; 4],
             focus_window: [None; MAX_FOCUS_CUES_PER_WINDOW],
             focus_head: 0,
@@ -911,8 +917,10 @@ impl RateLimiter {
 
     fn can_allow_item(&self, item: &QueuedCue, now: Instant) -> bool {
         let pair = self.last_owner.as_ref().zip(item.owner.as_ref());
-        if item.cue == Cue::FocusMove && self.last_played.is_some_and(|(cue, _)| cue == Cue::FocusMove)
-            && pair.is_some_and(|(last, next)| last.same_navigation(next)) {
+        if item.cue == Cue::FocusMove
+            && item.owner.as_ref().zip(self.last_focus_owner.as_ref())
+                .is_some_and(|(next, last)| next.at_or_before_navigation(last))
+        {
             return false;
         }
         let independent = item.cue == Cue::FocusMove
@@ -968,11 +976,14 @@ impl RateLimiter {
 
     fn record(&mut self, cue: Cue, now: Instant, owner: Option<InputPermit>) -> bool {
         self.last_played = Some((cue, now));
-        self.last_owner = owner;
-        self.last_per_cue[cue.index()] = Some(now);
         if cue == Cue::FocusMove {
+            if let Some(permit) = owner.as_ref().filter(|permit| permit.navigation_frame.is_some()) {
+                self.last_focus_owner = Some(permit.clone());
+            }
             Self::record_in_window(&mut self.focus_window, &mut self.focus_head, now);
         }
+        self.last_owner = owner;
+        self.last_per_cue[cue.index()] = Some(now);
         Self::record_in_window(&mut self.total_window, &mut self.total_head, now);
         true
     }
@@ -1570,6 +1581,38 @@ mod tests {
         assert!(mb.admit_playback(&second,t+dt*2));
         assert!(!mb.try_enqueue_owned(Cue::FocusMove,t+dt*2,Some(step(10))));
         assert!(mb.try_enqueue_owned(Cue::FocusMove,t+dt*3,Some(step(11))));
+    }
+
+    #[test]
+    fn late_focus_frames_never_replay_after_a_later_move_or_action() {
+        let mailbox = Mailbox::new();
+        let epoch = InputEpoch::default();
+        let start = Instant::now();
+        let ticket = |frame| epoch.permit(mailbox.master_generation())
+            .with_navigation(frame, mailbox.focus_generation.load(Ordering::Acquire));
+        let at = |ms| start + Duration::from_millis(ms);
+        let take = || mailbox.pending.lock().unwrap().take().unwrap();
+
+        assert!(mailbox.try_enqueue_owned(Cue::FocusMove, at(0), Some(ticket(11))));
+        // A stale frame must not be treated as the forward successor.
+        assert!(!mailbox.try_enqueue_owned(Cue::FocusMove, at(1), Some(ticket(10))));
+        assert!(mailbox.try_enqueue_owned(Cue::FocusMove, at(8), Some(ticket(12))));
+        assert!(mailbox.admit_playback(&take(), at(8)));
+        assert!(mailbox.admit_playback(&take(), at(9)));
+        assert!(!mailbox.try_enqueue_owned(Cue::FocusMove, at(10), Some(ticket(11))));
+
+        assert!(mailbox.try_enqueue_owned(Cue::Confirm, at(12), Some(ticket(13))));
+        assert!(mailbox.admit_playback(&take(), at(12)));
+        // The replay remains stale even once the action debounce is over.
+        assert!(!mailbox.try_enqueue_owned(Cue::FocusMove, at(60), Some(ticket(12))));
+        assert!(mailbox.try_enqueue_owned(Cue::FocusMove, at(61), Some(ticket(14))));
+        assert!(mailbox.admit_playback(&take(), at(61)));
+
+        mailbox.revoke_focus();
+        assert!(mailbox.try_enqueue_owned(Cue::Back, at(62), Some(ticket(15))));
+        assert!(mailbox.admit_playback(&take(), at(62)));
+        assert!(mailbox.try_enqueue_owned(Cue::FocusMove, at(68), Some(ticket(16))));
+        assert!(mailbox.admit_playback(&take(), at(68)));
     }
 
     #[test]

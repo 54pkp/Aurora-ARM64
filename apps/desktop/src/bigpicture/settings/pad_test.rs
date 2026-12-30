@@ -2006,6 +2006,17 @@ impl View {
         (!self.disconnected && self.live.is_some() && !remaining.is_zero()).then_some(remaining)
     }
 
+    fn clear_wizard_input_feedback(&mut self) {
+        // A quiet-looking gap is not an observed release. Retain the
+        // selected visit and already accepted exit, but no test history or
+        // physical hold may cross the gap.
+        self.live = None;
+        self.seen = Buttons::default();
+        self.opening = None;
+        self.armed.clear();
+        self.held = None;
+    }
+
     fn button_test_root(&self) -> bool { self.host == Some(TestOrigin::ExistingRoot) }
 
     fn selected_generation_current(&self, current: Option<u32>) -> bool {
@@ -2120,6 +2131,12 @@ impl View {
             // No report for a whole observation window is not a release.
             // Require a new baseline; a held-on-resume key is not a new test.
             self.forget_button_feedback();
+        } else if self.host == Some(TestOrigin::WizardObserve)
+            && self.live.is_some() && self.wizard_input_remaining(now).is_none()
+        {
+            // The first published report after a lapse is a new baseline,
+            // not evidence that Back stayed held between observations.
+            self.clear_wizard_input_feedback();
         }
         let back = if swap { 0x1000 } else { 0x2000 };
         let chosen_id = self.bound.as_deref().unwrap_or(chosen).id.trim();
@@ -3351,9 +3368,9 @@ fn input_test_at_with_clock(
         if let Some(remaining) = view.wizard_input_remaining(observation_now) {
             ui.ctx().request_repaint_after(remaining);
         } else {
-            // Keep the reselect/Back path, but never paint an expired range
-            // (or turn it into a neutral/centered sample).
-            view.live = None;
+            // Keep the reselect/Back path, but do not paint expired ranges,
+            // tested buttons or a hold indicator as current observations.
+            view.clear_wizard_input_feedback();
         }
     }
     if view.button_test_root() && !view.disconnected {
@@ -4288,6 +4305,98 @@ mod selection_tests {
         assert!(view.ingest_pads_with_generation(&chosen, &[], false, expired, |_| None));
         assert!(!view.ingest_pads_with_generation(&chosen, pads, false, expired, |_| Some(4)));
         assert!(view.disconnected && view.live.is_none());
+    }
+
+    #[test]
+    fn w52_stick_wizard_input_gap_rebaselines_buttons_and_back_hold() {
+        let now = Instant::now();
+        let pad = detected("synthetic-stick-gap", "Pad", "SDL3", 0);
+        let chosen = Device::from(&pad);
+        let tick = Duration::from_millis(1);
+        let half_hold = HOLD / 2;
+        for swap in [false, true] {
+            let back = if swap { 0x1000 } else { 0x2000 };
+            let confirm = if swap { 0x2000 } else { 0x1000 };
+            let mut view = View {
+                host: Some(TestOrigin::WizardObserve), selected_back_only: true,
+                transport: Some(pad.connection), generation: Some(7), ..View::default()
+            };
+            let publish = |view: &mut View, bits, at, generation| {
+                let mut sample = pad.clone();
+                sample.live.raw_buttons = bits;
+                view.ingest_pads_with_generation(&chosen, &[sample], swap, at, |_| Some(generation));
+            };
+            publish(&mut view, confirm, now, 7);
+            assert_eq!(view.seen.0, 0, "the entry Confirm is not tested");
+            publish(&mut view, 0, now + tick, 7);
+            let down = now + 2 * tick;
+            publish(&mut view, back, down, 7);
+            assert!(view.held.is_some());
+            assert_eq!(view.seen.0, u32::from(back));
+
+            // Paint expiry with no new physical release; cloned presentation
+            // cannot leak an old highlight or mutate the observer.
+            let resumed = down + HOLD;
+            assert!(view.wizard_input_remaining(resumed).is_none());
+            let mut painted = view.clone();
+            painted.clear_wizard_input_feedback();
+            assert!(painted.live.is_none() && painted.held.is_none() && painted.seen.0 == 0);
+            assert!(view.held.is_some() && view.live.is_some());
+            let revision = view.wizard_input_revision;
+            publish(&mut view, back | confirm, resumed, 7);
+            assert!(view.wizard_input_revision != revision);
+            assert!(view.held.is_none() && !view.exit && view.armed.is_empty());
+            assert_eq!(view.seen.0, 0, "the resumed held controls are baseline only");
+            publish(&mut view, back, resumed + tick, 7);
+            assert!(view.held.is_none() && !view.exit);
+
+            // A new release and continuously observed hold really can exit;
+            // its two half-hold observations each fit the freshness window.
+            publish(&mut view, 0, resumed + 2 * tick, 7);
+            let new_down = resumed + 3 * tick;
+            publish(&mut view, back, new_down, 7);
+            publish(&mut view, back, new_down + half_hold, 7);
+            assert!(!view.exit);
+            publish(&mut view, back, new_down + HOLD, 7);
+            assert!(view.exit);
+            publish(&mut view, back, new_down + HOLD + tick, 8);
+            assert!(view.disconnected && view.live.is_none() && view.held.is_none());
+            assert_eq!(view.seen.0, 0);
+        }
+    }
+
+    #[test]
+    fn w52_stick_wizard_waiting_and_lost_keep_only_visible_back_at_multiple_scales() {
+        let pad = detected(
+            "synthetic-stick-layout",
+            &"Calibration controller with a long device display name ".repeat(8),
+            "SDL3", 0,
+        );
+        let chosen = Device::from(&pad);
+        for (width, height) in [(640.0, 360.0), (1280.0, 720.0)] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+            for scale in [1.0, 1.25, 1.5] {
+                for disconnected in [false, true] {
+                    let ctx = Context::default();
+                    let view = View {
+                        host: Some(TestOrigin::WizardObserve), selected_back_only: true,
+                        disconnected, ..View::default()
+                    };
+                    let _ = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), ..Default::default()
+                    }, |ui| {
+                        assert_eq!(display::draw_with_gyro(
+                            ui, &Theme::default(), scale, &chosen, &view,
+                            PadCalibration::default(), false, false, None,
+                        ), (false, false, false));
+                    });
+                    let back = ctx.read_response(Id::unique("close-controller-test")).unwrap();
+                    assert!(back.rect.is_positive() && screen.contains_rect(back.rect));
+                    assert!(ctx.read_response(Id::unique("pad-test-vibration")).is_none());
+                    assert!(ctx.read_response(Id::unique("calibrate-gyro-drift")).is_none());
+                }
+            }
+        }
     }
 
     #[test]

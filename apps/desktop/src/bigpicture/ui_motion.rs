@@ -377,6 +377,19 @@ impl FocusRectSpring {
         self.entrance_sample = true;
     }
 
+    /// Update the live geometry of the same focused item without treating
+    /// scroll/reflow as a new focus change. A settled item tracks it directly.
+    pub(super) fn track_current_target(&mut self, target: Rect) {
+        if !rect_is_finite(target) {
+            return;
+        }
+        if self.animating {
+            self.target = Some(target);
+        } else {
+            self.snap_to(target);
+        }
+    }
+
     /// On a new target use the stable/predicted frame delta: time before the
     /// input or reversal belongs to the previous focus, not this new glide.
     /// Once in flight, use the actual frame delta even after a delayed
@@ -858,6 +871,38 @@ mod tests {
             assert!(!spring.is_animating());
             assert_eq!(spring.advance(0.008, false), Some(latest));
         }
+    }
+
+    #[test]
+    fn same_focus_scroll_does_not_restart_glide() {
+        let first = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(120.0, 64.0));
+        let next = first.translate(egui::vec2(160.0, 0.0));
+        let mut spring = FocusRectSpring::new();
+        spring.set_target(first, false);
+        spring.set_target(next, false);
+        assert!(spring.is_animating());
+
+        // Each scroll step is bigger than the geometry epsilon. It is still
+        // the same logical target and has the original 140 ms deadline.
+        for frame in 1..=14 {
+            let moving = next.translate(egui::vec2(0.0, frame as f32 * -1.5));
+            spring.track_current_target(moving);
+            let drawn = spring.advance_frame(0.010, 0.010, false).unwrap();
+            assert_eq!(spring.is_animating(), frame != 14, "frame {frame}");
+            if frame == 14 {
+                assert_eq!(drawn, moving);
+            }
+        }
+
+        let latest = next.translate(egui::vec2(0.0, -25.0));
+        spring.track_current_target(latest);
+        assert_eq!(spring.rect(), Some(latest));
+        assert!(!spring.is_animating());
+
+        spring.set_target(first, false); // a real reversal creates a new clock
+        assert!(spring.is_animating());
+        assert_eq!(spring.advance_frame(0.010, 6.0, true), Some(first));
+        assert!(!spring.is_animating());
     }
 
     #[test]
