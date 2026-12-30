@@ -4803,18 +4803,53 @@ fn w50_property_private_editor_receipt_never_crosses_beta_sort_and_hidden_tabs()
     }
 }
 
+#[derive(Clone)]
+struct PrivateBetaLocalBack {
+    scope: (model::SteamId, u64, AppId, u64, u64),
+    opener: Id,
+    viewport: egui::ViewportId,
+    wants_back: std::sync::Arc<dyn Fn(u64) -> bool + Send + Sync>,
+}
+
 fn private_beta_back_key(ctx: &egui::Context) -> Id {
     Id::unique(("w16-private-beta-back", ctx.viewport_id()))
 }
 
+fn private_beta_local_back_key(ctx: &egui::Context) -> Id {
+    Id::unique(("m29yd-private-beta-local-back", ctx.viewport_id()))
+}
+
 fn publish_private_beta_back(ctx: &egui::Context, receipt: PrivateBetaBackReceipt) {
     let key = private_beta_back_key(ctx);
-    ctx.data_mut(|data| data.insert_temp(key, receipt));
+    let local_key = private_beta_local_back_key(ctx);
+    ctx.data_mut(|data| {
+        data.remove::<PrivateBetaLocalBack>(local_key);
+        data.insert_temp(key, receipt);
+    });
+}
+
+fn publish_private_beta_local_back(
+    ctx: &egui::Context,
+    scope: (model::SteamId, u64, AppId, u64, u64),
+    opener: Id,
+    wants_back: std::sync::Arc<dyn Fn(u64) -> bool + Send + Sync>,
+) {
+    let key = private_beta_local_back_key(ctx);
+    let viewport = ctx.viewport_id();
+    ctx.data_mut(|data| {
+        data.insert_temp(key, PrivateBetaLocalBack { scope, opener, viewport, wants_back });
+    });
 }
 
 fn retire_private_beta_back(ctx: &egui::Context) {
     let key = private_beta_back_key(ctx);
-    ctx.data_mut(|data| data.remove::<PrivateBetaBackReceipt>(key));
+    let local_key = private_beta_local_back_key(ctx);
+    let edges_key = private_beta_edges_key(ctx);
+    ctx.data_mut(|data| {
+        data.remove::<PrivateBetaBackReceipt>(key);
+        data.remove::<PrivateBetaLocalBack>(local_key);
+        data.remove::<PrivateBetaEdges>(edges_key);
+    });
 }
 
 fn private_beta_binding(bp: &BigPicture, owner: Option<model::SteamId>, epoch: u64)
@@ -4851,6 +4886,31 @@ pub(crate) fn private_beta_editor_active(
             .is_some_and(|r| private_editor_binding(bp,owner,epoch,&r)
                 .is_some_and(|binding| r.viewport==ctx.viewport_id() && r.current(binding,frame)
                     && (r.is_live)(frame)))
+}
+
+/// Returns `true` when the active scoped editor has an open OSK sublayer
+/// (pinyin preedit or extended accent/tint popup) that must consume `B` inside
+/// `osk::draw_overlay` before a later `B` is allowed to close the editor.
+pub(crate) fn private_beta_editor_consumes_back(
+    bp: &BigPicture, ctx: &egui::Context, owner: Option<model::SteamId>, epoch: u64,
+) -> bool {
+    if !private_beta_editor_active(bp, ctx, owner, epoch) {
+        return false;
+    }
+    let frame = ctx.cumulative_frame_nr();
+    let key = private_beta_back_key(ctx);
+    let local_key = private_beta_local_back_key(ctx);
+    ctx.data(|d| {
+        let receipt = d.get_temp::<PrivateBetaBackReceipt>(key)?;
+        let local = d.get_temp::<PrivateBetaLocalBack>(local_key)?;
+        let binding = private_editor_binding(bp, owner, epoch, &receipt)?;
+        (local.scope == binding
+            && local.opener == receipt.opener
+            && local.viewport == ctx.viewport_id()
+            && (local.wants_back)(frame))
+            .then_some(true)
+    })
+    .unwrap_or(false)
 }
 
 fn private_input_fence_key(ctx: &egui::Context) -> Id {
@@ -4897,7 +4957,11 @@ pub(crate) fn prepare_private_beta_input(
     }
     // Revoke a stale editor even when its old owner/page is no longer current.
     // The opaque callback closes only the original instance, never a successor.
+    let local_key = private_beta_local_back_key(ctx);
+    let edges_key = private_beta_edges_key(ctx);
     let receipt = ctx.data_mut(|d| {
+        d.remove::<PrivateBetaLocalBack>(local_key);
+        d.remove::<PrivateBetaEdges>(edges_key);
         let receipt = d.get_temp::<PrivateBetaBackReceipt>(key)?;
         d.remove::<PrivateBetaBackReceipt>(key);
         Some(receipt)
@@ -4910,30 +4974,52 @@ pub(crate) fn prepare_private_beta_input(
     false
 }
 
-type PrivateBetaEdges = (u64, (model::SteamId, u64, AppId, u64, u64), Option<Dir>, bool);
+type PrivateBetaEdges = (u64, (model::SteamId, u64, AppId, u64, u64), osk::OskInput);
 
 fn private_beta_edges_key(ctx: &egui::Context) -> Id {
     Id::new(("w17-private-beta-edges", ctx.viewport_id()))
 }
 
+#[cfg(test)]
 pub(crate) fn route_private_beta_edges(ctx: &egui::Context, dir: Option<Dir>, confirm: bool) {
+    route_private_beta_osk(
+        ctx,
+        osk::OskInput {
+            dir,
+            confirm: confirm && dir.is_none(),
+            ..Default::default()
+        },
+    );
+}
+
+pub(crate) fn route_private_beta_osk(ctx: &egui::Context, mut input: osk::OskInput) {
     let receipt_key = private_beta_back_key(ctx);
     let receipt = ctx.data(|d| d.get_temp::<PrivateBetaBackReceipt>(receipt_key));
     if let Some(r) = receipt {
-        let event = (ctx.cumulative_pass_nr(), r.scope, dir, confirm && dir.is_none());
+        if input.dir.is_some() {
+            input.confirm = false;
+        }
+        let event = (ctx.cumulative_pass_nr(), r.scope, input);
         let key = private_beta_edges_key(ctx);
         ctx.data_mut(|d| d.insert_temp(key, event));
     }
 }
 
-fn take_private_beta_edges(
+fn take_private_beta_osk(
     ctx: &egui::Context, scope: Option<(model::SteamId, u64, AppId, u64, u64)>,
-) -> (Option<Dir>, bool) {
+) -> osk::OskInput {
     let key = private_beta_edges_key(ctx);
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| d.remove_temp::<PrivateBetaEdges>(key))
-        .filter(|(p, binding, _, _)| *p == pass && Some(*binding) == scope)
-        .map_or((None, false), |(_, _, dir, confirm)| (dir, confirm))
+        .filter(|(p, binding, _)| *p == pass && Some(*binding) == scope)
+        .map_or_else(Default::default, |(_, _, input)| input)
+}
+
+fn take_private_beta_edges(
+    ctx: &egui::Context, scope: Option<(model::SteamId, u64, AppId, u64, u64)>,
+) -> (Option<Dir>, bool) {
+    let input = take_private_beta_osk(ctx, scope);
+    (input.dir, input.confirm)
 }
 
 fn finish_private_beta_editor_back(bp: &mut BigPicture, ctx: &egui::Context, opener: Id) {
@@ -7405,13 +7491,14 @@ fn dlc_edit_copy(
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct DlcPayloadReadout {
     installed: bool,
     disk_bytes: Option<u64>,
     saved_enabled: bool,
 }
 
+#[cfg(test)]
 fn dlc_payload_readout(
     child: AppId,
     has_copy: bool,
@@ -7434,6 +7521,365 @@ fn dlc_payload_readout(
     // Steam's DLC row describes bytes on disk. Neither catalog estimates nor
     // queued, downloading or verifying bytes from the parent can support it.
     DlcPayloadReadout { installed, disk_bytes: total.filter(|&bytes| bytes > 0), saved_enabled }
+}
+
+/// Pre-aggregated per-DLC installation/size/preference table built in O(D + C + N)
+/// and cached across steady frames so 500-DLC redraws never repeat O(N*D + D^2) scans.
+struct DlcPayloadTable {
+    readouts: Vec<DlcPayloadReadout>,
+    sizes: Vec<Option<u64>>,
+    has_content: Vec<bool>,
+}
+
+#[derive(Default)]
+struct DlcPayloadCache {
+    key: Option<u64>,
+    table: Option<std::sync::Arc<DlcPayloadTable>>,
+    #[cfg(test)]
+    rebuilds: u64,
+}
+
+fn dlc_payload_table_key(
+    app_id: AppId,
+    has_copy: bool,
+    rows: &[(AppId, String)],
+    owned: Option<&model::OwnedApp>,
+    depots: &[local::manage::InstalledDepot],
+    snap: &crate::builtin::library::GameManageSnapshot,
+) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    app_id.hash(&mut hasher);
+    has_copy.hash(&mut hasher);
+    rows.len().hash(&mut hasher);
+    for (child, _) in rows {
+        child.hash(&mut hasher);
+    }
+    depots.len().hash(&mut hasher);
+    for d in depots {
+        d.depot.hash(&mut hasher);
+        d.manifest.hash(&mut hasher);
+        d.size.hash(&mut hasher);
+        d.dlc_app.hash(&mut hasher);
+    }
+    if let Some(owned) = owned {
+        owned.app_id.hash(&mut hasher);
+        owned.depots.len().hash(&mut hasher);
+        for d in &owned.depots {
+            d.dlc_app.hash(&mut hasher);
+        }
+    } else {
+        0u8.hash(&mut hasher);
+    }
+    snap.enabled_dlc.hash(&mut hasher);
+    snap.disabled_dlc.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn build_dlc_payload_table(
+    has_copy: bool,
+    rows: &[(AppId, String)],
+    owned: Option<&model::OwnedApp>,
+    depots: &[local::manage::InstalledDepot],
+    snap: &crate::builtin::library::GameManageSnapshot,
+) -> DlcPayloadTable {
+    use std::collections::{HashMap, HashSet};
+    let mut per_child: HashMap<AppId, (bool, Option<u64>)> = HashMap::new();
+    if has_copy && !depots.is_empty() {
+        let mut depot_counts: HashMap<u32, u32> = HashMap::with_capacity(depots.len());
+        for depot in depots {
+            *depot_counts.entry(depot.depot).or_insert(0) += 1;
+        }
+        for depot in depots {
+            let Some(child) = depot.dlc_app else { continue; };
+            let proven = depot.depot != 0
+                && depot.manifest != 0
+                && depot_counts.get(&depot.depot).copied().unwrap_or(0) == 1;
+            let entry = per_child.entry(child).or_insert((false, Some(0u64)));
+            entry.0 |= proven;
+            entry.1 = entry.1.and_then(|sum| {
+                (proven && depot.size > 0)
+                    .then(|| sum.checked_add(depot.size))
+                    .flatten()
+            });
+        }
+    }
+    let content_dlcs: HashSet<AppId> = owned
+        .map(|o| o.depots.iter().filter_map(|d| d.dlc_app).collect())
+        .unwrap_or_default();
+    let mut readouts = Vec::with_capacity(rows.len());
+    let mut sizes = Vec::with_capacity(rows.len());
+    let mut has_content = Vec::with_capacity(rows.len());
+    for &(child, _) in rows {
+        let (installed, total) = if has_copy {
+            per_child.get(&child).copied().unwrap_or((false, Some(0u64)))
+        } else {
+            (false, Some(0u64))
+        };
+        let has_catalog_depot = content_dlcs.contains(&child);
+        let saved_enabled = !snap.disabled_dlc.contains(&child)
+            && (!has_copy || !has_catalog_depot || installed || snap.enabled_dlc.contains(&child));
+        let disk_bytes = total.filter(|&bytes| bytes > 0);
+        readouts.push(DlcPayloadReadout { installed, disk_bytes, saved_enabled });
+        sizes.push(disk_bytes);
+        has_content.push(has_catalog_depot);
+    }
+    DlcPayloadTable { readouts, sizes, has_content }
+}
+
+fn dlc_payload_cache_handle(
+    ctx: &egui::Context,
+    app_id: AppId,
+) -> std::sync::Arc<std::sync::Mutex<DlcPayloadCache>> {
+    let key = Id::new(("m29yd-dlc-payload-table", ctx.viewport_id(), app_id));
+    ctx.data_mut(|d| {
+        if let Some(handle) = d.get_temp::<std::sync::Arc<std::sync::Mutex<DlcPayloadCache>>>(key) {
+            handle
+        } else {
+            let handle = std::sync::Arc::new(std::sync::Mutex::new(DlcPayloadCache::default()));
+            d.insert_temp(key, handle.clone());
+            handle
+        }
+    })
+}
+
+fn cached_dlc_payload_table(
+    ctx: &egui::Context,
+    app_id: AppId,
+    has_copy: bool,
+    rows: &[(AppId, String)],
+    owned: Option<&model::OwnedApp>,
+    depots: &[local::manage::InstalledDepot],
+    snap: &crate::builtin::library::GameManageSnapshot,
+) -> std::sync::Arc<DlcPayloadTable> {
+    let rev_key = dlc_payload_table_key(app_id, has_copy, rows, owned, depots, snap);
+    let handle = dlc_payload_cache_handle(ctx, app_id);
+    let mut cache = handle.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.key == Some(rev_key)
+        && let Some(table) = cache.table.as_ref().filter(|t| t.readouts.len() == rows.len())
+    {
+        return std::sync::Arc::clone(table);
+    }
+    let table = std::sync::Arc::new(build_dlc_payload_table(has_copy, rows, owned, depots, snap));
+    cache.key = Some(rev_key);
+    cache.table = Some(std::sync::Arc::clone(&table));
+    #[cfg(test)]
+    {
+        cache.rebuilds = cache.rebuilds.saturating_add(1);
+    }
+    table
+}
+
+struct DlcRowLayout {
+    height: f32,
+    pad: f32,
+    track_w: f32,
+    text_x: f32,
+    #[cfg(test)]
+    text_w: f32,
+    title_galley: std::sync::Arc<egui::Galley>,
+    sub_galley: Option<std::sync::Arc<egui::Galley>>,
+    content_top_offset: f32,
+    sub_gap: f32,
+}
+
+fn dlc_row_layout(
+    p: &egui::Painter,
+    width: f32,
+    base_h: f32,
+    label: &str,
+    sub: Option<&str>,
+    odin_body: bool,
+    s: f32,
+) -> DlcRowLayout {
+    let pad = if odin_body { (12.0 * s).min(width * 0.08) } else { 14.0 * s };
+    let track_w = if odin_body {
+        (SpMetrics::TOGGLE_WIDTH * s).min(width * 0.25)
+    } else {
+        (SpMetrics::TOGGLE_WIDTH * s).min((width - 2.0 * pad).max(0.0))
+    };
+    let text_x = pad;
+    let text_w = (width - 2.0 * pad - track_w - 12.0 * s).max(1.0);
+    let mut title_job = egui::text::LayoutJob::simple(
+        label.to_owned(),
+        w::font(SpTypography::FIELD_LABEL * s),
+        Color32::PLACEHOLDER,
+        text_w,
+    );
+    title_job.wrap.break_anywhere = true;
+    let title_galley = p.layout_job(title_job);
+    let sub_galley = sub.map(|text| {
+        let mut job = egui::text::LayoutJob::simple(
+            text.to_owned(),
+            w::font(SpTypography::FIELD_DESC * s),
+            Color32::PLACEHOLDER,
+            text_w,
+        );
+        job.wrap.break_anywhere = true;
+        p.layout_job(job)
+    });
+    let pad_y = (10.0 * s).max(6.0);
+    let sub_gap = 4.0 * s;
+    let content_h = title_galley.size().y
+        + sub_galley.as_ref().map_or(0.0, |g| sub_gap + g.size().y);
+    let height = base_h.max(paint::MIN_HIT_TARGET_PX).max(content_h + 2.0 * pad_y);
+    let content_top_offset = ((height - content_h) * 0.5).max(pad_y);
+    DlcRowLayout {
+        height,
+        pad,
+        track_w,
+        text_x,
+        #[cfg(test)]
+        text_w,
+        title_galley,
+        sub_galley,
+        content_top_offset,
+        sub_gap,
+    }
+}
+
+fn dlc_row_track_rect(rect: Rect, layout: &DlcRowLayout, has_sub: bool, s: f32) -> Rect {
+    let track_h = (SpMetrics::TOGGLE_HEIGHT * s).min(rect.height()).max(0.0);
+    let lo_y = rect.top() + track_h * 0.5;
+    let hi_y = (rect.bottom() - track_h * 0.5).max(lo_y);
+    let multiline = layout.title_galley.rows.len() > 1
+        || layout.sub_galley.as_ref().is_some_and(|g| g.rows.len() > 1);
+    let track_cy = if has_sub || multiline {
+        (rect.top() + 23.0 * s).clamp(lo_y, hi_y)
+    } else {
+        rect.center().y
+    };
+    Rect::from_center_size(
+        pos2(rect.right() - layout.pad - layout.track_w * 0.5, track_cy),
+        vec2(layout.track_w, track_h),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_dlc_toggle_row(
+    ui: &Ui,
+    focus: &mut Focus,
+    id: Id,
+    rect: Rect,
+    clip: Rect,
+    label: &str,
+    sub: Option<&str>,
+    layout: &DlcRowLayout,
+    on: Option<bool>,
+    active: bool,
+    odin_body: bool,
+    s: f32,
+) -> bool {
+    let hit = if active {
+        focus.item(ui, id, rect, clip, Place::Page)
+    } else {
+        if focus.current == Some(id) {
+            focus.take_press();
+            focus.current = None;
+        }
+        super::super::focus::Hit { focused: false, activated: false, glow: 0.0, response: None }
+    };
+    record_qa_focus_label(id, rect, clip, hit.focused, label);
+    if hit.focused {
+        focus.hide_ring();
+    }
+    if let Some(resp) = hit.response {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    let visible = rect.intersect(clip);
+    if visible.is_positive() {
+        let p = ui.painter().with_clip_rect(visible);
+        let cr = primitives::corner_radius(2.0 * s);
+        if odin_body {
+            let fill = if hit.focused { SpPalette::SETTINGS_FOCUS_END } else { SpPalette::GREYNEUTRAL_6 };
+            p.rect_filled(rect, cr, fill);
+        } else {
+            if hit.focused {
+                p.rect_filled(rect, cr, SpPalette::GREYNEUTRAL_8);
+            } else if hit.glow.is_finite() && hit.glow > 0.01 {
+                p.rect_filled(
+                    rect,
+                    cr,
+                    SpPalette::GREYNEUTRAL_8.gamma_multiply(hit.glow.clamp(0.0, 1.0) * 0.45),
+                );
+            }
+            p.line_segment(
+                [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
+                Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR),
+            );
+        }
+        let track = dlc_row_track_rect(rect, layout, sub.is_some(), s);
+        if let Some(on) = on {
+            let anim_t = mt38_direct_toggle_phase(
+                ui,
+                id.with("sp-dlc-row-toggle"),
+                track,
+                p.clip_rect(),
+                on,
+                false,
+            );
+            if hit.focused && odin_body {
+                let halo = track.expand(3.0 * s);
+                p.rect_filled(halo, primitives::corner_radius(halo.height() * 0.5), SpPalette::GREYNEUTRAL_11);
+            }
+            if !active && !odin_body {
+                let mut switch = p.clone();
+                switch.multiply_opacity(0.52);
+                primitives::sp_toggle(&switch, track, on, false, if on { 1.0 } else { 0.0 }, s);
+            } else {
+                primitives::sp_toggle(&p, track, on, hit.focused, anim_t, s);
+            }
+        } else {
+            p.rect_filled(track, primitives::corner_radius(track.height() * 0.5), SpPalette::GREYNEUTRAL_8);
+            paint::line(
+                &p,
+                track.center(),
+                Align2::CENTER_CENTER,
+                "?",
+                w::font(13.0 * s),
+                SpPalette::FIELD_LABEL,
+                track.width(),
+            );
+        }
+        let ink = if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
+        let sub_ink = if hit.focused {
+            SpPalette::FIELD_LABEL
+        } else if odin_body {
+            SpPalette::GREYNEUTRAL_12
+        } else {
+            SpPalette::GREYNEUTRAL_11
+        };
+        let text_left = rect.left() + layout.text_x;
+        let title_top = rect.top() + layout.content_top_offset;
+        paint::line_galley(
+            &p,
+            pos2(text_left, title_top),
+            Align2::LEFT_TOP,
+            label,
+            std::sync::Arc::clone(&layout.title_galley),
+            ink,
+        );
+        if let (Some(sub_text), Some(sub_galley)) = (sub, &layout.sub_galley) {
+            let sub_top = title_top + layout.title_galley.size().y + layout.sub_gap;
+            paint::line_galley(
+                &p,
+                pos2(text_left, sub_top),
+                Align2::LEFT_TOP,
+                sub_text,
+                std::sync::Arc::clone(sub_galley),
+                sub_ink,
+            );
+        }
+        if ui.is_visible() {
+            crate::shell::protect_visible_form_field(
+                ui.ctx(),
+                Some(visible.intersect(p.clip_rect())),
+                Some(track.intersect(p.clip_rect())),
+            );
+        }
+    }
+    hit.activated
 }
 
 fn dlc_payload_row_id(app: AppId, child: AppId) -> Id {
@@ -7530,6 +7976,116 @@ fn dlc_review_text(p: &egui::Painter, detail: &str, width: f32, s: f32) -> (f32,
     (offset, p.layout_job(job))
 }
 
+fn measure_dlc_action_width(p: &egui::Painter, label: &str, cta: bool, has_icon: bool, s: f32) -> f32 {
+    let pad_x = 14.0 * s;
+    let icon_gap = 8.0 * s;
+    let icon_w = if has_icon {
+        let icon_sz = if cta { 18.0 * s } else { 16.0 * s };
+        p.layout_no_wrap(icons::DOWNLOAD.to_owned(), w::font(icon_sz), Color32::WHITE).size().x + icon_gap
+    } else {
+        0.0
+    };
+    let text_w = if cta {
+        let upper = label.to_uppercase();
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            &upper,
+            0.0,
+            egui::TextFormat {
+                font_id: w::font_bold(SpTypography::PLAY_BUTTON * s),
+                extra_letter_spacing: 1.0 * s,
+                color: Color32::WHITE,
+                ..Default::default()
+            },
+        );
+        p.layout_job(job).size().x
+    } else {
+        let bold_w = paint::text_width(p, label, w::font_bold(SpTypography::FIELD_LABEL * s));
+        let reg_w = paint::text_width(p, label, w::font(SpTypography::FIELD_LABEL * s));
+        bold_w.max(reg_w)
+    };
+    (text_w + icon_w + pad_x * 2.0 + 4.0 * s)
+        .max(120.0 * s)
+        .max(paint::MIN_HIT_TARGET_PX)
+}
+
+fn locked_dlc_action_galley(
+    p: &egui::Painter,
+    state: &str,
+    width: f32,
+    s: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(
+        state.to_owned(),
+        w::font(SpTypography::FIELD_LABEL * s),
+        Color32::PLACEHOLDER,
+        (width - 16.0 * s).max(1.0),
+    );
+    job.halign = egui::Align::Center;
+    job.wrap.break_anywhere = true;
+    p.layout_job(job)
+}
+
+fn dlc_review_button_rects(
+    p: &egui::Painter,
+    left: f32,
+    y: f32,
+    width: f32,
+    cancel_label: &str,
+    confirm_label: &str,
+    confirm_cta: bool,
+    s: f32,
+) -> (Rect, Rect) {
+    let gap = (12.0 * s).min((width * 0.06).max(4.0));
+    let base_h = paint::row_height(48.0, s).max(paint::MIN_HIT_TARGET_PX);
+    let cancel_need = measure_dlc_action_width(p, cancel_label, false, true, s);
+    let confirm_need = measure_dlc_action_width(p, confirm_label, confirm_cta, confirm_cta, s);
+    if cancel_need + confirm_need + gap <= width {
+        let cancel_w = cancel_need.max(140.0 * s).min(width - confirm_need - gap);
+        let confirm_w = confirm_need.max(180.0 * s).min(width - cancel_w - gap);
+        let cancel_rect = Rect::from_min_size(pos2(left, y), vec2(cancel_w, base_h));
+        let confirm_rect = Rect::from_min_size(
+            pos2(cancel_rect.right() + gap, y),
+            vec2(confirm_w, base_h),
+        );
+        (cancel_rect, confirm_rect)
+    } else {
+        let confirm_h = if confirm_cta {
+            base_h
+        } else {
+            let galley = locked_dlc_action_galley(p, confirm_label, width, s);
+            base_h.max(galley.size().y + 16.0 * s)
+        };
+        let cancel_rect = Rect::from_min_size(pos2(left, y), vec2(width, base_h));
+        let confirm_rect = Rect::from_min_size(
+            pos2(left, cancel_rect.bottom() + gap),
+            vec2(width, confirm_h),
+        );
+        (cancel_rect, confirm_rect)
+    }
+}
+
+fn dlc_apply_button_rect(
+    p: &egui::Painter,
+    left: f32,
+    y: f32,
+    width: f32,
+    label: &str,
+    cta: bool,
+    s: f32,
+) -> Rect {
+    let base_h = paint::row_height(48.0, s).max(paint::MIN_HIT_TARGET_PX);
+    let need = measure_dlc_action_width(p, label, cta, cta, s);
+    let btn_w = need.max(240.0 * s).min(width);
+    let btn_h = if cta {
+        base_h
+    } else {
+        let galley = locked_dlc_action_galley(p, label, btn_w, s);
+        base_h.max(galley.size().y + 16.0 * s)
+    };
+    Rect::from_min_size(pos2(left, y), vec2(btn_w, btn_h))
+}
+
 fn paint_locked_dlc_action(
     ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, state: &str, s: f32,
 ) {
@@ -7543,9 +8099,15 @@ fn paint_locked_dlc_action(
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, false, state));
         let p = ui.painter().with_clip_rect(visible);
         p.rect_filled(rect, primitives::corner_radius(2.0 * s), Color32::from_rgb(0x3b, 0x3e, 0x43));
-        paint::line(&p, rect.center(), Align2::CENTER_CENTER, state,
-            w::font(SpTypography::FIELD_LABEL * s), SpPalette::GREYNEUTRAL_12,
-            (rect.width() - 16.0 * s).max(1.0));
+        let galley = locked_dlc_action_galley(&p, state, rect.width(), s);
+        paint::line_galley(
+            &p,
+            rect.center(),
+            Align2::CENTER_CENTER,
+            state,
+            galley,
+            SpPalette::GREYNEUTRAL_12,
+        );
     }
 }
 
@@ -8143,7 +8705,71 @@ fn property_view_clear(bp: &BigPicture, ui: &Ui, id: AppId, inline_confirm: bool
 }
 
 // Account privacy is a separate user-authorized route, never a local library flag.
-use super::super::screens::account_privacy::{Scope as AccountPrivacyScope, Status as AccountPrivacyStatus};
+use super::super::screens::account_privacy::{
+    ReviewMode as AccountPrivacyReviewMode, Scope as AccountPrivacyScope,
+    Status as AccountPrivacyStatus,
+};
+
+fn account_privacy_align_copy(private: bool, lang: i18n::Lang) -> (&'static str, &'static str, &'static str) {
+    use i18n::Lang;
+    if private {
+        match lang {
+            Lang::English => (
+                "Align all to current mark (Private)",
+                "Align all",
+                "The game is already marked as private, while some owned DLC differs. Confirming aligns the game and all owned DLC to Private on your Steam account. Local Aurora privacy is unchanged.",
+            ),
+            Lang::SimplifiedChinese => (
+                "全部对齐到当前标记（私密）",
+                "全部对齐",
+                "该游戏当前已标记为私密，但部分已拥有的 DLC 状态不同。确认后将在你的 Steam 账号上把该游戏及所有已拥有 DLC 全部对齐为私密。本地 Aurora 隐私保持不变。",
+            ),
+            Lang::Russian => (
+                "Выровнять все DLC (приватные)",
+                "Выровнять",
+                "Игра уже отмечена как приватная, но статус части купленных DLC отличается. Подтверждение выровняет игру и все купленные DLC как приватные в аккаунте Steam. Локальная приватность Aurora не изменится.",
+            ),
+            Lang::French => (
+                "Tout aligner sur Privé",
+                "Tout aligner",
+                "Le jeu est déjà marqué comme privé, mais certains DLC possédés diffèrent. Confirmer alignera le jeu et tous les DLC possédés sur Privé sur votre compte Steam. La confidentialité locale d’Aurora reste inchangée.",
+            ),
+            Lang::Spanish => (
+                "Alinear todo como privado",
+                "Alinear todo",
+                "El juego ya está marcado como privado, pero algunos DLC en propiedad difieren. Confirmar alineará el juego y todos los DLC en propiedad como privados en tu cuenta de Steam. La privacidad local de Aurora no cambia.",
+            ),
+        }
+    } else {
+        match lang {
+            Lang::English => (
+                "Align all to current mark (Not private)",
+                "Align all",
+                "The game is currently not marked as private, while some owned DLC differs. Confirming aligns the game and all owned DLC to Not marked as private on your Steam account. Local Aurora privacy is unchanged.",
+            ),
+            Lang::SimplifiedChinese => (
+                "全部对齐到当前标记（公开）",
+                "全部对齐",
+                "该游戏当前未标记为私密，但部分已拥有的 DLC 状态不同。确认后将在你的 Steam 账号上把该游戏及所有已拥有 DLC 全部对齐为未标记为私密。本地 Aurora 隐私保持不变。",
+            ),
+            Lang::Russian => (
+                "Выровнять все DLC (обычные)",
+                "Выровнять",
+                "Игра не отмечена как приватная, но статус части купленных DLC отличается. Подтверждение снимет отметку приватности с игры и всех купленных DLC в аккаунте Steam. Локальная приватность Aurora не изменится.",
+            ),
+            Lang::French => (
+                "Tout aligner sur Non privé",
+                "Tout aligner",
+                "Le jeu n’est actuellement pas marqué comme privé, mais certains DLC possédés diffèrent. Confirmer alignera le jeu et tous les DLC possédés sur Non privé sur votre compte Steam. La confidentialité locale d’Aurora reste inchangée.",
+            ),
+            Lang::Spanish => (
+                "Alinear todo como no privado",
+                "Alinear todo",
+                "El juego actualmente no está marcado como privado, pero algunos DLC en propiedad difieren. Confirmar alineará el juego y todos los DLC en propiedad como no privados en tu cuenta de Steam. La privacidad local de Aurora no cambia.",
+            ),
+        }
+    }
+}
 
 fn account_privacy_scope(bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId) -> Option<AccountPrivacyScope> {
     let foreign_confirm = bp.manage.confirm_uninstall || bp.manage.cleanup_plan.is_some()
@@ -8174,8 +8800,11 @@ fn account_privacy_text(ui: &Ui, area: Rect, clip: Rect, text: &str, s: f32) -> 
     h + 6.0 * s
 }
 
-fn account_privacy_action(ui: &mut Ui, focus: &mut Focus, row: Id, area: Rect, clip: Rect,
-    key: Option<Id>, label: &str, card: bool, s: f32) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn account_privacy_action_with_button(
+    ui: &mut Ui, focus: &mut Focus, row: Id, area: Rect, clip: Rect,
+    key: Option<Id>, label: &str, button_text: &str, card: bool, s: f32,
+) -> bool {
     // Same complete visible-row gesture as other Properties actions. Paint
     // the actual localized action, but keep its account-state-dependent text
     // out of generic QA focus exports.
@@ -8184,15 +8813,43 @@ fn account_privacy_action(ui: &mut Ui, focus: &mut Focus, row: Id, area: Rect, c
         record_qa_focus_label(row, area, clip, hit.focused, t!("Steam game privacy"));
         if hit.focused { focus.hide_ring(); }
         if let Some(response) = hit.response { response.on_hover_cursor(egui::CursorIcon::PointingHand); }
-        paint_properties_action_face(ui, area, clip, label, None, label, false, hit.focused, true, card, s);
+        paint_properties_action_face(ui, area, clip, label, None, button_text, false, hit.focused, true, card, s);
         hit.activated
     })
 }
 
+fn account_privacy_action(ui: &mut Ui, focus: &mut Focus, row: Id, area: Rect, clip: Rect,
+    key: Option<Id>, label: &str, card: bool, s: f32) -> bool {
+    account_privacy_action_with_button(ui, focus, row, area, clip, key, label, label, card, s)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_account_game_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId,
     area: Rect, clip: Rect, s: f32, card: bool, scope: Option<AccountPrivacyScope>) -> f32 {
+    let live_scope = account_privacy_scope(bp, ui, f, id);
+    paint_account_game_privacy_with_lang(
+        bp, ui, &f.app.state, &f.app.client, id, area, clip, s, card,
+        scope, live_scope, i18n::language(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_account_game_privacy_with_lang(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    state: &client::State,
+    client: &client::Client,
+    id: AppId,
+    area: Rect,
+    clip: Rect,
+    s: f32,
+    card: bool,
+    scope: Option<AccountPrivacyScope>,
+    live_scope: Option<AccountPrivacyScope>,
+    lang: i18n::Lang,
+) -> f32 {
     let frame = ui.ctx().cumulative_frame_nr();
-    let status = bp.manage.account_privacy.status(&f.app.state);
+    let status = bp.manage.account_privacy.status(state);
     let revision = bp.manage.account_privacy.revision();
     let key = scope.map(|scope| Id::new((scope, revision, status)));
     let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s).max(56.0 * s);
@@ -8200,12 +8857,13 @@ fn paint_account_game_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, i
     let row_at = |y| Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), row_h));
     let text_at = |y| Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), 1.0));
     let mut y = area.top();
-    let title = t!("Steam game privacy");
-    let heading = format!("{title}: {}", if scope.is_none() && !f.app.state.online() {
-        t!("Offline")
-    } else { status.label() });
+    let title = t!("Steam game privacy", @lang lang);
+    let heading = format!("{title}: {}", if scope.is_none() && !state.online() {
+        t!("Offline", @lang lang)
+    } else { status.label_for_lang(lang) });
     y += account_privacy_text(ui, text_at(y), clip, &heading, s);
     let action_id = Id::unique(("bp-steam-game-privacy", id));
+    let align_id = Id::unique(("bp-steam-game-privacy-align", id));
     let refresh_id = Id::unique(("bp-steam-game-privacy-refresh", id));
     let cancel_id = Id::unique(("bp-steam-game-privacy-cancel", id));
     let confirm_id = Id::unique(("bp-steam-game-privacy-confirm", id));
@@ -8218,18 +8876,32 @@ fn paint_account_game_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, i
         bp.focus.current = Some(refresh_id); bp.focus.by_pointer = false; bp.focus.moved = true;
         bp.preferred = Some(refresh_id);
     }
-    if let Some((desired, dlc, opener)) = bp.manage.account_privacy.review_details() {
-        let desired_label = if desired { t!("Mark as private") } else { t!("Unmark as private") };
-        let details = format!("{desired_label}\n{}\n{}\n{}: {dlc}",
-            t!("This changes the game and its owned DLC on your Steam account. Local Aurora privacy is unchanged."),
-            t!("This does not change Steam profile visibility or Steam Networking."),
-            t!("Owned DLC"));
+    if let Some((desired, dlc, opener, mode)) = bp.manage.account_privacy.review_details() {
+        let details = match mode {
+            AccountPrivacyReviewMode::Invert => {
+                let desired_label = if desired {
+                    t!("Mark as private", @lang lang)
+                } else {
+                    t!("Unmark as private", @lang lang)
+                };
+                format!("{desired_label}\n{}\n{}\n{}: {dlc}",
+                    t!("This changes the game and its owned DLC on your Steam account. Local Aurora privacy is unchanged.", @lang lang),
+                    t!("This does not change Steam profile visibility or Steam Networking.", @lang lang),
+                    t!("Owned DLC", @lang lang))
+            }
+            AccountPrivacyReviewMode::AlignDlcToGame => {
+                let (align_heading, _, align_note) = account_privacy_align_copy(desired, lang);
+                format!("{align_heading}\n{align_note}\n{}\n{}: {dlc}",
+                    t!("This does not change Steam profile visibility or Steam Networking.", @lang lang),
+                    t!("Owned DLC", @lang lang))
+            }
+        };
         y += account_privacy_text(ui, text_at(y), clip, &details, s);
         let cancel = account_privacy_action(ui, &mut bp.focus, cancel_id, row_at(y), clip,
-            key.map(|k| k.with("cancel")), t!("Cancel"), card, s);
+            key.map(|k| k.with("cancel")), t!("Cancel", @lang lang), card, s);
         y += row_h + gap;
         let confirm = account_privacy_action(ui, &mut bp.focus, confirm_id, row_at(y), clip,
-            key.map(|k| k.with("confirm")), t!("Confirm"), card, s);
+            key.map(|k| k.with("confirm")), t!("Confirm", @lang lang), card, s);
         y += row_h + gap;
         if cancel {
             bp.manage.account_privacy.cancel_review();
@@ -8238,39 +8910,53 @@ fn paint_account_game_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, i
             bp.preferred = Some(opener);
             ui.ctx().request_repaint();
         } else if confirm {
-            let live = account_privacy_scope(bp, ui, f, id);
-            bp.manage.account_privacy.confirm(live, &f.app.state, &f.app.client, frame, revision);
+            bp.manage.account_privacy.confirm(live_scope, state, client, frame, revision);
             bp.focus.take_press(); bp.focus.pause_frame();
             bp.focus.current = Some(refresh_id); bp.focus.by_pointer = false; bp.focus.moved = true;
             bp.preferred = Some(refresh_id);
             ui.ctx().request_repaint();
         }
     } else if let (Some(scope), AccountPrivacyStatus::Ready { private, dlc, mixed }) = (scope, status) {
-        let count = format!("{}: {dlc}{}", t!("Owned DLC"),
-            if mixed { format!("\n{}", t!("Owned DLC privacy differs from the game.")) } else { String::new() });
+        let count = format!("{}: {dlc}{}", t!("Owned DLC", @lang lang),
+            if mixed { format!("\n{}", t!("Owned DLC privacy differs from the game.", @lang lang)) } else { String::new() });
         y += account_privacy_text(ui, text_at(y), clip, &count, s);
-        let label = if private { t!("Unmark as private") } else { t!("Mark as private") };
+        let label = if private { t!("Unmark as private", @lang lang) } else { t!("Mark as private", @lang lang) };
         let change = account_privacy_action(ui, &mut bp.focus, action_id, row_at(y), clip,
             key.map(|k| k.with("review")), label, card, s);
         y += row_h + gap;
+        let align = if mixed && dlc > 0 {
+            let (align_title, align_button, _) = account_privacy_align_copy(private, lang);
+            let hit = account_privacy_action_with_button(ui, &mut bp.focus, align_id, row_at(y), clip,
+                key.map(|k| k.with("align")), align_title, align_button, card, s);
+            y += row_h + gap;
+            hit
+        } else {
+            false
+        };
         let refresh = account_privacy_action(ui, &mut bp.focus, refresh_id, row_at(y), clip,
-            key.map(|k| k.with("refresh")), t!("Refresh"), card, s);
+            key.map(|k| k.with("refresh")), t!("Refresh", @lang lang), card, s);
         y += row_h + gap;
-        if change && account_privacy_scope(bp, ui, f, id) == Some(scope)
-            && bp.manage.account_privacy.begin_review(scope, &f.app.state, frame, action_id, !private) {
+        if change && live_scope == Some(scope)
+            && bp.manage.account_privacy.begin_review(scope, state, frame, action_id, !private) {
             bp.focus.take_press(); bp.focus.pause_frame();
             bp.focus.current = Some(cancel_id); bp.focus.by_pointer = false; bp.focus.moved = true;
             bp.preferred = Some(cancel_id);
             ui.ctx().request_repaint();
-        } else if refresh && account_privacy_scope(bp, ui, f, id) == Some(scope) {
-            bp.manage.account_privacy.read(scope, &f.app.client, &f.app.state);
+        } else if align && live_scope == Some(scope)
+            && bp.manage.account_privacy.begin_review(scope, state, frame, align_id, private) {
+            bp.focus.take_press(); bp.focus.pause_frame();
+            bp.focus.current = Some(cancel_id); bp.focus.by_pointer = false; bp.focus.moved = true;
+            bp.preferred = Some(cancel_id);
+            ui.ctx().request_repaint();
+        } else if refresh && live_scope == Some(scope) {
+            bp.manage.account_privacy.read(scope, client, state);
         }
     } else if let Some(scope) = scope.filter(|_| !bp.manage.account_privacy.waiting()) {
         let refresh = account_privacy_action(ui, &mut bp.focus, refresh_id, row_at(y), clip,
-            key.map(|k| k.with("refresh")), t!("Refresh"), card, s);
+            key.map(|k| k.with("refresh")), t!("Refresh", @lang lang), card, s);
         y += row_h + gap;
-        if refresh && account_privacy_scope(bp, ui, f, id) == Some(scope) {
-            bp.manage.account_privacy.read(scope, &f.app.client, &f.app.state);
+        if refresh && live_scope == Some(scope) {
+            bp.manage.account_privacy.read(scope, client, state);
         }
     } else if scope.is_some() {
         // Keep the real return row registered while the readback is in
@@ -8281,13 +8967,13 @@ fn paint_account_game_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, i
             bp.focus.item(ui, refresh_id, rect, clip, Place::Page)
         }).inner;
         if hit.focused { bp.focus.hide_ring(); }
-        let label = t!("Refresh");
+        let label = t!("Refresh", @lang lang);
         paint_properties_action_face(ui, rect, clip, label, None, label,
             false, hit.focused, false, card, s);
         y += row_h + gap;
     } else {
         y += account_privacy_text(ui, text_at(y), clip,
-            t!("Steam game privacy requires current personal ownership and an online authorized session."), s);
+            t!("Steam game privacy requires current personal ownership and an online authorized session.", @lang lang), s);
     }
     if bp.manage.account_privacy.waiting() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
@@ -9271,6 +9957,7 @@ fn draw_properties_inner(
     let defer_copy = false;
     let offline_apply = client::STANDALONE_ARM && !f.app.state.online();
     let fresh_visit = bp.manage.app_id != Some(id);
+    bp.manage.observe_local_scan_rev(f.app.local_rev);
     bp.manage
         .refresh_if_needed(id, installed.as_ref(), &f.app.local.libraries, op_busy);
     let language_owner = identity::viewer(&f.app.state).filter(|_| !f.app.demo);
@@ -12032,11 +12719,15 @@ fn draw_properties_inner(
             if let Some((text, fraction)) = readout {
                 paint_property_transfer_readout(ui, clip, left, &mut y, width, s, &text, fraction);
             }
-            let sizes:Vec<_>=dlcs.iter().map(|(child,_)|{
-                let has_content=owned.as_ref().is_some_and(|o|o.depots.iter().any(|x|x.dlc_app==Some(*child)));
-                dlc_payload_readout(*child,edit_copy==DlcEditCopy::Verified,has_content,
-                    &bp.manage.installed_depots,&snap).disk_bytes
-            }).collect();
+            let payload_table = cached_dlc_payload_table(
+                ui.ctx(),
+                id,
+                edit_copy == DlcEditCopy::Verified,
+                &dlcs,
+                owned.as_ref(),
+                &bp.manage.installed_depots,
+                &snap,
+            );
             let view_clear=property_view_clear(bp,ui,id,false)&&!detail_dlc_handoff&&!copy_reset
                 && !bp.pin_modal_open()&&!bp.is_lock_screen_active()&&!bp.cloud_conflict.is_open()
                 && !bp.activate_product.is_open()&&!f.app.exiting&&bp.active;
@@ -12046,7 +12737,7 @@ fn draw_properties_inner(
             let row_fits = width >= paint::MIN_HIT_TARGET_PX;
             let transient_lock = dlc_busy && owner.is_some()
                 && edit_copy == DlcEditCopy::Verified && catalog_loaded;
-            let projection=dlc_view::draw(bp,ui,f,id,owner,catalog_loaded,&dlcs,&sizes,
+            let projection=dlc_view::draw(bp,ui,f,id,owner,catalog_loaded,&dlcs,&payload_table.sizes,
                 review,view_clear,!rows_read_only&&row_fits,transient_lock,
                 clip,left,&mut y,width,s);
             let presentation=content.with((bp.page_focus_epoch,ui.ctx().viewport_id(),
@@ -12088,25 +12779,15 @@ fn draw_properties_inner(
                     else{primitives::sp_row_info(&ui.painter().with_clip_rect(clip),rect,t!("DLC"),label,s);}
                     y=rect.bottom()+if odin_body{card_gap}else{0.0};
                 }
-                for &index in &projection.indices {
+                let base_item_h = if odin_body { card_detail_h } else { row_h.max(paint::MIN_HIT_TARGET_PX) };
+                let row_gap = if odin_body { card_gap } else { 0.0 };
+                let row_clip = clip.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+                for &index in projection.indices.iter() {
                     let (dlc_id,dlc_name)=&dlcs[index];
                     let dlc_id = *dlc_id;
                     let target = dlc_payload_row_id(id, dlc_id);
-                    let item_h = if odin_body { card_detail_h } else { row_h.max(paint::MIN_HIT_TARGET_PX) };
-                    let item_step = item_h + if odin_body { card_gap } else { 0.0 };
-                    let rect = Rect::from_min_size(pos2(left, y), vec2(width, item_h));
-                    let row_clip = clip.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
-                    if !rows_read_only && row_fits && !row_clip.intersects(rect) {
-                        retire_dlc_payload_input(ui.ctx(), target);
-                        bp.focus.item(ui, target, rect, Rect::NOTHING, Place::Page);
-                        y += item_step;
-                        continue;
-                    }
-                    let has_content = owned
-                        .as_ref()
-                        .is_some_and(|o| o.depots.iter().any(|x| x.dlc_app == Some(dlc_id)));
-                    let readout = dlc_payload_readout(dlc_id, edit_copy == DlcEditCopy::Verified, has_content,
-                        &bp.manage.installed_depots, &snap);
+                    let readout = &payload_table.readouts[index];
+                    let has_content = payload_table.has_content[index];
                     let sub = readout.disk_bytes.map(|bytes| format!("{}: {}", t!("Size on disk"), ui::bytes(bytes)));
                     if rows_read_only || !row_fits {
                         retire_dlc_payload_input(ui.ctx(), target);
@@ -12133,20 +12814,32 @@ fn draw_properties_inner(
                         };
                         let label = sub.as_deref().map_or_else(|| format!("{reason} · {status}"),
                             |size| format!("{reason} · {status} · {size}"));
-                        if odin_body {
-                            if bp.focus.current == Some(target) {
-                                bp.focus.take_press();
-                                bp.focus.current = None;
-                            }
+                        let row_layout = dlc_row_layout(
+                            ui.painter(), width, base_item_h, dlc_name, Some(&label), odin_body, s,
+                        );
+                        let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_layout.height));
+                        if row_clip.intersects(rect) {
                             // Preserve the formal card/neutral unknown track without
                             // ever making it a focusable or effective toggle.
-                            paint_properties_card_toggle_mode(ui, &mut bp.focus, target, rect, row_clip,
-                                dlc_name, Some(&label), known, false, s);
-                        } else {
-                            paint_locked_property(ui, &mut bp.focus, target, rect, row_clip,
-                                dlc_name, &label, false, s);
+                            paint_dlc_toggle_row(
+                                ui, &mut bp.focus, target, rect, row_clip,
+                                dlc_name, Some(&label), &row_layout, known, false, odin_body, s,
+                            );
+                        } else if bp.focus.current == Some(target) {
+                            bp.focus.take_press();
+                            bp.focus.current = None;
                         }
-                        y += item_step;
+                        y += row_layout.height + row_gap;
+                        continue;
+                    }
+                    let row_layout = dlc_row_layout(
+                        ui.painter(), width, base_item_h, dlc_name, sub.as_deref(), odin_body, s,
+                    );
+                    let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_layout.height));
+                    if !row_clip.intersects(rect) {
+                        retire_dlc_payload_input(ui.ctx(), target);
+                        bp.focus.item(ui, target, rect, Rect::NOTHING, Place::Page);
+                        y += row_layout.height + row_gap;
                         continue;
                     }
                     let on = bp.manage.dlc_draft.as_ref().map_or(readout.saved_enabled,
@@ -12155,25 +12848,16 @@ fn draw_properties_inner(
                         && !projection.blocked && property_view_clear(bp, ui, id, false))
                         .map(|owner| presentation.with((owner, f.app.state.launch_epoch, id,
                             bp.page_since.to_bits(), dlc_id, on)));
-                    let toggled = guarded_complete_property_row(ui,&mut bp.focus,target,rect,row_clip,row_scope,|ui,focus| if odin_body {
-                        paint_properties_card_toggle(
+                    let toggled = guarded_complete_property_row(ui,&mut bp.focus,target,rect,row_clip,row_scope,|ui,focus| {
+                        paint_dlc_toggle_row(
                             ui, focus, target, rect, row_clip,
-                            dlc_name, sub.as_deref(), on, s,
+                            dlc_name, sub.as_deref(), &row_layout, Some(on), true, odin_body, s,
                         )
-                    } else {
-                        // The legacy painter (including its divider, pill and
-                        // text) and click witness now share this exact row.
-                        let mut row_ui = ui.new_child(egui::UiBuilder::new().id_salt(target).max_rect(rect));
-                        row_ui.set_clip_rect(row_clip.intersect(rect));
-                        primitives::sp_row_toggle(
-                            &row_ui, focus, target, rect, row_clip,
-                            dlc_name, sub.as_deref(), on, s,
-                        ).activated
                     });
                     if toggled {
                         manage::toggle_dlc_draft(bp,dlc_id,!on);
                     }
-                    y += item_step;
+                    y += row_layout.height + row_gap;
                 }
 
                 if !rows_read_only && row_fits {
@@ -12245,12 +12929,29 @@ fn draw_properties_inner(
                             &mut bp.preferred,
                             &mut bp.focus.current,
                         );
-                        let btn_w = ((width - 12.0 * s) * 0.5).min(240.0 * s);
-                        let btn_h = paint::row_height(48.0, s);
-                        let cancel_rect = Rect::from_min_size(pos2(left, y), vec2(btn_w, btn_h));
-                        let confirm_rect = Rect::from_min_size(
-                            pos2(cancel_rect.right() + 12.0 * s, y),
-                            vec2(btn_w, btn_h),
+                        let confirm_id=Id::unique(("bp-manage-dlc-confirm",id));
+                        let review_scope=bp.manage.frozen_dlc.as_ref().filter(|_|!apply_locked
+                            && !detail_dlc_handoff && !copy_reset && !projection.blocked
+                            &&property_view_clear(bp,ui,id,false)).map(|frozen|presentation.with((frozen.draft.scope.owner,frozen.draft.scope.epoch,
+                            frozen.draft.scope.visit,id,&frozen.target_depots,&frozen.installed_depots,&frozen.choices,
+                            &frozen.request.branch,&frozen.request.language,&frozen.request.platform,frozen.release)));
+                        let confirm_enabled = review_scope.is_some() && can_confirm;
+                        let confirm_caption = if confirm_enabled {
+                            dlc_label
+                        } else if !can_confirm && !freeze_failed && !apply_locked {
+                            t!("No DLC changes to apply.")
+                        } else {
+                            dlc_label
+                        };
+                        let (cancel_rect, confirm_rect) = dlc_review_button_rects(
+                            ui.painter(),
+                            left,
+                            y,
+                            width,
+                            t!("Cancel"),
+                            confirm_caption,
+                            confirm_enabled,
+                            s,
                         );
                         let cancel_hit = primitives::sp_button(
                             ui,
@@ -12264,24 +12965,13 @@ fn draw_properties_inner(
                             None,
                             s,
                         );
-                        let confirm_id=Id::unique(("bp-manage-dlc-confirm",id));
-                        let review_scope=bp.manage.frozen_dlc.as_ref().filter(|_|!apply_locked
-                            && !detail_dlc_handoff && !copy_reset && !projection.blocked
-                            &&property_view_clear(bp,ui,id,false)).map(|frozen|presentation.with((frozen.draft.scope.owner,frozen.draft.scope.epoch,
-                            frozen.draft.scope.visit,id,&frozen.target_depots,&frozen.installed_depots,&frozen.choices,
-                            &frozen.request.branch,&frozen.request.language,&frozen.request.platform,frozen.release)));
-                        let confirm_active = if review_scope.is_some() && can_confirm {
+                        let confirm_active = if confirm_enabled {
                             guarded_complete_property_row(ui,&mut bp.focus,confirm_id,confirm_rect,clip,review_scope,|ui,focus|primitives::sp_button(
-                                ui,focus,confirm_id,confirm_rect,clip,Some(icons::DOWNLOAD),dlc_label,
+                                ui,focus,confirm_id,confirm_rect,clip,Some(icons::DOWNLOAD),confirm_caption,
                                 SpButtonKind::InstallBlue,None,s).activated)
                         } else {
                             retire_dlc_payload_input(ui.ctx(), confirm_id);
-                            let reason = if !can_confirm && !freeze_failed && !apply_locked {
-                                t!("No DLC changes to apply.")
-                            } else {
-                                dlc_label
-                            };
-                            paint_locked_dlc_action(ui, &mut bp.focus, confirm_id, confirm_rect, clip, reason, s);
+                            paint_locked_dlc_action(ui, &mut bp.focus, confirm_id, confirm_rect, clip, confirm_caption, s);
                             false
                         };
                         if cancel_hit.activated {
@@ -12307,9 +12997,14 @@ fn draw_properties_inner(
                             &mut bp.preferred,
                             &mut bp.focus.current,
                         );
-                        let btn_rect = Rect::from_min_size(
-                            pos2(left, y),
-                            vec2(width.min(280.0 * s), paint::row_height(48.0, s)),
+                        let btn_rect = dlc_apply_button_rect(
+                            ui.painter(),
+                            left,
+                            y,
+                            width,
+                            dlc_label,
+                            !apply_locked,
+                            s,
                         );
                         let apply_scope = owner.filter(|_| !apply_locked && !detail_dlc_handoff
                             && !copy_reset && !projection.blocked && property_view_clear(bp, ui, id, false))
@@ -12911,6 +13606,332 @@ mod tests {
                 assert!(text.size().x + offset <= 340.0);
             }
         }).textures_delta.clear();
+    }
+
+    #[test]
+    fn m29yd_dlc_long_title_and_buttons_reflow_all_locales_at_100_and_150pct() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                for lang in i18n::Lang::ALL {
+                    let long_title = match lang {
+                        i18n::Lang::English => "Deluxe Soundtrack & Complete Expansion Chapter Pack Edition With Bonus Maps 0001",
+                        i18n::Lang::SimplifiedChinese => "终极完整版扩展内容与豪华原声带特别收录合集包含全部地图武器皮肤及特典内容示例编号零一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥一二三四五六七八",
+                        i18n::Lang::Russian => "Полное расширение сюжета и коллекционный набор дополнительных карт и саундтреков",
+                        i18n::Lang::French => "Extension complète de campagne et pack collector de cartes et bande originale 01",
+                        i18n::Lang::Spanish => "Expansión completa de historia y paquete coleccionista de mapas y banda sonora 1",
+                    };
+                    assert!(long_title.chars().count() >= 80, "{lang:?} title < 80 chars");
+                    let sub_readonly = format!(
+                        "{} · {} · {}: {}",
+                        t!("Game is not installed", @lang lang),
+                        t!("Disabled", @lang lang),
+                        t!("Size on disk", @lang lang),
+                        ui::bytes(1_500_000_000),
+                    );
+                    for s in [1.0_f32, 1.5_f32] {
+                        let base_h = (64.0 * s).max(paint::MIN_HIT_TARGET_PX);
+                        for width in [900.0_f32, 620.0_f32, 500.0_f32] {
+                            for odin_body in [true, false] {
+                                let layout = dlc_row_layout(
+                                    ui.painter(),
+                                    width,
+                                    base_h,
+                                    long_title,
+                                    Some(&sub_readonly),
+                                    odin_body,
+                                    s,
+                                );
+                                assert!(!layout.title_galley.elided, "{lang:?} s={s} w={width} odin={odin_body}: title truncated");
+                                let sub_galley = layout.sub_galley.as_ref().expect("sub galley");
+                                assert!(!sub_galley.elided, "{lang:?} s={s} w={width} odin={odin_body}: sub truncated");
+                                let row_rect = Rect::from_min_size(pos2(24.0, 40.0), vec2(width, layout.height));
+                                let track = dlc_row_track_rect(row_rect, &layout, true, s);
+                                let text_right = row_rect.left() + layout.text_x + layout.text_w;
+                                assert!(text_right <= track.left() - 11.9 * s,
+                                    "{lang:?} s={s} w={width}: text overlaps toggle track");
+                                assert!(layout.title_galley.size().x <= layout.text_w + 1.0);
+                                assert!(sub_galley.size().x <= layout.text_w + 1.0);
+                                assert!(row_rect.height() >= paint::MIN_HIT_TARGET_PX);
+                                let text_bottom = row_rect.top()
+                                    + layout.content_top_offset
+                                    + layout.title_galley.size().y
+                                    + layout.sub_gap
+                                    + sub_galley.size().y;
+                                assert!(text_bottom <= row_rect.bottom() + 0.5,
+                                    "{lang:?} s={s} w={width}: wrapped text overflows card bottom");
+
+                                // Verify editable hit rect matches painted row rect.
+                                let mut focus = Focus::default();
+                                let row_id = Id::unique(("m29yd-row-hit", lang.code(), s.to_bits(), width.to_bits(), odin_body));
+                                focus.begin(ui, None, false);
+                                focus.current = Some(row_id);
+                                let _ = paint_dlc_toggle_row(
+                                    ui, &mut focus, row_id, row_rect, screen,
+                                    long_title, Some(&sub_readonly), &layout,
+                                    Some(true), true, odin_body, s,
+                                );
+                                let (hit_rect, _) = focus.focused().expect("editable DLC row registered");
+                                assert_eq!(hit_rect, row_rect, "DLC hit rect must match painted row rect");
+                            }
+
+                            // Verify review Cancel/Confirm and apply buttons across all localized captions.
+                            let cancel_lbl = t!("Cancel", @lang lang);
+                            let states = [
+                                (t!("Apply DLC changes", @lang lang), true),
+                                (t!("Save", @lang lang), true),
+                                (t!("Go online to apply changes", @lang lang), false),
+                                (t!("Download requested", @lang lang), false),
+                                (t!("No DLC changes to apply.", @lang lang), false),
+                                (t!("Unavailable", @lang lang), false),
+                                (t!("Busy", @lang lang), false),
+                            ];
+                            for (caption, is_cta) in states {
+                                let (cancel_r, confirm_r) = dlc_review_button_rects(
+                                    ui.painter(), 24.0, 200.0, width, cancel_lbl, caption, is_cta, s,
+                                );
+                                for r in [cancel_r, confirm_r] {
+                                    assert!(r.left() >= 24.0 - 0.01 && r.right() <= 24.0 + width + 0.01,
+                                        "{lang:?} '{caption}' s={s} w={width}: rect {r:?} out of bounds");
+                                    assert!(r.height() >= paint::MIN_HIT_TARGET_PX);
+                                }
+                                assert!(!cancel_r.intersects(confirm_r),
+                                    "{lang:?} '{caption}' s={s} w={width}: cancel/confirm collide");
+                                let cancel_need = measure_dlc_action_width(ui.painter(), cancel_lbl, false, true, s);
+                                if width >= cancel_need {
+                                    assert!(cancel_r.width() + 0.01 >= cancel_need,
+                                        "{lang:?} s={s} w={width}: cancel clipped");
+                                }
+                                if is_cta {
+                                    let confirm_need = measure_dlc_action_width(ui.painter(), caption, true, true, s);
+                                    if width >= confirm_need {
+                                        assert!(confirm_r.width() + 0.01 >= confirm_need,
+                                            "{lang:?} '{caption}' s={s} w={width}: confirm CTA clipped {} < {}", confirm_r.width(), confirm_need);
+                                    }
+                                } else {
+                                    let g = locked_dlc_action_galley(ui.painter(), caption, confirm_r.width(), s);
+                                    assert!(!g.elided && g.size().y + 15.5 * s <= confirm_r.height(),
+                                        "{lang:?} '{caption}' s={s} w={width}: locked confirm clipped");
+                                }
+
+                                let apply_r = dlc_apply_button_rect(ui.painter(), 24.0, 340.0, width, caption, is_cta, s);
+                                assert!(apply_r.left() >= 24.0 - 0.01 && apply_r.right() <= 24.0 + width + 0.01);
+                                assert!(apply_r.height() >= paint::MIN_HIT_TARGET_PX);
+                                if is_cta {
+                                    let need = measure_dlc_action_width(ui.painter(), caption, true, true, s);
+                                    if width >= need {
+                                        assert!(apply_r.width() + 0.01 >= need);
+                                    }
+                                } else {
+                                    let g = locked_dlc_action_galley(ui.painter(), caption, apply_r.width(), s);
+                                    assert!(!g.elided && g.size().y + 15.5 * s <= apply_r.height());
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        textures.finish(&mut out);
+    }
+
+    #[test]
+    fn m29yd_dlc_payload_table_builds_once_for_500_dlcs_over_60_frames() {
+        use crate::builtin::library::GameManageSnapshot;
+        let ctx = egui::Context::default();
+        let rows: Vec<(AppId, String)> = (0..500u32)
+            .map(|i| (30_000 + i, format!("Synthetic DLC {i:03}")))
+            .collect();
+        let mut snap = GameManageSnapshot::default();
+        snap.enabled_dlc.insert(30_001);
+        snap.disabled_dlc.insert(30_002);
+        let owned = model::OwnedApp {
+            app_id: 700,
+            depots: (0..250u32)
+                .map(|i| model::DepotInfo {
+                    id: 90_000 + i,
+                    dlc_app: Some(30_000 + i),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut depots: Vec<local::manage::InstalledDepot> = vec![
+            local::manage::InstalledDepot { depot: 80_000, manifest: 1, size: 100_000, dlc_app: None },
+            local::manage::InstalledDepot { depot: 90_001, manifest: 2, size: 1024, dlc_app: Some(30_001) },
+            local::manage::InstalledDepot { depot: 90_999, manifest: 2, size: 512, dlc_app: Some(30_001) },
+            local::manage::InstalledDepot { depot: 90_002, manifest: 3, size: 256, dlc_app: Some(30_002) },
+            local::manage::InstalledDepot { depot: 90_003, manifest: 4, size: 0, dlc_app: Some(30_003) },
+            local::manage::InstalledDepot { depot: 90_004, manifest: 0, size: 4096, dlc_app: Some(30_004) },
+            // Ambiguous duplicate depot id shared across two children.
+            local::manage::InstalledDepot { depot: 95_000, manifest: 5, size: 128, dlc_app: Some(30_005) },
+            local::manage::InstalledDepot { depot: 95_000, manifest: 5, size: 128, dlc_app: Some(30_006) },
+        ];
+
+        let first = cached_dlc_payload_table(&ctx, 700, true, &rows, Some(&owned), &depots, &snap);
+        for _ in 0..59 {
+            let next = cached_dlc_payload_table(&ctx, 700, true, &rows, Some(&owned), &depots, &snap);
+            assert!(std::sync::Arc::ptr_eq(&first, &next));
+        }
+        assert_eq!(dlc_payload_cache_handle(&ctx, 700).lock().unwrap().rebuilds, 1);
+
+        // Bit-for-bit parity with scalar dlc_payload_readout across all 500 entries.
+        for (idx, &(child, _)) in rows.iter().enumerate() {
+            let has_content = owned.depots.iter().any(|d| d.dlc_app == Some(child));
+            let expected = dlc_payload_readout(child, true, has_content, &depots, &snap);
+            assert_eq!(first.readouts[idx], expected, "mismatch at child {child}");
+            assert_eq!(first.sizes[idx], expected.disk_bytes);
+            assert_eq!(first.has_content[idx], has_content);
+        }
+
+        // Depot update invalidates and rebuilds immediately.
+        depots.push(local::manage::InstalledDepot {
+            depot: 90_010, manifest: 9, size: 8192, dlc_app: Some(30_010),
+        });
+        let updated = cached_dlc_payload_table(&ctx, 700, true, &rows, Some(&owned), &depots, &snap);
+        assert_eq!(dlc_payload_cache_handle(&ctx, 700).lock().unwrap().rebuilds, 2);
+        assert_eq!(updated.sizes[10], Some(8192));
+        assert!(updated.readouts[10].installed);
+    }
+
+    #[test]
+    fn m29yd_privacy_mixed_dlc_converge_ui_bidirectional_and_guards() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use client::{CurrentCatalogLicense, Event, Link};
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            for s in [1.0_f32, 1.5_f32] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ctx.set_pixels_per_point(s);
+                paint::set_reduced_motion_ctx(&ctx, true);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
+
+                let mut state = client::State::default();
+                state.apply(&Event::LoggedIn { steam_id: 7, account: "owner_a".into() });
+                state.apply(&Event::Link(Link::Online));
+                state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+                state.apply(&Event::Apps(vec![
+                    model::OwnedApp { app_id: 42, kind: "game".into(), ..Default::default() },
+                    model::OwnedApp { app_id: 100, kind: "dlc".into(), parent: Some(42), ..Default::default() },
+                    model::OwnedApp { app_id: 101, kind: "dlc".into(), parent: Some(42), ..Default::default() },
+                ]));
+                let receipt = |owner, epoch, turn, apps: &[AppId]| Event::CurrentCatalogLicense(
+                    CurrentCatalogLicense {
+                        owner, epoch, turn,
+                        apps: Some(std::sync::Arc::new(apps.iter().copied().collect())),
+                    },
+                );
+                state.apply(&receipt(7, 9, 1, &[42, 100, 101]));
+                let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+                let client = client::Client::from_sender(tx);
+
+                let mut bp = BigPicture::default();
+                bp.active = true;
+                bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                bp.sync_skin_with_ctx(&ctx);
+                bp.open(Page::GameManage(42), 0.0);
+                bp.manage.property_tab = GamePropertiesTab::Privacy;
+                let scope = AccountPrivacyScope { owner: 7, epoch: 9, app: 42, visit: Id::new("m29yd-priv-visit") };
+                let action_id = Id::unique(("bp-steam-game-privacy", 42u32));
+                let align_id = Id::unique(("bp-steam-game-privacy-align", 42u32));
+                let cancel_id = Id::unique(("bp-steam-game-privacy-cancel", 42u32));
+                let confirm_id = Id::unique(("bp-steam-game-privacy-confirm", 42u32));
+                let refresh_id = Id::unique(("bp-steam-game-privacy-refresh", 42u32));
+
+                let mut paint_step = |bp: &mut BigPicture, state: &client::State, live: Option<AccountPrivacyScope>, accept: bool| {
+                    let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+                    let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() };
+                    raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        bp.focus.begin(ui, None, accept);
+                        bp.manage.account_privacy.enter(live, ui.ctx().cumulative_frame_nr());
+                        let _ = paint_account_game_privacy_with_lang(
+                            bp, ui, state, &client, 42,
+                            Rect::from_min_size(pos2(300.0, 40.0), vec2(780.0, 1.0)),
+                            screen, s, true, live, live, lang,
+                        );
+                        let pref = bp.preferred.unwrap_or(refresh_id);
+                        bp.focus.end(&[pref], pref);
+                    });
+                    textures.finish(&mut out);
+                };
+
+                // 1. Non-mixed ready (private=true, mixed=false): no Align row exposed.
+                bp.manage.account_privacy.enter(Some(scope), 0);
+                bp.manage.account_privacy.inject_test_status(scope, AccountPrivacyStatus::Ready { private: true, dlc: 2, mixed: false });
+                paint_step(&mut bp, &state, Some(scope), false);
+                assert!(bp.focus.exists(action_id));
+                assert!(!bp.focus.exists(align_id), "non-mixed must not show align control ({lang:?} @{s})");
+                assert!(bp.focus.exists(refresh_id));
+
+                // 2. Mixed game=Private / DLC=Public: Align row appears alongside Invert;
+                //    activating Align enters dedicated review with Cancel focused first.
+                bp.manage.account_privacy.inject_test_status(scope, AccountPrivacyStatus::Ready { private: true, dlc: 2, mixed: true });
+                paint_step(&mut bp, &state, Some(scope), false);
+                assert!(bp.focus.exists(action_id) && bp.focus.exists(align_id) && bp.focus.exists(refresh_id));
+                bp.focus.current = Some(align_id);
+                paint_step(&mut bp, &state, Some(scope), false);
+                paint_step(&mut bp, &state, Some(scope), true);
+                assert_eq!(bp.manage.account_privacy.review_details(), Some((true, 2, align_id, AccountPrivacyReviewMode::AlignDlcToGame)));
+                assert_eq!(bp.focus.current, Some(cancel_id));
+
+                // Cancel review restores focus to align_id with zero writes.
+                paint_step(&mut bp, &state, Some(scope), false);
+                paint_step(&mut bp, &state, Some(scope), true);
+                assert!(!bp.manage.account_privacy.reviewing());
+                assert_eq!(bp.focus.current, Some(align_id));
+                assert!(bp.manage.account_privacy.take_test_confirm_writes().is_empty());
+
+                // Reopen Align review, then Back (`cancel_inline_confirm`) cancels with zero writes.
+                paint_step(&mut bp, &state, Some(scope), false);
+                paint_step(&mut bp, &state, Some(scope), false);
+                paint_step(&mut bp, &state, Some(scope), true);
+                assert!(bp.manage.account_privacy.reviewing());
+                assert!(bp.manage.cancel_inline_confirm(&mut bp.focus));
+                assert!(!bp.manage.account_privacy.reviewing());
+                assert_eq!(bp.focus.current, Some(align_id));
+                assert!(bp.manage.account_privacy.take_test_confirm_writes().is_empty());
+
+                // Reopen Align review and confirm on later frame -> records desired=true AlignDlcToGame.
+                paint_step(&mut bp, &state, Some(scope), false);
+                paint_step(&mut bp, &state, Some(scope), false);
+                paint_step(&mut bp, &state, Some(scope), true);
+                bp.focus.current = Some(confirm_id);
+                paint_step(&mut bp, &state, Some(scope), false);
+                paint_step(&mut bp, &state, Some(scope), true);
+                assert_eq!(
+                    bp.manage.account_privacy.take_test_confirm_writes(),
+                    vec![(scope, true, AccountPrivacyReviewMode::AlignDlcToGame)],
+                );
+                assert_eq!(
+                    bp.manage.account_privacy.apply_test_readback_outcome(
+                        scope, true, AccountPrivacyStatus::Ready { private: true, dlc: 2, mixed: true }
+                    ),
+                    AccountPrivacyStatus::Mismatch,
+                );
+
+                // 3. Mixed game=Public / DLC=Private: Align row opens desired=false AlignDlcToGame review.
+                bp.manage.account_privacy.inject_test_status(scope, AccountPrivacyStatus::Ready { private: false, dlc: 2, mixed: true });
+                bp.focus.current = Some(align_id);
+                paint_step(&mut bp, &state, Some(scope), false);
+                paint_step(&mut bp, &state, Some(scope), false);
+                paint_step(&mut bp, &state, Some(scope), true);
+                assert_eq!(bp.manage.account_privacy.review_details(), Some((false, 2, align_id, AccountPrivacyReviewMode::AlignDlcToGame)));
+
+                // Account switch retires open review with zero writes.
+                state.apply(&Event::LoggedIn { steam_id: 8, account: "owner_b".into() });
+                state.apply(&Event::Link(Link::Online));
+                state.apply(&Event::LaunchEpoch { owner: 8, epoch: 10 });
+                paint_step(&mut bp, &state, None, false);
+                assert!(!bp.manage.account_privacy.reviewing());
+                assert!(bp.manage.account_privacy.take_test_confirm_writes().is_empty());
+            }
+        }
     }
 
     #[test]

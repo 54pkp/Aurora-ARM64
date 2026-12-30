@@ -24,6 +24,7 @@ struct View{
     drawn_frame:Option<u64>,
     editor_closed_frame:Option<u64>,
     editor:Option<Editor>,
+    cache:dlc_filter::ProjectionCache,
 }
 struct Editor{
     opened:u64,
@@ -46,8 +47,10 @@ fn publish(ctx:&egui::Context,h:&Handle,scope:Binding,ed:&Editor){
     let opened=ed.opened;
     let weak=Arc::downgrade(h);
     let check=weak.clone();
+    let back_check=weak.clone();
+    let opener=field_id(scope);
     publish_private_beta_back(ctx,PrivateBetaBackReceipt{
-        scope,frame:ed.painted,opener:field_id(scope),viewport:ctx.viewport_id(),
+        scope,frame:ed.painted,opener,viewport:ctx.viewport_id(),
         is_live:Arc::new(move|frame|check.upgrade().is_some_and(|h|{
             let v=h.lock().unwrap_or_else(|e|e.into_inner());
             v.scope==Some(scope)&&v.editor.as_ref().is_some_and(|e|e.opened==opened
@@ -62,6 +65,14 @@ fn publish(ctx:&egui::Context,h:&Handle,scope:Binding,ed:&Editor){
             }else{false}
         })),
     });
+    publish_private_beta_local_back(ctx,scope,opener,Arc::new(move|frame|{
+        back_check.upgrade().is_some_and(|h|{
+            let v=h.lock().unwrap_or_else(|e|e.into_inner());
+            v.scope==Some(scope)&&v.editor.as_ref().is_some_and(|e|e.opened==opened
+                && (e.painted..=e.painted.saturating_add(1)).contains(&frame)
+                && (e.keyboard.composing() || e.keyboard.has_extended_popup()))
+        })
+    }));
 }
 pub(super) fn reserve_enter(ctx:&egui::Context){
     let pass=ctx.cumulative_pass_nr();
@@ -95,25 +106,56 @@ pub(super) fn catalog(state:&client::State,app:AppId)->Option<Vec<(AppId,String)
 
 #[derive(Clone,Copy,Debug)]
 struct Controls{field:Rect,clear:Rect,sort:Rect,bottom:f32}
-fn controls(left:f32,y:f32,width:f32,s:f32)->Controls{
+
+fn sort_label_for(sort:Sort,lang:i18n::Lang)->String{
+    match sort{
+        Sort::NameAsc=>format!("{} \u{2191}",t!("Name",@lang lang)),
+        Sort::NameDesc=>format!("{} \u{2193}",t!("Name",@lang lang)),
+        Sort::DiskDesc=>format!("{} \u{2193}",t!("Size on disk",@lang lang)),
+    }
+}
+
+fn measure_control_width(p:&egui::Painter,label:&str,min_w:f32,s:f32)->f32{
+    let active_w=paint::text_width(p,label,w::font_bold(SpTypography::FIELD_LABEL*s));
+    let muted_w=paint::text_width(p,label,w::font_semibold(16.0*s));
+    let pad_x=14.0*s;
+    (active_w.max(muted_w)+pad_x*2.0+4.0*s)
+        .max(min_w)
+        .max(paint::MIN_HIT_TARGET_PX)
+}
+
+fn controls_for_widths(left:f32,y:f32,width:f32,clear_need:f32,sort_need:f32,s:f32)->Controls{
     let h=paint::row_height(48.0,s).max(paint::MIN_HIT_TARGET_PX);
-    let gap=(8.0*s).min(width/12.0);
+    let gap=(8.0*s).min((width/12.0).max(0.0));
     let rect=|x,y,w|Rect::from_min_size(pos2(x,y),vec2(w,h));
-    let (field,clear,sort)=if width>=520.0*s{
-        let cw=(width*0.18).max(82.0*s);
-        let sw=(width*0.29).max(145.0*s);
-        (rect(left,y,width-cw-sw-2.0*gap),rect(left+width-cw-sw-gap,y,cw),rect(left+width-sw,y,sw))
-    }else if width>=280.0*s{
-        let cw=(width*0.32).max(82.0*s);
-        (rect(left,y,width),rect(left,y+h+gap,cw),rect(left+cw+gap,y+h+gap,width-cw-gap))
+    let field_min=(180.0*s).max(paint::MIN_HIT_TARGET_PX);
+    let (field,clear,sort)=if field_min+clear_need+sort_need+2.0*gap<=width{
+        let cw=clear_need;
+        let sw=sort_need;
+        let fw=width-cw-sw-2.0*gap;
+        (rect(left,y,fw),rect(left+fw+gap,y,cw),rect(left+fw+gap+cw+gap,y,sw))
+    }else if clear_need+sort_need+gap<=width{
+        let extra=width-clear_need-sort_need-gap;
+        let cw=clear_need+extra*0.35;
+        let sw=width-cw-gap;
+        (rect(left,y,width),rect(left,y+h+gap,cw),rect(left+cw+gap,y+h+gap,sw))
     }else{
         (rect(left,y,width),rect(left,y+h+gap,width),rect(left,y+2.0*(h+gap),width))
     };
     Controls{field,clear,sort,bottom:sort.bottom()+gap}
 }
 
+fn controls_measured(p:&egui::Painter,left:f32,y:f32,width:f32,lang:i18n::Lang,s:f32)->Controls{
+    let clear_need=measure_control_width(p,t!("Clear",@lang lang),82.0*s,s);
+    let sort_need=[Sort::NameAsc,Sort::NameDesc,Sort::DiskDesc]
+        .into_iter()
+        .map(|sort|measure_control_width(p,&sort_label_for(sort,lang),145.0*s,s))
+        .fold(145.0*s,f32::max);
+    controls_for_widths(left,y,width,clear_need,sort_need,s)
+}
+
 pub(super) struct Projection{
-    pub(super) indices:Vec<usize>,
+    pub(super) indices:Arc<[usize]>,
     pub(super) blocked:bool,
     pub(super) identity:Id,
     pub(super) status:Status,
@@ -125,16 +167,26 @@ fn restore_focus(bp:&mut BigPicture,ctx:&egui::Context,at:Id){
     bp.focus.by_pointer=false;bp.focus.moved=true;bp.preferred=Some(at);ctx.request_repaint();
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
     owner:Option<model::SteamId>,loaded:bool,rows:&[(AppId,String)],sizes:&[Option<u64>],
     review:bool,clear:bool,rows_actionable:bool,transient_lock:bool,
     clip:Rect,left:f32,y:&mut f32,width:f32,s:f32)->Projection{
+    draw_inner(bp,ui,f.app.state.launch_epoch,&f.t,f.now,i18n::language(),app,
+        owner,loaded,rows,sizes,review,clear,rows_actionable,transient_lock,clip,left,y,width,s)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Theme,now:f64,
+    lang:i18n::Lang,app:AppId,owner:Option<model::SteamId>,loaded:bool,rows:&[(AppId,String)],
+    sizes:&[Option<u64>],review:bool,clear:bool,rows_actionable:bool,transient_lock:bool,
+    clip:Rect,left:f32,y:&mut f32,width:f32,s:f32)->Projection{
     let ctx=ui.ctx().clone();let frame=ctx.cumulative_frame_nr();
-    let scope=binding(bp,owner,f.app.state.launch_epoch);
+    let scope=binding(bp,owner,launch_epoch);
     let h=handle(&ctx);let mut v=h.lock().unwrap_or_else(|e|e.into_inner());
     if v.scope!=scope{*v=View{scope,..Default::default()};}
     let Some(scope)=scope else{
-        let indices=dlc_filter::project(rows,sizes,"",Sort::NameAsc);
+        let indices=v.cache.project(rows,sizes,"",Sort::NameAsc);
         return Projection{status:dlc_filter::status(loaded,rows.len(),indices.len()),indices,blocked:true,identity:Id::new("dlc-unowned")};
     };
     if !v.drawn_frame.is_some_and(|last| frame.checked_sub(last).is_some_and(|gap| gap <= 1)) {
@@ -144,7 +196,7 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
     v.drawn_frame = Some(frame);
     let mut blocked=private_beta_input_fenced(&ctx);
     let mut changed=false;
-    let l=controls(left,*y,width,s);
+    let l=controls_measured(ui.painter(),left,*y,width,lang,s);
     let controls_visible=loaded&&!rows.is_empty()&&!review;
     let interactive=controls_visible&&clear;
     let visible=complete_row_clip(l.field,clip.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect()));
@@ -193,6 +245,7 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
                 });
             if opened_now{
                 let mut keyboard=osk::OskState::local_draft();
+                keyboard.configure_private_field_pinyin(true,lang==i18n::Lang::SimplifiedChinese);
                 keyboard.sync_target(field,&v.query);keyboard.reset_focus();
                 v.editor=Some(Editor{opened:frame,painted:frame,draft:v.query.clone(),keyboard,keyboard_shown:None});
                 fence_private_beta_input(&ctx);discard_private_beta_events(&ctx);bp.focus.take_press();
@@ -210,32 +263,40 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
         let editing=v.editor.is_some();let focused=bp.focus.current==Some(field);
         let fill=if focused||editing{SpPalette::FOCUS_BG}else{SpPalette::GREYNEUTRAL_6};
         p.rect_filled(l.field,primitives::corner_radius(2.0*s),fill);
-        let mut theme=f.t.clone();
+        let mut theme=frame_theme.clone();
         if focused||editing{theme.text=SpPalette::FOCUS_INK;theme.text_faint=SpPalette::GREYNEUTRAL_10;}
         let inner=l.field.shrink2(vec2((12.0*s).min(l.field.width()*0.12),4.0*s));
         let (text,caret,selected)=v.editor.as_ref().map_or((v.query.as_str(),v.query.chars().count(),false),
             |e|(e.draft.as_str(),e.keyboard.caret,e.keyboard.selected_all));
-        osk::paint_single_line_field(&p,inner,text,t!("Search"),w::font_semibold(18.0*s),
-            &theme,f.now,editing,caret,selected);
+        let search_label=t!("Search",@lang lang);
+        osk::paint_single_line_field(&p,inner,text,search_label,w::font_semibold(18.0*s),
+            &theme,now,editing,caret,selected);
         let clear_id=field.with("clear");let sort_id=field.with("sort");
-        let sort_label=match v.sort{Sort::NameAsc=>format!("{} \u{2191}",t!("Name")),
-            Sort::NameDesc=>format!("{} \u{2193}",t!("Name")),Sort::DiskDesc=>format!("{} \u{2193}",t!("Size on disk"))};
+        let clear_label=t!("Clear",@lang lang);
+        let sort_label=sort_label_for(v.sort,lang);
         if !editing && interactive {
             let sig=Id::new((scope,&v.query,v.sort,rows,s.to_bits(),ctx.pixels_per_point().to_bits()));
             let clear_hit=guarded_complete_property_row(ui,&mut bp.focus,clear_id,l.clear,clip,
                 (stable&&!blocked).then_some(sig.with("clear")),|ui,focus|primitives::sp_button(
-                ui,focus,clear_id,l.clear,clip,None,t!("Clear"),SpButtonKind::Neutral,None,s).activated);
+                ui,focus,clear_id,l.clear,clip,None,clear_label,SpButtonKind::Neutral,None,s).activated);
             let sort_hit=guarded_complete_property_row(ui,&mut bp.focus,sort_id,l.sort,clip,
                 (stable&&!blocked&&!clear_hit).then_some(sig.with("sort")),|ui,focus|primitives::sp_button(
                 ui,focus,sort_id,l.sort,clip,None,&sort_label,SpButtonKind::Neutral,None,s).activated);
-            if clear_hit {v.query.clear();changed=true;}
+            if clear_hit {
+                if !v.query.is_empty() {
+                    v.query.clear();
+                    changed=true;
+                }
+            }
             else if sort_hit {v.sort=v.sort.next();changed=true;}
         }else{
             // No underlying control is registered as clickable under the keyboard or unfocused cover.
-            for (rect,label) in [(l.clear,t!("Clear")),(l.sort,sort_label.as_str())]{
+            for (rect,label) in [(l.clear,clear_label),(l.sort,sort_label.as_str())]{
                 let p=ui.painter().with_clip_rect(rect.intersect(clip));
                 p.rect_filled(rect,primitives::corner_radius(2.0*s),SpPalette::GREYNEUTRAL_6);
-                paint::line(&p,rect.center(),Align2::CENTER_CENTER,label,w::font_semibold(16.0*s),SpPalette::GREYNEUTRAL_11,rect.width());
+                let pad_x=(14.0*s).min(rect.width()*0.12);
+                paint::line(&p,rect.center(),Align2::CENTER_CENTER,label,w::font_semibold(16.0*s),
+                    SpPalette::GREYNEUTRAL_11,(rect.width()-2.0*pad_x).max(1.0));
             }
         }
         let mut submit=None;
@@ -257,20 +318,41 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
             let before=ed.draft.clone();
             let was_composing=ed.keyboard.composing();
             let had_popup=ed.keyboard.has_extended_popup();
-            let (dir,confirm)=take_private_beta_edges(&ctx,Some(scope));
+            let mut osk_input=take_private_beta_osk(&ctx,Some(scope));
             let enter=take_enter(&ctx);
-            if armed{osk::edit_alias_physical(&mut ed.keyboard,&mut ed.draft,&ctx,96);}
-            else{discard_private_beta_events(&ctx);ed.keyboard.discard_presses();}
+            if armed && !osk_input.back {
+                osk::edit_alias_physical(&mut ed.keyboard,&mut ed.draft,&ctx,96);
+            } else {
+                discard_private_beta_events(&ctx);
+                if !armed { ed.keyboard.discard_presses(); }
+            }
             let editing=before!=ed.draft;
             let composing=ed.keyboard.composing();
+            let has_pad_input=osk_input.dir.is_some()||osk_input.confirm||osk_input.back
+                ||osk_input.x||osk_input.y||osk_input.lt||osk_input.rt
+                ||osk_input.lb||osk_input.rb||osk_input.l3;
+            let draw_input=if armed{
+                if osk_input.back{
+                    osk::OskInput{back:true,..Default::default()}
+                }else if editing{
+                    osk::OskInput::default()
+                }else{
+                    osk_input.confirm=osk_input.confirm&&osk_input.dir.is_none()&&!enter;
+                    if enter&&composing{osk_input.rt=true;}
+                    osk_input
+                }
+            }else{
+                Default::default()
+            };
             let mut overlay=ui.new_child(egui::UiBuilder::new().id_salt(field.with("osk")).max_rect(bounds));
             overlay.set_clip_rect(bounds);
-            let actions=osk::draw_overlay(&mut ed.keyboard,&overlay,&f.t,s,bounds,f.now,t!("Search"),
-                if armed{osk::OskInput{dir,confirm:confirm&&dir.is_none()&&!enter&&!editing,
-                    rt:enter&&composing,..Default::default()}}else{Default::default()});
+            let actions=osk::draw_overlay(&mut ed.keyboard,&overlay,frame_theme,s,bounds,now,
+                search_label,draw_input);
             if !armed{ed.keyboard.discard_presses();}
             if armed{
-                if enter&&!was_composing&&!composing&&!had_popup&&!editing&&dir.is_none()&&!confirm{submit=Some(ed.draft.clone());}
+                if enter&&!was_composing&&!composing&&!had_popup&&!editing&&!has_pad_input{
+                    submit=Some(ed.draft.clone());
+                }
                 for op in actions{
                     let out=osk::apply_overlay_action(&mut ed.keyboard,&mut ed.draft,op,Some(96),false);
                     if out.hide{cancel=true;break;}
@@ -285,7 +367,7 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
         }else if let Some(ed)=v.editor.as_ref(){publish(&ctx,&h,scope,ed);blocked=true;}
         *y=l.bottom;
     }
-    let indices=dlc_filter::project(rows,sizes,&v.query,v.sort);
+    let indices=v.cache.project(rows,sizes,&v.query,v.sort);
     let status=dlc_filter::status(loaded,rows.len(),indices.len());
     let mut next_focus = None;
     if changed {
@@ -337,7 +419,7 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
         restore_focus(bp,&ctx,target);
         blocked = true;
     }
-    let identity=Id::new((scope,&v.query,v.sort,&indices,loaded,s.to_bits(),ctx.pixels_per_point().to_bits()));
+    let identity=Id::new((scope,&v.query,v.sort,indices.as_ref(),loaded,s.to_bits(),ctx.pixels_per_point().to_bits()));
     Projection{indices,status,blocked,identity}
 }
 
@@ -572,16 +654,295 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
 #[cfg(test)]
 mod tests{
     use super::*;
+
     #[test]
     fn m25f_dlc_controls_reflow_without_colliding_at_150pct(){
-        for (width,s) in [(930.0,1.0),(500.0,1.5),(290.0,1.5),(240.0,1.5)]{
-            let l=controls(12.0,20.0,width,s);
-            for r in [l.field,l.clear,l.sort]{
-                assert!(r.left()>=12.0&&r.right()<=12.0+width+0.001&&r.height()>=paint::MIN_HIT_TARGET_PX);
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,800.0));
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let p=ui.painter();
+            for lang in i18n::Lang::ALL{
+                let clear_label=t!("Clear",@lang lang);
+                for (width,s) in [(930.0,1.0),(930.0,1.5),(620.0,1.0),(620.0,1.5),(500.0,1.5),(290.0,1.5),(240.0,1.5)]{
+                    let l=controls_measured(p,12.0,20.0,width,lang,s);
+                    for r in [l.field,l.clear,l.sort]{
+                        assert!(r.left()>=12.0-0.001&&r.right()<=12.0+width+0.001&&r.height()>=paint::MIN_HIT_TARGET_PX,
+                            "{lang:?} width={width} s={s}: rect {r:?} out of bounds");
+                    }
+                    assert!(!l.field.intersects(l.clear)&&!l.field.intersects(l.sort)&&!l.clear.intersects(l.sort),
+                        "{lang:?} width={width} s={s}: overlapping controls");
+                    // Whenever the row width can fit a button, measured layout must keep
+                    // localized Clear and all Sort labels unclipped (including 14*s horizontal padding).
+                    let clear_need=measure_control_width(p,clear_label,82.0*s,s);
+                    if width>=clear_need{
+                        assert!(l.clear.width()+0.01>=clear_need,
+                            "{lang:?} width={width} s={s}: clear clipped {} < {}",l.clear.width(),clear_need);
+                    }
+                    for sort in [Sort::NameAsc,Sort::NameDesc,Sort::DiskDesc]{
+                        let label=sort_label_for(sort,lang);
+                        let sort_need=measure_control_width(p,&label,145.0*s,s);
+                        if width>=sort_need{
+                            assert!(l.sort.width()+0.01>=sort_need,
+                                "{lang:?} {sort:?} '{label}' width={width} s={s}: sort clipped {} < {}",l.sort.width(),sort_need);
+                        }
+                    }
+                }
             }
-            assert!(!l.field.intersects(l.clear)&&!l.field.intersects(l.sort)&&!l.clear.intersects(l.sort));
+        });
+        textures.finish(&mut out);
+    }
+
+    #[test]
+    fn m29yd_dlc_osk_keys_and_composition_back_multiframe(){
+        use crate::bigpicture::input::Press;
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+
+        for (lang,is_zh) in [(i18n::Lang::English,false),(i18n::Lang::SimplifiedChinese,true)]{
+            for scale in [1.0_f32,1.5_f32]{
+                let ctx=egui::Context::default();
+                ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+                ctx.set_pixels_per_point(scale);
+                paint::set_reduced_motion_ctx(&ctx,true);
+                let mut textures=crate::test_textures::FrameTextures::default();
+                let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,800.0));
+                let mut bp=BigPicture::default();
+                bp.active=true;
+                bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                bp.sync_skin_with_ctx(&ctx);
+                bp.open(Page::GameManage(42),0.0);
+                bp.manage.property_tab=GamePropertiesTab::Dlc;
+                let scope=binding(&bp,Some(7),1).unwrap();
+                let field=field_id(scope);
+                let rows=vec![
+                    (101,"Alpha Pack".to_owned()),
+                    (102,"Beta Pack".to_owned()),
+                    (103,"\u{8349}\u{7a3f}\u{6269}\u{5c55}".to_owned()),
+                ];
+                let sizes=vec![Some(1024),Some(2048),Some(4096)];
+
+                let mut step=|bp:&mut BigPicture,presses:&[(Press,bool)],events:Vec<egui::Event>,accept_page:bool|->Option<(Press,bool)>{
+                    let now=1.0+ctx.cumulative_frame_nr() as f64/60.0;
+                    let mut raw=egui::RawInput{
+                        screen_rect:Some(screen),time:Some(now),focused:true,events,..Default::default()
+                    };
+                    raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused=Some(true);
+                    let mut parent_edge=None;
+                    let mut out=ctx.run_ui(raw,|ui|{
+                        let uctx=ui.ctx();
+                        let editing=prepare_private_beta_input(bp,uctx,Some(7),1,true);
+                        if editing{
+                            let local_back=private_beta_editor_consumes_back(bp,uctx,Some(7),1);
+                            let routed=crate::bigpicture::private_beta_input_batch_for(presses,local_back);
+                            if let Some(edge)=routed.parent{
+                                parent_edge=Some(edge);
+                                if edge.0==Press::B{
+                                    assert!(consume_private_beta_editor_back(bp,uctx,Some(7),1));
+                                }
+                            }else{
+                                route_private_beta_osk(uctx,routed.osk);
+                            }
+                        }
+                        bp.focus.begin(ui,None,accept_page&&!editing&&parent_edge.is_none());
+                        let mut y=80.0;
+                        let _=draw_inner(
+                            bp,ui,1,&ui::Theme::default(),now,lang,
+                            42,Some(7),true,&rows,&sizes,
+                            false,true,true,false,
+                            screen,24.0,&mut y,860.0,scale,
+                        );
+                        let pref=bp.preferred.unwrap_or(GamePropertiesTab::Dlc.id());
+                        bp.focus.end(&[pref],pref);
+                    });
+                    textures.finish(&mut out);
+                    parent_edge
+                };
+
+                // Open the DLC search editor cleanly on the Search field.
+                bp.focus.current=Some(field);
+                step(&mut bp,&[],vec![],false);
+                step(&mut bp,&[],vec![],false);
+                step(&mut bp,&[],vec![],true);
+                assert!(handle(&ctx).lock().unwrap().editor.is_some(),"{lang:?} @{scale}");
+                step(&mut bp,&[],vec![],false); // settle PropertiesInputShown so editor is armed
+
+                if !is_zh {
+                    // X backspaces, Y inserts space, LB/RB move caret, LT/L3 toggle shift/caps, RT submits.
+                    step(&mut bp,&[],vec![egui::Event::Text("ab".into())],false);
+                    assert_eq!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().draft,"ab");
+                    assert_eq!(step(&mut bp,&[(Press::Y,false)],vec![],false),None);
+                    assert_eq!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().draft,"ab ");
+                    assert_eq!(step(&mut bp,&[(Press::X,false)],vec![],false),None);
+                    assert_eq!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().draft,"ab");
+                    assert_eq!(step(&mut bp,&[(Press::X,false)],vec![],false),None);
+                    assert_eq!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().draft,"a");
+                    assert_eq!(step(&mut bp,&[(Press::Lb,false)],vec![],false),None);
+                    assert_eq!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().keyboard.caret,0);
+                    assert_eq!(step(&mut bp,&[(Press::Rb,false)],vec![],false),None);
+                    assert_eq!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().keyboard.caret,1);
+                    let shift_before=handle(&ctx).lock().unwrap().editor.as_ref().unwrap().keyboard.shift;
+                    let caps_before=handle(&ctx).lock().unwrap().editor.as_ref().unwrap().keyboard.caps;
+                    assert_eq!(step(&mut bp,&[(Press::Lt,false)],vec![],false),None);
+                    assert_ne!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().keyboard.shift,shift_before);
+                    assert_eq!(step(&mut bp,&[(Press::L3,false)],vec![],false),None);
+                    assert_ne!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().keyboard.caps,caps_before);
+
+                    // Extended accent popup: B cancels only the popup and preserves the draft.
+                    {
+                        let h=handle(&ctx);
+                        let mut v=h.lock().unwrap();
+                        let ed=v.editor.as_mut().unwrap();
+                        assert!(ed.keyboard.open_extended_popup(
+                            Id::unique("fixture-accent-a"),
+                            Rect::from_min_size(pos2(100.0,500.0),vec2(48.0,48.0)),
+                            'a',
+                        ));
+                        assert!(ed.keyboard.has_extended_popup());
+                    }
+                    assert_eq!(step(&mut bp,&[(Press::B,false)],vec![],false),None);
+                    {
+                        let h=handle(&ctx);
+                        let v=h.lock().unwrap();
+                        let ed=v.editor.as_ref().expect("B on extended popup must keep editor open");
+                        assert!(!ed.keyboard.has_extended_popup());
+                        assert_eq!(ed.draft,"a");
+                    }
+                    // RT submits draft into query and closes editor.
+                    assert_eq!(step(&mut bp,&[(Press::Rt,false)],vec![],false),None);
+                    assert!(handle(&ctx).lock().unwrap().editor.is_none());
+                    assert_eq!(handle(&ctx).lock().unwrap().query,"a");
+                    assert_eq!(bp.page(),Page::GameManage(42));
+                } else {
+                    // zh-CN Pinyin: type base draft, enter Pinyin composition via OSK home key ('g'),
+                    // verify B cancels only composition while preserving draft, then commit + RT submit.
+                    step(&mut bp,&[],vec![egui::Event::Text("\u{8349}\u{7a3f}".into())],false);
+                    assert_eq!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().draft,"\u{8349}\u{7a3f}");
+                    assert_eq!(step(&mut bp,&[(Press::A,false)],vec![],false),None);
+                    assert!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().keyboard.composing(),
+                        "zh-CN OSK letter press must enter pinyin composition @{scale}");
+                    // X while composing erases pinyin preedit without touching committed draft.
+                    assert_eq!(step(&mut bp,&[(Press::X,false)],vec![],false),None);
+                    {
+                        let h=handle(&ctx);
+                        let v=h.lock().unwrap();
+                        let ed=v.editor.as_ref().unwrap();
+                        assert!(!ed.keyboard.composing());
+                        assert_eq!(ed.draft,"\u{8349}\u{7a3f}");
+                    }
+                    // Re-enter pinyin composition; B must cancel only preedit and keep editor + draft.
+                    assert_eq!(step(&mut bp,&[(Press::A,false)],vec![],false),None);
+                    assert!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().keyboard.composing());
+                    assert_eq!(step(&mut bp,&[(Press::B,false)],vec![],false),None);
+                    {
+                        let h=handle(&ctx);
+                        let v=h.lock().unwrap();
+                        let ed=v.editor.as_ref().expect("B while composing pinyin must keep editor open");
+                        assert!(!ed.keyboard.composing());
+                        assert_eq!(ed.draft,"\u{8349}\u{7a3f}");
+                        assert!(v.query.is_empty());
+                    }
+                    // Compose 'ge' and press RT: first RT commits candidate (keeps editor open), second RT submits.
+                    assert_eq!(step(&mut bp,&[(Press::A,false)],vec![],false),None);
+                    {
+                        let h=handle(&ctx);
+                        let mut v=h.lock().unwrap();
+                        v.editor.as_mut().unwrap().keyboard.focus.current=Some(Id::unique(("bp-osk-k",1usize,3usize)));
+                    }
+                    assert_eq!(step(&mut bp,&[(Press::A,false)],vec![],false),None);
+                    assert!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().keyboard.composing());
+                    assert_eq!(step(&mut bp,&[(Press::Rt,false)],vec![],false),None);
+                    {
+                        let h=handle(&ctx);
+                        let v=h.lock().unwrap();
+                        let ed=v.editor.as_ref().expect("RT while composing commits candidate first");
+                        assert!(!ed.keyboard.composing());
+                        assert!(ed.draft.starts_with("\u{8349}\u{7a3f}") && ed.draft.chars().count()>2);
+                    }
+                    assert_eq!(step(&mut bp,&[(Press::Rt,false)],vec![],false),None);
+                    assert!(handle(&ctx).lock().unwrap().editor.is_none());
+                    assert!(handle(&ctx).lock().unwrap().query.starts_with("\u{8349}\u{7a3f}"));
+                    assert!(handle(&ctx).lock().unwrap().query.chars().count()>2);
+
+                    // Reopen, edit draft without composing, press B: now closes editor cleanly & restores opener.
+                    bp.focus.current=Some(field);
+                    step(&mut bp,&[],vec![],false);
+                    step(&mut bp,&[],vec![],false);
+                    step(&mut bp,&[],vec![],true);
+                    step(&mut bp,&[],vec![],false);
+                    let saved_query=handle(&ctx).lock().unwrap().query.clone();
+                    step(&mut bp,&[],vec![egui::Event::Text("discard".into())],false);
+                    assert_eq!(step(&mut bp,&[(Press::B,false)],vec![],false),Some((Press::B,false)));
+                    assert!(handle(&ctx).lock().unwrap().editor.is_none());
+                    assert_eq!(handle(&ctx).lock().unwrap().query,saved_query);
+                    assert_eq!(bp.focus.current,Some(field));
+                    assert_eq!(bp.page(),Page::GameManage(42));
+                }
+            }
         }
     }
+
+    #[test]
+    fn m29yd_dlc_view_caches_500_row_projection_and_empty_clear_is_noop(){
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        let ctx=egui::Context::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        paint::set_reduced_motion_ctx(&ctx,true);
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,800.0));
+        let mut bp=BigPicture::default();
+        bp.active=true;
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.sync_skin_with_ctx(&ctx);
+        bp.open(Page::GameManage(42),0.0);
+        bp.manage.property_tab=GamePropertiesTab::Dlc;
+        let scope=binding(&bp,Some(7),1).unwrap();
+        let field=field_id(scope);
+        let clear_id=field.with("clear");
+        let rows:Vec<(AppId,String)>=(0..500u32).map(|i|(20_000+i,format!("DLC Item {:03}",500-i))).collect();
+        let sizes:Vec<Option<u64>>=(0..500u64).map(|i|Some((i+1)*512)).collect();
+
+        let mut run_frame=|bp:&mut BigPicture,accept:bool|->bool{
+            let now=1.0+ctx.cumulative_frame_nr() as f64/60.0;
+            let mut raw=egui::RawInput{screen_rect:Some(screen),time:Some(now),focused:true,..Default::default()};
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused=Some(true);
+            let mut blocked=false;
+            let mut out=ctx.run_ui(raw,|ui|{
+                bp.focus.begin(ui,None,accept);
+                let mut y=80.0;
+                let proj=draw_inner(
+                    bp,ui,1,&ui::Theme::default(),now,i18n::Lang::English,
+                    42,Some(7),true,&rows,&sizes,
+                    false,true,true,false,
+                    screen,24.0,&mut y,860.0,1.0,
+                );
+                blocked=proj.blocked;
+                assert_eq!(proj.indices.len(),500);
+                let pref=bp.preferred.unwrap_or(GamePropertiesTab::Dlc.id());
+                bp.focus.end(&[pref],pref);
+            });
+            textures.finish(&mut out);
+            blocked
+        };
+
+        bp.focus.current=Some(clear_id);
+        for _ in 0..60{
+            let _=run_frame(&mut bp,false);
+        }
+        {
+            let h=handle(&ctx);
+            let v=h.lock().unwrap();
+            assert_eq!(v.cache.rebuilds(),1,"500 DLC steady redraw over 60 frames must build projection only once");
+            assert_eq!(v.cache.corpus_rebuilds(),1,"lowercase sort keys must build only once");
+        }
+
+        // Activating Clear while query is already empty must be a no-op (no focus steal, no 1-frame block).
+        assert_eq!(bp.focus.current,Some(clear_id));
+        let blocked=run_frame(&mut bp,true);
+        assert!(!blocked,"empty Clear must not trigger 1-frame input block");
+        assert_eq!(bp.focus.current,Some(clear_id),"empty Clear must not steal focus");
+        assert_eq!(handle(&ctx).lock().unwrap().cache.rebuilds(),1);
+    }
+
     #[test]
     fn m25f_dlc_catalog_distinguishes_unloaded_empty_and_current_rows(){
         let mut state=client::State::default();

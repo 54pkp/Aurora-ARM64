@@ -1,5 +1,8 @@
 //! Display-only DLC projection; the caller keeps the complete review corpus.
 use model::AppId;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) enum Sort {
@@ -24,23 +27,161 @@ pub(super) fn status(loaded: bool, full: usize, matching: usize) -> Status {
     else { Status::Available }
 }
 
-pub(super) fn project(rows: &[(AppId,String)], bytes: &[Option<u64>], query: &str, sort: Sort) -> Vec<usize> {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PreparedRow {
+    id: AppId,
+    lower_name: String,
+}
+
+type CorpusKey = (usize, u64, Option<AppId>, Option<AppId>);
+
+fn hash_corpus(rows: &[(AppId, String)]) -> CorpusKey {
+    let mut hasher = DefaultHasher::new();
+    rows.len().hash(&mut hasher);
+    for (id, name) in rows {
+        id.hash(&mut hasher);
+        name.hash(&mut hasher);
+    }
+    (
+        rows.len(),
+        hasher.finish(),
+        rows.first().map(|r| r.0),
+        rows.last().map(|r| r.0),
+    )
+}
+
+fn hash_bytes(bytes: &[Option<u64>]) -> (usize, u64) {
+    let mut hasher = DefaultHasher::new();
+    bytes.len().hash(&mut hasher);
+    for b in bytes {
+        b.hash(&mut hasher);
+    }
+    (bytes.len(), hasher.finish())
+}
+
+fn project_prepared(
+    prepared: &[PreparedRow],
+    bytes: &[Option<u64>],
+    query: &str,
+    sort: Sort,
+) -> Vec<usize> {
     let query = query.trim().to_lowercase();
-    let mut indices: Vec<_> = rows.iter().enumerate().filter(|(_, (id,name))|
-        query.is_empty() || name.to_lowercase().contains(&query) || id.to_string() == query)
-        .map(|(index,_)|index).collect();
-    indices.sort_by(|&a,&b| {
-        let (aid,an)=&rows[a]; let (bid,bn)=&rows[b];
-        let name=|| an.to_lowercase().cmp(&bn.to_lowercase());
-        let order=match sort {
+    let query_id = (!query.is_empty())
+        .then(|| query.parse::<AppId>().ok())
+        .flatten()
+        .filter(|id| id.to_string() == query);
+    let mut indices: Vec<_> = prepared
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            query.is_empty()
+                || row.lower_name.contains(&query)
+                || query_id == Some(row.id)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    indices.sort_by(|&a, &b| {
+        let pa = &prepared[a];
+        let pb = &prepared[b];
+        let name = || pa.lower_name.cmp(&pb.lower_name);
+        let order = match sort {
             Sort::NameAsc => name(),
             Sort::NameDesc => name().reverse(),
             // A missing/ambiguous size never acts like 0 bytes.
-            Sort::DiskDesc => bytes.get(b).copied().flatten().cmp(&bytes.get(a).copied().flatten()).then_with(name),
+            Sort::DiskDesc => bytes
+                .get(b)
+                .copied()
+                .flatten()
+                .cmp(&bytes.get(a).copied().flatten())
+                .then_with(name),
         };
-        order.then_with(||aid.cmp(bid))
+        order.then_with(|| pa.id.cmp(&pb.id))
     });
     indices
+}
+
+/// Cached display-only DLC projection with precomputed lowercase sort keys.
+/// Steady frames return an `Arc<[usize]>` clone with zero re-sorting and zero
+/// per-row heap allocations.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ProjectionCache {
+    corpus_key: Option<CorpusKey>,
+    prepared: Vec<PreparedRow>,
+    projection_key: Option<(CorpusKey, (usize, u64), Sort, String)>,
+    indices: Arc<[usize]>,
+    #[cfg(test)]
+    rebuilds: u64,
+    #[cfg(test)]
+    corpus_rebuilds: u64,
+}
+
+impl ProjectionCache {
+    pub(super) fn project(
+        &mut self,
+        rows: &[(AppId, String)],
+        bytes: &[Option<u64>],
+        query: &str,
+        sort: Sort,
+    ) -> Arc<[usize]> {
+        let corpus_key = hash_corpus(rows);
+        if self.corpus_key != Some(corpus_key) || self.prepared.len() != rows.len() {
+            self.prepared.clear();
+            self.prepared.reserve(rows.len());
+            for (id, name) in rows {
+                self.prepared.push(PreparedRow {
+                    id: *id,
+                    lower_name: name.to_lowercase(),
+                });
+            }
+            self.corpus_key = Some(corpus_key);
+            self.projection_key = None;
+            #[cfg(test)]
+            {
+                self.corpus_rebuilds = self.corpus_rebuilds.saturating_add(1);
+            }
+        }
+        let bytes_key = if sort == Sort::DiskDesc {
+            hash_bytes(bytes)
+        } else {
+            (0, 0)
+        };
+        if self.projection_key.as_ref().is_some_and(|(ck, bk, cached_sort, cached_query)| {
+            *ck == corpus_key
+                && *bk == bytes_key
+                && *cached_sort == sort
+                && cached_query == query
+        }) {
+            return Arc::clone(&self.indices);
+        }
+        let indices = project_prepared(&self.prepared, bytes, query, sort);
+        let shared: Arc<[usize]> = Arc::from(indices);
+        self.indices = Arc::clone(&shared);
+        self.projection_key = Some((corpus_key, bytes_key, sort, query.to_owned()));
+        #[cfg(test)]
+        {
+            self.rebuilds = self.rebuilds.saturating_add(1);
+        }
+        shared
+    }
+
+    #[cfg(test)]
+    pub(super) fn rebuilds(&self) -> u64 {
+        self.rebuilds
+    }
+
+    #[cfg(test)]
+    pub(super) fn corpus_rebuilds(&self) -> u64 {
+        self.corpus_rebuilds
+    }
+}
+
+#[cfg(test)]
+pub(super) fn project(rows: &[(AppId,String)], bytes: &[Option<u64>], query: &str, sort: Sort) -> Vec<usize> {
+    let prepared: Vec<_> = rows
+        .iter()
+        .map(|(id, name)| PreparedRow { id: *id, lower_name: name.to_lowercase() })
+        .collect();
+    project_prepared(&prepared, bytes, query, sort)
 }
 
 pub(super) fn restore_anchor(anchor: Option<AppId>, rows:&[(AppId,String)], indices:&[usize]) -> Option<AppId> {
@@ -70,5 +211,57 @@ mod tests {
         assert_eq!(status(true,0,0),Status::Empty);
         assert_eq!(status(true,4,0),Status::NoMatch);
         assert_eq!(status(true,4,1),Status::Available);
+    }
+
+    #[test]
+    fn m29yd_projection_cache_builds_once_across_60_steady_frames_for_500_dlcs() {
+        let rows: Vec<(AppId, String)> = (0..500u32)
+            .map(|i| {
+                let prefix = match i % 5 {
+                    0 => "Expansion",
+                    1 => "扩展内容",
+                    2 => "Дополнение",
+                    3 => "Contenu",
+                    _ => "Contenido",
+                };
+                (10_000 + i, format!("{prefix} Pack {:03}", 500 - i))
+            })
+            .collect();
+        let mut sizes: Vec<Option<u64>> = (0..500u64)
+            .map(|i| if i % 7 == 0 { None } else { Some((i + 1) * 1024) })
+            .collect();
+        let mut cache = ProjectionCache::default();
+        let first = cache.project(&rows, &sizes, "", Sort::DiskDesc);
+        assert_eq!(first.as_ref(), project(&rows, &sizes, "", Sort::DiskDesc).as_slice());
+        assert_eq!(cache.rebuilds(), 1);
+        assert_eq!(cache.corpus_rebuilds(), 1);
+
+        for _ in 0..59 {
+            let next = cache.project(&rows, &sizes, "", Sort::DiskDesc);
+            assert!(Arc::ptr_eq(&first, &next));
+        }
+        assert_eq!(cache.rebuilds(), 1, "60 steady frames must rebuild projection only once");
+        assert_eq!(cache.corpus_rebuilds(), 1, "lowercase corpus keys must build only once");
+
+        // Changing query or sort reuses lowercase corpus without re-lowering.
+        let filtered = cache.project(&rows, &sizes, "PACK 042", Sort::NameAsc);
+        assert_eq!(filtered.as_ref(), project(&rows, &sizes, "PACK 042", Sort::NameAsc).as_slice());
+        assert_eq!(cache.rebuilds(), 2);
+        assert_eq!(cache.corpus_rebuilds(), 1);
+
+        // Numeric query matches exact decimal AppId without leading zeros.
+        let by_id = cache.project(&rows, &sizes, "10042", Sort::NameAsc);
+        assert_eq!(by_id.len(), 1);
+        assert_eq!(rows[by_id[0]].0, 10042);
+        assert!(cache.project(&rows, &sizes, "010042", Sort::NameAsc).is_empty());
+
+        // Disk size update triggers rebuild in DiskDesc mode.
+        let before_disk = cache.project(&rows, &sizes, "", Sort::DiskDesc);
+        let rebuilds_before = cache.rebuilds();
+        sizes[0] = Some(999_999_999);
+        let after_disk = cache.project(&rows, &sizes, "", Sort::DiskDesc);
+        assert_eq!(cache.rebuilds(), rebuilds_before + 1);
+        assert_eq!(after_disk[0], 0);
+        assert_ne!(before_disk[0], 0);
     }
 }
