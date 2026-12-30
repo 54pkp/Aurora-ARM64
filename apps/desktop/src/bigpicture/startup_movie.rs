@@ -715,9 +715,11 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
     #[test]
     fn w50_preview_context_ticket_is_next_frame_only_and_consumed_or_retired() {
         let ctx=Context::default();
+        let mut textures = FrameTextures::default();
         let scope=Scope {owner:41,epoch:7};
         let visit=13;
         let id=8;
@@ -726,7 +728,7 @@ mod tests {
         let prefs=Prefs{owner:41,id:77,shuffle:true,resume:true};
         let request=|ctx:&Context,owner,epoch,visit,id,app_id,url:&str|
             enqueue_preview(ctx,Scope{owner,epoch},visit,Choice{id,app_id,url:url.into()},prefs);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx=ui.ctx();
             for (owner,epoch,id,app_id) in [(0,7,8,10),(41,0,8,10),(41,7,0,10),(41,7,8,0)] {
                 assert!(!request(ctx,owner,epoch,visit,id,app_id,witness));
@@ -744,22 +746,25 @@ mod tests {
             assert_eq!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).unwrap().choice.id,id);
             assert!(take_preview(ctx,scope,Some(scope),Some(visit)).is_none());
             assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_some());
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        });
+        textures.finish(&mut frame);
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx=ui.ctx();
             let accepted=take_preview(ctx,scope,Some(scope),Some(visit)).expect("fresh next frame");
             assert_eq!(accepted.choice,Choice{id,app_id,url:witness.into()});
             assert!(take_preview(ctx,scope,Some(scope),Some(visit)).is_none());
             assert!(request(ctx,scope.owner,scope.epoch,visit,id,app_id,witness));
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        });
+        textures.finish(&mut frame);
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx=ui.ctx();
             let next=Scope{owner:scope.owner,epoch:scope.epoch+1};
             assert!(take_preview(ctx,next,Some(scope),Some(visit)).is_none());
             assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_none());
             assert!(request(ctx,scope.owner,scope.epoch,visit,id,app_id,witness));
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        });
+        textures.finish(&mut frame);
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx=ui.ctx();
             assert!(take_preview(ctx,scope,Some(scope),Some(visit+1)).is_none());
             assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_none());
@@ -770,7 +775,8 @@ mod tests {
             assert!(request(ctx,scope.owner,scope.epoch,visit,id,app_id,witness));
             runtime.retire(ctx);
             assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_none());
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut frame);
     }
 
     #[test]
@@ -832,8 +838,10 @@ mod tests {
             key, physical_key: Some(key), pressed, repeat, modifiers: Default::default(),
         };
         let mut runtime = Runtime::default();
+        let mut textures = FrameTextures::default();
         let mut key_events = |events, check: &mut dyn FnMut(&mut Runtime, &Context)| {
-            ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| check(&mut runtime, ui.ctx())).textures_delta.clear();
+            let mut frame = ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| check(&mut runtime, ui.ctx()));
+            textures.finish(&mut frame);
         };
         use egui::Key::{ArrowDown, Enter, Escape, Space};
         key_events(vec![edge(Enter,true,false), edge(Escape,true,false), edge(Space,true,false)], &mut |rt,ctx| {
@@ -1057,8 +1065,10 @@ mod tests {
         let edge = |key, pressed, repeat| egui::Event::Key {
             key, physical_key: Some(key), pressed, repeat, modifiers: Default::default(),
         };
+        let mut textures = FrameTextures::default();
         let mut key_events = |events, check: &mut dyn FnMut(&mut Runtime, &Context)| {
-            ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| check(&mut rt, ui.ctx())).textures_delta.clear();
+            let mut frame = ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| check(&mut rt, ui.ctx()));
+            textures.finish(&mut frame);
         };
         key_events(vec![edge(Escape,true,false), edge(Enter,true,false)], &mut |rt,ctx| {
             assert_eq!(rt.finish_if_due(true, at), Some(FrameResult::Completed));
@@ -1106,8 +1116,10 @@ mod tests {
         let edge = |pressed, repeat| egui::Event::Key {
             key: Home, physical_key: Some(Home), pressed, repeat, modifiers: Default::default(),
         };
+        let mut textures = FrameTextures::default();
         let mut key_events = |events, check: &mut dyn FnMut(&mut Runtime, &Context)| {
-            ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| check(&mut rt, ui.ctx())).textures_delta.clear();
+            let mut frame = ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| check(&mut rt, ui.ctx()));
+            textures.finish(&mut frame);
         };
         key_events(vec![edge(true,false)], &mut |rt,ctx| rt.filter_handed_off_home(ctx, Some(scope), true));
         key_events(vec![edge(true,true)], &mut |rt,ctx| {

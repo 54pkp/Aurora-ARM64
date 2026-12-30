@@ -244,6 +244,7 @@ impl Cover {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
     #[test]
     fn w52_movie_resume_audio_follows_current_cover_and_not_retained_pixels() {
         let options = startup_options();
@@ -252,17 +253,19 @@ mod tests {
         let mut output = CoverOutput::default();
         let mut mutes = vec![];
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let tex = |width| Some((egui::TextureId::User(17), egui::vec2(width, 240.)));
         for (image, system_muted, ever) in [
             (None, false, false), (tex(0.), false, false), (tex(320.), false, true),
             (tex(320.), true, true), (None, false, true),
         ] {
             let mut last_mute = None;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let painted = Cover::layout(ui, screen, 1.).unwrap().paint(1., image);
                 output.submit(painted, system_muted, |mute| last_mute = Some(mute));
                 assert_eq!(output.ever_painted, ever);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut frame);
             mutes.push(last_mute.expect("cover submitted"));
         }
         assert_eq!(mutes, [true, true, false, true, true]);
@@ -328,7 +331,9 @@ mod tests {
     fn w52_start_intro_cover_records_only_valid_painted_texture() {
         let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 640.0));
         let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-        Context::default().run_ui(input, |ui| {
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let mut frame = ctx.run_ui(input, |ui| {
             assert!(!Cover::layout(ui, screen, 1.0).unwrap().paint(1.0, None));
             assert!(!Cover::layout(ui, screen, 1.0).unwrap().paint(
                 1.0,
@@ -338,12 +343,15 @@ mod tests {
                 1.0,
                 Some((egui::TextureId::User(42), egui::vec2(1280.0, 720.0))),
             ));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut frame);
     }
 
     #[test]
     fn w51_skip_stays_inside_the_visible_viewport() {
-        Context::default().run_ui(egui::RawInput::default(), |ui| {
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
             for (w,h) in [(1920.0,1080.0),(128.0,64.0),(96.0,36.0),(480.0,360.0)] {
                 let view=Rect::from_min_size(egui::pos2(35.,56.),egui::vec2(w,h));
                 let back=back_rect(view.shrink(16.0_f32.min(w*0.05).min(h*0.05)),
@@ -360,7 +368,8 @@ mod tests {
                     }
                 }
             }
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut frame);
     }
 
     #[test]
@@ -368,6 +377,7 @@ mod tests {
         let screen=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1280.,800.));
         for scale in [0.9,1.0,1.15,1.3,1.42,1.5] {
             let ctx=Context::default();
+            let mut textures = FrameTextures::default();
             let attempt=Instant::now();
             let mut pos=screen.center();
             for step in 0..5 {
@@ -377,7 +387,7 @@ mod tests {
                     input.events.push(egui::Event::PointerButton {pos,
                         button:egui::PointerButton::Primary,pressed:step%2==1,modifiers:Default::default()});
                 }
-                ctx.run_ui(input, |ui| {
+                let mut frame = ctx.run_ui(input, |ui| {
                     let cover = Cover::layout(ui, screen, scale).unwrap();
                     pos = cover.back.center();
                     // A release over the same rectangle from another attempt must not skip.
@@ -388,7 +398,8 @@ mod tests {
                     if !skipped {
                         cover.paint(scale, None);
                     }
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut frame);
             }
         }
     }

@@ -316,10 +316,12 @@ fn paint_fitted(p: &Painter, bounds: Rect, tex: Option<egui::load::SizedTexture>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     #[test]
     fn w52_m27i_intro_paints_title_help_and_status_in_separate_measured_lanes() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let title = "Startup Movie";
         let help = "Choose a custom movie when Steam starts.\nLoading inventory…";
         let mut output = ctx.run_ui(Default::default(), |ui| {
@@ -334,7 +336,7 @@ mod tests {
                 layout.paint(ui.painter(), r, Color32::WHITE, Color32::GRAY);
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         let painted = output.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(text) => Some(text),
             _ => None,
@@ -353,6 +355,7 @@ mod tests {
         use egui::{RawInput, Shape, TextureId, load::SizedTexture};
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let item = model::ProfileItemChoice { id: 7, app_id: 42,
             image: "items/42/poster.png".into(), ..Default::default() };
         let inventory = [item];
@@ -366,7 +369,7 @@ mod tests {
             texture: SizedTexture { id, size },
         }));
         let pending = Thumbnail::from_poll(Ok(egui::load::TexturePoll::Pending { size: None }));
-        let frame = |card, inventory: Option<&[model::ProfileItemChoice]>,
+        let mut frame = |card, inventory: Option<&[model::ProfileItemChoice]>,
                      expected_uri: Option<&str>, response: Thumbnail,
                      expected_texture: Option<TextureId>, has_brand: bool| {
             let mut requested = false;
@@ -379,7 +382,7 @@ mod tests {
                     response
                 });
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(requested, expected_uri.is_some());
             let mut painted = Vec::new();
             let mut bg = None;
