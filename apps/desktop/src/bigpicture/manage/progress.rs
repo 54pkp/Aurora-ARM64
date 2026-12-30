@@ -444,6 +444,36 @@ fn move_receipt_stage(phase: local::manage::MovePhase, in_flight: bool) -> MoveR
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn move_stop_phase_current(phase: local::manage::MovePhase, in_flight: bool, prior_stage: Option<u8>) -> bool {
+    phase.can_cancel() && move_receipt_stage(phase, in_flight) == MoveReceiptStage::Active
+        && move_sample(phase, MoveReceiptStage::Active, (0, 0))
+            .is_some_and(|sample| prior_stage.is_none_or(|old| sample.stage >= old))
+}
+
+// The Stop review must use the same current-ticket phase watermark as its
+// source row. A raw cancellable phase after the active marker retired is an
+// unresolved receipt, not fresh cancellation authority.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn move_stop_current(ctx: &egui::Context, snapshot: &client::odin_storage::MoveSnapshot,
+    in_flight: bool) -> bool {
+    let ticket = &snapshot.ticket;
+    let key = egui::Id::unique(("bp-manage-move-receipt", ticket.owner(), ticket.login_epoch(), ticket.app()));
+    let prior = ctx.data(|data| data.get_temp::<MoveReceiptWatermark>(key))
+        .filter(|old| old.ticket == *ticket).map(|old| old.receipt.stage);
+    move_stop_phase_current(snapshot.phase, in_flight, prior)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn move_inspection_needed(phase: local::manage::MovePhase, in_flight: bool, mounts: bool) -> bool {
+    use local::manage::MovePhase::*;
+    match move_receipt_stage(phase, in_flight) {
+        MoveReceiptStage::Active => !mounts,
+        MoveReceiptStage::AwaitingTerminal => true,
+        MoveReceiptStage::Terminal => matches!(phase, Failed | CancelledSourceRetained),
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn move_sample(
     phase: local::manage::MovePhase,
     state: MoveReceiptStage,
@@ -792,6 +822,24 @@ fn move_selected_source(ticket: &client::odin_storage::MoveTicket,
     selected.is_some_and(|game| ticket.matches_source(game))
         && at_source.next().is_some_and(|game| ticket.matches_source(game))
         && at_source.next().is_none()
+}
+
+// Scope the safe Storage navigation to the exact source copy and ticket.
+// Missing mounts make inspection useful but do not authorise a new move.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn move_inspection_target(bp: &super::BigPicture, f: &super::Frame, id: model::AppId,
+    ticket: &client::odin_storage::MoveTicket) -> Option<egui::Id> {
+    if f.app.demo || f.app.exiting || bp.page() != super::super::Page::GameManage(id) {
+        return None;
+    }
+    let state = &f.app.state;
+    let snapshot = accepted_move(state, id).filter(|snapshot| snapshot.ticket == *ticket)?;
+    if !move_selected_source(ticket, bp.installation(f.app, id), &f.app.local.installations) {
+        return None;
+    }
+    move_inspection_needed(snapshot.phase, state.moving.contains_key(&id),
+        super::move_ui::move_mounts_observed(f, ticket))
+        .then(|| egui::Id::unique(("manage-recovery-storage", state.steam_id, id)))
 }
 
 // A terminal receipt is historical; completion belongs to its exact
@@ -1252,9 +1300,15 @@ pub(super) fn show(
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if matches!(summary, Summary::MoveTerminal(local::manage::MovePhase::Failed
-        | local::manage::MovePhase::CancelledSourceRetained, _)) {
-        // Navigation only, never a new move or automatic retry. Transfer
-        // focus from the exact vanished Stop row, consuming its old press.
+        | local::manage::MovePhase::CancelledSourceRetained, _))
+        || (matches!(summary, Summary::MoveAwaitingStorage | Summary::MoveAwaitingReceipt)
+            && scoped_move.is_some_and(|snapshot| move_selected_source(
+                &snapshot.ticket, selected_copy, &f.app.local.installations)))
+    {
+        // Missing storage or an unresolved terminal publication can remove
+        // Stop without ending the worker. Offer inspection only for its
+        // exact source, never a new move or automatic retry. Transfer focus
+        // from the exact vanished Stop row, consuming its old press.
         if let Some(snapshot) = scoped_move
             && bp.focus.current == Some(super::move_ui::stop_row_id(&snapshot.ticket))
             && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
@@ -1419,6 +1473,29 @@ mod tests {
             assert_eq!(result.with_move_storage(false), result);
             assert!(!result.opens_downloads());
         }
+    }
+
+    #[test]
+    fn m26a_move_stop_requires_live_marker_and_nonregressing_ticket_phase() {
+        use local::manage::MovePhase::*;
+        for phase in [Preparing, Copying, CopiedSourceRetained, Publishing, Committing, StopRequested,
+            Completed, Cancelled, CancelledSourceRetained, Failed] {
+            assert!(!move_stop_phase_current(phase, false, None));
+            assert_eq!(move_stop_phase_current(phase, true, None), phase.can_cancel());
+        }
+        assert!(move_stop_phase_current(Copying, true, Some(1)));
+        assert!(!move_stop_phase_current(Copying, true, Some(3)));
+        assert!(!move_stop_phase_current(Copying, true, Some(6)));
+        assert!(move_stop_phase_current(CopiedSourceRetained, true, Some(2)));
+        assert!(!move_stop_phase_current(CopiedSourceRetained, true, Some(5)));
+        assert!(!move_inspection_needed(Copying, true, true));
+        assert!(move_inspection_needed(Copying, true, false)); // target lost, worker still busy
+        assert!(move_inspection_needed(Copying, false, true)); // split publication only
+        assert!(move_inspection_needed(Completed, true, true)); // terminal ahead of retirement
+        assert!(!move_inspection_needed(Completed, false, true));
+        assert!(!move_inspection_needed(Cancelled, false, true));
+        assert!(move_inspection_needed(Failed, false, false));
+        assert!(move_inspection_needed(CancelledSourceRetained, false, true));
     }
 
     #[test]

@@ -31,7 +31,7 @@
             };
             let returned_to_opener=bp.focus.current==Some(Id::unique(("bp-game-recording-settings",id)))
                 && f.now>=bp.page_since && f.now-bp.page_since<=0.5;
-            poll_recording_policy_warm(owner.filter(|_| !f.app.demo && !f.app.exiting
+            poll_recording_policy_warm(ui.ctx(),owner.filter(|_| !f.app.demo && !f.app.exiting
                 && property_view_clear(bp,ui,id,has_inline_confirm))
                 .map(|owner|warm_key(owner,bp.page_focus_epoch,bp.stack.len())),frame,returned_to_opener);
             let snapshot = try_recording_property_snapshot(f.app);
