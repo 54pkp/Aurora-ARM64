@@ -203,6 +203,7 @@ struct PaintDomain {
     hidden: Option<Arc<BTreeSet<u32>>>,
     view: Rect,
     body: Rect,
+    clip: Rect,
     ppp: f32,
     // Accessibility text scaling can change without changing pane geometry
     // or the native pixel ratio. Do not retain glyphs across that boundary.
@@ -315,12 +316,13 @@ impl BodyPaint {
         let pass = ctx.cumulative_pass_nr();
         let ppp = ctx.pixels_per_point();
         let layer = ui.layer_id();
+        let clip = visible_body_clip(ui, body);
         let domain = scope.filter(|_| {
             !boundary_blocked && now.is_finite() && view.is_finite() && body.is_finite()
-                && has_visible_body(ui, body)
+                && clip.is_positive()
                 && view.is_positive() && body.is_positive() && ppp.is_finite() && ppp > 0.0
         }).map(|scope| PaintDomain {
-            scope, hidden: hidden.cloned(), view, body, ppp,
+            scope, hidden: hidden.cloned(), view, body, clip, ppp,
             text_pct: super::settings_paint::native_text_scale_pct(ctx),
             viewport: ctx.viewport_id(), layer, boundary,
         });
@@ -453,18 +455,29 @@ impl BodyPaint {
         let ctx = ui.ctx();
         if interrupted || boundary_blocked || boundary != self.pending.domain.boundary
             || ctx.will_discard() || ctx.pixels_per_point() != self.pending.domain.ppp
-            || !has_visible_body(ui, self.body)
+            || visible_body_clip(ui, self.body) != self.pending.domain.clip
             || super::settings_paint::native_text_scale_pct(ctx) != self.pending.domain.text_pct
         {
             return;
         }
         let end = ctx.graphics(|g| g.get(self.layer).map_or(self.first, |l| l.next_idx()));
+        let clip = self.pending.domain.clip;
+        let has_live_ink = ctx.graphics(|g| {
+            g.get(self.layer).is_some_and(|list| {
+                list.all_entries()
+                    .skip(self.first.0)
+                    .take(end.0.saturating_sub(self.first.0))
+                    .any(|c| !matches!(&c.shape, Shape::Noop)
+                        && c.clip_rect.intersect(clip).is_positive())
+            })
+        });
+        // A mounted body can emit no ink (hidden, clipped or deferred).
+        // Do not replay an old layer or schedule its tail on such a pass,
+        // even if the previous tab still has a valid snapshot and clock.
+        if !has_live_ink {
+            return;
+        }
         if self.capture {
-            if end.0 == self.first.0 {
-                // A mounted body can emit no shapes (hidden/deferred draw).
-                // Do not create a synthetic entrance or a repaint lease.
-                return;
-            }
             let outgoing = self.pending.timeline.sample(self.now);
             // A redirect can land exactly on the clear boundary of the
             // previous entrance. There is then no visible ink to exit again.
@@ -513,7 +526,7 @@ impl BodyPaint {
                         let list = g.entry(self.layer);
                         for i in self.first.0..end.0 {
                             list.mutate_shape(ShapeIdx(i), |c| {
-                                translate_fade(c, self.body, self.pending.domain.view.width() * off, alpha)
+                                translate_fade(c, clip, self.pending.domain.view.width() * off, alpha)
                             });
                         }
                     });
@@ -555,7 +568,7 @@ impl BodyPaint {
                             let mut paint = old.clone();
                             translate_fade(
                                 &mut paint,
-                                self.body,
+                                clip,
                                 self.pending.domain.view.width() * off,
                                 alpha,
                             );
@@ -571,7 +584,7 @@ impl BodyPaint {
                         let list = g.entry(self.layer);
                         for i in self.first.0..end.0 {
                             list.mutate_shape(ShapeIdx(i), |c| {
-                                translate_fade(c, self.body, self.pending.domain.view.width() * off, alpha)
+                                translate_fade(c, clip, self.pending.domain.view.width() * off, alpha)
                             });
                         }
                     });
@@ -592,8 +605,13 @@ impl BodyPaint {
     }
 }
 
-fn has_visible_body(ui: &Ui, body: Rect) -> bool {
-    ui.is_visible() && body.intersect(ui.clip_rect()).is_positive()
+fn visible_body_clip(ui: &Ui, body: Rect) -> Rect {
+    let clip = body.intersect(ui.clip_rect());
+    if ui.is_visible() && clip.is_finite() && clip.is_positive() {
+        clip
+    } else {
+        Rect::NOTHING
+    }
 }
 
 fn transformable(s: &Shape) -> bool {
@@ -942,6 +960,65 @@ mod tests {
         assert_eq!(empty, (true, false, Duration::MAX), "an empty capture has no live entry to repaint");
         let invisible = run(0.08, view, true, 0, Some((1, 1.0)), true);
         assert_eq!(invisible, idle, "positive body geometry does not make a hidden UI visible");
+    }
+
+    #[test]
+    fn m26c_tab_lease_retires_on_partial_clip_or_no_live_ink() {
+        for hz in [60.0, 120.0] {
+            for edge in 0..4 {
+                let ctx = Context::default();
+                let key = Id::new("m26c-live-tab-ink");
+                let scope = Some(Id::new("same-visit"));
+                let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+                let narrow = Rect::from_min_max(egui::pos2(300.0, 0.0), view.max);
+                let paint = |time, clip, current, switch, kind: u8| {
+                    let mut first = true;
+                    let mut output = ctx.run_ui(egui::RawInput {
+                        time: Some(time),
+                        screen_rect: Some(view),
+                        ..Default::default()
+                    }, |ui| {
+                        if !std::mem::take(&mut first) { return; }
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                        child.set_clip_rect(clip);
+                        let (motion, block) = BodyPaint::begin(
+                            &child, key, scope, None, view, view, time, current, switch, false,
+                        );
+                        assert!(!block);
+                        match kind {
+                            0 => { child.painter().rect_filled(
+                                Rect::from_min_size(egui::pos2(50.0, 200.0), vec2(40.0, 40.0)),
+                                0.0, egui::Color32::RED,
+                            ); }
+                            1 => { child.painter().rect_filled(
+                                Rect::from_min_size(egui::pos2(400.0, 260.0), vec2(40.0, 40.0)),
+                                0.0, egui::Color32::GREEN,
+                            ); }
+                            2 => { child.painter().add(Shape::Noop); }
+                            3 => { child.painter().with_clip_rect(Rect::from_min_max(
+                                egui::pos2(0.0, 610.0), egui::pos2(50.0, 650.0),
+                            )).rect_filled(view, 0.0, egui::Color32::BLUE); }
+                            _ => {}
+                        }
+                        if let Some(motion) = motion { motion.finish(&child, false); }
+                    });
+                    let old_ink = output.shapes.iter().any(|s| {
+                        matches!(&s.shape, Shape::Rect(r) if r.rect.top() == 200.0)
+                    });
+                    let current_ink = output.shapes.iter().any(|s| {
+                        matches!(&s.shape, Shape::Rect(r) if r.rect.top() == 260.0)
+                    });
+                    let lease = ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_some());
+                    output.textures_delta.clear();
+                    (old_ink, current_ink, lease)
+                };
+                assert_eq!(paint(1.0, view, 0, Some((1, 1.0)), 0), (true, false, true));
+                let current = 1.0 + 1.0 / hz;
+                let (clip, kind) = [(narrow, 1), (view, 2), (view, 3), (view, 4)][edge];
+                assert_eq!(paint(current, clip, 1, None, kind), (false, edge == 0, false));
+                assert_eq!(paint(current + 1.0 / hz, view, 1, None, 1), (false, true, false));
+            }
+        }
     }
 
     #[test]
