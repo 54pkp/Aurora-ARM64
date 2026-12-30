@@ -43,6 +43,92 @@ enum DetailTab {
 
 type BrowserRow = (ServerRowKey, GameServerEntry);
 
+/// The actual remote restrictions, not the controls' later state or the
+/// client-only name, address, and password filters.
+#[derive(Default)]
+struct MasterFilter {
+    app: Option<AppId>,
+    map: Option<String>,
+    has_players: bool,
+    not_full: bool,
+    vac_secure: bool,
+}
+
+impl MasterFilter {
+    fn wire(&self) -> String {
+        let mut f = String::new();
+        if let Some(app) = self.app {
+            f.push_str(&format!("\\appid\\{app}"));
+        }
+        if let Some(map) = &self.map {
+            f.push_str(&format!("\\map\\{map}"));
+        }
+        if self.has_players {
+            f.push_str("\\empty\\1");
+        }
+        if self.not_full {
+            f.push_str("\\full\\1");
+        }
+        if self.vac_secure {
+            f.push_str("\\secure\\1");
+        }
+        f
+    }
+
+    fn covers(&self, page: &Servers) -> bool {
+        self.app.is_none_or(|app| Some(app) == page.filter_app)
+            // The master may match map names exactly, unlike the local search.
+            && self.map.as_deref().is_none_or(|map| map == page.map_filter.trim())
+            && (!self.has_players || page.has_players)
+            && (!self.not_full || page.not_full)
+            && (!self.vac_secure || page.vac_secure)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddServerError {
+    Address,
+    Store,
+}
+
+impl AddServerError {
+    fn label(self, lang: i18n::Lang) -> &'static str {
+        match self {
+            Self::Address => t!("Enter a valid IPv4 address and port (a.b.c.d:port).", @lang lang),
+            Self::Store => t!("Unable to save changes", @lang lang),
+        }
+    }
+}
+
+// Keep the feature's new status text in this source file; this worktree is
+// scoped to servers.rs and does not change shared language catalogs.
+fn incomplete_server_results(lang: i18n::Lang) -> &'static str {
+    match lang {
+        i18n::Lang::SimplifiedChinese => "当前筛选条件下的结果可能不完整。请点击「刷新」重新查询。",
+        _ => "Results may be incomplete for these filters. Select Refresh to query again.",
+    }
+}
+
+enum FavoriteChange {
+    Add(SavedServer),
+    Remove(String),
+}
+
+fn write_favorite(root: &std::path::Path, account: u32, change: FavoriteChange) -> std::io::Result<ServerBrowserLists> {
+    match change {
+        FavoriteChange::Add(server) => local::servers::add_favorite(root, account, server),
+        FavoriteChange::Remove(addr) => local::servers::remove_favorite(root, account, &addr),
+    }
+}
+
+fn favorite_timestamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+
 #[derive(Default)]
 struct DetailReadback {
     request: Option<u64>,
@@ -87,7 +173,8 @@ fn paint_server_cell(ui: &Ui, cell: egui::Rect, text: &str, font: egui::FontId, 
 pub struct Servers {
     tab: ServerTab,
     request_seq: u64,
-    internet_req: Option<u64>,
+    internet_req: Option<(u64, MasterFilter)>,
+    internet_coverage: Option<MasterFilter>,
     lan_req: Option<u64>,
     internet: Vec<GameServerEntry>,
     lan: Vec<GameServerEntry>,
@@ -123,7 +210,9 @@ pub struct Servers {
     connect_banner: Option<(String, Option<String>)>,
     pending_connect_query: Option<String>,
     add_dialog: Option<(String, String)>,
-    add_error: Option<String>,
+    add_error: Option<AddServerError>,
+    add_field_focus: Option<egui::Id>,
+    favorite_error: bool,
     local_lists: Option<(PathBuf, u32, ServerBrowserLists)>,
     live_info: HashMap<ServerRowKey, a2s::ServerInfo>,
     queried_saved: HashSet<ServerRowKey>,
@@ -137,6 +226,7 @@ impl Default for Servers {
             tab: ServerTab::Internet,
             request_seq: 0,
             internet_req: None,
+            internet_coverage: None,
             lan_req: None,
             internet: Vec::new(),
             lan: Vec::new(),
@@ -173,6 +263,8 @@ impl Default for Servers {
             pending_connect_query: None,
             add_dialog: None,
             add_error: None,
+            add_field_focus: None,
+            favorite_error: false,
             local_lists: None,
             live_info: HashMap::new(),
             queried_saved: HashSet::new(),
@@ -237,7 +329,7 @@ impl Servers {
         let valid = ctx.state.account != "demo"
             && (id == 0 || ctx.state.phase == client::state::Phase::LoggedIn);
         let account = if valid { Self::account_id(ctx) } else { 0 };
-        self.bind_scope(&ctx.local.steam_root, id, account)
+        self.bind_scope(&Self::steam_root(ctx), id, account)
     }
 
     fn begin_details(&mut self, addr: &str, visit: Option<u64>) -> u64 {
@@ -337,6 +429,7 @@ impl Servers {
         // The Internet cache and pending reply belong to the old game query.
         // Keep same-game refresh behavior, but never show that cache on a game switch.
         self.internet_req = None;
+        self.internet_coverage = None;
         self.internet.clear();
         self.internet_err = None;
         self.internet_loading = false;
@@ -434,13 +527,15 @@ impl Servers {
     }
 
     fn apply_internet_reply(&mut self, request_id: u64, result: &Result<Vec<GameServerEntry>, String>) {
-        if !Self::take_list_reply(&mut self.internet_req, request_id) {
+        if self.internet_req.as_ref().is_none_or(|(pending, _)| *pending != request_id) {
             return;
         }
+        let (_, coverage) = self.internet_req.take().unwrap();
         self.internet_loading = false;
         match result {
             Ok(list) => {
                 self.internet.clone_from(list);
+                self.internet_coverage = Some(coverage);
                 self.internet_err = None;
             }
             Err(error) => self.internet_err = Some(error.clone()),
@@ -468,39 +563,47 @@ impl Servers {
         self.local_lists = Some((root, acct, lists));
     }
 
-    fn build_master_filter(&self) -> String {
-        let mut f = String::new();
-        if let Some(app_id) = self.filter_app {
-            f.push_str(&format!("\\appid\\{app_id}"));
-        }
+    fn begin_internet_request(&mut self) -> (u64, String) {
         let map = self.map_filter.trim();
-        if !map.is_empty() && !map.contains('\\') {
-            f.push_str(&format!("\\map\\{map}"));
+        let scope = MasterFilter {
+            app: self.filter_app,
+            map: (!map.is_empty() && !map.contains('\\')).then(|| map.to_string()),
+            has_players: self.has_players,
+            not_full: self.not_full,
+            vac_secure: self.vac_secure,
+        };
+        let wire = scope.wire();
+        self.request_seq += 1;
+        let request_id = self.request_seq;
+        self.internet_req = Some((request_id, scope));
+        self.internet_loading = true;
+        self.internet_err = None;
+        (request_id, wire)
+    }
+
+    fn internet_needs_refresh(&self) -> bool {
+        self.tab == ServerTab::Internet
+            && self.internet_coverage.as_ref().is_some_and(|scope| !scope.covers(self))
+    }
+
+    fn render_internet_coverage(&self, ui: &mut Ui, theme: &ui::Theme, lang: i18n::Lang) {
+        if self.internet_needs_refresh() {
+            ui.label(w::text(incomplete_server_results(lang), 13.0, theme.text_dim));
+            ui.add_space(4.0);
         }
-        if self.has_players {
-            f.push_str("\\empty\\1");
-        }
-        if self.not_full {
-            f.push_str("\\full\\1");
-        }
-        if self.vac_secure {
-            f.push_str("\\secure\\1");
-        }
-        f
+    }
+
+    fn show_list_empty(&self, loading: bool, failed: bool) -> bool {
+        show_empty_rows(loading, failed || self.internet_needs_refresh())
     }
 
     fn refresh_tab(&mut self, ctx: &Ctx) {
         self.initialized = true;
         match self.tab {
             ServerTab::Internet => {
-                self.request_seq += 1;
-                let req = self.request_seq;
-                self.internet_req = Some(req);
-                self.internet_loading = true;
-                self.internet_err = None;
-                let filter = self.build_master_filter();
+                let (request_id, filter) = self.begin_internet_request();
                 ctx.send(Command::BrowseGameServers {
-                    request_id: req,
+                    request_id,
                     filter,
                     max: 500,
                 });
@@ -620,6 +723,10 @@ impl Servers {
             }
         }
 
+        self.filter_rows(rows, saved_rows)
+    }
+
+    fn filter_rows(&self, mut rows: Vec<GameServerEntry>, saved_rows: bool) -> Vec<BrowserRow> {
         let q = self.search.trim().to_ascii_lowercase();
         let m_q = self.map_filter.trim().to_ascii_lowercase();
         rows.retain(|s| {
@@ -666,40 +773,154 @@ impl Servers {
             .is_some_and(|(_, _, l)| l.favorites.iter().any(|s| s.addr == addr))
     }
 
-    // Return true only if the existing local favorite was removed.
-    fn toggle_favorite(&mut self, ctx: &Ctx, entry: &GameServerEntry) -> bool {
-        let root = Self::steam_root(ctx);
-        let acct = Self::account_id(ctx);
-        if self.is_favorite(&entry.addr) {
-            if let Ok(lists) = local::servers::remove_favorite(&root, acct, &entry.addr) {
-                self.local_lists = Some((root, acct, lists));
-                // Removal is a hard gap even if the same endpoint is added again.
-                if self.tab == ServerTab::Favorites {
-                    let key = ServerRowKey::from(entry);
-                    self.live_info.remove(&key);
-                    self.queried_saved.remove(&key);
-                    self.pending_saved.retain(|_, (_, pending_key)| *pending_key != key);
-                    self.clear_details();
-                }
-                return true;
-            }
+    fn is_local_scope(&self, root: &std::path::Path, acct: u32) -> bool {
+        acct != 0 && self.scope.as_ref().is_some_and(|(path, _, account)| path.as_path() == root && *account == acct)
+    }
+
+    fn apply_favorite_toggle(
+        &mut self,
+        root: PathBuf,
+        acct: u32,
+        entry: &GameServerEntry,
+        visit: Option<u64>,
+        save: impl FnOnce(&std::path::Path, u32, FavoriteChange) -> std::io::Result<ServerBrowserLists>,
+    ) {
+        if !self.is_local_scope(&root, acct) || !self.row_visit_is_live(visit) {
+            return;
+        }
+        let removed = self.is_favorite(&entry.addr);
+        let change = if removed {
+            FavoriteChange::Remove(entry.addr.clone())
         } else {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let saved = SavedServer {
+            FavoriteChange::Add(SavedServer {
                 addr: entry.addr.clone(),
                 name: entry.name.clone(),
                 app_id: entry.app_id,
                 game_dir: entry.game_dir.clone(),
-                last_played: now,
-            };
-            if let Ok(lists) = local::servers::add_favorite(&root, acct, saved) {
-                self.local_lists = Some((root, acct, lists));
-            }
+                last_played: favorite_timestamp(),
+            })
+        };
+        let Ok(lists) = save(&root, acct, change) else {
+            self.favorite_error = true;
+            return;
+        };
+        self.local_lists = Some((root, acct, lists));
+        self.favorite_error = false;
+        if removed && self.tab == ServerTab::Favorites {
+            // Removal is a hard gap even if the same endpoint is added again.
+            let key = ServerRowKey::from(entry);
+            self.live_info.remove(&key);
+            self.queried_saved.remove(&key);
+            self.pending_saved.retain(|_, (_, pending_key)| *pending_key != key);
+            self.clear_details();
+            self.focus_after_unfavorite = visit;
         }
-        false
+    }
+
+    fn render_favorite_error(&self, ui: &mut Ui, theme: &ui::Theme, lang: i18n::Lang) {
+        if self.favorite_error {
+            let error = AddServerError::Store.label(lang);
+            ui.label(w::text(format!("{}  {error}", icons::WARNING), 13.0, theme.danger));
+            ui.add_space(4.0);
+        }
+    }
+
+    fn submit_add_server(
+        &mut self,
+        root: &std::path::Path,
+        acct: u32,
+        addr: &str,
+        app: &str,
+        save: impl FnOnce(&std::path::Path, u32, FavoriteChange) -> std::io::Result<ServerBrowserLists>,
+    ) -> Option<SavedServer> {
+        if local::servers::parse_ipv4_port(addr).is_none() {
+            self.add_error = Some(AddServerError::Address);
+            return None;
+        }
+        if !self.is_local_scope(root, acct) {
+            self.add_error = Some(AddServerError::Store);
+            return None;
+        }
+        let saved = SavedServer {
+            addr: addr.trim().to_string(),
+            name: addr.trim().to_string(),
+            app_id: app.trim().parse::<AppId>().unwrap_or(0),
+            game_dir: String::new(),
+            last_played: favorite_timestamp(),
+        };
+        let Ok(lists) = save(root, acct, FavoriteChange::Add(saved.clone())) else {
+            self.add_error = Some(AddServerError::Store);
+            return None;
+        };
+        self.local_lists = Some((root.to_path_buf(), acct, lists));
+        self.add_error = None;
+        self.favorite_error = false;
+        self.set_tab(ServerTab::Favorites);
+        Some(saved)
+    }
+
+    fn render_add_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        theme: &ui::Theme,
+        lang: i18n::Lang,
+        root: &std::path::Path,
+        acct: u32,
+        save: impl FnOnce(&std::path::Path, u32, FavoriteChange) -> std::io::Result<ServerBrowserLists>,
+    ) -> Option<SavedServer> {
+        let (mut addr, mut app) = self.add_dialog.take()?;
+        let modal_id = egui::Id::unique(("add-server-modal", self.generation));
+        let addr_id = modal_id.with("address");
+        let app_id = modal_id.with("app");
+        if let Some(field) = ctx.memory(|m| m.focused()).filter(|id| *id == addr_id || *id == app_id) {
+            self.add_field_focus = Some(field);
+        }
+        let (submit, cancel) = w::modal(ctx, modal_id).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(w::text_bold(t!("Add Server to Favorites", @lang lang), 17.0, theme.text));
+            ui.add_space(8.0);
+            ui.label(w::text(t!("IP:Port (e.g. 198.51.100.10:27015)", @lang lang), 12.5, theme.text_dim));
+            ui.add(egui::TextEdit::singleline(&mut addr).id(addr_id).desired_width(f32::INFINITY));
+            ui.add_space(6.0);
+            ui.label(w::text(t!("App ID (optional)", @lang lang), 12.5, theme.text_dim));
+            ui.add(egui::TextEdit::singleline(&mut app).id(app_id).desired_width(f32::INFINITY));
+            ui.add_space(4.0);
+            ui.label(w::text(self.add_error.map_or(" ", |error| error.label(lang)), 12.5, theme.danger));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let label = if self.add_error == Some(AddServerError::Store) {
+                    t!("Try again", @lang lang)
+                } else {
+                    t!("Add", @lang lang)
+                };
+                let submit = w::button(ui, theme, Some(icons::PLUS), label, w::Kind::Primary, w::Size::Sm);
+                let cancel = w::button(ui, theme, None, t!("Cancel", @lang lang), w::Kind::Ghost, w::Size::Sm);
+                (submit, cancel)
+            }).inner
+        }).inner;
+        if cancel.clicked() {
+            self.add_error = None;
+            self.add_field_focus = None;
+            return None;
+        }
+        if submit.clicked() {
+            if let Some(saved) = self.submit_add_server(root, acct, &addr, &app, save) {
+                self.add_field_focus = None;
+                return Some(saved);
+            }
+            // Keep keyboard activation on Retry; pointer activation restores
+            // the last focused field (or the address when neither had focus).
+            let target = if submit.clicked_by(egui::PointerButton::Primary)
+                && ctx.input(|input| input.pointer.button_clicked(egui::PointerButton::Primary))
+            {
+                self.add_field_focus.unwrap_or(addr_id)
+            } else {
+                submit.id
+            };
+            ctx.memory_mut(|m| m.request_focus(target));
+        }
+        self.add_dialog = Some((addr, app));
+        None
     }
 
     fn resolve_app_id(&self, ctx: &Ctx, entry: &GameServerEntry) -> Option<AppId> {
@@ -848,6 +1069,7 @@ impl Servers {
                             let default_app = self.filter_app.map(|a| a.to_string()).unwrap_or_default();
                             self.add_dialog = Some((String::new(), default_app));
                             self.add_error = None;
+                            self.add_field_focus = None;
                         }
                         let refresh = w::button(ui, &t, Some(icons::REFRESH), t!("Refresh"), w::Kind::Primary, w::Size::Sm);
                         if refresh.clicked() {
@@ -974,6 +1196,10 @@ impl Servers {
                     }
                 }
 
+                let needs_refresh = self.internet_needs_refresh();
+                self.render_internet_coverage(ui, &t, i18n::language());
+                self.render_favorite_error(ui, &t, i18n::language());
+
                 let rows = self.current_rows(ctx);
                 let focused = ui.memory(|memory| memory.focused());
                 let unfavorited = self.focus_after_unfavorite.take();
@@ -986,7 +1212,7 @@ impl Servers {
                 }
                 self.visible_row_order = rows.iter().map(|(key, _)| self.row_visits[key]).collect();
                 let failed = self.tab == ServerTab::Internet && self.internet_err.is_some();
-                let restored_visit = self.restore_parked_selection(loading || failed);
+                let restored_visit = self.restore_parked_selection(loading || failed || needs_refresh);
                 let navigation_visit = prior_focus_index.and_then(|index| {
                     restored_visit.or_else(|| fallback_row_visit(&self.visible_row_order, index))
                 });
@@ -1035,7 +1261,7 @@ impl Servers {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if rows.is_empty() {
-                            if show_empty_rows(loading, failed) {
+                            if self.show_list_empty(loading, failed) {
                                 w::empty(ui, &t, icons::GLOBE, t!("No servers found"), t!("Try refreshing or clearing filters."));
                             }
                             return;
@@ -1228,64 +1454,18 @@ impl Servers {
                 }
             });
 
-        // Add Server modal
-        if let Some((mut addr_in, mut app_in)) = self.add_dialog.take() {
-            let mut keep_open = true;
-            ui::widgets::modal(ui.ctx(), egui::Id::unique(("add-server-modal", self.generation))).show(ui.ctx(), |ui| {
-                ui.set_width(380.0);
-                ui.label(w::text_bold(t!("Add Server to Favorites"), 17.0, t.text));
-                ui.add_space(8.0);
-                ui.label(w::text(t!("IP:Port (e.g. 198.51.100.10:27015)"), 12.5, t.text_dim));
-                ui.add(egui::TextEdit::singleline(&mut addr_in).desired_width(f32::INFINITY));
-                ui.add_space(6.0);
-                ui.label(w::text(t!("App ID (optional)"), 12.5, t.text_dim));
-                ui.add(egui::TextEdit::singleline(&mut app_in).desired_width(f32::INFINITY));
-                if let Some(err) = &self.add_error {
-                    ui.add_space(4.0);
-                    ui.label(w::text(err, 12.5, t.danger));
+        if self.add_dialog.is_some() {
+            let root = Self::steam_root(ctx);
+            let acct = Self::account_id(ctx);
+            if let Some(saved) = self.render_add_dialog(ui.ctx(), &t, i18n::language(), &root, acct, write_favorite) {
+                let row = self.merge_saved(&saved);
+                if self.matches_game(&row) {
+                    let key = ServerRowKey::from(&row);
+                    if self.queried_saved.insert(key.clone()) {
+                        let request_id = self.register_saved_probe(&row, key);
+                        ctx.send(Command::QueryBrowserServer { request_id, addr: row.addr, details: false });
+                    }
                 }
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if w::button(ui, &t, Some(icons::PLUS), t!("Add"), w::Kind::Primary, w::Size::Sm).clicked() {
-                        if local::servers::parse_ipv4_port(&addr_in).is_some() {
-                            let app_id = app_in.trim().parse::<AppId>().unwrap_or(0);
-                            let root = Self::steam_root(ctx);
-                            let acct = Self::account_id(ctx);
-                            let now = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            let saved = SavedServer {
-                                addr: addr_in.trim().to_string(),
-                                name: addr_in.trim().to_string(),
-                                app_id,
-                                game_dir: String::new(),
-                                last_played: now,
-                            };
-                            if let Ok(lists) = local::servers::add_favorite(&root, acct, saved.clone()) {
-                                self.local_lists = Some((root, acct, lists));
-                                self.set_tab(ServerTab::Favorites);
-                                let row = self.merge_saved(&saved);
-                                if self.matches_game(&row) {
-                                    let key = ServerRowKey::from(&row);
-                                    if self.queried_saved.insert(key.clone()) {
-                                        let request_id = self.register_saved_probe(&row, key);
-                                        ctx.send(Command::QueryBrowserServer { request_id, addr: row.addr, details: false });
-                                    }
-                                }
-                            }
-                            keep_open = false;
-                        } else {
-                            self.add_error = Some(t!("Enter a valid IPv4 address and port (a.b.c.d:port).").to_string());
-                        }
-                    }
-                    if w::button(ui, &t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                        keep_open = false;
-                    }
-                });
-            });
-            if keep_open {
-                self.add_dialog = Some((addr_in, app_in));
             }
         }
 
@@ -1296,10 +1476,8 @@ impl Servers {
             let request_id = self.begin_details(&addr, visit);
             ctx.send(Command::QueryBrowserServer { request_id, addr, details: true });
         }
-        if let Some((entry, visit)) = fav_toggle_entry.filter(|(_, visit)| self.row_visit_is_live(*visit)) {
-            if self.toggle_favorite(ctx, &entry) && self.tab == ServerTab::Favorites {
-                self.focus_after_unfavorite = visit;
-            }
+        if let Some((entry, visit)) = fav_toggle_entry {
+            self.apply_favorite_toggle(Self::steam_root(ctx), Self::account_id(ctx), &entry, visit, write_favorite);
         }
         if let Some((entry, pw, _)) = connect_to_entry.filter(|(_, _, visit)| self.row_visit_is_live(*visit)) {
             self.connect_server(ctx, &entry, pw.as_deref());
@@ -1319,7 +1497,7 @@ mod tests {
         assert!(page.bind_scope(root, 7, 7));
         page.local_lists = Some((root.to_path_buf(), 7, ServerBrowserLists::default()));
         page.request_seq = 21;
-        page.internet_req = Some(21);
+        page.internet_req = Some((21, MasterFilter::default()));
         page.add_dialog = Some(("fixture".into(), "42".into()));
         page.on_navigate("servers", Some("connect:fixture|example"));
         page.begin_details("fixture", None);
@@ -1453,8 +1631,7 @@ mod tests {
         let old = row(42, 27016, 4);
         let old_key = ServerRowKey::from(&old);
         page.internet = vec![old.clone()];
-        page.internet_req = Some(1);
-        page.internet_loading = true;
+        assert_eq!(page.begin_internet_request().0, 1);
         let first = page.sort_rows(page.internet.clone());
         page.reconcile_rows(&first);
         page.restore_parked_selection(false);
@@ -1467,15 +1644,13 @@ mod tests {
         page.reconcile_rows(&[]);
         page.restore_parked_selection(false);
         page.set_game_filter(Some(42));
-        page.internet_req = Some(2);
-        page.internet_loading = true;
+        assert_eq!(page.begin_internet_request().0, 2);
         page.apply_internet_reply(2, &Err("synthetic timeout".into()));
         assert!(!page.internet_loading && page.internet_err.is_some());
         page.reconcile_rows(&[]);
         assert_eq!(page.restore_parked_selection(true), None, "timeouts must not discard a parked selection");
 
-        page.internet_req = Some(3);
-        page.internet_loading = true;
+        assert_eq!(page.begin_internet_request().0, 3);
         page.apply_internet_reply(2, &Ok(vec![row(42, 27017, 99)]));
         assert!(page.internet.is_empty() && page.internet_loading, "a stale result cannot fill the next request");
         page.apply_internet_reply(3, &Ok(vec![old, row(42, 27017, 99)]));
@@ -1516,18 +1691,20 @@ mod tests {
     #[test]
     fn server_list_receipt_consumes_only_the_current_request_once() {
         let mut page = Servers {
-            internet_req: Some(18),
+            internet_req: Some((18, MasterFilter::default())),
             lan_req: Some(17),
             ..Default::default()
         };
-        assert!(!Servers::take_list_reply(&mut page.internet_req, 16));
-        assert!(!Servers::take_list_reply(&mut page.internet_req, 17));
-        assert_eq!(page.internet_req, Some(18));
+        page.apply_internet_reply(16, &Ok(vec![row(42, 27015, 1)]));
+        page.apply_internet_reply(17, &Ok(vec![row(42, 27015, 1)]));
+        assert!(page.internet.is_empty());
+        assert_eq!(page.internet_req.as_ref().map(|(id, _)| *id), Some(18));
         assert!(Servers::take_list_reply(&mut page.lan_req, 17));
-        assert!(Servers::take_list_reply(&mut page.internet_req, 18));
-        assert!(!Servers::take_list_reply(&mut page.internet_req, 18));
+        page.apply_internet_reply(18, &Ok(vec![row(42, 27015, 8)]));
+        page.apply_internet_reply(18, &Ok(vec![row(42, 27015, 9)]));
+        assert!(page.internet_req.is_none());
+        assert_eq!(page.internet[0].players, 8);
         assert!(!Servers::take_list_reply(&mut page.lan_req, 17));
-        assert!(!Servers::take_list_reply(&mut page.internet_req, 16));
     }
 
     #[test]
@@ -1624,6 +1801,233 @@ mod tests {
         let known = GameServerEntry { players: 7, max_players: 8, secure: true, ..offline };
         assert!(page.matches_status(&known, true));
         assert!(!page.matches_status(&GameServerEntry { players: 8, ..known }, true));
+    }
+
+    fn painted_text(frame: &egui::FullOutput, predicate: impl Fn(&str) -> bool) -> Option<egui::Pos2> {
+        fn find(shape: &egui::epaint::Shape, predicate: &impl Fn(&str) -> bool) -> Option<egui::Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(text) if predicate(text.galley.text()) => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, predicate)),
+                _ => None,
+            }
+        }
+        frame.shapes.iter().find_map(|shape| find(&shape.shape, &predicate))
+    }
+
+    fn input(scale: f32, click: Option<(egui::Pos2, bool)>) -> egui::RawInput {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+        if let Some((pos, pressed)) = click {
+            raw.events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+            ];
+        }
+        raw
+    }
+
+    #[test]
+    fn m29zt_server_favorite_save_failure_retains_draft_and_scope() {
+        use std::{cell::{Cell, RefCell}, io, path::Path};
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            for scale in [1.0, 1.42] {
+                let gui = egui::Context::default();
+                ui::install_fonts(&gui);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let theme = ui::Theme::default();
+                let root = Path::new("synthetic-server-store");
+                let mut page = Servers::default();
+                assert!(page.bind_scope(root, 7, 7));
+                page.set_game_filter(Some(42));
+                let entry = row(42, 27015, 3);
+                let key = ServerRowKey::from(&entry);
+                page.reconcile_rows(&[(key.clone(), entry.clone())]);
+                let visit = page.row_visits[&key];
+                page.selected = Some((key.clone(), visit));
+                let lists = ServerBrowserLists {
+                    history: vec![SavedServer { addr: entry.addr.clone(), app_id: 42, ..Default::default() }],
+                    ..Default::default()
+                };
+                page.local_lists = Some((root.to_path_buf(), 7, lists.clone()));
+                let draft = (" 198.51.100.12:27015 ".to_string(), " 42 ".to_string());
+                page.add_dialog = Some(draft.clone());
+                let focus_id = egui::Id::unique(("add-server-modal", page.generation)).with("app");
+                let count = Cell::new(0);
+                let fail = Cell::new(true);
+                let persisted = RefCell::new(lists.clone());
+                let store = |path: &Path, account, action| {
+                    assert_eq!((path, account), (root, 7));
+                    let FavoriteChange::Add(saved) = action else { panic!("expected add") };
+                    assert_eq!((saved.addr.as_str(), saved.app_id), ("198.51.100.12:27015", 42));
+                    count.set(count.get() + 1);
+                    if fail.get() {
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "synthetic"));
+                    }
+                    let mut storage = persisted.borrow_mut();
+                    storage.favorites.push(saved);
+                    Ok(storage.clone())
+                };
+                let mut frame = |page: &mut Servers, click| {
+                    let mut added = None;
+                    let mut output = gui.run_ui(input(scale, click), |_| {
+                        added = page.render_add_dialog(&gui, &theme, lang, root, 7, store);
+                    });
+                    textures.finish(&mut output);
+                    (output, added)
+                };
+                frame(&mut page, None);
+                gui.memory_mut(|memory| memory.request_focus(focus_id));
+                let (first, _) = frame(&mut page, None);
+                let button = |frame: &egui::FullOutput, label: &str| {
+                    painted_text(frame, |text| text.strip_prefix(icons::PLUS)
+                        .is_some_and(|text| text.trim() == label)).expect("painted submit button")
+                };
+                let at = button(&first, t!("Add", @lang lang));
+                frame(&mut page, Some((at, true)));
+                let (_, added) = frame(&mut page, Some((at, false)));
+                assert!(added.is_none() && page.add_dialog.as_ref() == Some(&draft));
+                assert_eq!(gui.memory(|memory| memory.focused()), Some(focus_id));
+                assert!(page.tab == ServerTab::Internet && page.filter_app == Some(42));
+                assert_eq!(page.selected, Some((key.clone(), visit)));
+                assert_eq!(page.local_lists.as_ref().unwrap().2, lists);
+                assert_eq!(page.request_seq, 0);
+                assert!(page.pending_saved.is_empty() && page.queried_saved.is_empty());
+                assert_eq!(count.get(), 1);
+
+                let (failed, _) = frame(&mut page, None);
+                let expected = if lang == i18n::Lang::English { "Unable to save changes" } else { "无法保存更改" };
+                assert!(painted_text(&failed, |text| text == expected).is_some());
+                assert_eq!(count.get(), 1, "rendering cannot retry the save");
+                let at = button(&failed, t!("Try again", @lang lang));
+                fail.set(false);
+                frame(&mut page, Some((at, true)));
+                let (_, saved) = frame(&mut page, Some((at, false)));
+                assert!(saved.is_some() && page.add_dialog.is_none() && page.add_error.is_none());
+                assert_eq!(count.get(), 2);
+                assert!(page.tab == ServerTab::Favorites && page.filter_app == Some(42));
+                assert_eq!(page.local_lists.as_ref().unwrap(), &(root.to_path_buf(), 7, persisted.borrow().clone()));
+                assert_eq!(page.local_lists.as_ref().unwrap().2.history, lists.history);
+
+                page.add_dialog = Some(draft);
+                frame(&mut page, None);
+                let (opened, _) = frame(&mut page, None);
+                let at = painted_text(&opened, |text| text == t!("Cancel", @lang lang)).expect("painted cancel");
+                frame(&mut page, Some((at, true)));
+                frame(&mut page, Some((at, false)));
+                assert!(page.add_dialog.is_none() && page.add_error.is_none());
+                assert_eq!(count.get(), 2);
+                assert_eq!(page.local_lists.as_ref().unwrap().2, *persisted.borrow());
+                // End the modal frame closure (and its borrow of the texture cache).
+                drop(frame);
+
+                for was_favorite in [false, true] {
+                    let mut before = lists.clone();
+                    if was_favorite {
+                        before.favorites.push(SavedServer { addr: entry.addr.clone(), app_id: 42, ..Default::default() });
+                    }
+                    page.local_lists = Some((root.to_path_buf(), 7, before.clone()));
+                    page.reconcile_rows(&[(key.clone(), entry.clone())]);
+                    let visit = page.row_visits[&key];
+                    page.selected = Some((key.clone(), visit));
+                    page.begin_details(&entry.addr, Some(visit));
+                    page.apply_favorite_toggle(root.to_path_buf(), 7, &entry, Some(visit), |path, account, change| {
+                        assert_eq!((path, account), (root, 7));
+                        assert_eq!(matches!(change, FavoriteChange::Remove(_)), was_favorite);
+                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "synthetic"))
+                    });
+                    let mut output = gui.run_ui(input(scale, None), |ui| page.render_favorite_error(ui, &theme, lang));
+                    textures.finish(&mut output);
+                    assert!(painted_text(&output, |text| text.ends_with(expected)).is_some());
+                    assert!(page.focus_after_unfavorite.is_none());
+                    assert_eq!(page.selected, Some((key.clone(), visit)));
+                    assert_eq!(page.detail_visit, Some(visit));
+                    assert_eq!(page.is_favorite(&entry.addr), was_favorite);
+                    assert_eq!(page.local_lists.as_ref().unwrap().2, before);
+                }
+                page.apply_favorite_toggle(root.to_path_buf(), 8, &entry, None, |_, _, _| {
+                    panic!("never write a different account's store")
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn m29zt_server_clear_remote_filter_never_calls_old_subset_complete() {
+        for (map_first, empty) in [(false, true), (true, false)] {
+            let mut page = Servers::default();
+            page.set_game_filter(Some(42));
+            let inside = GameServerEntry { secure: true, name: "fixture match".into(), map: "de_fixture".into(), ..row(42, 27016, 7) };
+            let outside = GameServerEntry { name: "other".into(), map: "ctf_fixture".into(), ..row(42, 27017, 8) };
+            if map_first {
+                page.map_filter = "de_fixture".into();
+            } else {
+                page.vac_secure = true;
+            }
+            let (first, filter) = page.begin_internet_request();
+            assert_eq!(filter, if map_first { "\\appid\\42\\map\\de_fixture" } else { "\\appid\\42\\secure\\1" });
+            let initial = if empty { Vec::new() } else { vec![inside.clone()] };
+            page.apply_internet_reply(first, &Ok(initial.clone()));
+            assert!(!page.internet_needs_refresh());
+            page.search = "fixture match".into();
+            page.no_password = true;
+            assert_eq!(page.filter_rows(page.internet.clone(), false).len(), initial.len());
+            assert!(!page.internet_needs_refresh(), "client-only tightening is covered");
+
+            page.map_filter.clear();
+            page.vac_secure = false;
+            page.search.clear();
+            assert!(page.internet_needs_refresh());
+            assert!(!page.show_list_empty(false, false), "an old empty subset is not a negative result");
+            assert_eq!(page.internet, initial);
+            assert_eq!(page.request_seq, first, "editing filters never starts discovery");
+            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                let gui = egui::Context::default();
+                ui::install_fonts(&gui);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let scale = if lang == i18n::Lang::English { 1.0 } else { 1.42 };
+                let mut output = gui.run_ui(input(scale, None), |ui| page.render_internet_coverage(ui, &ui::Theme::default(), lang));
+                textures.finish(&mut output);
+                assert!(painted_text(&output, |text| text == incomplete_server_results(lang)).is_some());
+            }
+
+            let (retry, wire) = page.begin_internet_request();
+            assert_eq!(wire, "\\appid\\42");
+            page.apply_internet_reply(first, &Ok(vec![outside.clone()]));
+            assert!(page.internet_loading && page.internet_needs_refresh());
+            assert_eq!(page.internet, initial);
+            page.apply_internet_reply(retry, &Err("synthetic timeout".into()));
+            assert!(page.internet_needs_refresh() && page.internet_err.is_some());
+            assert_eq!(page.internet, initial);
+
+            let (refreshed, _) = page.begin_internet_request();
+            page.apply_internet_reply(refreshed, &Ok(vec![inside.clone(), outside]));
+            assert!(!page.internet_needs_refresh());
+            assert!(page.show_list_empty(false, false));
+            assert_eq!(page.internet.len(), 2);
+
+            for tab in [ServerTab::Favorites, ServerTab::History] {
+                page.set_tab(tab);
+                page.internet_coverage = Some(MasterFilter { vac_secure: true, ..Default::default() });
+                page.search = "fixture".into();
+                assert!(!page.internet_needs_refresh());
+                let mut cached_rows = page.filter_rows(vec![inside.clone()], true);
+                let row_key = cached_rows[0].0.clone();
+                page.reconcile_rows(&cached_rows);
+                let id = page.row_visits[&row_key];
+                page.selected = Some((row_key.clone(), id));
+                page.search = "match".into();
+                cached_rows = page.filter_rows(vec![inside.clone()], true);
+                assert!(page.reconcile_rows(&cached_rows).is_empty());
+                assert_eq!(page.selected, Some((row_key, id)));
+                assert_eq!(page.request_seq, refreshed);
+            }
+        }
     }
 
     #[test]
