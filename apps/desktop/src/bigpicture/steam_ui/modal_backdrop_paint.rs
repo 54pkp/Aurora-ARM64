@@ -8,11 +8,12 @@ pub(crate) const D01_DIM: f32 = 0.85;
 const D01_BLUR_CSS_PX: f32 = 3.0;
 /// Verified SteamOS `<BackgroundGlass>` `.darkblur` dim factor (`rgba(0,0,0,0.70)`).
 pub(crate) const BACKGROUND_GLASS_DIM: f32 = 0.70;
-/// Official SteamOS `<BackgroundGlass>` `.Blur` (`backdrop-filter: blur(8px)`) used by Left Main Menu.
-#[cfg(test)]
+/// SteamOS idle launcher `<BackgroundGlass>` `.Blur` uses `blur(8px)` on
+/// BOTH side drawers. CSS pixels become point sigma once at the paint scale;
+/// the actual Glow/CPU kernel then multiplies once by the physical DPR.
+/// QA109/113's six-CSS-pixel QAM-only calibration is historical, not a
+/// second production token: same-background official Guide/QAM pixels agree.
 pub(crate) const BACKGROUND_GLASS_BLUR_CSS_PX: f32 = 8.0;
-// QA109/QA113 calibrated launcher QAM Gaussian sigma shared uniformly across all 7 QAM tabs.
-const QAM_BLUR_SIGMA_CSS_PX: f32 = 6.0;
 // Keep the larger halo budget for launcher side drawers on high-DPI surfaces.
 const BASE_RADIUS: usize = 48;
 // Keep the software kernel bounded by the same paired-tap capacity as Glow.
@@ -153,7 +154,7 @@ pub(crate) fn paint_background_glass_blur(
 }
 
 /// Samples only the exposed launcher to the left of the right QAM drawer using
-/// the unified `<BackgroundGlass>` blur helper (`QAM_BLUR_SIGMA_CSS_PX = 6.0 CSS px`).
+/// the same production `<BackgroundGlass>` blur token as the left drawer.
 #[cfg(test)]
 pub(crate) fn paint_launcher_qam_underlay(
     painter: &Painter,
@@ -167,7 +168,7 @@ pub(crate) fn paint_launcher_qam_underlay(
         return;
     }
     let exposed = launcher_qam_exposed(bounds, panel_left);
-    paint_background_glass_blur(painter, exposed, QAM_BLUR_SIGMA_CSS_PX, scale, extent, callback);
+    paint_background_glass_blur(painter, exposed, BACKGROUND_GLASS_BLUR_CSS_PX, scale, extent, callback);
 }
 
 fn launcher_qam_exposed(bounds: Rect, panel_left: f32) -> Rect {
@@ -236,7 +237,7 @@ pub(crate) fn paint_launcher_qam_backdrop_with_footer(
     let body = launcher_qam_exposed(bounds, panel_left);
     for region in [body, footer] {
         let rect = region.intersect(painter.clip_rect());
-        paint_background_glass_blur(painter, rect, QAM_BLUR_SIGMA_CSS_PX, scale, e,
+        paint_background_glass_blur(painter, rect, BACKGROUND_GLASS_BLUR_CSS_PX, scale, e,
             |blur| callback(rect, blur));
     }
     for region in [body, footer] {
@@ -481,9 +482,9 @@ mod tests {
         let bounds = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 80.0));
         let exposed = Rect::from_min_max(bounds.min, egui::pos2(60.0, 80.0));
         for (supported, extent, alpha, sigma) in [
-            (true, 1.0, 179, QAM_BLUR_SIGMA_CSS_PX),
-            (false, 1.0, 179, QAM_BLUR_SIGMA_CSS_PX),
-            (true, 0.5, 89, QAM_BLUR_SIGMA_CSS_PX * 0.5),
+            (true, 1.0, 179, BACKGROUND_GLASS_BLUR_CSS_PX),
+            (false, 1.0, 179, BACKGROUND_GLASS_BLUR_CSS_PX),
+            (true, 0.5, 89, BACKGROUND_GLASS_BLUR_CSS_PX * 0.5),
         ] {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 paint_launcher_qam_backdrop(ui.painter(), bounds, 60.0, 1.0, extent, |blur| {
@@ -556,8 +557,8 @@ mod tests {
         let clip = bounds.shrink(2.0);
         let control = Rect::from_min_size(egui::pos2(60.0, 20.0), egui::vec2(9.0, 9.0));
         for (left, extent, supported, expected) in [
-            (55.0, 1.0, true, Some(6.0)),
-            (62.0, 0.5, true, Some(3.0)),
+            (55.0, 1.0, true, Some(8.0)),
+            (62.0, 0.5, true, Some(4.0)),
             (55.0, 1.0, false, None),
             (55.0, 0.0, true, None),
             (55.0, f32::NAN, true, None),
@@ -711,15 +712,23 @@ mod tests {
 
 #[test]
 fn qam_high_dpi_retains_exact_sigma_within_bounded_halo() {
-    let marker = BackdropBlur { sigma_points: QAM_BLUR_SIGMA_CSS_PX, launcher_qam: true, preserve_destination_alpha: true };
-    for ppp in [2.0, 2.5, 3.0, 4.0, 5.0] {
-        let k = marker.kernel(ppp).unwrap();
-        assert_eq!(k.radius, (3.0 * QAM_BLUR_SIGMA_CSS_PX * ppp).ceil() as usize);
-        let sum = k.weights[0] + 2.0 * k.weights[1..=k.radius].iter().sum::<f32>();
-        assert!((sum - 1.0).abs() < 2e-6);
-        assert!((k.weights[1] / k.weights[0] - (-0.5 / (QAM_BLUR_SIGMA_CSS_PX * ppp).powi(2)).exp()).abs() < 2e-6);
+    let marker = BackdropBlur { sigma_points: BACKGROUND_GLASS_BLUR_CSS_PX, launcher_qam: true, preserve_destination_alpha: true };
+    // Keep the prior six-CSS-pixel calibration's exact historical evidence;
+    // it did not justify a bigger halo or a silently narrower current kernel.
+    let historical = BackdropBlur { sigma_points: 6.0, ..marker };
+    for (sample, dprs) in [(historical, &[2.0, 2.5, 3.0, 4.0, 5.0][..]),
+        (marker, &[1.0, 1.42, 2.0, 2.5, 3.0, 4.0][..])] {
+        for &ppp in dprs {
+            let k = sample.kernel(ppp).unwrap();
+            assert_eq!(k.radius, (3.0 * sample.sigma_points() * ppp).ceil() as usize);
+            let sum = k.weights[0] + 2.0 * k.weights[1..=k.radius].iter().sum::<f32>();
+            assert!((sum - 1.0).abs() < 2e-6);
+            assert!((k.weights[1] / k.weights[0] - (-0.5 / (sample.sigma_points() * ppp).powi(2)).exp()).abs() < 2e-6);
+        }
     }
     assert!(BlurKernel::new(8.0, 2.5).is_none());
+    assert!(historical.kernel(5.34).is_none());
+    assert!(marker.kernel(4.01).is_none() && marker.kernel(5.0).is_none());
     assert!(marker.kernel(5.34).is_none());
     assert!(marker.kernel(f32::NAN).is_none());
 }
@@ -729,8 +738,11 @@ fn qam_qa109_scale_reduces_softening_without_reverting_to_sharp() {
     // The settled QA109 callback logged sigma=11.775922 at ppp=1 for 8 CSS px.
     let scale = 11.775922 / 8.0;
     let old = BlurKernel::launcher_qam(8.0 * scale, 1.0).unwrap();
-    let tuned = BlurKernel::launcher_qam(QAM_BLUR_SIGMA_CSS_PX * scale, 1.0).unwrap();
+    let tuned = BlurKernel::launcher_qam(6.0 * scale, 1.0).unwrap();
+    let current = BlurKernel::launcher_qam(BACKGROUND_GLASS_BLUR_CSS_PX * scale, 1.0).unwrap();
     assert_eq!((old.radius, tuned.radius), (36, 27));
+    assert_eq!(current.radius, old.radius);
+    assert_eq!(current.weights, old.weights);
 
     // This exercises the actual CPU painter kernel on the same input for both
     // radii. Production Glow uses the same taps; no sharp layer is reblended.
@@ -750,8 +762,11 @@ fn qam_qa109_scale_reduces_softening_without_reverting_to_sharp() {
     };
     let mut old_frame = source.clone();
     let mut tuned_frame = source.clone();
+    let mut current_frame = source.clone();
     assert!(blur_rgba8(&mut old_frame, SIDE, SIDE, rect, &old));
     assert!(blur_rgba8(&mut tuned_frame, SIDE, SIDE, rect, &tuned));
+    assert!(blur_rgba8(&mut current_frame, SIDE, SIDE, rect, &current));
+    assert_eq!(current_frame, old_frame, "current common 8 CSS glass at the QA109 scale");
     for step in [4, SIDE * 4] {
         let old = gradient(&old_frame, step);
         let tuned = gradient(&tuned_frame, step);
@@ -769,7 +784,10 @@ fn qam_backdrop_helper_preserves_qa113_sigma_and_emits_blur_before_dim_veil() {
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         let p = ui.painter().with_clip_rect(bounds);
         paint_launcher_qam_backdrop(&p, bounds, panel_left, 1.0, 1.0, |blur| {
-            assert_eq!(blur.sigma_points(), QAM_BLUR_SIGMA_CSS_PX);
+            // The historical QA113 marker used six; this actual production
+            // callback must now carry the common official eight CSS token.
+            assert_eq!(blur.sigma_points(), 8.0);
+            assert_eq!(blur.sigma_points(), BACKGROUND_GLASS_BLUR_CSS_PX);
             assert!(blur.launcher_qam);
             Some(Arc::new(blur))
         });

@@ -13,6 +13,8 @@ use egui::{
 pub(crate) use glyphs::{GlyphStyle, SteamGlyph, paint_glyph, paint_home_deck_badge};
 use i18n::{Lang, tr_for_language};
 pub(crate) use paint::GlyphFamily;
+// The shared main-menu painter aliases the identical production glass parameters.
+use crate::modal_backdrop_paint;
 
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/controller_calibration_paint.rs"]
 mod controller_calibration_paint;

@@ -1191,6 +1191,12 @@ pub(in crate::bigpicture) fn root_launcher_geometry_scale(ctx: &egui::Context) -
     root_launcher_geometry(ctx).filter(|root| root.text_factor <= 1.0).map(|root| root.scale)
 }
 
+/// BackgroundGlass samples the current ROOT geometry, not the separate
+/// accessibility text multiplier or a page-specific body density. Keep
+/// the existing body/menu geometry accessor above unchanged.
+pub(in crate::bigpicture) fn root_launcher_glass_scale(ctx: &egui::Context) -> Option<f32> {
+    root_launcher_geometry(ctx).map(|root| root.scale)
+}
 
 #[derive(Clone, Copy)]
 struct LauncherToastHeader {
