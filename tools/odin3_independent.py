@@ -7,12 +7,14 @@ fetch, install, start device services, or treat a skipped suite as a pass.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -26,6 +28,16 @@ SUITES = ("decky", "resume", "headless")
 ARM_TARGET = "aarch64-unknown-linux-gnu"
 WIN_TARGET = "x86_64-pc-windows-msvc"
 DECKY = "tools/odin3-decky-host-check"
+DECKY_SOURCE = "packaging/odin3/decky"
+DECKY_FRONTEND_PACKAGES = (
+    "esbuild", "react", "react-dom", "scheduler", "@esbuild/linux-arm64",
+)
+MSVC_LINKER = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"
+MSVC_SETUP_KEYS = {
+    "PATH", "INCLUDE", "LIB", "LIBPATH", "VCTOOLSINSTALLDIR", "VCTOOLSVERSION",
+    "VCINSTALLDIR", "VSINSTALLDIR", "VISUALSTUDIOVERSION", "WINDOWSSDKDIR",
+    "WINDOWSSDKVERSION", "UNIVERSALCRTSDKDIR", "UCRTVERSION",
+}
 HEADLESS = "tools/steam-ui-headless"
 RESUME = "tools/test_odin3_resume.py"
 SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
@@ -48,7 +60,9 @@ ENV_KEYS = {
     "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "LANG", "LC_ALL", "CC",
     "CXX", "AR", "INCLUDE", "LIB", "LIBPATH", "VCTOOLSINSTALLDIR", "VSINSTALLDIR",
     "VCINSTALLDIR", "VISUALSTUDIOVERSION", "WINDOWSSDKDIR", "WINDOWSSDKVERSION",
-    "CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER",
+    "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN",
+    "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
+    "SYSTEMDRIVE", "PROGRAMDATA", "PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432",
 }
 GIT_OVERRIDES = (
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
@@ -276,6 +290,8 @@ class Step:
     timeout: int
     verify: Callable[[str], dict]
     needs: tuple[str, ...] = ()
+    cwd: Optional[Path] = None
+    prepare: Optional[Callable[[], dict[str, str]]] = None
 
 
 def run_step(step: Step, root: Path, logs: Path, env: dict[str, str]) -> dict:
@@ -289,8 +305,14 @@ def run_step(step: Step, root: Path, logs: Path, env: dict[str, str]) -> dict:
     try:
         with log.open("xb") as output:
             opened = True
+            step_env = dict(env)
+            if step.prepare is not None:
+                step_env.update(step.prepare())
+            if MSVC_LINKER in step_env:
+                row["msvc_linker"] = step_env[MSVC_LINKER]
             proc = subprocess.Popen(
-                step.argv, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=output,
+                step.argv, cwd=step.cwd if step.cwd is not None else root, env=step_env,
+                stdin=subprocess.DEVNULL, stdout=output,
                 stderr=subprocess.STDOUT, **options,
             )
             try:
@@ -302,6 +324,8 @@ def run_step(step: Step, root: Path, logs: Path, env: dict[str, str]) -> dict:
                     row["exit_code"] = proc.wait(timeout=10)
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     row["cleanup"] = f"unverified: {type(exc).__name__}"
+    except (Blocked, ValueError) as exc:
+        row["detail"] = str(exc)
     except OSError as exc:
         row["detail"] = f"{step.argv[0]} launch/evidence error: {exc}"
     row["elapsed_s"] = round(time.monotonic() - start, 3)
@@ -336,6 +360,150 @@ def require_files(root: Path, *names: str) -> None:
             raise Blocked(f"missing or redirected source entry: {name}")
 
 
+def decky_frontend_prepare(root: Path, work: Path) -> dict[str, str]:
+    # Mirror the production frontend inputs, not its orchestration. Do not
+    # import or run target check.py as control code, run npm, or use old dist.
+    source = root / DECKY_SOURCE
+    require_files(root, DECKY_SOURCE + "/build.mjs", DECKY_SOURCE + "/package.json",
+                  DECKY_SOURCE + "/package-lock.json", DECKY_SOURCE + "/host.jsx")
+    lock = json.loads((source / "package-lock.json").read_text(encoding="utf-8"))
+    entries = lock.get("packages") if isinstance(lock, dict) else None
+    if not isinstance(entries, dict):
+        raise Blocked("invalid Decky offline package lock")
+    inputs = []
+    for directory in (source, source / "ui", source / "services"):
+        if not directory.is_dir() or directory.resolve() != directory:
+            raise Blocked(f"missing or redirected Decky input directory: {directory.name}")
+        for path in directory.iterdir():
+            if (path == source / "ui/translations.json"
+                    or path in {source / "build.mjs", source / "package.json"}
+                    or path.suffix in {".js", ".jsx", ".css"}):
+                inputs.append(path.relative_to(root).as_posix())
+    require_files(root, *inputs)
+
+    packages = []
+    for name in DECKY_FRONTEND_PACKAGES:
+        rel = "node_modules/" + name
+        package = source / rel
+        require_files(root, f"{DECKY_SOURCE}/{rel}/package.json")
+        expected = entries.get(rel)
+        metadata = json.loads((package / "package.json").read_text(encoding="utf-8"))
+        if (not isinstance(expected, dict) or not isinstance(metadata, dict)
+                or not expected.get("version") or expected["version"] != metadata.get("version")):
+            raise Blocked(f"cached Decky package differs from lock: {name}")
+        if any(path.is_symlink() or not (path.is_dir() or path.is_file())
+               or path.resolve() != path for path in package.rglob("*")):
+            raise Blocked(f"linked or nonregular cached Decky package: {name}")
+        packages.append((rel, package))
+
+    work.mkdir()
+    for name in inputs:
+        src = root / name
+        dst = work / src.relative_to(source)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    for rel, src in packages:
+        shutil.copytree(src, work / rel)
+    return {"npm_config_offline": "true"}
+
+
+def decky_frontend_receipt(work: Path) -> dict:
+    js_rel, notice_rel = "dist/host.js", "dist/NOTICE"
+    require_files(work, js_rel, notice_rel)
+    js, notice = work / js_rel, work / notice_rel
+    if any(not 0 < path.stat().st_size <= 8 * 1024 * 1024 for path in (js, notice)):
+        raise Blocked("empty or oversized Decky frontend output")
+    data = js.read_bytes()
+    if b"AuroraDecky" not in data:
+        raise Blocked("Decky frontend marker missing; no host build started")
+    return {"host_js_bytes": len(data), "host_js_sha256": hashlib.sha256(data).hexdigest()}
+
+
+def decky_host_environment(root: Path, work: Path) -> dict[str, str]:
+    launcher, bridge = DECKY_SOURCE + "/start-host", DECKY_SOURCE + "/bridge.py"
+    require_files(root, launcher, bridge)
+    decky_frontend_receipt(work)
+    if any(not 0 < (root / name).stat().st_size <= 8 * 1024 * 1024
+           for name in (launcher, bridge)):
+        raise Blocked("empty or oversized Decky host input")
+    return {"HOST_CHECK_LAUNCHER": str(root / launcher),
+            "HOST_CHECK_BRIDGE": str(root / bridge),
+            "HOST_CHECK_JS": str(work / "dist/host.js")}
+
+
+def windows_headless_toolchain(
+        root: Path, scratch: Path, env: dict[str, str]) -> tuple[str, dict[str, str]]:
+    # Hosted pwsh is not a Developer Command Prompt. Resolve VS via the
+    # installed locator, never the first link.exe or vswhere on PATH.
+    pf = Path(env.get("PROGRAMFILES(X86)", ""))
+    system = Path(env.get("SYSTEMROOT", ""))
+    if not pf.is_absolute() or not system.is_absolute():
+        raise Blocked("Windows toolchain roots are unavailable")
+    pf, system = pf.resolve(), system.resolve()
+    locator_rel = "Microsoft Visual Studio/Installer/vswhere.exe"
+    require_files(pf, locator_rel)
+    require_files(system, "System32/cmd.exe")
+    result = subprocess.run(
+        [str(pf / locator_rel), "-latest", "-products", "*", "-requires",
+         "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath",
+         "-utf8"],
+        cwd=scratch, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+        encoding="utf-8", errors="replace", timeout=30, check=False,
+    )
+    locations = result.stdout.strip().splitlines()
+    if result.returncode or len(locations) != 1 or not Path(locations[0]).is_absolute():
+        raise Blocked("installed Visual Studio x64 C++ tools not found")
+    install = Path(locations[0]).resolve()
+    if install == root or root in install.parents or install == scratch or scratch in install.parents:
+        raise Blocked("Visual Studio location is inside the tested checkout or scratch")
+    setup_rel = "VC/Auxiliary/Build/vcvars64.bat"
+    require_files(install, setup_rel)
+    setup = str(install / setup_rel)
+    if any(ch in setup for ch in '%!"\r\n'):
+        raise Blocked("unsupported characters in Visual Studio setup path")
+    cmd = str(system / "System32/cmd.exe")
+    checked = subprocess.run(
+        subprocess.list2cmdline([cmd])
+        + ' /d /q /u /c call "%AURORA_INDEPENDENT_VCVARS%" >nul && set',
+        executable=cmd, cwd=scratch, env={**env, "AURORA_INDEPENDENT_VCVARS": setup,
+                                         "VSCMD_SKIP_SENDTELEMETRY": "1"},
+        stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-16-le",
+        errors="replace", timeout=60, check=False,
+    )
+    if checked.returncode:
+        raise Blocked(f"Visual Studio x64 environment setup exited {checked.returncode}")
+    tool_vars = {}
+    for line in checked.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key.upper() in MSVC_SETUP_KEYS and value:
+            tool_vars[key.upper()] = value
+    tools = Path(tool_vars.get("VCTOOLSINSTALLDIR", ""))
+    if not tools.is_absolute() or not all(tool_vars.get(k) for k in ("PATH", "LIB", "INCLUDE")):
+        raise Blocked("Visual Studio x64 environment is incomplete")
+    tools = tools.resolve()
+    if (install / "VC/Tools/MSVC").resolve() not in tools.parents:
+        raise Blocked("VC toolset is outside the installed Visual Studio toolchain")
+    bin_dir = tools / "bin/Hostx64/x64"
+    require_files(bin_dir, "link.exe", "cl.exe")
+    linker = str(bin_dir / "link.exe")
+
+    # Preserve SDK, Rustup, and other real tool directories, but reject empty,
+    # relative, and tested-tree PATH entries; do not search CWD for cargo.exe.
+    search = [bin_dir]
+    for raw in (tool_vars["PATH"] + os.pathsep + env.get("PATH", "")).split(os.pathsep):
+        path = Path(raw.strip('"'))
+        if path.is_absolute():
+            path = path.resolve()
+            if path != root and root not in path.parents and path not in search:
+                search.append(path)
+    cargo = next((path / "cargo.exe" for path in search if (path / "cargo.exe").is_file()), None)
+    if cargo is None:
+        raise Blocked("cargo.exe not found on the isolated MSVC tool PATH")
+    tool_vars["PATH"] = os.pathsep.join(map(str, search))
+    tool_vars[MSVC_LINKER] = linker
+    return str(cargo), {**env, **tool_vars}
+
+
 def plan(suite: str, root: Path, logs: Path, python: str) -> tuple[list[Step], dict[str, str]]:
     scratch = logs / "scratch"
     scratch.mkdir()
@@ -358,6 +526,7 @@ def plan(suite: str, root: Path, logs: Path, python: str) -> tuple[list[Step], d
         cargo = ["cargo", "--config", "patch.crates-io.epaint.path="
                  + json.dumps((root / "vendor/epaint").as_posix())]
         binary = target / ARM_TARGET / "debug" / "odin3-host-check"
+        frontend = scratch / "decky-frontend"
         # --local-only runs real isolated touch/wire. The extra ARM host build
         # covers the separately compiled fixture that produced E0433 on M28LC.
         return [
@@ -365,14 +534,22 @@ def plan(suite: str, root: Path, logs: Path, python: str) -> tuple[list[Step], d
                  90, need_python_cases),
             Step("touch-wire", [python, "-I", "-B", DECKY + "/check.py", "--local-only"],
                  600, decky_wire_receipt),
+            Step("decky-frontend-build", ["node", str(frontend / "build.mjs")], 90,
+                 lambda raw: decky_frontend_receipt(frontend), cwd=frontend,
+                 prepare=lambda: decky_frontend_prepare(root, frontend)),
             Step("arm-host-build", [*cargo, "build", "--offline", "--locked",
-                 "--manifest-path", manifest, "--target", ARM_TARGET, "--bin", "odin3-host-check"],
-                 600, lambda raw: build_receipt(binary, raw, windows=False)),
+                  "--manifest-path", manifest, "--target", ARM_TARGET, "--bin", "odin3-host-check"],
+                  600, lambda raw: build_receipt(binary, raw, windows=False),
+                  ("decky-frontend-build",),
+                  prepare=lambda: decky_host_environment(root, frontend)),
         ], env
 
     manifest = HEADLESS + "/Cargo.toml"
     require_files(root, manifest, HEADLESS + "/Cargo.lock")
     target = scratch / "headless-target"
+    cargo = "cargo"
+    if os.name == "nt":
+        cargo, env = windows_headless_toolchain(root, scratch, env)
     env["AURORA_HEADLESS_RENDER_ONLY"] = "1"
     common = ["--offline", "--locked", "--target", WIN_TARGET,
               "--manifest-path", manifest, "--target-dir", str(target)]
@@ -387,9 +564,9 @@ def plan(suite: str, root: Path, logs: Path, python: str) -> tuple[list[Step], d
         return {"synthetic_scene_count": 1, "diagnostic_scale": 1.5, "dimensions": [1920, 1080]}
 
     return [
-        Step("headless-tests", ["cargo", "test", *common, "--", "--test-threads=1"], 600,
+        Step("headless-tests", [cargo, "test", *common, "--", "--test-threads=1"], 600,
              lambda raw: need_rust_cases(raw, *HEADLESS_SCALE_CASES)),
-        Step("headless-build", ["cargo", "build", *common, "--bin", "aurora-steam-ui-headless"],
+        Step("headless-build", [cargo, "build", *common, "--bin", "aurora-steam-ui-headless"],
              480, lambda raw: build_receipt(binary, raw, windows=True)),
         Step("headless-synthetic", [str(binary), "--all", str(batch)], 240,
              lambda raw: render_receipt(batch, raw), ("headless-build",)),

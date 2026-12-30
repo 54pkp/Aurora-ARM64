@@ -1,5 +1,6 @@
 """Offline tests for the independent runner; never invoke Cargo or a real suite."""
 import contextlib
+from dataclasses import replace as replace_step
 import io
 import json
 import os
@@ -125,6 +126,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(env["TMP"], "scratch")
         self.assertEqual(env["PATH"], "compiler")
 
+    @mock.patch.object(runner, "os", types.SimpleNamespace(environ={}))
     def test_exact_git_root_commits_and_clean_checkout(self):
         with tempfile.TemporaryDirectory(prefix="odin3-native-source-") as d:
             src = Path(d).resolve()
@@ -151,12 +153,22 @@ class RunnerTests(unittest.TestCase):
                 runner.validate_source(src, BASE[:8], HEAD)
             git.assert_not_called()
 
+    @mock.patch.object(runner, "os", types.SimpleNamespace(environ={}))
     def test_controls_are_not_the_tested_checkout(self):
         with mock.patch.object(subprocess, "run") as git, self.assertRaisesRegex(
             runner.Blocked, "control checkout"
         ):
             runner.validate_source(Path(runner.__file__).resolve().parent.parent, BASE, HEAD)
         git.assert_not_called()
+
+    def test_native_git_override_is_rejected_before_any_git_child(self):
+        with tempfile.TemporaryDirectory(prefix="odin3-git-injected-") as d:
+            injected = types.SimpleNamespace(environ={"GIT_CONFIG_COUNT": "0"})
+            with mock.patch.object(runner, "os", injected), mock.patch.object(
+                subprocess, "run"
+            ) as git, self.assertRaisesRegex(runner.Blocked, "Git worktree/config overrides"):
+                runner.validate_source(Path(d).resolve(), BASE, HEAD)
+            git.assert_not_called()
 
     def test_selector_is_sibling_and_must_return_known_unique_names(self):
         good = types.SimpleNamespace(
@@ -259,12 +271,17 @@ class RunnerTests(unittest.TestCase):
             for suite in runner.SUITES:
                 logs = Path(d).resolve() / suite
                 logs.mkdir()
-                planned[suite] = runner.plan(suite, root, logs, "native-python")
+                with mock.patch.object(runner, "windows_headless_toolchain",
+                                       side_effect=lambda root, scratch, env: ("native-cargo", env)):
+                    planned[suite] = runner.plan(suite, root, logs, "native-python")
             decky, decky_env = planned["decky"]
             self.assertEqual(decky[1].argv[-2:], [runner.DECKY + "/check.py", "--local-only"])
-            self.assertEqual(decky[2].argv[-2:], ["--bin", "odin3-host-check"])
-            self.assertIn(runner.ARM_TARGET, decky[2].argv)
+            self.assertEqual(decky[2].argv[0], "node")
+            self.assertEqual(decky[3].argv[-2:], ["--bin", "odin3-host-check"])
+            self.assertIn(runner.ARM_TARGET, decky[3].argv)
+            self.assertEqual(decky[3].needs, ("decky-frontend-build",))
             self.assertEqual(decky_env["HOST_CHECK_ROOT"], str(root))
+            self.assertNotIn("HOST_CHECK_JS", decky_env)
             resume, _ = planned["resume"]
             self.assertEqual(resume[0].argv, ["native-python", "-B", runner.RESUME])
             headless, headless_env = planned["headless"]
@@ -322,6 +339,162 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 runner.fresh_logs(src, "decky", known)
             self.assertEqual(existing.read_text(), "original")
+
+
+def write_fixture(path, content="fixture"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+class IndependentEnvironmentTests(unittest.TestCase):
+    def decky_plan(self, top):
+        root = top / "source"
+        source = root / runner.DECKY_SOURCE
+        for name in (runner.DECKY + "/Cargo.toml", runner.DECKY + "/Cargo.lock",
+                     runner.DECKY + "/test_check.py", runner.DECKY + "/check.py",
+                     "vendor/epaint/Cargo.toml"):
+            write_fixture(root / name)
+        for name in ("build.mjs", "package.json", "host.jsx", "start-host", "bridge.py",
+                     "ui/translations.json", "services/bridge.js", "dist/host.js"):
+            write_fixture(source / name)
+        packages = {}
+        for name in runner.DECKY_FRONTEND_PACKAGES:
+            rel = "node_modules/" + name
+            packages[rel] = {"version": "1.2.3"}
+            write_fixture(source / rel / "package.json", json.dumps(packages[rel]))
+        write_fixture(source / "package-lock.json", json.dumps({"packages": packages}))
+        logs = top / "logs"
+        logs.mkdir()
+        with mock.patch.dict(os.environ, {"HOST_CHECK_LAUNCHER": "foreign",
+                                          "HOST_CHECK_BRIDGE": "foreign",
+                                          "HOST_CHECK_JS": "foreign"}):
+            steps, env = runner.plan("decky", root, logs, sys.executable)
+        return root, logs, steps[2:], env
+
+    def test_decky_uses_fresh_target_frontend_and_preserves_real_exit_failure(self):
+        with tempfile.TemporaryDirectory(prefix="odin3-decky-plan-") as d:
+            root, logs, (frontend, host), env = self.decky_plan(Path(d).resolve())
+            self.assertTrue(all(key not in env for key in
+                                ("HOST_CHECK_LAUNCHER", "HOST_CHECK_BRIDGE", "HOST_CHECK_JS")))
+            # Exercise actual plan, prep, and child environment. Python stand-ins
+            # witness stage arguments without invoking Node, Cargo, or a host.
+            fake_frontend = (
+                "import os; from pathlib import Path; "
+                "assert os.environ['npm_config_offline']=='true'; "
+                "assert Path('build.mjs').read_bytes()==b'fixture'; "
+                "assert Path('node_modules/@esbuild/linux-arm64/package.json').is_file(); "
+                "assert not Path('dist').exists(); Path('dist').mkdir(); "
+                "Path('dist/host.js').write_bytes(b'AuroraDecky fresh'); "
+                "Path('dist/NOTICE').write_bytes(b'license')"
+            )
+            fake_host = (
+                "import os,sys; from pathlib import Path; "
+                "assert Path(os.environ['HOST_CHECK_ROOT'])==Path.cwd(); "
+                "assert Path(os.environ['HOST_CHECK_LAUNCHER'])==Path.cwd()/" + repr(runner.DECKY_SOURCE + "/start-host") + "; "
+                "assert Path(os.environ['HOST_CHECK_BRIDGE'])==Path.cwd()/" + repr(runner.DECKY_SOURCE + "/bridge.py") + "; "
+                "assert Path(os.environ['HOST_CHECK_JS']).read_bytes()==b'AuroraDecky fresh'; "
+                "print('error[E0433]: synthetic witness for a separate compile failure'); sys.exit(101)"
+            )
+            rows = runner.execute_plan([
+                replace_step(frontend, argv=[sys.executable, "-I", "-B", "-c", fake_frontend]),
+                replace_step(host, argv=[sys.executable, "-I", "-B", "-c", fake_host]),
+            ], root, logs, env)
+            self.assertEqual([row["status"] for row in rows], ["passed", "failed"])
+            self.assertEqual(rows[0]["evidence"]["host_js_bytes"], len(b"AuroraDecky fresh"))
+            self.assertEqual(rows[1]["exit_code"], 101)
+            self.assertIn("error[E0433]", (logs / "arm-host-build.log").read_text())
+            self.assertEqual((root / runner.DECKY_SOURCE / "dist/host.js").read_text(), "fixture")
+            self.assertNotIn("HOST_CHECK_JS", env)
+
+    def test_decky_stale_cache_blocks_only_dependent_arm_build(self):
+        with tempfile.TemporaryDirectory(prefix="odin3-decky-invalid-") as d:
+            root, logs, steps, env = self.decky_plan(Path(d).resolve())
+            write_fixture(root / runner.DECKY_SOURCE / "node_modules/react/package.json",
+                          '{"version":"different-from-lock"}')
+            with mock.patch.object(subprocess, "Popen") as launch:
+                rows = runner.execute_plan(steps, root, logs, env)
+            launch.assert_not_called()
+            self.assertEqual([row["status"] for row in rows], ["failed", "not_run"])
+            self.assertIn("differs from lock: react", rows[0]["detail"])
+            self.assertEqual(rows[1]["blocked_by"], ["decky-frontend-build"])
+
+    def test_decky_missing_fresh_output_cannot_fall_back_to_checkout(self):
+        with tempfile.TemporaryDirectory(prefix="odin3-decky-no-output-") as d:
+            top = Path(d).resolve()
+            root, _, _, _ = self.decky_plan(top)
+            work = top / "empty-frontend"
+            work.mkdir()
+            with self.assertRaisesRegex(runner.Blocked, "dist/host.js"):
+                runner.decky_host_environment(root, work)
+
+    def windows_fixture(self, top):
+        root = top / "source"
+        scratch = top / "logs with space"
+        root.mkdir()
+        scratch.mkdir()
+        pf = top / "Program Files (x86)"
+        system = top / "Windows"
+        install = top / "VS Build Tools"
+        tools = install / "VC/Tools/MSVC/14.42.99"
+        x64 = tools / "bin/Hostx64/x64"
+        gnu, sdk, rust = top / "GNU/bin", top / "Windows SDK/bin/x64", top / "Rustup/bin"
+        for path in (pf / "Microsoft Visual Studio/Installer/vswhere.exe",
+                     system / "System32/cmd.exe", install / "VC/Auxiliary/Build/vcvars64.bat",
+                     x64 / "link.exe", x64 / "cl.exe", gnu / "link.exe", rust / "cargo.exe",
+                     root / "cargo.exe", sdk / "rc.exe"):
+            write_fixture(path)
+        raw = os.pathsep.join(("", str(gnu), str(sdk), "relative", str(root)))
+        output = "\n".join((
+            "Path=" + raw, "VCToolsInstallDir=" + str(tools), "LIB=fixture-lib",
+            "INCLUDE=fixture-include", "LIBPATH=fixture-libpath", "NOT_ALLOWED=fake",
+        ))
+        inherited = {"PROGRAMFILES(X86)": str(pf), "SYSTEMROOT": str(system),
+                     "PATH": os.pathsep.join((str(gnu), str(rust))),
+                     "RUSTUP_TOOLCHAIN": "stable-x86_64-pc-windows-msvc",
+                     runner.MSVC_LINKER: str(gnu / "link.exe")}
+        return root, scratch, install, x64, sdk, rust, output, inherited
+
+    def test_windows_uses_installed_x64_linker_sdk_and_rustup_not_gnu_or_source(self):
+        with tempfile.TemporaryDirectory(prefix="odin3-msvc-fixture-") as d:
+            root, scratch, install, x64, sdk, rust, output, env = self.windows_fixture(Path(d).resolve())
+            locator = subprocess.CompletedProcess([], 0, stdout=str(install) + "\r\n")
+            setup = subprocess.CompletedProcess([], 0, stdout=output)
+            with mock.patch.object(subprocess, "run", side_effect=(locator, setup)) as launch:
+                cargo, actual = runner.windows_headless_toolchain(root, scratch, env)
+            self.assertEqual(cargo, str(rust / "cargo.exe"))
+            self.assertEqual(actual[runner.MSVC_LINKER], str(x64 / "link.exe"))
+            paths = actual["PATH"].split(os.pathsep)
+            self.assertEqual(paths[0], str(x64))
+            self.assertIn(str(sdk), paths)
+            self.assertIn(str(rust), paths)
+            self.assertNotIn(str(root), paths)
+            self.assertNotIn("relative", paths)
+            self.assertEqual(actual["LIB"], "fixture-lib")
+            self.assertEqual(actual["INCLUDE"], "fixture-include")
+            self.assertEqual(actual["RUSTUP_TOOLCHAIN"], env["RUSTUP_TOOLCHAIN"])
+            self.assertNotIn("NOT_ALLOWED", actual)
+            self.assertEqual(launch.call_args_list[0].args[0][0],
+                             str(Path(env["PROGRAMFILES(X86)"]) /
+                                 "Microsoft Visual Studio/Installer/vswhere.exe"))
+            self.assertEqual(launch.call_args_list[1].kwargs["cwd"], scratch)
+            self.assertEqual(launch.call_args_list[1].kwargs["env"]["AURORA_INDEPENDENT_VCVARS"],
+                             str(install / "VC/Auxiliary/Build/vcvars64.bat"))
+            self.assertEqual(launch.call_args_list[1].kwargs["env"]["VSCMD_SKIP_SENDTELEMETRY"], "1")
+            self.assertNotIn("AURORA_INDEPENDENT_VCVARS", actual)
+
+    def test_windows_does_not_fall_back_to_gnu_if_selected_toolset_has_no_link(self):
+        with tempfile.TemporaryDirectory(prefix="odin3-msvc-invalid-") as d:
+            root, scratch, install, x64, _, _, output, env = self.windows_fixture(Path(d).resolve())
+            # Give setup a real-looking different version that has no MSVC linker;
+            # GNU link.exe is still present on PATH.
+            actual_toolset = str(x64.parent.parent.parent)
+            missing = str(x64.parent.parent.parent.with_name("14.00.00"))
+            result = (subprocess.CompletedProcess([], 0, stdout=str(install)),
+                      subprocess.CompletedProcess([], 0, stdout=output.replace(actual_toolset, missing)))
+            with mock.patch.object(subprocess, "run", side_effect=result):
+                with self.assertRaisesRegex(runner.Blocked, "link.exe"):
+                    runner.windows_headless_toolchain(root, scratch, env)
 
 
 if __name__ == "__main__":
