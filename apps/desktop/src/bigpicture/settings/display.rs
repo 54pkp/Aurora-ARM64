@@ -612,8 +612,10 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             }),
         },
     ]);
-    if hdr_protected || f.app.demo || f.app.exiting {
-        lock_inline_color_rows(&mut out, hdr_notice.unwrap_or(t!("Unavailable")), vib_idx, temp_idx);
+    let color_known = !color_read_unavailable();
+    if !color_known || hdr_protected || f.app.demo || f.app.exiting {
+        let reason = hdr_notice.unwrap_or_else(|| if color_known { t!("Unavailable") } else { t!("Readback unavailable") });
+        lock_inline_color_rows(&mut out, reason, vib_idx, temp_idx);
         let launcher_color = steam_skin && !bp.in_game();
         retire_inline_color_input(bp, ctx, launcher_color);
     }
@@ -711,10 +713,10 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             let scale = text_rows.remove(0);
             publish_launcher_output_scope(ctx, launcher_scope);
             let mut rows = steam_launcher_display_rows(overview, scale, bp.settings.display_color_expanded,
-                !bp.settings.display_hdr_protected(), color_paint, night_wake, vib_idx, temp_idx,
+                color_known && !bp.settings.display_hdr_protected(), color_paint, night_wake, vib_idx, temp_idx,
                 launcher_scope, dock_visible);
             insert_night_advanced(&mut rows, bp.page_focus_epoch, ctx, color_paint, night_wake,
-                !bp.settings.display_hdr_protected() && !f.app.demo && !f.app.exiting);
+                color_known && !bp.settings.display_hdr_protected() && !f.app.demo && !f.app.exiting);
             if let Some(index) = rows.iter().position(|row| matches!(row, Row::Button {key, ..} if key == ADVANCED_VIEW)) {
                 rows.insert(index + 1, magnifier_scale_row(&bp.settings.accessibility_cfg,
                     bp.page_focus_epoch, !f.app.demo && !f.app.exiting));
@@ -2775,6 +2777,7 @@ mod resolution_contract_tests {
     }
 }
 
+#[cfg(test)]
 pub(super) fn load_display_color_from_path(path: &std::path::Path) -> DisplayColorPersist {
     read_display_color_from_path(path).unwrap_or_default()
 }
@@ -3471,18 +3474,42 @@ fn accessibility_save_failure_warns_without_rolling_back_scale() {
 }
 
 pub(super) fn ensure_display_color_loaded(settings: &mut SettingsState, ctx: &egui::Context) {
+    ensure_display_color_loaded_at(settings, ctx, Instant::now(), || {
+        read_display_color_from_path(&client::store::config_dir().join(DISPLAY_COLOR_FILENAME))
+    });
+}
+
+// Both drawer contexts share the same observation and bounded retry. A missing
+// preference file is a confirmed first-run default; a failed/invalid read is not.
+const COLOR_READ_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn color_read_unavailable() -> bool {
+    COLOR_READ_RETRY_AT.get().is_some_and(|(profile, _)| profile == client::store::preview_root())
+}
+
+fn ensure_display_color_loaded_at(settings: &mut SettingsState, ctx: &egui::Context, now: Instant,
+    read: impl FnOnce() -> std::io::Result<DisplayColorPersist>) {
     if let Some(receipt) = current_color_receipt() {
-        // Separate SettingsState instances must not overwrite the shared
-        // confirmed value with their previous viewport's copy.
         settings.color_loaded = true;
         settings.color_engine.settings = receipt.settings;
-    } else if !settings.color_loaded || COLOR_PREFERENCE_RECEIPT.get().is_some() {
-        let path = client::store::config_dir().join(DISPLAY_COLOR_FILENAME);
-        let loaded = load_display_color_from_path(&path);
-        settings.color_loaded = true;
-        settings.color_engine.settings = loaded.color_settings;
-        settings.night_mode = loaded.night_mode;
-        publish_color_receipt(loaded);
+    } else if !settings.color_loaded || COLOR_PREFERENCE_RECEIPT.get().is_some() || color_read_unavailable() {
+        let profile = client::store::preview_root();
+        let due = COLOR_READ_RETRY_AT.get().filter(|(p, _)| *p == profile).map(|(_, due)| due);
+        if due.is_none_or(|due| now >= due) {
+            if let Ok(observed) = read() {
+                settings.color_loaded = true;
+                publish_display_readback(settings, ctx, observed);
+                return;
+            }
+            COLOR_READ_RETRY_AT.set(Some((profile, now + COLOR_READ_RETRY)));
+        }
+        // Do not apply a previous profile's tint or publish neutral fallback as
+        // a confirmed setting. Only the ordinary visible frame retries the read.
+        settings.color_loaded = false;
+        settings.color_engine.settings = Default::default();
+        settings.night_mode = Default::default();
+        ctx.data_mut(|d| d.remove::<display_ergonomics::NightModeConfig>(Id::unique("aurora_night_mode_config")));
+        return;
     }
     settings.night_mode = settings.night_mode_config();
     ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), settings.night_mode));
@@ -3523,6 +3550,8 @@ impl ColorEditWitness {
 }
 
 thread_local! {
+    static COLOR_READ_RETRY_AT: std::cell::Cell<Option<(Option<&'static std::path::Path>, Instant)>>
+        = const { std::cell::Cell::new(None) };
     static COLOR_PREFERENCE_RECEIPT: std::cell::Cell<Option<ColorEditWitness>>
         = const { std::cell::Cell::new(None) };
 }
@@ -3532,6 +3561,7 @@ fn current_color_receipt() -> Option<ColorEditWitness> {
 }
 
 fn publish_color_receipt(observed: DisplayColorPersist) {
+    COLOR_READ_RETRY_AT.set(None);
     let settings = observed.color_settings.sanitized();
     let night_mode = observed.night_mode;
     let profile = client::store::preview_root();
@@ -3608,6 +3638,7 @@ fn commit_confirmed_display(
 ) -> std::io::Result<bool> {
     // Both surfaces can outlive the scope that painted a control. A value
     // comparison alone would admit an old operation after A → B → A.
+    if color_read_unavailable() { return Ok(false); }
     if settings.color_edit_witness() != painted {
         return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "display color changed since paint"));
     }
@@ -7253,7 +7284,7 @@ impl SettingsState {
         let feedback = scoped_output_feedback();
         let notice = current_color_guard_notice(feedback, self.independent_display_hdr_protection(),
             color_pass::live_output_hdr_active());
-        (self.color_edit_witness(), notice)
+        (self.color_edit_witness(), notice.or_else(|| color_read_unavailable().then(|| t!("Readback unavailable"))))
     }
 
     pub(in crate::bigpicture) fn edit_confirmed_color(
@@ -7269,6 +7300,11 @@ impl SettingsState {
 
     pub(in crate::bigpicture) fn night_mode_config(&self) -> display_ergonomics::NightModeConfig {
         current_color_receipt().map_or(self.night_mode, |receipt| receipt.night_mode)
+    }
+
+    pub(in crate::bigpicture) fn qam_display_readback_known(&mut self, ctx: &egui::Context) -> bool {
+        ensure_display_color_loaded(self, ctx);
+        !color_read_unavailable()
     }
 
     pub(in crate::bigpicture) fn qam_night_mode_preference(&mut self, ctx: &egui::Context)
@@ -7338,6 +7374,10 @@ impl SettingsState {
     ) -> (Option<&'static str>, Option<String>) {
         let feedback = scoped_output_feedback();
         let protection = self.night_mode_protection(feedback).at_wake(wake, current_wake_epoch());
+        if color_read_unavailable() {
+            let reason = protection.reason().unwrap_or(t!("Readback unavailable"));
+            return (Some(reason), Some(reason.to_owned()));
+        }
         qam_night_feedback_from(cfg, time, supported, feedback, protection,
             color_pass::live_compositor_supports_ctm(), color_pass::live_direct_scanout_active(), viewport_tint)
     }
@@ -7531,6 +7571,44 @@ mod wave32_sdr_tests {
 mod w27_night_mode_tests {
     use super::*;
     use QamNightRuntime::*;
+
+    #[test]
+    fn w53_failed_shared_color_read_cannot_publish_or_edit_and_recovers_on_both_surfaces() {
+        COLOR_PREFERENCE_RECEIPT.set(None);
+        COLOR_READ_RETRY_AT.set(None);
+        let now = Instant::now();
+        let (left_ctx, right_ctx) = (egui::Context::default(), egui::Context::default());
+        let (mut left, mut right) = (SettingsState::default(), SettingsState::default());
+        let key = Id::unique("aurora_night_mode_config");
+        let mut restored = DisplayColorPersist::default();
+        restored.color_settings.set_temperature_k(4500);
+        restored.night_mode.enabled = true;
+        restored.night_mode.color_temp_kelvin = 3400;
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join(DISPLAY_COLOR_FILENAME);
+        assert_eq!(read_display_color_from_path(&path).unwrap(), DisplayColorPersist::default());
+        std::fs::write(&path, b"{").unwrap();
+        ensure_display_color_loaded_at(&mut left, &left_ctx, now, || read_display_color_from_path(&path));
+        let stale = left.color_edit_witness();
+        assert!(color_read_unavailable());
+        assert!(current_color_receipt().is_none());
+        assert!(left_ctx.data(|d| d.get_temp::<display_ergonomics::NightModeConfig>(key)).is_none());
+        ensure_display_color_loaded_at(&mut right, &right_ctx, now, || panic!("the other surface must not re-read in the same frame"));
+        assert!(!commit_confirmed_display(&mut right, &right_ctx, stale, |_, _| panic!("failed read admitted edit"),
+            |_, _| panic!("failed read wrote")).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{", "never replace the failed file with defaults");
+        std::fs::write(&path, serde_json::to_vec(&restored).unwrap()).unwrap();
+        ensure_display_color_loaded_at(&mut right, &right_ctx, now + COLOR_READ_RETRY, || read_display_color_from_path(&path));
+        ensure_display_color_loaded_at(&mut left, &left_ctx, now + COLOR_READ_RETRY, || panic!("use the recovered receipt"));
+        assert!(!color_read_unavailable());
+        assert_eq!(left.color_edit_witness(), right.color_edit_witness());
+        assert_eq!(left.color_edit_witness().settings, restored.color_settings);
+        assert_eq!(left.night_mode_config(), restored.night_mode);
+        assert_eq!(left_ctx.data(|d| d.get_temp::<display_ergonomics::NightModeConfig>(key)), Some(restored.night_mode));
+        assert!(commit_confirmed_display(&mut left, &left_ctx, stale, |_, _| panic!("stale paint after recovery"),
+            |_, _| panic!("old gesture wrote after recovery")).is_err());
+        COLOR_PREFERENCE_RECEIPT.set(None);
+    }
 
     #[test]
     fn w52_night_kelvin_confirmed_profile_roundtrip_rejects_old_paint_and_exact_noop() {
