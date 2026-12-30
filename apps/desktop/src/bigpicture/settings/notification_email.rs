@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 
 const PREFIX: &str = "notif-account-email-";
 const OPEN: &str = "notif-account-email-open";
+const RETRY: &str = "notif-account-email-retry";
 const CANCEL: &str = "notif-account-email-cancel";
 const CONFIRM: &str = "notif-account-email-confirm";
 
@@ -88,6 +89,7 @@ fn scope_for(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Stamp> {
         && bp.focus_arbitrator.active_layer() == crate::bigpicture::focus_arbitrator::ForegroundLayer::LauncherBase
         && crate::bigpicture::handoff::focused(ctx)
         && s.phase == client::state::Phase::LoggedIn && s.online()
+        && f.app.notification_app_owner() == Some(s.steam_id)
         && s.connection_attempt.is_none() && s.steam_id != 0 && s.launch_epoch != 0
         && s.catalog_license_epoch == s.launch_epoch && !s.account.is_empty() && s.account != "demo"
         && !client::offline::is_ephemeral(s.steam_id))
@@ -98,7 +100,7 @@ fn scope_for(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Stamp> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Face {
-    Open, Close,
+    Open, Close, Retry,
     Toggle { value: Option<bool>, enabled: bool },
     Cancel { option: EmailOption, target: bool, opened: u64 },
     Confirm { option: EmailOption, target: bool, opened: u64 },
@@ -178,6 +180,7 @@ fn pointer_face(stamp: Stamp, key: &str, face: Face) -> Option<Id> {
     let payload = match face {
         Face::Open => (0, None, None, 0),
         Face::Close => (1, None, None, 0),
+        Face::Retry => (6, None, None, 0),
         Face::Toggle { value, enabled } => (2 + u8::from(enabled), None, value, 0),
         Face::Cancel { option, target, opened } => (4, option_key(option), Some(target), opened),
         Face::Confirm { option, target, opened } => (5, option_key(option), Some(target), opened),
@@ -271,14 +274,28 @@ fn register_retirement(ctx: &egui::Context) {
 #[derive(Clone)]
 struct Review { row: OptionRow, target: bool, before: Snapshot, opened: u64 }
 struct Pending { row: OptionRow, target: bool, receiver: oneshot::Receiver<EmailOptionsResult> }
+/// Cooked display history only: it contains neither a snapshot nor an Act,
+/// and expiry remains anchored to the original actor observation.
+struct LastConfirmed {
+    scope: Scope,
+    until: std::time::Instant,
+    values: [Option<bool>; OPTIONS.len()],
+}
+impl LastConfirmed {
+    fn value(&self, stamp: Stamp, now: std::time::Instant, index: usize) -> Option<bool> {
+        if self.scope != stamp.scope || now >= self.until { return None; }
+        self.values.get(index).copied().flatten()
+    }
+}
 struct View {
     seen: Stamp,
     watch: Option<EmailOptionsWatch>,
     review: Option<Review>,
     pending: Option<Pending>,
     notice: Option<(EmailOption, &'static str)>,
-    failed: bool,
+    failed: Option<Error>,
     confirmed: Option<Snapshot>,
+    last_confirmed: Option<LastConfirmed>,
 }
 type Handle = Arc<Mutex<Option<View>>>;
 
@@ -381,7 +398,7 @@ fn error_text(error: Error) -> &'static str {
 }
 impl View {
     fn read(&self, state: &client::State) -> State {
-        if self.failed { return State::Unavailable(Error::ReadUnavailable); }
+        if let Some(error) = self.failed { return State::Unavailable(error); }
         if self.pending.is_some() { return State::Applying; }
         let received = self.watch.as_ref().map(|watch| watch.state(state))
             .unwrap_or(State::Unavailable(Error::ReadUnavailable));
@@ -404,8 +421,31 @@ impl View {
                 self.confirmed = Some(actual);
                 self.notice = Some((row.option,t!("Email preference saved and verified.")));
             }
-            Ok(_) => { self.failed = true; self.confirmed = None; self.notice = Some((row.option,error_text(Error::WriteUnconfirmed))); }
-            Err(error) => { self.failed = true; self.confirmed = None; self.notice = Some((row.option,error_text(error))); }
+            Ok(_) => self.fail(row, Error::WriteUnconfirmed),
+            Err(error) => self.fail(row, error),
+        }
+    }
+
+    fn fail(&mut self, row: OptionRow, error: Error) {
+        self.failed = Some(error);
+        self.confirmed = None;
+        self.notice = Some((row.option, error_text(error)));
+    }
+
+    fn retryable(&self, state: &client::State) -> bool {
+        self.review.is_none() && self.pending.is_none() && matches!(self.read(state), State::Unavailable(_))
+    }
+
+    fn observe_display(&mut self, stamp: Stamp, read: &State, state: &client::State) {
+        match read {
+            State::Ready(snapshot) => {
+                self.last_confirmed = snapshot.presentation_deadline(state).map(|until| LastConfirmed {
+                    scope: stamp.scope, until,
+                    values: OPTIONS.map(|row| display_value(snapshot, state, row.option)),
+                });
+            }
+            State::Unavailable(Error::NotCurrent | Error::StaleSnapshot) => self.last_confirmed = None,
+            _ => {}
         }
     }
 }
@@ -423,7 +463,7 @@ fn open_action(stamp: Stamp) -> Act {
     act(move |bp,f,ctx| {
         if !action_current(bp,f,ctx,stamp,OPEN,Face::Open) || current_handle(ctx).is_some() { return; }
         let watch = f.app.client.try_watch_account_email_options(&f.app.state);
-        let handle = Arc::new(Mutex::new(Some(View { seen:stamp,watch,review:None,pending:None,notice:None,failed:false,confirmed:None })));
+        let handle = Arc::new(Mutex::new(Some(View { seen:stamp,watch,review:None,pending:None,notice:None,failed:None,confirmed:None,last_confirmed:None })));
         let key = handle_key(ctx);
         ctx.data_mut(|d| d.insert_temp(key,handle));
         focus_row(bp, OPEN);
@@ -439,6 +479,25 @@ fn close_action(stamp: Stamp) -> Act {
         ctx.request_repaint();
     })
 }
+fn retry_action(stamp: Stamp) -> Act {
+    act(move |bp, f, ctx| {
+        if !action_current(bp, f, ctx, stamp, RETRY, Face::Retry) { return; }
+        let Some(handle) = current_handle(ctx) else { return };
+        let Ok(mut slot) = handle.try_lock() else { return };
+        let state = &f.app.state;
+        let Some(view) = slot.as_mut().filter(|v| v.seen == stamp && v.retryable(state)) else { return };
+        // Retire before re-opening: this is a fresh explicit GET, never a
+        // replay of the old one-use confirmation or its ambiguous SET.
+        drop(view.watch.take());
+        view.confirmed = None;
+        view.failed = None;
+        view.notice = None;
+        view.watch = f.app.client.try_watch_account_email_options(state);
+        drop(slot);
+        ctx.request_repaint();
+    })
+}
+
 fn review_action(stamp: Stamp, row: OptionRow, before: Snapshot, value: bool) -> Act {
     act(move |bp,f,ctx| {
         let expected=Face::Toggle { value:Some(value),enabled:true };
@@ -488,8 +547,7 @@ fn review_effect(stamp: Stamp, expected: Face, confirm: bool) -> Act {
                 view.confirmed=None;
                 view.notice=None;
             } else {
-                view.notice=Some((review.row.option,t!("Email preferences are no longer current.")));
-                view.failed=true;
+                view.fail(review.row, Error::NotCurrent);
             }
         }
         drop(slot);
@@ -526,6 +584,12 @@ pub(super) fn append(rows:&mut Vec<Row>,bp:&mut BigPicture,f:&Frame,ctx:&egui::C
                 view.poll(&f.app.state);
                 let state=&f.app.state;
                 let read=view.read(state);
+                view.observe_display(stamp, &read, state);
+                if view.retryable(state) {
+                    push_button(rows, &mut plan, RETRY, t!("Try again").into(), Face::Retry, retry_action(stamp));
+                } else if bp.focus.current == Some(Id::unique(("bp-set-row", NOTIFICATIONS, RETRY))) {
+                    focus_row(bp, OPEN);
+                }
                 if let Some(review) = view.review.as_ref() {
                     let owns_focus = [review.row.key, CANCEL, CONFIRM].into_iter().any(|key|
                         bp.focus.current == Some(Id::unique(("bp-set-row", NOTIFICATIONS, key))));
@@ -543,7 +607,7 @@ pub(super) fn append(rows:&mut Vec<Row>,bp:&mut BigPicture,f:&Frame,ctx:&egui::C
                         }
                     }
                 }
-                for row in OPTIONS {
+                for (index, row) in OPTIONS.into_iter().enumerate() {
                     let (value, mut note, snapshot)=match &read {
                         State::Ready(snapshot) => (display_value(snapshot,state,row.option),
                             reason(snapshot,state,row.option),Some(snapshot)),
@@ -553,7 +617,21 @@ pub(super) fn append(rows:&mut Vec<Row>,bp:&mut BigPicture,f:&Frame,ctx:&egui::C
                     };
                     let enabled=value.is_some() && note.is_empty() && view.review.is_none() && view.pending.is_none();
                     if note.is_empty() && view.review.is_some() { note=t!("Finish the email preference review first."); }
-                    if let Some((_,message))=view.notice.filter(|(option,_)|*option==row.option) { note=message; }
+                    if let Some((_,message))=view.notice.filter(|(option,_)|*option==row.option) {
+                        if view.failed.is_some() || matches!(&read, State::Ready(now) if
+                            view.confirmed.as_ref().is_some_and(|confirmed| same_snapshot(confirmed, now, state)))
+                        {
+                            note=message;
+                        }
+                    }
+                    let history = (!matches!(&read, State::Ready(_))).then(|| {
+                        view.last_confirmed.as_ref()?.value(stamp, std::time::Instant::now(), index)
+                    }).flatten();
+                    // Historical values are only labelled context. Unknown
+                    // still paints as unknown, with no enabled control.
+                    let note_with_history = history.map(|last| format!("{} {}: {}", note, t!("Last confirmed"),
+                        if last { t!("On") } else { t!("Off") }));
+                    let note = note_with_history.as_deref().unwrap_or(note);
                     let action=match (enabled,value,snapshot) {
                         (true,Some(value),Some(snapshot))=>review_action(stamp,row,snapshot.clone(),value),
                         _=>act(|_,_,_|{})
@@ -704,7 +782,7 @@ mod tests {
         assert_eq!(cancel_review(s.scope,s.scope,&mut review),None);
         let (tx,rx)=oneshot::channel();
         let handle=Arc::new(Mutex::new(Some(View{seen:s,watch:None,review:None,
-            pending:Some(Pending{row:OPTIONS[0],target:true,receiver:rx}),notice:None,failed:false,confirmed:None})));
+            pending:Some(Pending{row:OPTIONS[0],target:true,receiver:rx}),notice:None,failed:None,confirmed:None,last_confirmed:None})));
         let ctx=egui::Context::default();
         let key=handle_key(&ctx);ctx.data_mut(|d|d.insert_temp(key,handle.clone()));
         retire(&ctx);
@@ -713,11 +791,43 @@ mod tests {
         assert!(current_handle(&ctx).is_none());
         let (tx,rx)=oneshot::channel();
         let mut new=View{seen:Stamp{scope:Scope{connection:10,..s.scope},..s},watch:None,review:None,
-            pending:Some(Pending{row:OPTIONS[0],target:true,receiver:rx}),notice:None,failed:false,confirmed:None};
+            pending:Some(Pending{row:OPTIONS[0],target:true,receiver:rx}),notice:None,failed:None,confirmed:None,last_confirmed:None};
         drop(tx);
         new.poll(&client::State::default());
-        assert!(new.pending.is_none()&&new.failed&&new.confirmed.is_none());
+        assert!(new.pending.is_none()&&new.failed==Some(Error::WriteUnconfirmed)&&new.confirmed.is_none());
         assert_eq!(new.notice,Some((EmailOption::AllMarketing,error_text(Error::WriteUnconfirmed))));
+    }
+
+    #[test]
+    fn w52_m26l_email_history_is_readonly_and_retires_with_exact_scope_or_expiry() {
+        let s = stamp();
+        let now = std::time::Instant::now();
+        let until = now + std::time::Duration::from_secs(1);
+        let mut values = [None; OPTIONS.len()];
+        values[0] = Some(true);
+        values[2] = Some(false);
+        let old = LastConfirmed { scope: s.scope, until, values };
+        assert_eq!(old.value(s, now, 0), Some(true));
+        assert_eq!(old.value(s, now, 2), Some(false));
+        assert_eq!(old.value(s, now, 1), None);
+        assert_eq!(old.value(s, until, 0), None);
+        for scope in [Scope{owner:8,..s.scope},Scope{connection:10,..s.scope},Scope{login:4,..s.scope},
+            Scope{visit:12,..s.scope},Scope{viewport:egui::ViewportId::from_hash_of("other"),..s.scope}] {
+            assert_eq!(old.value(Stamp{scope,..s},now,0),None);
+        }
+        let mut view = View { seen:s, watch:None, review:None, pending:None,
+            notice:None, failed:None, confirmed:None, last_confirmed:Some(old) };
+        let state = client::State::default();
+        let (_tx,rx) = oneshot::channel();
+        view.pending = Some(Pending{row:OPTIONS[0],target:false,receiver:rx});
+        assert!(matches!(view.read(&state),State::Applying));
+        assert!(!view.retryable(&state));
+        view.pending = None;
+        view.fail(OPTIONS[0], Error::WriteUnconfirmed);
+        assert!(view.retryable(&state));
+        assert!(matches!(view.read(&state),State::Unavailable(Error::WriteUnconfirmed)));
+        view.observe_display(s,&State::Unavailable(Error::NotCurrent),&state);
+        assert!(view.last_confirmed.is_none());
     }
 
     #[test]
@@ -744,7 +854,7 @@ mod tests {
         let mut output=ctx.run_ui(Default::default(),|ui| {
             let ctx=ui.ctx();register_retirement(ctx);
             let mut s=stamp();s.scope.viewport=ctx.viewport_id();s.frame=ctx.cumulative_frame_nr();s.pass=ctx.cumulative_pass_nr();
-            let handle=Arc::new(Mutex::new(Some(View{seen:s,watch:None,review:None,pending:None,notice:None,failed:false,confirmed:None})));
+            let handle=Arc::new(Mutex::new(Some(View{seen:s,watch:None,review:None,pending:None,notice:None,failed:None,confirmed:None,last_confirmed:None})));
             let key=handle_key(ctx);let book=book_key(ctx);
             ctx.data_mut(|d|{d.insert_temp(key,handle.clone());d.insert_temp(book,PaintBook{prior:None,current:Some(Painted{stamp:s,visible:true,visible_keys:vec![OPEN],hits:vec![]})});});
             hold=Some(handle);
