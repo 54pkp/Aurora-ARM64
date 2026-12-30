@@ -1,5 +1,5 @@
-//! Visit- and account-scoped quick-chat settings. Only the visible field painter
-//! receives phrase text; row labels, focus/narration IDs and feedback never do.
+//! Visit- and account-scoped quick-chat settings. Phrase text stays in the
+//! private field and editor painters, never in labels or feedback.
 use super::super::*;
 use crate::bigpicture::{
     handoff, identity, osk,
@@ -256,16 +256,12 @@ fn option_label(slot: usize) -> String {
     t!("Option {n}", n = slot+1)
 }
 
-/// Only call for the currently visible private single-line field. Never use
-/// this value as a row label, accessible name, QA field, narration or log.
+/// Readback for the visible Settings field. The editor alone paints the
+/// pending draft, even if a readback is unavailable or a write failed. Never
+/// use this value as a row label, accessible name, QA field, narration or log.
 pub(in crate::bigpicture) fn field_value(bp: &BigPicture, ctx: &egui::Context, key: &str) -> Option<String> {
     let slot = slot(key)?;
     let view = prepared(bp, ctx)?;
-    if let Some(draft) = view.draft.filter(|d| d.swap.is_none() && d.slot == slot) {
-        // A transient unavailable readback cannot erase this exact local
-        // editor value. The disabled underlay still cannot open/save it.
-        return Some(draft.text);
-    }
     Some(view.current.as_ref()?.slots[slot].clone())
 }
 
@@ -1443,6 +1439,50 @@ mod tests {
             assert!(view.draft.is_none());
             assert!(!view.changed, "a discarded before-image cannot leave an active conflict");
             assert_eq!(view.current.as_ref().unwrap().slots[7], "synthetic newer");
+        }
+    }
+
+    #[test]
+    fn w53_quick_chat_settings_field_only_paints_readback_after_write_failure() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.settings.open_at(KEYBOARD);
+        bp.stack.push(Page::Settings);
+        bp.page_focus_epoch = 9;
+        let scope = Scope {
+            owner: 7, epoch: 3, visit: bp.page_focus_epoch, viewport: egui::ViewportId::ROOT,
+        };
+        let before = prefs::synthetic_snapshot(scope.owner, 41, "synthetic saved");
+        let changed = prefs::synthetic_snapshot(scope.owner, 42, "synthetic refreshed");
+        let key = KEYS[7];
+        for (stage, current, expected) in [
+            (0, Some(before.clone()), Some("synthetic saved")),
+            (1, None, None),
+            (2, Some(changed.clone()), Some("synthetic refreshed")),
+            (3, Some(changed.clone()), Some("synthetic refreshed")),
+        ] {
+            let mut output = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                assert!(surface_live(&bp, ctx));
+                let current_scope = if stage == 3 { Scope { epoch: 4, ..scope } } else { scope };
+                let mut view = refresh_visit(current_scope, Pass::read(ctx), current.clone(), read(ctx));
+                if stage == 0 {
+                    view.draft = Some(Draft {
+                        slot: 7, return_scroll: (0.0, 0.0), before: before.clone(),
+                        text: "synthetic unsaved".into(),
+                        keyboard: Arc::new(Mutex::new(osk::OskState::local_draft())),
+                        opened_frame: 0, preedit_back_frame: None, failed: false, swap: None,
+                    });
+                    assert_eq!(save_draft(&view, view.draft.as_ref().unwrap()).unwrap_err().kind(),
+                        std::io::ErrorKind::PermissionDenied);
+                }
+                let draft = view.draft.as_ref().map(|d| d.text.as_str());
+                assert_eq!(draft, (stage != 3).then_some("synthetic unsaved"));
+                write(ctx, view);
+                assert_eq!(field_value(&bp, ctx, key).as_deref(), expected);
+            });
+            output.textures_delta.clear();
         }
     }
 
