@@ -320,7 +320,12 @@ impl UpdateState {
 
     fn sync_catalogs(&mut self) {
         for target in [Target::Os, Target::Client] {
-            self.catalogs[target.index()].observe(self.managed.status(target));
+            let status = if self.lookup(target) == Lookup::Ready {
+                self.managed.status(target)
+            } else {
+                None
+            };
+            self.catalogs[target.index()].observe(status);
         }
     }
 
@@ -513,16 +518,16 @@ impl OsCheckFeedback {
         }
     }
 
-    fn observe(self, readout: OsUpdateReadout<'_>, status: Option<&ManagedStatus>, now: Instant) -> Self {
+    fn observe(self, readout: UpdateReadout<'_>, status: Option<&ManagedStatus>, now: Instant) -> Self {
         let Self::Checking(attempt) = self else { return self };
         let fresh_result = status.is_some_and(|status| {
             status.current.seen >= attempt.issued && status.candidate.seen >= attempt.issued
         });
         let reason = match readout {
-            OsUpdateReadout::Available(..) | OsUpdateReadout::NoUpdateReported if fresh_result => {
+            UpdateReadout::Available(..) | UpdateReadout::NoUpdateReported if fresh_result => {
                 return Self::Idle;
             }
-            OsUpdateReadout::Unavailable(reason)
+            UpdateReadout::Unavailable(reason)
                 if !matches!(reason, Lookup::Paused | Lookup::Platform) => reason,
             _ if !fresh(now, attempt.issued, OS_CHECK_MAX_AGE) => Lookup::TimedOut,
             _ => return self,
@@ -651,14 +656,15 @@ fn os_lookup_note_for(lang: i18n::Lang, lookup: Lookup) -> &'static str {
 fn channel_row(
     shared: &Shared, target: Target, epoch: u64, status: Option<ManagedStatus>, lookup: Lookup, now: Instant,
 ) -> Row {
-    let status = status.filter(|s| s.belongs_to(target));
+    // The lane can retain a verified receipt during its periodic recheck.
+    // It is not the current result of that check and supplies no menu entries.
+    let status = status.filter(|s| lookup == Lookup::Ready && s.belongs_to(target));
     let current = status.as_ref().and_then(|s| s.current(now)).unwrap_or_default();
     let choices = status.as_ref().map(|s| s.allowed_choices(now)).unwrap_or_default();
     let selected = choices.iter().position(|value| *value == current);
     let locked = selected.is_none();
-    let lookup_summary = if target == Target::Os {
-        os_lookup_note(if lookup == Lookup::Ready && status.is_none() { Lookup::Invalid } else { lookup })
-    } else { lookup_note(lookup) };
+    let lookup = if lookup == Lookup::Ready && status.is_none() { Lookup::Invalid } else { lookup };
+    let lookup_summary = if target == Target::Os { os_lookup_note(lookup) } else { lookup_note(lookup) };
     let note = match &status {
         _ if matches!(lookup, Lookup::Checking | Lookup::WaitingForReader) => lookup_summary,
         None => lookup_summary,
@@ -687,7 +693,7 @@ fn channel_row(
                 let mut model = lock(&state);
                 let now = Instant::now();
                 model.refresh_managed(now);
-                if model.catalog_epoch(target) == epoch {
+                if model.catalog_epoch(target) == epoch && model.lookup(target) == Lookup::Ready {
                     model.preview(target, &reviewed, Operation::Switch(channel), now);
                 }
                 ctx.request_repaint();
@@ -701,8 +707,9 @@ fn os_channel_row(
     state: &Shared, epoch: u64, managed: Option<ManagedStatus>, lookup: Lookup,
     installed: Option<&InstalledOs>, now: Instant,
 ) -> Row {
-    if managed.as_ref().filter(|status| status.belongs_to(Target::Os))
-        .and_then(|status| status.current(now)).is_none()
+    if !matches!(lookup, Lookup::Checking | Lookup::WaitingForReader)
+        && managed.as_ref().filter(|status| lookup == Lookup::Ready && status.belongs_to(Target::Os))
+            .and_then(|status| status.current(now)).is_none()
         && let Some(image) = installed.and_then(|os| os.image.as_ref())
     {
         let reason = steam_system_text(
@@ -712,7 +719,8 @@ fn os_channel_row(
             "Из загруженного образа; параметры обновления не подтверждены",
             "来自当前启动镜像；更新选项尚未验证",
         );
-        return choice(OS_ROW, Target::Os.label(), reason, image.tag.clone(), true, true,
+        let booted = format!("{}: {}", booted_os_image_label(), image.tag);
+        return choice(OS_ROW, Target::Os.label(), reason, booted, true, true,
             step_act(|_, _, _, _| {}));
     }
     channel_row(state, Target::Os, epoch, managed, lookup, now)
@@ -844,25 +852,38 @@ fn cache_action(state: Shared, running: Option<u64>, seen_request: u64) -> Row {
         }))
 }
 
-fn preview_rows(rows: &mut Vec<Row>, state: &Shared, preview: Preview) {
+fn preview_rows(rows: &mut Vec<Row>, state: &Shared, preview: Preview, lookup: Lookup) {
     let request = preview.request;
-    let proposed = match preview.proposed {
-        Operation::Switch(channel) => format!("{} → {}", channel_label(preview.snapshot.current.value.unwrap_or_default()), channel_label(channel)),
-        Operation::Apply(version) => version,
-    };
-    rows.push(info(preview.target.label(), proposed));
-    let confirm = state.clone();
-    rows.push(action_row("sys-update-preview-confirm", icons::REFRESH, t!("Confirm"),
-        act(move |bp, f, ctx| {
-            if !can_act(bp, f, ctx) { return; }
-            // No production write port: actual switch/apply is only exercised
-            // through an isolated fixture, never through a service command.
-            let mut model = lock(&confirm);
-            let now = Instant::now();
-            model.refresh_managed(now);
-            model.confirm(request, now, |_| Resolution::Refused);
-            ctx.request_repaint();
-        })));
+    let target = preview.target;
+    if lookup == Lookup::Ready {
+        let proposed = match preview.proposed {
+            Operation::Switch(channel) => format!("{} → {}", channel_label(preview.snapshot.current.value.unwrap_or_default()), channel_label(channel)),
+            Operation::Apply(version) => version,
+        };
+        rows.push(info(target.label(), proposed));
+        let confirm = state.clone();
+        rows.push(action_row("sys-update-preview-confirm", icons::REFRESH, t!("Confirm"),
+            act(move |bp, f, ctx| {
+                if !can_act(bp, f, ctx) { return; }
+                // No production write port: actual switch/apply is only exercised
+                // through an isolated fixture, never through a service command.
+                let mut model = lock(&confirm);
+                let now = Instant::now();
+                model.refresh_managed(now);
+                if model.lookup(target) == Lookup::Ready {
+                    model.confirm(request, now, |_| Resolution::Refused);
+                }
+                ctx.request_repaint();
+            })));
+    } else {
+        // Keep an unchanged review internally across a recheck, but don't
+        // display its old proposal or allow confirmation until it is current.
+        rows.push(info(target.label(), if target == Target::Os {
+            os_lookup_note(lookup)
+        } else {
+            lookup_note(lookup)
+        }));
+    }
     let cancel = state.clone();
     rows.push(action_row("sys-update-preview-cancel", icons::REFRESH, t!("Cancel"),
         act(move |bp, f, ctx| {
@@ -1115,20 +1136,26 @@ fn no_verified_candidate_for(lang: i18n::Lang) -> &'static str {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OsUpdateReadout<'a> {
+enum UpdateReadout<'a> {
     Checking(Lookup),
     Available(&'a ManagedStatus, &'a str),
     NoUpdateReported,
     Unavailable(Lookup),
 }
 
-fn os_update_readout(status: Option<&ManagedStatus>, lookup: Lookup, now: Instant) -> OsUpdateReadout<'_> {
-    use OsUpdateReadout::*;
+fn os_update_readout(status: Option<&ManagedStatus>, lookup: Lookup, now: Instant) -> UpdateReadout<'_> {
+    managed_update_readout(Target::Os, status, lookup, now)
+}
+
+fn managed_update_readout(
+    target: Target, status: Option<&ManagedStatus>, lookup: Lookup, now: Instant,
+) -> UpdateReadout<'_> {
+    use UpdateReadout::*;
     if matches!(lookup, Lookup::Checking | Lookup::WaitingForReader) {
         return Checking(lookup);
     }
     if lookup != Lookup::Ready { return Unavailable(lookup); }
-    let Some(status) = status.filter(|status| status.belongs_to(Target::Os)) else {
+    let Some(status) = status.filter(|status| status.belongs_to(target)) else {
         return Unavailable(Lookup::Invalid);
     };
     if status.current.seen > now || status.candidate.seen > now {
@@ -1183,7 +1210,7 @@ fn os_update_rows(state: &Shared, now: Instant, status: Option<&ManagedStatus>,
     epoch: u64, lookup: Lookup, retry: bool) -> Vec<Row>
 {
     let readout = os_update_readout(status, lookup, now);
-    if let OsUpdateReadout::Available(reviewed, version) = readout {
+    if let UpdateReadout::Available(reviewed, version) = readout {
         let preview = state.clone();
         let snapshot = (*reviewed).clone();
         let proposed = version.to_owned();
@@ -1202,15 +1229,15 @@ fn os_update_rows(state: &Shared, now: Instant, status: Option<&ManagedStatus>,
             info(os_available_update_label(), version),
         ];
     }
-    let primary = if matches!(readout, OsUpdateReadout::Checking(_)) {
+    let primary = if matches!(readout, UpdateReadout::Checking(_)) {
         info(t!("Software Updates"), t!("Checking"))
     } else if retry {
         // Preserve the official check control where a matching read is
         // possible, including discovery after the OS source was absent.
         // It re-reads only the configured source; it never starts a service,
         // claims an online check or falls through to the Aurora cache.
-        let action = if matches!(readout, OsUpdateReadout::NoUpdateReported
-            | OsUpdateReadout::Unavailable(Lookup::NoOsAdapter)) {
+        let action = if matches!(readout, UpdateReadout::NoUpdateReported
+            | UpdateReadout::Unavailable(Lookup::NoOsAdapter)) {
             t!("Check for updates")
         } else { t!("Retry") };
         managed_recheck_row(state, Target::Os, epoch, lookup, OS_CHECK_ROW, action)
@@ -1220,9 +1247,9 @@ fn os_update_rows(state: &Shared, now: Instant, status: Option<&ManagedStatus>,
         info(t!("Software Updates"), t!("Check for updates"))
     };
     let reason = match readout {
-        OsUpdateReadout::Checking(phase) | OsUpdateReadout::Unavailable(phase) => os_lookup_note(phase),
-        OsUpdateReadout::NoUpdateReported => no_verified_candidate(),
-        OsUpdateReadout::Available(..) => unreachable!("candidate covered above"),
+        UpdateReadout::Checking(phase) | UpdateReadout::Unavailable(phase) => os_lookup_note(phase),
+        UpdateReadout::NoUpdateReported => no_verified_candidate(),
+        UpdateReadout::Available(..) => unreachable!("candidate covered above"),
     };
     vec![primary, info(software_update_status_label(), reason)]
 }
@@ -1266,21 +1293,32 @@ fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> Upda
         out.maintenance.push(managed_recheck_row(state, Target::Client, client_epoch,
             client_lookup, "sys-client-update-read-retry", &label));
     }
-    for (target, epoch, snapshot) in [(Target::Os, os_epoch, os), (Target::Client, client_epoch, client)] {
-        if let Some(status) = snapshot.as_ref().filter(|value| value.belongs_to(target) && value.live(now)) {
+    for (target, lookup, snapshot) in [
+        (Target::Os, os_lookup, os.as_ref()), (Target::Client, client_lookup, client.as_ref()),
+    ] {
+        if let Some(status) = snapshot.filter(|value|
+            lookup == Lookup::Ready && value.belongs_to(target) && value.current(now).is_some())
+        {
             if let Some(deployment) = &status.deployment {
-                out.maintenance.push(info(&format!("{} · {}", target.label(), t!("Version")), deployment));
+                let label = steam_system_text(
+                    "Reported deployment", "Déploiement signalé", "Implementación notificada",
+                    "Развёртывание по данным службы", "受管来源报告的部署",
+                );
+                out.maintenance.push(info(&format!("{} · {label}", target.label()), deployment));
             }
             if let Some(source) = &status.source {
                 out.maintenance.push(info(&format!("{} · {}", target.label(), t!("Build source")), source));
             }
         }
-        // The OS's live candidate/review is already represented by its
-        // single primary row. Preserve Aurora's independent maintenance path.
-        if target == Target::Client && client_lookup == Lookup::Ready
-            && let Some(reviewed) = snapshot.filter(|status| status.belongs_to(target))
-            && let Some(version) = reviewed.candidate(now).map(str::to_owned)
-        {
+    }
+    // The OS candidate has its own primary group. The client has the same
+    // evidence partition, but never borrows an OS or unverified cache result.
+    let target = Target::Client;
+    let client_status_label = format!("{} · {}", target.label(), software_update_status_label());
+    match managed_update_readout(target, client.as_ref(), client_lookup, now) {
+        UpdateReadout::Available(reviewed, version) => {
+            let reviewed = (*reviewed).clone();
+            let version = version.to_owned();
             out.maintenance.push(info(&format!("{} · {}", target.label(), verified_candidate_label()), version.clone()));
             let preview = state.clone();
             let label = format!("{} · {}", target.label(), t!("Preview|update channel"));
@@ -1290,11 +1328,15 @@ fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> Upda
                     let mut model = lock(&preview);
                     let now = Instant::now();
                     model.refresh_managed(now);
-                    if model.catalog_epoch(target) == epoch && model.lookup(target) == Lookup::Ready {
+                    if model.catalog_epoch(target) == client_epoch && model.lookup(target) == Lookup::Ready {
                         model.preview(target, &reviewed, Operation::Apply(version), now);
                     }
                     ctx.request_repaint();
                 })));
+        }
+        UpdateReadout::NoUpdateReported => out.maintenance.push(info(&client_status_label, no_verified_candidate())),
+        UpdateReadout::Checking(phase) | UpdateReadout::Unavailable(phase) => {
+            out.maintenance.push(info(&client_status_label, lookup_note(phase)));
         }
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1311,7 +1353,11 @@ fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> Upda
             (Target::Os, Operation::Switch(_)) => &mut out.beta,
             (Target::Client, _) => &mut out.maintenance,
         };
-        preview_rows(group, state, preview);
+        let lookup = match preview.target {
+            Target::Os => os_lookup,
+            Target::Client => client_lookup,
+        };
+        preview_rows(group, state, preview, lookup);
     }
     if let Some(note) = resolution.filter(|note| matches!(note.kind, Resolution::Invalidated | Resolution::Refused)) {
         let status = if note.switching_channel {
@@ -1491,7 +1537,7 @@ mod tests {
 
     #[test]
     fn w52_system_update_readout_partitions_live_candidate_no_report_and_missing_proof() {
-        use OsUpdateReadout::*;
+        use UpdateReadout::*;
         let now=Instant::now();
         let os=status(Target::Os,now);
         let client=status(Target::Client,now);
@@ -1535,16 +1581,16 @@ mod tests {
         let attempt = OsCheckAttempt { page_epoch: 7, wake_epoch: 11, issued };
         let pending = Checking(attempt);
         let failure = Failed { attempt, reason: Lookup::ProviderGone, shown_at: None };
-        let unavailable = OsUpdateReadout::Unavailable(Lookup::ProviderGone);
+        let unavailable = UpdateReadout::Unavailable(Lookup::ProviderGone);
         // Passive source loss does not seize focus or show a dialog.
         assert_eq!(Idle.observe(unavailable, None, issued), Idle);
         assert_eq!(pending.observe(unavailable, None, issued), failure);
-        assert_eq!(failure.observe(OsUpdateReadout::NoUpdateReported, None, issued), failure);
+        assert_eq!(failure.observe(UpdateReadout::NoUpdateReported, None, issued), failure);
         assert_eq!(Idle.observe(unavailable, None, issued), Idle); // closed; no repeat
 
         let old = status(Target::Os, earlier);
         let old_readout = os_update_readout(Some(&old), Lookup::Ready, issued);
-        assert!(matches!(old_readout, OsUpdateReadout::Available(..)));
+        assert!(matches!(old_readout, UpdateReadout::Available(..)));
         assert_eq!(pending.observe(old_readout, Some(&old), issued), pending);
 
         let mut new = status(Target::Os, issued);
@@ -1552,10 +1598,10 @@ mod tests {
         assert_eq!(pending.observe(found, Some(&new), issued), Idle);
         new.candidate.value = None;
         let none = os_update_readout(Some(&new), Lookup::Ready, issued);
-        assert_eq!(none, OsUpdateReadout::NoUpdateReported);
+        assert_eq!(none, UpdateReadout::NoUpdateReported);
         assert_eq!(pending.observe(none, Some(&new), issued), Idle);
 
-        let draining = OsUpdateReadout::Checking(Lookup::WaitingForReader);
+        let draining = UpdateReadout::Checking(Lookup::WaitingForReader);
         assert_eq!(pending.observe(draining, None, deadline - Duration::from_millis(1)), pending);
         assert_eq!(pending.observe(draining, None, deadline),
             Failed { attempt, reason: Lookup::TimedOut, shown_at: None });
@@ -1637,6 +1683,79 @@ mod tests {
     }
 
     #[test]
+    fn m26l_pending_readback_retires_client_choices_and_visible_review_without_touching_os() {
+        let now = Instant::now();
+        let state = Shared::default();
+        let os = status(Target::Os, now);
+        let mut client = status(Target::Client, now);
+        client.deployment = Some("0.8.0 · running-client".into());
+        client.source = Some("client-feed".into());
+        let review = Preview {
+            request: 3, target: Target::Client, snapshot: client.clone(),
+            proposed: Operation::Apply("0.8.1-rc1".into()), opened: now,
+        };
+        let groups = |lookup, client: &ManagedStatus, preview| project_rows(&state, now, RowProjection {
+            installed_os: None, steam_channel: None,
+            os: Some(os.clone()), client: Some(client.clone()), os_epoch: 4, client_epoch: 9,
+            os_lookup: Lookup::Ready, client_lookup: lookup, retry_os: false, retry_client: false,
+            cache: "manual archive comparison".into(), running: None, seen_request: 0,
+            preview, resolution: None,
+        });
+        for phase in [Lookup::Checking, Lookup::WaitingForReader, Lookup::ProviderGone, Lookup::TimedOut] {
+            let rows = groups(phase, &client, Some(review.clone()));
+            assert!(matches!(&rows.maintenance[0], Row::Choice { value, step, at_start: true, at_end: true, .. }
+                if value == channel_label(Channel::Unknown) && step.menu.is_none()));
+            assert!(rows.maintenance.iter().any(|row| matches!(row, Row::Info { value, .. }
+                if value == lookup_note(phase))));
+            assert!(rows.maintenance.iter().all(|row| match row {
+                Row::Info { value, .. } => !matches!(value.as_str(), "0.8.1-rc1" | "0.8.0 · running-client" | "client-feed"),
+                Row::Button { key, .. } => !matches!(key.as_str(), "sys-client-review-release" | "sys-update-preview-confirm"),
+                _ => true,
+            }));
+            assert!(rows.maintenance.iter().any(|row| matches!(row, Row::Button { key, .. }
+                if key == "sys-update-preview-cancel")));
+            assert!(matches!(&rows.updates[0], Row::Button { key, .. } if key == OS_REVIEW_ROW));
+        }
+        let ready = groups(Lookup::Ready, &client, Some(review));
+        assert!(matches!(&ready.maintenance[0], Row::Choice { value, step, .. }
+            if value == channel_label(Channel::Beta) && step.menu.is_some()));
+        assert!(ready.maintenance.iter().any(|row| matches!(row, Row::Info { value, .. }
+            if value == "0.8.0 · running-client")));
+        assert!(ready.maintenance.iter().any(|row| matches!(row, Row::Button { key, .. }
+            if key == "sys-update-preview-confirm")));
+
+        client.candidate.value = None;
+        let no_candidate = groups(Lookup::Ready, &client, None);
+        assert!(no_candidate.maintenance.iter().any(|row| matches!(row, Row::Info { value, .. }
+            if value == no_verified_candidate())));
+        assert!(!no_candidate.maintenance.iter().any(|row| matches!(row, Row::Button { key, .. }
+            if key == "sys-client-review-release")));
+    }
+
+    #[test]
+    fn m26l_booted_image_is_labelled_passive_and_cannot_fill_pending_selected_channel() {
+        let now = Instant::now();
+        let state = Shared::default();
+        let installed = InstalledOs {
+            version: "44.fixture".into(),
+            cached_hint: None,
+            image: Some(providers::InstalledImage {
+                tag: "testing".into(), reference: "ghcr.io/armada-os/armada:testing".into(),
+            }),
+        };
+        for observed in [None, Some(status(Target::Os, now))] {
+            for phase in [Lookup::Checking, Lookup::WaitingForReader] {
+                let row = os_channel_row(&state, 0, observed.clone(), phase, Some(&installed), now);
+                assert!(matches!(row, Row::Choice { value, step, at_start: true, at_end: true, .. }
+                    if value == channel_label(Channel::Unknown) && step.menu.is_none()));
+            }
+        }
+        let fallback = os_channel_row(&state, 0, None, Lookup::ProviderGone, Some(&installed), now);
+        assert!(matches!(fallback, Row::Choice { value, step, .. }
+            if value == format!("{}: testing", booted_os_image_label()) && step.menu.is_none()));
+    }
+
+    #[test]
     fn w52_native_cached_hint_is_an_info_row_even_without_signed_update_authority() {
         let now = Instant::now();
         let state = Shared::default();
@@ -1685,7 +1804,7 @@ mod tests {
             retry_os: true, retry_client: true, cache: t!("Unknown").into(),
             running: None, seen_request: 0, preview: None, resolution: None,
         });
-        assert!(matches!(&groups.beta[0], Row::Choice { key, value, at_start: true, at_end: true, step, .. } if key == OS_ROW && value == "testing" && step.menu.is_none()));
+        assert!(matches!(&groups.beta[0], Row::Choice { key, value, at_start: true, at_end: true, step, .. } if key == OS_ROW && value == &format!("{}: testing", booted_os_image_label()) && step.menu.is_none()));
         assert!(matches!(&groups.beta[1], Row::Choice { key, step, .. }
             if key == "sys-steam-update-channel" && step.menu.is_none()));
         assert!(matches!(&groups.updates[2], Row::Info { label, value }
