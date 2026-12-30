@@ -751,4 +751,151 @@ mod tests {
         assert_eq!(s.target_for(Choice::Auto), None);
         assert_eq!(s.target_for(Choice::Override(r)), Some(m));
     }
+
+    #[test]
+    fn w53_m28w_internal_preserves_native_dsi_and_rejects_960_half_or_unadvertised_modes() {
+        let native60 = mode(1080, 1920, 60_000);
+        let native120 = mode(1080, 1920, 120_000);
+        let alt60 = mode(720, 1280, 60_000);
+        let alt120 = mode(720, 1280, 120_000);
+        let native = Resolution::from(native120);
+        let alt = Resolution::from(alt120);
+
+        // Only exact current-refresh native modes are eligible; non-current refresh modes
+        // and duplicate or dual-preferred entries are never synthesized or guessed.
+        assert_eq!(candidates(native120, &[(native60, true), (native120, false), (alt60, false)]), (vec![native], Some(native)));
+        assert_eq!(candidates(native120, &[(native120, true), (alt120, true)]), (vec![alt, native], None));
+        assert_eq!(candidates(native120, &[(native120, true), (native120, false), (alt120, false)]), (vec![alt], None));
+
+        let readback = Readback {
+            generation: 19,
+            connector: PANEL.into(),
+            current: Some(native120),
+            rotation: "90".into(),
+            identity: Some([7; 32]),
+            resolutions: vec![native],
+            preferred: Some(native),
+            choice: None,
+            ticket: None,
+            phase: Phase::Idle,
+            remaining_ms: 0,
+            detail: String::new(),
+        };
+        assert!(readback.ready());
+        assert_eq!(readback.target_for(Choice::Auto), Some(native120));
+        assert_eq!(readback.target_for(Choice::Override(native)), Some(native120));
+
+        // Reject 960 half-screen, landscape-swapped, 4:3, 16:10 and non-divisible synthetic overrides.
+        for synthetic in [
+            Resolution { width: 960, height: 1080 },
+            Resolution { width: 960, height: 540 },
+            Resolution { width: 540, height: 960 },
+            Resolution { width: 1920, height: 1080 },
+            Resolution { width: 800, height: 600 },
+            Resolution { width: 600, height: 800 },
+            Resolution { width: 1280, height: 800 },
+            Resolution { width: 800, height: 1280 },
+            Resolution { width: 1366, height: 768 },
+        ] {
+            assert!(!readback.admits(Choice::Override(synthetic)));
+            assert_eq!(readback.target_for(Choice::Override(synthetic)), None);
+        }
+
+        // Unknown rotation, missing identity, armed/unavailable phases, wrong connector or
+        // unadvertised current mode must all fence readiness.
+        for mut bad in [
+            Readback { rotation: String::new(), ..readback.clone() },
+            Readback { rotation: "45".into(), ..readback.clone() },
+            Readback { identity: None, ..readback.clone() },
+            Readback { phase: Phase::Unavailable, ..readback.clone() },
+            Readback { phase: Phase::Applying, ..readback.clone() },
+            Readback { phase: Phase::Preview, ..readback.clone() },
+            Readback { connector: "eDP-1".into(), ..readback.clone() },
+            Readback { current: Some(alt120), ..readback.clone() },
+        ] {
+            assert!(!bad.ready());
+            assert_eq!(bad.target_for(Choice::Auto), None);
+            bad.choice = Some(Choice::Auto);
+            assert!(!bad.admits(Choice::Auto));
+        }
+    }
+
+    #[test]
+    fn w53_m28w_internal_client_state_cancel_revert_and_uncorrelated_poll_fence() {
+        let m = mode(1080, 1920, 120_000);
+        let native = Resolution::from(m);
+        let base = Readback {
+            generation: 11,
+            connector: PANEL.into(),
+            current: Some(m),
+            rotation: "90".into(),
+            identity: Some([5; 32]),
+            resolutions: vec![native],
+            preferred: Some(native),
+            choice: Some(Choice::Auto),
+            ticket: Some(10),
+            phase: Phase::Confirmed,
+            remaining_ms: 0,
+            detail: String::new(),
+        };
+
+        let mut state = ClientState::new();
+        state.accept(base.clone());
+        let seen = state.seen.unwrap();
+        assert_eq!(state.view_access(seen, false), GuardAccess::Observed);
+        assert!(!state.busy());
+
+        // Simulate an in-flight Begin (ticket 11) and verify older Poll replies are dropped.
+        state.awaiting = Some(11);
+        state.state.ticket = Some(11);
+        state.state.phase = Phase::Applying;
+        state.state.remaining_ms = WINDOW.as_millis() as u32;
+        assert!(state.busy());
+
+        state.accept(Readback { ticket: None, phase: Phase::Idle, ..base.clone() });
+        assert_eq!(state.awaiting, Some(11));
+        assert_eq!(state.state.phase, Phase::Applying);
+        state.accept(base.clone());
+        assert_eq!(state.awaiting, Some(11));
+        assert_eq!(state.state.phase, Phase::Applying);
+
+        // Matching Applying -> Preview keeps Busy until explicit terminal Reverted/Failed/Unavailable.
+        let applying = Readback { ticket: Some(11), phase: Phase::Applying, remaining_ms: 14_000, ..base.clone() };
+        state.accept(applying);
+        assert_eq!(state.awaiting, None);
+        assert!(state.busy());
+        assert_eq!(state.view_access(state.seen.unwrap(), false), GuardAccess::Busy);
+
+        let preview = Readback { ticket: Some(11), phase: Phase::Preview, remaining_ms: 12_000, choice: None, ..base.clone() };
+        state.accept(preview);
+        assert!(state.busy());
+        assert_eq!(state.view_access(state.seen.unwrap(), false), GuardAccess::Busy);
+
+        // Cancel rollback restores prior confirmed choice and clears busy state.
+        let reverted = Readback {
+            ticket: Some(11),
+            phase: Phase::Reverted,
+            remaining_ms: 0,
+            choice: Some(Choice::Auto),
+            detail: "Internal mode cancelled".into(),
+            ..base.clone()
+        };
+        state.accept(reverted);
+        assert!(!state.busy());
+        assert_eq!(state.state.choice, Some(Choice::Auto));
+        assert!(state.state.ready());
+        assert_eq!(state.view_access(state.seen.unwrap(), false), GuardAccess::Observed);
+
+        // Unprovable rollback withdraws readback without fabricating a policy or polling endlessly.
+        let mut unavailable = Readback::unavailable("Original internal panel could not be proven/restored");
+        unavailable.ticket = Some(12);
+        state.awaiting = Some(12);
+        state.accept(unavailable);
+        assert!(!state.busy());
+        assert!(!state.state.ready());
+        assert_eq!(state.state.choice, None);
+        let access = state.view_access(state.seen.unwrap(), false);
+        assert_eq!(access, GuardAccess::ReadbackUnavailable);
+        assert_eq!(access.repaint_after(), None);
+    }
 }
