@@ -60,7 +60,7 @@ impl ReaderLanguage {
     }
 }
 
-pub(super) fn language_picker_reader_known(bp: &BigPicture, ctx: &egui::Context) -> bool {
+pub(in crate::bigpicture::settings) fn language_picker_reader_known(bp: &BigPicture, ctx: &egui::Context) -> bool {
     Scope::capture(bp, ctx).is_some_and(|scope| read_known(ctx, scope))
         && bp.settings.accessibility_cfg.reader_settings().enabled && !reader::failed()
 }

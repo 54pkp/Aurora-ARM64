@@ -347,7 +347,7 @@ impl Reference {
         let stack = a.size().y + 5.0 * u + b.size().y;
         let minimum = if family {
             tile.map_or(120.0 * u, |(_, edge)| (edge + 66.0 * u).max(120.0 * u))
-        } else { if member { 204.0 } else { 120.0 } * u };
+        } else { (if member { 204.0 } else { 120.0 }) * u };
         let h = (stack + 44.0 * u).max(minimum);
         let rect = Rect::from_min_size(at, vec2(width, h));
         if rect.intersects(p.clip_rect()) {
