@@ -32,6 +32,12 @@ pub(in crate::bigpicture) struct Editor {
     instance: u64,
     revision: u64,
     original: Option<String>,
+    // These are private editor state, never embedded in a widget ID, debug,
+    // egui memory or logs. Only the generation leaves the editor.
+    final_text: Option<String>,
+    final_revision: u64,
+    native_preedit: bool,
+    ime_frame: Option<u64>,
     pub(in crate::bigpicture) text: String,
     keyboard: bool,
     stage: Stage,
@@ -41,7 +47,8 @@ pub(in crate::bigpicture) struct Editor {
 impl Editor {
     fn new(scope: Scope, frame: u64, original: Option<String>, opener: Id) -> Self {
         Self { scope, instance:frame, revision:0, text:original.clone().unwrap_or_default(),
-            original, keyboard:true,stage:Stage::Edit,opener }
+            original, final_text:None, final_revision:0, native_preedit:false, ime_frame:None,
+            keyboard:true,stage:Stage::Edit,opener }
     }
 
     fn id(&self, key: &'static str) -> Id {
@@ -70,6 +77,58 @@ impl Editor {
         (!value.is_empty() && value.len()<=512 && !value.chars().any(char::is_control)).then(||value.to_owned())
     }
 
+    fn observe_ime(&mut self, ui: &Ui) {
+        let frame = ui.ctx().cumulative_frame_nr();
+        ui.input(|input| {
+            if !input.raw.focused { self.native_preedit = false; }
+            for event in &input.events {
+                if let egui::Event::Ime(ime) = event {
+                    self.ime_frame = Some(frame);
+                    match ime {
+                        egui::ImeEvent::Preedit { text, .. } => self.native_preedit = !text.is_empty(),
+                        egui::ImeEvent::DeleteSurrounding { .. } => {}
+                        _ => self.native_preedit = false,
+                    }
+                }
+            }
+        });
+    }
+
+    fn sync_final_text(&mut self) {
+        let desired = self.desired();
+        if self.final_text != desired {
+            self.final_text = desired;
+            self.final_revision = self.final_revision.wrapping_add(1);
+        }
+    }
+
+    fn amendable(&self) -> bool {
+        matches!(&self.stage, Stage::Result(client::NicknameOutcome::Rejected | client::NicknameOutcome::Unknown))
+    }
+
+    fn request_ready(&self, live: Option<Scope>, observed: Option<&Option<String>>, frame: u64,
+        desired: &Option<String>) -> bool {
+        live == Some(self.scope) && !self.keyboard && !self.native_preedit && self.ime_frame != Some(frame)
+            && observed == Some(&self.original) && desired != &self.original
+            && match self.stage {
+                Stage::Edit => desired.is_some() && self.final_text == *desired && self.desired() == *desired,
+                Stage::Clear => desired.is_none() && self.original.is_some(),
+                _ => false,
+            }
+    }
+
+    fn submit_with(&mut self, live: Option<Scope>, observed: Option<&Option<String>>, frame: u64,
+        desired: Option<String>, now: Instant,
+        sink: impl FnOnce(FriendInviteScope, Option<String>, Option<String>) -> Option<client::NicknameEditPending>,
+    ) {
+        let result = self.request_ready(live, observed, frame, &desired)
+            .then(|| sink(self.scope.friend, self.original.clone(), desired)).flatten();
+        self.advance(match result {
+            Some(p) => Stage::Pending(p, now + Duration::from_secs(15)),
+            None => Stage::Result(client::NicknameOutcome::Rejected),
+        });
+    }
+
     fn poll(&mut self,ctx:&egui::Context) {
         let Stage::Pending(pending,deadline)=&mut self.stage else {return;};
         let result=pending.poll().or_else(||(Instant::now()>=*deadline).then_some(client::NicknameOutcome::Unknown));
@@ -86,7 +145,17 @@ fn redirect(bp:&mut BigPicture,id:Id) {
 
 pub(in crate::bigpicture) fn close_keyboard(bp:&mut BigPicture) -> bool {
     let Some(edit)=bp.friend_nickname.as_mut().filter(|e|e.keyboard) else{return false;};
+    // Hiding the keyboard while a candidate/preedit is active is not a
+    // commit. Keep the editor open so another independent action is needed.
+    if bp.osk.composing() || edit.native_preedit {
+        bp.osk.retire_for_physical_text();
+        edit.native_preedit = false;
+        edit.revision=edit.revision.wrapping_add(1);
+        bp.focus.take_press();
+        return false;
+    }
     edit.keyboard=false;
+    edit.sync_final_text();
     edit.revision=edit.revision.wrapping_add(1);
     let id=edit.id("field");
     bp.osk.reset_focus();
@@ -99,11 +168,19 @@ pub(in crate::bigpicture) fn close_keyboard(bp:&mut BigPicture) -> bool {
 /// keyboard, then the local editor/clear review. Never dispatch from Back.
 pub(in crate::bigpicture) fn back(bp:&mut BigPicture) -> bool {
     if !bp.friend_nickname.as_ref().is_some_and(|e|e.on_page(bp)) {return false;}
-    if close_keyboard(bp) {return true;}
+    if bp.friend_nickname.as_ref().is_some_and(|edit| edit.keyboard) {
+        // B owns exactly one layer: composition, then keyboard, then draft.
+        let _ = close_keyboard(bp);
+        return true;
+    }
     let mut edit=bp.friend_nickname.take().expect("current nickname editor");
     if matches!(edit.stage,Stage::Clear) {
         edit.advance(Stage::Edit);
         redirect(bp,edit.id("clear"));
+        bp.friend_nickname=Some(edit);
+    } else if edit.amendable() {
+        edit.advance(Stage::Edit);
+        redirect(bp, edit.id("field"));
         bp.friend_nickname=Some(edit);
     } else {
         redirect(bp,edit.opener);
@@ -115,6 +192,7 @@ pub(in crate::bigpicture) fn retire(bp:&mut BigPicture, app:&SteamApp, ctx:&egui
     if bp.friend_nickname.as_ref().is_some_and(|e|
         scope(bp,app,e.scope.friend.recipient)!=Some(e.scope) || !super::super::handoff::focused(ctx)) {
         if bp.friend_nickname.take().is_some_and(|e|e.keyboard) {bp.osk.reset_focus();}
+        bp.osk.field_rect=None;
         bp.focus.take_press();
     }
 }
@@ -139,7 +217,7 @@ fn row(bp:&mut BigPicture, ui:&mut Ui, f:&Frame, edit:&Editor, key:&'static str,
     let before=bp.focus.controller_press_on(id);
     let hit=compact_row(bp,ui,f,id,rect,icons::USER_CIRCLE,label,value);
     friend_invite_accepts(bp,ui,f,FriendInvitePresentation {scope:edit.scope.friend,
-        action:(edit.instance,edit.revision,key),rect,clip:friend_action_clip(ui,f)},lane,&hit,before)
+        action:(edit.instance,edit.revision,edit.final_revision,key),rect,clip:friend_action_clip(ui,f)},lane,&hit,before)
         && scope(bp,f.app,edit.scope.friend.recipient)==Some(edit.scope)
         && ui.ctx().cumulative_frame_nr()>edit.instance
 }
@@ -149,49 +227,56 @@ fn note(ui:&Ui,f:&Frame,y:&mut f32,msg:&str) {
         f.t.text,(f.view.width()-2.0*f.pad).max(1.0),usize::MAX).bottom()+12.0*f.s;
 }
 
-fn submit(edit:&mut Editor, f:&Frame, desired: Option<String>) {
-    // Do not rebase on a concurrent change or infer that an empty unknown
-    // value is authoritative. The actor does the same CAS on its actual list.
+fn submit(edit:&mut Editor, bp:&BigPicture, ui:&Ui, f:&Frame, desired: Option<String>) {
+    // Revalidate both the social owner and the exact personal readback at
+    // the single send boundary. Never rebase after a failed or unknown RPC.
     let friend=edit.scope.friend;
-    if f.app.state.personas.get(&friend.recipient).is_none_or(|p|p.nickname!=edit.original)
-        || desired==edit.original {
-        edit.advance(Stage::Result(client::NicknameOutcome::Rejected));
-        return;
-    }
-    let result=f.app.client.try_set_nickname(friend.owner,friend.launch,friend.recipient,
-        edit.original.clone(),desired);
-    edit.advance(match result {
-        Some(p)=>Stage::Pending(p,Instant::now()+Duration::from_secs(15)),
-        None=>Stage::Result(client::NicknameOutcome::Rejected),
-    });
+    let observed=f.app.state.personas.get(&friend.recipient).map(|p| &p.nickname);
+    let live=scope(bp,f.app,friend.recipient);
+    edit.submit_with(live, observed, ui.ctx().cumulative_frame_nr(), desired, Instant::now(),
+        |friend, original, desired| f.app.client.try_set_nickname(friend.owner,friend.launch,
+            friend.recipient,original,desired));
 }
 
 /// When open, this owns the friend body's controls: the other social actions
 /// are not registered beneath a review or draft. The header remains live.
 pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,mut y:f32,top:f32) -> Option<f32> {
     let mut edit=bp.friend_nickname.take()?;
-    if scope(bp,f.app,edit.scope.friend.recipient)!=Some(edit.scope) {return None;}
+    if scope(bp,f.app,edit.scope.friend.recipient)!=Some(edit.scope) {
+        if edit.keyboard { bp.osk.reset_focus(); bp.osk.field_rect=None; }
+        bp.focus.take_press();
+        return None;
+    }
+    edit.observe_ime(ui);
+    if !edit.keyboard { edit.sync_final_text(); }
     let revision=edit.revision;
     edit.poll(ui.ctx());
-    if edit.revision!=revision {redirect(bp,edit.id("cancel"));}
+    if edit.revision!=revision {redirect(bp,edit.id(if edit.amendable() {"edit"} else {"cancel"}));}
+    let observed=f.app.state.personas.get(&edit.scope.friend.recipient).map(|p| &p.nickname);
+    let original_current=observed==Some(&edit.original);
+    let settled=!edit.native_preedit && edit.ime_frame!=Some(ui.ctx().cumulative_frame_nr()) && !bp.osk.composing();
     let mut keep=true;
     match &edit.stage {
         Stage::Edit => {
             let field=edit.id("field");
             if !edit.keyboard && bp.focus.current.is_none() {bp.preferred=Some(field);}
-            if row(bp,ui,f,&edit,"field",11,&mut y,t!("Nickname"),&edit.text) {
+            let open_field = row(bp,ui,f,&edit,"field",11,&mut y,t!("Nickname"),&edit.text);
+            if open_field && !edit.keyboard {
                 edit.keyboard=true;
                 edit.revision=edit.revision.wrapping_add(1);
                 bp.osk.reset_focus();
             }
             let desired=edit.desired();
-            if !edit.keyboard && desired.is_some() && desired!=edit.original {
+            if !edit.keyboard && !original_current {
+                note(ui,f,&mut y,t!("Not confirmed"));
+            }
+            if !edit.keyboard && settled && original_current && desired.is_some() && desired!=edit.original {
                 if row(bp,ui,f,&edit,"save",12,&mut y,t!("Save"),"") {
-                    submit(&mut edit,f,desired);
+                    submit(&mut edit,bp,ui,f,desired);
                     redirect(bp,edit.id("cancel"));
                 }
             }
-            if !edit.keyboard && matches!(edit.stage,Stage::Edit) && edit.original.is_some() {
+            if !edit.keyboard && settled && original_current && matches!(edit.stage,Stage::Edit) && edit.original.is_some() {
                 if row(bp,ui,f,&edit,"clear",13,&mut y,t!("Remove nickname"),"") {
                     edit.advance(Stage::Clear);
                     redirect(bp,edit.id("cancel"));
@@ -207,8 +292,8 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,mut y:f32,top:f32)
             if row(bp,ui,f,&edit,"cancel",14,&mut y,t!("Cancel"),"") {
                 edit.advance(Stage::Edit);
                 redirect(bp,edit.id("clear"));
-            } else if row(bp,ui,f,&edit,"confirm",15,&mut y,t!("Remove nickname"),"") {
-                submit(&mut edit,f,None);
+            } else if settled && original_current && row(bp,ui,f,&edit,"confirm",15,&mut y,t!("Remove nickname"),"") {
+                submit(&mut edit,bp,ui,f,None);
                 redirect(bp,edit.id("cancel"));
             }
         }
@@ -222,25 +307,43 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,mut y:f32,top:f32)
                 client::NicknameOutcome::Rejected=>t!("Failed"),
                 client::NicknameOutcome::Unknown=>t!("Not confirmed"),
             });
-            if row(bp,ui,f,&edit,"cancel",14,&mut y,t!("Done"),"") {keep=false;}
+            if edit.amendable() {
+                // The user may revise the original private draft, but no
+                // retry is submitted without the exact current CAS witness.
+                if row(bp,ui,f,&edit,"edit",16,&mut y,t!("Edit"),"") {
+                    edit.advance(Stage::Edit);
+                    redirect(bp,edit.id("field"));
+                } else if row(bp,ui,f,&edit,"cancel",14,&mut y,t!("Cancel"),"") {keep=false;}
+            } else if row(bp,ui,f,&edit,"cancel",14,&mut y,t!("Done"),"") {keep=false;}
         }
     }
     if keep {bp.friend_nickname=Some(edit);} else {redirect(bp,edit.opener);}
     Some(y-top)
 }
 
-/// The real keyboard paints a separate field above the dock, even after the
-/// header scrolls out. No other text owner is borrowed.
+fn nickname_field_rect(screen:Rect,height:f32,dock_top:bool,s:f32)->Option<Rect> {
+    if !screen.is_finite() || !screen.is_positive() || !height.is_finite() || !s.is_finite() || s<=0.0 {
+        return None;
+    }
+    let band=super::super::osk::activity_editor_band(screen,height,dock_top);
+    if !band.is_positive() {return None;}
+    let width=(820.0*s).min((band.width()-24.0*s).max(1.0)).min(band.width());
+    let h=(56.0*s).min(band.height());
+    let y=if dock_top {band.top()} else {band.bottom()-h};
+    Some(Rect::from_min_size(pos2(band.center().x-width/2.0,y),vec2(width,h)))
+}
+
+/// The real keyboard paints a separate field beside its actual dock, even
+/// after the header scrolls out. No other text owner is borrowed.
 pub(in crate::bigpicture) fn paint_keyboard_field(bp:&BigPicture,ui:&Ui,screen:Rect,t:&ui::Theme,s:f32,now:f64) {
     let Some(edit)=bp.friend_nickname.as_ref().filter(|e|e.keyboard(bp)) else{return;};
-    let keyboard_top=screen.bottom()-super::super::osk::overlay_height_for_ctx(ui.ctx(),screen,s,&bp.osk);
-    let width=(820.0*s).min((screen.width()-24.0*s).max(1.0));
-    let bottom=keyboard_top.max(screen.top()+1.0);
-    let rect=Rect::from_min_max(pos2(screen.center().x-width/2.0,(bottom-56.0*s).max(screen.top())),
-        pos2(screen.center().x+width/2.0,bottom));
+    let keyboard_height=super::super::osk::overlay_height_for_ctx(ui.ctx(),screen,s,&bp.osk);
+    let dock_top=super::super::osk::overlay_dock_at_top_for_ctx(ui.ctx(),screen,s,&bp.osk);
+    let Some(rect)=nickname_field_rect(screen,keyboard_height,dock_top,s) else{return;};
     let p=ui.painter().with_clip_rect(rect);
     p.rect_filled(rect,egui::CornerRadius::ZERO,Color32::from_rgb(27,31,40));
-    super::super::osk::paint_single_line_field(&p,rect.shrink(8.0*s),&edit.text,t!("Nickname"),
+    let inset=(8.0*s).min(rect.height()*0.18).min(rect.width()*0.18);
+    super::super::osk::paint_single_line_field(&p,rect.shrink(inset),&edit.text,t!("Nickname"),
         w::font(18.0*s),t,now,true,bp.osk.caret,bp.osk.selected_all);
 }
 #[cfg(test)]
@@ -267,6 +370,106 @@ mod tests {
         assert!(bp.friend_nickname.is_none());
         assert_eq!(bp.page(),Page::Friend(13));
         assert_eq!(bp.focus.current,Some(opener));
+    }
+
+    #[test]
+    fn m24j_nickname_ime_latest_text_only_and_amendable_failure() {
+        let (mut bp,_) = open_fixture();
+        let draft = "中文 e\u{301} 👩‍👩‍👧‍👦".repeat(8);
+        bp.friend_nickname.as_mut().unwrap().text=draft.clone();
+        let ctx=egui::Context::default();
+        ctx.run_ui(egui::RawInput { focused:true, events:vec![egui::Event::Ime(
+            egui::ImeEvent::Preedit {text:"ni".into(),active_range_chars:None})], ..Default::default() }, |ui| {
+            bp.friend_nickname.as_mut().unwrap().observe_ime(ui);
+        }).textures_delta.clear();
+        assert!(bp.friend_nickname.as_ref().unwrap().native_preedit);
+        bp.back(2.0);
+        assert!(bp.osk_open(), "first B retires composition only");
+        assert_eq!(bp.friend_nickname.as_ref().unwrap().text,draft);
+        bp.back(2.0);
+        assert!(!bp.osk_open());
+        let edit=bp.friend_nickname.as_mut().unwrap();
+        let scope=edit.scope;
+        let observed=edit.original.clone();
+        let old_revision=edit.final_revision;
+        let prior=edit.desired();
+        edit.text.push('中');
+        assert!(!edit.request_ready(Some(scope),Some(&observed),100,&prior));
+        edit.sync_final_text();
+        assert_ne!(old_revision,edit.final_revision);
+        let final_text=edit.desired();
+        assert_eq!(final_text.as_ref(),Some(&edit.text));
+        assert!(!edit.request_ready(None,Some(&observed),100,&final_text));
+        assert!(!edit.request_ready(Some(scope),None,100,&final_text));
+        let other_scope=Scope{friend:FriendInviteScope{recipient:99,..scope.friend},..scope};
+        assert!(!edit.request_ready(Some(other_scope),Some(&observed),100,&final_text));
+        let relogin=Scope{friend:FriendInviteScope{launch:scope.friend.launch+1,..scope.friend},..scope};
+        assert!(!edit.request_ready(Some(relogin),Some(&observed),100,&final_text));
+        let contrary=Some("changed by synthetic external fixture".to_owned());
+        assert!(!edit.request_ready(Some(scope),Some(&contrary),100,&final_text));
+        let mut ime_frame=0;
+        ctx.run_ui(egui::RawInput { focused:true, events:vec![egui::Event::Ime(
+            egui::ImeEvent::Commit("中".into()))], ..Default::default() }, |ui| {
+            edit.observe_ime(ui);
+            ime_frame=ui.ctx().cumulative_frame_nr();
+            assert!(!edit.request_ready(Some(scope),Some(&observed),ime_frame,&final_text));
+        }).textures_delta.clear();
+        // Stale/offline requests do not reach the synthetic sink.
+        edit.submit_with(None,Some(&observed),ime_frame+1,final_text.clone(),Instant::now(),
+            |_,_,_|panic!("invalid scope must never send"));
+        assert!(edit.amendable());
+        edit.advance(Stage::Edit);
+        let mut calls=0;
+        edit.submit_with(Some(scope),Some(&observed),ime_frame+1,final_text.clone(),Instant::now(),
+            |friend,old,desired| {
+                calls+=1;
+                assert!(friend==scope.friend);
+                assert_eq!(old,observed);
+                assert_eq!(desired,final_text);
+                None // synthetic rejection, not a real RPC
+            });
+        assert_eq!(calls,1);
+        assert!(edit.amendable());
+        assert_eq!(edit.text,final_text.clone().unwrap());
+        edit.advance(Stage::Result(client::NicknameOutcome::Unknown));
+        bp.back(3.0);
+        let edit=bp.friend_nickname.as_mut().unwrap();
+        assert!(matches!(edit.stage,Stage::Edit));
+        assert_eq!(edit.text,final_text.unwrap());
+        edit.text=draft.repeat(5);
+        assert!(edit.desired().is_none(), "oversize composed text is rejected, not split");
+    }
+
+    #[test]
+    fn m24j_nickname_real_caret_respects_both_dock_positions_and_long_graphemes() {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(720.0,480.0));
+        let theme=ui::Theme::default();
+        let draft="中文 e\u{301} 👩‍👩‍👧‍👧".repeat(14);
+        for scale in [1.0,1.5] {
+            for dock_top in [false,true] {
+                let rect=nickname_field_rect(screen,300.0,dock_top,scale).unwrap();
+                assert!(screen.contains_rect(rect));
+                if dock_top {assert!(rect.top()>=screen.top()+300.0);}
+                else {assert!(rect.bottom()<=screen.bottom()-300.0);}
+                let inset=(8.0*scale).min(rect.height()*0.18).min(rect.width()*0.18);
+                let inner=rect.shrink(inset);
+                let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,..Default::default()},|ui|{
+                    let p=ui.painter().with_clip_rect(rect);
+                    super::super::super::osk::paint_single_line_field(&p,inner,&draft,"Nickname",
+                        w::font(18.0*scale),&theme,0.0,true,draft.chars().count(),false);
+                });
+                let caret=output.shapes.iter().find(|shape| matches!(&shape.shape,
+                    egui::Shape::LineSegment{stroke,..} if stroke.width==2.5 && stroke.color==theme.accent))
+                    .expect("visible real caret");
+                assert_eq!(caret.clip_rect,inner);
+                if let egui::Shape::LineSegment{points,stroke}=&caret.shape {
+                    assert!(points.iter().all(|p|inner.shrink(stroke.width*0.5).expand(0.001).contains(*p)));
+                }
+                output.textures_delta.clear();
+            }
+        }
     }
 
     #[test]
