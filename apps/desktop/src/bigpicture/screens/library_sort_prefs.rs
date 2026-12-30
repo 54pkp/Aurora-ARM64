@@ -100,22 +100,73 @@ pub(super) fn restore(bp:&mut BigPicture, ui:&egui::Ui, f:&Frame, view:&mut Libr
     view.shortcut_view.sort=nonsteam_mode(saved.nonsteam);
     set_root_collection_sort(ui.ctx(),who,collection_mode(saved.collections));
 }
-pub(super) fn persist(bp:&BigPicture,f:&mut Frame,choice:Choice) {
-    if let Some(who)=owner(bp,f) {
-        match choice {
-            Choice::Steam(mode)=>{
-                if bp.library_search_open || !bp.library_query.trim().is_empty() {return;}
-                if let Some(key)=steam_view_key(bp.steam_library_tab,bp.steam_library_collection.as_ref().map(|(key,_)|key),who) {
-                    f.app.prefs.set_bp_library_view_sort(who,key,steam_code(mode));
-                }
-            }
-            other=>{admit(&mut f.app.prefs,who,other);}
+// A setter's false can mean either no change or rejection. Accept only the
+// exact owner/view readback, never the result of an optimistic local cache.
+fn persist_choice(prefs: &mut Prefs, who: model::SteamId, view: Option<String>, choice: Choice) -> bool {
+    match choice {
+        Choice::Steam(mode) => {
+            let Some(key) = view.filter(|key| !key.is_empty()) else { return false; };
+            let code = steam_code(mode);
+            prefs.set_bp_library_view_sort(who, key.clone(), code);
+            prefs.bp_library_view_sort(who, &key) == Some(code)
+        }
+        Choice::NonSteam(sort) => {
+            let code = match sort { ShortcutSort::Library => 0, ShortcutSort::Alphabetical => 1, ShortcutSort::Recent => 2 };
+            admit(prefs, who, Choice::NonSteam(sort));
+            prefs.bp_library_sort_readback(who).and_then(|saved| saved.nonsteam) == Some(code)
+        }
+        Choice::Collections(sort) => {
+            let code = match sort { CollectionSort::NameAscending => 0, CollectionSort::NameDescending => 1,
+                CollectionSort::CountDescending => 2, CollectionSort::CountAscending => 3 };
+            admit(prefs, who, Choice::Collections(sort));
+            prefs.bp_library_sort_readback(who).and_then(|saved| saved.collections) == Some(code)
         }
     }
+}
+
+pub(super) fn persist(bp:&BigPicture,f:&mut Frame,choice:Choice) -> bool {
+    let Some(who) = owner(bp,f) else { return false; };
+    let tab = bp.steam_library_tab;
+    let collection = bp.steam_library_collection.as_ref().map(|(key,_)|key);
+    let key = match &choice {
+        Choice::Steam(_) => {
+            if bp.library_search_open || !bp.library_query.trim().is_empty() { return false; }
+            let key = steam_view_key(tab, collection, who);
+            if key.is_none() { return false; }
+            key
+        }
+        Choice::NonSteam(_) if tab == LibraryTab::NonSteam && collection.is_none() => None,
+        Choice::Collections(_) if tab == LibraryTab::Collections && collection.is_none() => None,
+        _ => return false,
+    };
+    persist_choice(&mut f.app.prefs, who, key, choice)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn m28g_sort_write_requires_exact_readback_and_noop_is_not_a_rejection() {
+        let mut prefs = Prefs::default();
+        let (owner, other) = (model::account_to_steam_id(1), model::account_to_steam_id(2));
+        let key = "tab/favorites".to_owned();
+        assert!(!persist_choice(&mut prefs, 0, Some(key.clone()), Choice::Steam(LibrarySortMode::Size)));
+        assert!(!persist_choice(&mut prefs, owner, None, Choice::Steam(LibrarySortMode::Size)));
+        assert!(!persist_choice(&mut prefs, owner, Some(String::new()), Choice::Steam(LibrarySortMode::Size)));
+        assert!(persist_choice(&mut prefs, owner, Some(key.clone()), Choice::Steam(LibrarySortMode::Size)));
+        // The writer returns false for a no-op, but the actual readback matches.
+        assert!(persist_choice(&mut prefs, owner, Some(key.clone()), Choice::Steam(LibrarySortMode::Size)));
+        assert!(persist_choice(&mut prefs, owner, None, Choice::NonSteam(ShortcutSort::Recent)));
+        assert!(persist_choice(&mut prefs, owner, None, Choice::NonSteam(ShortcutSort::Recent)));
+        assert!(persist_choice(&mut prefs, owner, None, Choice::Collections(CollectionSort::CountDescending)));
+        assert!(!persist_choice(&mut prefs, 0, None, Choice::Collections(CollectionSort::CountAscending)));
+        assert_eq!(scoped_steam_mode(&prefs, owner, Some(&key)), LibrarySortMode::Size);
+        assert_eq!(scoped_steam_mode(&prefs, other, Some(&key)), LibrarySortMode::Recent);
+        let saved = prefs.bp_library_sort_readback(owner).unwrap();
+        assert_eq!(nonsteam_mode(saved.nonsteam), ShortcutSort::Recent);
+        assert_eq!(collection_mode(saved.collections), CollectionSort::CountDescending);
+        assert!(prefs.bp_library_sort_readback(other).is_none());
+    }
+
     #[test]
     fn w52_library_sort_view_overrides_roundtrip_independent_typed_collections_and_tabs() {
         use LibrarySortMode as Sort;
