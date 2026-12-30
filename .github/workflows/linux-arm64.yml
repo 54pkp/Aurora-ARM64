@@ -72,6 +72,7 @@ jobs:
             tools/odin3_impact.py
             tools/odin3_replay.py
             tools/odin3_independent.py
+            tools/check_headless_textures.py
 
       - name: Stage trusted control scripts outside workspace
         id: control_stage
@@ -128,6 +129,32 @@ jobs:
               dst.write_bytes(data)
               print("CONTROL_SCRIPT", name, hashlib.sha256(data).hexdigest(), flush=True)
 
+          # An absent or unsafe detector fails the separate lint gate, not independent builds.
+          # Read the exact trusted commit blob, never target source or a worktree copy.
+          texture_lint_staged = False
+          lint_rel = "tools/check_headless_textures.py"
+          try:
+              entry = subprocess.check_output(
+                  ["git", "--no-optional-locks", "-C", str(checkout_dir), "ls-tree", trusted_sha, "--", lint_rel],
+                  text=True,
+              ).strip()
+              meta, sep, path = entry.partition("\t")
+              fields = meta.split()
+              if not sep or path != lint_rel or len(fields) != 3 or fields[:2] not in (
+                  ["100644", "blob"], ["100755", "blob"],
+              ):
+                  raise ValueError("Missing or unsafe trusted texture detector blob")
+              data = subprocess.check_output(
+                  ["git", "--no-optional-locks", "-C", str(checkout_dir), "cat-file", "blob", fields[2]]
+              )
+              if not data:
+                  raise ValueError("Empty trusted texture detector")
+              (control_dir / "check_headless_textures.py").write_bytes(data)
+              print("CONTROL_SCRIPT check_headless_textures.py", hashlib.sha256(data).hexdigest(), flush=True)
+              texture_lint_staged = True
+          except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+              print(f"::warning::Trusted texture detector staging failed: {exc}", flush=True)
+
           _rmtree(checkout_dir)
 
           now = time.time()
@@ -138,6 +165,7 @@ jobs:
           print("WAIT_METRIC " + json.dumps(rec), flush=True)
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as ef:
               ef.write(f"CONTROL_TOOLS_DIR={control_dir}\n")
+              ef.write(f"TEXTURE_LINT_STAGED={'true' if texture_lint_staged else 'false'}\n")
               ef.write(f"M28LT_SOURCE_START_EPOCH={now:.6f}\n")
           PY
 
@@ -259,6 +287,54 @@ jobs:
               of.write(f"root={root}\n")
               of.write(f"run_resume={'true' if run_resume else 'false'}\n")
               of.write(f"run_decky={'true' if run_decky else 'false'}\n")
+          PY
+
+      - name: Trusted headless texture ownership lint
+        id: headless_texture_lint
+        if: ${{ !cancelled() && steps.source_meta.outcome == 'success' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'PY'
+          import json, os, re, subprocess, sys, time
+          from pathlib import Path
+
+          start = time.monotonic()
+          rc = 1
+          try:
+              root = Path(os.environ["TARGET_ROOT"]).resolve(strict=True)
+              control_dir = Path(os.environ["CONTROL_TOOLS_DIR"]).resolve(strict=True)
+              script = control_dir / "check_headless_textures.py"
+              base = os.environ["CHECK_BASE"]
+              head = os.environ["CHECK_SHA"]
+              if (os.environ.get("TEXTURE_LINT_STAGED") != "true"
+                      or script.is_symlink() or not script.is_file()
+                      or root == control_dir or root in control_dir.parents or control_dir in root.parents):
+                  raise ValueError("Trusted texture detector missing or not isolated")
+              if not re.fullmatch(r"[0-9a-f]{40}", base) or not re.fullmatch(r"[0-9a-f]{40}", head):
+                  raise ValueError("Texture lint needs verified full commit IDs")
+              # Recheck the source_meta fence before invoking the isolated detector.
+              env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+              git = ["git", "--no-optional-locks", "-C", str(root)]
+              if subprocess.check_output(git + ["rev-parse", "HEAD"], text=True, env=env).strip() != head:
+                  raise ValueError("Texture lint target HEAD changed")
+              for sha in (base, head):
+                  if subprocess.check_output(git + ["cat-file", "-t", sha], text=True, env=env).strip() != "commit":
+                      raise ValueError("Texture lint requires commit objects")
+              if subprocess.run(git + ["merge-base", "--is-ancestor", base, head], env=env).returncode != 0:
+                  raise ValueError("Texture lint base is not an ancestor of target")
+              cmd = [sys.executable, "-I", "-B", str(script), "--root", str(root), "--base", base]
+              # Isolated interpreter, isolated cwd, explicit target; preserve detector file:line output.
+              rc = subprocess.run(cmd, cwd=control_dir, env=env).returncode
+          except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+              print(f"::error::headless texture lint preflight: {exc}", flush=True)
+          rec = dict(phase="test", group="headless_texture_lint", status="passed" if rc == 0 else "failed",
+                     rc=rc, seconds=round(time.monotonic() - start, 2))
+          with open(os.environ["M28LT_METRICS_FILE"], "a", encoding="utf-8") as mf:
+              mf.write(json.dumps(rec) + "\n")
+          print("GROUP_METRIC " + json.dumps(rec), flush=True)
+          raise SystemExit(rc)
           PY
 
       - name: Install native ARM64 build and runtime dependencies
@@ -564,7 +640,7 @@ jobs:
               # Scope 2: Single real test build via cargo test --locked --no-run producing attested JSONL
               receipt_path.unlink(missing_ok=True)
               test_cmd = [
-                  "cargo", "test", "--locked", "--no-run", "--keep-going",
+                  "cargo", "test", "--locked", "--no-run",
                   "--message-format=json-render-diagnostics",
                   *pkg_flags(replay_packages), "--lib", "--bin", "aurora",
               ]
@@ -995,7 +1071,7 @@ jobs:
           job_start = os.environ.get("M28LT_JOB_START_EPOCH")
           total_s = round(max(0.0, time.time() - float(job_start)), 2) if job_start else round(wait_s + build_s + test_s, 2)
 
-          expected_groups = ["production_check", "tests_extra_check", "tests_build", "replay", "independent:resume", "independent:decky"]
+          expected_groups = ["headless_texture_lint", "production_check", "tests_extra_check", "tests_build", "replay", "independent:resume", "independent:decky"]
           by_group = {r["group"]: r for r in rows if "group" in r}
           md = [
               f"### Linux ARM64 Preview (`{os.environ.get('TARGET_TRIPLE', '')}`)",
@@ -1028,6 +1104,16 @@ jobs:
               with open(step_summary, "a", encoding="utf-8") as sf:
                   sf.write("\n".join(md) + "\n")
           PY
+
+      # A nonzero detector outcome blocks preview after independent checks/replays
+      # have had their normal opportunity to run.
+      - name: Enforce trusted headless texture ownership lint
+        id: headless_texture_lint_gate
+        if: ${{ !cancelled() && steps.headless_texture_lint.outcome != 'success' }}
+        shell: bash
+        run: |
+          echo "::error::Trusted headless texture ownership lint did not pass"
+          exit 1
 
   windows-x64-check:
     if: github.ref == 'refs/heads/qa/aurora-check-w52' && github.event_name == 'workflow_dispatch'
@@ -1271,6 +1357,85 @@ jobs:
           '@ | python -X utf8 -s -E -B -
           exit $LASTEXITCODE
 
+      - name: Initialize native VS x64 compiler and SDK environment for all later steps
+        id: msvc_env_setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import os, shutil, subprocess
+          from pathlib import Path
+
+          vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+          installation = subprocess.check_output([
+              str(vswhere), "-utf8", "-latest", "-products", "*",
+              "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+              "-property", "installationPath",
+          ], text=True, encoding="utf-8", errors="strict").strip()
+          vsroot = Path(installation).resolve(strict=True)
+          vsdev = vsroot / "Common7" / "Tools" / "VsDevCmd.bat"
+          if not installation or not vsdev.is_file() or any(c in str(vsdev) for c in '"\r\n'):
+              raise SystemExit("Trusted VS developer command is unavailable")
+          # cmd /u emits Unicode for the built-in SET; use one explicit cmd command line
+          # to retain the quotes around the program installation path.
+          comspec = Path(os.environ["ComSpec"]).resolve(strict=True)
+          command = f'"{comspec}" /d /u /s /c ""{vsdev}" -arch=amd64 -host_arch=amd64 >nul && set"'
+          dump = subprocess.check_output(command, executable=str(comspec), encoding="utf-16-le")
+          dev = {}
+          for line in dump.splitlines():
+              key, sep, value = line.partition("=")
+              if sep and key:
+                  dev[key.upper()] = value
+
+          def msvc_exports(dev, vsroot, original_path):
+              tools = Path(dev["VCTOOLSINSTALLDIR"]).resolve(strict=True)
+              if vsroot not in tools.parents:
+                  raise ValueError("VCToolsInstallDir is outside the VS installation")
+              bin_dir = tools / "bin" / "Hostx64" / "x64"
+              linker = (bin_dir / "link.exe").resolve(strict=True)
+              if linker.parent != bin_dir.resolve(strict=True) or not linker.is_file():
+                  raise ValueError("MSVC x64 linker is missing or outside compiler tools")
+              if not (bin_dir / "cl.exe").is_file():
+                  raise ValueError("MSVC x64 compiler is missing")
+              if not dev.get("INCLUDE") or not dev.get("LIB") or not dev.get("WINDOWSSDKDIR"):
+                  raise ValueError("VS command did not initialize SDK/include/lib")
+              names = (
+                  "INCLUDE", "LIB", "LIBPATH", "VCINSTALLDIR", "VCToolsInstallDir",
+                  "VCToolsVersion", "VSINSTALLDIR", "VisualStudioVersion",
+                  "WindowsSdkDir", "WindowsSDKVersion", "WindowsSdkBinPath", "WindowsSdkVerBinPath",
+                  "UniversalCRTSdkDir", "UCRTVersion", "VCToolsRedistDir",
+                  "VSCMD_ARG_TGT_ARCH", "VSCMD_ARG_HOST_ARCH", "VSCMD_VER", "ExtensionSdkDir",
+              )
+              exports = {name: dev[name.upper()] for name in names if dev.get(name.upper())}
+              exports["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"] = str(linker)
+              old = {os.path.normcase(x) for x in original_path.split(os.pathsep) if x}
+              paths = [str(bin_dir)]
+              seen = {os.path.normcase(str(bin_dir))}
+              for entry in dev["PATH"].split(os.pathsep):
+                  norm = os.path.normcase(entry)
+                  if entry and norm not in old and norm not in seen:
+                      paths.append(entry)
+                      seen.add(norm)
+              if any(c in v for v in [*exports.values(), *paths] for c in "\r\n"):
+                  raise ValueError("Unexpected multiline VS environment value")
+              corrected_path = os.pathsep.join(paths + [original_path])
+              resolved = shutil.which("link.exe", path=corrected_path)
+              if not resolved or Path(resolved).resolve() != linker:
+                  raise ValueError("link.exe does not resolve to the x64 MSVC linker")
+              return exports, paths, linker
+
+          exports, paths, linker = msvc_exports(dev, vsroot, os.environ["PATH"])
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as ef:
+              for key, value in exports.items():
+                  ef.write(f"{key}={value}\n")
+          with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as pf:
+              # Runner prepends most recently added paths; keep the validated compiler first.
+              for path in reversed(paths):
+                  pf.write(path + "\n")
+          print("MSVC_LINKER", linker, flush=True)
+          '@ | python -I -B -
+          exit $LASTEXITCODE
+
       - name: Select the MSVC toolchain
         id: toolchain
         shell: pwsh
@@ -1281,7 +1446,14 @@ jobs:
           rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
           rustup default stable-x86_64-pc-windows-msvc
           @'
-          import json, os, subprocess, sys, time
+          import json, os, shutil, subprocess, sys, time
+          from pathlib import Path
+          linker = Path(os.environ["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"]).resolve(strict=True)
+          resolved = shutil.which("link.exe")
+          if not resolved or Path(resolved).resolve() != linker:
+              raise SystemExit("MSVC linker was not preserved in the runner PATH")
+          if not os.environ.get("INCLUDE") or not os.environ.get("LIB") or not os.environ.get("WindowsSdkDir"):
+              raise SystemExit("MSVC SDK/include/lib environment was not preserved")
           tool = subprocess.check_output(["rustc", "-vV"], text=True)
           if "host: x86_64-pc-windows-msvc" not in tool.splitlines():
               raise SystemExit("Wrong native Windows MSVC toolchain")
@@ -1364,7 +1536,35 @@ jobs:
           all_packages = "aurora client local voice model i18n ui video store plugins depot net steamclient".split()
           replay_packages = "aurora client local voice ui video store plugins depot net steamclient".split()
           extra_packages = [p for p in all_packages if p not in replay_packages]
-          win_flags = ["--target", target, "--features", "client/windows-test-profile"]
+          # Cargo only accepts dependency feature paths for the selected package(s).
+          # Read the target manifest graph without compilation, dependency resolution or network.
+          metadata = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked", "--offline"],
+              text=True, encoding="utf-8",
+          ))
+          workspace_ids = set(metadata["workspace_members"])
+          packages = {p["name"]: p for p in metadata["packages"] if p["id"] in workspace_ids}
+
+          def win_flags(pkgs):
+              flags = ["--target", target]
+              if not pkgs or any(p not in packages for p in pkgs):
+                  raise ValueError(f"Unknown or empty Windows package selection: {pkgs}")
+              client = packages.get("client")
+              if client is None or "windows-test-profile" not in client["features"]:
+                  raise ValueError("Target client lacks the required windows-test-profile")
+              client_root = Path(client["manifest_path"]).resolve().parent
+              features = set()
+              if "client" in pkgs:
+                  features.add("client/windows-test-profile")
+              else:
+                  for name in pkgs:
+                      for dep in packages[name]["dependencies"]:
+                          if (dep["name"] == "client" and dep.get("path")
+                                  and Path(dep["path"]).resolve() == client_root):
+                              features.add((dep.get("rename") or "client") + "/windows-test-profile")
+              if features:
+                  flags.extend(["--features", ",".join(sorted(features))])
+              return flags
 
           def pkg_flags(pkgs):
               out = []
@@ -1425,7 +1625,7 @@ jobs:
 
           try:
               # Scope 1: Production check (explicit MSVC target and windows-test-profile)
-              prod_cmd = ["cargo", "check", "--locked", "--keep-going", "--message-format=json", *win_flags, *pkg_flags(all_packages), "--bin", "aurora"]
+              prod_cmd = ["cargo", "check", "--locked", "--keep-going", "--message-format=json", *win_flags(all_packages), *pkg_flags(all_packages), "--bin", "aurora"]
               print("CHECK_START production", flush=True)
               before = disk()
               start = time.monotonic()
@@ -1460,9 +1660,9 @@ jobs:
               # Scope 1b: Compile-check remaining --tests --lib targets outside replay's 11-suite allowlist
               extra_cmds = []
               if extra_packages:
-                  extra_cmds.append(["cargo", "check", "--locked", "--keep-going", "--message-format=json", *win_flags, *pkg_flags(extra_packages), "--lib", "--tests"])
+                  extra_cmds.append(["cargo", "check", "--locked", "--keep-going", "--message-format=json", *win_flags(extra_packages), *pkg_flags(extra_packages), "--lib", "--tests"])
               for pkg, stem in discover_integration_tests(replay_packages):
-                  extra_cmds.append(["cargo", "check", "--locked", "--keep-going", "--message-format=json", *win_flags, "-p", pkg, "--test", stem])
+                  extra_cmds.append(["cargo", "check", "--locked", "--keep-going", "--message-format=json", *win_flags([pkg]), "-p", pkg, "--test", stem])
               if extra_cmds:
                   print("CHECK_START tests_extra", flush=True)
                   before = disk()
@@ -1485,9 +1685,9 @@ jobs:
               # Scope 2: Single real test build via cargo test --locked --no-run producing attested JSONL
               receipt_path.unlink(missing_ok=True)
               test_cmd = [
-                  "cargo", "test", "--locked", "--no-run", "--keep-going",
+                  "cargo", "test", "--locked", "--no-run",
                   "--message-format=json-render-diagnostics",
-                  *win_flags, *pkg_flags(replay_packages), "--lib", "--bin", "aurora",
+                  *win_flags(replay_packages), *pkg_flags(replay_packages), "--lib", "--bin", "aurora",
               ]
               print("CHECK_START tests", flush=True)
               before = disk()
