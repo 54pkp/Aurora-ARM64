@@ -3196,6 +3196,10 @@ impl Runner {
         let labels_changed=self.changed_output_label(stamp);
         if let Some(next)=next_scope{self.output_label_scope=Some(next);}
         else if scope.map(|call|(call,setup))!=self.output_label_scope{self.output_label_scope=None;}
+        let output_changed = changed || hotplug && labels_changed;
+        // replace_inventory publishes Settings immediately, before publish()
+        // receives output_changed. Fence that earlier publication too.
+        if output_changed { self.refresh_duplex(machine, true); }
         if hotplug&&labels_changed&&machine.settings.readback.session.is_some(){
             let request=scope.filter(|_|machine.state().call.is_some_and(|call|call.phase==CallPhase::InCall))
                 .map(|call|(call.session,false));
@@ -3203,7 +3207,7 @@ impl Runner {
             // an autonomous inventory probe; existing explicit refresh stays.
             self.replace_inventory(machine,request);
         }
-        changed||hotplug&&labels_changed
+        output_changed
     }
 
     fn start_engine_after_monitor(&mut self, answer: &str, call: VoiceCallScope, machine: &Machine) {
@@ -3328,7 +3332,7 @@ impl Runner {
                 route_changed = true;
             }
         }
-        let duplex_changed = self.refresh_duplex(machine, false);
+        let duplex_changed = self.refresh_duplex(machine, output_changed);
         if machine.settings.readback.capture != capture || route_changed || output_changed || processing_changed || member_changed || duplex_changed {
             machine.settings.readback.capture = capture;
             if machine.settings.readback.session.is_some() {
@@ -3743,6 +3747,7 @@ impl Runner {
             // The failure settles this selection, not the actual stream. Read
             // back the real current owner before publishing this receipt.
             self.refresh_output_route(machine);
+            if call.is_some() { self.refresh_duplex(machine, true); }
             self.settings_receipt(machine, ticket, change, VoiceSettingsOutcome::Unavailable);
             return;
         }
@@ -3750,6 +3755,9 @@ impl Runner {
             VoiceSettingsChange::Output(value) => machine.settings.output = value.clone(),
             _ => unreachable!(),
         }
+        // The verified route and duplex scope must describe the same output
+        // before acceptance publishes a Settings receipt, even inside POLL.
+        if call.is_some() { self.refresh_duplex(machine, true); }
         let result = if call.is_some() { VoiceSettingsOutcome::Applied } else { VoiceSettingsOutcome::Preference };
         self.accept_settings_field(machine, ticket, change, result, Vec::new());
     }
@@ -6063,6 +6071,55 @@ mod tests {
         assert!(!runner.changed_output_label(None));
         let new_call=VoiceCallScope{generation:2,..call};
         assert!(runner.changed_output_label(Some((new_call,2,recreated))));
+    }
+
+    #[test]
+    fn w53_duplex_output_loss_retires_stale_echo_before_inventory_and_failure_receipt() {
+        use model::voice::{VoiceDuplexReadback, VoiceDuplexScope};
+        let session = VoiceSessionScope { account: 7, epoch: 3 };
+        let (mut runner, _rx, seen) = offline_friend_runner(session.epoch);
+        let (mut machine, call) = w52_synthetic_voice_room(session);
+        let old_route = voice::audio::DeviceRoute { id: "fixture-old".into(), serial: 8, instance: 4 };
+        let stale = VoiceDuplexReadback { scope: VoiceDuplexScope { call, capture: 9, stream: 10 },
+            noise_selected: true, echo_selected: true, noise_applied: true, echo_applied: true,
+            sampled_at: std::time::Instant::now(), sampled_wall: std::time::SystemTime::now() };
+        machine.settings.readback.session = Some(session);
+        machine.settings.output = Some(old_route.id.clone());
+        machine.settings.readback.output_device.verified_route = Some((call, old_route.id.clone()));
+        machine.settings.readback.duplex = Some(stale);
+        machine.settings.readback.duplex_stream = stale.scope.stream;
+        runner.output_label_route = Some((call, 1, old_route.clone()));
+        runner.output_label_scope = Some((call, 1));
+        // No real engine or live audio: disappearance of the former output
+        // must retire the old sample before replace_inventory's first event.
+        assert!(runner.refresh_output_route(&mut machine));
+        let events = seen.lock().unwrap();
+        let snapshots = events.iter().filter_map(|ev| match ev { Event::Voice(VoiceEvent::Settings(s)) => Some(s), _ => None })
+            .collect::<Vec<_>>();
+        assert!(!snapshots.is_empty());
+        assert!(snapshots.iter().all(|s| s.readback.output_device.verified_route.is_none()
+            && s.readback.duplex.is_none() && s.readback.duplex_stream != stale.scope.stream));
+        drop(events);
+        seen.lock().unwrap().clear();
+
+        // Receipt failure is the real actor finish_device entry, not a
+        // fabricated successful hardware read. Even with no route change it
+        // cannot publish a stale echo sample from this offline engine.
+        machine.settings.readback.duplex = Some(stale);
+        machine.settings.readback.duplex_stream = stale.scope.stream;
+        let wanted = Some("fixture-new".into());
+        let ticket = VoiceSettingsTicket { session, call: Some(call), revision: machine.settings.readback.revision, request: 8 };
+        runner.edits.devices.insert(SettingsField::Output, (ticket, VoiceSettingsChange::Output(wanted.clone())));
+        machine.settings.readback.output_device.pending = Some((ticket, wanted.clone()));
+        runner.finish_device(&mut machine, Some(call), ticket.request, false, &wanted, false, None);
+        let events = seen.lock().unwrap();
+        let snapshots = events.iter().filter_map(|ev| match ev { Event::Voice(VoiceEvent::Settings(s)) => Some(s), _ => None })
+            .collect::<Vec<_>>();
+        assert!(!snapshots.is_empty());
+        assert!(snapshots.iter().all(|s| s.readback.duplex.is_none()));
+        assert_eq!(snapshots.last().unwrap().readback.receipt.as_ref().unwrap().outcome, VoiceSettingsOutcome::Unavailable);
+        assert_eq!(machine.settings.output.as_deref(), Some("fixture-old"));
+        assert!(!machine.microphone_authorized());
     }
 
     #[test]
