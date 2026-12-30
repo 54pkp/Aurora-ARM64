@@ -1595,6 +1595,7 @@ struct WineCellarDefaultRead {
 struct CatalogOpener {
     plugin: Option<controls::RefreshPlugin>,
     neighbors: Vec<controls::RefreshPlugin>,
+    previous_names: Vec<String>,
     position: usize,
 }
 
@@ -1615,6 +1616,7 @@ impl CatalogOpener {
     fn capture(catalog: &Catalog, selected: Selection, filter: &controls::SearchTerms) -> Option<Self> {
         let mut rows: Vec<_> = catalog_navigation_rows(catalog, filter).enumerate().collect();
         let position = rows.iter().position(|(_, (selection, _))| *selection == selected)?;
+        let previous_names = rows.iter().filter_map(|(_, (selection, _))| selected_plugin_name(catalog, *selection)).collect();
         let (_, (selected, _)) = rows.remove(position);
         let capture = |selection| controls::RefreshPlugin::capture(
             catalog.entries(), &catalog.local, selection,
@@ -1624,6 +1626,7 @@ impl CatalogOpener {
         Some(Self {
             plugin: capture(selected),
             neighbors: rows.into_iter().filter_map(|(_, (selection, _))| capture(selection)).collect(),
+            previous_names,
             position,
         })
     }
@@ -1636,11 +1639,10 @@ impl CatalogOpener {
         existing.or_else(|| {
             // New rows may be the only visible choices after a category or
             // search change. The old ordinal is a distance hint, not identity.
-            let replaced = self.plugin.as_ref().map(controls::RefreshPlugin::name);
             catalog_navigation_rows(catalog, filter).enumerate()
                 .filter(|(_, (selected, _))| {
                     controls::RefreshPlugin::capture(catalog.entries(), &catalog.local, *selected)
-                        .is_some_and(|identity| Some(identity.name()) != replaced)
+                        .is_some_and(|identity| !self.previous_names.iter().any(|name| name.as_str() == identity.name()))
                 })
                 .min_by_key(|(index, _)| (index.abs_diff(self.position), *index < self.position))
                 .map(|(_, (_, id))| id)
