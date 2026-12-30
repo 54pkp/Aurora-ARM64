@@ -58,6 +58,22 @@ struct Row {
     section: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct LocalView {
+    pub(super) buttons: client::pads::LocalButtonObservation,
+    pub(super) handheld: Option<client::pads::SdlOdinSourceObservation>,
+    pub(super) transport: Option<client::pads::transport_origin::Observation>,
+}
+impl LocalView {
+    // Recheck the source at paint: a vanished physical lease never falls
+    // through to a virtual, unknown or same-name chassis.
+    fn physical_diagram(&self) -> Option<client::pads::LocalButtonOrigin> {
+        client::pads::local_button_origin(self.handheld.as_ref(), self.transport)
+    }
+}
+// Both observation equalities compare only the monotonic sample and token identity.
+impl Eq for LocalView {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ViewLayoutSnapshot {
     key: Id,
@@ -81,6 +97,7 @@ pub(super) struct ViewLayoutSnapshot {
     rear_retired: bool,
     pad_input: bool,
     browse_available: bool,
+    local_buttons: Option<LocalView>,
     // Actual parsed saved explicit source only. Never a resolved/runtime
     // receipt, and never a Desktop or Auto/Workshop substitution.
     preview_document: Option<DocumentView>,
@@ -395,7 +412,7 @@ impl ViewLayoutSnapshot {
         let mut out = Self { key: scope.back_id(), wake: scope.wake, choice: saved_choice.clone(), rows: Vec::new(),
             details: Vec::new(), document: resolved_document.map(DocumentView::from_document), resolved_identity,
             resolved_digest, saved_gyro:None, saved_rear:None, rear_status:super::RearViewReadback::Unknown, source_read:None,
-            rear_device:None, rear_retired:false, pad_input:false, browse_available:false,
+            rear_device:None, rear_retired:false, pad_input:false, browse_available:false, local_buttons:None,
             preview_document: preview_projection, preview_identity };
         out.section(format!("{} · {}", t!("Local layouts"), t!("Read-only")));
         out.row(if game_title.is_empty() { format!("#{id}") } else { format!("#{id} · {game_title}") });
@@ -616,6 +633,14 @@ impl ViewLayoutSnapshot {
             super::RearViewReadback::SavedUnverified=>Some(t!("Saved layout. Runtime bindings not verified.")),
             super::RearViewReadback::ScopeUnavailable=>Some(t!("Source layout unavailable")),
         }
+    }
+
+    pub(super) fn set_local_buttons(&mut self, value: Option<LocalView>) { self.local_buttons = value; }
+
+    fn may_show_local_buttons(&self, selection: ViewSelection) -> bool {
+        selection.surface == ViewSurface::Gamepad && self.choice == BindingChoice::Auto
+            && self.source_read == Some(super::ReadState::Missing)
+            && self.document.is_none() && self.preview_document.is_none() && self.preview_identity.is_none()
     }
 
     pub(super) fn set_pad_input(&mut self, pad: bool) { self.pad_input = pad; }
@@ -1150,6 +1175,88 @@ fn paint_handheld_diagram_focused(ui: &Ui, rect: Rect, s: f32, group: Option<&Do
     bottom.max(rect.bottom())
 }
 
+
+fn local_button_control(key: &str) -> Option<Control> {
+    use Control::*;
+    Some(match key {
+        "a" => A, "b" => B, "x" => X, "y" => Y, "leftshoulder" => LB, "rightshoulder" => RB,
+        "back" => Back, "start" => Start, "leftstick" => L3, "rightstick" => R3,
+        "dpup" => Up, "dpdown" => Down, "dpleft" => Left, "dpright" => Right, _ => return None,
+    })
+}
+
+fn local_button_group(rows: &[(&'static str, String)]) -> DocumentGroup {
+    DocumentGroup {title: String::new(), is_layer: None, mapping_uncertain: true,
+        bindings: rows.iter().map(|(key, token)| DocumentBinding {
+            source: (*key).to_owned(), input: (*key).to_owned(), label: format!("SDL {token}"),
+            control: local_button_control(key),
+        }).collect()}
+}
+
+// Unknown chassis: a neutral logical controller schematic, not an Xbox/Deck skin.
+// Text at every position is measured at the actual viewport/scale. Only observed
+// buttons have a joystick token. This painter creates no focus or write target.
+fn paint_local_schematic(ui: &Ui, left: f32, top: f32, width: f32, s: f32, group: &DocumentGroup) -> f32 {
+    let p=ui.painter();
+    let gap=(8.0*s).min(width*0.04);
+    let mid=width>=280.0*s;
+    let col=if mid {(width-3.0*gap)*0.5} else {width-2.0*gap};
+    let zones: [&[&str];2] = [
+        &["leftshoulder","leftstick","dpup","dpleft","dpdown","dpright","back"],
+        &["rightshoulder","rightstick","y","x","a","b","start","guide"],
+    ];
+
+    // This is a logical schematic, not an inferred model or physical legend.
+    // Mark only positions present in the opened handle's binding readback.
+    let chart_w=(width-2.0*gap).min(340.0*s).max(1.0);
+    let chart_h=chart_w*0.42;
+    let chart=Rect::from_min_size(pos2(left+(width-chart_w)*0.5,top+gap),vec2(chart_w,chart_h));
+    let point=|x:f32,y:f32|pos2(chart.left()+x*chart.width(),chart.top()+y*chart.height());
+    let stroke=egui::Stroke::new((1.5*s).max(1.0),SpPalette::GREYNEUTRAL_12);
+    let outline=[(0.03,0.78),(0.09,0.33),(0.18,0.12),(0.31,0.10),(0.39,0.16),
+        (0.61,0.16),(0.69,0.10),(0.82,0.12),(0.91,0.33),(0.97,0.78),(0.95,0.92),
+        (0.88,0.94),(0.74,0.72),(0.67,0.68),(0.33,0.68),(0.26,0.72),(0.12,0.94),(0.05,0.92)];
+    p.add(egui::Shape::closed_line(outline.into_iter().map(|(x,y)|point(x,y)).collect(),stroke));
+    let r=(chart_h*0.052).max(1.0);
+    for (key,x,y) in [("leftshoulder",0.23,0.12),("rightshoulder",0.77,0.12),
+        ("dpup",0.24,0.29),("dpdown",0.24,0.57),("dpleft",0.18,0.43),("dpright",0.30,0.43),
+        ("y",0.76,0.29),("a",0.76,0.57),("x",0.70,0.43),("b",0.82,0.43),
+        ("back",0.42,0.39),("guide",0.50,0.32),("start",0.58,0.39),
+        ("leftstick",0.39,0.59),("rightstick",0.61,0.59)] {
+        if group.bindings.iter().any(|b|b.source==key) {
+            let at=point(x,y);
+            p.circle_filled(at,r,SpPalette::HIGH_EMPHASIS);
+        }
+    }
+    let rows_top=chart.bottom()+gap;
+
+    let mut bottoms = [rows_top+gap;2];
+    let mut labels=Vec::new();
+    for (i,keys) in zones.iter().enumerate() {
+        if !mid && i==1 {bottoms[i]=bottoms[0]+gap;}
+        let x=left+gap+if mid{i as f32*(col+gap)}else{0.0};
+        for &key in *keys {
+            let name=local_button_control(key).map_or("Guide", |control| control.name());
+            let value=group.bindings.iter().find(|b|b.source==key)
+                .map_or(t!("Unknown"),|b|b.label.as_str());
+            let text=format!("{name}  ←  {value}");
+            let galley=cfg_paint::summary_text(p,&text,(col-2.0*gap).max(1.0),15.0*s,SpPalette::HIGH_EMPHASIS);
+            let h=(27.0*s).max(galley.size().y+gap);
+            let rect=Rect::from_min_size(pos2(x,bottoms[i]),vec2(col.max(1.0),h));
+            labels.push((rect,text,galley));
+            bottoms[i]+=h+gap*0.5;
+        }
+    }
+    let bottom=bottoms[0].max(bottoms[1])+gap;
+    let body=Rect::from_min_max(pos2(left,rows_top),pos2(left+width,bottom));
+    p.rect_filled(body,paint::radius(20.0*s),SpPalette::GREYNEUTRAL_4);
+    for (rect,text,galley) in labels {
+        p.rect_filled(rect,paint::radius(10.0*s),SpPalette::GREYNEUTRAL_6);
+        paint::line_galley(p,rect.center(),egui::Align2::CENTER_CENTER,&text,galley,SpPalette::HIGH_EMPHASIS);
+    }
+    bottom
+}
+
 fn paint_document_diagram(ui: &Ui, rect: Rect, scale: f32, device: SummaryDeviceKind, group: &DocumentGroup) -> f32 {
     paint_document_diagram_focused(ui, rect, scale, device, group, None)
 }
@@ -1423,6 +1530,12 @@ pub(super) fn draw_selected(
         format!("{} · {}",t!("Read-only"),snapshot.unresolved_caption(selection.surface))
     };
     let show_diagram=snapshot.has_source_mapping(selection);
+    let local = snapshot.local_buttons.as_ref().filter(|map|
+        snapshot.may_show_local_buttons(selection) && map.physical_diagram().is_some() && map.buttons.buttons().is_some());
+    if local.is_some() {
+        status.push('\n');
+        status.push_str(t!("Local SDL input mapping. Not a Steam layout, desktop mapping or in-game action."));
+    }
     if preview_identity.is_none() && let Some(caption)=snapshot.rear_status_caption(selection.surface)
         && !status.contains(caption) && (show_diagram || rear.is_some() || caption!=t!("Not saved")) {
         status.push('\n');
@@ -1457,6 +1570,21 @@ pub(super) fn draw_selected(
             }
         }
         y+=h+gap;
+        if let Some(local) = local && let Some(rows) = local.buttons.buttons() && let Some(kind)=local.physical_diagram() {
+            let local_group=local_button_group(rows);
+            if kind == client::pads::LocalButtonOrigin::OdinHandheld {
+                let rect=Rect::from_min_size(pos2(left,y),vec2(width,(width*VIEW_HANDHELD_LOWER_START_RATIO).max(1.0)));
+                y=paint_handheld_diagram_focused(ui,rect,s,Some(&local_group),None)+gap;
+                // Guide has no position in the official handheld outline.
+                if let Some(binding)=local_group.bindings.iter().find(|b|b.source=="guide") {
+                    let text=format!("Guide  ←  {}",binding.label);
+                    y=paint::wrapped(p,pos2(left,y),&text,w::font(15.0*s),
+                        SpPalette::GREYNEUTRAL_12,width,usize::MAX).bottom()+gap;
+                }
+            } else {
+                y=paint_local_schematic(ui,left,y,width,s,&local_group)+gap;
+            }
+        }
     } else {
         // One short source-kind cue above actual mapping, no duplicate
         // variable-height title/Back block. The complete verified/preview
@@ -1598,6 +1726,55 @@ mod tests {
         "preset" { "id" "0" "name" "one" "group_source_bindings" { "1" "button_diamond active" "2" "button_diamond inactive" } }
         "preset" { "id" "1" "name" "two" "group_source_bindings" { "2" "button_diamond active" } }
     }"#;
+
+
+    #[test]
+    fn w52_native_layout_only_after_auto_missing_never_desktop_saved_or_preview() {
+        let selection=ViewSelection::default();
+        let mut snapshot=ViewLayoutSnapshot::from_resolved_snapshot(visit(),"Fixture",
+            &BindingChoice::Auto,None,None,None,None,"en").unwrap();
+        snapshot.browse_available=true;
+        for state in [None,Some(super::super::ReadState::Checking),Some(super::super::ReadState::Ready),
+            Some(super::super::ReadState::Failed),Some(super::super::ReadState::Preview)] {
+            snapshot.source_read=state;
+            assert!(!snapshot.may_show_local_buttons(selection));
+        }
+        snapshot.source_read=Some(super::super::ReadState::Missing);
+        assert!(snapshot.may_show_local_buttons(selection));
+        assert!(snapshot.can_browse(selection) && !snapshot.has_source_mapping(selection));
+        assert!(!snapshot.may_show_local_buttons(ViewSelection{surface:ViewSurface::Desktop,group:0}));
+        let doc=LayoutDocument::parse(W26_LAYOUT).unwrap();
+        snapshot.document=Some(DocumentView::from_document(&doc));
+        assert!(!snapshot.may_show_local_buttons(selection));
+        snapshot.preview_document=snapshot.document.take();
+        assert!(!snapshot.may_show_local_buttons(selection));
+        snapshot.preview_document=None;
+        snapshot.preview_identity=Some("Synthetic".into());
+        assert!(!snapshot.may_show_local_buttons(selection));
+        snapshot.preview_identity=None;
+        snapshot.choice=BindingChoice::LocalFile("synthetic-unused.vdf".into());
+        assert!(!snapshot.may_show_local_buttons(selection));
+    }
+
+    #[test]
+    fn w52_native_layout_schematic_draws_actual_swapped_buttons_and_unknowns_at_150_percent() {
+        let group=local_button_group(&[("a","b8".into()),("b","b0".into()),("dpleft","h0.8".into())]);
+        assert_eq!(group.bindings.iter().filter(|b|b.control==Some(Control::A)).count(),1);
+        assert!(group.mapping_uncertain);
+        for (width,s) in [(840.0,1.0),(610.0,1.25),(510.0,1.5),(275.0,1.5)] {
+            let ctx=egui::Context::default();
+            let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(900.0,2400.0));
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                let bottom=paint_local_schematic(ui,12.0,16.0,width,s,&group);
+                assert!(bottom>16.0 && bottom<screen.bottom());
+            });
+            out.textures_delta.clear();
+            for wanted in ["SDL b8","SDL b0","SDL h0.8",t!("Unknown")] {
+                assert!(out.shapes.iter().any(|v|matches!(&v.shape,egui::Shape::Text(text)
+                    if text.galley.text().contains(wanted))),"missing {wanted} at {width}/{s}");
+            }
+        }
+    }
 
     #[test]
     fn w43_view_only_reuses_shared_caption_sanitizer() {

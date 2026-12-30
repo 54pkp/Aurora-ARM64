@@ -324,7 +324,8 @@ mod idle;
 mod sdl_mapping;
 pub mod transport_origin;
 mod sdl_odin_origin;
-pub use sdl_odin_origin::SdlOdinSourceObservation;
+pub use sdl_odin_origin::{SdlOdinSourceObservation, LocalButtonOrigin, local_button_origin};
+pub use sdl_mapping::LocalButtonObservation;
 
 pub(crate) use sdl_mapping::repair_sdl_mapping_line;
 
@@ -933,6 +934,8 @@ pub struct LiveInput {
     pub transport_origin: Option<transport_origin::Observation>,
     /// Physical source identity for this SDL connection, not a guest or output grant.
     pub sdl_odin_source: Option<SdlOdinSourceObservation>,
+    /// Read-only button bindings from this exact SDL handle, never a Steam/game layout.
+    pub local_buttons: Option<LocalButtonObservation>,
     pub fallback_quicktest: Option<FallbackQuickTestStamp>,
 }
 
@@ -1406,6 +1409,7 @@ fn build_live_input(
         raw_gyro_report: None,
         transport_origin: None,
         sdl_odin_source: None,
+        local_buttons: None,
         fallback_quicktest: None,
     }
 }
@@ -1985,6 +1989,7 @@ fn build_live_input_runtime_with_deadzone(
         raw_gyro_report: None,
         transport_origin: None,
         sdl_odin_source: None,
+        local_buttons: None,
         fallback_quicktest: None,
     }
 }
@@ -7122,6 +7127,8 @@ mod platform {
         transport_origin: super::transport_origin::Binding,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         sdl_source_fenced: bool,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        local_buttons: super::sdl_mapping::LocalButtonReader,
         deck_proof_required: bool,
         deck_open: Option<DeckHidraw>,
         deck_generation: Option<u32>,
@@ -7826,8 +7833,16 @@ mod platform {
                     let deck_proof_required =
                         deck_uhid_identity::proof_required(odin_session, kernel_input.is_some(), vendor, product);
                     let deck_open = deck_proof_required.then(|| probe_deck_hidraw(Path::new(&path_str))).flatten();
-                    let raw_mapping = sdl_dyn::mapping_for_gamepad(sdl, gp)
-                        .or_else(|| sdl_dyn::mapping_for_id(sdl, id));
+                    let direct_mapping = sdl_dyn::mapping_for_gamepad(sdl, gp);
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let before_repair = direct_mapping.as_deref().and_then(|line| {
+                        let get_id=sdl.gamepad_id?;
+                        let has=sdl.has_button?;
+                        super::sdl_mapping::fenced_button_read(id,
+                            || unsafe { (sdl.connected)(gp).then(|| get_id(gp)) },
+                            || Some(super::sdl_mapping::opened_button_rows(line, |i| unsafe {has(gp,i)})))
+                    });
+                    let raw_mapping = direct_mapping.or_else(|| sdl_dyn::mapping_for_id(sdl, id));
                     let (mapping, repaired) = sanitize_linux_sdl_mapping(
                         raw_mapping,
                         evdev_kernel.as_deref(),
@@ -7899,6 +7914,9 @@ mod platform {
                         transport_origin,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         sdl_source_fenced,
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        local_buttons: super::sdl_mapping::LocalButtonReader::new(
+                            (repaired || before_repair.is_none()).then(|| before_repair.unwrap_or_default())),
                         deck_proof_required, deck_open, deck_generation: None,
                         deck_gyro: Default::default(),
                         deck_button_gate: Default::default(),
@@ -8070,6 +8088,8 @@ mod platform {
                     return false;
                 }
                 if pair.defer_input(o.kernel_input.as_deref()) {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    o.local_buttons.retire();
                     crate::input_config::retire_scoped_r5_device(o.launcher_id);
                     o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                     if o.vpad_link.disabled() && unsafe { (sdl.connected)(o.gp) } {
@@ -8867,6 +8887,27 @@ mod platform {
                     {
                         live.transport_origin = o.transport_origin.observation();
                         live.sdl_odin_source = odin_source.observation(o.id, o.launcher_id);
+                        // The virtual Deck target alone does not prove physical controls.
+                        // Signed Odin source or a positively observed physical USB/BT pad only.
+                        let physical = super::local_button_origin(live.sdl_odin_source.as_ref(), live.transport_origin);
+                        if physical.is_none() { o.local_buttons.retire(); }
+                        else {
+                        let gp = o.gp;
+                        let instance = o.id;
+                        live.local_buttons = o.local_buttons.sample(&gyro_endpoint_id, o.launcher_id,
+                            Instant::now(), || {
+                                let get_id = sdl.gamepad_id?;
+                                let has = sdl.has_button?;
+                                let live_id = || unsafe { (sdl.connected)(gp).then(|| get_id(gp)) };
+                                super::sdl_mapping::fenced_button_read(instance, live_id, || {
+                                    // Query the opened object, not the ID lookup/launch cache.
+                                    let line = sdl_dyn::mapping_for_gamepad(sdl, gp)?;
+                                    let rows = super::sdl_mapping::opened_button_rows(&line, |i| unsafe {has(gp,i)});
+                                    // Reject a remap concurrent with per-button capability checks.
+                                    (sdl_dyn::mapping_for_gamepad(sdl, gp)?.as_str() == line.as_str()).then_some(rows)
+                                })
+                            });
+                        }
                     }
                     ui_list.push(DetectedController {
                         id: gyro_endpoint_id,

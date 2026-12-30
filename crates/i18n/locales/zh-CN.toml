@@ -6648,6 +6648,7 @@
 "Store recommendations" = "商店推荐"
 "Checking layout" = "正在检查布局"
 "No source layout" = "暂无源布局"
+"Local SDL input mapping. Not a Steam layout, desktop mapping or in-game action." = "本机 SDL 输入映射。不是 Steam 布局、桌面映射或游戏内实际动作。"
 "Right stick sensitivity" = "右摇杆灵敏度"
 "Right stick invert Y" = "反转右摇杆 Y 轴"
 "Right trackpad invert Y" = "反转右触控板 Y 轴"

@@ -56,6 +56,40 @@ impl Grant {
     }
 }
 
+
+/// A Deck target or a backend name does not prove that SDL's joystick inputs
+/// are physical. Never use this display-only classification to route input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalButtonOrigin { OdinHandheld, PhysicalController }
+
+pub fn local_button_origin(odin: Option<&SdlOdinSourceObservation>,
+    transport: Option<super::transport_origin::Observation>) -> Option<LocalButtonOrigin> {
+    let now=Instant::now();
+    local_origin_kind(odin.is_some_and(|p|p.at(now)), transport.map(|p|p.current_at(now)))
+}
+
+fn local_origin_kind(signed: bool, transport: Option<super::transport_origin::TransportOrigin>)
+    -> Option<LocalButtonOrigin> {
+    use super::transport_origin::TransportOrigin::*;
+    match (signed, transport) {
+        // Inconsistent sources do not combine into a new capability.
+        (_, Some(Virtual)) => None,
+        (true, _) => Some(LocalButtonOrigin::OdinHandheld),
+        (false, Some(Usb|Bluetooth)) => Some(LocalButtonOrigin::PhysicalController),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn local_layout_requires_positive_physical_evidence_not_a_guest_or_unknown_transport() {
+    use super::transport_origin::TransportOrigin::*;
+    for t in [None,Some(Unknown),Some(Virtual)] {assert_eq!(local_origin_kind(false,t),None);}
+    for t in [Usb,Bluetooth] {assert_eq!(local_origin_kind(false,Some(t)),Some(LocalButtonOrigin::PhysicalController));}
+    assert_eq!(local_origin_kind(true,Some(Unknown)),Some(LocalButtonOrigin::OdinHandheld));
+    assert_eq!(local_origin_kind(true,Some(Virtual)),None);
+}
+
 // Observe the same kernel endpoint on the enumerated instance before SDL_OpenGamepad
 // and on the returned, connected SDL handle afterwards. A path string alone is not
 // evidence if eventN or the SDL instance changed during open.
