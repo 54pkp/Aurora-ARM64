@@ -1395,6 +1395,7 @@ pub(super) struct ListedDropdown {
     pub(super) closed_frame: Option<u64>,
     pub(super) focus: crate::bigpicture::focus::Focus,
     geometry: SettingsPickerGeometry,
+    idle_review_contact: Option<u64>,
     reader_language_paint: Option<(u64, u64, Id)>,
     reader_language_owner: Option<(Id, super::super::ReaderLanguageOwner)>,
     pub(super) mode_preview: Option<ModePreviewUi>,
@@ -1589,6 +1590,7 @@ impl ListedDropdown {
         }
         self.focus = crate::bigpicture::focus::Focus::default();
         self.geometry = SettingsPickerGeometry::default();
+        self.idle_review_contact = None;
         self.resolution_more_parent = None;
         self.resolution_back_frame = None;
         // A saved child value selects its real parent More entry, not a
@@ -1624,6 +1626,7 @@ impl ListedDropdown {
         self.resolution_back_frame = None;
         self.focus = crate::bigpicture::focus::Focus::default();
         self.geometry = SettingsPickerGeometry::default();
+        self.idle_review_contact = None;
         self.closed_frame = Some(ctx.cumulative_frame_nr());
         ctx.request_repaint();
         Some((section, row))
@@ -1698,6 +1701,16 @@ impl ListedDropdown {
                 crate::bigpicture::steam_ui::gap5_picker::adaptive_unit(screen, s)))
         };
         let pointer = picker_pointer_active(ui);
+        let browse_only = origin.section == POWER && power::idle_timeout_confirmation_blocked(ctx, origin.row);
+        if pointer && (browse_only || self.idle_review_contact.is_some()) {
+            // A press during the read cannot become a choice when its release
+            // arrives after the readback. Retire it through a distinct neutral
+            // frame, including egui retries of this frame.
+            self.idle_review_contact = Some(frame);
+        } else if self.idle_review_contact != Some(frame) {
+            self.idle_review_contact = None;
+        }
+        let old_idle_contact = !browse_only && self.idle_review_contact.is_some();
         let (reflow, retired_pointer) = self.geometry.observe_surface(ctx, screen, s, unit, pointer);
         let moved_in_batch = input.raw_move || input.dir.is_some();
         let sheet_id = origin.row.with(("listed-options", origin.section, *opened_frame));
@@ -1716,7 +1729,7 @@ impl ListedDropdown {
         let dir = input.dir.filter(|dir| !pointer && !reflow && matches!(dir, Dir::Up | Dir::Down));
         let reader_focus_before = self.focus.current;
         self.focus.begin_drawer(ui, dir, ((input.confirm && !moved_in_batch) || enter_more)
-            && !pointer && !reflow && !retired_pointer, |_| false, false);
+            && !pointer && !reflow && !retired_pointer && !browse_only && !old_idle_contact, |_| false, false);
         if reflow {
             // Keep the logical highlighted option; the shared renderer reveals
             // it at the new geometry before any distinct confirm is accepted.
@@ -1818,8 +1831,8 @@ impl ListedDropdown {
                 outcome => outcome,
             }
         } else {
-            primitives::sp_dropdown_overlay_owned(ui, &mut self.focus, screen, title, &names,
-                selected, s, sheet_id, origin.row, false)
+            primitives::sp_dropdown_overlay_owned_with_choice_gate(ui, &mut self.focus, screen,
+                title, &names, selected, s, sheet_id, origin.row, false, browse_only || old_idle_contact)
         };
         if outcome == primitives::SpDropdownOutcome::Open && public_reader_settings_catalogue(origin, i18n::language()) {
             let focus = self.focus.reader_visible_focus(ctx);
@@ -1841,7 +1854,7 @@ impl ListedDropdown {
                 else { self.close(ctx).map(|(section, row)| (section, row, None)) }
             }
             primitives::SpDropdownOutcome::Selected(index) => {
-                if moved_in_batch || reflow || retired_pointer {
+                if moved_in_batch || reflow || retired_pointer || browse_only || old_idle_contact {
                     self.focus.current = prior_focus;
                     self.focus.by_pointer = false;
                     ctx.request_repaint();

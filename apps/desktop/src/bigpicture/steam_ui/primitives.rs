@@ -2928,6 +2928,7 @@ struct SpDropdownOwner {
     id: Id,
     return_to: Id,
     back: bool,
+    block_choice: bool,
 }
 
 /// Gamepad-native SteamOS dropdown picker. The compatibility wrapper preserves
@@ -2974,6 +2975,19 @@ pub(crate) fn sp_dropdown_overlay_owned(
     return_to: Id,
     back: bool,
 ) -> SpDropdownOutcome {
+    sp_dropdown_overlay_owned_with_choice_gate(
+        ui, focus, screen, title, options, selected, scale, owner, return_to, back, false,
+    )
+}
+
+/// Browsing-only owned dropdown variant. Reject selection before the
+/// renderer terminates its session, so an in-flight read never resets focus
+/// or scrolling. Input geometry, scrolling and Back use the same owner.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sp_dropdown_overlay_owned_with_choice_gate(
+    ui: &Ui, focus: &mut Focus, screen: Rect, title: &str, options: &[&str], selected: usize,
+    scale: f32, owner: Id, return_to: Id, back: bool, block_choice: bool,
+) -> SpDropdownOutcome {
     dropdown_overlay(
         ui,
         focus,
@@ -2986,6 +3000,7 @@ pub(crate) fn sp_dropdown_overlay_owned(
             id: owner,
             return_to,
             back,
+            block_choice,
         }),
         false,
         None,
@@ -3153,7 +3168,8 @@ fn dropdown_overlay(
     let entry_card = card_rect.translate(entry_offset);
     let entry_list = list_rect.translate(entry_offset);
     let entry_clip = entry_list.intersect(viewport);
-    let confirm = focus.take_press();
+    let block_choice = owner.is_some_and(|scope| scope.block_choice);
+    let confirm = focus.take_press() && !block_choice;
 
     // Own pointer traffic at the modal level. egui's response can be based on
     // last pass's rect, so it is never the authority for an animated row click.
@@ -3362,7 +3378,7 @@ fn dropdown_overlay(
                 picked = Some(focused_idx);
             }
         }
-        if released && !mixed && !wheel_event {
+        if released && !mixed && !wheel_event && !block_choice {
             if let Some(idx) = state.pointer.and_then(|press| press.option) {
                 picked = Some(idx);
                 focus.current = Some(opt_id(idx));
