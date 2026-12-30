@@ -1384,7 +1384,19 @@ fn write_live_pcm<T>(
     // A nonblocking retry gets no new capture freshness budget. Recheck
     // inside the live lease, even if the pipe has not accepted a first byte.
     pcm_proof(now().and_then(|now| check_pcm_age(pts, now)), proof_fault)?;
-    write()
+    // This callback is inside the original grant and source gates: it is
+    // the actual private pipe write, not a rejected admission. Once the
+    // transport has failed, a racing Stop cannot certify the older tail.
+    // pipe_write_once already converts a raw EINTR to a no-byte retry.
+    write().inspect_err(|err| {
+        if err.kind() != io::ErrorKind::WouldBlock { *proof_fault = true; }
+    })
+}
+
+fn await_pcm_pipe(fault: &mut bool, writable: impl FnOnce() -> Result<i16>) -> Result<PipeWriteAttempt> {
+    // poll handles EINTR/timeouts without error. HUP/ERR/NVAL describe
+    // this very encoder pipe even if Stop has just retired the grant.
+    pcm_proof(writable(), fault).map(|_| PipeWriteAttempt::Retry)
 }
 
 fn pcm_write_wake_current(current: bool) -> Result<()> {
@@ -1496,9 +1508,8 @@ fn flush_manual_pcm_tail(source:&mut GameAudio,pipe:&mut File,grant:&CaptureGran
                     ||pipe_write_once(||pipe.write(bytes)))));
             match attempt{
                 Ok(PipeWriteAttempt::Written(0))=>Err(io::ErrorKind::WriteZero.into()),
-                Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
-                    poll(pipe.as_raw_fd(),libc::POLLOUT)?;Ok(PipeWriteAttempt::Retry)
-                },
+                Err(e) if e.kind()==io::ErrorKind::WouldBlock=>
+                    await_pcm_pipe(proof_fault, || poll(pipe.as_raw_fd(),libc::POLLOUT)),
                 other=>other,
             }
         })?;
@@ -1517,6 +1528,16 @@ struct PcmFeed {
     stop:Arc<AtomicBool>,tail_requested:Arc<AtomicBool>, state:Arc<AtomicU8>, worker:Option<JoinHandle<()>>,
     playback_loss: recording_audio::PlaybackLossReadback,
 }
+// Explicit Stop can join once at the final video watermark and again at
+// owner cleanup. An empty handle must not erase the first join's failure.
+// State 1 is published only after at least one complete admitted PCM packet.
+fn finish_pcm_worker(worker: &mut Option<JoinHandle<()>>, state: &AtomicU8) -> bool {
+    if worker.take().is_some_and(|w| w.join().is_err()) {
+        state.store(2, Ordering::Release);
+    }
+    state.load(Ordering::Acquire) == 1
+}
+
 impl PcmFeed {
     fn start(mut source:GameAudio,mut pipe:File,grant:CaptureGrant,game:GameStream,epoch:u64,
         clock:Arc<PcmVideoClock>,wake:WakeFence)->Result<Self>{
@@ -1591,10 +1612,8 @@ impl PcmFeed {
                         match result {
                             Ok(PipeWriteAttempt::Written(0))=>pcm_proof(Err(io::ErrorKind::WriteZero.into()),&mut proof_fault),
                             Ok(attempt)=>Ok(attempt),
-                            Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
-                                poll(pipe.as_raw_fd(),libc::POLLOUT).inspect_err(|_| { proof_fault |= expected(); })?;
-                                Ok(PipeWriteAttempt::Retry)
-                            },
+                            Err(e) if e.kind()==io::ErrorKind::WouldBlock=>
+                                await_pcm_pipe(&mut proof_fault, || poll(pipe.as_raw_fd(),libc::POLLOUT)),
                             Err(e)=>{
                                 if !(e.kind()==io::ErrorKind::Interrupted && !accepted
                                     && source.superseded_packet(packet.source_generation)) {
@@ -1678,8 +1697,7 @@ impl PcmFeed {
     }
     fn finish(&mut self)->bool{
         self.stop.store(true,Ordering::Release);
-        let joined=self.worker.take().is_none_or(|w|w.join().is_ok());
-        joined&&!self.failed()
+        finish_pcm_worker(&mut self.worker, &self.state)
     }
 }
 impl Drop for PcmFeed{fn drop(&mut self){let _=self.finish();}}
@@ -2728,6 +2746,61 @@ mod tests{
         let mut valid_fault = false;
         assert_eq!(write_live_pcm::<usize>(pts, || Ok(pts + FRESH_NS), &mut valid_fault, || Ok(1)).unwrap(), 1);
         assert!(!valid_fault);
+    }
+
+    #[test]
+    fn w53_pcm_private_pipe_loss_beats_stop_even_with_an_older_complete_tail() {
+        let pts = 9_000_000_000;
+        let clock = PcmVideoClock::default();
+        clock.publish(pts, pts, || {});
+        clock.complete(pts + PCM_PRIME_NS);
+        clock.note_pcm(pts, pts + PCM_PRIME_NS).unwrap();
+        assert!(clock.audio_tail_proven());
+
+        for bytes_admitted in [false, true] {
+            for error_at_poll in [false, true] {
+                let mut fault = false;
+                let mut partial = false;
+                let mut first = true;
+                let written = write_packet_chunks([&[1u8,2][..]], &mut partial, |_, _| {
+                    let outcome = write_live_pcm(pts, || Ok(pts), &mut fault, || pipe_write_once(|| {
+                        if bytes_admitted && std::mem::take(&mut first) { return Ok(1); }
+                        Err(if error_at_poll { io::ErrorKind::WouldBlock } else { io::ErrorKind::BrokenPipe }.into())
+                    }));
+                    match outcome {
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(!fault);
+                            await_pcm_pipe(&mut fault, || Err(io::ErrorKind::BrokenPipe.into()))
+                        },
+                        other => other,
+                    }
+                });
+                assert_eq!(written.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+                assert_eq!(partial, bytes_admitted);
+                assert!(pcm_feed_failed(partial, fault, false)); // Stop won the next liveness check
+            }
+        }
+        let mut fault = false;
+        assert!(matches!(await_pcm_pipe(&mut fault, || Ok(0)), Ok(PipeWriteAttempt::Retry)));
+        assert!(!fault);
+    }
+
+    #[test]
+    fn w53_pcm_double_close_requires_a_completed_track_and_preserves_failed_join() {
+        for initial in [0, 1, 2] {
+            let state = AtomicU8::new(initial);
+            let mut worker = Some(thread::spawn(|| {}));
+            assert_eq!(finish_pcm_worker(&mut worker, &state), initial == 1);
+            assert_eq!(finish_pcm_worker(&mut worker, &state), initial == 1);
+        }
+        #[cfg(panic = "unwind")]
+        {
+            let state = AtomicU8::new(1);
+            let mut worker = Some(thread::spawn(|| panic!("synthetic PCM worker failure")));
+            assert!(!finish_pcm_worker(&mut worker, &state));
+            assert!(!finish_pcm_worker(&mut worker, &state));
+            assert_eq!(state.load(Ordering::Acquire), 2);
+        }
     }
 
     #[test]
