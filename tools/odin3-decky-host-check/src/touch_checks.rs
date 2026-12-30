@@ -47,6 +47,24 @@ mod decky {
         }
 
         #[test]
+        fn the_production_drawer_fit_feeds_the_production_hit_map() {
+            use super::renderer::presentation::{DrawerEdges, TextureHitMap, fit_in_drawer};
+
+            let clip = Rect::from_min_size(pos2(20., 30.), vec2(400., 320.));
+            let flush = fit_in_drawer(clip, clip.top(), [400, 320], 1.0, DrawerEdges::Flush);
+            assert_eq!(flush, clip);
+
+            let focused = fit_in_drawer(clip, clip.top(), [400, 320], 1.0, DrawerEdges::FocusInset);
+            assert!(focused.is_positive());
+            assert!(focused.top() > clip.top() && focused.bottom() < clip.bottom());
+            assert!(focused.left() > clip.left() && focused.right() < clip.right());
+
+            let hits = TextureHitMap::new(focused, clip, [400, 320]).unwrap();
+            assert_eq!(hits.page_pixel(focused.max - vec2(0.25, 0.25)), Some([399, 319]));
+            assert_eq!(hits.page_pixel(pos2(focused.right(), focused.center().y)), None);
+        }
+
+        #[test]
         fn a_scaled_panel_maps_a_tap_to_the_last_visible_webkit_pixel() {
             let ui_rect = Rect::from_min_size(pos2(20., 30.), vec2(720., 384.));
             // The quad is half-open: the last visible pixel is still

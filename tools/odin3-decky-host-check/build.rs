@@ -57,9 +57,9 @@ fn assert_test_safe(code: &str) {
 }
 
 // The standalone contact tests must see the same two-level module boundary
-// as host::touch in the product. Select the real pure hit-map declaration and
-// its inherent implementation; importing the whole renderer would also bring
-// in the host/network integration tests.
+// as host::touch in the product. Extract only the pure geometry used by the
+// contact mapper and its tests; the whole renderer would also bring in the
+// host/network integration tests.
 fn touch_presentation(root: &Path) -> String {
     let path = root.join("renderer.rs");
     println!("cargo:rerun-if-changed={}", path.display());
@@ -73,30 +73,43 @@ fn touch_presentation(root: &Path) -> String {
     assert!(modules.next().is_none(), "duplicate presentation module");
     let (_, items) = module.content.as_ref().expect("inline presentation module");
 
-    let mut declaration = None;
-    let mut methods = None;
+    // Keep this allowlist closed over the real drawer fit and hit-map
+    // dependencies. Never import the whole renderer into the pure host tests.
+    const REQUIRED: &[(&str, &str)] = &[
+        ("struct", "FocusMetrics"),
+        ("impl", "FocusMetrics"),
+        ("struct", "TextureHitMap"),
+        ("impl", "TextureHitMap"),
+        ("enum", "DrawerEdges"),
+        ("fn", "fit_in_drawer"),
+    ];
+
+    let mut used = BTreeSet::new();
+    let mut code = String::from("use egui::{Pos2, Rect, pos2, vec2};\n");
     for item in items {
-        match item {
-            Item::Struct(value) if value.ident == "TextureHitMap" => {
-                assert!(declaration.replace(item).is_none(), "duplicate TextureHitMap declaration");
-            }
-            Item::Impl(value)
-                if value.trait_.is_none()
-                    && matches!(&*value.self_ty, syn::Type::Path(path)
-                        if path.qself.is_none() && path.path.is_ident("TextureHitMap")) =>
-            {
-                assert!(methods.replace(item).is_none(), "duplicate TextureHitMap implementation");
-            }
-            _ => {}
+        let (kind, ident) = match item {
+            Item::Struct(value) => ("struct", &value.ident),
+            Item::Enum(value) => ("enum", &value.ident),
+            Item::Fn(value) => ("fn", &value.sig.ident),
+            Item::Impl(value) if value.trait_.is_none() => match &*value.self_ty {
+                syn::Type::Path(path) if path.qself.is_none() => {
+                    let Some(ident) = path.path.get_ident() else { continue };
+                    ("impl", ident)
+                }
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let ident = ident.to_string();
+        let key = (kind, ident.as_str());
+        if let Some(required) = REQUIRED.iter().copied().find(|&required| required == key) {
+            assert!(used.insert(required), "duplicate production presentation {kind} {ident}");
+            code.push_str(&item.to_token_stream().to_string());
+            code.push('\n');
         }
     }
-    let mut code = String::from("use egui::{Pos2, Rect};\n");
-    for item in [
-        declaration.expect("production TextureHitMap declaration"),
-        methods.expect("production TextureHitMap methods"),
-    ] {
-        code.push_str(&item.to_token_stream().to_string());
-        code.push('\n');
+    for &(kind, name) in REQUIRED {
+        assert!(used.contains(&(kind, name)), "missing production presentation {kind} {name}");
     }
     assert_test_safe(&code);
     code
