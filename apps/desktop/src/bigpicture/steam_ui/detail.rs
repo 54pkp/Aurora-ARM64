@@ -4922,10 +4922,47 @@ struct DetailBodyMaterial {
     wash: Option<DetailWash>,
 }
 
+/// Retired local URIs must never use a previously resident texture.
+fn detail_product_art<'a>(ui: &Ui, size: egui::Vec2, selected: &'a str, stock: &'a str,
+    cover: bool) -> (w::CoverStatus, Option<(&'a str, egui::load::SizedTexture)>) {
+    use w::CoverStatus;
+    let custom = selected != stock && !selected.is_empty() && crate::local_art::is_registered_uri(selected);
+    let mut pending = false;
+    for url in [custom.then_some(selected), Some(stock)].into_iter().flatten() {
+        if url.is_empty() { continue; }
+        let (status, texture) = if cover {
+            w::cover_texture_first_for_size(ui, size, &[url])
+        } else {
+            let texture = w::load_contained_texture(ui, url, size);
+            let status = if texture.is_some() { CoverStatus::Ready }
+                else if w::image_state(ui, url) == w::ImageState::Missing { CoverStatus::Missing }
+                else { CoverStatus::Loading };
+            (status, texture)
+        };
+        if let Some(texture) = texture.filter(|t| t.size.x.is_finite() && t.size.y.is_finite()
+            && t.size.x > 0.0 && t.size.y > 0.0) {
+            return (CoverStatus::Ready, Some((url, texture)));
+        }
+        pending |= status == CoverStatus::Loading;
+    }
+    (if pending { CoverStatus::Loading } else { CoverStatus::Missing }, None)
+}
+
 fn paint_hero_banner(
     ui: &Ui, layout: &GameDetailHeroLayout, model: &GameDetailModel,
     logo_anchor: Option<LibraryLogoAnchor>, behind_gear: bool, page_clip: Rect, style: DetailPaintStyle,
     steam_art: Option<DetailArtRoot<'_>>,
+) -> DetailBodyMaterial {
+    let selected_hero = crate::builtin::library::game_art_hero(model.app_id);
+    let selected_logo = crate::builtin::library::game_art_logo(model.app_id);
+    paint_hero_banner_with_art(ui, layout, model, logo_anchor, behind_gear, page_clip, style,
+        steam_art, &selected_hero, &selected_logo)
+}
+
+fn paint_hero_banner_with_art(
+    ui: &Ui, layout: &GameDetailHeroLayout, model: &GameDetailModel,
+    logo_anchor: Option<LibraryLogoAnchor>, behind_gear: bool, page_clip: Rect, style: DetailPaintStyle,
+    steam_art: Option<DetailArtRoot<'_>>, selected_hero: &str, selected_logo: &str,
 ) -> DetailBodyMaterial {
     let DetailPaintStyle { scale: s, high_contrast, .. } = style;
     let hero_rect = layout.hero_rect;
@@ -4933,13 +4970,13 @@ fn paint_hero_banner(
         return DetailBodyMaterial::default();
     }
 
-    let hero_url = crate::builtin::library::game_art_hero(model.app_id);
+    let stock_hero = art::hero(model.app_id);
     let header_url = art::header(model.app_id);
-    let sharp = w::cover_texture_first(ui, hero_rect, &[hero_url.as_str()]);
-    let hero_ready = sharp.is_some();
-    let (front, backdrop) = if hero_ready {
-        (sharp, Some(hero_url.as_str()))
-    } else if w::image_state(ui, &hero_url) == w::ImageState::Missing {
+    let (hero_status, hero) = detail_product_art(ui, hero_rect.size(), selected_hero, &stock_hero, true);
+    let hero_ready = hero.is_some();
+    let (front, backdrop) = if let Some((url, texture)) = hero {
+        (Some(texture), Some(url))
+    } else if hero_status == w::CoverStatus::Missing {
         let header = w::cover_texture_first(ui, hero_rect, &[header_url.as_str()]);
         let source = header.as_ref().map(|_| header_url.as_str());
         (header, source)
@@ -4952,7 +4989,7 @@ fn paint_hero_banner(
         && detail_blur_reflection_rect(hero_rect).is_some_and(|r| r.intersect(page_clip).is_positive())
     {
         steam_art.and_then(|(root, runtime)| {
-            detail_real_blur_texture(ui.ctx(), root, runtime, model.app_id, &hero_url)
+            backdrop.and_then(|url| detail_real_blur_texture(ui.ctx(), root, runtime, model.app_id, url))
         })
     } else {
         None
@@ -4980,7 +5017,7 @@ fn paint_hero_banner(
     }
 
     // Layer 1: artwork-only top veil behind the transparent chrome.
-    paint_detail_top_veil(ui.painter(), layout, style, &hero_url, hero_ready, behind_gear);
+    paint_detail_top_veil(ui.painter(), layout, style, backdrop.unwrap_or(""), hero_ready, behind_gear);
 
     let underlay = if wants_underlay { soft_hero } else { None };
     let wash = if style.native_ambient && reflection.is_none() && body_visible && !behind_gear && !high_contrast {
@@ -4989,7 +5026,7 @@ fn paint_hero_banner(
             ui.ctx().data_mut(|data| data.remove::<DetailWashCache>(detail_wash_cache_id()));
             None
         } else if underlay.is_none() {
-            ready_detail_wash(ui, model.app_id, hero_rect, &hero_url)
+            backdrop.and_then(|url| ready_detail_wash(ui, model.app_id, hero_rect, url))
         } else {
             None
         }
@@ -5007,17 +5044,21 @@ fn paint_hero_banner(
         primitives::sp_vertical_gradient(ui.painter(), edge, Color32::TRANSPARENT, shade);
     }
 
-    // Existing user artwork and a missing product logo retain the local left-bottom preference.
-    let logo_url = crate::builtin::library::game_art_logo(model.app_id);
-    let local_override = logo_url.starts_with("file://") || hero_url.starts_with("file://");
+    // Resolve before choosing the anchor. Pending art cannot displace stock
+    // with a title or force the local left-bottom preference.
+    let stock_logo = art::logo(model.app_id);
+    let (logo_status, logo) = detail_product_art(ui, layout.logo_rect.size(), selected_logo, &stock_logo, false);
+    let local_override = backdrop.is_some_and(|url| url.starts_with("file://"))
+        || logo.as_ref().is_some_and(|(url, _)| url.starts_with("file://"));
     let (slot, align) = detail_logo_slot(layout, logo_anchor, local_override);
-    let blurred_logo = behind_gear && w::image_state(ui, &logo_url) == w::ImageState::Ready
-        && detail_soft_art_texture(ui, slot, &logo_url, true)
+    if let Some((url, logo)) = logo {
+        let blurred_logo = behind_gear && detail_soft_art_texture(ui, slot, url, true)
             .is_some_and(|art| paint_detail_art(ui, slot, art, Some(align)));
-    let missing_logo = !blurred_logo
-        && !w::load_contained_texture(ui, &logo_url, slot.size()).is_some_and(|logo| {
-            paint_detail_logo(ui.painter(), slot, align, logo.id, logo.size)
-        });
+        if !blurred_logo {
+            paint_detail_logo(ui.painter(), slot, align, logo.id, logo.size);
+        }
+    }
+    let missing_logo = logo_status == w::CoverStatus::Missing;
     if missing_logo && show_detail_title_fallback(backdrop.is_some(), &model.name) {
         paint_hero_title(ui.painter(), layout.logo_rect, &model.name, s);
     }
@@ -12320,6 +12361,129 @@ mod tests {
             Some(("https://example.invalid/hero.webp", false, 512, 128)));
     }
 
+
+    #[test]
+    fn w53_detail_product_art_fallback_draws_stock_and_waits_for_pending_logo() {
+        use std::sync::{Arc, Mutex, atomic::{AtomicU8, Ordering}};
+        use egui::load::{LoadError, TexturePoll, SizedTexture};
+        const CUSTOM_HERO: &str = "file:///synthetic-detail-hero.png";
+        const CUSTOM_LOGO: &str = "file:///synthetic-detail-logo.png";
+        const RETIRED_HERO: &str = "file:///aurora-local-art/w53-retired-hero.png";
+        const RETIRED_LOGO: &str = "file:///aurora-local-art/w53-retired-logo.png";
+        struct ArtFixture {
+            phase: Arc<AtomicU8>,
+            requests: Arc<Mutex<Vec<String>>>,
+            hero: String,
+            logo: String,
+            header: String,
+        }
+        impl egui::load::TextureLoader for ArtFixture {
+            fn id(&self) -> &str { "w53-detail-product-art" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions,
+                _: egui::load::SizeHint) -> egui::load::TextureLoadResult {
+                self.requests.lock().unwrap().push(uri.to_owned());
+                let phase = self.phase.load(Ordering::Relaxed);
+                let ready = |id, size| Ok(TexturePoll::Ready {
+                    texture: SizedTexture::new(egui::TextureId::User(id), size),
+                });
+                let pending = || Ok(TexturePoll::Pending { size: None });
+                if uri.starts_with(RETIRED_HERO) || uri.starts_with(RETIRED_LOGO) {
+                    // A retired, resident texture deliberately answers Ready.
+                    return ready(907, vec2(1200.0, 400.0));
+                }
+                if uri.starts_with(CUSTOM_HERO) || uri.starts_with(CUSTOM_LOGO) {
+                    return if phase == 2 || phase == 5 { pending() }
+                        else if phase == 6 { ready(if uri.starts_with(CUSTOM_HERO) { 908 } else { 909 }, vec2(1200.0, 400.0)) }
+                        else { Err(LoadError::NotSupported) };
+                }
+                if uri.starts_with(&self.hero) {
+                    return if phase == 3 || phase == 4 || phase == 5 || phase == 6 { Err(LoadError::NotSupported) }
+                        else if uri.ends_with(w::BLUR_SUFFIX) { ready(906, vec2(512.0, 128.0)) }
+                        else { ready(901, vec2(1920.0, 622.0)) };
+                }
+                if uri.starts_with(&self.logo) {
+                    return if phase == 2 { pending() }
+                        else if phase >= 3 { Err(LoadError::NotSupported) }
+                        else { ready(902, vec2(600.0, 240.0)) };
+                }
+                if uri.starts_with(&self.header) && phase != 4 {
+                    return ready(903, vec2(460.0, 215.0));
+                }
+                Err(LoadError::NotSupported)
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+        assert!(!crate::local_art::is_registered_uri(RETIRED_HERO));
+        assert!(!crate::local_art::is_registered_uri(RETIRED_LOGO));
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.app_id = 28_984_211;
+        model.name = "Synthetic W53 Product".into();
+        let phase = Arc::new(AtomicU8::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let hero = art::hero(model.app_id);
+        let logo = art::logo(model.app_id);
+        let header = art::header(model.app_id);
+        let ctx = egui::Context::default();
+        ctx.add_texture_loader(Arc::new(ArtFixture { phase: phase.clone(), requests: requests.clone(),
+            hero: hero.clone(), logo: logo.clone(), header: header.clone() }));
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let layout = detail_hero_layout(view, view.top(), 72.0, false, false, 1.8, true);
+        for mode in 0..=6 {
+            phase.store(mode, Ordering::Relaxed);
+            requests.lock().unwrap().clear();
+            let (chosen_hero, chosen_logo) = if mode == 1 { (RETIRED_HERO, RETIRED_LOGO) }
+                else { (CUSTOM_HERO, CUSTOM_LOGO) };
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let child = super::super::super::menu::clipped_child(ui, layout.hero_rect, screen);
+                let style = DetailPaintStyle::for_frame(&child, 1.8, Some(false))
+                    .with_odin_rail(true, false, view, Some(false));
+                let body = paint_hero_banner_with_art(&child, &layout, &model, Some(LibraryLogoAnchor::CenterCenter),
+                    false, view, style, None, chosen_hero, chosen_logo);
+                assert_eq!(body.caption_below_cover, mode == 3);
+                if mode <= 2 {
+                    assert_eq!(body.texture.map(|t| t.id), Some(egui::TextureId::User(906)),
+                        "stock hero's real soft material must follow the drawn source");
+                }
+            });
+            textures.finish(&mut out);
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            let painted = |id: u64| shapes.iter().any(|s| match s {
+                Shape::Mesh(m) => m.texture_id == egui::TextureId::User(id),
+                Shape::Rect(r) => r.brush.as_ref().is_some_and(|b| b.fill_texture_id == egui::TextureId::User(id)),
+                _ => false,
+            });
+            assert_eq!(painted(901), mode <= 2, "stock hero");
+            assert_eq!(painted(902), mode <= 1, "stock logo");
+            assert_eq!(painted(903), mode == 3, "header only after both heroes missing");
+            assert!(!painted(907), "retired cache must not draw");
+            assert_eq!(painted(908), mode == 6, "valid custom hero");
+            assert_eq!(painted(909), mode == 6, "valid custom logo");
+            assert_eq!(shapes.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.text() == model.name)),
+                mode == 4, "title only when both logos missing and hero absent");
+            let asked = requests.lock().unwrap();
+            assert!(!asked.iter().any(|uri| uri.starts_with(RETIRED_HERO) || uri.starts_with(RETIRED_LOGO)));
+            if mode <= 2 {
+                assert!(asked.iter().any(|uri| uri.starts_with(&hero) && uri.ends_with(w::BLUR_SUFFIX)));
+                assert!(!asked.iter().any(|uri| uri.starts_with(&header)));
+                let end = layout.hero_rect.top() + layout.hero_rect.width() * (SpMetrics::DETAIL_TOP_GRADIENT_HEIGHT / 1353.5);
+                assert!(shapes.iter().any(|s| matches!(s, Shape::Mesh(m) if
+                    m.vertices.iter().any(|v| v.color == SpPalette::BAR_TRANSLUCENT_BG && v.pos == layout.hero_rect.min)
+                    && m.vertices.iter().any(|v| v.color == Color32::TRANSPARENT && (v.pos.y-end).abs()<0.25)
+                )), "native veil bound to actual stock hero");
+            }
+            if mode <= 1 || mode == 6 {
+                let expected = detail_logo_slot(&layout, Some(LibraryLogoAnchor::CenterCenter), mode == 6).0;
+                let id = egui::TextureId::User(if mode == 6 { 909 } else { 902 });
+                assert!(shapes.iter().any(|s| matches!(s, Shape::Mesh(m) if m.texture_id == id
+                    && m.vertices.iter().all(|v| expected.expand(1.0).contains(v.pos)))),
+                    "actual local image, not the failed custom URI, selects the anchor");
+            }
+        }
+    }
 
     #[test]
     fn w21_ready_sharp_hero_keeps_edge_when_the_ambient_decode_cannot_draw() {

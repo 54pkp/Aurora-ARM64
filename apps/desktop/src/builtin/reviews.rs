@@ -344,6 +344,7 @@ impl ReviewWindow {
         self.waiting = false;
         self.own_read = None;
         self.history = ReviewHistory::default();
+        self.expanded.clear();
         self.ticket = None;
         self.confirm_delete = false;
         self.pending = None;
@@ -434,14 +435,17 @@ impl ReviewWindow {
         };
         let screen = ui.ctx().content_rect();
         let (width, height) = review_window_metrics(screen.width(), screen.height());
+        let popup_was_open = egui::Popup::is_any_open(ui.ctx());
         w::modal(ui.ctx(), egui::Id::unique(("reviews", self.view_id))).show(ui.ctx(), |ui| {
-            ui.set_width(width);
-            ui.horizontal(|ui| {
-                ui.label(w::text_bold(t!("Reviews: {name}", name = self.name.clone()), 18.0, t.text));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if w::icon_button(ui, t, icons::X, t!("Close"), false, 0).clicked() {
-                        open = false;
-                    }
+            ui.set_width(review_modal_width(screen.width(), width));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if w::icon_button(ui, t, icons::X, t!("Close"), false, 0).clicked() {
+                    open = false;
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let title = t!("Reviews: {name}", name = self.name.clone());
+                    ui.add(egui::Label::new(w::text_bold(title.clone(), 18.0, t.text)).truncate())
+                        .on_hover_text(title);
                 });
             });
             if !open { return; }
@@ -456,9 +460,7 @@ impl ReviewWindow {
                 self.list(ui, t, ctx);
             });
         });
-        if !self.confirm_delete && !composing
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
+        if review_close_on_escape(ui, popup_was_open, self.confirm_delete, composing) {
             open = false;
         }
         if open { self.delete_dialog(ui, t, ctx); }
@@ -471,30 +473,7 @@ impl ReviewWindow {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             w::segmented(ui, t, &mut self.filter.kind, &[(ReviewKind::All, t!("All reviews")), (ReviewKind::Positive, t!("Positive|review")), (ReviewKind::Negative, t!("Negative|review"))]);
             w::segmented(ui, t, &mut self.filter.all_languages, &[(false, t!("Your language")), (true, t!("All languages"))]);
-            egui::ComboBox::from_id_salt(("reviews-order", self.app))
-                .selected_text(order_label(self.filter.order))
-                .show_ui(ui, |ui| {
-                    for o in [ReviewOrder::Helpful, ReviewOrder::Recent, ReviewOrder::Funny] {
-                        ui.selectable_value(&mut self.filter.order, o, order_label(o));
-                    }
-                });
-            if self.filter.order == ReviewOrder::Helpful {
-                egui::ComboBox::from_id_salt(("reviews-window", self.app))
-                    .selected_text(window_label(self.filter.window))
-                    .show_ui(ui, |ui| {
-                        for win in [
-                            TimeWindow::AllTime,
-                            TimeWindow::Day,
-                            TimeWindow::Week,
-                            TimeWindow::Month,
-                            TimeWindow::ThreeMonths,
-                            TimeWindow::SixMonths,
-                            TimeWindow::Year,
-                        ] {
-                            ui.selectable_value(&mut self.filter.window, win, window_label(win));
-                        }
-                    });
-            }
+            let _ = review_filter_combos(ui, self.view_id, &mut self.filter);
         });
         if before != self.filter {
             self.expanded.clear();
@@ -575,38 +554,44 @@ impl ReviewWindow {
         if let (Some(r), false) = (&existing, self.editing) {
             w::panel(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let (icon, label, color) = if r.recommended { (icons::THUMBS_UP, t!("Recommends it"), t.play) } else { (icons::THUMBS_DOWN, t!("Doesn't recommend it"), t.danger) };
-                    ui.label(w::text(format!("{icon}  {label}"), 14.0, color));
-                    ui.label(w::text(&r.posted, 12.0, t.text_faint));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if w::button(ui, t, Some(icons::TRASH), t!("Delete review"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                            self.confirm_delete = true;
-                        }
-                        if w::button(ui, t, Some(icons::NOTE), t!("Edit review"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                            self.editing = true;
-                            self.focus_editor = true;
-                            self.text = r.text.clone();
-                            self.recommended = Some(r.recommended);
-                        }
-                    });
-                });
+                self.own_review_controls(ui, t, r);
                 ui.add_space(4.0);
                 ui.add(egui::Label::new(w::text(&r.text, 13.5, t.text)).wrap());
             });
             return;
         }
         if existing.is_none() && !self.editing {
-            ui.horizontal(|ui| {
-                ui.label(w::text(t!("You haven't reviewed this game yet."), 13.0, t.text_dim));
-                if w::button(ui, t, Some(icons::NOTE), t!("Write a review"), w::Kind::Primary, w::Size::Sm).clicked() {
-                    self.editing = true;
-                    self.focus_editor = true;
-                }
-            });
+            self.empty_review_controls(ui, t);
             return;
         }
         self.editor(ui, t, ctx, existing.is_some(), composing);
+    }
+
+    fn own_review_controls(&mut self, ui: &mut Ui, t: &Theme, r: &model::UserReview) -> egui::Response {
+        ui.horizontal_wrapped(|ui| {
+            let (icon, label, color) = if r.recommended { (icons::THUMBS_UP, t!("Recommends it"), t.play) } else { (icons::THUMBS_DOWN, t!("Doesn't recommend it"), t.danger) };
+            ui.add(egui::Label::new(w::text(format!("{icon}  {label}"), 14.0, color)).wrap());
+            ui.add(egui::Label::new(w::text(&r.posted, 12.0, t.text_faint)).wrap());
+            if review_button(ui, t, Some(icons::NOTE), t!("Edit review"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                self.editing = true;
+                self.focus_editor = true;
+                self.text = r.text.clone();
+                self.recommended = Some(r.recommended);
+            }
+            if review_button(ui, t, Some(icons::TRASH), t!("Delete review"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                self.confirm_delete = true;
+            }
+        }).response
+    }
+
+    fn empty_review_controls(&mut self, ui: &mut Ui, t: &Theme) -> egui::Response {
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::Label::new(w::text(t!("You haven't reviewed this game yet."), 13.0, t.text_dim)).wrap());
+            if review_button(ui, t, Some(icons::NOTE), t!("Write a review"), w::Kind::Primary, w::Size::Sm).clicked() {
+                self.editing = true;
+                self.focus_editor = true;
+            }
+        }).response
     }
 
     fn editor(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, editing_existing: bool, composing: bool) {
@@ -705,42 +690,7 @@ impl ReviewWindow {
         }
         for r in &reviews.items {
             ui.push_id(("review", &r.id), |ui| {
-            w::card(t).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let (icon, label, color) = if r.recommended { (icons::THUMBS_UP, t!("Recommends it"), t.play) } else { (icons::THUMBS_DOWN, t!("Doesn't recommend it"), t.danger) };
-                    ui.label(w::text(format!("{icon}  {label}"), 13.5, color));
-                    let hours = format!("{:.1}", r.minutes_played as f64 / 60.0);
-                    ui.label(w::text(t!("{hours} hrs on record", hours = hours), 12.0, t.text_dim));
-                    if r.early_access {
-                        ui.label(w::text(t!("Early Access review"), 11.5, t.away));
-                    }
-                    if r.free {
-                        ui.label(w::text(t!("Got it free"), 11.5, t.text_faint));
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(w::text(ui::ago(r.created), 11.5, t.text_faint));
-                    });
-                });
-                let long = r.text.chars().count() > 600;
-                let open = self.expanded.contains(&r.id);
-                let text = if long && !open { format!("{}…", r.text.chars().take(600).collect::<String>()) } else { r.text.clone() };
-                ui.add_space(4.0);
-                ui.add(egui::Label::new(w::text(text, 14.5, t.text)).wrap());
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    if long && w::button(ui, t, None, if open { t!("Show less") } else { t!("Read more") }, w::Kind::Ghost, w::Size::Sm).clicked() {
-                        if open {
-                            self.expanded.remove(&r.id);
-                        } else {
-                            self.expanded.insert(r.id.clone());
-                        }
-                    }
-                    if r.helpful > 0 {
-                        ui.label(w::text(t!("{n} people found this helpful", n = r.helpful), 11.5, t.text_faint));
-                    }
-                });
-            });
+                let _ = self.public_review_card(ui, t, r);
             });
             ui.add_space(6.0);
         }
@@ -761,34 +711,181 @@ impl ReviewWindow {
         }
     }
 
+    fn public_review_card(
+        &mut self, ui: &mut Ui, t: &Theme, r: &model::AppReview,
+    ) -> egui::InnerResponse<Option<egui::Response>> {
+        let open = self.expanded.contains(&r.id);
+        let preview = review_preview(&r.text);
+        let long = preview.is_some();
+        let text = if open { &r.text } else { preview.as_ref().unwrap_or(&r.text) };
+        let card = w::card(t).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let (icon, label, color) = if r.recommended { (icons::THUMBS_UP, t!("Recommends it"), t.play) } else { (icons::THUMBS_DOWN, t!("Doesn't recommend it"), t.danger) };
+                ui.add(egui::Label::new(w::text(format!("{icon}  {label}"), 13.5, color)).wrap());
+                let hours = format!("{:.1}", r.minutes_played as f64 / 60.0);
+                ui.add(egui::Label::new(w::text(t!("{hours} hrs on record", hours = hours), 12.0, t.text_dim)).wrap());
+                if r.early_access {
+                    ui.add(egui::Label::new(w::text(t!("Early Access review"), 11.5, t.away)).wrap());
+                }
+                if r.free {
+                    ui.add(egui::Label::new(w::text(t!("Got it free"), 11.5, t.text_faint)).wrap());
+                }
+                let age = ui::ago(r.created);
+                let fits = ui.painter().layout_no_wrap(age.clone(), w::font(11.5), t.text_faint).size().x
+                    <= ui.available_width();
+                let label = egui::Label::new(w::text(age, 11.5, t.text_faint)).wrap();
+                if ui.max_rect().width() >= 560.0 && fits {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.add(label));
+                } else {
+                    ui.add(label);
+                }
+            });
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(w::text(text, 14.5, t.text)).wrap());
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                let toggle = long.then(|| {
+                    review_button(ui, t, None, if open { t!("Show less") } else { t!("Read more") }, w::Kind::Ghost, w::Size::Sm)
+                });
+                if r.helpful > 0 {
+                    ui.add(egui::Label::new(w::text(t!("{n} people found this helpful", n = r.helpful), 11.5, t.text_faint)).wrap());
+                }
+                toggle
+            }).inner
+        });
+        if card.inner.as_ref().is_some_and(egui::Response::clicked) {
+            if open {
+                self.expanded.remove(&r.id);
+                scroll_to_review_top(ui, card.response.rect);
+            } else {
+                self.expanded.insert(r.id.clone());
+            }
+        }
+        card
+    }
+
     fn delete_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         if !self.confirm_delete {
             return;
         }
-        let mut close = false;
-        w::modal(ui.ctx(), egui::Id::unique(("review-delete", self.app))).show(ui.ctx(), |ui| {
-            ui.set_width(400.0);
-            ui.label(w::text(icons::TRASH, 28.0, t.danger));
-            ui.label(w::text_bold(t!("Delete your review?"), 18.0, t.text));
-            ui.add(egui::Label::new(w::text(t!("Its votes and comments are deleted with it."), 13.0, t.text_dim)).wrap());
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                let delete = w::button(ui, t, Some(icons::TRASH), t!("Delete review"), w::Kind::Danger, w::Size::Md).clicked();
-                let cancel = w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked();
-                if delete && !cancel && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    if let Some((ticket, request)) = self.begin(true) {
-                        ctx.send(Command::DeleteReview { app_id: self.app, ticket, request });
-                    }
-                }
-                close = delete || cancel;
-            });
-        });
-        if close || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let escape = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let prompt = review_delete_prompt(ui, t, self.view_id);
+        let (delete, cancel) = prompt.inner;
+        if delete && !cancel && !escape {
+            if let Some((ticket, request)) = self.begin(true) {
+                ctx.send(Command::DeleteReview { app_id: self.app, ticket, request });
+            }
+        }
+        if delete || cancel || escape {
             self.confirm_delete = false;
         }
     }
 }
 
+fn review_filter_combos(ui: &mut Ui, view_id: u64, filter: &mut ReviewFilter) -> (egui::Response, Option<egui::Response>) {
+    let order = egui::ComboBox::from_id_salt(("reviews-order", view_id))
+        .selected_text(order_label(filter.order))
+        .show_ui(ui, |ui| {
+            for o in [ReviewOrder::Helpful, ReviewOrder::Recent, ReviewOrder::Funny] {
+                ui.selectable_value(&mut filter.order, o, order_label(o));
+            }
+        }).response;
+    let window = (filter.order == ReviewOrder::Helpful).then(|| {
+        egui::ComboBox::from_id_salt(("reviews-window", view_id))
+            .selected_text(window_label(filter.window))
+            .show_ui(ui, |ui| {
+                for win in [
+                    TimeWindow::AllTime,
+                    TimeWindow::Day,
+                    TimeWindow::Week,
+                    TimeWindow::Month,
+                    TimeWindow::ThreeMonths,
+                    TimeWindow::SixMonths,
+                    TimeWindow::Year,
+                ] {
+                    ui.selectable_value(&mut filter.window, win, window_label(win));
+                }
+            }).response
+    });
+    (order, window)
+}
+
+fn review_close_on_escape(ui: &Ui, popup_was_open: bool, confirm_delete: bool, composing: bool) -> bool {
+    // The combo may already have closed its popup during this same Escape frame.
+    !popup_was_open && !egui::Popup::is_any_open(ui.ctx()) && !confirm_delete && !composing
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+}
+
+fn scroll_to_review_top(ui: &Ui, card: egui::Rect) {
+    // A long card cannot fit; align only its top edge, not the clicked footer.
+    ui.scroll_to_rect_animation(
+        egui::Rect::from_min_size(card.min, vec2(1.0, 1.0)),
+        Some(Align::Min), egui::style::ScrollAnimation::none(),
+    );
+}
+
+fn review_preview(text: &str) -> Option<String> {
+    let (limit, _) = text.char_indices().nth(600)?;
+    let prefix = &text[..limit];
+    // Prefer a nearby word break without starving CJK or unbroken text of a preview.
+    let end = prefix.rfind(char::is_whitespace)
+        .filter(|&at| prefix[..at].chars().count() >= 480)
+        .unwrap_or(limit);
+    Some(format!("{}…", text[..end].trim_end()))
+}
+
+fn review_modal_width(viewport: f32, preferred: f32) -> f32 {
+    // w::modal applies 28 points of inner padding on each side.
+    preferred.min((viewport - 72.0).max(1.0))
+}
+
+fn review_button(
+    ui: &mut Ui, t: &Theme, icon: Option<&str>, label: &str, kind: w::Kind, size: w::Size,
+) -> egui::Response {
+    let text = icon.map_or_else(|| label.to_owned(), |i| format!("{i}  {label}"));
+    let (font, default_pad) = match size {
+        w::Size::Sm => (13.0, 12.0),
+        w::Size::Md => (13.5, 16.0),
+        w::Size::Lg => (15.0, 22.0),
+    };
+    let pad = t.native_metrics.map_or(default_pad, |m| m.padding[1].max(m.padding[3]));
+    let width = ui.painter().layout_no_wrap(text.clone(), w::font_medium(font), t.text).size().x;
+    if width + 2.0 * pad <= ui.max_rect().width() {
+        w::button(ui, t, icon, label, kind, size)
+    } else {
+        // Shared buttons paint one unbroken line. Only fall back when a single
+        // translated label is wider than an entire row, not just its remainder.
+        let danger = matches!(kind, w::Kind::Danger);
+        let color = if danger { t.danger } else { t.text };
+        let mut button = egui::Button::new(w::text(text, font, color))
+            .wrap_mode(egui::TextWrapMode::Wrap);
+        if danger {
+            button = button.fill(t.danger.gamma_multiply(0.16))
+                .stroke(egui::Stroke::new(1.0, t.danger));
+        }
+        ui.add(button)
+    }
+}
+
+fn review_delete_prompt(ui: &Ui, t: &Theme, view_id: u64) -> egui::ModalResponse<(bool, bool)> {
+    let screen = ui.ctx().content_rect();
+    w::modal(ui.ctx(), egui::Id::unique(("review-delete", view_id))).show(ui.ctx(), |ui| {
+        ui.set_width(review_modal_width(screen.width(), 400.0));
+        egui::ScrollArea::vertical().id_salt(("review-delete-scroll", view_id))
+            .auto_shrink([false, true]).max_height((screen.height() - 72.0).max(1.0)).show(ui, |ui| {
+                ui.label(w::text(icons::TRASH, 28.0, t.danger));
+                ui.add(egui::Label::new(w::text_bold(t!("Delete your review?"), 18.0, t.text)).wrap());
+                ui.add(egui::Label::new(w::text(t!("Its votes and comments are deleted with it."), 13.0, t.text_dim)).wrap());
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    let delete = review_button(ui, t, Some(icons::TRASH), t!("Delete review"), w::Kind::Danger, w::Size::Md).clicked();
+                    let cancel = review_button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked();
+                    (delete, cancel)
+                }).inner
+            }).inner
+    })
+}
 // Retain the top-level close/back control on compact screens and give all
 // inner controls one scroll owner, including wrapped filters and long drafts.
 fn review_window_metrics(width: f32, height: f32) -> (f32, f32) {
@@ -1144,5 +1241,174 @@ mod review_editor_tests {
         w.confirm_delete = true;
         assert!(w.begin(true).is_some());
         assert!(w.begin(true).is_none());
+    }
+
+    fn review_frame(
+        ctx: &egui::Context, screen: egui::Rect, events: Vec<egui::Event>,
+        mut paint: impl FnMut(&mut Ui),
+    ) {
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| paint(ui));
+        crate::test_textures::finish_frame(ctx, &mut output);
+    }
+
+    fn review_key(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
+    fn review_click(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+        vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
+    #[test]
+    fn w53_review_filter_escape_closes_combo_before_window_and_reopen_has_own_ids() {
+        for time_window in [false, true] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 420.0));
+            let old = ReviewWindow::new(17, "Same app", false, false);
+            let new = ReviewWindow::new(17, "Same app", false, false);
+            let mut filter = ReviewFilter { order: ReviewOrder::Helpful, ..ReviewFilter::default() };
+            let mut paint = |events, view_id| {
+                let mut control = None;
+                let mut closed = false;
+                review_frame(&ctx, screen, events, |ui| {
+                    let popup_was_open = egui::Popup::is_any_open(ui.ctx());
+                    let (order, window) = ui.horizontal_wrapped(|ui| review_filter_combos(ui, view_id, &mut filter)).inner;
+                    control = Some(if time_window { window.expect("helpful time window") } else { order });
+                    closed = review_close_on_escape(ui, popup_was_open, false, false);
+                });
+                (control.unwrap(), closed)
+            };
+            let (first, _) = paint(vec![], old.view_id);
+            let (other, _) = paint(vec![], new.view_id);
+            assert_ne!(first.id, other.id);
+            assert!(!egui::ComboBox::is_open(&ctx, other.id));
+            let (control, _) = paint(vec![], old.view_id);
+            let p = control.rect.center();
+            paint(review_click(p, true), old.view_id);
+            let (control, closed) = paint(review_click(p, false), old.view_id);
+            assert!(!closed && egui::ComboBox::is_open(&ctx, control.id));
+            let (same, closed) = paint(vec![review_key(egui::Key::Escape, true)], old.view_id);
+            assert!(!closed, "Escape belongs to the previously open combo");
+            assert!(!egui::ComboBox::is_open(&ctx, same.id));
+            paint(vec![review_key(egui::Key::Escape, false)], old.view_id);
+            let (_, closed) = paint(vec![review_key(egui::Key::Escape, true)], old.view_id);
+            assert!(closed, "the next Escape belongs to the window");
+        }
+    }
+
+    #[test]
+    fn w53_review_long_card_collapse_restores_its_top_and_disconnect_retires_expansion() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let theme = Theme::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(500.0, 260.0));
+        let mut window = ReviewWindow::new(17, "Fixture", false, false);
+        let row = model::AppReview { id: "the-long-review".into(), text: "Wind keeps moving through the tall grass. ".repeat(180), ..Default::default() };
+        window.expanded.insert(row.id.clone());
+        let mut paint = |events, explicit_offset: Option<f32>| {
+            let mut result = None;
+            review_frame(&ctx, screen, events, |ui| {
+                let mut scroll = egui::ScrollArea::vertical().id_salt("review-collapse-fixture");
+                if let Some(offset) = explicit_offset {
+                    scroll = scroll.vertical_scroll_offset(offset);
+                }
+                let painted = scroll.show(ui, |ui| {
+                    ui.add_space(320.0);
+                    let card = window.public_review_card(ui, &theme, &row);
+                    ui.add_space(600.0);
+                    (card.response.rect, card.inner.unwrap().rect)
+                });
+                result = Some((painted.inner_rect, painted.inner.0, painted.inner.1));
+            });
+            result.unwrap()
+        };
+        let (view, card, toggle) = paint(vec![], None);
+        assert!(card.height() > view.height());
+        let (view, _, toggle) = paint(vec![], Some(toggle.center().y - view.center().y));
+        let p = toggle.center();
+        assert!(view.contains(p), "the user reached the long review footer");
+        paint(review_click(p, true), None);
+        paint(review_click(p, false), None);
+        let (view, card, _) = paint(vec![], None);
+        assert!((card.top() - view.top()).abs() < 16.0, "{card:?} not anchored in {view:?}");
+        assert!(!window.expanded.contains(&row.id));
+        window.expanded.insert(row.id.clone());
+        let visit = feed_visit(17, 1, 3, "english");
+        window.history.select(visit.clone());
+        let first = scoped_request(&mut window.history, None);
+        window.history.receive(&visit, &first, &page(&[row.id.as_str()], 2, Some("next")));
+        let append = scoped_request(&mut window.history, Some("next"));
+        window.history.receive(&visit, &append, &page(&["another"], 2, None));
+        assert!(window.expanded.contains(&row.id));
+        window.disconnect();
+        assert!(window.expanded.is_empty());
+    }
+
+    #[test]
+    fn w53_review_narrow_rows_and_delete_stay_inside_content_at_scaled_widths() {
+        let theme = Theme::default();
+        let row = model::AppReview {
+            id: "long".into(), minutes_played: u64::MAX, helpful: u32::MAX,
+            early_access: true, free: true, text: "A long public review. ".repeat(80),
+            ..Default::default()
+        };
+        let mine = model::UserReview {
+            posted: "Publicado el miércoles, veintisiete de septiembre de dos mil veintiséis".into(),
+            ..Default::default()
+        };
+        let within_x = |outer: egui::Rect, inner: egui::Rect| {
+            assert!(inner.left() >= outer.left() - 1.0 && inner.right() <= outer.right() + 1.0,
+                "horizontal overflow: {inner:?} outside {outer:?}");
+        };
+        for (width, height) in [(320.0, 240.0), (400.0, 320.0), (1280.0, 800.0)] {
+            for zoom in [1.0, 1.42, 1.5] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                ctx.set_zoom_factor(zoom);
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width / zoom, height / zoom));
+                let mut window = ReviewWindow::new(17, "Fixture", true, false);
+                for pass in 0..2 {
+                    review_frame(&ctx, screen, vec![], |ui| {
+                        let content = ui.ctx().content_rect();
+                        let width = review_modal_width(content.width(), review_window_metrics(content.width(), content.height()).0);
+                        let rows = ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+                            ui.set_width(width);
+                            let available = ui.max_rect();
+                            let card = window.public_review_card(ui, &theme, &row);
+                            let own = window.own_review_controls(ui, &theme, &mine);
+                            let empty = window.empty_review_controls(ui, &theme);
+                            (available, card.response.rect, card.inner.unwrap().rect, own.rect, empty.rect)
+                        });
+                        if pass == 1 {
+                            let (available, card, footer, own, empty) = rows.inner;
+                            for rect in [card, footer, own, empty] {
+                                within_x(available, rect);
+                            }
+                        }
+                        let dialog = review_delete_prompt(ui, &theme, window.view_id);
+                        if pass == 1 {
+                            within_x(content, dialog.response.rect);
+                            assert!(dialog.response.rect.top() >= content.top() - 1.0);
+                            assert!(dialog.response.rect.bottom() <= content.bottom() + 1.0);
+                            assert_eq!(dialog.inner, (false, false));
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_review_preview_keeps_utf8_and_nearby_word_boundaries() {
+        assert_eq!(review_preview(&"短".repeat(600)), None);
+        let prose = format!("{} complete {}", "read ".repeat(118), "oversized".repeat(90));
+        let snippet = review_preview(&prose).unwrap();
+        assert!(snippet.ends_with(" complete…"));
+        let cjk = review_preview(&"评".repeat(601)).unwrap();
+        assert_eq!(cjk.chars().count(), 601);
+        assert!(cjk.ends_with('…'));
     }
 }

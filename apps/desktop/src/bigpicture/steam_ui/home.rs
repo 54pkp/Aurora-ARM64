@@ -4526,7 +4526,7 @@ fn prefetch_home_carousel_dual_aspect(
             w::prefetch_first(ui, &header_refs, featured_rect.size());
         }
         let portrait = gap15::prefetch_portrait_urls(ui, portrait_art, app_id, portrait_rect);
-        let portrait_refs: Vec<&str> = portrait.urls.iter().map(String::as_str).collect();
+        let (portrait_refs, _) = home_portrait_sources(&portrait, crate::local_art::is_registered_uri);
         if !portrait_refs.is_empty() {
             w::prefetch_first(ui, &portrait_refs, portrait_rect.size());
         }
@@ -4556,6 +4556,36 @@ fn paint_carousel_game_capsule_with_art(
     paint_carousel_game_capsule_with_base(ui, rect, rect, card, art_mode, hit, style, s, portrait_art)
 }
 
+const HOME_CUSTOM_ART_PREFIX: &str = "file:///aurora-local-art/";
+
+/// Match Library's current custom revision boundary. The lookup may have
+/// completed just before the user cleared or replaced its registered URI.
+fn home_portrait_sources(lookup: &gap15::CardArtLookup, registered: impl Fn(&str) -> bool)
+    -> (Vec<&str>, gap15::CardArtProbe) {
+    let refs: Vec<_> = lookup.urls.iter().map(String::as_str)
+        .filter(|uri| !uri.starts_with(HOME_CUSTOM_ART_PREFIX) || registered(uri)).collect();
+    let custom = refs.first().copied().filter(|uri| uri.starts_with(HOME_CUSTOM_ART_PREFIX));
+    let probe = lookup.pending;
+    let Some(custom) = custom else { return (refs, probe); };
+    // Use the same source domain as Library; stock remains in its original
+    // key, and a new revision never retains the old one's resident texture.
+    let source = Id::new(("library-custom-portrait", probe.source(), custom));
+    let probe = if probe.is_pending() { gap15::CardArtProbe::Pending(source) }
+        else { gap15::CardArtProbe::Checked(source) };
+    (refs, probe)
+}
+
+/// Friends use the direct square-corner portrait (not the resident cache).
+/// Reject a retired URI before that loader can return its cached alias.
+fn paint_home_friend_portrait_with_lookup(
+    ui: &Ui, rect: Rect, lookup: &gap15::CardArtLookup, registered: impl Fn(&str) -> bool,
+) -> bool {
+    let (refs, _) = home_portrait_sources(lookup, registered);
+    let painted = !refs.is_empty() && w::paint_cover_first(ui, rect, &refs, CornerRadius::ZERO);
+    if !painted { ui.painter().rect_filled(rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2); }
+    painted
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_carousel_game_capsule_with_base(
     ui: &Ui,
@@ -4568,13 +4598,31 @@ fn paint_carousel_game_capsule_with_base(
     s: f32,
     portrait_art: Option<gap15::PortraitArt<'_>>,
 ) -> Rect {
-    let placeholder = |p: &Painter, shown: Rect| paint_home_capsule_placeholder(p, shown, &card.title, s);
     let account = portrait_art.map_or(0, |(_, _, acc)| acc);
+    let lookup = match art_mode {
+        HomeCapsuleArt::Featured | HomeCapsuleArt::CalibratedFeatured =>
+            gap15::header_art(ui, portrait_art, card.app_id, base_rect),
+        HomeCapsuleArt::Portrait | HomeCapsuleArt::OdinPortrait =>
+            gap15::portrait_art(ui, portrait_art, card.app_id, base_rect),
+    };
+    paint_carousel_game_capsule_with_base_lookup(ui, base_rect, rect, card, art_mode,
+        hit, style, s, account, &lookup, crate::local_art::is_registered_uri)
+}
+
+/// Actual production painter after its provider lookup; tests supply only
+/// synthetic lookup receipts and a synthetic registration witness, never
+/// consult real custom art or launch the background filesystem worker.
+#[allow(clippy::too_many_arguments)]
+fn paint_carousel_game_capsule_with_base_lookup(
+    ui: &Ui, base_rect: Rect, rect: Rect, card: &HomeCarouselCard, art_mode: HomeCapsuleArt,
+    hit: &Hit, style: SpCapsuleStyle, s: f32, account: u32,
+    lookup: &gap15::CardArtLookup, registered: impl Fn(&str) -> bool,
+) -> Rect {
+    let placeholder = |p: &Painter, shown: Rect| paint_home_capsule_placeholder(p, shown, &card.title, s);
     match art_mode {
         HomeCapsuleArt::Featured | HomeCapsuleArt::CalibratedFeatured => {
             // Keep the invariant unzoomed CSS box for source-density and `#sir-fit=`
             // sizing. Only the paint input is pre-compensated; decorations see the final box.
-            let lookup = gap15::header_art(ui, portrait_art, card.app_id, base_rect);
             let refs: Vec<_> = lookup.urls.iter().map(String::as_str).collect();
             let paint_rect = if matches!(art_mode, HomeCapsuleArt::CalibratedFeatured) {
                 calibrated_featured_painter_rect(rect, hit.glow, paint::is_reduced_motion_ctx(ui.ctx()))
@@ -4604,14 +4652,13 @@ fn paint_carousel_game_capsule_with_base(
         // Request the Steam portrait through its usual sized-image/cache path.
         // A missing poster is not a reason to crop or dress up a wide Header.
         HomeCapsuleArt::Portrait | HomeCapsuleArt::OdinPortrait => {
-            let lookup = gap15::portrait_art(ui, portrait_art, card.app_id, base_rect);
-            let refs: Vec<_> = lookup.urls.iter().map(String::as_str).collect();
+            let (refs, probe) = home_portrait_sources(lookup, registered);
             let meta = primitives::CapsuleCoverMeta {
                 account,
                 app_id: card.app_id,
                 kind: primitives::CapsuleCoverKind::Portrait,
                 request_size: base_rect.size(),
-                upstream_pending: lookup.pending,
+                upstream_pending: probe,
             };
             let treatment = if matches!(art_mode, HomeCapsuleArt::OdinPortrait)
                 && !hit.focused
@@ -6200,14 +6247,10 @@ fn draw_friends_panel_calibrated(
                 rect.min + vec2(12.0 * css, 11.0 * css),
                 vec2(86.0 * css, 129.0 * css),
             );
-            let painted_cover = if let Some(gid) = friend.game_app_id.filter(|&g| g != 0) {
-                let urls = gap15::portrait_urls(ui, portrait_art, gid, cover_rect);
-                let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
-                !refs.is_empty() && w::paint_cover_first(ui, cover_rect, &refs, CornerRadius::ZERO)
+            if let Some(gid) = friend.game_app_id.filter(|&g| g != 0) {
+                let lookup = gap15::portrait_art(ui, portrait_art, gid, cover_rect);
+                paint_home_friend_portrait_with_lookup(ui, cover_rect, &lookup, crate::local_art::is_registered_uri);
             } else {
-                false
-            };
-            if !painted_cover {
                 p.rect_filled(cover_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
             }
 
@@ -7742,7 +7785,9 @@ mod tests {
             }
             for (i, card) in model.news.iter_mut().enumerate() { card.post_index = i; }
             let live = w25_news_fixture(&mut model);
-            bp.page_focus_epoch = 22;
+            let returned_visit = if removed { 24 } else { 22 };
+            bp.page_focus_epoch = returned_visit;
+            bp.home_news_back = Some((21, returned_visit));
             bp.focus.current = Some(if removed { HomeTab::WhatsNew.id() } else { old_id });
             bp.scroller("page").pos = 40.0;
             bp.scroller("page").target = 40.0;
@@ -11022,6 +11067,170 @@ mod tests {
                 url == loader.header.as_str() && cover));
             assert_eq!(out.shapes.iter().any(|s|
                 matches!(&s.shape, Shape::Text(t) if t.galley.text() == card.title)), missing_header);
+        }
+    }
+
+    // Entirely synthetic registered-source receipt + texture loader. No
+    // local_art::lookup, user art registry, file/cache access or network.
+    const M29YG_OLD: &str = "file:///aurora-local-art/123456789abcdef0123456789abcdef0.png";
+    const M29YG_NEW: &str = "file:///aurora-local-art/23456789abcdef0123456789abcdef01.png";
+    const M29YG_STOCK: &str = "https://home-portrait-fixture.invalid/library_600x900.jpg";
+
+    struct M29ygPortraitLoader {
+        textures: [egui::TextureHandle; 3],
+        phase: std::sync::atomic::AtomicU8,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl M29ygPortraitLoader {
+        fn new(ctx: &egui::Context) -> Self {
+            Self {
+                textures: [Color32::RED, Color32::GREEN, Color32::BLUE].map(|color|
+                    ctx.load_texture("m29yg synthetic portrait", egui::ColorImage::filled([8, 12], color),
+                        egui::TextureOptions::LINEAR)),
+                phase: std::sync::atomic::AtomicU8::new(0),
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl egui::load::TextureLoader for M29ygPortraitLoader {
+        fn id(&self) -> &str { "m29yg-home-synthetic-portrait" }
+        fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions,
+            _: egui::load::SizeHint) -> egui::load::TextureLoadResult {
+            use egui::load::{LoadError, SizedTexture, TexturePoll};
+            let url = w::parse_sized(uri).map_or(uri, |(url, ..)| url);
+            let slot = match url {
+                M29YG_OLD => 0,
+                M29YG_NEW => 1,
+                M29YG_STOCK => 2,
+                _ => return Err(LoadError::NotSupported),
+            };
+            self.calls.lock().unwrap().push(url.to_owned());
+            let phase = self.phase.load(std::sync::atomic::Ordering::Relaxed);
+            if (slot == 0 && phase == 1) || (slot == 1 && phase == 3)
+                || (slot == 2 && phase != 6) {
+                return Ok(TexturePoll::Pending { size: None });
+            }
+            // Deliberately still returns the old custom texture when asked
+            // after retirement (simulating a cached sized alias).
+            Ok(TexturePoll::Ready { texture: SizedTexture {
+                id: self.textures[slot].id(), size: vec2(8.0, 12.0),
+            } })
+        }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    fn m29yg_texture_painted(shape: &Shape, id: egui::TextureId) -> bool {
+        match shape {
+            Shape::Mesh(mesh) => mesh.texture_id == id,
+            Shape::Rect(rect) => rect.brush.as_ref().is_some_and(|brush| brush.fill_texture_id == id),
+            Shape::Vec(shapes) => shapes.iter().any(|shape| m29yg_texture_painted(shape, id)),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn w53_m29yg_home_carousel_portrait_retire_and_replace_never_paints_old_custom() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 900.0));
+        let hit = Hit { focused: false, activated: false, glow: 0.0, response: None };
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let card = &mut model.carousel[0];
+        card.app_id = 983_703;
+        card.title = "Synthetic current title".into();
+        for mode in [HomeCapsuleArt::Portrait, HomeCapsuleArt::OdinPortrait] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let loader = Arc::new(M29ygPortraitLoader::new(&ctx));
+            ctx.add_texture_loader(loader.clone());
+            // Same source, same app across focus/size buckets and return;
+            // OLD is intentionally included in retired lookup receipts.
+            let source = Id::new("m29yg synthetic stock resolver");
+            for (phase, width, registered, urls, expected) in [
+                (0, 120., Some(M29YG_OLD), &[M29YG_OLD, M29YG_STOCK][..], Some(0)),
+                (1, 180., Some(M29YG_OLD), &[M29YG_OLD, M29YG_STOCK][..], Some(0)),
+                (2, 120., None, &[M29YG_OLD, M29YG_STOCK][..], None),
+                (3, 180., Some(M29YG_NEW), &[M29YG_OLD, M29YG_NEW, M29YG_STOCK][..], None),
+                (4, 180., Some(M29YG_NEW), &[M29YG_NEW, M29YG_STOCK][..], Some(1)),
+                (5, 120., None, &[M29YG_NEW, M29YG_STOCK][..], None),
+                (6, 120., None, &[M29YG_STOCK][..], Some(2)),
+            ] {
+                loader.phase.store(phase, std::sync::atomic::Ordering::Relaxed);
+                loader.calls.lock().unwrap().clear();
+                let lookup = gap15::CardArtLookup { urls: urls.iter().map(|s| (*s).to_owned()).collect(),
+                    pending: if matches!(phase, 1 | 2 | 3 | 5) { gap15::CardArtProbe::Pending(source) }
+                        else { gap15::CardArtProbe::Checked(source) } };
+                let rect = Rect::from_min_size(pos2(24.0, 64.0), vec2(width, width * 1.5));
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                    time: Some(f64::from(phase + 1)), ..Default::default() }, |ui| {
+                    paint::set_reduced_motion_ctx(ui.ctx(), true);
+                    assert_eq!(paint_carousel_game_capsule_with_base_lookup(
+                        ui, rect, rect, card, mode, &hit, SpCapsuleStyle::default(),
+                        if width > 120. { 1.5 } else { 1.0 }, 7, &lookup, |uri| registered == Some(uri)), rect);
+                });
+                textures.with_frame(&mut out, |frame, output| {
+                    for (slot, (handle, color)) in loader.textures.iter().zip([Color32::RED, Color32::GREEN, Color32::BLUE]).enumerate() {
+                        let painted = output.shapes.iter().any(|layer| m29yg_texture_painted(&layer.shape, handle.id()));
+                        assert_eq!(painted, expected == Some(slot), "phase {phase}, slot {slot}");
+                        let image = frame.image(handle.id()).expect("actual managed upload remains resident");
+                        assert_eq!(image.pixels[0], color);
+                    }
+                    if expected.is_none() {
+                        assert!(!flatten_clipped_shapes(&output.shapes).iter().any(|shape|
+                            matches!(shape, Shape::Text(t) if t.galley.text() == card.title)),
+                            "stock Pending must not flash title after custom retirement");
+                    }
+                });
+                let calls = loader.calls.lock().unwrap();
+                assert!(calls.iter().all(|url| !url.starts_with(HOME_CUSTOM_ART_PREFIX)
+                    || registered == Some(url.as_str())), "requested retired custom: {calls:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m29yg_home_friends_retired_portrait_never_requests_cached_alias() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let loader = Arc::new(M29ygPortraitLoader::new(&ctx));
+        ctx.add_texture_loader(loader.clone());
+        let rect = Rect::from_min_size(pos2(48.0, 96.0), vec2(86.0, 129.0));
+        let source = Id::new("m29yg synthetic friend stock resolver");
+        for (phase, registered, urls, expected) in [
+            (0, Some(M29YG_OLD), &[M29YG_OLD, M29YG_STOCK][..], Some(0)),
+            (2, None, &[M29YG_OLD, M29YG_STOCK][..], None),
+            (3, Some(M29YG_NEW), &[M29YG_OLD, M29YG_NEW, M29YG_STOCK][..], None),
+            (4, Some(M29YG_NEW), &[M29YG_NEW, M29YG_STOCK][..], Some(1)),
+            (5, None, &[M29YG_NEW, M29YG_STOCK][..], None),
+            (6, None, &[M29YG_STOCK][..], Some(2)),
+        ] {
+            loader.phase.store(phase, std::sync::atomic::Ordering::Relaxed);
+            loader.calls.lock().unwrap().clear();
+            let lookup = gap15::CardArtLookup { urls: urls.iter().map(|s| (*s).to_owned()).collect(),
+                pending: if matches!(phase, 2 | 3 | 5) { gap15::CardArtProbe::Pending(source) }
+                    else { gap15::CardArtProbe::Checked(source) } };
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO, vec2(1024.0, 900.0))), time: Some(f64::from(phase + 1)),
+                ..Default::default() }, |ui| {
+                let painted = paint_home_friend_portrait_with_lookup(ui, rect, &lookup, |uri| registered == Some(uri));
+                assert_eq!(painted, expected.is_some());
+
+            });
+            textures.with_frame(&mut out, |frame, output| {
+                for (slot, handle) in loader.textures.iter().enumerate() {
+                    assert!(frame.image(handle.id()).is_some());
+                    assert_eq!(output.shapes.iter().any(|layer| m29yg_texture_painted(&layer.shape, handle.id())),
+                        expected == Some(slot), "phase {phase}, slot {slot}");
+                }
+                if expected.is_none() {
+                    assert!(flatten_clipped_shapes(&output.shapes).iter().any(|s|
+                        matches!(s, Shape::Rect(r) if r.rect == rect && r.fill == SpPalette::GREYNEUTRAL_2)));
+                }
+            });
+            assert!(loader.calls.lock().unwrap().iter().all(|url| !url.starts_with(HOME_CUSTOM_ART_PREFIX)
+                || registered == Some(url.as_str())));
         }
     }
 

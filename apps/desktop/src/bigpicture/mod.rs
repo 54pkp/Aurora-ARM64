@@ -713,6 +713,30 @@ mod w27_outer_controller_return_tests {
 struct NewsEntry {
     ticket: screens::NewsVisit,
     key: String,
+    opened_visit: u64,
+}
+
+#[cfg(test)]
+#[test]
+fn w53_home_news_back_does_not_arm_for_unbound_or_abandoned_routes() {
+    let mut bp = BigPicture::default();
+    bp.tab = Tab::Home;
+    bp.open(Page::News(11, 2), 1.0);
+    let unbound = bp.page_focus_epoch;
+    bp.open(Page::Game(11), 2.0);
+    bp.back(3.0);
+    assert_eq!(bp.page(), Page::News(11, 2));
+    bp.back(4.0);
+    assert_eq!(bp.page(), Page::Tab(Tab::Home));
+    assert!(!bp.returned_from_home_news(unbound));
+
+    // The ordinary tab switch must not masquerade as Back from the same
+    // epoch even if the focus happens to return to the same tab.
+    bp.open(Page::News(11, 2), 5.0);
+    let abandoned = bp.page_focus_epoch;
+    bp.switch_tab(Tab::Library, 6.0, true);
+    bp.switch_tab(Tab::Home, 7.0, true);
+    assert!(!bp.returned_from_home_news(abandoned));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1479,6 +1503,7 @@ pub struct BigPicture {
     tab: Tab,
     stack: Vec<Page>,
     news_entries: HashMap<usize, NewsEntry>,
+    home_news_back: Option<(u64, u64)>, // (article opened visit, returned Home visit)
     controller_property_returns: HashMap<usize, ControllerPropertyReturn>,
     controller_property_pending: Option<ControllerPropertyPending>,
     controller_property_paint: Option<ControllerPropertyPaint>,
@@ -3686,6 +3711,11 @@ impl BigPicture {
         (self.stack.last()? == &entry.ticket.page()).then_some(entry)
     }
 
+    fn returned_from_home_news(&self, opened: u64) -> bool {
+        self.page() == Page::Tab(Tab::Home)
+            && self.home_news_back == Some((opened, self.page_focus_epoch))
+    }
+
     fn news_visit(&self) -> Option<&screens::NewsVisit> {
         self.news_entry().map(|entry| &entry.ticket)
     }
@@ -4340,8 +4370,9 @@ impl BigPicture {
         self.controller_property_returns.retain(|&index, origin| index < depth && origin.next_in_scope(&page));
         self.retire_news_entries_from(depth);
         if let Some(ticket) = news_ticket {
-            let key = format!("news-visit/{depth}/{}", self.page_focus_epoch.wrapping_add(1));
-            self.news_entries.insert(depth, NewsEntry { ticket, key });
+            let opened_visit = self.page_focus_epoch.wrapping_add(1);
+            let key = format!("news-visit/{depth}/{opened_visit}");
+            self.news_entries.insert(depth, NewsEntry { ticket, key, opened_visit });
         } else {
             let key = self.page_state_key_at(&page, depth);
             self.memory.remove(&key);
@@ -4554,6 +4585,10 @@ impl BigPicture {
                 return;
             }
             self.remember();
+            // The outermost witnessed News entry survives arbitrary child
+            // pushes/pops. Only its real Back to the tab can mint this receipt.
+            let home_news = (self.tab == Tab::Home && self.stack.len() == 1)
+                .then(|| self.news_entry().map(|entry| entry.opened_visit)).flatten();
             self.retire_news_entries_from(self.stack.len() - 1);
             if self.running_controller_return.as_ref().is_some_and(|origin|origin.has_odin_settings()) {
                 let (generation,wake)=reader();
@@ -4579,6 +4614,7 @@ impl BigPicture {
             self.controller_property_paint = None;
             self.controller_property_pending = None;
             self.arrive(now, -1.0);
+            self.home_news_back = home_news.map(|opened| (opened, self.page_focus_epoch));
             self.install_storage_return = install_storage_restore.filter(|origin|
                 popped==Some(Page::Settings) && origin.parent==self.stack
                     && self.page()==Page::Install(origin.app)).map(|mut origin| {

@@ -155,6 +155,105 @@ fn focus_change_after_reset(available: bool, pending: bool, custom: bool, focuse
     available && !pending && !custom && focused
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handoff_focus_after_reset(
+    bp: &mut BigPicture,
+    feedback: Option<&mut ChangeFeedback>,
+    kind: &'static str,
+    available: bool,
+    pending: bool,
+    reset_enabled: bool,
+    change_id: Id,
+    reset_id: Id,
+) -> bool {
+    if !focus_change_after_reset(
+        available,
+        pending,
+        reset_enabled,
+        bp.focus.current == Some(reset_id),
+    ) {
+        return false;
+    }
+    bp.focus.retire_drawer_pointer_for_repaint();
+    bp.focus.take_press();
+    bp.focus.current = Some(change_id);
+    bp.preferred = Some(change_id);
+    if let Some(view) = feedback {
+        view.take_applied_reset(kind);
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_art_action_row(
+    ui: &mut Ui,
+    focus: &mut Focus,
+    row_id: Id,
+    change_id: Id,
+    r: Rect,
+    clip: Rect,
+    row_scope: Option<Id>,
+    available: bool,
+    pending: bool,
+    odin_body: bool,
+    s: f32,
+    title: &str,
+    subtitle: Option<&str>,
+    button: &str,
+    classic_icon: &str,
+    classic_value: &str,
+) -> bool {
+    guarded_complete_property_row(ui, focus, row_id, r, clip, row_scope, |ui, focus| {
+        if row_scope.is_none() {
+            // Keep the already focused pending row, never add a new
+            // focus target while its operation owns input.
+            let focused = available
+                && pending
+                && focus.current == Some(row_id)
+                && focus.item(ui, row_id, r, clip, Place::Page).focused;
+            if focused {
+                focus.hide_ring();
+            }
+            record_qa_focus_label(row_id, r, clip, focused, title);
+            paint_properties_action_face(
+                ui, r, clip, title, subtitle, button, false, focused, false, odin_body, s,
+            );
+            false
+        } else if odin_body {
+            paint_properties_card_action(
+                ui,
+                focus,
+                row_id,
+                r,
+                clip,
+                title,
+                subtitle,
+                Some(button),
+                false,
+                s,
+            )
+        } else {
+            primitives::sp_row_action(
+                ui,
+                focus,
+                row_id,
+                r,
+                clip,
+                title,
+                if row_id == change_id {
+                    subtitle.or(Some(classic_icon))
+                } else {
+                    Some(classic_icon)
+                },
+                Some(classic_value),
+                false,
+                s,
+            )
+            .activated
+        }
+    })
+}
+
 fn receipt_label(
     receipt: Receipt,
     applied_to_current: bool,
@@ -446,93 +545,35 @@ pub(in crate::bigpicture) fn draw(
                 .or_else(|| (preview_ready && custom.is_none()).then(|| t!("Default")))
         };
 
-        let draw_row = |ui: &mut Ui,
-                        focus: &mut Focus,
-                        row_id: Id,
-                        r: Rect,
-                        row_scope: Option<Id>,
-                        title: &str,
-                        subtitle: Option<&str>,
-                        button: &str,
-                        classic_icon: &str,
-                        classic_value: &str| {
-            guarded_complete_property_row(ui, focus, row_id, r, clip, row_scope, |ui, focus| {
-                if row_scope.is_none() {
-                    // Keep the already focused pending row, never add a new
-                    // focus target while its operation owns input.
-                    let focused = available
-                        && pending
-                        && focus.current == Some(row_id)
-                        && focus.item(ui, row_id, r, clip, Place::Page).focused;
-                    if focused {
-                        focus.hide_ring();
-                    }
-                    record_qa_focus_label(row_id, r, clip, focused, title);
-                    paint_properties_action_face(
-                        ui, r, clip, title, subtitle, button, false, focused, false, odin_body, s,
-                    );
-                    false
-                } else if odin_body {
-                    paint_properties_card_action(
-                        ui,
-                        focus,
-                        row_id,
-                        r,
-                        clip,
-                        title,
-                        subtitle,
-                        Some(button),
-                        false,
-                        s,
-                    )
-                } else {
-                    primitives::sp_row_action(
-                        ui,
-                        focus,
-                        row_id,
-                        r,
-                        clip,
-                        title,
-                        if row_id == change_id {
-                            subtitle.or(Some(classic_icon))
-                        } else {
-                            Some(classic_icon)
-                        },
-                        Some(classic_value),
-                        false,
-                        s,
-                    )
-                    .activated
-                }
-            })
-        };
-
         if first {
             bp.preferred = Some(change_id);
             first = false;
         }
-        if focus_change_after_reset(
+        handoff_focus_after_reset(
+            bp,
+            feedback.as_mut(),
+            kind,
             available,
             pending,
             reset_enabled,
-            bp.focus.current == Some(reset_id),
-        ) {
-            bp.focus.retire_drawer_pointer_for_repaint();
-            bp.focus.take_press();
-            bp.preferred = Some(change_id);
-            if let Some(view) = feedback.as_mut() {
-                view.take_applied_reset(kind);
-            }
-        }
+            change_id,
+            reset_id,
+        );
 
         let change = Rect::from_min_size(pos2(left, y), vec2(width, row_height));
         y += row_step;
-        if draw_row(
+        if draw_art_action_row(
             ui,
             &mut bp.focus,
             change_id,
+            change_id,
             change,
+            clip,
             scope,
+            available,
+            pending,
+            odin_body,
+            s,
             label,
             reason,
             t!("Change"),
@@ -554,12 +595,18 @@ pub(in crate::bigpicture) fn draw(
         let reset = Rect::from_min_size(pos2(left, y), vec2(width, row_height));
         y += row_step;
         let reset_scope = scope.filter(|_| reset_enabled && picker.kind().is_none());
-        if draw_row(
+        if draw_art_action_row(
             ui,
             &mut bp.focus,
             reset_id,
+            change_id,
             reset,
+            clip,
             reset_scope,
+            available,
+            pending,
+            odin_body,
+            s,
             t!("Reset to defaults"),
             Some(label),
             t!("Reset"),
@@ -941,6 +988,260 @@ mod tests {
             assert!(!active_a.same_source_slot(&inactive_a));
             assert!(!active_a.same_source_slot(&active_b));
             assert!(active_a.still_current(&active_a, "synthetic:a", |_| true));
+        }
+    }
+
+    #[test]
+    fn w53_m29yg_reset_applied_transfers_focus_to_change_same_frame_once() {
+        let app: AppId = 410;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let clip = Rect::from_min_size(pos2(300.0, 80.0), vec2(920.0, 560.0));
+
+        for odin_body in [true, false] {
+            for s in [1.0_f32, 1.5_f32] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                let mut bp = BigPicture::default();
+                bp.active = true;
+                bp.open(Page::GameManage(app), 1.0);
+                bp.manage.property_tab = GamePropertiesTab::Customization;
+
+                let change_id = Id::unique(("bp-game-change-art", app, "capsule"));
+                let reset_id = Id::unique(("bp-game-reset-art", app, "capsule"));
+                let other_id = Id::unique(("bp-game-change-art", app, "hero"));
+                let change_rect = Rect::from_min_size(pos2(320.0, 120.0), vec2(860.0, 56.0 * s));
+                let reset_rect =
+                    Rect::from_min_size(pos2(320.0, 120.0 + 64.0 * s), vec2(860.0, 56.0 * s));
+                let other_rect =
+                    Rect::from_min_size(pos2(320.0, 120.0 + 128.0 * s), vec2(860.0, 56.0 * s));
+                let active_scope =
+                    Some(Id::unique(("w53-m29yg-art-scope", app, odin_body, s.to_bits())));
+                let other_scope = Some(Id::unique((
+                    "w53-m29yg-other-scope",
+                    app,
+                    odin_body,
+                    s.to_bits(),
+                )));
+
+                // Frame 1: Reset is Pending while focus is on reset_id.
+                bp.focus.current = Some(reset_id);
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(1.0),
+                        focused: true,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        bp.focus.begin(ui, None, false);
+                        assert!(!handoff_focus_after_reset(
+                            &mut bp, None, "capsule", true, true, true, change_id, reset_id,
+                        ));
+                        assert!(!draw_art_action_row(
+                            ui,
+                            &mut bp.focus,
+                            change_id,
+                            change_id,
+                            change_rect,
+                            clip,
+                            None,
+                            true,
+                            true,
+                            odin_body,
+                            s,
+                            t!("Custom cover"),
+                            Some(t!("Saving…")),
+                            t!("Change"),
+                            icons::IMAGE,
+                            t!("Change"),
+                        ));
+                        assert!(!draw_art_action_row(
+                            ui,
+                            &mut bp.focus,
+                            reset_id,
+                            change_id,
+                            reset_rect,
+                            clip,
+                            None,
+                            true,
+                            true,
+                            odin_body,
+                            s,
+                            t!("Reset to defaults"),
+                            Some(t!("Custom cover")),
+                            t!("Reset"),
+                            icons::RESTORE,
+                            t!("Custom cover"),
+                        ));
+                        assert_eq!(bp.focus.current, Some(reset_id));
+                        assert!(bp.focus.focused().is_some());
+                        bp.focus.end(&[change_id], change_id);
+                    },
+                );
+                crate::test_textures::finish_frame(&ctx, &mut out);
+
+                // Frame 2: Reset Applied transition frame (pending=false, reset_enabled=false).
+                // Focus must transfer to change_id in the same frame without dropping focus
+                // or activating change_id from a held/concurrent confirm press.
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(1.02),
+                        focused: true,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        bp.focus.begin(ui, None, true);
+                        assert!(handoff_focus_after_reset(
+                            &mut bp, None, "capsule", true, false, false, change_id, reset_id,
+                        ));
+                        assert_eq!(bp.focus.current, Some(change_id));
+                        assert_eq!(bp.preferred, Some(change_id));
+                        assert!(!draw_art_action_row(
+                            ui,
+                            &mut bp.focus,
+                            change_id,
+                            change_id,
+                            change_rect,
+                            clip,
+                            active_scope,
+                            true,
+                            false,
+                            odin_body,
+                            s,
+                            t!("Custom cover"),
+                            Some(t!("Default artwork restored")),
+                            t!("Change"),
+                            icons::IMAGE,
+                            t!("Change"),
+                        ));
+                        assert!(!draw_art_action_row(
+                            ui,
+                            &mut bp.focus,
+                            reset_id,
+                            change_id,
+                            reset_rect,
+                            clip,
+                            None,
+                            true,
+                            false,
+                            odin_body,
+                            s,
+                            t!("Reset to defaults"),
+                            Some(t!("Custom cover")),
+                            t!("Reset"),
+                            icons::RESTORE,
+                            t!("Custom cover"),
+                        ));
+                        assert!(!draw_art_action_row(
+                            ui,
+                            &mut bp.focus,
+                            other_id,
+                            other_id,
+                            other_rect,
+                            clip,
+                            other_scope,
+                            true,
+                            false,
+                            odin_body,
+                            s,
+                            t!("Custom background"),
+                            None,
+                            t!("Change"),
+                            icons::IMAGE,
+                            t!("Change"),
+                        ));
+                        assert_eq!(bp.focus.current, Some(change_id));
+                        let (focused_rect, focused_place) = bp
+                            .focus
+                            .focused()
+                            .expect("change_id must hold focus on the Reset Applied frame");
+                        assert_eq!(focused_place, Place::Page);
+                        assert!(focused_rect.expand(0.001).contains_rect(change_rect));
+                        assert!(bp.focus.exists(change_id));
+                        assert!(!bp.focus.exists(reset_id));
+                        bp.focus.end(&[change_id], change_id);
+                        assert_eq!(bp.focus.current, Some(change_id));
+                    },
+                );
+                crate::test_textures::finish_frame(&ctx, &mut out);
+
+                // Frame 3: Navigating away must not re-trigger the one-shot reset handoff.
+                bp.focus.current = Some(other_id);
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(1.04),
+                        focused: true,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        bp.focus.begin(ui, None, false);
+                        assert!(!handoff_focus_after_reset(
+                            &mut bp, None, "capsule", true, false, false, change_id, reset_id,
+                        ));
+                        assert!(!draw_art_action_row(
+                            ui,
+                            &mut bp.focus,
+                            change_id,
+                            change_id,
+                            change_rect,
+                            clip,
+                            active_scope,
+                            true,
+                            false,
+                            odin_body,
+                            s,
+                            t!("Custom cover"),
+                            None,
+                            t!("Change"),
+                            icons::IMAGE,
+                            t!("Change"),
+                        ));
+                        assert!(!draw_art_action_row(
+                            ui,
+                            &mut bp.focus,
+                            reset_id,
+                            change_id,
+                            reset_rect,
+                            clip,
+                            None,
+                            true,
+                            false,
+                            odin_body,
+                            s,
+                            t!("Reset to defaults"),
+                            Some(t!("Custom cover")),
+                            t!("Reset"),
+                            icons::RESTORE,
+                            t!("Custom cover"),
+                        ));
+                        assert!(!draw_art_action_row(
+                            ui,
+                            &mut bp.focus,
+                            other_id,
+                            other_id,
+                            other_rect,
+                            clip,
+                            other_scope,
+                            true,
+                            false,
+                            odin_body,
+                            s,
+                            t!("Custom background"),
+                            None,
+                            t!("Change"),
+                            icons::IMAGE,
+                            t!("Change"),
+                        ));
+                        assert_eq!(bp.focus.current, Some(other_id));
+                        assert!(bp.focus.focused().is_some());
+                        bp.focus.end(&[change_id], change_id);
+                        assert_eq!(bp.focus.current, Some(other_id));
+                    },
+                );
+                crate::test_textures::finish_frame(&ctx, &mut out);
+            }
         }
     }
 }

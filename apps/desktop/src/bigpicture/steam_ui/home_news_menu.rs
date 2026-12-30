@@ -210,11 +210,12 @@ fn close_menu(bp: &mut BigPicture, menu: &Menu, current: bool) {
 }
 
 // This bookmark exists only between a witnessed What's New card activation,
-// a successful push of its exact article and the immediate Back to that Home
-// visit. It contains identities and geometry, never feed text or an action.
+// a successful push of its exact article and the Back to that Home visit,
+// possibly through the article's children. No feed text or action is retained.
 #[derive(Clone)]
 struct ArticleReturn {
     session: Id,
+    owner_launch: (SteamId, u64),
     home_visit: u64,
     frame: u64,
     key: NewsKey,
@@ -276,13 +277,17 @@ fn article_anchor_ids(live: &HomeNewsLive, model: &HomeModel) -> Vec<Option<Id>>
 fn article_return_session(live: &HomeNewsLive, launch: u64) -> Id {
     Id::unique(("article-return-scope", live.owner, launch, live.login_epoch, &live.country))
 }
-fn article_frame(ui: &Ui, live: &HomeNewsLive) -> Option<(HomeOpenScope, Id, bool, bool)> {
+fn home_article_frame(ui: &Ui) -> Option<(HomeOpenScope, bool, bool)> {
     let key = home_open_state_id(ui);
     let frame = ui.ctx().cumulative_frame_nr();
-    let (scope, active, manual) = ui.ctx().data_mut(|d| {
+    ui.ctx().data_mut(|d| {
         let h = d.get_temp_mut_or_default::<HomeOpenState>(key);
         (h.frame == Some(frame)).then_some((h.scope?, h.active, h.manual))
-    })?;
+    })
+}
+
+fn article_frame(ui: &Ui, live: &HomeNewsLive) -> Option<(HomeOpenScope, Id, bool, bool)> {
+    let (scope, active, manual) = home_article_frame(ui)?;
     let (owner, launch) = scope.account?;
     if scope.tab != HomeTab::WhatsNew || owner == 0 || owner != live.owner || launch == 0
         || live.login_epoch == 0 || !scope.scale.is_finite() || scope.scale <= 0.0
@@ -294,12 +299,13 @@ fn article_frame(ui: &Ui, live: &HomeNewsLive) -> Option<(HomeOpenScope, Id, boo
 pub(super) fn remember_article(ui: &Ui, live: &HomeNewsLive, model: &HomeModel, order: usize,
     rect: Rect, clip: Rect, left: f32, stride: f32) {
     let Some((home, session, true, false)) = article_frame(ui, live) else { return; };
+    let Some(owner_launch) = home.account else { return; };
     let Some(card) = model.news.get(order) else { return; };
     let Some(key) = card_key(live, card) else { return; };
     if !rect.is_finite() || !rect.is_positive() || !left.is_finite() || !stride.is_finite() || stride <= 0.0 { return; }
     let body = clip.intersect(home.view);
     if !body.is_finite() || !body.is_positive() || !rect.intersect(body).is_positive() { return; }
-    let origin = ArticleReturn { session, home_visit: home.visit, frame: ui.ctx().cumulative_frame_nr(),
+    let origin = ArticleReturn { session, owner_launch, home_visit: home.visit, frame: ui.ctx().cumulative_frame_nr(),
         key, post_index: card.post_index, order, old: article_anchor_ids(live, model),
         old_focus: news_card_id(Some(live), card),
         gap_columns: (rect.left() - left) / stride, gap_y: (rect.top() - body.top()) / home.scale,
@@ -327,11 +333,14 @@ pub(super) fn restore_article(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNe
     if ctx.current_pass_index() != 0 || ctx.will_discard() { return false; }
     let key = article_return_id(ctx);
     let Some(mut r) = ctx.data_mut(|d| take_home_temp::<ArticleReturn>(d, key)) else { return false; };
-    let Some(live) = live else { return false; };
-    let Some((home, session, active, manual)) = article_frame(ui, live) else { return false; };
-    if !r.sealed || home.visit != r.home_visit.wrapping_add(2) || bp.page() != Page::Tab(Tab::Home)
-        || session != r.session
-        || !model.show_whats_new || model.active_tab != HomeTab::WhatsNew { return false; }
+    let Some((home, active, manual)) = home_article_frame(ui) else { return false; };
+    if !r.sealed || !bp.returned_from_home_news(r.home_visit.wrapping_add(1))
+        || home.visit != bp.page_focus_epoch || home.account != Some(r.owner_launch)
+        || home.tab != HomeTab::WhatsNew || !model.show_whats_new || model.active_tab != HomeTab::WhatsNew
+    { return false; }
+    if live.is_some_and(|live| live.owner != r.owner_launch.0 || live.login_epoch == 0
+        || article_return_session(live, r.owner_launch.1) != r.session)
+    { return false; }
     let frame = ctx.cumulative_frame_nr();
     let delayed = r.first_back.is_some();
     let first = *r.first_back.get_or_insert(frame);
@@ -353,6 +362,12 @@ pub(super) fn restore_article(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNe
         || ui.input(|i| i.pointer.any_pressed() || i.pointer.any_down()) {
         return false;
     }
+    // An uncovered frame with input already abandoned the bookmark above.
+    // With no observation there is no authority to pick a replacement card.
+    let Some(live) = live else {
+        ctx.data_mut(|d| d.insert_temp(key, r));
+        return false;
+    };
     let ids = article_anchor_ids(live, model);
     let origin_ready = r.old.get(r.order).copied().flatten().is_some_and(|origin| {
         ids.iter().filter(|id| **id == Some(origin)).count() == 1
@@ -370,7 +385,7 @@ pub(super) fn restore_article(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNe
     if !stride.is_finite() || stride <= 0.0 { return false; }
     let Some(dx) = article_return_gap(r.gap_columns * stride, rail.card_w, rail.width) else { return false; };
     let body = clip.intersect(home.view);
-    if !body.is_finite() || !body.is_positive() {
+    if !home.scale.is_finite() || home.scale <= 0.0 || !body.is_finite() || !body.is_positive() {
         // Zoom or layout can temporarily clip the returning rail entirely.
         // Wait for real geometry without spending the same-visit receipt.
         ctx.data_mut(|d| d.insert_temp(key, r));
@@ -430,8 +445,10 @@ mod article_return_tests {
     #[test]
     fn w52_home_news_locale_return_waits_for_verified_current_card() {
         use super::*;
-        for (withdrawn, new_login, old_release) in
-            [(false, false, false), (true, false, false), (false, true, false), (false, false, true)]
+        for (withdrawn, new_login, old_release, missing_cause) in [
+            (false, false, false, 0), (true, false, false, 0), (false, true, false, 0),
+            (false, false, true, 0), (false, false, false, 1), (false, false, false, 2),
+        ]
         {
             let ctx = egui::Context::default();
             let mut textures = crate::test_textures::FrameTextures::default();
@@ -474,9 +491,29 @@ mod article_return_tests {
             });
             textures.finish(&mut out);
 
-            bp.page_focus_epoch = 22; // B visits the immediate original Home tab.
+            bp.page_focus_epoch = 22;
+            bp.home_news_back = Some((21, 22)); // navigation proof tested in w20_news_visits
             bp.focus.current = Some(HomeTab::WhatsNew.id());
             model.news = vec![card(0, "replacement"), card(3, "neighbor")];
+            let bookmark_id = article_return_id(&ctx);
+            if missing_cause != 0 {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(close_view), focused: true, ..Default::default()
+                }, |ui| {
+                    begin_home_open_frame(&bp, ui, close_view, HomeTab::WhatsNew,
+                        Some((42, 7)), 1.5, missing_cause == 2, false);
+                    let before = (bp.scroller("page").pos, bp.scroller("steam-home-news").pos);
+                    assert!(!restore_article(&mut bp, ui, None, &model, close_rail, 180.0, close_view));
+                    assert_eq!((bp.scroller("page").pos, bp.scroller("steam-home-news").pos), before);
+                    assert_eq!(bp.focus.current, Some(HomeTab::WhatsNew.id()));
+                    assert_eq!(ui.ctx().data(|d| d.get_temp::<ArticleReturn>(bookmark_id).is_some()),
+                        missing_cause == 1, "temporary observation gap waits; manual input cancels");
+                });
+                textures.finish(&mut out);
+                if missing_cause == 2 {
+                    continue;
+                }
+            }
             // A drawer can temporarily own focus and generate motion while
             // the return visit paints beneath it. Neither is Home intent.
             let covered_focus = Id::new("synthetic-drawer-focus");
@@ -523,7 +560,7 @@ mod article_return_tests {
                     assert!(!restore_article(&mut bp, ui, Some(&current), &model, close_rail, 180.0, empty_clip));
                     assert_eq!(bp.focus.current, Some(HomeTab::WhatsNew.id()));
                     assert_eq!(bp.scroller("page").pos, before);
-                    assert!(ui.ctx().data(|d| d.get_temp::<ArticleReturn>(article_return_id(ui.ctx())).is_some()));
+                    assert!(ui.ctx().data(|d| d.get_temp::<ArticleReturn>(bookmark_id).is_some()));
                 });
                 textures.finish(&mut out);
             }
@@ -624,6 +661,10 @@ pub(super) fn begin(bp: &mut BigPicture, ui: &Ui, f: &Frame, model: &HomeModel, 
     let ctx = ui.ctx();
     let id = state_id(ctx);
     let frame = ctx.cumulative_frame_nr();
+    if model.active_tab != HomeTab::WhatsNew && ctx.current_pass_index() == 0 && !ctx.will_discard() {
+        let return_id = article_return_id(ctx);
+        ctx.data_mut(|d| d.remove::<ArticleReturn>(return_id));
+    }
     let current = scope(bp, f.app).filter(|s| model.show_whats_new && model.active_tab == HomeTab::WhatsNew
         && home_art_interaction_allowed(bp, ui) && live.is_some_and(|live| live_matches(s, live)));
     let previous = ctx.data_mut(|d| take_home_temp::<State>(d, id));
