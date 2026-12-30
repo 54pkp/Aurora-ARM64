@@ -275,6 +275,99 @@ impl History {
     }
 }
 
+// One exact worker's partially consumed mix. PipeWire may request fewer
+// than FRAME samples, so the remaining suffix must have the same PCM epoch
+// as the next queue attempt. A cut never gets to consume a fresh mix into
+// a buffer that will be zeroed under the old epoch.
+struct StagedFrame {
+    samples: [f32; FRAME],
+    cursor: usize,
+    ticket: Option<WindowTicket>,
+    epoch: Option<u64>,
+}
+struct StagedChunk {
+    ticket: Option<WindowTicket>,
+    contiguous: bool,
+    media_ok: bool,
+}
+impl StagedChunk {
+    fn silent() -> Self {
+        Self { ticket: None, contiguous: false, media_ok: false }
+    }
+}
+impl StagedFrame {
+    fn new() -> Self {
+        Self { samples: [0.0; FRAME], cursor: FRAME, ticket: None, epoch: None }
+    }
+    fn reset(&mut self) {
+        self.samples.fill(0.0);
+        self.cursor = FRAME;
+        self.ticket = None;
+        self.epoch = None;
+    }
+    fn fill(
+        &mut self,
+        pull: &mut super::Pull,
+        signal: &super::Signal,
+        source: &PresentedQueue,
+        epoch: u64,
+        verified: bool,
+        pcm: &mut [i16],
+    ) -> StagedChunk {
+        pcm.fill(0);
+        if pcm.is_empty() || pcm.len() % 2 != 0 || pcm.len() > FRAME * 2
+            || !verified || !signal.playback_current(epoch)
+        {
+            self.reset();
+            return StagedChunk::silent();
+        }
+        if self.epoch != Some(epoch) {
+            self.reset();
+            self.epoch = Some(epoch);
+        }
+        let mut result = StagedChunk { ticket: None, contiguous: true, media_ok: true };
+        for i in 0..pcm.len() / 2 {
+            if self.cursor == FRAME {
+                self.samples.fill(0.0);
+                self.ticket = source.begin_window(); // before Pull, never retrospectively
+                let Some(_permit) = signal.admit_playback_callback(epoch) else {
+                    self.reset();
+                    pcm.fill(0);
+                    return StagedChunk::silent();
+                };
+                pull(&mut self.samples);
+                // No second stale callback, even if this callback itself
+                // caused the cut. The buffer has not been submitted yet.
+                if !signal.playback_current(epoch) {
+                    self.reset();
+                    pcm.fill(0);
+                    return StagedChunk::silent();
+                }
+                self.cursor = 0;
+            }
+            if i == 0 {
+                result.ticket = self.ticket;
+            } else if !result.ticket.zip(self.ticket).is_some_and(|(a, b)| a.same_scope(b)) {
+                result.contiguous = false;
+            }
+            let x = self.samples[self.cursor];
+            self.cursor += 1;
+            let x = if x.is_finite() { (x * 32768.0).round() as i16 } else { 0 };
+            pcm[i * 2] = x;
+            pcm[i * 2 + 1] = x;
+        }
+        // A cut may also race the copied suffix without another Pull.
+        // Keep checks at chunk/callback boundaries rather than per sample;
+        // the separate real queue admission checks once more before C.
+        if !signal.playback_current(epoch) {
+            self.reset();
+            pcm.fill(0);
+            return StagedChunk::silent();
+        }
+        result
+    }
+}
+
 #[cfg(all(target_os = "linux", aurora_pipewire_native))]
 mod sdk {
     use super::super::{
@@ -387,8 +480,10 @@ mod sdk {
             self.source.retire_source();
         }
         fn fail(&self, error: &str) {
-            self.source.retire_source();
+            // Close media admission before touching presentation scratch; a
+            // fault cannot start a fresh Pull while its source is retiring.
             self.signal.fail(error.to_owned());
+            self.source.retire_source();
         }
         fn proof(
             &self,
@@ -427,10 +522,7 @@ mod sdk {
         let mut accepted = 0u64;
         let mut last_ns = 0u64;
         let mut epoch = state.signal.playback_epoch.load(Ordering::Acquire);
-        let mut frame = [0f32; FRAME];
-        let mut cursor = FRAME;
-        let mut frame_ticket = None;
-        let mut frame_admitted = false;
+        let mut staged = StagedFrame::new();
         let mut stable_samples = 0usize;
         let mut pcm = [0i16; FRAME * 2];
         let mut identity = None;
@@ -459,9 +551,7 @@ mod sdk {
             let current_epoch = state.signal.playback_epoch.load(Ordering::Acquire);
             if current_epoch != epoch {
                 epoch = current_epoch;
-                cursor = FRAME;
-                frame_ticket = None;
-                frame_admitted = false;
+                staged.reset();
                 history.clear();
                 clock = Timeline::default();
                 stable_samples = 0;
@@ -499,51 +589,9 @@ mod sdk {
                 }
             };
             let verified = state.signal.live();
-            let mut ticket: Option<WindowTicket> = None;
-            let mut contiguous = true;
-            let mut media_ok = verified;
-            pcm[..n * 2].fill(0);
-            if verified {
-                for i in 0..n {
-                    if cursor == FRAME {
-                        frame.fill(0.0);
-                        frame_ticket = state.source.begin_window(); // before Pull, not after
-                        frame_admitted = false;
-                        if let Some(_permit) = state.signal.admit_callback() {
-                            pull(&mut frame);
-                            frame_admitted = true;
-                        } else {
-                            contiguous = false;
-                            frame_ticket = None;
-                            media_ok = false;
-                        }
-                        cursor = 0;
-                    }
-                    media_ok &= frame_admitted;
-                    if i == 0 {
-                        ticket = frame_ticket;
-                    } else if !ticket
-                        .zip(frame_ticket)
-                        .is_some_and(|(a, b)| a.same_scope(b))
-                    {
-                        contiguous = false;
-                    }
-                    let x = frame[cursor];
-                    cursor += 1;
-                    let x = if x.is_finite() {
-                        (x * 32768.0).round() as i16
-                    } else {
-                        0
-                    };
-                    pcm[i * 2] = x;
-                    pcm[i * 2 + 1] = x;
-                }
-            } else {
-                cursor = FRAME;
-                frame_ticket = None;
-                frame_admitted = false;
-                contiguous = false;
-            }
+            let mut chunk = staged.fill(
+                &mut pull, &state.signal, &state.source, epoch, verified, &mut pcm[..n * 2],
+            );
             // Atomic per-stream admission is held across C queue; discard the
             // pending buffer if the policy changed while filling.
             let Some(_permit) = state.signal.admit_media() else {
@@ -559,11 +607,8 @@ mod sdk {
                 // zeroes, retire its reference history; never replay the old
                 // frame suffix. The accepted position still includes silence.
                 pcm[..n * 2].fill(0);
-                cursor = FRAME;
-                frame_ticket = None;
-                frame_admitted = false;
-                media_ok = false;
-                contiguous = false;
+                staged.reset();
+                chunk = StagedChunk::silent();
                 history.clear();
             }
             match h.submit(&pcm[..n * 2]) {
@@ -576,12 +621,12 @@ mod sdk {
                         history.clear();
                         state.source.discard();
                         clock = Timeline::default();
-                    } else if media_ok
-                        && contiguous
+                    } else if chunk.media_ok
+                        && chunk.contiguous
                         && state.signal.live()
                         && state.signal.playback_epoch.load(Ordering::Acquire) == epoch
                     {
-                        history.append(accepted, ticket, &pcm[..n * 2]);
+                        history.append(accepted, chunk.ticket, &pcm[..n * 2]);
                     } else {
                         if history.ticket.is_some() {
                             state.source.discard();
@@ -591,7 +636,7 @@ mod sdk {
                     last_ns = ns;
                     accepted = end;
                     state.signal.io_pulse.fetch_add(1, Ordering::Relaxed);
-                    if media_ok
+                    if chunk.media_ok
                         && state.signal.live()
                         && state.signal.playback_epoch.load(Ordering::Acquire) == epoch
                     {
@@ -632,6 +677,10 @@ mod sdk {
             let _ = ready.send(Err("cannot start native output worker".into()));
             return;
         };
+        // Register exactly this worker before any verified callback can run;
+        // the shared drop helper then avoids a callback -> supervisor -> I/O
+        // join cycle, just as the ordinary pw-cat backend does.
+        state.signal.register_io_thread(io.thread().id());
         let mut ready = Some(ready);
         let start = Instant::now();
         let mut next_probe = start;
@@ -777,7 +826,7 @@ mod sdk {
         fn drop(&mut self) {
             self.retire_output();
             if let Some(worker) = self.worker.take() {
-                let _ = worker.join();
+                self.state.signal.join_supervisor(worker);
             }
         }
     }
@@ -894,6 +943,100 @@ mod tests {
             rate_num: 1,
             rate_denom: 24_000,
         }
+    }
+
+    #[test]
+    fn w52_native_staged_suffix_never_consumes_a_new_epoch_or_retired_callback() {
+        use super::super::{Pull, Signal};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let signal = Arc::new(Signal::default());
+        assert!(signal.verify());
+        let q = PresentedQueue::new();
+        assert!(q.attach_once());
+        assert!(q.arm_scope(scope(14)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let mut pull: Pull = Box::new(move |out| {
+            let value = [0.25, -0.25, 0.125, -0.125][count.fetch_add(1, Ordering::Relaxed)];
+            out.fill(value);
+        });
+        let mut staged = StagedFrame::new();
+        let mut pcm = [0; FRAME * 2];
+        let first = staged.fill(&mut pull, &signal, &q, 0, true, &mut pcm[..FRAME]);
+        assert!(first.media_ok);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(pcm[..FRAME].iter().all(|&v| v == 8192));
+        signal.discard_playback_pcm();
+        assert!(q.arm_scope(scope(15)));
+        let old = staged.fill(&mut pull, &signal, &q, 0, true, &mut pcm);
+        assert!(!old.media_ok && old.ticket.is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(pcm.iter().all(|&v| v == 0));
+        let next = staged.fill(&mut pull, &signal, &q, 1, true, &mut pcm);
+        assert!(next.media_ok && next.contiguous);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(pcm.iter().all(|&v| v == -8192));
+        assert!(!first.ticket.unwrap().same_scope(next.ticket.unwrap()));
+        // Direct new-epoch fill must discard a still-staged old suffix even
+        // without a prior old-epoch fill. Distinct samples detect leakage.
+        assert!(staged.fill(&mut pull, &signal, &q, 1, true, &mut pcm[..FRAME]).media_ok);
+        assert!(pcm[..FRAME].iter().all(|&v| v == 4096));
+        signal.discard_playback_pcm();
+        assert!(q.arm_scope(scope(16)));
+        let direct = staged.fill(&mut pull, &signal, &q, 2, true, &mut pcm);
+        assert!(direct.media_ok);
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+        assert!(pcm.iter().all(|&v| v == -4096));
+        signal.retire();
+        let retired = staged.fill(&mut pull, &signal, &q, 2, true, &mut pcm);
+        assert!(!retired.media_ok);
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+        assert!(pcm.iter().all(|&v| v == 0));
+
+        let replacement = Signal::default();
+        assert!(replacement.verify());
+        let fresh_source = PresentedQueue::new();
+        assert!(fresh_source.attach_once());
+        assert!(fresh_source.arm_scope(scope(17)));
+        let mut fresh = StagedFrame::new();
+        let mut fresh_pull: Pull = Box::new(|out| out.fill(0.75));
+        let accepted = fresh.fill(&mut fresh_pull, &replacement, &fresh_source, 0, true, &mut pcm);
+        assert!(accepted.media_ok && accepted.contiguous);
+        assert!(pcm.iter().all(|&v| v == 24576));
+        assert!(signal.admit_playback_callback(2).is_none());
+        assert!(replacement.playback_current(0));
+    }
+
+    #[test]
+    fn w52_native_cut_inside_second_pull_zeros_entire_unsubmitted_chunk() {
+        use super::super::{Pull, Signal};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let signal = Arc::new(Signal::default());
+        assert!(signal.verify());
+        let q = PresentedQueue::new();
+        assert!(q.attach_once());
+        assert!(q.arm_scope(scope(14)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let cut = signal.clone();
+        let mut pull: Pull = Box::new(move |out| {
+            out.fill(0.5);
+            if count.fetch_add(1, Ordering::Relaxed) == 1 {
+                cut.discard_playback_pcm();
+            }
+        });
+        let mut staged = StagedFrame::new();
+        let mut pcm = [0; FRAME * 2];
+        assert!(staged.fill(&mut pull, &signal, &q, 0, true, &mut pcm[..FRAME]).media_ok);
+        // Includes the remaining half of old frame and the next Pull. The
+        // latter retires its epoch before queue; neither half may escape.
+        let invalid = staged.fill(&mut pull, &signal, &q, 0, true, &mut pcm);
+        assert!(!invalid.media_ok && invalid.ticket.is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(pcm.iter().all(|&v| v == 0));
+        assert!(staged.fill(&mut pull, &signal, &q, 1, true, &mut pcm).media_ok);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert!(pcm.iter().all(|&v| v == 16384));
     }
 
     #[test]
