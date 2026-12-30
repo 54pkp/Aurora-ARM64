@@ -12046,8 +12046,13 @@ impl BigPicture {
                             break;
                         }
                         let leaving_search = self.is_steam_skin() && self.page() == Page::Search;
-                        let search_owns_back = native_chat_back && page.chat_target()
-                            .is_some_and(|target| self.consume_chat_search_back(&ctx, app, target, chat_ime_edge));
+                        let search_owns_back = (leaving_search && !from_keys && !app.exiting
+                            && !reader_cover_at_start && !private_beta_owned && !private_beta_fenced
+                            && !settings_dropdown_frame.blocks_background && !view_layout_frame
+                            && self.page_focus_frame_current(&page, input_page_epoch)
+                            && self.take_native_search_candidate_back(&ctx, app))
+                            || (native_chat_back && page.chat_target()
+                                .is_some_and(|target| self.consume_chat_search_back(&ctx, app, target, chat_ime_edge)));
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         {
                             let frame = ctx.cumulative_frame_nr();
