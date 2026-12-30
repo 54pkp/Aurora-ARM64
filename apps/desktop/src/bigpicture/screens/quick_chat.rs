@@ -530,7 +530,7 @@ mod tests {
 
     #[test]
     fn w52_compact_chat_picker_respects_preedit_then_back_owns_only_the_picker() {
-        use crate::bigpicture::{Page, osk_prefs::quick_chat::synthetic_snapshot};
+        use crate::bigpicture::{Page, osk::ActivityCursor, osk_prefs::quick_chat::synthetic_snapshot};
         let target = ChatTarget::Friend(2);
         let set = synthetic_snapshot(1, 1, "synthetic phrase");
         let mut state = client::State::default();
@@ -556,13 +556,14 @@ mod tests {
                 bp.drafts.observe_reader(ui.ctx(), &state, 1, bp.page_focus_epoch, target, state.online());
                 if frame == 0 { return; }
                 assert!(bp.drafts.accepts_picker_edge(target, ui.ctx().cumulative_frame_nr()));
+                let cursor = ActivityCursor::capture(draft, bp.osk.caret, None, bp.osk.selected_all);
                 bp.drafts.system_preedit(true);
                 assert!(!bp.drafts.can_open_emoticons());
                 assert!(!bp.drafts.begin_quick_chat(ui.ctx(), &state, target, set.clone(),
-                    bp.osk.caret, bp.osk.selected_all));
+                    cursor, bp.osk.composing()));
                 bp.drafts.system_preedit(false);
                 assert!(bp.drafts.begin_quick_chat(ui.ctx(), &state, target, set.clone(),
-                    bp.osk.caret, bp.osk.selected_all));
+                    cursor, bp.osk.composing()));
                 let ((_, slots, _), _) = fit_slot_layout(compact, 1.5).unwrap();
                 for rect in slots {
                     ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, egui::Color32::WHITE);

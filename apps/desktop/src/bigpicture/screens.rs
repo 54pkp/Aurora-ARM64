@@ -2529,7 +2529,7 @@ fn soundtrack_rect_bits(r:Rect)->[u32;4]{
     [r.left().to_bits(),r.top().to_bits(),r.right().to_bits(),r.bottom().to_bits()]
 }
 fn soundtrack_input_projection(
-    key: SoundtrackDetailKey, source: Id, playback: Option<(u64, bool)>, clip: Rect, row: Rect, row_height: f32,
+    key: SoundtrackDetailKey, source: (u64, Id), playback: Option<(u64, bool)>, clip: Rect, row: Rect, row_height: f32,
 ) -> Id {
     Id::new((key, source, playback, soundtrack_rect_bits(clip), soundtrack_rect_bits(row), row_height.to_bits()))
 }
@@ -2860,7 +2860,7 @@ fn m24l_soundtrack_progress_uses_exact_confirmed_bounds() {
 #[test]
 fn m24l_soundtrack_focus_stays_logical_but_old_contacts_cannot_retarget() {
     let key = SoundtrackDetailKey { owner: 3, login: 5, app: 8, visit: 13, sources: Id::new("fixture") };
-    let source = Id::new("same ordered album");
+    let source = (4, Id::new("same ordered album"));
     let row = Rect::from_min_size(pos2(20.0, 40.0), vec2(300.0, 56.0));
     let at = row.center();
     let focus_id = Id::new(("bp-soundtrack-toggle", key));
@@ -2869,6 +2869,10 @@ fn m24l_soundtrack_focus_stays_logical_but_old_contacts_cannot_retarget() {
     let next = soundtrack_input_projection(key, source, Some((7, false)), row, row, row.height());
     assert_ne!(playing, paused);
     assert_ne!(playing, next);
+    let renewed_license = soundtrack_input_projection(key, (5, source.1), Some((6, false)), row, row, row.height());
+    assert_ne!(playing, renewed_license);
+    let other_app = SoundtrackDetailKey { app: 9, ..key };
+    assert_ne!(playing, soundtrack_input_projection(other_app, source, Some((6, false)), row, row, row.height()));
     let returned = SoundtrackDetailKey { visit: 14, ..key };
     assert_ne!(focus_id, Id::new(("bp-soundtrack-toggle", returned)));
     assert_ne!(next, soundtrack_input_projection(returned, source, Some((7, false)), row, row, row.height()));
@@ -2876,7 +2880,7 @@ fn m24l_soundtrack_focus_stays_logical_but_old_contacts_cannot_retarget() {
     let neutral = SoundtrackContact::default();
     let down = SoundtrackContact { press: Some(at), contact: true, ..neutral };
     let up = SoundtrackContact { release: Some(at), contact: true, ..neutral };
-    for replacement in [paused, next] {
+    for replacement in [paused, next, renewed_license] {
         let mut gate = SoundtrackLease::observe(None, playing, 1, neutral);
         gate = SoundtrackLease::observe(Some(gate), playing, 2, down);
         assert!(!gate.accept(down, focus_id, row, true, true, false, false, false, false));
