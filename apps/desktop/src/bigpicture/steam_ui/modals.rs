@@ -333,6 +333,11 @@ fn paint_power_row(
     flat_labels: bool,
     require_full_hit: bool,
 ) -> bool {
+    let text_s = primitives::sanitize_scale(
+        s * super::settings_paint::text_scale_factor(
+            super::settings_paint::native_text_scale_pct(ui.ctx()),
+        ),
+    );
     // A covered/translucent parent may retain its visual selection, but it owns no input row.
     // Keep logical D-pad geometry, but a clipped system row must not handle
     // pointer activation or turn a stale controller press into an intent.
@@ -396,7 +401,7 @@ fn paint_power_row(
         26.0 * s
     };
     let trailing_w = if let Some(value) = row.trailing_value {
-        let font = w::font(SpTypography::ACTIVITY_META * s);
+        let font = w::font(SpTypography::ACTIVITY_META * text_s);
         let width = p.layout_no_wrap(value.to_owned(), font.clone(), ink).size().x
             .min(((rect.width() - 2.0 * pad_x - icon_w) * 0.42).max(1.0));
         super::super::paint::line(&p, pos2(rect.right() - pad_x, cy), Align2::RIGHT_CENTER,
@@ -410,7 +415,7 @@ fn paint_power_row(
         rect.left() + pad_x + icon_w,
         cy,
         &row.label,
-        w::font(SpTypography::FIELD_LABEL * s),
+        w::font(SpTypography::FIELD_LABEL * text_s),
         ink,
         (rect.width() - pad_x * 2.0 - icon_w - trailing_w).max(1.0),
     );
@@ -486,12 +491,27 @@ fn draw_context_menu_modal(
     } else {
         page_scale
     };
+    let text_pct = super::settings_paint::native_text_scale_pct(ui.ctx());
+    let text_factor = super::settings_paint::text_scale_factor(text_pct);
+    let text_s = primitives::sanitize_scale(s * text_factor);
     // QA44 D01 uses the shared 280px launcher list, not the review card width.
-    let flat = external_title.then(|| FlatContextList::new(flat_bounds, s));
-    let row_h = flat.map_or_else(|| modal_button_height(s), |list| list.row_h);
-    let header_h = if external_title { 0.0 } else { 52.0 * s };
+    let mut flat = external_title.then(|| FlatContextList::new(flat_bounds, s));
+    let mut row_h = flat.map_or_else(|| modal_button_height(s), |list| list.row_h);
+    if text_factor > 1.0 {
+        row_h = row_h.max((SpTypography::FIELD_LABEL * text_s + 16.0 * s).ceil());
+        if let Some(list) = flat.as_mut() {
+            list.row_h = row_h;
+        }
+    }
+    let header_h = if external_title {
+        0.0
+    } else if text_factor > 1.0 {
+        (52.0 * s).max((18.0 * text_s + 24.0 * s).ceil())
+    } else {
+        52.0 * s
+    };
     let pad_y = if external_title { 0.0 } else { 8.0 * s };
-    let note_font = w::font(SpTypography::ACTIVITY_META * s);
+    let note_font = w::font(SpTypography::ACTIVITY_META * text_s);
     let card_w = flat.map_or_else(|| confirm_card_width(layout_bounds, s), |list| list.width);
     let note_w = (card_w - 32.0 * s).max(1.0);
     let note_color = SpPalette::GREYNEUTRAL_12;
@@ -513,10 +533,10 @@ fn draw_context_menu_modal(
     let header_h = if pin_back {
         // When feasible, reserve a whole action row or a complete line of
         // copy, rather than allowing the title to make every body row inert.
-        let body_min = row_h.max((SpTypography::ACTIVITY_META + 4.0) * s + pad_y * 2.0);
+        let body_min = row_h.max((SpTypography::ACTIVITY_META + 4.0) * text_s + pad_y * 2.0);
         let available = (card.height() - row_h - body_min).max(0.0);
         let fitting = header_h.min(available);
-        if fitting >= 18.0 * s { fitting } else { 0.0 }
+        if fitting >= 18.0 * text_s { fitting } else { 0.0 }
     } else { header_h };
     let content_h = if pin_back { total_content_h - row_h } else { total_content_h };
 
@@ -541,7 +561,7 @@ fn draw_context_menu_modal(
     } else if header_h > 0.0 {
         paint_line(
             &p, card.left() + 16.0 * s, card.top() + header_h * 0.5, title,
-            w::font_medium(18.0 * s), SpPalette::HIGH_EMPHASIS, (card.width() - 32.0 * s).max(1.0),
+            w::font_medium(18.0 * text_s), SpPalette::HIGH_EMPHASIS, (card.width() - 32.0 * s).max(1.0),
         );
         p.line_segment(
             [pos2(card.left(), card.top() + header_h), pos2(card.right(), card.top() + header_h)],
@@ -928,14 +948,19 @@ fn confirm_heading_job(title: &str, scale: f32) -> LayoutJob {
 // abbreviate which operation the native consent owner is about to perform.
 // Preserve the zoo button font, padding and centered ink, measuring the
 // full text once for both the row height and its eventual paint.
-fn handoff_action_galley(p: &Painter, width: f32, label: &str) -> std::sync::Arc<egui::Galley> {
+fn handoff_action_galley(
+    p: &Painter,
+    width: f32,
+    label: &str,
+    text_scale: f32,
+) -> std::sync::Arc<egui::Galley> {
     let pad_x = zoo::BUTTON_PAD_X_CSS.min(width * 0.25);
     let mut job = LayoutJob::default();
     job.halign = egui::Align::Center;
     job.append(label, 0.0, egui::text::TextFormat {
-        font_id: w::font(16.0),
+        font_id: w::font(16.0 * text_scale),
         color: Color32::PLACEHOLDER,
-        line_height: Some(20.0),
+        line_height: Some(20.0 * text_scale),
         ..Default::default()
     });
     review_galley(p, (width - 2.0 * pad_x).max(1.0), job)
@@ -981,6 +1006,8 @@ pub(crate) fn draw_handoff_modal(
     input: &mut crate::bigpicture::handoff::Input,
 ) -> egui::ModalResponse<(egui::Response, egui::Response)> {
     let viewport = ctx.content_rect();
+    let text_pct = super::settings_paint::native_text_scale_pct(ctx);
+    let text_s = super::settings_paint::text_scale_factor(text_pct);
     let card_w = confirm_card_width(viewport, 1.0);
     let pad = confirm_card_padding(viewport.size(), card_w, 1.0);
     // egui::Frame stores integer margins. Subtract the *applied* margin
@@ -1000,20 +1027,20 @@ pub(crate) fn draw_handoff_modal(
             ui.set_width(width);
             let gap = zoo::MODAL_BUTTON_ROW_GAP_CSS.min(width * 0.25);
             let button_w = ((width - gap) * 0.5).max(1.0);
-            let cancel_text = handoff_action_galley(ui.painter(), button_w, cancel);
-            let confirm_text = handoff_action_galley(ui.painter(), button_w, confirm);
+            let cancel_text = handoff_action_galley(ui.painter(), button_w, cancel, text_s);
+            let confirm_text = handoff_action_galley(ui.painter(), button_w, confirm, text_s);
             let text_h = cancel_text.size().y.max(confirm_text.size().y);
             let desired_row_h = (text_h + 2.0 * zoo::BUTTON_PAD_Y_CSS).max(48.0);
             let review_row_h = ui.fonts_mut(|fonts| {
-                let heading = fonts.row_height(&w::font_bold(SpTypography::PAGE_TITLE));
-                let body = fonts.row_height(&w::font(SpTypography::FIELD_LABEL));
+                let heading = fonts.row_height(&w::font_bold(SpTypography::PAGE_TITLE * text_s));
+                let body = fonts.row_height(&w::font(SpTypography::FIELD_LABEL * text_s));
                 let detail = if detail.is_some() {
-                    fonts.row_height(&w::font(SpTypography::ACTIVITY_META))
+                    fonts.row_height(&w::font(SpTypography::ACTIVITY_META * text_s))
                 } else {
                     0.0
                 };
                 heading.max(body).max(detail).ceil()
-            }).max(SpTypography::FIELD_LABEL);
+            }).max(SpTypography::FIELD_LABEL * text_s);
             let space = handoff_review_space(
                 inner_height, ui.spacing().item_spacing.y, desired_row_h, review_row_h,
             );
@@ -1027,14 +1054,14 @@ pub(crate) fn draw_handoff_modal(
                 // A long heading is part of the disclosure, not space stolen
                 // from the fixed action row on narrow/high-zoom views.
                 let width = width.min(ui.available_width()).max(1.0);
-                let heading = review_galley(ui.painter(), width, confirm_heading_job(title, 1.0));
+                let heading = review_galley(ui.painter(), width, confirm_heading_job(title, text_s));
                 ui.label(heading);
                 ui.add_space(12.0);
-                let message = review_copy(ui.painter(), width, message, w::font(SpTypography::FIELD_LABEL), SpPalette::FIELD_LABEL);
+                let message = review_copy(ui.painter(), width, message, w::font(SpTypography::FIELD_LABEL * text_s), SpPalette::FIELD_LABEL);
                 ui.label(message);
                 if let Some(detail) = detail {
                     ui.add_space(6.0);
-                    let detail = review_copy(ui.painter(), width, detail, w::font(SpTypography::ACTIVITY_META), SpPalette::GREYNEUTRAL_12);
+                    let detail = review_copy(ui.painter(), width, detail, w::font(SpTypography::ACTIVITY_META * text_s), SpPalette::GREYNEUTRAL_12);
                     ui.label(detail);
                 }
             });
@@ -1136,7 +1163,7 @@ impl SpConfirmOutcome {
 #[allow(clippy::too_many_arguments)]
 fn paint_uninstall_button(
     ui: &Ui, focus: &mut Focus, clip: Rect, rect: Rect, id: Id,
-    label: &str, destructive: bool, s: f32, pointer_blocked: bool,
+    label: &str, destructive: bool, s: f32, text_s: f32, pointer_blocked: bool,
 ) -> Hit {
     let hit_rect = confirm_touch_rect(rect);
     let interaction_clip = if pointer_blocked { Rect::NOTHING } else { clip };
@@ -1173,7 +1200,7 @@ fn paint_uninstall_button(
     let p = p.with_clip_rect(rect.intersect(clip));
     // Measure the entire action label before drawing. A narrow localized
     // confirmation must not hide the part that distinguishes it from Cancel.
-    let mut font = w::font(SpTypography::FIELD_LABEL * s);
+    let mut font = w::font(SpTypography::FIELD_LABEL * text_s);
     let measured = p.layout_no_wrap(label.to_owned(), font.clone(), ink);
     let fit = ((rect.width() - 12.0 * s).max(1.0) / measured.size().x.max(1.0))
         .min(rect.height() / measured.size().y.max(1.0)).min(1.0);
@@ -1258,15 +1285,26 @@ fn paint_cancel_confirm_pair(
         super::super::paint::qa_record_menu_control(painter, cancel_id, cancel_rect.intersect(live_clip), cancel_label);
         super::super::paint::qa_record_menu_control(painter, confirm_id, confirm_rect.intersect(live_clip), confirm_label);
     }
+    let text_s = primitives::sanitize_scale(
+        s * super::settings_paint::text_scale_factor(
+            super::settings_paint::native_text_scale_pct(ui.ctx()),
+        ),
+    );
     let mut labels_fit = true;
     let (cancel_hit, confirm_hit) = if presentation == ConfirmPresentation::Uninstall {
         (
-            paint_uninstall_button(ui, focus, clip, cancel_rect, cancel_id, cancel_label, false, s, pointer_blocked),
-            paint_uninstall_button(ui, focus, clip, confirm_rect, confirm_id, confirm_label, destructive, s, pointer_blocked),
+            paint_uninstall_button(
+                ui, focus, live_clip, cancel_rect, cancel_id, cancel_label, false, s, text_s,
+                pointer_blocked || !fully_visible(cancel_rect),
+            ),
+            paint_uninstall_button(
+                ui, focus, live_clip, confirm_rect, confirm_id, confirm_label, destructive, s, text_s,
+                pointer_blocked || !fully_visible(confirm_rect),
+            ),
         )
     } else {
-        let cancel_scale = standard_action_scale(ui.painter(), cancel_rect, cancel_label, None, s);
-        let confirm_scale = standard_action_scale(ui.painter(), confirm_rect, confirm_label, confirm_icon, s);
+        let cancel_scale = standard_action_scale(ui.painter(), cancel_rect, cancel_label, None, text_s);
+        let confirm_scale = standard_action_scale(ui.painter(), confirm_rect, confirm_label, confirm_icon, text_s);
         labels_fit = cancel_scale.is_some() && confirm_scale.is_some();
         let cancel_hit = primitives::sp_button(
             ui,
@@ -1768,6 +1806,8 @@ fn draw_confirm_modal_frame(
         focus.pause_frame();
         return (SpConfirmOutcome::dismissed(false), false);
     }
+    let text_pct = super::settings_paint::native_text_scale_pct(ui.ctx());
+    let text_s = primitives::sanitize_scale(s * super::settings_paint::text_scale_factor(text_pct));
     let card_w = confirm_card_width(aperture, s);
     // The owner's screen can exclude the footer. CSS vw/vh use the whole viewport.
     let css_pad = confirm_card_padding(ui.ctx().content_rect().size(), card_w, s);
@@ -1775,12 +1815,12 @@ fn draw_confirm_modal_frame(
     let pad_y = css_pad.y + CONFIRM_CARD_BORDER * s;
     let inner_w = (card_w - pad_x * 2.0).max(1.0);
     let p = ui.painter();
-    let title = review_galley(p, inner_w, confirm_heading_job(&spec.title, s));
-    let title_h = (30.0 * s).max(title.size().y);
+    let title = review_galley(p, inner_w, confirm_heading_job(&spec.title, text_s));
+    let title_h = (30.0 * text_s).max(title.size().y);
     let body_ink = SpPalette::FIELD_LABEL;
     let body_gap = if uninstall { 4.0 } else { 6.0 } * s;
     let mut body: Vec<_> = spec.body_lines.iter().map(|line| {
-        let galley = (!line.is_empty()).then(|| review_copy(p, inner_w, line, w::font(SpTypography::FIELD_LABEL * s), body_ink));
+        let galley = (!line.is_empty()).then(|| review_copy(p, inner_w, line, w::font(SpTypography::FIELD_LABEL * text_s), body_ink));
         (galley, 0.0)
     }).collect();
     // Each line keeps its distance to the trailing edge, including blank
@@ -1803,7 +1843,7 @@ fn draw_confirm_modal_frame(
         } else {
             ((inner_w - warning_left - 12.0 * s).max(1.0), SpTypography::ACTIVITY_META)
         };
-        review_copy(p, width, text, w::font(font * s), warning_ink)
+        review_copy(p, width, text, w::font(font * text_s), warning_ink)
     });
     let warning_h = warning.as_ref().map_or(0.0, |g| {
         if uninstall { 5.0 * s + g.size().y }
@@ -1821,8 +1861,8 @@ fn draw_confirm_modal_frame(
     // this aperture. For an arbitrarily long title, reserve one complete
     // measured row and leave the remainder in the existing scrollable body.
     let font_row_height = ui.fonts_mut(|fonts| {
-        fonts.row_height(&w::font_bold(SpTypography::PAGE_TITLE * s))
-    }).max(30.0 * s);
+        fonts.row_height(&w::font_bold(SpTypography::PAGE_TITLE * text_s))
+    }).max(30.0 * text_s);
     let first_row_height = title.rows.first().map_or(font_row_height, |row| {
         let ink = row.visuals.mesh_bounds.translate(row.pos.to_vec2());
         row.rect().bottom().max(if ink.is_positive() { ink.bottom() } else { 0.0 })
@@ -1867,7 +1907,8 @@ fn draw_confirm_modal_frame(
     // display text. A newly reviewed target can have identical visible copy.
     let review_id = Id::new((spec.cancel_id, spec.confirm_id, spec.title.as_str(),
         spec.body_lines.as_slice(), spec.warning_callout.as_deref(), spec.destructive, uninstall,
-        review_scope, spec.cancel_label.as_str(), spec.confirm_label.as_str(), spec.confirm_icon));
+        review_scope, spec.cancel_label.as_str(), spec.confirm_label.as_str(), spec.confirm_icon,
+        text_pct));
     let review_id = if stop_information.is_some() { review_id.with("stop-information") }
         else { review_id };
     let (card, chrome, entrance) = zoo::paint_d01_entrance_in(
@@ -2001,7 +2042,7 @@ fn draw_confirm_modal_frame(
         // The footer stays reachable while reading long copy. Presentation
         // proves only the one fixed Back row, never authority to stop a game.
         let hit_rect = confirm_touch_rect(buttons);
-        let scale = standard_action_scale(ui.painter(), buttons, &spec.cancel_label, None, s);
+        let scale = standard_action_scale(ui.painter(), buttons, &spec.cancel_label, None, text_s);
         let back_visible = active && entrance.confirmation_allowed() && !input_blocked
             && !reading && !ui.ctx().will_discard() && ui.ctx().current_pass_index() == 0
             && buttons.is_positive() && clip.contains_rect(hit_rect) && scale.is_some();
@@ -9544,6 +9585,257 @@ mod tests {
                 cancel_rect.right(),
                 confirm_rect.right()
             );
+        }
+    }
+
+    #[test]
+    fn w52_m28j_confirm_modal_scale_and_large_text_keeps_scroll_cancel_and_touch_clip() {
+        for presentation in [ConfirmPresentation::Standard, ConfirmPresentation::Uninstall] {
+            for scale in [1.0_f32, 1.25, 1.5] {
+                let mut prev_heading_h = 0.0_f32;
+                for text_pct in [100_u8, 125, 150] {
+                    let ctx = egui::Context::default();
+                    ui::install_fonts(&ctx);
+                    crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(680.0, 360.0));
+                    let mut spec = restart_confirm_spec();
+                    spec.title = "Confirm dangerous action".to_owned();
+                    let heading = spec.title.to_uppercase();
+                    let tail = "Synthetic tail marker M28J-END".to_owned();
+                    spec.body_lines = vec![
+                        format!("{} {}", "Long synthetic risk review copy ".repeat(40), tail),
+                    ];
+                    spec.warning_callout = Some(
+                        "Synthetic warning: unsaved progress and active downloads may be interrupted."
+                            .to_owned(),
+                    );
+                    let mut focus = Focus::default();
+                    let mut scroll = Scroller::default();
+                    let mut footer = None;
+                    let mut heading_h = 0.0_f32;
+                    for (frame, delta) in [0.0, 40_000.0, 0.0].into_iter().enumerate() {
+                        let mut out = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen),
+                            focused: true,
+                            ..Default::default()
+                        }, |ui| {
+                            crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(
+                                ui.ctx(),
+                                text_pct,
+                            );
+                            focus.begin(ui, None, false);
+                            let hit = draw_confirm_modal_with_style(
+                                ui,
+                                &mut focus,
+                                &mut scroll,
+                                screen,
+                                scale,
+                                1.0,
+                                delta,
+                                true,
+                                &spec,
+                                presentation,
+                                Some(Id::new(("m28j-confirm", scale.to_bits(), text_pct))),
+                            );
+                            assert!(!hit.cancel_activated && !hit.confirm_activated);
+                            assert_eq!(focus.current, Some(spec.cancel_id));
+                            let cancel = ui.ctx().read_response(spec.cancel_id).expect("live Cancel");
+                            let confirm = ui.ctx().read_response(spec.confirm_id).expect("live Confirm");
+                            assert!(screen.contains_rect(cancel.rect) && screen.contains_rect(confirm.rect));
+                            assert!(cancel.rect.right() < confirm.rect.left());
+                            assert_eq!(cancel.interact_rect, cancel.rect);
+                            assert_eq!(confirm.interact_rect, confirm.rect);
+                            let pair = (cancel.rect, confirm.rect);
+                            assert_eq!(*footer.get_or_insert(pair), pair);
+                        });
+                        if frame == 0 {
+                            let (title_text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                                egui::Shape::Text(t) if t.galley.job.text.as_str() == heading.as_str() => {
+                                    Some((t, shape.clip_rect))
+                                }
+                                _ => None,
+                            }).expect("painted confirm heading");
+                            assert!(!title_text.galley.elided);
+                            assert!(clip.bottom() <= footer.unwrap().0.top());
+                            heading_h = title_text.galley.size().y;
+                        } else if frame == 1 {
+                            assert!(scroll.pos > 0.0, "long copy must scroll at {scale} / {text_pct}%");
+                        }
+                        out.textures_delta.clear();
+                    }
+                    assert!(
+                        heading_h >= prev_heading_h,
+                        "heading must scale up with text_pct: {heading_h} vs {prev_heading_h} at {scale}/{text_pct}%"
+                    );
+                    prev_heading_h = heading_h;
+                }
+            }
+        }
+
+        // Changing text_pct mid-review (100% -> 150%) resets scroll, restores default Cancel,
+        // and blocks any stale confirm press on the replacement frame.
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 320.0));
+        let mut spec = restart_confirm_spec();
+        spec.body_lines = vec!["Long synthetic disclosure line. ".repeat(80)];
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        for (frame, text_pct, delta, arm_confirm) in [
+            (0, 100_u8, 0.0, false),
+            (1, 100, 40_000.0, false),
+            (2, 150, 0.0, true),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                ..Default::default()
+            }, |ui| {
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(
+                    ui.ctx(),
+                    text_pct,
+                );
+                if arm_confirm {
+                    focus.current = Some(spec.confirm_id);
+                }
+                focus.begin(ui, None, arm_confirm);
+                let hit = draw_confirm_modal(
+                    ui, &mut focus, &mut scroll, screen, 1.25, 1.0, delta, true, &spec,
+                );
+                assert!(!hit.confirm_activated && !hit.cancel_activated);
+                assert_eq!(focus.current, Some(spec.cancel_id));
+            });
+            out.textures_delta.clear();
+            if frame == 1 {
+                assert!(scroll.pos > 0.0);
+            } else {
+                assert_eq!(scroll.pos, 0.0);
+                assert_eq!(scroll.target, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_m28j_handoff_modal_scale_and_large_text_keeps_scroll_and_fixed_actions() {
+        use super::super::super::handoff::{Consent, Input};
+        let message = format!("{} M28J-TAIL", "Long synthetic handoff disclosure ".repeat(45));
+        for zoom in [1.0_f32, 1.25, 1.5] {
+            for text_pct in [100_u8, 125, 150] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                ctx.set_zoom_factor(zoom);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 600.0) / zoom);
+                let mut consent = Consent::default();
+                let mut footer = None;
+                let mut default_cancel_seen = false;
+                let dt = 0.033;
+                let settled = f64::from(ctx.global_style().animation_time) + 3.0 * dt;
+                for frame in 0..8 {
+                    let time = if frame < 3 {
+                        frame as f64 * dt
+                    } else {
+                        settled + (frame - 3) as f64 * dt
+                    };
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen),
+                        focused: true,
+                        time: Some(time),
+                        ..Default::default()
+                    }, |_| {
+                        crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(
+                            &ctx,
+                            text_pct,
+                        );
+                        let mut input = Input::default();
+                        let modal = draw_handoff_modal(
+                            &ctx,
+                            Id::unique(("m28j-handoff", zoom.to_bits(), text_pct)),
+                            "Open the official Steam client?",
+                            &message,
+                            Some("One launch only."),
+                            "Cancel",
+                            "Open Steam this time",
+                            &mut input,
+                        );
+                        assert!(consent.decide_for_request(
+                            99,
+                            input,
+                            &modal,
+                            SpPalette::FOCUS_BG,
+                        ).is_none());
+                        if frame >= 4 {
+                            let (cancel, open) = (&modal.inner.0, &modal.inner.1);
+                            assert!(cancel.enabled());
+                            assert!(ctx.content_rect().contains_rect(cancel.rect));
+                            assert!(ctx.content_rect().contains_rect(open.rect));
+                            assert!(cancel.rect.right() <= open.rect.left());
+                            assert!(cancel.interact_rect.contains_rect(cancel.rect));
+                            assert!(open.interact_rect.contains_rect(open.rect));
+                            default_cancel_seen |= cancel.has_focus() && !open.has_focus();
+                            let pair = (cancel.rect, open.rect);
+                            assert_eq!(*footer.get_or_insert(pair), pair);
+                        }
+                    });
+                    out.textures_delta.clear();
+                }
+                assert!(
+                    default_cancel_seen,
+                    "Cancel must remain default-focused at zoom={zoom}, text_pct={text_pct}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn w52_m28j_system_power_modal_large_text_keeps_pinned_back_and_unclipped_rows() {
+        for scale in [1.0_f32, 1.25, 1.5] {
+            for text_pct in [100_u8, 125, 150] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 320.0));
+                let model = SystemPowerModalModel {
+                    available_actions: vec![
+                        (power_row_id(PowerAction::Sleep), icons::CLOCK, "Sleep".into(), false, PowerAction::Sleep),
+                        (power_row_id(PowerAction::Restart), icons::REFRESH, "Restart".into(), true, PowerAction::Restart),
+                        (power_row_id(PowerAction::ShutDown), icons::POWER, "Shut Down".into(), true, PowerAction::ShutDown),
+                    ],
+                    pending_focus_id: None,
+                    notes: vec![
+                        "Synthetic host power disclosure note ".repeat(24),
+                    ],
+                };
+                let mut focus = Focus::default();
+                let mut scroll = Scroller::default();
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    ..Default::default()
+                }, |ui| {
+                    crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(
+                        ui.ctx(),
+                        text_pct,
+                    );
+                    focus.begin(ui, None, false);
+                    let (action, dismissed) = draw_system_power_modal(
+                        ui,
+                        &mut focus,
+                        &mut scroll,
+                        screen,
+                        scale,
+                        1.0,
+                        120.0,
+                        true,
+                        &model,
+                    );
+                    assert!(action.is_none() && !dismissed);
+                    assert_eq!(focus.current, Some(menu_id("back")));
+                    let back = ui.ctx().read_response(menu_id("back")).expect("pinned Back row");
+                    assert!(screen.contains_rect(back.rect));
+                    assert_eq!(back.interact_rect, back.rect);
+                });
+                out.textures_delta.clear();
+            }
         }
     }
 }
