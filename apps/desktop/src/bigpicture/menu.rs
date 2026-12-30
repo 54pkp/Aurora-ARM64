@@ -5531,7 +5531,17 @@ fn show_steam_modal(
             menu.prepare_steam_power_focus(&model, dir, press);
             let prior_focus = menu.focus.current;
             let client_ready = [client_row_ready(bp, f.app, false), client_row_ready(bp, f.app, true)];
-            let (item, dismissed) = steam_ui::modals::draw_power_modal_for_client(
+            // ROOT published its real interface HC-off/stock-text geometry
+            // this pass. The existing live HC hint is an additional opt-out;
+            // the committed mode (not the numeric scale) is the Auto witness.
+            let high_contrast = ui.ctx().data(|d|
+                d.get_temp::<bool>(egui::Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
+            let auto = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale)
+                .is_some_and(|mode| mode.is_auto());
+            let root = steam_ui::modals::launcher_power_root_geometry(
+                ui, screen, f.view, auto, bp.is_steam_skin() && !model.in_game && !high_contrast,
+            );
+            let (item, dismissed) = steam_ui::modals::draw_power_modal_for_client_root(
                 ui,
                 &mut menu.focus,
                 &mut menu.scroll,
@@ -5543,6 +5553,7 @@ fn show_steam_modal(
                 active,
                 &model,
                 client_ready,
+                root,
             );
             if item == Some(PowerModalItemAction::Back) {
                 let live = guide_power_scope(bp, f, true);
