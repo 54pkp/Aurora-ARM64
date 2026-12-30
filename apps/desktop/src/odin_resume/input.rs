@@ -186,14 +186,19 @@ impl WakeSampleTrack {
 }
 
 // The egui pointer reset does not clear its private touch-device state.
-// Remember actual contacts per viewport and cancel, never click, at wake.
-// A changed id or missing start is not a release for an old contact.
+// Remember actual contacts, pointer buttons, and post-boundary keys per viewport
+// and cancel, never click or repeat, at wake. A changed id or missing start is
+// not a release for an old contact, while an unblocked fresh Start/down after a
+// lost sleep-time release is admitted immediately.
 type TouchKey = (egui::TouchDeviceId, egui::TouchId);
 #[derive(Clone, Default)]
 struct WakeRawTouches {
     stamp: Option<InputStamp>,
     active: Vec<(TouchKey, egui::Pos2)>,
     fenced: Vec<TouchKey>,
+    active_keys: Vec<egui::Key>,
+    active_pointer_buttons: Vec<egui::PointerButton>,
+    fenced_pointer_buttons: Vec<egui::PointerButton>,
     retired: bool,
     was_blocked: bool,
 }
@@ -204,55 +209,173 @@ impl WakeRawTouches {
         let changed = self.stamp.map_or(stamp != InputStamp::default(), |old| old != stamp);
         self.stamp = Some(stamp);
         let mut cancel = Vec::new();
+        let mut cancelled_keys = Vec::new();
         let closed = blocked && !self.was_blocked;
         self.was_blocked = blocked;
+        let mut had_active_pointer = false;
         if changed || closed {
             self.retired = true;
+            self.active_keys.clear();
             for ((device_id, id), pos) in self.active.drain(..) {
-                if !self.fenced.contains(&(device_id,id)) { self.fenced.push((device_id,id)); }
+                let key = (device_id, id);
+                if !self.fenced.contains(&key) { self.fenced.push(key); }
+                if !cancelled_keys.contains(&key) { cancelled_keys.push(key); }
                 cancel.push(Event::Touch { device_id, id, phase: TouchPhase::Cancel, pos, force: None });
+            }
+            for button in self.active_pointer_buttons.drain(..) {
+                if !self.fenced_pointer_buttons.contains(&button) {
+                    self.fenced_pointer_buttons.push(button);
+                }
+                had_active_pointer = true;
             }
         }
-        let mut retired_batch = !cancel.is_empty();
+        let mut retired_batch = !cancel.is_empty() || had_active_pointer;
+        let mut drop_repeat_text = false;
         events.retain(|event| {
-            let Event::Touch { device_id, id, phase, pos, .. } = *event else { return true; };
-            let key = (device_id,id);
-            let ended = matches!(phase, TouchPhase::End | TouchPhase::Cancel);
-            if blocked || self.fenced.contains(&key) {
-                if ended {
-                    self.fenced.retain(|old| *old != key);
-                } else if !self.fenced.contains(&key) {
-                    self.fenced.push(key);
-                    cancel.push(Event::Touch { device_id, id, phase: TouchPhase::Cancel, pos, force: None });
+            match event {
+                Event::Touch { device_id, id, phase, pos, .. } => {
+                    let (device_id, id, phase, pos) = (*device_id, *id, *phase, *pos);
+                    drop_repeat_text = false;
+                    let key = (device_id, id);
+                    let ended = matches!(phase, TouchPhase::End | TouchPhase::Cancel);
+                    // A fresh Wayland wl_touch.down while unblocked cannot be a still-held
+                    // pre-sleep contact (which emits Move/End); it arrives when End was lost
+                    // across suspend/disconnect and the slot ID was reused.
+                    if !blocked && phase == TouchPhase::Start && !cancelled_keys.contains(&key) {
+                        self.fenced.retain(|old| *old != key);
+                        self.active.retain(|(old, _)| *old != key);
+                        self.active.push((key, pos));
+                        return true;
+                    }
+                    if blocked || self.fenced.contains(&key) {
+                        if ended {
+                            self.fenced.retain(|old| *old != key);
+                        } else if !self.fenced.contains(&key) {
+                            self.fenced.push(key);
+                            cancelled_keys.push(key);
+                            cancel.push(Event::Touch { device_id, id, phase: TouchPhase::Cancel, pos, force: None });
+                        }
+                        retired_batch = true;
+                        return false;
+                    }
+                    if let Some((_, old_pos)) = self.active.iter_mut().find(|(old, _)| *old == key) {
+                        *old_pos = pos;
+                        if ended { self.active.retain(|(old, _)| *old != key); }
+                        return true;
+                    }
+                    if self.retired {
+                        // A touch already in progress when the native surface
+                        // resumes has no admissible new Start.
+                        if !ended { self.fenced.push(key); }
+                        if !cancelled_keys.contains(&key) { cancelled_keys.push(key); }
+                        cancel.push(Event::Touch { device_id, id, phase: TouchPhase::Cancel, pos, force: None });
+                        retired_batch = true;
+                        return false;
+                    }
+                    true
                 }
-                retired_batch = true;
-                return false;
+                Event::Key { key, pressed, repeat, .. } => {
+                    let (key, pressed, repeat) = (*key, *pressed, *repeat);
+                    drop_repeat_text = false;
+                    if blocked {
+                        if !pressed {
+                            self.active_keys.retain(|k| *k != key);
+                        }
+                        return false;
+                    }
+                    if pressed {
+                        if repeat {
+                            if self.retired && !self.active_keys.contains(&key) {
+                                drop_repeat_text = true;
+                                return false;
+                            }
+                            true
+                        } else {
+                            if !self.active_keys.contains(&key) {
+                                self.active_keys.push(key);
+                            }
+                            true
+                        }
+                    } else {
+                        self.active_keys.retain(|k| *k != key);
+                        true
+                    }
+                }
+                Event::Text(_) => {
+                    if blocked {
+                        return false;
+                    }
+                    if drop_repeat_text {
+                        drop_repeat_text = false;
+                        return false;
+                    }
+                    true
+                }
+                _ => {
+                    drop_repeat_text = false;
+                    true
+                }
             }
-            if phase == TouchPhase::Start {
-                self.active.retain(|(old,_)| *old != key);
-                self.active.push((key,pos));
-                return true;
-            }
-            if let Some((_, old_pos)) = self.active.iter_mut().find(|(old,_)| *old == key) {
-                *old_pos = pos;
-                if ended { self.active.retain(|(old,_)| *old != key); }
-                return true;
-            }
-            if self.retired {
-                // A touch already in progress when the native surface
-                // resumes has no admissible new Start.
-                if !ended { self.fenced.push(key); }
-                cancel.push(Event::Touch { device_id, id, phase: TouchPhase::Cancel, pos, force: None });
-                retired_batch = true;
-                return false;
-            }
-            true
         });
-        if retired_batch {
-            // The projected primary pointer may correspond to any finger in
-            // a multi-contact raw batch. Retire that projection together.
-            events.retain(|e| !matches!(e, Event::PointerButton { .. } | Event::PointerMoved(_)));
-            events.push(Event::PointerGone);
+        if retired_batch || blocked {
+            for event in events.iter() {
+                if let Event::PointerButton { button, pressed, .. } = event {
+                    let (button, pressed) = (*button, *pressed);
+                    if pressed {
+                        self.active_pointer_buttons.retain(|b| *b != button);
+                        if !self.fenced_pointer_buttons.contains(&button) {
+                            self.fenced_pointer_buttons.push(button);
+                        }
+                    } else {
+                        self.active_pointer_buttons.retain(|b| *b != button);
+                        self.fenced_pointer_buttons.retain(|b| *b != button);
+                    }
+                }
+            }
+            if retired_batch {
+                // The projected primary pointer may correspond to any finger in
+                // a multi-contact raw batch. Retire that projection together.
+                events.retain(|e| !matches!(e, Event::PointerButton { .. } | Event::PointerMoved(_)));
+                events.push(Event::PointerGone);
+            } else {
+                let had_pointer = events
+                    .iter()
+                    .any(|e| matches!(e, Event::PointerButton { .. } | Event::PointerMoved(_)));
+                events.retain(|e| !matches!(e, Event::PointerButton { .. } | Event::PointerMoved(_)));
+                if had_pointer {
+                    events.push(Event::PointerGone);
+                }
+            }
+        } else {
+            let mut pointer_retired = false;
+            events.retain(|event| {
+                let Event::PointerButton { button, pressed, .. } = event else { return true; };
+                let (button, pressed) = (*button, *pressed);
+                if pressed {
+                    self.fenced_pointer_buttons.retain(|b| *b != button);
+                    if !self.active_pointer_buttons.contains(&button) {
+                        self.active_pointer_buttons.push(button);
+                    }
+                    true
+                } else if self.fenced_pointer_buttons.contains(&button) {
+                    self.fenced_pointer_buttons.retain(|b| *b != button);
+                    pointer_retired = true;
+                    false
+                } else if self.active_pointer_buttons.contains(&button) {
+                    self.active_pointer_buttons.retain(|b| *b != button);
+                    true
+                } else if self.retired {
+                    pointer_retired = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if pointer_retired
+                && !events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. }))
+            {
+                events.push(Event::PointerGone);
+            }
         }
         events.extend(cancel);
     }
@@ -589,6 +712,253 @@ mod tests {
         assert_eq!(reader.observe(wake2, true), Some(true));
         // Once a Wake #2 sample is observed, any even later Wake #1 sample is discarded.
         assert_eq!(reader.observe(wake1, true), None);
+    }
+
+    #[test]
+    fn w52_m28o_wayland_session_multi_cycle_touch_keyboard_pointer_source_switches() {
+        use egui::{Event, Key, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        let ctx = egui::Context::default();
+        let (tx, rx) = watch::channel(InputStamp::default());
+        let input = Input(rx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, input.clone()));
+        Input::install_output_gate(&ctx);
+        let gate = Input::output_gate(&ctx).unwrap();
+        let mut pad_track = Input::sample_track();
+        assert_eq!(pad_track.observe(gate.capture(&input), true), Some(true));
+
+        let key_ev = |key, pressed, repeat| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat,
+            modifiers: Modifiers::NONE,
+        };
+        let touch_ev = |id, phase| Event::Touch {
+            device_id: TouchDeviceId(1),
+            id: TouchId(id),
+            phase,
+            pos: egui::pos2(24.0, 48.0),
+            force: None,
+        };
+        let ptr_ev = |button, pressed| Event::PointerButton {
+            pos: egui::pos2(24.0, 48.0),
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let filter_raw = |events: Vec<Event>| -> Vec<Event> {
+            let mut raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            Input::filter_wake_touches(&ctx, &mut raw, Input::output_blocked(&ctx));
+            raw.events
+        };
+
+        for cycle in 0..5 {
+            let pre_sleep_media = Input::current_stamp(&ctx);
+            assert!(Input::queued_native_edge_current(&ctx, pre_sleep_media));
+
+            // Pre-sleep active inputs across touch, keyboard, and pointer.
+            let pre_events = filter_raw(vec![
+                touch_ev(0, TouchPhase::Start),
+                touch_ev(1, TouchPhase::Start),
+                ptr_ev(PointerButton::Primary, true),
+                key_ev(Key::ArrowDown, true, false),
+                key_ev(Key::A, true, false),
+                Event::Text("a".into()),
+            ]);
+            assert_eq!(pre_events.len(), 6);
+
+            // Exercise normal suspend, clock-settle wake, monitor gap reconnect, and reconnect-during-sleep.
+            let prev_wake = input.stamp();
+            match cycle % 4 {
+                0 => {
+                    tx.send_modify(|s| s.invalidate(Action::PrepareForSleep));
+                    let sleep_cancel = filter_raw(vec![
+                        key_ev(Key::Enter, true, false),
+                        Event::Text("x".into()),
+                    ]);
+                    assert_eq!(
+                        sleep_cancel
+                            .iter()
+                            .filter(|e| matches!(e, Event::Touch { phase: TouchPhase::Cancel, .. }))
+                            .count(),
+                        2
+                    );
+                    assert!(sleep_cancel.iter().all(|e| !matches!(e, Event::Key { .. } | Event::Text(_))));
+                    tx.send_modify(|s| s.invalidate(Action::Resume));
+                }
+                1 => {
+                    assert!(tx.send_if_modified(InputStamp::begin_clock_settle));
+                    assert!(Input::output_blocked(&ctx));
+                    let _ = filter_raw(vec![]);
+                    tx.send_modify(|s| s.invalidate(Action::Resume));
+                }
+                2 => {
+                    tx.send_modify(|s| s.invalidate(Action::MonitorLost));
+                    assert!(!Input::output_blocked(&ctx), "MonitorLost must preserve local exit");
+                    let _ = filter_raw(vec![]);
+                    tx.send_modify(|s| s.invalidate(Action::Reconnected));
+                }
+                _ => {
+                    tx.send_modify(|s| s.invalidate(Action::PrepareForSleep));
+                    let _ = filter_raw(vec![]);
+                    tx.send_modify(|s| s.invalidate(Action::MonitorLost));
+                    let _ = filter_raw(vec![]);
+                    tx.send_modify(|s| s.invalidate(Action::PrepareForSleep));
+                    let _ = filter_raw(vec![]);
+                    tx.send_modify(|s| s.invalidate(Action::Resume));
+                }
+            }
+
+            let wake = input.stamp();
+            let _ = pad_track.transition(wake);
+            let pre_ready_pad = gate.capture(&input);
+            assert!(Input::output_blocked(&ctx));
+            Input::output_cleanup(&ctx, wake);
+            // Stale witness from previous generation cannot open this wake gate.
+            Input::output_witness(&ctx, prev_wake, true, false);
+            assert!(Input::output_blocked(&ctx));
+            assert!(!Input::queued_native_edge_current(&ctx, pre_sleep_media));
+            assert!(!Input::queued_native_edge_current(&ctx, Some(pre_ready_pad)));
+
+            // Drain while output is still blocked: pre-ready events must not leak.
+            let blocked_out = filter_raw(vec![
+                key_ev(Key::Space, true, false),
+                Event::Text(" ".into()),
+                ptr_ev(PointerButton::Secondary, true),
+            ]);
+            assert!(blocked_out.iter().all(|e| matches!(e, Event::PointerGone)));
+
+            // Open output witness and verify duplicate cleanup/negative witness never re-blocks.
+            Input::output_witness(&ctx, wake, true, false);
+            Input::output_cleanup(&ctx, wake);
+            Input::output_witness(&ctx, wake, false, true);
+            assert!(!Input::output_blocked(&ctx));
+
+            // 1. Stuck keyboard repeats + paired Text from before sleep MUST be dropped (no stuck/dup input).
+            let stale_repeat = filter_raw(vec![
+                key_ev(Key::ArrowDown, true, true),
+                key_ev(Key::A, true, true),
+                Event::Text("a".into()),
+                key_ev(Key::Space, true, true),
+                Event::Text(" ".into()),
+            ]);
+            assert!(stale_repeat.is_empty(), "cycle {cycle}: pre-sleep/blocked key repeats leaked: {stale_repeat:?}");
+
+            // 2. First fresh keyboard press + Text MUST NOT be dropped, and its subsequent repeat works.
+            let first_key = filter_raw(vec![
+                key_ev(Key::Escape, true, false),
+                key_ev(Key::B, true, false),
+                Event::Text("b".into()),
+            ]);
+            assert_eq!(first_key.len(), 3, "cycle {cycle}: first fresh post-wake key dropped");
+            let fresh_repeat = filter_raw(vec![
+                key_ev(Key::B, true, true),
+                Event::Text("b".into()),
+                Event::Text("ime".into()),
+            ]);
+            assert_eq!(fresh_repeat.len(), 3, "cycle {cycle}: fresh key repeat or IME text dropped");
+            let _ = filter_raw(vec![
+                key_ev(Key::Escape, false, false),
+                key_ev(Key::B, false, false),
+            ]);
+
+            // 3. Touch id=0 lifted during sleep (no End delivered): first post-wake Start MUST NOT be dropped!
+            let first_tap = filter_raw(vec![
+                touch_ev(0, TouchPhase::Start),
+                ptr_ev(PointerButton::Primary, true),
+            ]);
+            assert_eq!(first_tap.len(), 2, "cycle {cycle}: first post-wake tap swallowed after lost End");
+            assert!(first_tap.iter().any(|e| matches!(e, Event::Touch { id: TouchId(0), phase: TouchPhase::Start, .. })));
+            assert!(first_tap.iter().any(|e| matches!(e, Event::PointerButton { button: PointerButton::Primary, pressed: true, .. })));
+            let first_tap_up = filter_raw(vec![
+                touch_ev(0, TouchPhase::End),
+                ptr_ev(PointerButton::Primary, false),
+            ]);
+            assert_eq!(first_tap_up.len(), 2);
+
+            // 4. Touch id=1 stayed held across sleep: Move and End MUST remain fenced (no stuck/phantom click).
+            let held_touch_move = filter_raw(vec![
+                touch_ev(1, TouchPhase::Move),
+                ptr_ev(PointerButton::Primary, true),
+            ]);
+            assert!(held_touch_move.iter().all(|e| matches!(e, Event::PointerGone)));
+            let held_touch_end = filter_raw(vec![
+                touch_ev(1, TouchPhase::End),
+                ptr_ev(PointerButton::Primary, false),
+            ]);
+            assert!(held_touch_end.iter().all(|e| matches!(e, Event::PointerGone)));
+
+            // 5. Source switch to mouse/pointer: orphan pre-sleep/blocked release is dropped, fresh click admitted.
+            let orphan_release = filter_raw(vec![ptr_ev(PointerButton::Secondary, false)]);
+            assert!(orphan_release.iter().all(|e| matches!(e, Event::PointerGone)));
+            let fresh_mouse_click = filter_raw(vec![
+                ptr_ev(PointerButton::Secondary, true),
+                ptr_ev(PointerButton::Secondary, false),
+            ]);
+            assert_eq!(fresh_mouse_click.len(), 2);
+
+            // 6. Source switch to gamepad + native media key: pre-ready pad sample baselines only;
+            //    first ready pad sample and fresh media key dispatch without duplicates.
+            assert_eq!(pad_track.observe(pre_ready_pad, true), Some(false));
+            let ready_pad = gate.capture(&input);
+            assert_eq!(pad_track.observe(ready_pad, true), Some(true));
+            assert_eq!(pad_track.observe(prev_wake, true), None);
+            assert!(Input::queued_native_edge_current(&ctx, Some(ready_pad)));
+            assert!(!Input::queued_native_edge_current(&ctx, Some(pre_ready_pad)));
+        }
+    }
+
+    #[test]
+    fn w52_m28o_clock_settle_and_monitor_gap_multi_cycle_pad_sample_continuity() {
+        let at = std::time::Instant::now();
+        let mut stamp = InputStamp::default();
+        let mut output = WakeOutputState::default();
+        let mut reader = WakeSampleTrack::default();
+        assert_eq!(reader.observe(stamp, true), Some(true));
+
+        for _ in 0..4 {
+            // Clock-only wake settling blocks input immediately, keeps continuity to settled Resume.
+            let before_clock = stamp;
+            assert!(stamp.begin_clock_settle());
+            let settling = stamp;
+            assert!(reader.transition(settling));
+            assert_eq!(reader.observe(settling, true), Some(false));
+            stamp.invalidate(Action::Resume);
+            let wake = stamp;
+            assert!(reader.transition(wake));
+            output.clean(wake, at);
+            assert!(!output.permits(wake, at));
+            output.witness(wake, true, false);
+            assert!(output.permits(wake, at));
+            // Delayed settling sample baselines only; first fresh wake sample dispatches; stale pre-clock discarded.
+            assert_eq!(reader.observe(settling, true), Some(false));
+            assert_eq!(reader.observe(wake, true), Some(true));
+            assert_eq!(reader.observe(before_clock, true), None);
+
+            // Observation gap (MonitorLost -> Reconnected) retires old continuity and rejects stale frames.
+            stamp.invalidate(Action::MonitorLost);
+            let lost = stamp;
+            assert!(reader.transition(lost));
+            assert!(output.permits(lost, at));
+            assert_eq!(reader.observe(lost, true), Some(true));
+            stamp.invalidate(Action::Reconnected);
+            let reconnected = stamp;
+            assert!(!reader.transition(reconnected), "Reconnected must break continuity across observation gap");
+            output.clean(reconnected, at);
+            assert!(!output.permits(reconnected, at));
+            output.witness(reconnected, true, false);
+            assert!(output.permits(reconnected, at));
+            assert_eq!(reader.observe(wake, true), None);
+            assert_eq!(reader.observe(lost, true), None);
+            let mut pre_ready = reconnected;
+            pre_ready.sampled_before_output = true;
+            assert_eq!(reader.observe(pre_ready, true), Some(false));
+            assert_eq!(reader.observe(reconnected, true), Some(true));
+        }
     }
 
 }

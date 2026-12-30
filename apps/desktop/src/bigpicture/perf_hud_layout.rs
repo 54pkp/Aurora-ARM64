@@ -575,6 +575,7 @@ pub(crate) struct HudSegment {
     pub value: String,
     pub tone: MetricTone,
     text_value: bool,
+    gameplay_reading: bool,
     value_width_hint: Option<std::borrow::Cow<'static,str>>,
 }
 
@@ -585,12 +586,18 @@ impl HudSegment {
             value: value.into(),
             tone,
             text_value: false,
+            gameplay_reading: false,
             value_width_hint: None,
         }
     }
 
     fn stable_value_width(mut self, widest_reading: impl Into<std::borrow::Cow<'static,str>>) -> Self {
         self.value_width_hint = Some(widest_reading.into());
+        self
+    }
+
+    fn gameplay_reading(mut self) -> Self {
+        self.gameplay_reading = true;
         self
     }
 
@@ -829,7 +836,7 @@ const BATTERY_VALUE_FLOOR:&str="100% ↑↓250.0\u{00a0}W · 150.0\u{00a0}°C";
 
 fn battery_segment(snapshot:&PerfHudSnapshot,pack:PackReadout,locale:HudLocale,label:&str,full:bool)->HudSegment {
     let tone=battery_tone(snapshot.battery_percent);
-    if full{
+    let segment = if full{
         // Measurements above this ordinary ETA floor still win at actual
         // glyph width. Localized hour/minute tokens use the real format.
         let eta=format_eta(Some(snapshot.battery_eta_mins.unwrap_or(0).max(99*60+59)),locale);
@@ -838,7 +845,8 @@ fn battery_segment(snapshot:&PerfHudSnapshot,pack:PackReadout,locale:HudLocale,l
     }else{
         HudSegment::new(label,format_battery_compact(snapshot,pack),tone)
             .stable_value_width(BATTERY_VALUE_FLOOR)
-    }
+    };
+    segment.gameplay_reading()
 }
 
 fn hud_safe_viewport(viewport: Rect, margin: f32) -> Rect {
@@ -936,7 +944,7 @@ fn layout_with_pack(
     let has_frametime_history = !snapshot.frametime_history.is_empty();
 
     let native_seg = HudSegment::new(l.native_fps, format_fps(native_fps), fps_tone(native_fps))
-        .stable_value_width("<0.001");
+        .stable_value_width("<0.001").gameplay_reading();
     let framegen_seg = framegen_fps.map(|fg| {
         // Ordinary output can be counted before a producer observes any
         // generated frames. Keep the measured value but make no FG claim.
@@ -965,12 +973,12 @@ fn layout_with_pack(
             if estimated { format!("≈{display}") } else { display },
             if estimated || frametime_ms.is_some() { MetricTone::Normal } else { MetricTone::Muted },
         )
-        .stable_value_width("≈10000.0 ms")
+        .stable_value_width("≈10000.0 ms").gameplay_reading()
     };
     let processor = |label, percent, temp| {
         let temp = super::system::SystemStatus::valid_hud_host_temperature(temp);
         HudSegment::new(label, format_proc_metric(percent, temp), temp_tone(temp))
-            .stable_value_width("100% 150°C")
+            .stable_value_width("100% 150°C").gameplay_reading()
     };
     let cpu_seg = || processor(l.cpu, rates.cpu_percent, snapshot.cpu_temp_c);
     let gpu_seg = || processor(l.gpu, rates.gpu_percent, snapshot.gpu_temp_c);
@@ -1879,7 +1887,21 @@ fn fit_short_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout) -> bool {
     if room == 0 {
         return false;
     }
-    layout.rows.truncate(room);
+    if layout.rows.len() > room {
+        // The normal full layout keeps its order. Only when the real output
+        // can't contain all rows, spend the scarce slots on FPS, FT, CPU,
+        // GPU and battery before optional extension rows. Keep each retained
+        // row whole and preserve relative order (including split bar rows).
+        let gameplay = |row: &HudRow| row.segments.iter().any(|seg| seg.gameplay_reading);
+        let mut core = layout.rows.iter().filter(|row| gameplay(row)).count().min(room);
+        let mut extra = room - core;
+        layout.rows.retain(|row| {
+            let remaining = if gameplay(row) { &mut core } else { &mut extra };
+            if *remaining == 0 { return false; }
+            *remaining -= 1;
+            true
+        });
+    }
     let row_height = (22.0 * layout.scale * layout.text_factor).round();
     layout.row_height = row_height.min(layout.content_rect.height() / layout.rows.len() as f32);
     // The original plan may already have scaled the font for too many rows.
@@ -2375,6 +2397,48 @@ mod tests {
             }
             assert_eq!(painted("71"), expected == Some("71"));
             assert_eq!(painted("41"), expected == Some("41"));
+        }
+    }
+
+    #[test]
+    fn m28o_live_hud_short_output_preserves_gameplay_rows_and_recovers_full_layout() {
+        let ctx = egui::Context::default();
+        let mut snap = sample_snapshot();
+        snap.framegen_output_fps = Some(119.0);
+        snap.generated_frames = Some(96);
+        snap.upscale.active = Some(true);
+        let labels = labels_for(HudLocale::En);
+        for level in [PerfOverlayLevel::DetailVertical, PerfOverlayLevel::FullVertical] {
+            let mut original = None;
+            for height in [540.0, 79.0, 540.0] {
+                let viewport = Rect::from_min_size(pos2(3.25, 7.75), vec2(600.0, height));
+                let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.25);
+                let mut layout = None;
+                let mut output = ctx.run_ui(raw, |ui| {
+                    let ctx = ui.ctx();
+                    super::super::level_hud::publish_native_passive_text_factor(ctx, 1.25);
+                    layout = paint_perf_hud_with_observation(ctx, level, &snap, HudCorner::TopRight,
+                        HudLocale::En, None, true);
+                });
+                let layout = layout.unwrap();
+                let is_short = height < 100.0;
+                assert_eq!(layout.sparkline_rect.is_none(), is_short, "{level:?}, {height}");
+                assert!(viewport.expand(0.001).contains_rect(layout.panel_rect));
+                let some_reading = |want: &str| output.shapes.iter().any(|s|
+                    matches!(&s.shape, Shape::Text(t) if t.galley.text() == want));
+                for label in [labels.native_fps, labels.frametime, labels.cpu, labels.gpu, labels.battery] {
+                    assert!(some_reading(label), "lost {label}: {level:?}, {height}");
+                }
+                if is_short {
+                    assert!(layout.rows.len() < original.as_ref().map_or(0, |(rows, _)| *rows));
+                } else if let Some((rows, rect)) = original {
+                    assert_eq!((layout.rows.len(), layout.panel_rect), (rows, rect));
+                } else {
+                    original = Some((layout.rows.len(), layout.panel_rect));
+                }
+                output.textures_delta.clear();
+            }
         }
     }
 

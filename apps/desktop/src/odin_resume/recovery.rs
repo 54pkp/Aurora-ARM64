@@ -1004,6 +1004,14 @@ impl ControllerGuard {
         self.sources.entry(device_id.to_owned()).or_default();
     }
 
+    fn retain_connected_sources(&mut self, pads: &[PadDeviceSnapshot]) {
+        self.sources.retain(|device_id, _| {
+            pads.iter().any(|p| {
+                p.connected && !p.device_id.trim().is_empty() && p.device_id == *device_id
+            })
+        });
+    }
+
     fn retire_continuity(&mut self) {
         #[cfg(test)]
         {
@@ -2010,6 +2018,7 @@ impl Recovery {
     /// reconnection preserves slot bindings cleanly.
     pub(crate) fn observe_connected_pads(&mut self, pads: &[PadDeviceSnapshot]) {
         if self.phase != Phase::Sleeping && self.pad_rebind.is_none() {
+            self.controller.retain_connected_sources(pads);
             for pad in pads
                 .iter()
                 .filter(|p| p.connected && !p.device_id.trim().is_empty())
@@ -2059,7 +2068,9 @@ impl Recovery {
         self.pending_reconcile = None;
         self.reconnect = None;
         self.deferred_connection_error = None;
-        self.pad_rebind = None;
+        if let Some(reconciler) = self.pad_rebind.take() {
+            self.pad_bindings = reconciler.reservations;
+        }
         #[cfg(test)]
         {
             self.last_wake_at = None;
@@ -2082,11 +2093,12 @@ impl Recovery {
         {
             self.controller.register_known_source(&pad.device_id);
         }
-        self.pad_bindings = if let Some(reconciler) = &self.pad_rebind {
-            reconciler.begin_sleep_preserving_pending(pads)
+        if let Some(reconciler) = &mut self.pad_rebind {
+            self.pad_bindings = reconciler.begin_sleep_preserving_pending(pads);
+            reconciler.reservations = self.pad_bindings.clone();
         } else {
-            PadRebindReconciler::begin_sleep(&self.pad_bindings, pads)
-        };
+            self.pad_bindings = PadRebindReconciler::begin_sleep(&self.pad_bindings, pads);
+        }
     }
 
     /// Handle `logind` `PrepareForSleep(false)`.
@@ -2223,14 +2235,19 @@ impl Recovery {
             }
         };
 
-        self.pad_rebind = Some(PadRebindReconciler::new(now, self.pad_bindings.clone()));
+        let expected_pads = self
+            .pad_rebind
+            .as_ref()
+            .map_or_else(|| self.pad_bindings.clone(), |r| r.reservations.clone());
+        self.pad_rebind = Some(PadRebindReconciler::new(now, expected_pads));
 
         let want_reconnect_grace = !current.demo
             && !current.wants_offline
             && !snapshot.wants_offline
             && (snapshot.was_online
                 || current.is_reconnecting
-                || self.deferred_connection_error.is_some());
+                || self.deferred_connection_error.is_some()
+                || self.reconnect.is_some());
         if want_reconnect_grace {
             let already_disconnected = current.is_reconnecting
                 || !current.is_online
@@ -2243,9 +2260,9 @@ impl Recovery {
             self.phase = Phase::Awake;
         }
 
-        // Sync `last_awake` with the post-wake reality when no game is running so a
-        // rapid follow-up sleep-wake cycle cannot replay a stale `GameRunning` snapshot.
-        if !game_running_now {
+        // Sync `last_awake` with the post-wake reality unless we just armed a
+        // post-wake reconciliation window for the still-running pre-sleep game.
+        if self.pending_reconcile.is_none() {
             self.last_awake = Some(current.as_snapshot());
         }
 
@@ -2260,6 +2277,25 @@ impl Recovery {
         }
     }
 
+    fn retire_exited_game_last_awake(&mut self, pending: PendingReconcile) {
+        if self
+            .last_awake
+            .is_some_and(|s| s.activity == pending.snapshot.activity)
+        {
+            self.last_awake = Some(PreSleepSnapshot {
+                activity: if pending.restore_bigpicture_focus {
+                    PreSleepActivity::BigPictureUi
+                } else {
+                    PreSleepActivity::DesktopUi
+                },
+                bigpicture_active: pending.restore_bigpicture_focus,
+                launcher_hidden: false,
+                was_online: pending.snapshot.was_online,
+                wants_offline: pending.snapshot.wants_offline,
+            });
+        }
+    }
+
     /// Check whether a pre-sleep running game exited shortly after wake.
     pub(crate) fn tick_game_reconciliation(
         &mut self,
@@ -2270,10 +2306,14 @@ impl Recovery {
         let pending = self.pending_reconcile?;
         if now > pending.deadline {
             self.pending_reconcile = None;
+            if !current_game_running {
+                self.retire_exited_game_last_awake(pending);
+            }
             return None;
         }
         if !current_game_running {
             self.pending_reconcile = None;
+            self.retire_exited_game_last_awake(pending);
             return Some(DelayedGameExit {
                 app_id: pending.snapshot.activity.app_id(),
                 restore_bigpicture_focus: pending.restore_bigpicture_focus,
@@ -2301,7 +2341,20 @@ impl Recovery {
         let reconciler = self.pad_rebind.as_mut()?;
         let step = reconciler.step(now, game_running, demo, observed);
         match &step {
-            PadRebindStep::Settled { bindings } | PadRebindStep::Exhausted { bindings } => {
+            PadRebindStep::Settled { bindings } => {
+                self.pad_bindings = bindings.clone();
+                self.pad_rebind = None;
+            }
+            PadRebindStep::Exhausted { bindings } => {
+                let missing: Vec<String> = reconciler
+                    .reservations
+                    .iter()
+                    .filter(|prev| !bindings.iter().any(|cur| cur.device_id == prev.device_id))
+                    .map(|prev| prev.device_id.clone())
+                    .collect();
+                for device_id in &missing {
+                    self.controller.sources.remove(device_id);
+                }
                 self.pad_bindings = bindings.clone();
                 self.pad_rebind = None;
             }
@@ -4076,5 +4129,244 @@ mod tests {
             false,
         );
         assert!(!recovery.is_destructive_input_suppressed(wake2_t + POST_WAKE_INPUT_SETTLE + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn w52_m28o_early_game_exit_adjacent_to_duplicate_wake_disconnect_and_multi_cycle() {
+        let mut t = Instant::now();
+        let mut recovery = Recovery::default();
+        let home_online = big_picture_state(None, true);
+        let home_offline = big_picture_state(None, false);
+
+        for cycle in 0..3u32 {
+            let app = 620 + cycle;
+            let game = big_picture_state(Some(app), true);
+
+            // Cycle part A: early game exit during the thaw window followed immediately by a
+            // duplicate/overtaken wake before the next awake observation must NOT replay exit.
+            recovery.on_prepare_for_sleep(game.as_snapshot());
+            let w1 = recovery.on_wake(t, game, false);
+            assert_eq!(w1.reconciliation, GameReconciliation::GameSurvived { app_id: Some(app) });
+            assert!(!w1.restore_bigpicture_focus);
+
+            // Mirror `drive_resume_recovery` ordering: `observe_awake` runs before `tick_game_reconciliation`.
+            recovery.observe_awake(home_online.as_snapshot());
+            let delayed = recovery
+                .tick_game_reconciliation(t + Duration::from_millis(300), false, false)
+                .expect("early exit during thaw window must restore Big Picture once");
+            assert_eq!(delayed.app_id, Some(app));
+            assert!(delayed.restore_bigpicture_focus);
+            assert_eq!(delayed.pad_refresh, PadRefreshAction::FullRescan);
+
+            let dup = recovery.on_wake(t + Duration::from_millis(320), home_online, true);
+            assert_eq!(dup.reconciliation, GameReconciliation::BigPictureActive);
+            assert!(!dup.restore_bigpicture_focus);
+            assert!(recovery.next_reconcile_wait(t + Duration::from_millis(320)).is_none());
+
+            // Cycle part B: game exits AFTER the thaw window expires; an immediate overtaken wake
+            // must NOT resurrect the expired GameRunning snapshot.
+            t += Duration::from_secs(1);
+            let game2 = big_picture_state(Some(app + 100), true);
+            recovery.on_prepare_for_sleep(game2.as_snapshot());
+            let _ = recovery.on_wake(t, game2, false);
+            recovery.observe_awake(home_online.as_snapshot());
+            assert!(
+                recovery
+                    .tick_game_reconciliation(t + GAME_RECONCILE_WINDOW + Duration::from_millis(50), false, false)
+                    .is_none()
+            );
+            let after_expiry = recovery.on_wake(t + GAME_RECONCILE_WINDOW + Duration::from_millis(70), home_online, true);
+            assert_eq!(after_expiry.reconciliation, GameReconciliation::BigPictureActive);
+            assert!(!after_expiry.restore_bigpicture_focus);
+
+            // Cycle part C: disconnect while sleeping + game exited before reconnect; duplicate
+            // reconnect/wake does not replay the exit and preserves zero-DPMS invariant.
+            t += Duration::from_secs(3);
+            let game3 = big_picture_state(Some(app + 200), true);
+            recovery.on_prepare_for_sleep(game3.as_snapshot());
+            recovery.on_monitor_lost();
+            let rec = recovery.on_reconnected(t, home_offline);
+            assert_eq!(
+                rec.reconciliation,
+                GameReconciliation::GameExitedRestoreBigPicture { app_id: Some(app + 200) }
+            );
+            assert!(rec.restore_bigpicture_focus);
+            assert!(rec.reconnect_grace_started);
+            assert!(recovery.network_popups_paused());
+
+            // Duplicate wake while still offline (before Reconnecting or deferred error) keeps WakeGrace paused.
+            let dup_offline = recovery.on_wake(t + Duration::from_millis(40), home_offline, false);
+            assert_eq!(dup_offline.reconciliation, GameReconciliation::BigPictureActive);
+            assert!(dup_offline.reconnect_grace_started);
+            assert!(recovery.network_popups_paused());
+            assert!(recovery.should_suppress_network_error("Network is unreachable"));
+            assert!(recovery.on_link_online());
+            assert!(!recovery.network_popups_paused());
+
+            // Cycle part D: pre-sleep BigPictureUi where a game is already running on wake
+            // keeps LiveResyncOnly and updates last_awake to the running game.
+            t += Duration::from_secs(1);
+            recovery.on_prepare_for_sleep(home_online.as_snapshot());
+            let started = recovery.on_wake(t, game, false);
+            assert_eq!(started.reconciliation, GameReconciliation::BigPictureActive);
+            assert_eq!(started.pad_refresh, PadRefreshAction::LiveResyncOnly);
+            assert!(!started.restore_bigpicture_focus);
+            let exited_next = recovery.on_wake(t + Duration::from_millis(50), home_online, true);
+            assert_eq!(
+                exited_next.reconciliation,
+                GameReconciliation::GameExitedRestoreBigPicture { app_id: Some(app) }
+            );
+            assert_eq!(recovery.dpms_toggles(), 0);
+            t += Duration::from_secs(1);
+        }
+    }
+
+    #[test]
+    fn w52_m28o_source_switch_unplugged_held_pad_and_overtaken_rebind_multi_cycle() {
+        let mut t = Instant::now();
+        let mut recovery = Recovery::default();
+        let home = big_picture_state(None, true);
+        let builtin = PadDeviceSnapshot {
+            device_id: "odin-builtin-0".into(),
+            transport: PadTransport::BuiltIn,
+            connected: true,
+        };
+        let usb = PadDeviceSnapshot {
+            device_id: "usb-xbox-1".into(),
+            transport: PadTransport::Usb,
+            connected: true,
+        };
+        let bt = PadDeviceSnapshot {
+            device_id: "bt-dualsense-2".into(),
+            transport: PadTransport::Bluetooth,
+            connected: true,
+        };
+        let guest = PadDeviceSnapshot {
+            device_id: "usb-guest-9".into(),
+            transport: PadTransport::Usb,
+            connected: true,
+        };
+
+        for _cycle in 0..3 {
+            recovery.observe_connected_pads(&[builtin.clone(), usb.clone(), bt.clone()]);
+
+            // USB holds BTN_A before sleep; builtin and BT are neutral.
+            let pre_usb = recovery.observe_source_input(&pad_sample("usb-xbox-1", BTN_A, 0.0, 0.0), t, false);
+            assert_eq!(pre_usb.fresh_presses_mask, BTN_A);
+
+            recovery.begin_sleep_pads(&[builtin.clone(), usb.clone(), bt.clone()]);
+            recovery.on_prepare_for_sleep(home.as_snapshot());
+
+            // Wake #1: USB was unplugged during sleep; builtin, BT, and a guest pad are present.
+            t += Duration::from_secs(1);
+            let _ = recovery.on_wake(t, home, false);
+            let step1 = recovery
+                .tick_pad_rebind(t, false, false, || vec![bt.clone(), builtin.clone(), guest.clone()])
+                .expect("expected Wake #1 rebind");
+            assert!(matches!(
+                &step1,
+                PadRebindStep::Rebind { bindings, .. }
+                    if bindings.iter().map(|b| (b.slot, b.device_id.as_str())).collect::<Vec<_>>()
+                        == vec![(0, "odin-builtin-0"), (2, "bt-dualsense-2"), (3, "usb-guest-9")]
+            ));
+
+            // Source switch to neutral builtin/BT: first real button press is NOT dropped!
+            let builtin_first = recovery.observe_source_input(
+                &pad_sample("odin-builtin-0", BTN_A, 0.0, 0.0),
+                t + Duration::from_millis(20),
+                false,
+            );
+            assert_eq!(builtin_first.fresh_presses_mask, BTN_A);
+            assert_eq!(builtin_first.suppressed_mask, 0);
+            let _ = recovery.observe_source_input(
+                &pad_sample("odin-builtin-0", 0, 0.0, 0.0),
+                t + Duration::from_millis(30),
+                false,
+            );
+
+            // Unknown guest arriving with BTN_X held is baselined only (no ghost press).
+            let guest_held = recovery.observe_source_input(
+                &pad_sample("usb-guest-9", BTN_X, 0.0, 0.0),
+                t + Duration::from_millis(35),
+                false,
+            );
+            assert!(guest_held.baseline_only);
+            assert_eq!(guest_held.fresh_presses_mask, 0);
+            let _ = recovery.observe_source_input(
+                &pad_sample("usb-guest-9", 0, 0.0, 0.0),
+                t + Duration::from_millis(45),
+                false,
+            );
+
+            // Overtaken second suspend/wake BEFORE Wake #1 rebind settles:
+            // must preserve unsettled USB(1) AND guest(3) reservations.
+            t += Duration::from_millis(100);
+            let _ = recovery.on_wake(t, home, true);
+            let step2 = recovery
+                .tick_pad_rebind(t, false, false, || vec![bt.clone(), builtin.clone(), guest.clone()])
+                .expect("expected Wake #2 rebind");
+            assert!(matches!(
+                &step2,
+                PadRebindStep::Rebind { bindings, .. }
+                    if bindings.iter().map(|b| (b.slot, b.device_id.as_str())).collect::<Vec<_>>()
+                        == vec![(0, "odin-builtin-0"), (2, "bt-dualsense-2"), (3, "usb-guest-9")]
+            ));
+
+            // Rebind exhausts after PAD_REBIND_BUDGET without unplugged USB(1):
+            // dead USB fence must be retired so destructive-input suppression does NOT stay stuck forever.
+            let exhaust_t = t + PAD_REBIND_BUDGET;
+            let exhausted = recovery
+                .tick_pad_rebind(exhaust_t, false, false, || vec![bt.clone(), builtin.clone(), guest.clone()])
+                .expect("expected Exhausted step");
+            assert!(matches!(exhausted, PadRebindStep::Exhausted { .. }));
+            assert!(!recovery.is_destructive_input_suppressed(exhaust_t));
+
+            // If USB is replugged later while still holding BTN_A, it must baseline first (no ghost press),
+            // then admit its first real press after release.
+            let usb_replugged = recovery.observe_source_input(
+                &pad_sample("usb-xbox-1", BTN_A, 0.0, 0.0),
+                exhaust_t + Duration::from_millis(50),
+                false,
+            );
+            assert!(usb_replugged.baseline_only);
+            assert_eq!(usb_replugged.fresh_presses_mask, 0);
+            let _ = recovery.observe_source_input(
+                &pad_sample("usb-xbox-1", 0, 0.0, 0.0),
+                exhaust_t + Duration::from_millis(70),
+                false,
+            );
+            let usb_fresh = recovery.observe_source_input(
+                &pad_sample("usb-xbox-1", BTN_A, 0.0, 0.0),
+                exhaust_t + Duration::from_millis(90),
+                false,
+            );
+            assert_eq!(usb_fresh.fresh_presses_mask, BTN_A);
+            let _ = recovery.observe_source_input(
+                &pad_sample("usb-xbox-1", 0, 0.0, 0.0),
+                exhaust_t + Duration::from_millis(110),
+                false,
+            );
+
+            // Explicit disconnect (`connected: false`) while a pad holds a post-boundary Guide fence
+            // retires that dead fence immediately so destructive-input suppression does not stay stuck.
+            let _ = recovery.observe_source_input(
+                &pad_sample("bt-dualsense-2", BTN_GUIDE, 0.0, 0.0),
+                exhaust_t + Duration::from_millis(120),
+                false,
+            );
+            recovery.on_monitor_lost();
+            assert!(recovery.is_destructive_input_suppressed(exhaust_t + Duration::from_millis(125)));
+            let bt_off = PadDeviceSnapshot { connected: false, ..bt.clone() };
+            recovery.observe_connected_pads(&[builtin.clone(), bt_off]);
+            assert!(!recovery.is_destructive_input_suppressed(exhaust_t + Duration::from_millis(130)));
+            // Re-establish neutral baseline on builtin after the MonitorLost gap before next cycle.
+            let _ = recovery.observe_source_input(
+                &pad_sample("odin-builtin-0", 0, 0.0, 0.0),
+                exhaust_t + Duration::from_millis(140),
+                false,
+            );
+            assert_eq!(recovery.dpms_toggles(), 0);
+            t = exhaust_t + Duration::from_secs(1);
+        }
     }
 }

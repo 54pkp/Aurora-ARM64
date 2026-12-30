@@ -1874,6 +1874,12 @@ impl ManagedShortcutHud {
             self.presented = Some((key, level, seq));
         }
     }
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn retire_presentation(&mut self, key: ManagedShortcutHudKey, level: PerfOverlayLevel) {
+        if self.presented.is_some_and(|(owner, shown, _)| owner == key && shown == level) {
+            self.presented = None;
+        }
+    }
     fn receipt(&self, key: ManagedShortcutHudKey, now: Instant) -> Option<ManagedGameHudReceipt> {
         let level = self.selection(key, now)?;
         Some(ManagedGameHudReceipt { path: ManagedGameHudPath::NativeLayer, effective_level: level,
@@ -1890,6 +1896,25 @@ mod w33_shortcut_hud_receipt_tests {
             serial: 9, pid: 500, start_ticks: 11, window: 12, workspace: 13,
             compositor_pid: 600, compositor_birth: 14, output_activation: 15, output_generation: 16 }
     }
+    #[test]
+    fn m28o_shortcut_empty_frame_retires_exact_receipt_without_changing_selection() {
+        let mut hud = ManagedShortcutHud::default();
+        let k = key();
+        let level = PerfOverlayLevel::HorizontalBar;
+        let now = Instant::now();
+        assert!(hud.sync(Some(k), Some(level), true, now));
+        hud.note(k, level, 5, now);
+        hud.retire_presentation(ManagedShortcutHudKey { output_generation: 24, ..k }, level);
+        hud.retire_presentation(k, PerfOverlayLevel::FullVertical);
+        assert_eq!(hud.receipt(k, now).unwrap().presented_sequence, Some(5));
+        hud.retire_presentation(k, level);
+        assert_eq!(hud.selection(k, now), Some(level));
+        assert_eq!(hud.receipt(k, now).unwrap().presented_sequence, None);
+        hud.note(k, level, 6, now);
+        assert_eq!(hud.receipt(k, now).unwrap().presented_sequence, Some(6));
+        assert!(hud.receipt(k, now + Duration::from_secs(1)).is_none());
+    }
+
     #[test]
     fn w33_shortcut_hud_exact_level_output_launch_and_presentation_only() {
         let mut hud = ManagedShortcutHud::default();
@@ -3399,6 +3424,12 @@ impl Overlay {
         if self.managed_shortcut_hud_layer(key) == Some(level) {
             self.managed_shortcut_hud.note(key, level, seq, Instant::now());
         }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn retire_managed_shortcut_hud_layer_presented(
+        &mut self, key: ManagedShortcutHudKey, level: PerfOverlayLevel,
+    ) {
+        self.managed_shortcut_hud.retire_presentation(key, level);
     }
     pub(crate) fn managed_shortcut_hud_receipt(&self, key: ManagedShortcutHudKey) -> Option<ManagedGameHudReceipt> {
         self.managed_shortcut_hud_layer(key)?;
