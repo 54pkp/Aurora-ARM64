@@ -2229,26 +2229,111 @@ fn w52_header_battery_projection_does_not_confuse_limit_power_and_charge() {
 
 /// Launcher display preference, not part of the measured battery state.
 pub(crate) const BATTERY_TEXT_PREFERENCE: &str = "battery_percentage_display.json";
-static BATTERY_TEXT: std::sync::OnceLock<std::sync::Mutex<bool>> = std::sync::OnceLock::new();
+// Keep every top-bar read independent of the writer's disk lock. The
+// unknown sentinel is distinct from a real saved false.
+static BATTERY_TEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BATTERY_TEXT_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn battery_text_cache() -> &'static std::sync::Mutex<bool> {
-    BATTERY_TEXT.get_or_init(|| {
-        let saved = std::fs::read(client::store::config_dir().join(BATTERY_TEXT_PREFERENCE))
-            .ok().and_then(|raw| serde_json::from_slice::<bool>(&raw).ok());
-        std::sync::Mutex::new(saved.unwrap_or(false))
-    })
+fn battery_text_at(path: &std::path::Path) -> std::io::Result<Option<(Vec<u8>, bool)>> {
+    use std::io::{ErrorKind, Read};
+    let meta = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    if !meta.is_file() || meta.len() > 64 { return Err(ErrorKind::InvalidData.into()); }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() { return Err(ErrorKind::InvalidData.into()); }
+    let mut bytes = Vec::new();
+    file.take(65).read_to_end(&mut bytes)?;
+    if bytes.len() > 64 { return Err(ErrorKind::InvalidData.into()); }
+    let value = serde_json::from_slice(&bytes)
+        .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+    Ok(Some((bytes, value)))
+}
+
+fn publish_battery_text(observed: std::io::Result<Option<(Vec<u8>, bool)>>) -> bool {
+    let value = match observed { Ok(Some((_, true))) => 2, Ok(_) => 1, Err(_) => 3 };
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    // All publications hold BATTERY_TEXT_IO. Record changes, not merely
+    // equality of booleans, so a changed-away-and-back edit cannot be replayed.
+    let old = BATTERY_TEXT.load(Acquire);
+    if old & 3 != value {
+        BATTERY_TEXT.store((old & !3).wrapping_add(4) | value, Release);
+    }
+    value != 3
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BatteryPercentageSnapshot {
+    pub(crate) value: bool,
+    stamp: u64,
+}
+
+pub(crate) fn cached_battery_percentage() -> Option<BatteryPercentageSnapshot> {
+    let stamp = BATTERY_TEXT.load(std::sync::atomic::Ordering::Acquire);
+    match stamp & 3 {
+        1 | 2 => Some(BatteryPercentageSnapshot { value: stamp & 3 == 2, stamp }),
+        _ => None,
+    }
 }
 
 pub(crate) fn show_battery_percentage() -> bool {
-    *battery_text_cache().lock().unwrap_or_else(|e| e.into_inner())
+    #[cfg(not(test))]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static INITIALIZING: AtomicBool = AtomicBool::new(false);
+        if BATTERY_TEXT.load(Ordering::Acquire) == 0
+            && INITIALIZING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+            && std::thread::Builder::new().name("aurora-battery-display".into()).spawn(|| {
+                // Do not let a slow config read (including first launch)
+                // hold up the Steam top bar or any other settings frame.
+                refresh_battery_percentage();
+                INITIALIZING.store(false, Ordering::Release);
+            }).is_err()
+        {
+            INITIALIZING.store(false, Ordering::Release);
+        }
+    }
+    cached_battery_percentage().is_some_and(|snapshot| snapshot.value)
 }
 
-pub(crate) fn edit_battery_percentage(save: impl FnOnce(bool) -> bool) -> bool {
-    let mut current = battery_text_cache().lock().unwrap_or_else(|e| e.into_inner());
-    let next = !*current;
-    if !save(next) { return false; }
-    *current = next;
-    true
+pub(crate) fn refresh_battery_percentage() -> bool {
+    let Ok(_guard) = BATTERY_TEXT_IO.lock() else { return false; };
+    publish_battery_text(battery_text_at(&client::store::config_dir().join(BATTERY_TEXT_PREFERENCE)))
+}
+
+pub(crate) fn edit_battery_percentage(before: BatteryPercentageSnapshot, current: impl Fn() -> bool) -> bool {
+    let Ok(_guard) = BATTERY_TEXT_IO.lock() else { return false; };
+    if !current() || cached_battery_percentage() != Some(before) { return false; }
+    let path = client::store::config_dir().join(BATTERY_TEXT_PREFERENCE);
+    let result: std::io::Result<_> = (|| {
+        let raw = battery_text_at(&path)?;
+        let latest = raw.as_ref().is_some_and(|(_, value)| *value);
+        if latest != before.value || battery_text_at(&path)? != raw || !current() {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        let value = if before.value { "false" } else { "true" };
+        super::display_ergonomics::save_json_atomic_private(&path, value)?;
+        let readback = battery_text_at(&path)?;
+        if !readback.as_ref().is_some_and(|(bytes, _)| bytes == value.as_bytes()) {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(readback)
+    })();
+    match result {
+        Ok(observed) => publish_battery_text(Ok(observed)),
+        Err(_) => {
+            publish_battery_text(battery_text_at(&path));
+            false
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
