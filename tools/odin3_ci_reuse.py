@@ -69,6 +69,10 @@ class Ineligible(Exception):
     """Expected fail-closed result; unchanged full workflow must run."""
 
 
+class X64ProofUnavailable(Ineligible):
+    """Only the optional fresh x64 proof is absent or unequal."""
+
+
 def need(test, why):
     if not test:
         raise Ineligible(why)
@@ -390,6 +394,27 @@ def main_boundary(api, c, wid, source, current_id):
          m["repository"]["full_name"] == m["head_repository"]["full_name"] == c["repo"] and m["workflow_id"] == wid and
          m["path"] == FLOW and m["status"] == "in_progress", "mainline identity not confirmed")
     need(stamp(source["updated_at"]) <= stamp(m["created_at"]), "candidate did not finish before this push")
+    return m
+
+
+def source_identity(wid, source, main):
+    # Immutable lookup binding: a reused run ID alone does not prove the
+    # same dispatch author, source branch, workflow or current push caller.
+    return dict(workflow_id=ids(wid), run_id=ids(source["id"]),
+                branch=source["head_branch"], actor_id=ids(source["actor"]["id"]),
+                actor_login=source["actor"]["login"],
+                created_at=source["created_at"], updated_at=source["updated_at"],
+                current_id=ids(main["id"]), current_actor=ids(main["actor"]["id"]),
+                current_triggering_actor=ids(main["triggering_actor"]["id"]))
+
+
+def trusted_actor(api, source):
+    actor = source["actor"]["login"]
+    need(re.fullmatch(r"[A-Za-z0-9_.-]+(?:\[bot\])?", actor), "invalid actor")
+    perm = api.read("collaborators/" + actor + "/permission")
+    need(ids(perm["user"]["id"]) == ids(source["actor"]["id"]) and
+         perm["permission"] in ("write", "admin", "maintain"),
+         "dispatch author no longer trusted")
 
 
 def lookup(api, c, now, workflow, current_id):
@@ -400,12 +425,10 @@ def lookup(api, c, now, workflow, current_id):
         rows = collection(api.read(f"actions/workflows/{wid}/runs?event=workflow_dispatch&head_sha={c['sha']}&per_page=100"), "workflow_runs")
         return select(rows, c, wid, now)
     r = latest()
-    main_boundary(api, c, wid, r, current_id)
+    main = main_boundary(api, c, wid, r, current_id)
     rid = r["id"]
-    actor = r["actor"]["login"]
-    need(re.fullmatch(r"[A-Za-z0-9_.-]+(?:\[bot\])?", actor), "invalid actor")
-    perm = api.read("collaborators/" + actor + "/permission")
-    need(perm["user"]["id"] == r["actor"]["id"] and perm["permission"] in ("write", "admin", "maintain"), "dispatch author not trusted")
+    identity = source_identity(wid, r, main)
+    trusted_actor(api, r)
     jobs = collection(api.read(f"actions/runs/{rid}/attempts/1/jobs?per_page=100"), "jobs")
     verify_jobs(jobs, r, workflow)
     def inventory():
@@ -415,9 +438,12 @@ def lookup(api, c, now, workflow, current_id):
     verify_manifest(manifest, c, r, artifacts)
     for name in ARTIFACTS:
         api.archive(artifacts[name])
-    need(latest()["id"] == rid and inventory() == artifacts, "source changed during verification")
-    proof = {"run_id": rid, "runtime": manifest["runtime"], "runtime_x64_components": manifest["runtime_x64_components"],
+    proof = {"run_id": rid, "source_identity": identity,
+             "runtime": manifest["runtime"], "runtime_x64_components": manifest["runtime_x64_components"],
              "artifacts": {k: {"id": v["id"], "sha256": v["sha256"]} for k, v in artifacts.items()}}
+    final_wid, final_source, final_artifacts = source_boundary(api, c, proof, now, current_id)
+    need(final_wid == wid and final_source == r and final_artifacts == artifacts,
+         "source changed during verification")
     # Preserve whole-reuse's prior contract if the extra job identity is
     # unavailable. Split reuse must prove this same unique job again.
     try:
@@ -490,35 +516,39 @@ def independent_arm_tests(workflow):
          "ARM64 tests reference a production artifact")
 
 
-def reverify_arm_tests(api, c, p, r, artifacts, wid, current_id):
-    # The source lookup already checked all role steps and all original
-    # archive bytes. Independently reverify source jobs, the exact test job,
-    # the immutable manifest and refreshed inventory before publishing.
+def reverify_source(api, c, p, r, artifacts, wid, current_id, independent=False):
+    # The lookup already verified immutable archive bytes. Recheck formal
+    # source jobs, the actual signed manifest, runtime and the complete
+    # authority/identity/inventory boundary before ANY reuse decision.
     workflow = (ROOT / FLOW).read_text("utf-8")
-    independent_arm_tests(workflow)
+    if independent:
+        independent_arm_tests(workflow)
     rid = r["id"]
     jobs = collection(api.read(f"actions/runs/{rid}/attempts/1/jobs?per_page=100"), "jobs")
     verify_jobs(jobs, r, workflow)
-    job = arm_tests_job_id(jobs)
-    need(job == ids(p.get("arm_tests_job_id")), "original ARM64 tests job changed before promotion")
+    job = None
+    if independent:
+        job = arm_tests_job_id(jobs)
+        need(job == ids(p.get("arm_tests_job_id")), "original ARM64 tests job changed before promotion")
     manifest = api.archive(artifacts[RECEIPT], small=True)
     verify_manifest(manifest, c, r, artifacts)
     need(manifest["runtime"] == p["runtime"] and
          manifest["runtime_x64_components"] == p["runtime_x64_components"],
          "source runtime evidence changed before promotion")
-    # Re-evaluate time and the mainline/candidate boundary after these extra
-    # read-only checks; expired/replaced inventory is never reusable.
-    stamp_now = datetime.now(timezone.utc)
-    latest = select(collection(api.read(f"actions/workflows/{wid}/runs?event=workflow_dispatch&head_sha={c['sha']}&per_page=100"),
-                               "workflow_runs"), c, wid, stamp_now)
-    need(latest == r, "source changed during final ARM64 test verification")
-    main_boundary(api, c, wid, latest, current_id)
-    need(inventory_for(api, c, latest, datetime.now(timezone.utc)) == artifacts,
-         "artifact changed during final ARM64 test verification")
-    need(timedelta(0) <= datetime.now(timezone.utc) - stamp(latest["created_at"]) <= MAX_AGE,
-         "candidate stale during final ARM64 test verification")
-    need(local_context() == c, "checkout changed during final ARM64 test verification")
+    final_boundary(api, c, p, wid, r, artifacts, current_id)
     return job
+
+
+def final_boundary(api, c, p, wid, source, artifacts, current_id):
+    final_wid, final_source, final_artifacts = source_boundary(
+        api, c, p, datetime.now(timezone.utc), current_id)
+    need(final_wid == wid and final_source == source and final_artifacts == artifacts,
+         "source changed during final verification")
+    need(local_context() == c, "checkout changed during final verification")
+
+
+def reverify_arm_tests(api, c, p, r, artifacts, wid, current_id):
+    return reverify_source(api, c, p, r, artifacts, wid, current_id, independent=True)
 
 
 def archive_members(data, expected):
@@ -610,10 +640,10 @@ def exact_package_inputs(api, artifacts, fresh):
     packaged = package_input_members(api, artifacts)
     # Probe already compared raw fresh bytes, independently compare exact
     # original raw inputs to real package members (not artifact filenames).
-    need(fresh["size"] == len(original) and fresh["sha256"] == digest(original),
-         "fresh x64 bytes differ")
     need(packaged[X64_NAME] == original and all(packaged[n] == guest[n] for n in GUEST_NAMES),
          "signed package input bytes differ")
+    if fresh["size"] != len(original) or fresh["sha256"] != digest(original):
+        raise X64ProofUnavailable("fresh x64 bytes differ")
 
 
 def effective_main():
@@ -629,16 +659,16 @@ def source_boundary(api, c, p, now, current_id):
     need(meta["path"] == FLOW and meta["state"] == "active", "changed workflow")
     source = select(collection(api.read(f"actions/workflows/{wid}/runs?event=workflow_dispatch&head_sha={c['sha']}&per_page=100"),
                                "workflow_runs"), c, wid, now)
-    main_boundary(api, c, wid, source, current_id)
-    need(source["id"] == p["run_id"], "source changed before fresh verification")
-    actor = source["actor"]["login"]
-    need(re.fullmatch(r"[A-Za-z0-9_.-]+(?:\[bot\])?", actor), "invalid actor")
-    perm = api.read("collaborators/" + actor + "/permission")
-    need(perm["user"]["id"] == source["actor"]["id"] and perm["permission"] in ("write", "admin", "maintain"),
-         "dispatch author no longer trusted")
+    main = main_boundary(api, c, wid, source, current_id)
+    need(source["id"] == p["run_id"] and
+         compact(source_identity(wid, source, main)) == compact(p["source_identity"]),
+         "source or caller changed before final verification")
     artifacts = inventory_for(api, c, source, now)
     need({n: {k: v[k] for k in ("id", "sha256")} for n, v in artifacts.items()} == p["artifacts"],
-         "artifact changed before fresh verification")
+         "artifact changed before final verification")
+    # Make the authorization read the final remote check, even if the
+    # immutable inventory still matches the original lookup.
+    trusted_actor(api, source)
     return wid, source, artifacts
 
 
@@ -674,6 +704,8 @@ def local_fresh_bytes():
 def current_probe_jobs(api, c, current_id, workflow):
     rows = collection(api.read(f"actions/runs/{current_id}/attempts/1/jobs?per_page=100"), "jobs")
     result = {}
+    x64_missing = False
+    x64_steps = (X64_PREFLIGHT, X64_BUILD, X64_VERIFY, X64_RECEIPT)
     for role in ROLES:
         label = PROBE_PREFIX + role
         matches = [j for j in rows if j["name"] == label]
@@ -685,15 +717,18 @@ def current_probe_jobs(api, c, current_id, workflow):
              job["status"] == "completed" and job["conclusion"] == "success",
              "current probe not successful on this attempt")
         steps = job["steps"]
-        need(all(s["status"] == "completed" and s["conclusion"] in ("success", "skipped") for s in steps),
+        optional = set(x64_steps) if role == X64_ROLE else set()
+        need(all(s["status"] == "completed" and s["conclusion"] in ("success", "skipped")
+                 for s in steps if s["name"] not in optional),
              "unsuccessful current probe step")
-        for name in formal(workflow, label):
+        for name in formal(workflow, label) - optional:
             need([s["conclusion"] for s in steps if s["name"] == name] == ["success"],
                  "missing successful named current probe step")
-        if role == X64_ROLE:
-            for name in (X64_PREFLIGHT, X64_BUILD, X64_VERIFY, X64_RECEIPT):
-                need([s["conclusion"] for s in steps if s["name"] == name] == ["success"],
-                     "fresh build/validation/comparison not proven")
+        for name in optional:
+            matches = [s for s in steps if s["name"] == name]
+            need(len(matches) <= 1, "ambiguous fresh x64 proof step")
+            if not matches or matches[0]["status"] != "completed" or matches[0]["conclusion"] != "success":
+                x64_missing = True
         result[role] = job_id
     # Production jobs must not have started: this branch reuses the entire
     # original guest pair, not a different candidate produced on this push.
@@ -702,6 +737,10 @@ def current_probe_jobs(api, c, current_id, workflow):
             need(job["status"] in ("queued", "waiting", "requested", "pending")
                  and job.get("started_at") is None and not job.get("steps"),
                  "production role already started")
+    if x64_missing:
+        # Evaluate every other probe and production boundary first. Only
+        # missing optional x64-specific named steps admit ARM-only fallback.
+        raise X64ProofUnavailable("fresh build/validation/comparison not proven")
     return result
 
 
@@ -718,14 +757,18 @@ def reverify_byte_reuse(api, c, p, current, components, receipt, current_id, wor
     # Original complete proof, not the new fresh artifact, remains the
     # release. Repeat every original formal job/manifest and archive digest.
     reverify_arm_tests(api, c, p, source, artifacts, wid, current_id)
-    exact_package_inputs(api, artifacts, receipt)
+    fresh_mismatch = False
+    try:
+        exact_package_inputs(api, artifacts, receipt)
+    except X64ProofUnavailable:
+        fresh_mismatch = True
     for name in ARTIFACTS:
         if name not in (X64_ARTIFACT, GUEST_ARTIFACT, PACKAGE_ARTIFACT):
             api.archive(artifacts[name])
-    final_wid, final_source, final_artifacts = source_boundary(api, c, p, datetime.now(timezone.utc), current_id)
-    need(final_wid == wid and final_source == source and final_artifacts == artifacts, "source changed during final byte check")
     need(current_probe_jobs(api, c, current_id, workflow) == current_jobs, "current probe jobs changed")
-    need(local_context() == c, "checkout changed during final byte verification")
+    final_boundary(api, c, p, wid, source, artifacts, current_id)
+    if fresh_mismatch:
+        raise X64ProofUnavailable("fresh x64 bytes differ")
     return source, artifacts
 
 
@@ -779,30 +822,24 @@ def main(argv):
         now = json.loads(os.environ["CURRENT_RUNTIME"])
         components = json.loads(os.environ["CURRENT_X64_COMPONENTS"])
         kind = promotion_kind(p["runtime"], now, p.get("runtime_x64_components"), components)
-        # At the final gate recheck the same run/attempt and expiry, after the runner probes.
+        # The original proof is not a permission lease. Every path needs
+        # the current first-attempt push and exact authorized source again.
+        effective_main()
         api = GitHub(c["repo"])
-        meta = api.read("actions/workflows/linux-arm64.yml")
-        wid = ids(meta["id"])
-        need(meta["path"] == FLOW and meta["state"] == "active", "changed workflow")
-        stamp_now = datetime.now(timezone.utc)
-        r = select(collection(api.read(f"actions/workflows/{wid}/runs?event=workflow_dispatch&head_sha={c['sha']}&per_page=100"), "workflow_runs"), c, wid, stamp_now)
         current_id = ids(int(os.environ["GITHUB_RUN_ID"]))
-        main_boundary(api, c, wid, r, current_id)
-        need(r["id"] == p["run_id"], "source changed before promotion")
-        artifacts = inventory_for(api, c, r, stamp_now)
-        need({n: {k: v[k] for k in ("id", "sha256")} for n, v in artifacts.items()} == p["artifacts"], "artifact changed before promotion")
+        wid, r, artifacts = source_boundary(api, c, p, datetime.now(timezone.utc), current_id)
         url = f"https://github.com/{c['repo']}/actions/runs/{r['id']}"
         if kind == "arm-tests" and os.environ.get("CURRENT_X64_BYTE_RECEIPT"):
             try:
-                effective_main()
                 verified, verified_artifacts = reverify_byte_reuse(
                     api, c, p, now, components, json.loads(os.environ["CURRENT_X64_BYTE_RECEIPT"]),
                     current_id, (ROOT / FLOW).read_text("utf-8"))
                 need(verified == r and verified_artifacts == artifacts, "source changed before final decision")
                 kind = "x64-byte"
-            except Exception:
-                # Never let a new incomplete byte check weaken the old
-                # independent ARM tests gate or skip production builds.
+            except X64ProofUnavailable:
+                # A specifically unavailable fresh x64 proof is NOT an
+                # authorization/source/API/integrity exception. ARM tests
+                # must still independently reverify the common boundary.
                 print("::notice::Fresh x64 byte reuse unavailable; normal production roles remain enabled")
         if kind == "arm-tests":
             job = reverify_arm_tests(api, c, p, r, artifacts, wid, current_id)
@@ -811,17 +848,21 @@ def main(argv):
                      f"Commit: {c['sha']}; tree: {c['tree']}",
                      "All four probes present; only steamclient-linux-x64 packages differ. "
                      "Production roles and artifact validation run normally; no production artifacts are reused."]
+            final_boundary(api, c, p, wid, r, artifacts, current_id)
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
                 stream.write("\n".join(lines) + "\n")
             # Independent decision only, emitted after every required check
             # and Summary succeeds. Never grant the whole-reuse output.
             output("reuse_arm_tests", "true")
             return
+        if kind == "whole":
+            reverify_source(api, c, p, r, artifacts, wid, current_id)
         lines = [f"**Verified original ARM64 artifacts**: [run {r['id']}, attempt 1]({url})", f"Commit: {c['sha']}; tree: {c['tree']}", ""]
         if kind == "x64-byte":
             lines.append("Fresh independently built and verified x64 steamclient.so is byte-identical to the original signed input and packaged member. Original guest DLL pair also matches the original signed package exactly; no rebuilt guest output is substituted.")
         for name, a in sorted(artifacts.items()):
             lines.append(f"- [{name}, artifact {a['id']}]({url}/artifacts/{a['id']}) SHA-256: {a['sha256']}")
+        final_boundary(api, c, p, wid, r, artifacts, current_id)
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
             stream.write("\n".join(lines) + "\n")
         output("reuse", "true")
