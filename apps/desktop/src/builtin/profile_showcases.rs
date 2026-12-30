@@ -955,7 +955,7 @@ mod tests {
             let mut output = egui.run_ui(egui::RawInput::default(), |ui| {
                 profile.showcases(ui, &theme, &mut ctx, TARGET);
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&egui, &mut output);
             if retry {
                 profile.request_showcases(&ctx, TARGET, true);
             }
