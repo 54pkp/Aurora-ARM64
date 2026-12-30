@@ -4159,7 +4159,7 @@ fn run_charge_transaction_with_readback_settle(
 
 /// Request must match current hardware before dispatch. Method return alone is
 /// never success: a fresh readback on the same provider and device is required.
-#[cfg(any(test,target_os="linux"))]
+#[cfg(test)]
 fn run_charge_transaction(request:&ChargeRequest,probe:impl FnMut()->ChargeProbe,current:impl FnMut()->bool,write:impl FnOnce(&ChargeGeneration,i32)->bool)->ChargeResult {
     run_charge_transaction_with_readback_settle(request, probe, current, write, 0, || {})
 }

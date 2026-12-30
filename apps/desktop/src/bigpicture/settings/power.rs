@@ -619,7 +619,7 @@ struct ChargeReceiptEvidence {
 }
 
 impl ChargeReceiptEvidence {
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(test)]
     fn observe_completed_probe(&mut self, result: armada_power::ChargeResult,
         readback: Option<(bool, u8)>, started: Instant, sampled: Instant) {
         let current = readback.filter(|_| charge_probe_fresh(started, sampled, sampled));
