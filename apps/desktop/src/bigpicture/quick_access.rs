@@ -18342,12 +18342,16 @@ fn w52_qam_report_public_link_actual_copy_command_and_cancel_scope() {
     assert!(copy.is_empty());
 }
 
-fn steam_help_rows(rows: &mut DrawerRows<'_>, bp: &BigPicture, f: &Frame<'_>, pad_mode: bool) {
+pub(super) fn help_chord_model(
+    bp: &BigPicture, f: &Frame<'_>, observed: Option<paint::GlyphFamily>,
+) -> qam::help::HelpModel {
     use super::{PictureSurface, input};
     let launcher = bp.surface == PictureSurface::Launcher;
     let state = &f.app.state;
     let running_game = state.playing.is_some();
-    let family = bp.active_glyph_family(pad_mode);
+    // An appearance preference is not evidence of a physically connected,
+    // identified pad. After removal keep the Help Back row, not guessed chords.
+    let family = observed.filter(|_| bp.pads != 0).unwrap_or(paint::GlyphFamily::Keyboard);
     // Existing in-process receiver, or the existing Wayland fallback path.
     // This is route availability, not a promise that a given capture succeeds.
     let hook = state.playing.is_some_and(|game| {
@@ -18383,11 +18387,20 @@ fn steam_help_rows(rows: &mut DrawerRows<'_>, bp: &BigPicture, f: &Frame<'_>, pa
         running_game,
         page_keyboard,
         game_keyboard,
-        screenshot_route: hook || wayland,
+        // A running Wayland session is not the native signed screenshot
+        // admission. A covered QAM has no such witness. The separate Guide
+        // overlay may still describe Return-to-game using its signed hint.
+        screenshot_route: !cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            && running_game && (hook || wayland),
         clip_exporter: super::show_save30_shortcut(f.app, bp, f.now),
         brightness_control,
     };
-    let model = route.model(family, input::swapped_ab(), cfg!(all(target_os = "linux", target_arch = "aarch64")));
+    route.model(family, input::swapped_ab(), cfg!(all(target_os = "linux", target_arch = "aarch64")))
+}
+
+fn steam_help_rows(rows: &mut DrawerRows<'_>, bp: &BigPicture, f: &Frame<'_>, pad_mode: bool) {
+    let observed = pad_mode.then(input::active_pad_glyph_family).flatten();
+    let model = help_chord_model(bp, f, observed);
     rows.y = super::steam_ui::qam::help::draw_help(
         rows.ui, rows.focus, rows.clip, rows.span, rows.y, rows.s, rows.active, rows.place, &model,
     );

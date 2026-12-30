@@ -1550,6 +1550,7 @@ pub struct BigPicture {
     magnifier_active: bool,
     /// Hold-Guide shortcut chord cheat-sheet overlay visibility (event-driven from `input.rs`).
     guide_chord_sheet: bool,
+    guide_chord_visit: Option<u64>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     save30_witness: Option<Save30Witness>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5412,7 +5413,8 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         }
     }
     if !focused || !bp.active || bp.in_game() {
-        bp.guide_chord_sheet = false;
+        input::menu_chords::set_guide_sheet(ctx, &mut bp.guide_chord_sheet, &mut bp.guide_chord_visit,
+            bp.page_focus_epoch, Some(false));
     }
     if !focused || !bp.active || !signed_in || !bp.is_steam_skin() || !bp.osk_open() {
         bp.osk.set_launcher_osk_x_down(false);
@@ -5523,12 +5525,10 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 ctx.request_repaint();
             }
             PadEvent::GuideChordSheet(shown) => {
-                if shown && focused && bp.active && !bp.in_game() && !show_window {
-                    bp.device = Device::Pad;
-                    bp.guide_chord_sheet = true;
-                } else {
-                    bp.guide_chord_sheet = false;
-                }
+                let visible = shown && focused && bp.active && !bp.in_game() && !show_window;
+                if visible { bp.device = Device::Pad; }
+                input::menu_chords::set_guide_sheet(ctx, &mut bp.guide_chord_sheet, &mut bp.guide_chord_visit,
+                    bp.page_focus_epoch, Some(visible));
             }
             // Guide raised a different input surface. Keep connection changes,
             // but do not deliver the desktop batch to its first tile or modal.
@@ -11009,6 +11009,21 @@ impl BigPicture {
         let conflict_open = self.cloud_conflict.is_open();
         let activate_open = self.activate_product.is_open();
         let pin_open = self.pin_modal.is_some();
+        input::menu_chords::set_guide_sheet(&ctx, &mut self.guide_chord_sheet, &mut self.guide_chord_visit,
+            self.page_focus_epoch, None);
+        // Read-only Guide Help owns launcher navigation through its release
+        // batch. Do not let a stale Enter/B/remapped menu key operate the
+        // newly exposed drawer/page. A higher priority modal keeps its input.
+        if self.active && self.is_steam_skin() && !self.in_game()
+            && !pin_open && !self.is_lock_screen_active() && !conflict_open && !activate_open
+            && !self.launch_dialog && !self.launch_modal_owns_input() && !self.osk_open()
+            && input::menu_chords::guide_owns_frame(&ctx, self.guide_chord_sheet)
+        {
+            self.queued.clear();
+            self.pointer_hint = None;
+            self.focus.take_press();
+            retire_root_return_events(&ctx);
+        }
         // A sensitive owner present at the start of this paint may close on
         // this very input edge; never speak its underlying pre-reveal frame.
         let home_thread_private_at_start=screens::home_thread_private(&ctx);
@@ -13515,21 +13530,18 @@ impl BigPicture {
             }
         }
         if self.is_steam_skin()
-            && self.guide_chord_sheet
+            && self.guide_chord_sheet && self.guide_chord_visit == Some(self.page_focus_epoch)
             && !self.pin_modal_open()
             && !self.cloud_conflict.is_open()
             && !self.activate_product.is_open()
             && !self.launch_dialog
             && !osk_active
         {
-            let pad_mode = self.effective_pad_mode(f.app.prefs.bigpicture_hints);
-            let _ = steam_skin_overlay::paint_chord_sheet_for_family(
-                ui.painter(),
-                screen,
-                1.0,
-                self.active_glyph_family(pad_mode),
-                show_save30_shortcut(f.app, self, now),
-                guide_screenshot_hint(f.app, self, &ctx),
+            // This sheet was opened by a physical Guide, independent of
+            // footer appearance preferences. Unknown ownership has no badges.
+            let model = quick_access::help_chord_model(self, &f, input::held_guide_family(&ctx));
+            let _ = steam_skin_overlay::paint_launcher_guide(
+                ui.painter(), screen, 1.0, &model, guide_screenshot_hint(f.app, self, &ctx),
             );
         }
         let intro_reduced_motion=paint::is_reduced_motion_ctx(ui.ctx());

@@ -92,6 +92,42 @@ impl MenuChords {
     }
 }
 
+// The display flag alone loses the owner of the release frame: SDL can
+// deliver sheet(false) and the keyboard can deliver a remapped menu edge
+// before the same ROOT paint. A duplicate false is not a new dismissal.
+fn guide_closed_id() -> Id { Id::unique("qam-guide-help-closed-root-frame") }
+
+// None is a paint/revalidation, not a new physical edge. Once a page
+// transition retires a held sheet, its eventual release is still consumed.
+pub(crate) fn set_guide_sheet(
+    ctx: &Context, visible: &mut bool, origin: &mut Option<u64>, visit: u64, signal: Option<bool>,
+) {
+    let was_shown = *visible;
+    let released = match signal {
+        Some(true) => {
+            let held_visit = *origin.get_or_insert(visit);
+            *visible = held_visit == visit;
+            false
+        }
+        Some(false) => { *visible = false; origin.take().is_some() }
+        None => {
+            if origin.is_some_and(|old| old != visit) { *visible = false; }
+            false
+        }
+    };
+    if (was_shown && !*visible || released) && ctx.viewport_id() == ViewportId::ROOT {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| d.insert_temp(guide_closed_id(), frame));
+    }
+}
+
+pub(crate) fn guide_owns_frame(ctx: &Context, shown: bool) -> bool {
+    ctx.viewport_id() == ViewportId::ROOT && (shown || {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data(|d| d.get_temp::<u64>(guide_closed_id()) == Some(frame))
+    })
+}
+
 // Invoke solely at the real foreground launcher root dispatch after all
 // text/OSK/modal/quick-chat shields, never at shared widget keyboard helpers.
 pub(crate) fn take_press(ctx: &Context, pair: &MenuChords, allowed: bool) -> Option<Press> {
@@ -317,6 +353,31 @@ mod tests {
             assert_eq!(take_press(ui.ctx(),&pair,true),None);
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn m22_guide_close_and_duplicate_release_do_not_replay_remapped_menu() {
+        let ctx = Context::default();
+        let pair = MenuChords::default().replaced(Which::Guide, Chord::new(Key::M, true, true, false)).unwrap();
+        let rebound = edge(Key::M, true, true, false);
+        let mut visible = false;
+        let mut origin = None;
+        for step in 0..5 {
+            let mut released = rebound.clone();
+            if let Event::Key { pressed, .. } = &mut released { *pressed = false; }
+            ctx.run_ui(egui::RawInput { events: vec![released, rebound.clone()], ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                if ctx.current_pass_index() != 0 { return; }
+                let visit = if step == 0 { 7 } else { 8 };
+                let signal = match step { 0 => Some(true), 1 | 2 => None, _ => Some(false) };
+                set_guide_sheet(ctx, &mut visible, &mut origin, visit, signal);
+                let owned = guide_owns_frame(ctx, visible);
+                assert_eq!(owned, matches!(step, 0 | 1 | 3));
+                assert_eq!(visible, step == 0);
+                if owned { super::super::super::retire_root_return_events(ctx); }
+                assert_eq!(take_press(ctx, &pair, true), (!owned).then_some(Press::Guide));
+            }).textures_delta.clear();
+        }
     }
 
     #[test]

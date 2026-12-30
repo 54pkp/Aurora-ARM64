@@ -1299,6 +1299,13 @@ fn localized_chord_key_for_lang(key_glyph: &'static str, lang: i18n::Lang) -> &'
         "Hold B" => label_for!(lang, t!("Hold B")),
         "Hold A" => label_for!(lang, t!("Hold A")),
         "Hold ○" => label_for!(lang, t!("Hold ○")),
+        "Hold ×" => match lang {
+            i18n::Lang::SimplifiedChinese => "长按 ×",
+            i18n::Lang::French => "Maintenir ×",
+            i18n::Lang::Spanish => "Mantener ×",
+            i18n::Lang::Russian => "Удерживать ×",
+            i18n::Lang::English => "Hold ×",
+        },
         "Hold Esc" => label_for!(lang, t!("Hold Esc")),
         "Select" => label_for!(lang, t!("Select|chord_key")),
         "View" => label_for!(lang, t!("View|chord_key")),
@@ -1326,6 +1333,7 @@ fn localized_chord_copy(entry: &ChordEntry) -> (&'static str, &'static str) {
         "Save 30s clip" => i18n::t!("Save 30s clip"),
         "Toggle magnifier" => i18n::t!("Toggle magnifier"),
         "Brightness / Quick navigation" => i18n::t!("Brightness / Quick navigation"),
+        "Brightness" => i18n::t!("Brightness"),
         "Open in-game menu" => i18n::t!("Open in-game menu"),
         "Force quit current game" => i18n::t!("Force quit current game"),
         other => other,
@@ -1513,6 +1521,71 @@ fn displayed_guide_chords(
     entries
 }
 
+/// Launcher Help and the held ROOT sheet share one physical and route
+/// projection. The capture/replay rows keep their independent signed gates.
+fn launcher_guide_entries(
+    model: &super::steam_ui::qam::help::HelpModel, hint: GuideScreenshotHint,
+) -> Vec<ChordEntry> {
+    if model.family == paint::GlyphFamily::Keyboard { return Vec::new(); }
+    let entries = displayed_guide_chords(model.family, model.save_clip, hint);
+    let (confirm, back) = model.face_roles();
+    entries.into_iter().enumerate().filter_map(|(i, mut entry)| {
+        match i {
+            0 => { entry.key_glyph = model.family.face_glyph(confirm).0; }
+            1 if !model.keyboard => return None,
+            4 if !model.magnifier => return None,
+            5 if model.brightness => { entry.key_glyph = "L ↑/↓"; entry.action_label = "Brightness"; }
+            5 | 6 => return None, // No Guide+D-pad brightness or special Guide+Start route.
+            7 if !model.can_review_force_quit() => return None,
+            7 => {
+                entry.key_glyph = match model.family.face_glyph(back).0 {
+                    "A" => "Hold A", "B" => "Hold B", "○" => "Hold ○",
+                    "×" => "Hold ×", _ => return None,
+                };
+            }
+            _ => {}
+        }
+        Some(entry)
+    }).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn m22_held_help_uses_physical_family_and_never_claims_absent_routes() {
+    use super::steam_ui::qam::help::HelpModel;
+    use paint::GlyphFamily::*;
+    let mut m = HelpModel {
+        family: Nintendo, swap_ab: true, physical_south_quick_access: true,
+        keyboard: false, screenshot: false, save_clip: false, brightness: false,
+        magnifier: false, open_game_menu: true,
+    };
+    let entries = launcher_guide_entries(&m, GuideScreenshotHint::Unavailable);
+    assert_eq!(entries.len(), 3); // Quick Access plus two read-only capture status rows.
+    assert_eq!((entries[0].key_glyph, entries[0].action_label), ("A", "Quick Access"));
+    assert_eq!((entries[1].key_glyph, entries[1].action_label), ("", "Screenshot"));
+    assert_eq!((entries[2].key_glyph, entries[2].action_label), ("", ""));
+    m.family = PlayStation;
+    m.physical_south_quick_access = false;
+    m.brightness = true;
+    m.save_clip = true;
+    let entries = launcher_guide_entries(&m, GuideScreenshotHint::ReturnToGame);
+    assert_eq!(entries[0].key_glyph, "○");
+    assert!(entries.iter().any(|e| e.key_glyph == "Hold ×" && e.action_label == "Force quit current game"));
+    assert!(entries.iter().any(|e| e.key_glyph == "L ↑/↓" && e.action_label == "Brightness"));
+    assert!(entries.iter().any(|e| e.key_glyph == PlayStation.select_glyph() && e.action_label == "Save 30s clip"));
+    assert!(entries.iter().all(|e| e.action_label != "Open in-game menu"));
+    m.family = Keyboard;
+    assert!(launcher_guide_entries(&m, GuideScreenshotHint::Unavailable).is_empty());
+}
+
+pub(super) fn paint_launcher_guide(
+    painter: &Painter, viewport: Rect, opacity: f32,
+    model: &super::steam_ui::qam::help::HelpModel, hint: GuideScreenshotHint,
+) -> ChordSheetLayout {
+    let entries = launcher_guide_entries(model, hint);
+    paint_chord_entries(painter, viewport, opacity, model.family, hint, &entries)
+}
+
 /// Paint the centered semi-transparent `#0e141b` hold-Guide shortcut chord cheat-sheet overlay.
 pub(crate) fn paint_chord_sheet(
     painter: &Painter,
@@ -1534,9 +1607,16 @@ pub(crate) fn paint_chord_sheet_for_family(
     save30_available: bool,
     screenshot_hint: GuideScreenshotHint,
 ) -> ChordSheetLayout {
-    let viewport = sanitize_viewport(viewport);
     let entries = displayed_guide_chords(family, save30_available, screenshot_hint);
-    let layout = compute_chord_sheet_layout_with_entries(viewport, &entries);
+    paint_chord_entries(painter, viewport, opacity, family, screenshot_hint, &entries)
+}
+
+fn paint_chord_entries(
+    painter: &Painter, viewport: Rect, opacity: f32, family: paint::GlyphFamily,
+    screenshot_hint: GuideScreenshotHint, entries: &[ChordEntry],
+) -> ChordSheetLayout {
+    let viewport = sanitize_viewport(viewport);
+    let layout = compute_chord_sheet_layout_with_entries(viewport, entries);
     let guide_label = family.guide_glyph();
     let alpha = if opacity.is_finite() {
         opacity.clamp(0.0, 1.0)
@@ -1611,7 +1691,8 @@ pub(crate) fn paint_chord_sheet_for_family(
             &modal_painter,
             pos2(layout.header_rect.left(), layout.header_rect.bottom() - layout.header_rect.height() * 0.18),
             Align2::LEFT_CENTER,
-            i18n::t!("Hold STEAM / Guide and press a button"),
+            if entries.is_empty() { i18n::t!("Unavailable") }
+            else { i18n::t!("Hold STEAM / Guide and press a button") },
             w::font(sub_sz),
             COLOR_TEXT_SECONDARY.gamma_multiply(alpha),
             layout.header_rect.width().max(1.0),
@@ -1619,7 +1700,7 @@ pub(crate) fn paint_chord_sheet_for_family(
     }
 
     // Chord cells.
-    for (index, cell) in layout.cells.iter().enumerate() {
+    for cell in &layout.cells {
         if !cell.rect.is_positive() {
             continue;
         }
@@ -1643,7 +1724,7 @@ pub(crate) fn paint_chord_sheet_for_family(
 
         let cell_painter = modal_painter.with_clip_rect(cell.rect.intersect(modal_painter.clip_rect()));
         let pad = (12.0_f32).min(cell.rect.width() * 0.05);
-        let screenshot = index == SCREENSHOT_CHORD_INDEX;
+        let screenshot = cell.entry.action_label == "Screenshot";
         if screenshot && screenshot_hint == GuideScreenshotHint::Unavailable {
             let band = cell.rect.shrink2(vec2(pad, 0.0));
             let caption = format!("{}: {}", i18n::t!("Screenshot"), i18n::t!("Unavailable"));
