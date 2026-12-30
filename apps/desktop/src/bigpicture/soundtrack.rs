@@ -539,6 +539,72 @@ pub(crate) fn track_clock(app:&SteamApp)->Option<TrackClockView>{
     active.as_mut()?.clock_view(ClockStamp::now()).cloned()
 }
 
+// An actual surface press captures only an existing current session. The
+// worker-side ticket cannot start playback or retarget a replacement track.
+#[derive(Clone, Copy)]
+pub(crate) struct MediaKeyTicket {
+    token: u64,
+    generation: u64,
+    action: Transport,
+    received: ClockStamp,
+}
+
+fn media_action(view: &Snapshot, key: eframe::NativeMediaKey) -> Option<Transport> {
+    use eframe::NativeMediaKey as Key;
+    let action = match key {
+        Key::Toggle if view.paused => Transport::Resume,
+        Key::Toggle => Transport::Pause,
+        Key::Play => Transport::Resume,
+        Key::Pause => Transport::Pause,
+        Key::Next => Transport::Next,
+        Key::Previous => Transport::Previous,
+    };
+    admitted(view, view.generation, action).then_some(action)
+}
+
+fn media_ticket(active: &mut Active, key: eframe::NativeMediaKey, stamp: ClockStamp) -> Option<MediaKeyTicket> {
+    // Require the selected local track clock as well as transport readback;
+    // no action from an expired, sleeping or pending replacement view.
+    let generation = active.clock_view(stamp)?.generation;
+    let view = active.published_view_at(stamp)?;
+    let action = media_action(view, key)?;
+    Some(MediaKeyTicket { token: active.token, generation, action, received: stamp })
+}
+
+pub(crate) fn capture_media_key(key: eframe::NativeMediaKey) -> Option<MediaKeyTicket> {
+    // Do not initialize the service or wait on a busy worker for a key edge.
+    let s = SERVICE.get()?.as_ref()?;
+    let mut active = s.state.try_lock().ok()?;
+    media_ticket(active.as_mut()?, key, ClockStamp::now())
+}
+
+fn media_ticket_current(active: &mut Active, ticket: MediaKeyTicket, stamp: ClockStamp) -> bool {
+    active.token == ticket.token && stamp.fresh_since(ticket.received)
+        && active.clock_view(stamp).is_some_and(|clock| clock.generation == ticket.generation)
+        && active.published_view_at(stamp).is_some_and(|view| admitted(view, ticket.generation, ticket.action))
+}
+
+pub(crate) fn dispatch_media_key(app: &SteamApp, ticket: MediaKeyTicket) -> bool {
+    if !app.soundtrack_media_unlocked() { return false; }
+    let Some(s) = SERVICE.get().and_then(Option::as_ref) else { return false };
+    let Ok(mut active) = s.state.lock() else { return false };
+    retain_grant(&mut active, |old| grant(app, old.app_id, &old.root));
+    let Some(a) = active.as_mut() else { return false };
+    enqueue_media_ticket(a, ticket, ClockStamp::now(), |token, generation, action| {
+        s.tx.try_send(Request::Command(token, generation, action)).is_ok()
+    })
+}
+
+fn enqueue_media_ticket(a: &mut Active, ticket: MediaKeyTicket, stamp: ClockStamp,
+    enqueue: impl FnOnce(u64, u64, Transport) -> bool) -> bool {
+    if !media_ticket_current(a, ticket, stamp)
+        || !enqueue(a.token, ticket.generation, ticket.action) { return false; }
+    a.pending = Some(PendingTransport {
+        generation: ticket.generation, action: ticket.action, queued_at: stamp.mono, started_at: None,
+    });
+    true
+}
+
 pub(crate) fn transport(app: &SteamApp, generation: u64, action: Transport) -> bool {
     let Some(s) = SERVICE.get().and_then(Option::as_ref) else {
         return false;
@@ -640,6 +706,46 @@ fn request_play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_native_media_key_tickets_never_retarget_or_start_a_session() {
+        use eframe::NativeMediaKey as Key;
+        let grant = Grant { owner:1, epoch:2, catalog_turn:3, app_id:4,
+            root:"synthetic".into(), installed:(1,None,None) };
+        let mut active = Active::new(grant.clone(), 5);
+        let start = active.grant_seen_at;
+        let stamp = |ms,boot| ClockStamp { mono:start+Duration::from_millis(ms), boot:Some(Duration::from_millis(boot)) };
+        let view = |generation,paused| Snapshot { app_id:4,title:"Fixture".into(),
+            paused,can_next:true,can_previous:false,generation };
+        let read = ClockValues::new(Some(3),Some(60),true);
+        assert!(media_ticket(&mut active,Key::Toggle,stamp(0,1000)).is_none());
+        assert!(active.worker_clock_readback(5,&grant,6,Some(view(6,false)),Path::new("synthetic-a"),Some(read),stamp(1,1001)));
+        let ticket=media_ticket(&mut active,Key::Toggle,stamp(2,1002)).unwrap();
+        assert_eq!(ticket.action,Transport::Pause);
+        assert!(media_ticket(&mut active,Key::Play,stamp(2,1002)).is_none());
+        assert!(media_ticket(&mut active,Key::Previous,stamp(2,1002)).is_none());
+        assert!(media_ticket_current(&mut active,ticket,stamp(3,1003)));
+        assert!(!media_ticket_current(&mut active,ticket,stamp(3,5000)));
+        // Fake backend: failed enqueue has no pending effect; accepted
+        // enqueue is exactly once, and never fires the duplicate callback.
+        assert!(!enqueue_media_ticket(&mut active,ticket,stamp(3,1003),|_,_,_|false));
+        assert!(active.pending.is_none());
+        let mut commands=Vec::new();
+        assert!(enqueue_media_ticket(&mut active,ticket,stamp(3,1003),|t,g,a|{commands.push((t,g,a));true}));
+        assert!(!enqueue_media_ticket(&mut active,ticket,stamp(4,1004),|t,g,a|{commands.push((t,g,a));true}));
+        assert_eq!(commands,[(5,6,Transport::Pause)]);
+        assert!(media_ticket(&mut active,Key::Next,stamp(4,1004)).is_none());
+        assert!(active.begin_pending_at(6,Transport::Pause,stamp(4,1004)));
+        assert!(active.worker_clock_readback(5,&grant,6,Some(view(6,true)),Path::new("synthetic-a"),Some(read),stamp(5,1005)));
+        assert!(!media_ticket_current(&mut active,ticket,stamp(6,1006)));
+        let next=media_ticket(&mut active,Key::Next,stamp(6,1006)).unwrap();
+        assert_eq!(media_ticket(&mut active,Key::Toggle,stamp(6,1006)).unwrap().action,Transport::Resume);
+        assert!(active.worker_clock_readback(5,&grant,7,Some(view(7,false)),Path::new("synthetic-b"),Some(read),stamp(7,1007)));
+        assert!(!media_ticket_current(&mut active,next,stamp(8,1008)));
+        let next=media_ticket(&mut active,Key::Next,stamp(8,1008)).unwrap();
+        active.token=9;
+        assert!(!media_ticket_current(&mut active,next,stamp(9,1009)));
+    }
 
     #[test]
     fn w52_soundtrack_clock_pause_sleep_seek_skip_and_duration_refresh_are_exact(){

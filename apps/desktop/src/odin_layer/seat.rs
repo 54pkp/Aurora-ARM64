@@ -193,19 +193,19 @@ impl Input {
             .map(|b|u32::from_ne_bytes([b[0],b[1],b[2],b[3]])).collect();
     }
 
-    fn keyboard_edge(&mut self, code: u32, down: bool) -> Option<Event> {
+    fn native_keyboard_edge(&mut self, code: u32, down: bool) -> bool {
         if self.keyboard_focus != Some(true) {
-            return None;
+            return false;
         }
         if let Some(i) = self.blocked_keys.iter().position(|&key| key == code) {
-            if !down {
-                self.blocked_keys.swap_remove(i);
-            }
-            return None;
+            if !down { self.blocked_keys.swap_remove(i); }
+            return false;
         }
-        if !Self::new_edge(&mut self.held_keys, code, down) {
-            return None;
-        }
+        Self::new_edge(&mut self.held_keys, code, down)
+    }
+
+    fn keyboard_edge(&mut self, code: u32, down: bool) -> Option<Event> {
+        if !self.native_keyboard_edge(code, down) { return None; }
         let key = nav(code)?;
         // Another admitted physical source keeps the logical key held.
         // Retired sources are blocked above and do not count as owners.
@@ -311,6 +311,19 @@ fn nav(code: u32) -> Option<Key> {
         106 => Key::ArrowRight,
         108 => Key::ArrowDown,
         109 => Key::PageDown,
+        _ => return None,
+    })
+}
+
+// wl_keyboard keys are Linux evdev codes, not XKB offset keycodes.
+fn media_key(code: u32) -> Option<eframe::NativeMediaKey> {
+    use eframe::NativeMediaKey as Key;
+    Some(match code {
+        163 => Key::Next,
+        164 => Key::Toggle,
+        165 => Key::Previous,
+        200 | 207 => Key::Play,
+        201 => Key::Pause,
         _ => return None,
     })
 }
@@ -432,12 +445,17 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             key,
             state: WEnum::Value(status),
             ..
-        } = event
-            && let Some(event) = s
-                .seat
-                .keyboard_edge(key, status == wl_keyboard::KeyState::Pressed)
-        {
-            s.input(event);
+        } = event {
+            let down = status == wl_keyboard::KeyState::Pressed;
+            if let Some(media) = media_key(key) {
+                // Reuse the real focus/held/blocked gate, including Enter's
+                // already-held keys and Configure retirement. Release drains.
+                if s.seat.native_keyboard_edge(key, down) && down {
+                    s.media_key(media);
+                }
+            } else if let Some(event) = s.seat.keyboard_edge(key, down) {
+                s.input(event);
+            }
         }
     }
 }
@@ -764,6 +782,36 @@ mod tests {
             assert_keyboard_edge(input.keyboard_edge(fresh, false), Key::Enter, false);
             assert!(input.blocked_keys.is_empty());
         }
+    }
+
+    #[test]
+    fn w52_native_media_edges_require_current_real_keyboard_focus() {
+        use eframe::NativeMediaKey as Media;
+        let mut input=Input::default();
+        assert_eq!(media_key(164),Some(Media::Toggle));
+        assert_eq!(media_key(163),Some(Media::Next));
+        assert_eq!(media_key(165),Some(Media::Previous));
+        assert_eq!(media_key(200),Some(Media::Play));
+        assert_eq!(media_key(201),Some(Media::Pause));
+        assert_eq!(media_key(207),Some(Media::Play));
+        for code in [28, 119, 166, 115] { assert_eq!(media_key(code),None); }
+        assert!(!input.native_keyboard_edge(164,true));
+        input.keyboard_enter(&164_u32.to_ne_bytes());
+        input.keyboard_focus=Some(true);
+        assert!(!input.native_keyboard_edge(164,true));
+        assert!(!input.native_keyboard_edge(164,false));
+        assert!(input.native_keyboard_edge(164,true));
+        assert!(!input.native_keyboard_edge(164,true));
+        assert!(input.native_keyboard_edge(164,false));
+        assert!(!input.native_keyboard_edge(164,false));
+        assert!(input.native_keyboard_edge(164,true));
+        let _=input.retire_configure();
+        assert!(!input.native_keyboard_edge(164,true));
+        assert!(!input.native_keyboard_edge(164,false));
+        assert!(input.native_keyboard_edge(164,true));
+        assert!(input.native_keyboard_edge(164,false));
+        assert_keyboard_edge(input.keyboard_edge(28,true),Key::Enter,true);
+        assert_keyboard_edge(input.keyboard_edge(28,false),Key::Enter,false);
     }
 
     #[test]

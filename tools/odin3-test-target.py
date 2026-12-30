@@ -7,6 +7,8 @@ import sys
 
 PACKAGES = {"local", "net", "client", "depot", "steamclient", "aurora", "store", "plugins", "video", "ui"}
 
+ISOLATED_CHILD = "ipc::right_transport::tests::linux_native_right_isolated_guest"
+
 
 def package_dir(root, name):
     return root / ("apps/desktop" if name == "aurora" else "crates/" + name)
@@ -77,7 +79,14 @@ def select(root, table, suite, args):
     filters = args[len(expected):]
     if args[:len(expected)] != expected or not filters or any(not f or f.startswith("-") for f in filters):
         raise ValueError("unexpected target or filters")
-    return package_dir(root, name), [table[name], *filters, "--format", "pretty", "--color", "never", "--test-threads", "1"]
+    # Only the parent fixtures may spawn this private child via their own --exact.
+    # Keep it out of top-level runs even if a future positive filter is broader.
+    skips = []
+    if name == "client":
+        if ISOLATED_CHILD in filters:
+            raise ValueError("isolated fixture must be launched by its parent")
+        skips = ["--skip", ISOLATED_CHILD]
+    return package_dir(root, name), [table[name], *filters, *skips, "--format", "pretty", "--color", "never", "--test-threads", "1"]
 
 
 def main(manifest, suite, *args):

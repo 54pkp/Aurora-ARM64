@@ -214,6 +214,7 @@ pub(crate) enum Message {
     Ready,
     Input(egui::Event), // Converted at State::send, including navigation protocol edges.
     InputStamped(u64,egui::Event),
+    MediaKey(u64, crate::bigpicture::soundtrack::MediaKeyTicket),
     ManagedHudPresented(ManagedHudDraw),
     ManagedOutput {generation:u64,selected:bool},
     ShortcutHudObserved { request: u64, key: Option<crate::overlay::ManagedShortcutHudKey> },
@@ -477,6 +478,14 @@ struct State {
 impl State {
     fn finish_commit(&self, ok: bool) {
         if let Some(result) = self.commit_latch.finish(ok) { self.send(result); }
+    }
+
+    fn media_key(&self, key: eframe::NativeMediaKey) {
+        if self.phase == WorkerPhase::Active && self.size.is_some() && self.input_epoch != 0
+            && let Some(ticket) = crate::bigpicture::soundtrack::capture_media_key(key)
+        {
+            self.send(Message::MediaKey(self.input_epoch, ticket));
+        }
     }
 
     fn send(&self, message: Message) {

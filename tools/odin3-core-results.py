@@ -4,7 +4,12 @@ import sys
 
 REQUIRED = {
     "steamclient-default": [
-        "input::tests::maps_pad_to_actions"
+        "input::tests::maps_pad_to_actions",
+        "input::native_right::mailbox::tests::latest_once_no_replay_or_post_stop",
+        "input::native_right::mailbox::tests::delayed_reply_cannot_revive_seat",
+        "input::native_right::mailbox::tests::sdk_does_not_wait_for_worker_io_and_eof_retires_sample",
+        "input::native_right::wire::tests::synthetic_reader_end_to_end_release_focus_disconnect_and_replacement",
+        "input::native_right::wire::tests::read_round_trip_identity_neutral_manual_and_loss",
     ],
     "store": [
         "events::news_locale_prefers_interface_then_english_and_handles_sparse_images"
@@ -43,6 +48,16 @@ REQUIRED = {
         "theme::tests::w114_osk_regular_family_preserves_custom_faces_and_balanced_fallback",
     ],
     "client": [
+        "ipc::right_transport::tests::linux_native_right_unix_current_process_samples_and_timeout",
+        "ipc::right_transport::tests::linux_native_right_unix_layout_change_retires_reader",
+        "ipc::right_transport::tests::linux_native_right_unix_revoke_wakes_idle_reader",
+        "ipc::right_transport::tests::linux_native_right_unix_sdk_worker_retires_after_revoke",
+        "voice::local_monitor::tests::w52_local_mic_handoff_revokes_actor_and_needs_fresh_gesture_after_occupancy",
+        "voice::tests::w52_local_monitor_deferred_ring_expires_and_never_replays_retired_invite",
+        "voice::tests::w52_monitor_handoff_ring_engine_require_release_and_use_current_output_without_retargeting",
+        "pads::odin_gyro::analog_consumer::native_sample_rejects_revoked_settings_before_ttl",
+        "pads::odin_gyro::analog_consumer::tests::native_sample_to_real_wire_and_getter_contract_without_transport_io",
+        "pads::odin_gyro::analog_consumer::tests::native_physical_or_remapped_pair_wins_through_release",
         "launch::runtime_config::w121_private_parent_edits_are_atomic_and_reset_preserves_display",
         "launch::private_arm64::tests::w124_private_arm64_requires_real_elf_machine_not_name_or_script",
         "session::odin_stop::tests::w130_pending_abort_requires_original_owner_worker_turn_and_one_user_action",
@@ -480,6 +495,7 @@ REQUIRED = {
         "ipc::odin_guest_accepts_only_the_host_loopback_format"
     ]
 }
+ISOLATED_CHILD = "ipc::right_transport::tests::linux_native_right_isolated_guest"
 ROW = re.compile(rb"test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored(?:, .*)?)")
 END = re.compile(rb"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; \d+ measured; \d+ filtered out; finished in .+")
 
@@ -498,6 +514,9 @@ def check(suite, stream):
             state = "rows"
         elif state == "rows" and (row := ROW.fullmatch(line)):
             name = row[1].decode("ascii", "replace")
+            if suite == "client" and name == ISOLATED_CHILD:
+                state = "invalid"
+                continue
             if name in REQUIRED[suite]:
                 if name in seen:
                     state = "invalid"

@@ -3287,7 +3287,8 @@ impl Runner {
         if let Some(session) = machine.session_scope() {
             let idle = self.is_current(machine, session)
                 && self.conn.as_ref().is_some_and(|conn| voice_transport_live(conn, session))
-                && scope.is_none() && self.engine.is_none() && self.transport.is_none()
+                && local_monitor::voice_idle(&machine.state(), scope)
+                && self.engine.is_none() && self.transport.is_none()
                 && self.ring.is_none() && self.monitor_ring.is_none()
                 && self.monitor_engine.is_none() && self.pending.is_empty()
                 && self.edits.devices.is_empty();
@@ -5414,11 +5415,18 @@ mod tests {
             incoming: vec![original], expires: now + RING_TIMEOUT };
         assert!(pending.current(&machine, now));
         assert!(!pending.current(&machine, now + RING_TIMEOUT));
+        // Ringtone expiry is not invitation retirement. Even with no ring
+        // or call engine, the real reducer must keep local monitoring blocked.
+        assert!(!local_monitor::voice_idle(&machine.state(), machine.call_scope()));
+        machine.handle_session(session, Input::Op(VoiceOp::Decline(original)));
+        assert!(local_monitor::voice_idle(&machine.state(), machine.call_scope()));
+        assert!(!machine.microphone_authorized());
         // Same peer on a new invitation never inherits the deferred ringtone.
         machine.handle_session(session, Input::Notice(Notice::Ended { voice_chat: 46 }));
         machine.handle_session(session, Input::Notice(Notice::CallRequested { voice_chat: 47, from: 10 }));
         assert!(machine.invitation(10).is_some());
         assert!(!pending.current(&machine, now));
+        assert!(!local_monitor::voice_idle(&machine.state(), machine.call_scope()));
         assert!(!machine.microphone_authorized());
         let fresh = machine.invitation(10).unwrap();
         machine.handle_session(session, Input::Op(VoiceOp::Accept(fresh)));

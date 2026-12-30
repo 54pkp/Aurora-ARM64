@@ -735,6 +735,49 @@ impl WinitApp for GlowWinitApp<'_> {
     }
 }
 
+fn native_media_press(
+    physical: &winit::keyboard::PhysicalKey,
+    logical: &winit::keyboard::Key,
+    state: winit::event::ElementState,
+    repeat: bool,
+) -> Option<crate::NativeMediaKey> {
+    use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+    use crate::NativeMediaKey as Media;
+    if state != winit::event::ElementState::Pressed || repeat { return None; }
+    // Linux evdev 164 maps physical MediaPlayPause, but XF86AudioPlay
+    // maps logical MediaPlay. Preserve the actual toggle first.
+    match (physical,logical) {
+        (PhysicalKey::Code(KeyCode::MediaPlayPause), _) => Some(Media::Toggle),
+        (PhysicalKey::Code(KeyCode::MediaTrackNext), _) => Some(Media::Next),
+        (PhysicalKey::Code(KeyCode::MediaTrackPrevious), _) => Some(Media::Previous),
+        (_, Key::Named(NamedKey::MediaPlayPause)) => Some(Media::Toggle),
+        (_, Key::Named(NamedKey::MediaPlay)) => Some(Media::Play),
+        (_, Key::Named(NamedKey::MediaPause)) => Some(Media::Pause),
+        (_, Key::Named(NamedKey::MediaTrackNext)) => Some(Media::Next),
+        (_, Key::Named(NamedKey::MediaTrackPrevious)) => Some(Media::Previous),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_media_press_preserves_linux_toggle_and_ignores_repeat_release() {
+    use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+    use winit::event::ElementState::{Pressed, Released};
+    use crate::NativeMediaKey as Media;
+    let physical=PhysicalKey::Code(KeyCode::MediaPlayPause);
+    let logical=Key::Named(NamedKey::MediaPlay);
+    assert_eq!(native_media_press(&physical,&logical,Pressed,false),Some(Media::Toggle));
+    assert_eq!(native_media_press(&physical,&logical,Pressed,true),None);
+    assert_eq!(native_media_press(&physical,&logical,Released,false),None);
+    let unknown=PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified);
+    assert_eq!(native_media_press(&unknown,&logical,Pressed,false),Some(Media::Play));
+    assert_eq!(native_media_press(&unknown,&Key::Named(NamedKey::MediaPause),Pressed,false),Some(Media::Pause));
+    assert_eq!(native_media_press(&unknown,&Key::Named(NamedKey::MediaStop),Pressed,false),None);
+    assert_eq!(native_media_press(&PhysicalKey::Code(KeyCode::MediaTrackNext),&logical,Pressed,false),Some(Media::Next));
+    assert_eq!(native_media_press(&PhysicalKey::Code(KeyCode::MediaTrackPrevious),&logical,Pressed,false),Some(Media::Previous));
+}
+
 impl GlowWinitRunning<'_> {
     fn run_ui_and_paint(
         &mut self,
@@ -1342,6 +1385,19 @@ impl GlowWinitRunning<'_> {
         //
         // See: https://github.com/emilk/egui/issues/903
         let mut repaint_asap = false;
+
+        // Only the actual focused ROOT surface can dispatch a native media
+        // edge. Synthetic focus edges, releases and auto-repeat never act.
+        if viewport_id == Some(ViewportId::ROOT)
+            && glutin.viewports.get(&ViewportId::ROOT).and_then(|v| v.window.as_ref())
+                .is_some_and(|w| w.has_focus() && w.is_visible() != Some(false))
+            && let winit::event::WindowEvent::KeyboardInput { event: key, is_synthetic: false, .. } = event
+        {
+            let media = native_media_press(&key.physical_key, &key.logical_key, key.state, key.repeat);
+            if media.is_some_and(|key| self.app.native_media_key(key)) {
+                self.integration.egui_ctx.request_repaint_of(ViewportId::ROOT);
+            }
+        }
 
         match event {
             winit::event::WindowEvent::Focused(focused) => {

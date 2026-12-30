@@ -288,6 +288,25 @@ pub trait App {
     ///
     /// This function does not return a value. Any changes to the input should be made directly to `_raw_input`.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, _raw_input: &mut egui::RawInput) {}
+
+    /// Fresh native media press addressed to the focused ROOT window.
+    /// The default does not handle it; no global media subscription is created.
+    fn native_media_key(&mut self, _key: NativeMediaKey) -> bool { false }
+}
+
+/// The small set of native media keys not represented in egui's key enum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeMediaKey {
+    /// Toggle the established playback session.
+    Toggle,
+    /// Resume the established playback session.
+    Play,
+    /// Pause the established playback session.
+    Pause,
+    /// Advance to the following available track.
+    Next,
+    /// Return to the preceding available track.
+    Previous,
 }
 
 /// Options controlling the behavior of a native window.
