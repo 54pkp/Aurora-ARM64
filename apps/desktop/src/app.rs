@@ -11339,6 +11339,7 @@ impl eframe::App for SteamApp {
             self.sync_network_share();
             self.handle_tray(&ctx, frame, &mut actions);
             if self.exiting && self.hidden {
+                crate::bigpicture::retire_saver_shots(&ctx);
                 return;
             }
             self.handle_links(&ctx, frame, &mut actions);
@@ -11368,6 +11369,7 @@ impl eframe::App for SteamApp {
         self.exit_dialog(&ctx);
         let visible = !self.hidden && frame.is_window_attached();
         if !visible {
+            crate::bigpicture::retire_saver_shots(&ctx);
             self.retire_root_chat_notice();
             // Keep the friends window, overlay and notifications alive while hidden.
             if !self.tray.wayland() {
@@ -11630,6 +11632,9 @@ impl eframe::App for SteamApp {
             });
         }
         let root_chat_was_covered = !self.root_chat_notice_clear();
+        if !big_picture||!signed_in||self.exiting||self.hidden{
+            crate::bigpicture::retire_saver_shots(&ctx);
+        }
         if big_picture && signed_in {
             crate::bigpicture::show(self, ui, &mut actions);
             crate::friends_window::show(self, &ctx, &mut actions);

@@ -117,6 +117,10 @@ fn valid_root(root:&Path)->bool{
 }
 #[derive(Clone,Copy,Eq,PartialEq,Hash)]
 pub(in crate::bigpicture) struct ShotId([u8;32]);
+#[cfg(test)]
+impl ShotId {
+    pub(in crate::bigpicture) fn synthetic(byte:u8)->Self{Self([byte;32])}
+}
 pub(in crate::bigpicture) struct SaverShot {
     pub(in crate::bigpicture) id:ShotId,
     pub(in crate::bigpicture) app:AppId,
