@@ -7749,6 +7749,17 @@ fn paint_account_game_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, i
     y += account_privacy_text(ui, text_at(y), clip, &heading, s);
     let action_id = Id::unique(("bp-steam-game-privacy", id));
     let refresh_id = Id::unique(("bp-steam-game-privacy-refresh", id));
+    let cancel_id = Id::unique(("bp-steam-game-privacy-cancel", id));
+    let confirm_id = Id::unique(("bp-steam-game-privacy-confirm", id));
+    if bp.manage.account_privacy.take_review_return(scope)
+        && bp.focus.current.is_none_or(|row| row == cancel_id || row == confirm_id)
+    {
+        // The old review proof is gone, so only its actual Refresh fallback
+        // can be active. Do not take focus back from another chosen control.
+        bp.focus.take_press(); bp.focus.pause_frame();
+        bp.focus.current = Some(refresh_id); bp.focus.by_pointer = false; bp.focus.moved = true;
+        bp.preferred = Some(refresh_id);
+    }
     if let Some((desired, dlc, opener)) = bp.manage.account_privacy.review_details() {
         let desired_label = if desired { t!("Mark as private") } else { t!("Unmark as private") };
         let details = format!("{desired_label}\n{}\n{}\n{}: {dlc}",
@@ -7756,8 +7767,6 @@ fn paint_account_game_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, i
             t!("This does not change Steam profile visibility or Steam Networking."),
             t!("Owned DLC"));
         y += account_privacy_text(ui, text_at(y), clip, &details, s);
-        let cancel_id = Id::unique(("bp-steam-game-privacy-cancel", id));
-        let confirm_id = Id::unique(("bp-steam-game-privacy-confirm", id));
         let cancel = account_privacy_action(ui, &mut bp.focus, cancel_id, row_at(y), clip,
             key.map(|k| k.with("cancel")), t!("Cancel"), card, s);
         y += row_h + gap;
@@ -7791,9 +7800,8 @@ fn paint_account_game_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, i
         y += row_h + gap;
         if change && account_privacy_scope(bp, ui, f, id) == Some(scope)
             && bp.manage.account_privacy.begin_review(scope, &f.app.state, frame, action_id, !private) {
-            let cancel = Id::unique(("bp-steam-game-privacy-cancel", id));
             bp.focus.take_press(); bp.focus.pause_frame();
-            bp.focus.current = Some(cancel); bp.focus.by_pointer = false; bp.focus.moved = true;
+            bp.focus.current = Some(cancel_id); bp.focus.by_pointer = false; bp.focus.moved = true;
             bp.preferred = Some(cancel);
             ui.ctx().request_repaint();
         } else if refresh && account_privacy_scope(bp, ui, f, id) == Some(scope) {
@@ -7806,7 +7814,20 @@ fn paint_account_game_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, i
         if refresh && account_privacy_scope(bp, ui, f, id) == Some(scope) {
             bp.manage.account_privacy.read(scope, &f.app.client, &f.app.state);
         }
-    } else if scope.is_none() {
+    } else if scope.is_some() {
+        // Keep the real return row registered while the readback is in
+        // flight, but never wire it to an action until a fresh presentation.
+        let rect = row_at(y);
+        let hit = ui.scope(|ui| {
+            ui.disable();
+            bp.focus.item(ui, refresh_id, rect, clip, Place::Page)
+        }).inner;
+        if hit.focused { bp.focus.hide_ring(); }
+        let label = t!("Refresh");
+        paint_properties_action_face(ui, rect, clip, label, None, label,
+            false, hit.focused, false, card, s);
+        y += row_h + gap;
+    } else {
         y += account_privacy_text(ui, text_at(y), clip,
             t!("Steam game privacy requires current personal ownership and an online authorized session."), s);
     }
