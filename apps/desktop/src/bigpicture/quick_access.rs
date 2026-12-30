@@ -2837,6 +2837,7 @@ struct QamSoundtrackPaintKey {
     card: Rect,
     clip: Rect,
     paint_metrics: (u32, u32),
+    settings: Option<(super::soundtrack::PlayerSettings, Option<u64>, bool)>,
     detail: Option<QamSoundtrackBookmark>,
 }
 
@@ -2851,9 +2852,13 @@ impl QamSoundtrackPaintKey {
         self.detail.map(|detail| detail.detail_id(self.scope))
     }
 
+    fn field_id(self, n: usize) -> Id { self.identity().with(("soundtrack-player-field", n)) }
+
     fn has_action_focus(self, id: Id) -> bool {
         let identity = self.identity();
-        self.detail_id() == Some(id) || self.shown.controls().into_iter().any(|(action, available)| {
+        self.detail_id() == Some(id) || self.settings.is_some_and(|(s, dur, seek)| (0..5_usize).any(|n|
+            soundtrack_setting_available(n, s, dur, seek) && self.field_id(n) == id))
+            || self.shown.controls().into_iter().any(|(action, available)| {
             available && identity.with(action) == id
         })
     }
@@ -2927,6 +2932,80 @@ fn qam_soundtrack_command(
     })
 }
 
+fn soundtrack_setting_available(n: usize, settings: super::soundtrack::PlayerSettings, duration: Option<u64>, seekable: bool) -> bool {
+    match n { 0 => seekable && duration.is_some_and(|d| d > 1), 1 => settings.mix.volume.is_some(),
+        2 => settings.mix.muted.is_some(), 3 => true, 4 => settings.can_shuffle, _ => false }
+}
+
+// Only the visible row accepts a pad/touch commit. Nothing locally mirrors a
+// requested value: each frame paints the worker's independently verified result.
+fn soundtrack_settings_rows(
+    rows: &mut DrawerRows<'_>, rects: [Rect; 5], key: QamSoundtrackPaintKey,
+    clock: &super::soundtrack::TrackClockView, state: super::soundtrack::PlayerSettings,
+    step: Step, armed: bool,
+) -> (Option<super::soundtrack::Transport>, bool) {
+    use super::soundtrack::{RepeatMode as R, SettingChange as C, Transport as T};
+    let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(rows.ui.painter().clip_rect());
+    let mut chosen = None;
+    let mut pressed = false;
+    let labels = [t!("Playback position"), t!("Player volume"), t!("Mute"), t!("Repeat"), t!("Shuffle")];
+    let time = |ms:u64| format!("{}:{:02}",ms/60_000,(ms/1000)%60);
+    let on = |v| if v {t!("On")} else {t!("Off")};
+    for (n, rect) in rects.into_iter().enumerate() {
+        let available = soundtrack_setting_available(n,state,clock.duration_ms,clock.seekable);
+        let value = match n {
+            0 => clock.position_ms.zip(clock.duration_ms).map(|(a,b)| format!("{} / {}",time(a),time(b))),
+            1 => state.mix.volume.map(|v| format!("{v}%")), 2 => state.mix.muted.map(|v|on(v).to_owned()),
+            3 => Some(match state.repeat { R::Off => t!("Off"), R::All => t!("Album"), R::One => t!("Track") }.to_owned()),
+            _ => Some(if state.can_shuffle {on(state.shuffle)} else {t!("Album playback required")}.to_owned()),
+        }.unwrap_or_else(||t!("Unavailable").to_owned());
+        let id = key.field_id(n);
+        let full = qam::rail::complete_activity_row(rect,clip).is_some();
+        let live = armed && full && available && rows.active && rows.ui.is_visible() && rows.ui.is_enabled() && !rows.ui.ctx().will_discard();
+        if available && n < 2 { rows.focus.mark_steppable(id); }
+        let hit = available.then(|| rows.focus.item(rows.ui,id,rect,if live {rect} else {Rect::NOTHING},rows.place));
+        let focused = full && hit.as_ref().is_some_and(|h|h.focused);
+        if focused { rows.focus.hide_ring(); }
+        let response = hit.as_ref().and_then(|h|h.response.as_ref());
+        let activated = hit.as_ref().is_some_and(|h|h.activated);
+        if let Some(r) = response {
+            let label = format!("{}: {}",labels[n],value);
+            r.widget_info(|| egui::WidgetInfo::labeled(if n < 2 {egui::Role::Slider} else {egui::Role::Button},available,&label));
+        }
+        let mut painter = rows.ui.painter().with_clip_rect(clip.intersect(rect));
+        if !available {painter.set_opacity(0.55 * rows.ui.opacity());}
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let command = if n < 2 {
+            let fraction = if n == 1 {state.mix.volume.map(|v|f32::from(v)/100.0).unwrap_or(0.0)}
+                else {clock.position_ms.zip(clock.duration_ms).map_or(0.0,|(p,d)|p as f32/d.max(1) as f32)};
+            let bar = paint_steam_sp_slider_row(&painter,rect,None,None,labels[n],&value,fraction,focused,rows.s,&palette,QamSliderRail::Standard);
+            let fraction = qam::activity::soundtrack_rail_release(rows.ui,id,rect,bar,rows.s,live,response);
+            let delta = if live && focused {step.for_item(id,false).signum()} else {0};
+            if n == 1 {
+                state.mix.volume.and_then(|from|{
+                    let to = fraction.map(|f| ((f * 50.0).round() as u8)*2)
+                        .or_else(||(delta!=0).then(||(i32::from(from)+2*delta).clamp(0,100) as u8))?;
+                    (from!=to).then_some(T::Player(C::Volume{from,to}))
+                })
+            } else {
+                let pointer = fraction.zip(clock.duration_ms).map(|(f,d)| ((f * (d-1) as f64).round() as u64).min(d-1));
+                pointer.or_else(||(delta!=0).then(||clock.seek_target(delta>0)).flatten()).map(T::Seek)
+            }
+        } else {
+            steam_skin_panels::paint_qam_action_row(&painter,rect,"",labels[n],&value,focused,false,rows.s,&palette);
+            let contact = qam::activity::soundtrack_toggle_allows(rows.ui,id,rect,live,response);
+            if live && activated && contact {
+                match n {2 => state.mix.muted.map(|from|T::Player(C::Mute{from})),
+                    3 => Some(T::Player(C::Repeat{from:state.repeat})),
+                    4 => Some(T::Player(C::Shuffle{from:state.shuffle})), _ => None}
+            } else {None}
+        };
+        pressed |= activated || command.is_some();
+        if live && chosen.is_none() { chosen = command; }
+    }
+    (chosen,pressed)
+}
+
 fn draw_qam_soundtrack(
     rows: &mut DrawerRows<'_>,
     app: &crate::app::SteamApp,
@@ -2936,6 +3015,7 @@ fn draw_qam_soundtrack(
     admit_input: bool,
     detail_admit: bool,
     input_neutral: bool,
+    step: Step,
 ) -> Option<QamSoundtrackBookmark> {
     use qam::activity::SoundtrackCardIntent as Intent;
     let ctx = rows.ui.ctx().clone();
@@ -2952,6 +3032,7 @@ fn draw_qam_soundtrack(
     let Some(snapshot) = super::soundtrack::snapshot(app) else {
         settle_qam_soundtrack_return(rows, return_seed, Some(scope), None);
         retire_qam_soundtrack_source(rows, gate, frame, admit_input, false);
+        if super::soundtrack::qam_output_unconfirmed(app) { rows.caption(t!("Player output not confirmed")); }
         return None;
     };
     let shown = QamSoundtrackWitness::from_snapshot(&snapshot);
@@ -2964,20 +3045,27 @@ fn draw_qam_soundtrack(
         return None;
     };
     let clip = rows.clip.intersect(rows.ui.clip_rect());
+    let extra = super::soundtrack::qam_controls(app, snapshot.generation);
+    let fields = extra.as_ref().map(|_| std::array::from_fn::<_,5,_>(|n| rows.next_rect(if n<2{64.0}else{44.0})));
+    let field_full = fields.is_some_and(|rects|rects.into_iter().any(|r|qam::rail::complete_activity_row(r,clip).is_some()));
     let transport_full = layout.controls.into_iter().all(|rect|
         qam::rail::complete_activity_row(rect, clip).is_some());
     let detail_full = detail.is_some() && qam::rail::complete_activity_row(layout.title, clip).is_some();
-    let visible = admit_input && (transport_full || detail_full) && rows.active && rows.ui.is_enabled()
+    let visible = admit_input && (transport_full || detail_full || field_full) && rows.active && rows.ui.is_enabled()
         && rows.ui.is_visible() && !ctx.will_discard();
     let key = QamSoundtrackPaintKey {
         scope, shown, card, clip, detail,
+        settings: extra.as_ref().map(|(c,s)|(*s,c.duration_ms,c.seekable)),
         paint_metrics: (rows.s.to_bits(), ctx.pixels_per_point().to_bits()),
     };
     let candidate = layout.cover_rect(rows.s)
         .filter(|rect| rect.intersect(clip).is_positive())
         .and_then(|rect| qam_soundtrack_cover_for(&app.state, Some(scope), Some(&snapshot), |current|
             qam::activity::soundtrack_cover(rows.ui, app, current, rect)));
-    let Some(cover) = qam_soundtrack_confirm_paint(&snapshot, candidate, super::soundtrack::snapshot(app)) else {
+    // Recheck the static settings, not the advancing position, before painting.
+    let confirmed = (key.settings == super::soundtrack::qam_controls(app, snapshot.generation)
+        .map(|(c,s)|(s,c.duration_ms,c.seekable))).then(||super::soundtrack::snapshot(app)).flatten();
+    let Some(cover) = qam_soundtrack_confirm_paint(&snapshot, candidate, confirmed) else {
         settle_qam_soundtrack_return(rows, return_seed, Some(scope), None);
         retire_qam_soundtrack_source(rows, gate, frame, admit_input, true);
         // Discard the speculative card layout before registering idle Browse.
@@ -2993,6 +3081,18 @@ fn draw_qam_soundtrack(
         key.identity(), key.detail_id(), shown.controls(),
         armed && detail_full && detail_admit, armed && transport_full,
     );
+    let (change, field_pressed) = if let (Some(rects), Some((clock,settings)))=(fields,extra.as_ref()) {
+        soundtrack_settings_rows(rows,rects,key,clock,*settings,step,armed)
+    } else {(None,false)};
+    if let Some(change) = change.filter(|_| intent.is_none()) {
+        gate.spend(frame);
+        ctx.request_repaint();
+        if key.settings == super::soundtrack::qam_controls(app, snapshot.generation).map(|(c,s)|(s,c.duration_ms,c.seekable))
+            && super::soundtrack::snapshot(app).as_ref() == Some(&snapshot) {
+            let _accepted = super::soundtrack::transport(app, snapshot.generation, change);
+        }
+        return None;
+    }
     if let Some(intent) = intent {
         gate.spend(frame);
         ctx.request_repaint();
@@ -3015,7 +3115,7 @@ fn draw_qam_soundtrack(
         let pointer_neutral = rows.ui.input(|i| {
             !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
         });
-        if gate.presented(frame, visible, pointer_neutral && input_neutral && !pressed) {
+        if gate.presented(frame, visible, pointer_neutral && input_neutral && !pressed && !field_pressed) {
             ctx.request_repaint();
         }
         None
@@ -3340,7 +3440,7 @@ fn w52_qam_soundtrack_only_retires_focus_from_the_obsolete_card_action() {
     };
     let key = QamSoundtrackPaintKey {
         scope, shown, card: Rect::from_min_size(pos2(10.0, 20.0), vec2(260.0, 90.0)),
-        clip: Rect::EVERYTHING, paint_metrics: (0, 0), detail: None,
+        clip: Rect::EVERYTHING, paint_metrics: (0, 0), detail: None, settings: None,
     };
     let focused = Some(key.identity().with(A::Pause));
     let reflow = QamSoundtrackPaintKey { card: key.card.translate(vec2(10.0, 0.0)), ..key };
@@ -3390,7 +3490,7 @@ fn w44_qam_soundtrack_requires_current_neutral_paint_and_retires_covered_input()
         app_id: 1, generation: 7, paused: false, can_previous: true, can_next: true,
     };
     let card = Rect::from_min_size(pos2(10.0, 20.0), vec2(260.0, 90.0));
-    let key = QamSoundtrackPaintKey { scope, shown, card, clip: Rect::EVERYTHING, paint_metrics: (0, 0), detail: None };
+    let key = QamSoundtrackPaintKey { scope, shown, card, clip: Rect::EVERYTHING, paint_metrics: (0, 0), detail: None, settings: None };
     let mut gate = QamPresentedGate::default();
     assert!(!gate.observe(Some(key), 30));
     assert!(!gate.presented(30, true, false));
@@ -8137,7 +8237,7 @@ fn show_with_geometry(
                 let neutral = !input.press && input.dir.is_none() && input.stick == 0.0;
                 let detail = draw_qam_soundtrack(
                     &mut rows, f.app, &mut section.soundtrack_presented, &mut section.soundtrack_return_seed,
-                    scope, admit, detail_admit, neutral,
+                    scope, admit, detail_admit, neutral, step,
                 );
                 if let Some(detail) = detail
                     && open_qam_soundtrack_detail(bp, f.app, rows.ui.ctx(), detail, section.scroll.pos, f.now)
