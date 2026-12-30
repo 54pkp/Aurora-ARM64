@@ -4331,7 +4331,14 @@ type PreviewImage = Option<Result<Option<egui::ColorImage>, ShotError>>;
 type AlbumReply = std::io::Result<Option<(Album, PreviewImage, bool)>>;
 enum Reply {
     Scan(AlbumReply, Option<ViewerIndex>),
-    Adjacent(ViewerItem, Result<DecodedEntry, ShotError>),
+    Adjacent(ViewerItem, AdjacentPreview),
+}
+
+enum AdjacentPreview {
+    Decoded(Result<DecodedEntry, ShotError>),
+    // No pixels or authority in this receipt. The UI must still possess the
+    // exact prior texture and recheck the live item when consuming it.
+    Cached,
 }
 
 #[derive(Clone)]
@@ -4345,7 +4352,7 @@ struct PendingViewer {
 }
 
 // Only the one selected item crosses to the existing worker. No Album clone,
-// speculative decode, independent cache, or extra worker is needed.
+// speculative decode or extra worker is needed.
 struct ViewerItem {
     index: usize,
     source: EntrySource,
@@ -4387,7 +4394,61 @@ impl ViewerIndex {
     }
 }
 
+// One previous neighboring, owned screenshot; the decoder's existing
+// 1920x1200 preview bound also bounds this extra GPU texture to ~9 MiB.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ViewerCacheKey {
+    scope: ViewerScope,
+    index: usize,
+    source: EntrySource,
+    key: CardThumbKey,
+    parent_version: FileStamp,
+}
+struct ViewerCachedTexture {
+    key: ViewerCacheKey,
+    ctx: egui::Context,
+    texture: egui::TextureHandle,
+}
+
+impl ViewerCachedTexture {
+    fn matches(&self, scope: &ViewerScope, item: &ViewerItem, ctx: &egui::Context) -> bool {
+        ctx.viewport_id() == egui::ViewportId::ROOT
+            && Arc::ptr_eq(&self.ctx.tex_manager(), &ctx.tex_manager())
+            && item.cache_key(scope).as_ref() == Some(&self.key)
+    }
+}
+
+fn viewer_cache_neighbors(a: usize, b: usize, len: usize) -> bool {
+    a != b && a < len && b < len
+        && (a.abs_diff(b) == 1 || a.abs_diff(b) == len.saturating_sub(1))
+}
+
 impl ViewerItem {
+    fn cache_key(&self, scope: &ViewerScope) -> Option<ViewerCacheKey> {
+        // Recording publication/payload proofs are not interchangeable with
+        // screenshot thumbnails. Do not cache clips or shared media here.
+        (!scope.shared && self.asset.is_none() && self.source != EntrySource::Recordings
+            && media_kind_for_path(&self.key.path) == Some(MediaKind::Screenshot))
+            .then(|| ViewerCacheKey {
+                scope: scope.clone(), index: self.index, source: self.source,
+                key: self.key.clone(), parent_version: self.parent_version,
+            })
+    }
+
+    fn adjacent_preview_with(
+        &self, cached: bool, current: &impl Fn() -> bool,
+        decode: impl FnOnce() -> Option<Result<DecodedEntry, ShotError>>,
+    ) -> Option<AdjacentPreview> {
+        if cached && self.asset.is_none() && self.source != EntrySource::Recordings
+            && media_kind_for_path(&self.key.path) == Some(MediaKind::Screenshot) {
+            // Same current directory, exact version (incl. ctime), current
+            // request. A failed hit is not permission to decode a replacement.
+            (current() && self.current() && current()).then_some(AdjacentPreview::Cached)
+        } else {
+            decode().map(AdjacentPreview::Decoded)
+        }
+    }
+
     fn current(&self) -> bool {
         viewer_held_dir(&self.parent, &self.dir, self.parent_version)
             && self.remote.as_ref().is_none_or(|(dir,path,stamp)| viewer_held_dir(path,dir,*stamp))
@@ -4981,6 +5042,7 @@ pub(in crate::bigpicture) struct Gallery {
     pending: Option<oneshot::Receiver<Reply>>,
     pending_viewer: Option<PendingViewer>,
     viewer_index: Option<ViewerIndex>,
+    viewer_previous: Option<ViewerCachedTexture>,
     pending_passive_scan: bool,
     pending_recording_focus: bool,
     pending_trim_focus: bool,
@@ -5644,6 +5706,7 @@ impl Gallery {
         if self.texture.is_some() && self.album.as_ref().is_some_and(|a|
             a.current_kind() == Some(MediaKind::Screenshot) && !a.current_screenshot_preview())
         {
+            self.viewer_previous = None;
             self.texture = None;
             self.shot_error = Some(ShotError::Missing);
             self.refresh = true;
@@ -5772,6 +5835,7 @@ impl Gallery {
     }
 
     fn open_fullscreen(&mut self, focus: &mut super::super::focus::Focus, origin: Id) {
+        self.viewer_previous = None;
         self.retire_viewer_preview();
         self.trim_focus_job = None;
         self.asset_return = None;
@@ -5795,6 +5859,7 @@ impl Gallery {
     }
 
     fn leave_fullscreen(&mut self) -> Id {
+        self.viewer_previous = None;
         self.retire_viewer_preview();
         let local = self.cloud_fullscreen.take().is_none();
         self.fullscreen = false;
@@ -6402,6 +6467,7 @@ impl Gallery {
     fn observe_recording_revision(&mut self, revision: u64) -> bool {
         if self.recording_revision == revision { return false; }
         self.recording_revision = revision;
+        self.viewer_previous = None;
         if self.retire_viewer_preview().is_some() {
             self.viewer_index = None;
             self.texture = None;
@@ -6535,6 +6601,7 @@ impl Gallery {
     }
 
     fn reset_for_scope_change(&mut self, focus: &mut super::super::focus::Focus) {
+        self.viewer_previous = None;
         self.retire_viewer_preview();
         self.viewer_index = None;
         let was_modal = self.fullscreen
@@ -6642,10 +6709,46 @@ impl Gallery {
     }
 
     fn install_adjacent(&mut self, ctx: &egui::Context, item: ViewerItem,
-        decoded: Result<DecodedEntry, ShotError>) -> bool
+        preview: AdjacentPreview) -> bool
     {
         let Some(album) = self.album.as_mut() else { return false; };
+        let Some(index) = self.viewer_index.as_ref() else { return false; };
         if !item.matches_album(album) || !item.current() { return false; }
+        let decoded = match preview {
+            AdjacentPreview::Cached => {
+                let Some(old) = self.viewer_previous.take()
+                    .filter(|old| old.matches(&index.scope, &item, ctx)) else { return false; };
+                Ok((Some(old.texture), item.key.stamp, None))
+            }
+            AdjacentPreview::Decoded(result) => {
+                // Retire the old neighbor before allocating the incoming
+                // texture: only current plus one neighbor remain held.
+                self.viewer_previous = None;
+                result.map(|(image, stamp, duration)|
+                    (image.map(|im| ctx.load_texture("local-shot", im, egui::TextureOptions::LINEAR)), stamp, duration))
+            }
+        };
+        // The previous displayed image must itself still have its exact
+        // live witness. Never retain an error, clip, disjoint jump or old scope.
+        self.viewer_previous = if matches!(&decoded, Ok((Some(_), _, _)))
+            && item.cache_key(&index.scope).is_some()
+            && ctx.viewport_id() == egui::ViewportId::ROOT
+            && viewer_cache_neighbors(album.at, item.index, album.names.len())
+            && self.shot_error.is_none()
+        {
+            index.item(album, album.at).and_then(|shown| {
+                let key = shown.cache_key(&index.scope)?;
+                if album.inspected != Some(shown.key.stamp)
+                    || album.selected_id != Some(FileIdentity(shown.key.stamp.0, shown.key.stamp.1))
+                    || !shown.current() { return None; }
+                let texture = self.texture.as_ref()?;
+                let size = texture.size();
+                if size.contains(&0) || size[0] > 1920 || size[1] > 1200 {
+                    return None;
+                }
+                Some(ViewerCachedTexture { key, ctx: ctx.clone(), texture: texture.clone() })
+            })
+        } else { None };
         album.at = item.index;
         album.label = display_name(&album.names, album.at);
         album.inspected = None;
@@ -6659,7 +6762,7 @@ impl Gallery {
                 album.sizes[album.at] = stamp.2;
                 album.durations[album.at] = duration;
                 self.shot_error = None;
-                self.texture = image.map(|im| ctx.load_texture("local-shot", im, egui::TextureOptions::LINEAR));
+                self.texture = image;
             }
             Err(error) => {
                 self.shot_error = Some(error);
@@ -6703,6 +6806,7 @@ impl Gallery {
         if self.replay_destination_failed {
             // Do not replace a revoked explicit native receipt with an
             // ordinary album scan or other item's image.
+            self.viewer_previous = None;
             self.pending = None;
             return;
         }
@@ -6716,6 +6820,7 @@ impl Gallery {
         // Keep the modal's original item stable, including against an album reply
         // already in flight when it opened. Account/game changes must still retire it.
         if !fresh && self.has_open_confirm() {
+            self.viewer_previous = None;
             self.retire_trim_navigation();
             if self.pending.take().is_some() { self.refresh = true; }
             self.step = 0;
@@ -6785,7 +6890,16 @@ impl Gallery {
         let tab = self.tab;
         let order = self.sort;
         let front = steam && self.fullscreen && self.cloud_fullscreen.is_none() && !self.media_modal_open();
-        let front_scope = if front && self.pending_viewer.is_some() { self.viewer_scope(steam) } else { None };
+        let current_viewer_scope = if front && (self.pending_viewer.is_some() || self.viewer_previous.is_some()) {
+            self.viewer_scope(steam)
+        } else { None };
+        if self.refresh || self.viewer_previous.as_ref().is_some_and(|old|
+            Some(&old.key.scope) != current_viewer_scope.as_ref()
+                || !Arc::ptr_eq(&old.ctx.tex_manager(), &ctx.tex_manager())
+                || ctx.viewport_id() != egui::ViewportId::ROOT) {
+            self.viewer_previous = None;
+        }
+        let front_scope = if self.pending_viewer.is_some() { current_viewer_scope } else { None };
         let mut previous_intent = None;
         if self.pending.is_none() {
             self.pending_viewer = None;
@@ -6798,6 +6912,7 @@ impl Gallery {
                 if self.refresh || !same {
                     self.texture = None;
                     self.viewer_index = None;
+                    self.viewer_previous = None;
                 }
             }
         }
@@ -6817,6 +6932,7 @@ impl Gallery {
                 // don't present the completion or adopt a same-name replacement.
                 previous_intent = intent.and_then(|p| p.destination);
                 self.viewer_index = None;
+                self.viewer_previous = None;
                 self.texture = None;
                 self.refresh = true;
                 force_rescan = true;
@@ -6827,6 +6943,9 @@ impl Gallery {
             None => None,
         };
         if let Some((result, proof)) = scan {
+            // A rescan may reorder rows or replace the directory witnesses.
+            // Only the ordinary scan result can earn a fresh shown texture.
+            self.viewer_previous = None;
             self.pending_viewer = None;
             self.viewer_index = proof.filter(|index| Some(&index.scope) == self.viewer_scope(steam).as_ref());
             match result {
@@ -7068,7 +7187,11 @@ impl Gallery {
                 if Some(&index.scope) != viewer_scope.as_ref() { return None; }
                 let shown = index.item(album, album.at)?;
                 if album.inspected != Some(shown.key.stamp) { return None; }
-                Some((shown, index.item(album, dest.index)?))
+                let target = index.item(album, dest.index)?;
+                let cached = self.viewer_previous.as_ref().is_some_and(|old|
+                    viewer_cache_neighbors(album.at, target.index, album.names.len())
+                        && old.matches(&index.scope, &target, ctx));
+                Some((shown, target, cached))
             })
         } else { None };
         let (tx, rx) = oneshot::channel::<Reply>();
@@ -7100,9 +7223,9 @@ impl Gallery {
             // Preemption is cooperative. An in-progress syscall can finish, but
             // a retired request may not start the next read, process, or fallback.
             let current = || !front || !tx.is_closed();
-            if let Some((shown, target)) = fast
+            if let Some((shown, target, cached)) = fast
                 && current() && shown.current()
-                && let Some(decoded) = target.decode(&current)
+                && let Some(decoded) = target.adjacent_preview_with(cached, &current, || target.decode(&current))
                 && shown.current() && current()
             {
                 if tx.send(Reply::Adjacent(target, decoded)).is_ok() { ctx.request_repaint(); }
@@ -7519,6 +7642,7 @@ impl Gallery {
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -> f32 {
     if !admit_recording_manage_page(bp,ui,f,id){return f.view.height();}
     if bp.media.storage_visit.is_some() {
+        bp.media.viewer_previous = None;
         bp.media.crop = None;
         bp.media.clip_export = None;
         bp.media.cloud_projection.clear();
@@ -7528,6 +7652,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let visit_changed = gallery.preview_visit.replace(bp.page_focus_epoch)
         .is_some_and(|old| old != bp.page_focus_epoch);
     if visit_changed {
+        gallery.viewer_previous = None;
         gallery.shot_thumb_versions = Default::default();
         gallery.retire_viewer_preview();
         gallery.viewer_index = None;
@@ -11373,6 +11498,77 @@ mod tests {
         assert_eq!(decoded, [std::ffi::OsString::from("c.png")]);
         assert_eq!(viewer_destination_index(0, 0, 1, 1), 0);
         assert_eq!(viewer_destination_index(0, PAGE_SIZE * 2, 0, -1), PAGE_SIZE);
+    }
+
+    #[test]
+    fn w52_viewer_previous_texture_cache_rechecks_identity_and_skips_second_decode() {
+        use super::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, album, index) = w52_viewer_fixture(tmp.path());
+        let scope = index.scope.clone();
+        let ctx = egui::Context::default();
+        let mut g = Gallery {
+            album: Some(album), viewer_index: Some(index), fullscreen: true, ..Default::default()
+        };
+        let item_at = |g: &Gallery, i| g.viewer_index.as_ref().unwrap()
+            .item(g.album.as_ref().unwrap(), i).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let cold = |item: &ViewerItem, color| {
+            let stamp = item.key.stamp;
+            item.adjacent_preview_with(false, &|| true, || {
+                calls.set(calls.get() + 1);
+                Some(Ok((Some(egui::ColorImage::filled([3, 2], color)), stamp, None)))
+            }).unwrap()
+        };
+        let a = item_at(&g, 0);
+        let reply = cold(&a, egui::Color32::RED);
+        assert!(g.install_adjacent(&ctx, a, reply));
+        let a_texture = g.texture.as_ref().unwrap().id();
+        let b = item_at(&g, 1);
+        let reply = cold(&b, egui::Color32::BLUE);
+        assert!(g.install_adjacent(&ctx, b, reply));
+        let b_texture = g.texture.as_ref().unwrap().id();
+        assert_ne!(a_texture, b_texture);
+        let a = item_at(&g, 0);
+        let old = g.viewer_previous.as_ref().unwrap();
+        assert!(old.matches(&scope, &a, &ctx));
+        assert!(!old.matches(&scope, &a, &egui::Context::default()));
+        for wrong in [
+            ViewerScope { owner: scope.owner+1, ..scope.clone() },
+            ViewerScope { login: scope.login+1, ..scope.clone() },
+            ViewerScope { game: scope.game+1, ..scope.clone() },
+            ViewerScope { visit: scope.visit+1, ..scope.clone() },
+            ViewerScope { publication: scope.publication+1, ..scope.clone() },
+            ViewerScope { shared: true, ..scope.clone() },
+        ] {
+            assert!(!old.matches(&wrong, &a, &ctx));
+        }
+        assert!(a.adjacent_preview_with(true, &|| false, || panic!("cancelled cached decode")).is_none());
+        let authoritative = a.adjacent_preview_with(true, &|| true, || panic!("redundant decode")).unwrap();
+        assert!(matches!(&authoritative, AdjacentPreview::Cached));
+        assert!(g.install_adjacent(&ctx, a, authoritative));
+        assert_eq!(g.texture.as_ref().unwrap().id(), a_texture);
+        assert_eq!(g.viewer_previous.as_ref().unwrap().texture.id(), b_texture);
+        assert_eq!(calls.get(), 2, "A -> B -> A uses exactly two cold decodes/uploads");
+        assert!(viewer_cache_neighbors(0, 2, 3)); // wrap at real row boundary
+        assert!(!viewer_cache_neighbors(0, 3, 5));
+        assert!(!viewer_cache_neighbors(1, 1, 3));
+        assert!(!viewer_cache_neighbors(0, 1, 1));
+        let b = item_at(&g, 1);
+        // Cache selection can match before the worker; replacement after that
+        // selection must still deny both the worker and consumption routes.
+        assert!(g.viewer_previous.as_ref().unwrap().matches(&scope, &b, &ctx));
+        let late = b.adjacent_preview_with(true, &|| true, || panic!("redundant decode")).unwrap();
+        std::fs::write(path.join("b.png"), b"synthetic new version with different length").unwrap();
+        assert!(b.adjacent_preview_with(true, &|| true, || panic!("stale decode")).is_none());
+        assert!(!g.install_adjacent(&ctx, b, late));
+        assert_eq!(g.texture.as_ref().unwrap().id(), a_texture);
+        let _ = g.leave_fullscreen();
+        assert!(g.viewer_previous.is_none());
+        // No renderer in this synthetic fixture: consume every actual tex delta.
+        drop(g);
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        out.textures_delta.clear();
     }
 
     #[test]
