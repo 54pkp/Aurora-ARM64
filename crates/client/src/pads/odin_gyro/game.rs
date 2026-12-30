@@ -221,8 +221,11 @@ fn w52_odin_managed_output_capability_never_borrows_a_native_pad() {
 }
 
 fn supported(c: GyroConfig) -> bool {
-    c.behavior == GyroBehavior::AsMouse
-        && c == c.clamped()
+    c.behavior == GyroBehavior::AsMouse && supported_activation(c)
+}
+
+fn supported_activation(c: GyroConfig) -> bool {
+    c == c.clamped()
         && match c.activation {
             GyroActivation::AlwaysOn
             | GyroActivation::LeftTriggerPull
@@ -230,6 +233,421 @@ fn supported(c: GyroConfig) -> bool {
             GyroActivation::ButtonHold => button(c.activation_button_mask).is_some(),
             _ => false,
         }
+}
+
+/// Data from an independently authenticated *game-side* consumer binding.
+/// This is not a device/focus grant: a compositor display receipt, a vpad
+/// count or an InputPlumber capability cannot create this binding. The future
+/// single-pad consumer must bind the exact reader and launch to its own
+/// non-reused connection generation before constructing it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OwnedAnalogTicket {
+    pub launch: (u64, u64, u32, u64),
+    pub reader_generation: u64,
+    /// Generation of the actual existing pad in the game-side input reader.
+    pub pad_generation: u64,
+    pub consumer_generation: u64,
+    /// Non-reused explicit motion arm/config/calibration generation.
+    pub arm_generation: u64,
+    pub compositor_instance: String,
+    pub foreground_epoch: u32,
+    pub surface: u32,
+    pub seat: u32,
+}
+
+impl OwnedAnalogTicket {
+    fn complete(&self) -> bool {
+        let (owner, login, app, launch) = self.launch;
+        owner != 0 && login != 0 && app != 0 && launch != 0
+            && self.reader_generation != 0 && u32::try_from(self.reader_generation).is_ok()
+            && self.pad_generation != 0 && self.consumer_generation != 0
+            && self.arm_generation != 0
+            && !self.compositor_instance.is_empty() && self.compositor_instance.len() <= 1024
+            && self.foreground_epoch != 0 && self.surface != 0 && self.seat != 0
+    }
+}
+
+/// A raw game report, not the separate activity-test UI sample. The producer
+/// must obtain this from the same verified HID reader/activation observation
+/// and keep its original monotonic timestamps through the handoff. It is not
+/// sufficient to construct one from a display snapshot or repeated sampler poll.
+pub struct OwnedAnalogReport<'a> {
+    pub ticket: &'a OwnedAnalogTicket,
+    pub sequence: u64,
+    pub host_event_ns: u64,
+    pub received_at: Instant,
+    pub raw_degrees_per_second: [f32; 3],
+    pub trigger: GyroTriggerState,
+}
+
+/// Physical axes from the existing pad at the current consumer read. The
+/// independently bound pad witness is part of every actual physical sample,
+/// so a second pad's neutral frame cannot admit this source's contribution.
+pub struct OwnedAnalogPhysicalFrame<'a> {
+    pub ticket: &'a OwnedAnalogTicket,
+    pub observed_at: Instant,
+    pub axes: [i16; 2],
+}
+
+/// Bounded, in-memory receiver for one actual managed game's existing native
+/// right-stick stream. The caller supplies that same pad's fresh physical axes
+/// *after* its existing deadzone/calibration (XInput sign, +Y up). This receiver
+/// never opens devices, creates a pad, writes output, or claims a receipt.
+///
+/// There is deliberately no production caller or NativePad capability yet:
+/// a real per-game, same-device reader/output binding must supply `current`
+/// below at the final consumption boundary. In particular, do not adapt the
+/// existing mouse sink, display-only ForegroundProof, global SendEvent or the
+/// Windows-only XInput shared mapping into this boundary.
+pub struct OwnedAnalogConsumer {
+    ticket: OwnedAnalogTicket,
+    aim: pads::gyro::AimStream,
+    retired: bool,
+    manual: bool,
+    last_poll: Instant,
+    after: Instant,
+    last_report: Option<(u64, u64, Instant)>,
+    projected: Option<([i16; 2], Instant)>,
+}
+
+impl OwnedAnalogConsumer {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_millis(20);
+
+    /// The caller already has one actual consumer binding and its same-game
+    /// stationary bias (or default uncalibrated zero), not an activity bias.
+    /// Binding a new target/config/bias always requires a new non-reused
+    /// arm generation and creates a cold receiver.
+    pub fn new(
+        ticket: OwnedAnalogTicket, config: GyroConfig, bias: pads::gyro::GyroBias, now: Instant,
+    ) -> Option<Self> {
+        if !ticket.complete() || config.behavior != GyroBehavior::AsRightStick
+            || !supported_activation(config)
+            || !bias.offset_deg_s.iter().all(|axis| axis.is_finite())
+            || (!bias.calibrated && bias.offset_deg_s != [0.; 3])
+        {
+            return None;
+        }
+        let mut aim = pads::gyro::AimStream::default();
+        aim.configure(ticket.launch.2, Some(config), bias);
+        aim.retire_scope();
+        Some(Self {
+            ticket, aim, retired: false, manual: false, last_poll: now, after: now,
+            last_report: None, projected: None,
+        })
+    }
+
+    /// Drop only this receiver's contribution; never write zero over a
+    /// currently held physical stick. A retired ticket cannot reacquire.
+    pub fn revoke(&mut self) {
+        self.retired = true;
+        self.projected = None;
+        self.aim.retire_scope();
+    }
+
+    fn clear_at(&mut self, now: Instant) {
+        self.after = self.after.max(now);
+        self.projected = None;
+        self.aim.retire_scope();
+    }
+
+    /// Consume one game-side physical read. `current` must be supplied on
+    /// every read from the independently verified, still-owned binding, not
+    /// cached at the producer. Missing physical read isn't a centered stick:
+    /// return None and permanently retire this contribution. The caller must
+    /// still apply its ordinary disconnect semantics.
+    pub fn consume_frame(
+        &mut self,
+        current: Option<&OwnedAnalogTicket>,
+        physical: Option<OwnedAnalogPhysicalFrame<'_>>,
+        report: Option<OwnedAnalogReport<'_>>,
+        now: Instant,
+    ) -> Option<[i16; 2]> {
+        let Some(physical) = physical.filter(|frame| {
+            now.checked_duration_since(frame.observed_at).is_some_and(|age| age < Self::MAX_AGE)
+        }) else {
+            self.revoke();
+            return None;
+        };
+        if self.retired || now < self.last_poll || current != Some(&self.ticket)
+            || physical.ticket != &self.ticket
+        {
+            self.revoke();
+            return Some(physical.axes);
+        }
+        self.last_poll = now;
+        // Quiet input expires the prior activation as well as its projection,
+        // even if no projection was produced by its initial boundary sample.
+        // A fresh report after the gap can anchor a new scope, never skip it.
+        if self.last_report.is_some_and(|(_, _, at)| {
+            now.checked_duration_since(at).is_none_or(|age| age >= Self::MAX_AGE)
+        }) {
+            self.projected = None;
+            self.aim.retire_scope();
+        }
+        let physical = physical.axes;
+        let manual = physical != [0, 0];
+        let boundary = manual || self.manual;
+        self.manual = manual;
+        // The whole physical vector takes priority; do not add gyro onto
+        // either axis of a non-neutral physical stick. The release frame
+        // itself also cannot reuse a report generated while manual was held.
+        if boundary {
+            self.clear_at(now);
+        }
+        if let Some(report) = report {
+            let strictly_new = self.last_report.is_none_or(|(seq, ns, received)| {
+                report.sequence > seq && report.host_event_ns > ns && report.received_at > received
+            });
+            if report.ticket != &self.ticket || report.sequence == 0 || report.host_event_ns == 0
+                || !strictly_new
+                || now.checked_duration_since(report.received_at).is_none_or(|age| age >= Self::MAX_AGE)
+                || !report.raw_degrees_per_second.iter().all(|axis| axis.is_finite())
+                || ![report.trigger.left_trigger, report.trigger.right_trigger]
+                    .iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            {
+                self.clear_at(now);
+                return Some(physical);
+            }
+            // Record even a manual/gate-boundary sample, so a late repeat
+            // cannot be used after the physical stick or button is released.
+            self.last_report = Some((report.sequence, report.host_event_ns, report.received_at));
+            if boundary || report.received_at <= self.after {
+                return Some(physical);
+            }
+            if !self.aim.admit_scoped_live(true, true, true, report.trigger) {
+                self.projected = None;
+                return Some(physical);
+            }
+            let out = self.aim.gamepad(Some(report.raw_degrees_per_second), report.trigger);
+            let Some(pads::gyro::GyroOutput::RightStick { x, y }) = out else {
+                self.clear_at(now);
+                return Some(physical);
+            };
+            if !x.is_finite() || !y.is_finite() {
+                self.clear_at(now);
+                return Some(physical);
+            }
+            let axis = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            self.projected = Some(([axis(x), axis(y)], report.received_at));
+        }
+        if boundary {
+            return Some(physical);
+        }
+        // Absolute projection may remain current for at most the source
+        // report budget; duplicate reports never refresh this deadline.
+        if let Some((axes, at)) = self.projected {
+            if now.checked_duration_since(at).is_some_and(|age| age < Self::MAX_AGE) {
+                return Some(axes);
+            }
+            self.clear_at(now);
+        }
+        Some(physical)
+    }
+}
+
+#[cfg(test)]
+mod owned_analog_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn ticket() -> OwnedAnalogTicket {
+        OwnedAnalogTicket {
+            launch: (1, 2, 3, 4), reader_generation: 7, pad_generation: 6, consumer_generation: 8,
+            arm_generation: 12,
+            compositor_instance: "fixture".into(), foreground_epoch: 9, surface: 10, seat: 11,
+        }
+    }
+
+    fn config() -> GyroConfig {
+        GyroConfig {
+            behavior: GyroBehavior::AsRightStick,
+            activation: GyroActivation::ButtonHold, activation_button_mask: 0x1000,
+            sensitivity: 2.0, deadzone_deg_s: 5.0, stick_full_scale_deg_s: 180.0,
+            ..Default::default()
+        }
+    }
+
+    fn report<'a>(ticket: &'a OwnedAnalogTicket, base: Instant, seq: u64, held: bool)
+        -> OwnedAnalogReport<'a>
+    {
+        OwnedAnalogReport {
+            ticket, sequence: seq, host_event_ns: seq * 1000,
+            received_at: base + Duration::from_millis(seq),
+            raw_degrees_per_second: [0., -90., 0.],
+            trigger: GyroTriggerState { button_hold: held, ..Default::default() },
+        }
+    }
+
+    fn axes(t: &OwnedAnalogTicket, at: Instant, values: [i16; 2]) -> Option<OwnedAnalogPhysicalFrame<'_>> {
+        Some(OwnedAnalogPhysicalFrame { ticket: t, observed_at: at, axes: values })
+    }
+
+    fn frame(
+        c: &mut OwnedAnalogConsumer, t: &OwnedAnalogTicket, base: Instant, seq: u64,
+        physical: [i16; 2], held: bool,
+    ) -> [i16; 2] {
+        c.consume_frame(Some(t), axes(t, base + Duration::from_millis(seq), physical),
+            Some(report(t, base, seq, held)), base + Duration::from_millis(seq)).unwrap()
+    }
+
+    #[test]
+    fn w52_owned_analog_receiver_preserves_manual_axes_and_gate_boundaries() {
+        let t = ticket();
+        let base = Instant::now();
+        let cfg = config();
+        let bias = pads::gyro::GyroBias { calibrated: true, offset_deg_s: [0., -10., 0.] };
+        let mut c = OwnedAnalogConsumer::new(t.clone(), cfg, bias, base).unwrap();
+        assert_eq!(frame(&mut c, &t, base, 1, [0, 0], true), [0, 0]);
+        let got = frame(&mut c, &t, base, 2, [0, 0], true);
+        let pads::gyro::GyroOutput::RightStick { x, y } = pads::gyro::GyroProcessor::with_bias(cfg, bias, true)
+            .step([0., -90., 0.], GyroTriggerState { button_hold: true, ..Default::default() }, 0.0)
+        else { panic!("right-stick projection"); };
+        assert_eq!(got, [(x * 32767.).round() as i16, (y * 32767.).round() as i16]);
+        assert_ne!(got, [0, 0]);
+        assert_eq!(frame(&mut c, &t, base, 3, [-32768, 123], true), [-32768, 123]);
+        assert_eq!(frame(&mut c, &t, base, 4, [0, 234], true), [0, 234]);
+        assert_eq!(frame(&mut c, &t, base, 5, [0, 0], true), [0, 0]); // release boundary
+        assert_eq!(frame(&mut c, &t, base, 6, [0, 0], true), [0, 0]); // scope anchor
+        assert_eq!(frame(&mut c, &t, base, 7, [0, 0], true), got);
+        assert_eq!(frame(&mut c, &t, base, 8, [0, 0], false), [0, 0]);
+        assert_eq!(frame(&mut c, &t, base, 9, [0, 0], true), [0, 0]);
+        assert_eq!(frame(&mut c, &t, base, 10, [0, 0], true), got);
+        assert_eq!(c.consume_frame(Some(&t), axes(&t, base + Duration::from_millis(29), [0, 0]), None,
+            base + Duration::from_millis(29)), Some(got));
+        assert_eq!(c.consume_frame(Some(&t), axes(&t, base + Duration::from_millis(30), [0, 0]), None,
+            base + Duration::from_millis(30)), Some([0, 0])); // exact expiry
+        assert_eq!(frame(&mut c, &t, base, 31, [0, 0], true), [0, 0]);
+        assert_eq!(frame(&mut c, &t, base, 32, [0, 0], true), got);
+        c.revoke();
+        assert_eq!(frame(&mut c, &t, base, 33, [88, -99], true), [88, -99]);
+        assert_eq!(frame(&mut c, &t, base, 34, [0, 0], true), [0, 0]);
+    }
+
+    #[test]
+    fn w52_owned_analog_receiver_rejects_stale_replacement_and_missing_physical_read() {
+        let t = ticket();
+        let base = Instant::now();
+        let new = || OwnedAnalogConsumer::new(t.clone(), config(), Default::default(), base).unwrap();
+        let mut variants = Vec::new();
+        for (i, launch) in [(0, (9, 2, 3, 4)), (1, (1, 9, 3, 4)),
+            (2, (1, 2, 9, 4)), (3, (1, 2, 3, 9))] {
+            let mut other = t.clone();
+            other.launch = launch;
+            variants.push((i, other));
+        }
+        for i in 4..=11 {
+            let mut other = t.clone();
+            match i {
+                4 => other.reader_generation += 1,
+                5 => other.consumer_generation += 1,
+                6 => other.foreground_epoch += 1,
+                7 => other.surface += 1,
+                8 => other.seat += 1,
+                9 => other.compositor_instance.push('x'),
+                10 => other.pad_generation += 1,
+                11 => other.arm_generation += 1,
+                _ => unreachable!(),
+            }
+            variants.push((i, other));
+        }
+        for (i, other) in variants {
+            let mut c = new();
+            frame(&mut c, &t, base, 1, [0, 0], true);
+            assert_ne!(frame(&mut c, &t, base, 2, [0, 0], true), [0, 0]);
+            assert_eq!(c.consume_frame(Some(&other), axes(&t, base + Duration::from_millis(3), [11, -22]), Some(report(&t, base, 3, true)),
+                base + Duration::from_millis(3)), Some([11, -22]), "scope field {i}");
+            assert_eq!(frame(&mut c, &t, base, 4, [0, 0], true), [0, 0]);
+            assert_eq!(frame(&mut c, &t, base, 5, [0, 0], true), [0, 0]);
+        }
+        let mut c = new();
+        frame(&mut c, &t, base, 1, [0, 0], true);
+        assert_ne!(frame(&mut c, &t, base, 2, [0, 0], true), [0, 0]);
+        assert_eq!(c.consume_frame(Some(&t), None, Some(report(&t, base, 3, true)),
+            base + Duration::from_millis(3)), None);
+        assert_eq!(frame(&mut c, &t, base, 4, [0, 0], true), [0, 0]);
+        assert_eq!(frame(&mut c, &t, base, 5, [0, 0], true), [0, 0]);
+        let mut c = new();
+        frame(&mut c, &t, base, 1, [0, 0], true);
+        assert_ne!(frame(&mut c, &t, base, 2, [0, 0], true), [0, 0]);
+        assert_eq!(c.consume_frame(None, axes(&t, base + Duration::from_millis(3), [70, -80]), None, base + Duration::from_millis(3)),
+            Some([70, -80]));
+        assert_eq!(frame(&mut c, &t, base, 4, [0, 0], true), [0, 0]);
+        let mut other = t.clone();
+        other.pad_generation += 1;
+        let mut c = new();
+        frame(&mut c, &t, base, 1, [0, 0], true);
+        assert_ne!(frame(&mut c, &t, base, 2, [0, 0], true), [0, 0]);
+        assert_eq!(c.consume_frame(Some(&t), axes(&other, base + Duration::from_millis(3), [0, 0]),
+            Some(report(&t, base, 3, true)), base + Duration::from_millis(3)), Some([0, 0]));
+        assert_eq!(frame(&mut c, &t, base, 4, [0, 0], true), [0, 0]);
+        let mut c = new();
+        frame(&mut c, &t, base, 1, [0, 0], true);
+        assert_ne!(frame(&mut c, &t, base, 2, [0, 0], true), [0, 0]);
+        assert_eq!(c.consume_frame(Some(&t), axes(&t, base, [0, 0]),
+            Some(report(&t, base, 20, true)), base + Duration::from_millis(20)), None);
+        assert_eq!(frame(&mut c, &t, base, 21, [0, 0], true), [0, 0]);
+    }
+
+    #[test]
+    fn w52_owned_analog_receiver_rejects_pregrant_replay_and_bad_packets() {
+        let t = ticket();
+        let base = Instant::now();
+        let mut c = OwnedAnalogConsumer::new(t.clone(), config(), Default::default(), base).unwrap();
+        let old_base = base - Duration::from_millis(1);
+        assert_eq!(c.consume_frame(Some(&t), axes(&t, base, [0, 0]), Some(report(&t, old_base, 1, true)), base),
+            Some([0, 0])); // pregrant boundary
+        assert_eq!(frame(&mut c, &t, base, 2, [0, 0], true), [0, 0]);
+        let got = frame(&mut c, &t, base, 3, [0, 0], true);
+        assert_ne!(got, [0, 0]);
+        assert_eq!(c.consume_frame(Some(&t), axes(&t, base + Duration::from_millis(4), [0, 0]), Some(report(&t, base, 3, true)),
+            base + Duration::from_millis(4)), Some([0, 0]));
+        assert_eq!(frame(&mut c, &t, base, 5, [0, 0], true), [0, 0]);
+        assert_eq!(frame(&mut c, &t, base, 6, [0, 0], true), got);
+        let mut malformed = report(&t, base, 7, true);
+        malformed.raw_degrees_per_second[0] = f32::NAN;
+        assert_eq!(c.consume_frame(Some(&t), axes(&t, base + Duration::from_millis(7), [0, 0]), Some(malformed), base + Duration::from_millis(7)),
+            Some([0, 0]));
+        assert_eq!(frame(&mut c, &t, base, 8, [0, 0], true), [0, 0]);
+        assert_eq!(frame(&mut c, &t, base, 9, [0, 0], true), got);
+        let mut malformed = report(&t, base, 10, true);
+        malformed.trigger.right_trigger = f32::INFINITY;
+        assert_eq!(c.consume_frame(Some(&t), axes(&t, base + Duration::from_millis(10), [0, 0]), Some(malformed), base + Duration::from_millis(10)),
+            Some([0, 0]));
+        let mut other = t.clone();
+        other.reader_generation += 1;
+        assert_eq!(c.consume_frame(Some(&t), axes(&t, base + Duration::from_millis(11), [0, 0]), Some(report(&other, base, 11, true)),
+            base + Duration::from_millis(11)), Some([0, 0]));
+        assert_eq!(frame(&mut c, &t, base, 12, [0, 0], true), [0, 0]);
+        assert_eq!(frame(&mut c, &t, base, 13, [0, 0], true), got);
+        let mut c = OwnedAnalogConsumer::new(t.clone(), config(), Default::default(), base).unwrap();
+        assert_eq!(frame(&mut c, &t, base, 1, [0, 0], true), [0, 0]);
+        // A gap while still waiting for the first output must also re-anchor.
+        assert_eq!(frame(&mut c, &t, base, 21, [0, 0], true), [0, 0]);
+        assert_eq!(frame(&mut c, &t, base, 22, [0, 0], true), got);
+        let mut future = report(&t, base, 25, true);
+        future.host_event_ns += 1;
+        assert_eq!(c.consume_frame(Some(&t), axes(&t, base + Duration::from_millis(23), [0, 0]), Some(future),
+            base + Duration::from_millis(23)), Some([0, 0]));
+    }
+
+    #[test]
+    fn w52_owned_analog_receiver_has_no_relative_or_unproven_activation_fallback() {
+        let t = ticket();
+        let base = Instant::now();
+        for behavior in [GyroBehavior::AsMouse, GyroBehavior::AsLeftStick, GyroBehavior::AsDpad, GyroBehavior::Off] {
+            assert!(OwnedAnalogConsumer::new(t.clone(), GyroConfig { behavior, ..config() },
+                Default::default(), base).is_none());
+        }
+        for activation in [GyroActivation::StickTouch, GyroActivation::BackPaddle] {
+            assert!(OwnedAnalogConsumer::new(t.clone(), GyroConfig { activation, ..config() },
+                Default::default(), base).is_none());
+        }
+        let mut incomplete = t.clone();
+        incomplete.consumer_generation = 0;
+        assert!(OwnedAnalogConsumer::new(incomplete, config(), Default::default(), base).is_none());
+        assert_eq!(managed_output_capability(true, true), pads::GyroOutputCapability::RelativeOnly);
+        assert!(!supported(config()));
+    }
 }
 
 fn button(mask: u16) -> Option<u8> {
