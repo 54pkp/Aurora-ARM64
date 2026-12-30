@@ -57,13 +57,69 @@ fn known_rotation(s:&str)->Option<&'static str> {
         "flipped"=>Some("flipped"),"flipped-90"=>Some("flipped-90"),"flipped-180"=>Some("flipped-180"),
         "flipped-270"=>Some("flipped-270"),_=>None}
 }
-fn mode_label(r: Resolution, rotation: &str) -> String {
-    let (w,h) = match rotation { "90" | "270" | "flipped-90" | "flipped-270" => (r.height,r.width),
-        _ => (r.width,r.height) };
-    format!("{w} × {h}")
+// This is timing evidence, not a policy receipt or an input capability.
+#[derive(Clone, Copy)]
+pub(super) struct PanelMode {
+    physical: Mode,
+    rotation: &'static str,
 }
+impl PanelMode {
+    fn new(physical: Mode, rotation: &str) -> Option<Self> {
+        valid_exact_output_mode(dock_profile::OutputMode {
+            width: physical.width, height: physical.height, mhz: physical.mhz,
+        }).then_some(Self { physical, rotation: known_rotation(rotation)? })
+    }
+
+    fn guardian(s: &Readback) -> Option<Self> {
+        if s.connector != dock_profile::HANDHELD_CONNECTOR || s.generation == 0 { return None; }
+        Self::new(s.current?, &s.rotation)
+    }
+
+    fn oriented(self) -> (u32, u32) {
+        let Mode { width, height, .. } = self.physical;
+        match self.rotation {
+            "90" | "270" | "flipped-90" | "flipped-270" => (height, width),
+            _ => (width, height),
+        }
+    }
+
+    fn label(self) -> String {
+        let (width, height) = self.oriented();
+        exact_output_mode_label(dock_profile::OutputMode { width, height, mhz: self.physical.mhz })
+    }
+
+    fn note(self, status: &str) -> String {
+        let mut note = status.to_owned();
+        let Mode { width, height, .. } = self.physical;
+        // Only add the raw panel geometry when its axes differ from the
+        // oriented visible resolution. Refresh is identical in both views.
+        if self.oriented() != (width, height) {
+            if !note.is_empty() { note.push_str(" · "); }
+            note.push_str(&format!("{}: {width} × {height}", t!("Native display resolution")));
+        }
+        note
+    }
+}
+
+pub(super) fn passive_mode(context: &GameCapContext) -> Option<PanelMode> {
+    // This already-completed read-only observation enforces one powered DSI
+    // output, current wake, freshness, and no pending panel change.
+    if context.scope != LauncherOutputScope::InternalOnly { return None; }
+    let GameCapWitness::Internal { mode: (width, height, mhz), rotation, .. } =
+        *context.witness.as_ref()? else { return None; };
+    PanelMode::new(Mode { width, height, mhz }, rotation)
+}
+
 fn current_label(s: &Readback) -> String {
-    s.current.map(|m| mode_label(m.into(),&s.rotation)).unwrap_or_else(|| t!("Unknown").into())
+    PanelMode::guardian(s).map(PanelMode::label).unwrap_or_else(|| t!("Unknown").into())
+}
+
+fn choice_target(s: &Readback, choice: ModeChoice) -> Option<Mode> {
+    let resolution = match choice {
+        ModeChoice::Auto => s.preferred?,
+        ModeChoice::Override(r) => r,
+    };
+    Some(Mode { width: resolution.width, height: resolution.height, mhz: s.current?.mhz })
 }
 fn choices(s: &Readback, auto: bool) -> Vec<ModeChoice> {
     let mut out = Vec::new();
@@ -72,7 +128,8 @@ fn choices(s: &Readback, auto: bool) -> Vec<ModeChoice> {
     out
 }
 fn state_key(s: &Readback, choice: ModeChoice) -> String {
-    format!("internal:{}:{:?}:{:?}:{:?}:{:?}:{choice:?}",s.generation,s.ticket,s.current,s.rotation,s.choice)
+    format!("internal:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{choice:?}:{:?}",
+        s.generation,s.ticket,s.phase,s.current,s.rotation,s.choice,choice_target(s,choice))
 }
 fn start(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
     scope: Scope, source: &Readback, choice: ModeChoice) {
@@ -80,13 +137,8 @@ fn start(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
         || Scope::current(bp,f,ctx,launcher_output_scope(ctx)) != Some(scope)
         || !source.admits(choice) || source.choice == Some(choice) { return; }
     let Some(identity)=source.identity else {return;};
-    let Some(current)=source.current else {return;};
-    let Some(resolution)= (match choice {
-        ModeChoice::Auto=>source.preferred,
-        ModeChoice::Override(r)=>Some(r),
-    }) else {return;};
+    let Some(target)=choice_target(source,choice) else {return;};
     let Some(rotation)=known_rotation(&source.rotation) else {return;};
-    let target=Mode{width:resolution.width,height:resolution.height,mhz:current.mhz};
     if let Ok(ticket) = backend::begin(source,choice) {
         store_review(ctx, ReviewUi { scope,generation:source.generation,ticket,choice,identity,target,rotation,
             last_frame:ctx.cumulative_frame_nr(),preview_frame:None,
@@ -99,10 +151,15 @@ fn start(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
 fn step(s: &Readback, scope: Scope, include_auto: bool) -> StepAct {
     let items = choices(s,include_auto);
     let chosen = items.iter().position(|c| Some(*c)==s.choice);
-    let labels: Vec<_> = items.iter().map(|c| (state_key(s,*c), match c {
-        ModeChoice::Auto => t!("Automatic (preferred mode)").into(),
-        ModeChoice::Override(r) => mode_label(*r,&s.rotation),
-    })).collect();
+    let labels: Vec<_> = items.iter().map(|&c| {
+        let target = choice_target(s,c).and_then(|mode| PanelMode::new(mode,&s.rotation))
+            .map(PanelMode::label).unwrap_or_else(|| t!("Unknown").into());
+        let label = match c {
+            ModeChoice::Auto => format!("{}: {target}", t!("Automatic (preferred mode)")),
+            ModeChoice::Override(_) => target,
+        };
+        (state_key(s,c), label)
+    }).collect();
     let source = s.clone();
     keyed_menu_step(labels,chosen,move |bp,f,ctx,change| {
         if let ChoiceChange::Pick(index)=change
@@ -131,24 +188,27 @@ fn unavailable_reason(access: GuardAccess) -> &'static str {
         GuardAccess::ReadbackUnavailable | GuardAccess::Observed => t!("Readback unavailable"),
     }
 }
-fn guarded_rows(view: &GuardView, scope: Scope) -> Vec<Row> {
-    if view.access == GuardAccess::Observed { return idle_rows(&view.readback, scope); }
-    let s = &view.readback;
-    let mut rows = dormant(unavailable_reason(view.access));
-    // Only exact, active native DSI geometry may remain visible while its
-    // policy is not actionable. Never turn missing authority into a choice.
-    if s.connector=="DSI-1" && s.generation!=0 && s.current.is_some() && known_rotation(&s.rotation).is_some() {
-        rows.push(choice(MODE,t!("Resolution"),t!("Unavailable"),current_label(s),true,true,step_act(|_,_,_,_|{})));
+fn locked_rows(reason: &str, mode: Option<PanelMode>) -> Vec<Row> {
+    let mut rows = dormant(reason);
+    if let Some(mode) = mode {
+        rows.push(choice(MODE,t!("Resolution"),&mode.note(t!("Unavailable")),mode.label(),
+            true,true,step_act(|_,_,_,_|{})));
     }
     rows
 }
+fn guarded_rows(view: &GuardView, scope: Scope, passive: Option<PanelMode>) -> Vec<Row> {
+    if view.access == GuardAccess::Observed && view.readback.ready() { return idle_rows(&view.readback, scope); }
+    // During a pending or competing review the guardian can hold a raw old
+    // receipt; do not present that as current timing. A fresh passive
+    // observation never enables a selector, synthesizes Auto, or saves.
+    let mode = if view.access == GuardAccess::ReadbackUnavailable {
+        PanelMode::guardian(&view.readback).or(passive)
+    } else { passive };
+    locked_rows(unavailable_reason(view.access), mode)
+}
 fn idle_rows(s: &Readback, scope: Scope) -> Vec<Row> {
     if !s.ready() {
-        let mut rows=dormant(t!("Readback unavailable"));
-        if s.connector=="DSI-1" && s.generation!=0 && s.current.is_some() && known_rotation(&s.rotation).is_some() {
-            rows.push(choice(MODE,t!("Resolution"),t!("Unavailable"),current_label(s),true,true,step_act(|_,_,_,_|{})));
-        }
-        return rows;
+        return locked_rows(t!("Readback unavailable"), None);
     }
     let note = if s.choice.is_some() { "" } else { t!("Not verified") };
     let auto = match s.choice {
@@ -172,8 +232,10 @@ fn idle_rows(s: &Readback, scope: Scope) -> Vec<Row> {
         None => choice(AUTO,t!("Automatically Set Resolution"),note,t!("Not selected").into(),
             false,false,step(s,scope,true)),
     };
-    let resolution = choice(MODE,t!("Resolution"),note,current_label(s),
-        choices(s,true).is_empty(),choices(s,true).is_empty(),step(s,scope,true));
+    let mode_note = PanelMode::guardian(s).map_or_else(|| note.to_owned(), |mode| mode.note(note));
+    let locked = !choices(s,true).iter().any(|&candidate| Some(candidate) != s.choice);
+    let resolution = choice(MODE,t!("Resolution"),&mode_note,current_label(s),
+        locked,locked,step(s,scope,true));
     vec![auto,resolution]
 }
 fn preview_rows(s: &Readback, r: ReviewUi) -> Vec<Row> {
@@ -207,7 +269,8 @@ fn decide(bp: &mut BigPicture,f: &mut Frame,ctx: &egui::Context,painted: ReviewU
     ctx.request_repaint();
 }
 
-pub(super) fn rows(bp: &mut BigPicture,f: &mut Frame,ctx: &egui::Context,output:LauncherOutputScope) -> Vec<Row> {
+pub(super) fn rows(bp: &mut BigPicture,f: &mut Frame,ctx: &egui::Context,output:LauncherOutputScope,
+    passive: Option<PanelMode>) -> Vec<Row> {
     let scope=Scope::current(bp,f,ctx,output);
     let frame=ctx.cumulative_frame_nr();
     if let Some(mut r)=review(ctx) {
@@ -262,11 +325,11 @@ pub(super) fn rows(bp: &mut BigPicture,f: &mut Frame,ctx: &egui::Context,output:
         }
     }
     if output!=LauncherOutputScope::InternalOnly {return Vec::new();}
-    let Some(scope)=scope else{return dormant(t!("Not verified for this session"));};
+    let Some(scope)=scope else{return locked_rows(t!("Not verified for this session"),passive);};
     if !crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx) {return Vec::new();}
     let view=backend::guard_view();
     if let Some(delay)=view.access.repaint_after() {ctx.request_repaint_after(delay);}
-    guarded_rows(&view,scope)
+    guarded_rows(&view,scope,passive)
 }
 
 #[cfg(test)]
@@ -306,7 +369,7 @@ mod tests {
     #[test]
     fn w52_internal_resolution_native_rows_unknown_and_single_actual_geometry() {
         let mut s=fixture();
-        assert_eq!(current_label(&s),"1920 × 1080");
+        assert_eq!(current_label(&s),"1920 × 1080 @ 120.000 Hz");
         assert_eq!(choices(&s,true),vec![ModeChoice::Auto,ModeChoice::Override(s.current.unwrap().into())]);
         let rows=idle_rows(&s,scope());
         assert!(matches!(&rows[0],Row::Choice{key,value,at_start:false,at_end:false,step,..}
@@ -333,14 +396,14 @@ mod tests {
         ] {
             let view=GuardView { access, readback:Readback::unavailable("synthetic") };
             for activated in [false,true] {
-                let mut rows=guarded_rows(&view,scope());
+                let mut rows=guarded_rows(&view,scope(),None);
                 assert_eq!(rows.len(),1);
                 assert_locked_auto(rows.remove(0),reason,activated);
             }
             assert_eq!(view.access.repaint_after(), polls.then_some(std::time::Duration::from_millis(200)));
         }
         let view=GuardView { access:GuardAccess::Observed, readback:s.clone() };
-        let rows=guarded_rows(&view,scope());
+        let rows=guarded_rows(&view,scope(),None);
         assert!(matches!(&rows[0],Row::Choice{key,value,step,at_start:false,at_end:false,..}
             if key==AUTO && value==t!("Not selected") && step.menu.as_ref()
                 .is_some_and(|menu| menu.selected.is_none() && menu.entries.len()==2)));
@@ -349,20 +412,21 @@ mod tests {
         let mut known=s;
         known.choice=Some(ModeChoice::Auto);
         let view=GuardView { access:GuardAccess::Observed, readback:known.clone() };
-        assert!(matches!(&guarded_rows(&view,scope())[0],Row::Toggle{key,on:true,enabled:true,..} if key==AUTO));
+        assert!(matches!(&guarded_rows(&view,scope(),None)[0],Row::Toggle{key,on:true,enabled:true,..} if key==AUTO));
         let mut overridden=known.clone();
         overridden.choice=Some(ModeChoice::Override(overridden.current.unwrap().into()));
         let view=GuardView { access:GuardAccess::Observed, readback:overridden };
-        assert!(matches!(&guarded_rows(&view,scope())[0],Row::Toggle{key,on:false,enabled:true,..} if key==AUTO));
+        assert!(matches!(&guarded_rows(&view,scope(),None)[0],Row::Toggle{key,on:false,enabled:true,..} if key==AUTO));
         // A competing/preview receipt can retain its actual geometry, but
         // its cached Auto policy is not the current editable state and
         // no Confirm or active Auto action may emerge from this idle view.
         known.ticket=Some(12);known.phase=Phase::Preview;
+        let passive=PanelMode::guardian(&known);
         let view=GuardView { access:GuardAccess::Busy, readback:known };
-        let mut rows=guarded_rows(&view,scope());
+        let mut rows=guarded_rows(&view,scope(),passive);
         assert_eq!(rows.len(),2);
         assert!(matches!(&rows[1],Row::Choice{key,note,at_start:true,at_end:true,step,..}
-            if key==MODE && note==t!("Unavailable") && step.menu.is_none()));
+            if key==MODE && note.starts_with(t!("Unavailable")) && step.menu.is_none()));
         assert_locked_auto(rows.remove(0),t!("Busy, try again"),true);
         assert_eq!(view.access.repaint_after(),Some(std::time::Duration::from_millis(200)));
     }
@@ -379,7 +443,7 @@ mod tests {
         for access in [GuardAccess::NoChannel,GuardAccess::Disconnected,GuardAccess::Busy,
             GuardAccess::Waiting,GuardAccess::ReadbackUnavailable] {
             let view=GuardView { access, readback:stale.clone() };
-            let mut rows=guarded_rows(&view,scope());
+            let mut rows=guarded_rows(&view,scope(),PanelMode::guardian(&stale));
             assert_eq!(rows.len(),2);
             assert!(matches!(&rows[1],Row::Choice{key,at_start:true,at_end:true,step,..}
                 if key==MODE && step.menu.is_none()));
@@ -390,7 +454,7 @@ mod tests {
         let mut invalid=stale.clone();
         invalid.generation=0;
         let view=GuardView{access:GuardAccess::Observed,readback:invalid};
-        let mut rows=guarded_rows(&view,scope());
+        let mut rows=guarded_rows(&view,scope(),None);
         assert_eq!(rows.len(),1);
         assert_locked_auto(rows.remove(0),t!("Readback unavailable"),true);
         let mut current=stale.clone();
@@ -401,14 +465,14 @@ mod tests {
         current.choice=None;
         assert_eq!(current.choice,None);
         let view=GuardView{access:GuardAccess::Observed,readback:current.clone()};
-        let rows=guarded_rows(&view,scope());
+        let rows=guarded_rows(&view,scope(),None);
         assert!(matches!(&rows[0],Row::Choice{key,value,step,..}
             if key==AUTO && value==t!("Not selected") && step.menu.as_ref()
                 .is_some_and(|m| m.selected.is_none() && m.entries.len()==2)));
         for policy in [ModeChoice::Auto,ModeChoice::Override(current.current.unwrap().into())] {
             current.choice=Some(policy);
             let view=GuardView{access:GuardAccess::Observed,readback:current.clone()};
-            let Row::Toggle{key,note,on,enabled,act,..}=guarded_rows(&view,scope()).remove(0) else {
+            let Row::Toggle{key,note,on,enabled,act,..}=guarded_rows(&view,scope(),None).remove(0) else {
                 panic!("ready policy did not recover native Auto toggle");
             };
             assert_eq!(key,AUTO);
@@ -425,10 +489,71 @@ mod tests {
     }
 
     #[test]
+    fn w52_internal_passive_timing_is_read_only_across_guard_loss_and_recovery() {
+        let mut source = fixture();
+        source.current.as_mut().unwrap().mhz = 60_090;
+        let cache = OutputCache {
+            at: Some(Instant::now()), began: Some(Instant::now()), wake_epoch: 1,
+            outputs: display_ergonomics::live_output::parse(&serde_json::json!([{
+                "name":"DSI-1","active":true,"power":true,"transform":"90",
+                "current_mode":{"width":1080,"height":1920,"refresh":60090}
+            }])),
+            ..OutputCache::default()
+        };
+        // Keep the observation interval ordered independent of timer resolution.
+        let cache = OutputCache { at: cache.began, ..cache };
+        let now = Instant::now();
+        let timing = passive_mode(&launcher_game_cap_context(Some(&cache),None,now,1,None,false)).unwrap();
+        assert_eq!(timing.label(),"1920 \u{00d7} 1080 @ 60.090 Hz");
+        assert!(timing.note("").contains("1080 \u{00d7} 1920"));
+        for context in [
+            launcher_game_cap_context(Some(&cache),None,now,1,None,true),
+            launcher_game_cap_context(Some(&cache),None,now,2,None,false),
+            launcher_game_cap_context(Some(&cache),None,now+Duration::from_secs(7),1,None,false),
+        ] {
+            assert!(passive_mode(&context).is_none());
+        }
+        let mut earlier = fixture();
+        earlier.choice = Some(ModeChoice::Auto);
+        let previous_key = state_key(&earlier,ModeChoice::Auto);
+        for access in [GuardAccess::NoChannel, GuardAccess::Busy, GuardAccess::Waiting, GuardAccess::Disconnected] {
+            let view = GuardView { access, readback: earlier.clone() };
+            // An old guard receipt cannot carry its policy or timing through
+            // a busy/lost transport with no valid independent readback.
+            let mut absent = guarded_rows(&view,scope(),None);
+            assert_eq!(absent.len(),1);
+            assert_locked_auto(absent.remove(0),unavailable_reason(access),true);
+            let mut rows = guarded_rows(&view,scope(),Some(timing));
+            assert_locked_auto(rows.remove(0),unavailable_reason(access),true);
+            assert!(matches!(&rows[..],[Row::Choice{key,value,at_start:true,at_end:true,step,..}]
+                if key==MODE && value=="1920 \u{00d7} 1080 @ 60.090 Hz" && step.menu.is_none()));
+        }
+
+        source.generation += 1;
+        let native = source.current.unwrap();
+        let preferred = Resolution { width: 720, height: 1280 };
+        source.resolutions = vec![native.into(),preferred];
+        source.preferred = Some(preferred);
+        let view = GuardView { access: GuardAccess::Observed, readback: source.clone() };
+        let rows = guarded_rows(&view,scope(),Some(timing));
+        assert!(matches!(&rows[1],Row::Choice{value,step,..}
+            if value=="1920 \u{00d7} 1080 @ 60.090 Hz"
+                && step.menu.as_ref().is_some_and(|m|m.selected.is_none()
+                    && m.entries[0].1.contains("1280 \u{00d7} 720 @ 60.090 Hz")
+                    && m.entries[0].0!=m.entries[2].0
+                    && m.entries[0].0!=previous_key)));
+        // A passive timing at the same pixel size is not a policy selection;
+        // a guardian refresh-only update changes the displayed timing and keys.
+        source.current.as_mut().unwrap().mhz = 120_088;
+        assert_eq!(current_label(&source),"1920 \u{00d7} 1080 @ 120.088 Hz");
+        assert_ne!(state_key(&source,ModeChoice::Auto),state_key(&view.readback,ModeChoice::Auto));
+    }
+
+    #[test]
     fn w52_internal_auto_locked_card_uses_actual_display_scope_projection() {
         for output in [LauncherOutputScope::InternalOnly,LauncherOutputScope::External,LauncherOutputScope::Unknown] {
             let view=GuardView{access:GuardAccess::NoChannel,readback:Readback::unavailable("synthetic")};
-            let mut input=guarded_rows(&view,scope());
+            let mut input=guarded_rows(&view,scope(),None);
             input.push(choice("disp-max-game-resolution",t!("Resolution"),"",String::new(),
                 true,true,step_act(|_,_,_,_|{})));
             let actual=steam_launcher_display_rows(input,
