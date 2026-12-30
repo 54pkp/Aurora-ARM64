@@ -225,10 +225,25 @@ impl Health {
     }
 }
 
+impl Battery {
+    fn alert(self) -> bool {
+        matches!(self, Battery::Present { percent, details, .. }
+            if details.fault || details.low || percent.is_some_and(|p| p <= 15))
+    }
+
+    // Only a known healthy pack permits skipping a hidden link poll. This is
+    // not a new saver/power permission: loss, incomplete or low power merely
+    // falls back to the original full snapshot and original safety checks.
+    pub(super) fn permits_saver_link_cache(self) -> bool {
+        matches!(self, Battery::Present { percent: Some(_),
+            charge: Charge::Charging | Charge::Full | Charge::Stopped | Charge::Discharging, .. })
+            && !self.alert()
+    }
+}
+
 impl SystemStatus {
     pub(crate) fn battery_alert(&self) -> bool {
-        matches!(self.health.battery, Battery::Present { percent, details, .. }
-            if details.fault || details.low || percent.is_some_and(|p| p <= 15))
+        self.health.battery.alert()
     }
 
     /// Discharge direction from the selected pack; not inferred from level or AC power.
