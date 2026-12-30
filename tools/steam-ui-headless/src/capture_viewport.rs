@@ -334,7 +334,7 @@ mod tests {
                 Some(settings),
             );
         });
-        out.textures_delta.clear();
+        crate::test_textures::FrameTextures::default().finish(&mut out);
         assert_eq!(out.pixels_per_point, 1.25);
         let labels: Vec<_> = out
             .shapes

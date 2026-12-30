@@ -638,7 +638,7 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
                 prompts_for_family,
             );
         });
-        f_out.textures_delta.clear();
+        crate::test_textures::FrameTextures::default().finish(&mut f_out);
         assert!(f_out.shapes.len() > 10, "empty shared chrome for {family:?}");
         let texts: Vec<String> = f_out
             .shapes

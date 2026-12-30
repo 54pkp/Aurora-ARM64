@@ -7401,7 +7401,7 @@ mod tests {
                 },
             );
             let selected = find_selected_thumb(&out.shapes);
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             (witness.take_bases(), selected)
         };
 
@@ -7559,7 +7559,7 @@ mod tests {
                     });
             },
         );
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(!witness.take_bases().contains(&empty_header));
 
         now += 0.05;
@@ -7569,7 +7569,7 @@ mod tests {
                 store.media(ui, &theme, &empty_details, &[], 360.0, true);
             },
         );
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(witness.take_bases().contains(&empty_header));
         store.stop_trailer();
     }

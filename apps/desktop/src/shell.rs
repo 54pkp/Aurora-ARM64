@@ -3180,11 +3180,12 @@ fn w15_keyboard_regions_are_pass_local_and_reserve_either_dock() {
     use egui::pos2;
 
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
     let top = Rect::from_min_max(pos2(40.0, -5.0), pos2(900.0, 165.0));
     let band = Rect::from_min_max(pos2(40.0, 165.0), pos2(900.0, 220.0));
     let bottom = Rect::from_min_max(pos2(40.0, 370.0), view.max);
-    let run = |time, mut f: Option<&mut dyn FnMut(&egui::Context)>| {
+    let mut run = |time, mut f: Option<&mut dyn FnMut(&egui::Context)>| {
         let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(view),
@@ -3197,8 +3198,7 @@ fn w15_keyboard_regions_are_pass_local_and_reserve_either_dock() {
                 }
             },
         );
-        // Headless geometry fixture: no GPU consumes this frame's texture atlas.
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     };
     run(1.0, Some(&mut |ctx| {
         reserve_keyboard_rect(ctx, top);
@@ -3217,6 +3217,7 @@ fn w15_keyboard_regions_are_pass_local_and_reserve_either_dock() {
 #[test]
 fn w50_m4_shell_context_footprints_read_only_current_pass() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let other = egui::Context::default();
     let view = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(960.0, 540.0));
     let footer = Rect::from_min_max(egui::pos2(0.0, 480.0), view.max);
@@ -3249,7 +3250,7 @@ fn w50_m4_shell_context_footprints_read_only_current_pass() {
         // Leave a valid old stamp to prove that a new pass does not revive it.
         set_steam_chrome_footprint(ctx, footer, 1.42, Some(focus), true);
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     let mut out = ctx.run_ui(egui::RawInput {
         screen_rect: Some(view), time: Some(2.0), ..Default::default()
     }, |ui| {
@@ -3258,7 +3259,7 @@ fn w50_m4_shell_context_footprints_read_only_current_pass() {
         assert!(painted_keyboard_rect(ctx).is_none());
         assert_eq!(steam_notice_text_factor(ctx), 1.0);
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
 
 fn toast_expiry_delay(visible: impl Iterator<Item = f64>, now: f64) -> Option<std::time::Duration> {
@@ -3734,6 +3735,7 @@ fn w52_settings_target_toast_follows_actual_scroll_popup_replacement_and_expiry(
     // physical pixel rounding (including the fractional-DPR card boundary).
     for (scale, ppp) in [(1.0, 1.0), (1.42, 1.42), (1.5, 1.42)] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
         let theme = Theme::default();
@@ -3742,7 +3744,7 @@ fn w52_settings_target_toast_follows_actual_scroll_popup_replacement_and_expiry(
         let row_id = egui::Id::unique("anonymous-settings-fixture");
         let popup_id = egui::Id::unique("anonymous-position-fixture");
         let mut cards = vec![Toast::chat_for_test("Fixture contact A", "Anonymous activity A", 5.0)];
-        let frame = |cards: &mut Vec<Toast>, root_focus: &mut Focus, popup_focus: &mut Focus,
+        let mut frame = |cards: &mut Vec<Toast>, root_focus: &mut Focus, popup_focus: &mut Focus,
                      now, row: Option<(Rect, Rect)>, popup, reduced, title: &str, text: &str| {
             let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() };
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
@@ -3786,7 +3788,7 @@ fn w52_settings_target_toast_follows_actual_scroll_popup_replacement_and_expiry(
                     ToastCorner::TopRight, now, None);
                 assert_eq!((root_focus.current, popup_focus.current), before);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let ink = |wanted: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(t) if t.galley.job.text == wanted => {
                     assert!(!t.galley.elided);
@@ -3866,6 +3868,7 @@ fn w52_global_toast_corner_uses_actual_header_first_row_switch_and_hud() {
         [ToastCorner::default(), BottomRight, TopLeft, BottomLeft].map(move |c| (s, c)))
     {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut cards = vec![Toast::feedback_for_test(title, body, 5.0)];
         let focus_id = egui::Id::unique("w52-synthetic-toast-form-focus");
@@ -3904,6 +3907,7 @@ fn w52_global_toast_corner_uses_actual_header_first_row_switch_and_hud() {
                     corner, now, cover.then_some(screen));
                 assert_eq!(ui.ctx().memory(|m| m.focused()), Some(focus_id));
             });
+            textures.finish(&mut out);
             let mut seen_title = None;
             let mut seen_body = false;
             for shape in &out.shapes {
@@ -3925,7 +3929,6 @@ fn w52_global_toast_corner_uses_actual_header_first_row_switch_and_hud() {
                     }
                 }
             }
-            out.textures_delta.clear();
             seen_title.filter(|_| seen_body).map(|clip| (clip, measured, pixels_per_point))
         };
         let _ = frame(0.5, false);
@@ -3950,6 +3953,7 @@ fn w52_global_toast_corner_uses_actual_header_first_row_switch_and_hud() {
 #[test]
 fn w52_notice_header_form_footprints_follow_current_viewport_pass() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let root = egui::ViewportId::ROOT;
     let child = egui::ViewportId::from_hash_of("toast-header-form-isolated");
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 540.0));
@@ -3990,7 +3994,7 @@ fn w52_notice_header_form_footprints_follow_current_viewport_pass() {
                 assert_eq!(f.switches, vec![row]);
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 }
 
@@ -3998,6 +4002,7 @@ fn w52_notice_header_form_footprints_follow_current_viewport_pass() {
 #[test]
 fn w50_toast_paint_receipts_isolate_same_context_viewports_and_retire_after_pass() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let root = egui::ViewportId::ROOT;
     let other = egui::ViewportId::from_hash_of("w50-toast-another-viewport");
     let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 540.0));
@@ -4027,7 +4032,7 @@ fn w50_toast_paint_receipts_isolate_same_context_viewports_and_retire_after_pass
             assert_eq!(painted_qam_panel_rect(ctx), qam);
             assert_eq!(painted_controller_notice_row(ctx), controller);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 }
 
@@ -4035,6 +4040,7 @@ fn w50_toast_paint_receipts_isolate_same_context_viewports_and_retire_after_pass
 #[test]
 fn w50_toast_paint_receipts_both_surfaces_retire_on_recreated_viewport() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let root = egui::ViewportId::ROOT;
     let other = egui::ViewportId::from_hash_of("w50-toast-recreated-viewport");
     let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 540.0));
@@ -4063,7 +4069,7 @@ fn w50_toast_paint_receipts_both_surfaces_retire_on_recreated_viewport() {
                 assert_eq!(painted_controller_notice_row(ctx), Some(row));
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 }
 
@@ -4071,6 +4077,7 @@ fn w50_toast_paint_receipts_both_surfaces_retire_on_recreated_viewport() {
 #[test]
 fn w50_toast_paint_receipts_retire_across_actual_multipass_but_union_within_pass() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ctx.options_mut(|opts| opts.max_passes = std::num::NonZeroUsize::new(2).unwrap());
     let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 540.0));
     let panel = Rect::from_min_max(egui::pos2(540.0, 0.0), egui::pos2(960.0, 500.0));
@@ -4106,7 +4113,7 @@ fn w50_toast_paint_receipts_retire_across_actual_multipass_but_union_within_pass
         }
         passes += 1;
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     assert_eq!(passes, 2);
     assert!(painted_qam_panel_rect(&ctx).is_none());
     assert!(painted_controller_notice_row(&ctx).is_none());
@@ -4187,7 +4194,7 @@ fn m29l_left_drawer_toasts_replay_real_paint_and_keep_deadline() {
             for (_, clip, ink) in [toast, details].into_iter().flatten() {
                 assert!(ink.is_positive() && clip.expand(0.01).contains_rect(ink), "complete text ink");
             }
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             (drawer, toast)
         };
         let _ = frame(0.1, None, true); // Let the toast Area measure once.
@@ -4238,6 +4245,7 @@ fn w50_qam_toast_actual_slot_avoids_panel_motion_and_restores_corner_without_new
     let theme = Theme::default();
     for (scale, width) in [(1.0, 1280.0), (1.3, 1600.0), (1.5, 1920.0), (1.42, 1920.0)] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let other = egui::Context::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width, 980.0));
@@ -4264,13 +4272,13 @@ fn w50_qam_toast_actual_slot_avoids_panel_motion_and_restores_corner_without_new
                     reduced, true, ToastCorner::BottomRight, now, None);
                 assert_eq!(ui.ctx().memory(|m| m.focused()), Some(editor));
             });
+            textures.finish(&mut out);
             let painted = out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.job.text == "W50 QAM synthetic notice" => {
                     Some((text.pos.x, shape.clip_rect))
                 }
                 _ => None,
             });
-            out.textures_delta.clear();
             painted
         };
         let initial = slab(width * 0.85);
@@ -4298,6 +4306,7 @@ fn w52_keyboard_notice_replacement_free_slot_and_same_deadline() {
     use KeyboardNoticeRegion as R;
     for dpr in [1.0,1.42,1.5] {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let theme=Theme::default();
         let screen=Rect::from_min_size(egui::pos2(0.0,0.0), vec2(1200.0,900.0));
@@ -4327,12 +4336,12 @@ fn w52_keyboard_notice_replacement_free_slot_and_same_deadline() {
                 assert_eq!(ctx.memory(|mem|mem.focused()),focus);
                 assert!(painted_keyboard_rect(ui.ctx()).is_none());
             });
+            textures.finish(&mut out);
             let result=out.shapes.iter().find_map(|shape|match &shape.shape{
                 egui::Shape::Text(text) if text.galley.job.text=="Synthetic keyboard notice" =>
                     Some((text.pos,shape.clip_rect)),
                 _=>None
             });
-            out.textures_delta.clear();
             result
         };
         let _=frame(0.5,false,false);
@@ -4352,6 +4361,7 @@ fn w50_controller_protected_painted_row_avoids_toast_without_focus_or_deadline_c
     use crate::app::Toast;
     use crate::bigpicture::system::notif_rules::ToastCorner;
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     let theme = Theme::default();
     let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1200.0, 900.0));
@@ -4375,12 +4385,12 @@ fn w50_controller_protected_painted_row_avoids_toast_without_focus_or_deadline_c
                 true, true, ToastCorner::BottomRight, now, None);
             assert_eq!(ui.ctx().memory(|mem| mem.focused()), focus_before);
         });
+        textures.finish(&mut out);
         let painted = out.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Text(text) if text.galley.job.text == "W50 controller synthetic" =>
                 Some((text.pos, shape.clip_rect)),
             _ => None,
         });
-        out.textures_delta.clear();
         painted
     };
     let _ = frame(0.5, None);
@@ -4417,6 +4427,7 @@ fn w52_controller_top_single_painted_control_avoids_toast(control: ControllerNot
         }
     }
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     let theme = Theme::default();
     let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
@@ -4457,9 +4468,7 @@ fn w52_controller_top_single_painted_control_avoids_toast(control: ControllerNot
             assert_eq!(ui.ctx().memory(|mem| mem.focused()), focused);
             assert_eq!(focused, Some(focus_id));
         });
-        // No backend consumes this returned frame; retire the atlas receipt
-        // before strict shape assertions so a real failure is diagnosable.
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         // A real synthetic control shape is on screen; not merely an
         // arbitrary reservation with no actual paint receipt.
         if let Some(r) = protected {
@@ -4553,6 +4562,7 @@ fn w52_controller_top_notice_avoids_help_and_both_hints_without_union_or_new_foc
     use crate::app::Toast;
     use crate::bigpicture::system::notif_rules::ToastCorner;
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     let theme = Theme::default();
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -4590,6 +4600,7 @@ fn w52_controller_top_notice_avoids_help_and_both_hints_without_union_or_new_foc
                 ToastCorner::TopRight, now, None);
             assert_eq!(ctx.memory(|mem| mem.focused()), before);
         });
+        textures.finish(&mut out);
         let mut seen_title = None;
         let mut seen_body = false;
         for shape in &out.shapes {
@@ -4608,7 +4619,6 @@ fn w52_controller_top_notice_avoids_help_and_both_hints_without_union_or_new_foc
                 }
             }
         }
-        out.textures_delta.clear();
         seen_title.filter(|_| seen_body)
     };
     let _ = frame(0.5, false);
@@ -4634,6 +4644,7 @@ fn w52_storage_capacity_toast_preserves_visible_ink_focus_and_deadline() {
     let theme = Theme::default();
     for (scale, width) in [(1.0, 1280.0), (1.42, 1920.0), (1.5, 620.0)] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let other = egui::Context::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width, 980.0));
@@ -4660,6 +4671,7 @@ fn w52_storage_capacity_toast_preserves_visible_ink_focus_and_deadline() {
                     true, true, ToastCorner::BottomRight, now, None);
                 assert_eq!(ui.ctx().memory(|m| m.focused()), Some(editor));
             });
+            textures.finish(&mut out);
             let title = out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.job.text == "W52 storage fixture" => {
                     let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
@@ -4676,7 +4688,6 @@ fn w52_storage_capacity_toast_preserves_visible_ink_focus_and_deadline() {
                 }
                 _ => None,
             });
-            out.textures_delta.clear();
             title.zip(body)
         };
         let _ = frame(0.25, &[]);
@@ -4717,6 +4728,7 @@ fn w21_root_toast_avoids_current_banner_hud_focus_and_keeps_original_expiry() {
 
     for steam in [true, false] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut cards = vec![Toast::feedback_for_test("W21 synthetic toast", "original deadline", 5.0)];
         let mut paint = |now, rect| {
             let mut out = ctx.run_ui(egui::RawInput {
@@ -4729,14 +4741,13 @@ fn w21_root_toast_avoids_current_banner_hud_focus_and_keeps_original_expiry() {
                 render_toasts(&mut cards, ui.ctx(), &theme, 48.0, 1.0, steam, true, true,
                     ToastCorner::TopLeft, now, rect);
             });
+            textures.finish(&mut out);
             let clip = out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(t) if t.galley.job.text == "W21 synthetic toast" => {
                     Some(shape.clip_rect)
                 }
                 _ => None,
             });
-            // The synthetic frame has no renderer to upload its texture deltas.
-            out.textures_delta.clear();
             clip
         };
         let _ = paint(1.0, Some(banner));
@@ -4842,23 +4853,26 @@ fn w52_verified_screenshot_tickets_keep_independent_deadlines_without_text_ident
 #[test]
 fn w12_steam_chrome_exclusions_expire_even_at_an_identical_ui_time() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let view = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 500.0));
     let footer = egui::Rect::from_min_max(egui::pos2(0.0, 450.0), view.max);
     let raw = || egui::RawInput { screen_rect: Some(view), time: Some(5.0), ..Default::default() };
-    ctx.run_ui(raw(), |ui| {
+    let mut out = ctx.run_ui(raw(), |ui| {
         set_steam_chrome_footprint(ui.ctx(), footer, 1.3, None, false);
         set_toast_top_inset(ui.ctx(), Some(54.0));
         set_level_hud_exclusion(ui.ctx(), Some(footer));
         assert_eq!(steam_footer_safe_rect(ui.ctx()), Some(footer));
         assert_eq!(steam_notice_text_factor(ui.ctx()), 1.3);
         assert_eq!(toast_top_inset(ui.ctx()), Some(54.0));
-    }).textures_delta.clear();
-    ctx.run_ui(raw(), |ui| {
+    });
+    textures.finish(&mut out);
+    let mut out = ctx.run_ui(raw(), |ui| {
         assert_eq!(steam_footer_safe_rect(ui.ctx()), None);
         assert_eq!(steam_notice_text_factor(ui.ctx()), 1.0);
         assert_eq!(toast_top_inset(ui.ctx()), None);
         assert_eq!(level_hud_exclusion(ui.ctx()), None);
-    }).textures_delta.clear();
+    });
+    textures.finish(&mut out);
 }
 
 #[cfg(test)]
@@ -5742,6 +5756,7 @@ mod tests {
     fn w120_shell_only_steam_game_mode_moves_the_real_redacted_toast() {
         use crate::bigpicture::system::notif_rules::ToastCorner;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let theme = Theme::default();
         let mut cards = vec![crate::app::Toast::chat_for_test("PRIVATE-SENDER", "PRIVATE-BODY", 5.0)];
         let label = i18n::tr_dyn("New chat messages");
@@ -5750,7 +5765,7 @@ mod tests {
                 egui::Pos2::ZERO, vec2(1000.0, 700.0))), ..Default::default() }, |ui| {
                 render_toasts(&mut cards, ui.ctx(), &theme, 48.0, 1.0, steam, reduced, true, corner, now, None);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let mut x = None;
             for shape in &out.shapes {
                 if let egui::Shape::Text(t) = &shape.shape {
@@ -5776,6 +5791,7 @@ mod tests {
     #[test]
     fn live_toast_popups_redact_chat_body_and_never_steal_or_trap_focus() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let theme = Theme::default();
         let editor_id = egui::Id::unique("focused-chat-input");
         let mut toasts = vec![
@@ -5792,7 +5808,7 @@ mod tests {
                 render_toasts(&mut toasts, ui.ctx(), &theme, 48.0, 1.0, false, false, true,
                     crate::bigpicture::system::notif_rules::ToastCorner::BottomRight, now, None);
             });
-            out.textures_delta.clear(); // Headless: no GPU consumes the font atlas.
+            textures.finish(&mut out);
             out
         };
         let _ = frame(0.5, true);
@@ -5821,6 +5837,7 @@ mod tests {
     #[test]
     fn activate_dialog_closes_on_escape_and_back_without_side_effects() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let theme = Theme::default();
         let mut dlg = crate::app::Activate {
             key: "AAAAA-BBBBB-CCCCC".into(),
@@ -5831,9 +5848,10 @@ mod tests {
 
         // First frame opens the modal cleanly without closing.
         let mut closed = false;
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| activated.push(k));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert!(!closed);
         assert!(activated.is_empty());
 
@@ -5848,10 +5866,11 @@ mod tests {
             }],
             ..Default::default()
         };
-        ctx.run_ui(esc_input, |ui| {
+        let mut out = ctx.run_ui(esc_input, |ui| {
             closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| activated.push(k));
             assert!(!ui.input(|i| i.key_pressed(egui::Key::Escape)));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert!(closed);
         assert!(!dlg.busy);
         assert!(activated.is_empty());
@@ -5867,9 +5886,10 @@ mod tests {
             }],
             ..Default::default()
         };
-        ctx.run_ui(back_input, |ui| {
+        let mut out = ctx.run_ui(back_input, |ui| {
             closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| activated.push(k));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert!(closed);
         assert!(activated.is_empty());
     }
@@ -5877,6 +5897,7 @@ mod tests {
     #[test]
     fn focused_activation_editor_esc_closes_before_edit_or_command_and_leaves_subpopups_first() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let theme = Theme::default();
         let field = egui::Id::unique("activate-product-key-input");
         let popup = egui::Id::unique("activation-test-child");
@@ -5886,18 +5907,20 @@ mod tests {
         let esc = || egui::RawInput { events: vec![egui::Event::Key {
             key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
         }], ..Default::default() };
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| commands.push(k));
             ui.memory_mut(|m| m.request_focus(field));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert!(!closed && ctx.memory(|m| m.has_focus(field)));
 
-        ctx.run_ui(esc(), |ui| {
+        let mut out = ctx.run_ui(esc(), |ui| {
             egui::Popup::open_id(ui.ctx(), popup);
             closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| commands.push(k));
             egui::Popup::close_id(ui.ctx(), popup);
             ui.memory_mut(|m| m.request_focus(field));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert!(!closed && commands.is_empty());
 
         let mut input = esc();
@@ -5907,46 +5930,51 @@ mod tests {
             key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
         });
         let original = dlg.key.clone();
-        ctx.run_ui(input, |ui| {
+        let mut out = ctx.run_ui(input, |ui| {
             closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| commands.push(k));
             assert!(!ui.input(|i| i.key_pressed(egui::Key::Escape)));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert!(closed && commands.is_empty());
         assert_eq!(dlg.key, original);
         assert!(!dlg.busy && ctx.memory(|m| m.focused()).is_none());
 
         dlg.busy = true;
-        ctx.run_ui(esc(), |ui| {
+        let mut out = ctx.run_ui(esc(), |ui| {
             closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| commands.push(k));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert!(closed && !dlg.busy && commands.is_empty());
     }
 
     #[test]
     fn activation_back_restores_invoker_and_reopen_discards_stale_result() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let theme = Theme::default();
         let mut dlg = crate::app::Activate::default();
         let opener = egui::Id::unique("activation-invoker");
         let field = egui::Id::unique("activate-product-key-input");
         for button in [egui::PointerButton::Extra1, egui::PointerButton::Extra2] {
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.memory_mut(|m| m.request_focus(opener));
                 dlg.busy = true;
                 dlg.result = Some(Err("stale".into()));
                 assert!(!show_activate_dialog(ui.ctx(), &theme, &mut dlg, |_| panic!("unexpected dispatch")));
                 assert!(ui.memory(|m| m.has_focus(field)));
                 assert!(!dlg.busy && dlg.result.is_none());
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             let input = egui::RawInput { events: vec![
                 egui::Event::Text("SHOULD-NOT-APPEAR".into()),
                 egui::Event::PointerButton { pos: egui::pos2(12.0, 12.0), button, pressed: true, modifiers: egui::Modifiers::NONE },
             ], ..Default::default() };
-            ctx.run_ui(input, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
                 assert!(show_activate_dialog(ui.ctx(), &theme, &mut dlg, |_| panic!("unexpected dispatch")));
                 assert!(ui.memory(|m| m.has_focus(opener)));
                 assert!(dlg.key.is_empty());
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 

@@ -279,6 +279,7 @@ fn w52_qam_audio_existing_slider_routes_a_and_exact_icon_without_gain_or_stale_t
     for scale in [1.0, 1.42, 1.5] {
         for direction in [AudioDirection::Output, AudioDirection::Input] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 1200.));
             let pane = Rect::from_min_size(egui::pos2(300., 100.), egui::vec2(440., 1000.));
             let span = panel_paint::qam_content_span(pane, scale);
@@ -306,7 +307,7 @@ fn w52_qam_audio_existing_slider_routes_a_and_exact_icon_without_gain_or_stale_t
                         pane, viewport, pane.top(), scale, true, false, Place::Page, &model, availability, drag).1;
                     focus.end(&[row_id("brightness")], row_id("brightness"));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 got
             };
             let edge = |finger, down| vec![
@@ -582,6 +583,7 @@ fn w52_bluetooth_nav_real_paint_requires_current_whole_row_and_same_contact() {
     for scale in [1.0, 1.42, 1.5] {
         for entry in [BluetoothSettingsEntry::AddDevice, BluetoothSettingsEntry::Options] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1200.0));
             let pane = Rect::from_min_size(egui::pos2(300.0, 100.0), egui::vec2(440.0, 1000.0));
             let span = panel_paint::qam_content_span(pane, scale);
@@ -610,7 +612,7 @@ fn w52_bluetooth_nav_real_paint_requires_current_whole_row_and_same_contact() {
                         pane.top(), frame_scale.get(), active, false, Place::Page, &current, availability, drag).1;
                     focus.end(&[row_id("system-bluetooth")], row_id("system-bluetooth"));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 got
             };
             let edge = |finger, down| vec![
@@ -2367,6 +2369,7 @@ impl OutputRouteLabelLine {
 #[test]
 fn w52_output_badge_stays_inside_actual_row_at_nominal_narrow_and_auto_scales() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(450.0, 310.0));
     let long = "Same long common prefix stretching beyond this audio column ".repeat(4);
     for scale in [1.0, 1.25, 1.5, 1.42] {
@@ -2389,7 +2392,7 @@ fn w52_output_badge_stays_inside_actual_row_at_nominal_narrow_and_auto_scales() 
             assert!(!tiny_line.badge_fits(&p, 12));
             assert!(tiny_line.draw(&p, &long, Some(12), true, egui::Color32::WHITE).is_none());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(badges.len(), 4);
         for num in ["#1", "#2", "#12", "#23"] {
             assert!(out.shapes.iter().any(|shape| {
@@ -2556,6 +2559,7 @@ mod tests {
     #[test]
     fn w50_row_reveal_native_audio_read_uses_the_current_real_context_pass() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut first = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             assert!(current_row_reveal_pass(ctx).is_none());
@@ -2570,15 +2574,16 @@ mod tests {
             assert!(!next.manual);
         });
         // The no-backend fixture proves frame-local state, not texture delivery.
-        first.textures_delta.clear();
+        textures.finish(&mut first);
         let mut next = ctx.run_ui(Default::default(), |ui| {
             assert!(current_row_reveal_pass(ui.ctx()).is_none(), "no prior-pass receipt");
         });
-        next.textures_delta.clear();
+        textures.finish(&mut next);
     }
 
     struct RevealHarness {
         ctx: egui::Context,
+        textures: crate::test_textures::FrameTextures,
         focus: Focus,
         viewport: Rect,
         model: QuickSettingsSectionsModel,
@@ -2598,6 +2603,7 @@ mod tests {
             let scale = 1.42 * 1.30;
             Self {
                 ctx: egui::Context::default(),
+                textures: crate::test_textures::FrameTextures::default(),
                 focus: Focus::default(),
                 viewport: Rect::from_min_size(egui::pos2(300.0, 100.0), vec2(width, view_css * scale)),
                 model: QuickSettingsSectionsModel {
@@ -2633,7 +2639,7 @@ mod tests {
             let pos = scroll_css * self.scale;
             self.now += 0.025;
             let mut result = (None, false, None);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(self.now),
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(self.now),
                 events, ..Default::default() }, |ui| {
                 let frame = rail::begin_focus(ui, &mut self.focus, rail::RailInput {
                     preferred_entry: &[], visible_tabs: &[self.tab], active_tab: self.tab,
@@ -2696,7 +2702,8 @@ mod tests {
                     }
                 }
                 result = (offer, settled, intent);
-            }).textures_delta.clear();
+            });
+            self.textures.finish(&mut out);
             result
         }
     }
@@ -2752,9 +2759,10 @@ mod tests {
         for s in [1.0_f32, 1.42, 1.5] {
             for (air, wifi, reason) in labels {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
                 paint::set_reduced_motion_ctx(&ctx, true);
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     let pane = Rect::from_min_size(Pos2::new(100.0, 0.0), vec2(260.0 * s, 700.0 * s));
                     let span = egui::Rangef::new(pane.left() + 16.0 * s, pane.right() - 16.0 * s);
                     let availability = QuickSettingsAvailability {
@@ -2788,7 +2796,8 @@ mod tests {
                     assert!(action.is_none());
                     assert!(!focus.exists(row_id("system-airplane")));
                     assert!(!focus.exists(row_id("system-wifi")));
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
             }
         }
     }
@@ -3207,6 +3216,7 @@ mod tests {
         for scale in [1.42_f32, 1.42 * 1.25, 1.42 * 1.50, 1.42 * 1.30] {
             for replace_endpoint in [false, true] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let h = RevealHarness::new(true, 280.0, 420.0);
                 let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
                 let pane = Rect::from_min_size(
@@ -3217,7 +3227,7 @@ mod tests {
                 let mut frame = |render: bool, endpoint: Option<u64>, step: i32| {
                     let mut intent = None;
                     let mut proof = None;
-                    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                         if !render { return; }
                         focus.current = Some(volume);
                         focus.begin(ui, None, true);
@@ -3236,7 +3246,8 @@ mod tests {
                         );
                         assert!(focus.exists(volume));
                         proof = painted_level(&ctx, "volume").map(|p| p.endpoint);
-                    }).textures_delta.clear();
+                    });
+                    textures.finish(&mut out);
                     (intent, proof)
                 };
                 let name = "Same synthetic USB-C output name";
@@ -3327,7 +3338,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         ui::install_fonts(&ctx);
         for (width_css, scale) in [(268.0, 1.42), (65.0, 1.42 * 1.30)] {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let pane = Rect::from_min_size(egui::pos2(300.0, 100.0),
                     vec2((width_css + 32.0) * scale, 590.0 * scale));
                 let span = panel_paint::qam_content_span(pane, scale);
@@ -3340,7 +3351,8 @@ mod tests {
                 assert_eq!(warned.rows[4].unwrap().rect, stock.rows[4].unwrap().rect);
                 assert!(warned.notes[0].0.bottom() <= warned.rows[5].unwrap().rect.top());
                 assert!(warned.headers[3].top() > stock.headers[3].top());
-            }).textures_delta.clear();
+            });
+            h.textures.finish(&mut out);
         }
         h.focus.current = Some(row_id("system-wifi"));
         assert_eq!(h.frame(0.0, None, true, false).2, None);
@@ -3351,6 +3363,7 @@ mod tests {
     fn m27i_qam_expanded_radio_rows_keep_guard_and_reach_auto_scale_at_uiw107_geometry() {
         crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
             let guard = t!("Wi-Fi changes blocked while SSH is active");
@@ -3366,7 +3379,7 @@ mod tests {
             let night = row_id("night-mode");
             let auto = row_id("auto-scale-ui");
             for (scale, width) in [(1.0, 300.0), (1.42, 425.0), (1.42 * 1.30, 425.0), (1.5, 235.0)] {
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     let pane = Rect::from_min_max(egui::pos2(1920.0 - width, 57.0), egui::pos2(1920.0, 1021.0));
                     let viewport = Rect::from_min_max(pane.min, egui::pos2(pane.right(),
                         pane.bottom() - panel_paint::BOTTOM_SAFE_PAD_CSS * scale));
@@ -3421,7 +3434,8 @@ mod tests {
                     // remains the reveal target, not a clipped or hidden item.
                     assert!(row.height() <= viewport.height());
                     assert!(on.end >= row.bottom());
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
             }
 
             // Real focus reveal at a short, enlarged viewport. A coalesced A
@@ -3430,12 +3444,13 @@ mod tests {
             h.viewport = Rect::from_min_size(egui::pos2(300.0, 100.0), vec2(300.0, 210.0 * h.scale));
             ui::install_fonts(&h.ctx);
             let mut night_top = 0.0;
-            h.ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = h.ctx.run_ui(egui::RawInput::default(), |ui| {
                 let span = panel_paint::qam_content_span(h.viewport, h.scale);
                 let layout = QuickRowsLayout::measured(ui.painter(), h.viewport, span, h.viewport.top(),
                     h.scale, &h.model, h.availability, quick_level_reasons(&h.model, h.availability));
                 night_top = (layout.rows[6].unwrap().rect.top() - h.viewport.top()) / h.scale;
-            }).textures_delta.clear();
+            });
+            h.textures.finish(&mut out);
             let scroll = (night_top - 150.0).max(0.0);
             h.focus.current = Some(night);
             assert_eq!(h.frame(scroll, None, false, false).2, None);
@@ -3464,15 +3479,16 @@ mod tests {
         h.availability.auto_scale_disabled = None;
         let pane = h.viewport;
         let s = h.scale;
-        let measure = |availability| {
+        let mut measure = |availability| {
             let mut measured = None;
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let span = panel_paint::qam_content_span(pane, s);
                 measured = Some(QuickRowsLayout::measured(
                     ui.painter(), pane, span, pane.top(), s, &h.model, availability,
                     quick_level_reasons(&h.model, availability),
                 ));
-            }).textures_delta.clear();
+            });
+            h.textures.finish(&mut out);
             measured.unwrap()
         };
         let guarded = measure(h.availability);
@@ -3621,6 +3637,7 @@ mod tests {
     #[test]
     fn w120_mt39_live_quick_settings_knobs_keep_independent_focus_and_step_geometry() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0));
         let mut focus = Focus::default();
         let mut sample = |time, row, can_set, step| {
@@ -3639,7 +3656,7 @@ mod tests {
                 (_, intent) = draw_quick_settings_sections(ui, &mut focus, Some(row_id(row)), step,
                     pane, screen, 20.0, 1.0, true, false, Place::Page, &model);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let knobs: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
                 egui::Shape::Circle(c) if c.fill == egui::Color32::WHITE && c.center.x > 400.0
                     && c.center.x < 520.0 && c.radius >= 12.0 => Some((c.center, c.radius)),
@@ -3671,6 +3688,7 @@ mod tests {
         let long = "Aucun accès au rétroéclairage · 回复尚未确认，请稍后重试";
         for s in [1.0_f32, 1.25, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let pane = Rect::from_min_size(egui::pos2(300.0, 0.0), vec2(114.0 * s, 650.0 * s));
             let model = QuickSettingsSectionsModel {
@@ -3718,7 +3736,7 @@ mod tests {
                 assert!(focus.exists(volume) && !focus.was_steppable(volume));
                 assert!(!focus.exists(row_id("brightness")) && intent.is_none());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Text(t) if t.galley.text() == brightness[0])));
         }
@@ -3729,6 +3747,7 @@ mod tests {
         use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
         for s in [1.0, 1.25, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 800.0));
             let pane = Rect::from_min_size(egui::pos2(420.0, 20.0), vec2(440.0, 760.0));
@@ -3786,10 +3805,10 @@ mod tests {
                             ..Default::default() });
                     result = (action, focus.exists(id), focus.was_steppable(id));
                 });
+                textures.finish(&mut out);
                 let reason = out.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Text(text) if text.galley.text().contains(t!("Microphone"))
                         && text.galley.text().contains(t!("Loading…"))));
-                out.textures_delta.clear();
                 (result, reason)
             };
             assert_eq!(frame(&model, ready, Some(1), vec![], 0).0, (None, true, true));
@@ -3851,6 +3870,7 @@ mod tests {
     #[test]
     fn w14_unknown_brightness_keeps_visible_row_but_no_value_or_step() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 700.0));
         let pane = Rect::from_min_size(egui::pos2(300.0, 0.0), vec2(300.0, 700.0));
         let mut focus = Focus::default();
@@ -3868,7 +3888,7 @@ mod tests {
             (_, intent) = draw_quick_settings_sections(ui, &mut focus, Some(id), 1,
                 pane, screen, 20.0, 1.0, true, false, Place::Page, &model);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(intent.is_none());
         assert!(!focus.exists(id));
         assert!(!focus.was_steppable(id));
@@ -3897,6 +3917,7 @@ mod tests {
         use egui::{Event, Modifiers, PointerButton};
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 700.0));
         let pane = Rect::from_min_size(egui::pos2(300.0, 0.0), vec2(300.0, 700.0));
         let mut focus = Focus::default();
@@ -3904,7 +3925,7 @@ mod tests {
         let mut frame = |events| {
             let mut intent = None;
             time += 0.02;
-            ctx.run_ui(
+            let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     time: Some(time),
@@ -3923,7 +3944,8 @@ mod tests {
                         },
                     );
                 },
-            ).textures_delta.clear();
+            );
+            textures.finish(&mut out);
             intent
         };
         let press = |pos, pressed| Event::PointerButton {
@@ -4056,6 +4078,7 @@ mod tests {
     #[test]
     fn w52_qam_stale_horizontal_step_cannot_follow_a_replaced_focus() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let pane = Rect::from_min_size(egui::pos2(600.0, 0.0), vec2(440.0, 720.0));
         let model = QuickSettingsSectionsModel {
@@ -4085,7 +4108,7 @@ mod tests {
                 assert_eq!(focus.current, Some(current));
                 assert!(focus.exists(volume));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -4139,6 +4162,7 @@ mod tests {
         for s in [1.42 * 1.25, 1.42 * 1.50] {
             for scenario in ["same", "endpoint", "visit", "unavailable", "clip"] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut focus = Focus::default();
                 let scope = QuickSettingsDragScope {
                     account: 1, login: 1, launch_epoch: 1, game: None,
@@ -4148,13 +4172,14 @@ mod tests {
                 };
                 // Seed only the presentation anchor for the immediately
                 // previous admitted touch. There is no write/drag ticket.
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     let frame = ui.ctx().cumulative_frame_nr();
                     let hold_key = ui.id().with("qam-quick-backlight-touch-focus");
                     ui.ctx().data_mut(|data| data.insert_temp(
                         hold_key, BacklightTouchFocus { scope, endpoint: 1, frame },
                     ));
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
                 let mut input_scope = scope;
                 if scenario == "visit" { input_scope.visit += 1; }
                 let model = QuickSettingsSectionsModel {
@@ -4175,7 +4200,7 @@ mod tests {
                     Event::PointerGone,
                 ];
                 let raw = egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() };
-                ctx.run_ui(raw, |ui| {
+                let mut out = ctx.run_ui(raw, |ui| {
                     focus.begin(ui, None, false);
                     focus.current = Some(brightness);
                     focus.by_pointer = true;
@@ -4189,7 +4214,8 @@ mod tests {
                     assert_eq!(intent, None, "{scenario}: release has no write lease");
                     focus.end(&[rail], rail);
                     assert_eq!(focus.current == Some(brightness), scenario == "same", "{scenario}");
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
             }
         }
     }
@@ -4205,6 +4231,7 @@ mod tests {
         for key in ["brightness", "volume"] {
             for writable in [false, true] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut focus = Focus::default();
                 let id = row_id(key);
                 let model = QuickSettingsSectionsModel {
@@ -4221,7 +4248,7 @@ mod tests {
                     auto_scale_ui: Some(false),
                 };
 
-                ctx.run_ui(
+                let mut out = ctx.run_ui(
                     egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
                     |ui| {
                         focus.current = Some(id);
@@ -4232,11 +4259,12 @@ mod tests {
                         );
                         assert!(intent.is_none());
                     },
-                ).textures_delta.clear();
+                );
+                textures.finish(&mut out);
 
                 assert!(focus.exists(id), "{key} keeps its place in reading order");
                 assert_eq!(focus.was_steppable(id), writable, "{key} capability");
-                ctx.run_ui(
+                let mut out = ctx.run_ui(
                     egui::RawInput { screen_rect: Some(screen), time: Some(1.01), ..Default::default() },
                     |ui| {
                         let frame = begin_focus(ui, &mut focus, RailInput {
@@ -4266,7 +4294,8 @@ mod tests {
                             assert!(intent.is_none());
                         }
                     },
-                ).textures_delta.clear();
+                );
+                textures.finish(&mut out);
             }
         }
     }
@@ -4293,6 +4322,7 @@ mod tests {
             auto_scale_ui: Some(true),
         };
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut focus = Focus::default();
         let mut end_y = 0.0;
         let mut intent = None;
@@ -4314,7 +4344,7 @@ mod tests {
                 &model,
             );
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(intent, Some(QuickSettingsSectionIntent::ToggleWifi(false)));
         assert!(end_y <= layout.viewport.bottom(), "end_y={end_y} exceeded viewport bottom {}", layout.viewport.bottom());
         assert!(layout.panel_rect.bottom() - end_y >= 80.0, "expected ample clearance above footer");
@@ -4354,7 +4384,8 @@ mod tests {
         ] {
             let viewport = if full { pane } else { Rect::from_min_max(pane.min, Pos2::new(pane.right(), partial_bottom)) };
             let ctx = egui::Context::default();
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let id = row_id(key);
                 let mut focus = Focus::default();
                 focus.current = Some(id);
@@ -4365,7 +4396,8 @@ mod tests {
                 );
                 assert_eq!(actual, expected, "{key}, full={full}, disabled={disabled}, paint_partial={allow_partial_bottom}");
                 assert_eq!(focus.exists(id), full && !disabled);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -4381,9 +4413,10 @@ mod tests {
         };
         for key in ["volume", "system-airplane", "system-wifi", "system-bluetooth", "auto-scale-ui"] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let id = row_id(key);
             let mut focus = Focus::default();
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.current = Some(id);
                 focus.begin(ui, None, true);
                 let (_, intent) = draw_quick_settings_sections(
@@ -4391,13 +4424,15 @@ mod tests {
                 );
                 assert_eq!(intent, None, "{key} must not emit a write without readback");
                 assert!(!focus.exists(id), "{key} must not be an input target without readback");
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w51_qam_recording_action_measures_long_localized_caption_and_status() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             for s in [1.0_f32,1.25,1.42,1.5] {
@@ -4415,12 +4450,13 @@ mod tests {
                 assert!(!row.intersects(next));
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w52_replay_help_scales_uses_real_multilingual_recording_button_measurement() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         for lang in [i18n::Lang::Russian, i18n::Lang::Spanish, i18n::Lang::French] {
             crate::builtin::with_language(lang, || {
@@ -4448,7 +4484,7 @@ mod tests {
                         }
                     }
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
             });
         }
     }
@@ -4464,7 +4500,8 @@ mod tests {
             (true, screen, true),
         ] {
             let ctx = egui::Context::default();
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let mut focus = Focus::default();
                 let id = row_id("recording-confirm");
                 focus.current = Some(id);
@@ -4472,7 +4509,8 @@ mod tests {
                 assert_eq!(draw_recording_button(ui, &mut focus, button, clip, 1.0, Place::Page,
                     "recording-confirm", icons::PLAY, "Confirm", "", enabled), expect);
                 assert_eq!(focus.exists(id), expect);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -4488,12 +4526,13 @@ mod tests {
                 (false, true, true, false),
             ] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut focus = Focus::default();
                 let model = QuickSettingsModel {
                     do_not_disturb: enabled,
                 };
                 let mut action = None;
-                ctx.run_ui(
+                let mut out = ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(screen),
                         ..Default::default()
@@ -4503,9 +4542,8 @@ mod tests {
                         focus.begin(ui, None, pressed);
                         action = draw(ui, &mut focus, rect, screen, 1.0, active, &model);
                     },
-                )
-                .textures_delta
-                .clear();
+                );
+                textures.finish(&mut out);
                 assert_eq!(focus.exists(dnd_id()), active);
                 assert_eq!(
                     action,
@@ -4519,10 +4557,11 @@ mod tests {
     #[test]
     fn covered_duplicate_leaves_confirm_for_the_single_owning_navigation_row() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640., 360.));
         let target = QuickSettingsNavigation::OpenGeneralSettings;
         let mut f = Focus::default();
-        ctx.run_ui(
+        let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
@@ -4537,9 +4576,8 @@ mod tests {
                 assert_eq!(draw(true), Some(target));
                 assert_eq!(draw(true), None);
             },
-        )
-        .textures_delta
-        .clear();
+        );
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -4559,9 +4597,10 @@ mod tests {
                 (true, true, Id::unique(("bp-qa", "offline")), None),
             ] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut focus = Focus::default();
                 let mut action = None;
-                ctx.run_ui(
+                let mut out = ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(screen),
                         ..Default::default()
@@ -4580,9 +4619,8 @@ mod tests {
                             target,
                         );
                     },
-                )
-                .textures_delta
-                .clear();
+                );
+                textures.finish(&mut out);
                 assert_eq!(focus.exists(id), active);
                 assert_eq!(action, expect);
             }

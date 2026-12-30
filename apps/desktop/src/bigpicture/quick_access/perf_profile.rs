@@ -9644,6 +9644,7 @@ fn w52_scope_caption_reserves_full_localized_height_above_actual_fps_rail() {
     for s in [1.0_f32, 1.25, 1.42, 1.5] {
         for pane_width in [492.0_f32, 660.0, 142.0] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let theme = ui::Theme::daylight();
             let span = egui::Rangef::new(90.0, 90.0 + pane_width - 32.0 * s);
@@ -9671,7 +9672,7 @@ fn w52_scope_caption_reserves_full_localized_height_above_actual_fps_rail() {
                     measured = (caption_top, rail.top());
                     if pane_width >= 492.0 { assert!(rail.is_positive()); }
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let caption = out.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Text(t) if t.galley.text() == text => Some((t, shape.clip_rect)),
                     _ => None,
@@ -9721,6 +9722,7 @@ fn w30_perf_launch_help_is_explicit_complete_and_scope_bound() {
 
     for s in [1.0_f32, 1.42, 1.5] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = egui::Rect::from_min_size(pos2(0., 0.), vec2(1920., 1080.));
@@ -9759,7 +9761,7 @@ fn w30_perf_launch_help_is_explicit_complete_and_scope_bound() {
                     }
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (help.open, height, focus.focused())
         };
         let (closed, baseline, target) = frame(false, screen, vec![]);
@@ -9793,6 +9795,7 @@ fn w30_perf_launch_help_is_explicit_complete_and_scope_bound() {
 fn w52_perf_info_reader_uses_presented_help_state_and_back_returns_focus() {
     use super::super::focus::{Place, reader::{self, Effect}};
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     paint::set_reduced_motion_ctx(&ctx, true);
     assert!(super::is_steam_skin(&ctx), "default SteamGameMode path");
@@ -9810,7 +9813,7 @@ fn w52_perf_info_reader_uses_presented_help_state_and_back_returns_focus() {
         revision: 4, visit: Some(5), profile: ProfileScope::PerGame(3),
     };
     let scope = reader::Scope { owner: 1, login: 2, visit: 5, layer: reader::Layer::Qam };
-    let paint = |drawer: &mut super::QuickAccess, clip, enabled, tearing_on| {
+    let mut paint = |drawer: &mut super::QuickAccess, clip, enabled, tearing_on| {
         let mut effect = Effect::None;
         let input = std::mem::take(&mut drawer.pending);
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
@@ -9840,7 +9843,7 @@ fn w52_perf_info_reader_uses_presented_help_state_and_back_returns_focus() {
                 selection
             };
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         effect
     };
 
@@ -9884,7 +9887,7 @@ fn w52_perf_info_reader_uses_presented_help_state_and_back_returns_focus() {
     // One retained presentation per step; changing language on the same
     // visible row is not a focus transition and must not need a new click.
     use i18n::Lang::{French, Spanish};
-    let paint_in = |drawer: &mut super::QuickAccess, lang, enabled| {
+    let mut paint_in = |drawer: &mut super::QuickAccess, lang, enabled| {
         crate::builtin::with_language(lang, || paint(drawer, screen, enabled, false))
     };
     assert_eq!(paint_in(&mut drawer, French, false), Effect::Cancel);
@@ -9940,6 +9943,7 @@ fn w17_view_mode_real_focus_uses_face_and_consumes_one_activation() {
         (1.42,1518.8499756,1899.4099121), (1.4375,1518.8499756,1904.0999756),
     ] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = egui::Rect::from_min_size(pos2(0., 0.), vec2(1920., 1080.));
@@ -9982,7 +9986,7 @@ fn w17_view_mode_real_focus_uses_face_and_consumes_one_activation() {
                 assert_eq!(rows.focus.focused(), Some((registered, place)));
                 assert!(super::end_qam_perf_edits(ui.ctx()).is_none());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(activations <= 1, "a frame may toggle once, even if egui repaints it");
             if activations == 1 { basic = !basic; }
             activations == 1
@@ -10030,6 +10034,7 @@ fn w52_qam_view_boundary_paints_old_body_once_and_rejects_retired_owner() {
     for (width, scale) in [(660.0_f32, 1.0_f32), (855.0, 1.5)] {
         for (old_basic, same_owner) in [(true, true), (false, true), (false, false)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
             let screen = egui::Rect::from_min_size(pos2(0., 0.), vec2(1920., 1800.));
@@ -10081,7 +10086,7 @@ fn w52_qam_view_boundary_paints_old_body_once_and_rejects_retired_owner() {
                     if commit { panel.commit_view_mode(old_basic); }
                     assert!(!super::take_qam_perf_view_boundary(ui.ctx(), final_owner, screen, old_basic, true));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert!(called);
             }
             assert_eq!(panel.steam_basic_view(), old_basic ^ same_owner);
@@ -10094,6 +10099,7 @@ fn w52_qam_view_boundary_paints_old_body_once_and_rejects_retired_owner() {
 fn w52_qam_per_game_boundary_rebinds_before_a_second_editor_can_act() {
     use super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
     let screen = egui::Rect::from_min_size(pos2(0., 0.), vec2(660., 800.));
@@ -10138,7 +10144,7 @@ fn w52_qam_per_game_boundary_rebinds_before_a_second_editor_can_act() {
             assert!(super::end_qam_perf_edits(ui.ctx()).is_none());
             assert!(!super::take_qam_perf_view_boundary(ui.ctx(), owner, screen, false, true));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(called);
     }
 }
@@ -10150,6 +10156,7 @@ fn w34_view_mode_a_reveals_before_any_fresh_toggle() {
     use super::super::focus::Place;
 
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     paint::set_reduced_motion_ctx(&ctx, true);
     let screen = egui::Rect::from_min_size(pos2(0., 0.), vec2(640., 480.));
@@ -10159,7 +10166,7 @@ fn w34_view_mode_a_reveals_before_any_fresh_toggle() {
     let mut section = SectionState::default();
     section.focus.current = Some(id);
     let mut basic = true;
-    let frame = |section: &mut SectionState, owner: u8, press: bool, manual: bool, repeated_a: bool, focused: bool, basic: &mut bool| {
+    let mut frame = |section: &mut SectionState, owner: u8, press: bool, manual: bool, repeated_a: bool, focused: bool, basic: &mut bool| {
         let mut toggles = 0;
         let mut reveals = 0;
         let mut out = ctx.run_ui(egui::RawInput {
@@ -10194,7 +10201,7 @@ fn w34_view_mode_a_reveals_before_any_fresh_toggle() {
                 }
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(toggles <= 1);
         (toggles, reveals)
     };
@@ -10273,6 +10280,7 @@ fn w52_view_mode_real_pointer_releases_only_current_profile_owner_and_viewport()
     use super::super::focus::Place;
     use super::super::steam_ui::qam::performance;
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     paint::set_reduced_motion_ctx(&ctx, true);
     let screen = egui::Rect::from_min_size(pos2(0., 0.), vec2(800., 600.));
@@ -10313,7 +10321,7 @@ fn w52_view_mode_real_pointer_releases_only_current_profile_owner_and_viewport()
             assert_eq!(rows.focus.focused(), Some((face, Place::Page)));
             assert!(super::end_qam_perf_edits(ui.ctx()).is_none());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         accepted
     };
     let global = Some(ProfileScope::Global);
@@ -10362,6 +10370,7 @@ fn w52_view_mode_real_pointer_releases_only_current_profile_owner_and_viewport()
 fn steam_advanced_sharpness_reveals_passive_tail_without_a_new_focus_target() {
     use super::super::{focus::Place, steam_skin_switch::ActiveSkin};
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     paint::set_reduced_motion_ctx(&ctx, true);
     let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
@@ -10412,7 +10421,7 @@ fn steam_advanced_sharpness_reveals_passive_tail_without_a_new_focus_target() {
                     assert_eq!(rows.y, tail);
                 }
             });
-            out.textures_delta.clear(); // No renderer consumes this test frame.
+            textures.finish(&mut out);
         }
     }
 }
@@ -10488,6 +10497,7 @@ mod tests {
         use crate::bigpicture::{focus::{Dir, Focus, Place}, quick_access as qa, steam_skin_switch::ActiveSkin};
         use egui::{Id, Rangef, Rect};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let game = Some(553420);
@@ -10616,7 +10626,7 @@ mod tests {
                 }
                 focus.current = saved;
             });
-            out.textures_delta.clear(); // No renderer consumes this test frame.
+            textures.finish(&mut out);
             if let Some(rect) = passive_row {
                 // Inspect real clipped paint output, not a fake registered
                 // focus rectangle or a synthetic replacement readout.
@@ -10642,6 +10652,7 @@ mod tests {
     fn w52_advanced_power_scope_round_trip_keeps_saved_choices_and_real_readback_separate() {
         use crate::bigpicture::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let mut panel = Panel::default();
@@ -10675,7 +10686,7 @@ mod tests {
                     assert_eq!(edit.displayed_armada, selected);
                     assert!(!edit.changed && !edit.live_edit && edit.apply.is_none());
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert_eq!(panel.armada.observed_power_policy_at(owner, Instant::now(), super::super::current_wake_epoch()),
                     Some(ArmadaPowerProfile::Balanced));
                 assert_eq!(panel.store.global.armada_power_profile, Some(PowerProfilePreset::Performance));
@@ -10699,6 +10710,7 @@ mod tests {
     #[test]
     fn w06_performance_dropdown_confirms_actual_controller_option() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 640.0));
         let owner = PresetOwner { user: 3, active_app: Some(70), running: Some(70),
@@ -10710,7 +10722,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 menu.draw(ui, screen, 1.0, ["Eco", "Balanced", "Performance"]);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             if index < 2 { assert!(menu.is_open()); }
         }
         assert!(!menu.is_open());
@@ -10722,6 +10734,7 @@ mod tests {
     fn w51_owned_performance_dropdown_keeps_text_scale_and_all_choices_reachable() {
         use super::super::super::steam_ui::qam::performance::preset_dropdown_scale;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 180.0));
         let owner = PresetOwner { user: 3, active_app: Some(70), running: Some(70),
@@ -10732,7 +10745,7 @@ mod tests {
         let fitted = preset_dropdown_scale(screen, zoom).unwrap();
         assert!(fitted > 1.0 && fitted <= zoom);
         assert!(fitted > screen.height() * 0.85 / 224.0);
-        let frame = |menu: &mut PresetDropdown, screen, press| {
+        let mut frame = |menu: &mut PresetDropdown, screen, press| {
             if let Some(press) = press { menu.input(press); }
             let mut closed = false;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -10740,7 +10753,7 @@ mod tests {
                     "Power saving mode", "Balanced performance", "Performance mode",
                 ]);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             closed
         };
         for (movement, expected) in [
@@ -10801,11 +10814,12 @@ mod tests {
         let item = qa_id("perf-profile-scaling-mode");
         for scale in [1.0, 1.25, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
             let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 650.0));
             let painted = std::cell::Cell::new(None::<egui::Rect>);
-            let frame = |visit: u64, current: ScalingMode, delta: i32, events: Vec<egui::Event>| {
+            let mut frame = |visit: u64, current: ScalingMode, delta: i32, events: Vec<egui::Event>| {
                 let theme = ui::Theme::daylight();
                 let mut focus = Focus::default();
                 let mut result = None;
@@ -10824,7 +10838,7 @@ mod tests {
                             .and_then(|g| g.current).and_then(|f| f.profile_rails[0]).map(|(_, bar, _, _, _)| bar)));
                     let _ = end_qam_perf_edits(ui.ctx());
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 result
             };
             for (i, &expected) in official.iter().enumerate() {
@@ -10872,13 +10886,14 @@ mod tests {
         use super::super::{QamPerfEditInput, begin_qam_perf_edits, end_qam_perf_edits, qam_perf_edit_profile};
         use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 480.0));
         let item = qa_id("perf-gpu-confirm-supported");
         let view = armada_fixture_view(PresetOwner { user: 7, active_app: Some(42), running: Some(42),
             revision: 1, scope: ProfileScope::PerGame(42) });
-        let frame = |wake: u64, generation: u64, candidate: u16, confirm: bool| {
+        let mut frame = |wake: u64, generation: u64, candidate: u16, confirm: bool| {
             let view = ArmadaView { wake, ..view };
             let cap = armada_power::GpuCapability::fixture(&[501, 616], generation, true);
             let theme = ui::Theme::daylight();
@@ -10900,7 +10915,7 @@ mod tests {
                 committed = qa_button(&mut rows, item, icons::SLIDERS, t!("Confirm"), &telemetry_quantity(candidate,"MHz"), false);
                 let _ = end_qam_perf_edits(ui.ctx());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             committed
         };
         assert!(!frame(5, 7, 501, false));
@@ -10941,6 +10956,8 @@ mod tests {
         use super::super::{QamPerfEditInput, begin_qam_perf_edits, end_qam_perf_edits, qam_perf_edit_profile};
         use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
         let ctx = egui::Context::default();
+        // Step and pointer calls share this cache without borrowing the frame closure mutably.
+        let textures = std::cell::RefCell::new(crate::test_textures::FrameTextures::default());
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 640.0));
@@ -10979,7 +10996,7 @@ mod tests {
                         .and_then(|frame| frame.gpu_rail).map(|(_, bar, _)| bar)));
                 let _ = end_qam_perf_edits(ui.ctx());
             });
-            out.textures_delta.clear();
+            textures.borrow_mut().finish(&mut out);
             result
         };
         let step = |generation, targets: &[u16], delta| frame(generation, targets, delta, vec![]);
@@ -11014,6 +11031,7 @@ mod tests {
         use super::super::{QamPerfEditInput, begin_qam_perf_edits, end_qam_perf_edits, qam_perf_edit_profile};
         use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 640.0));
@@ -11037,7 +11055,7 @@ mod tests {
                     super::super::current_wake_epoch());
                 let _ = end_qam_perf_edits(ui.ctx());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             selected
         };
         assert_eq!(frame(false, -1), Some(734));
@@ -11052,13 +11070,14 @@ mod tests {
         use super::super::{QamPerfEditInput, begin_qam_perf_edits, end_qam_perf_edits, qam_perf_edit_profile};
         use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 420.0));
         let toggle = qa_id("perf-profile-per-game");
         let power = qa_id("perf-armada-profile");
         let none = (None, (0, false), None);
-        let frame = |item, active, bottom, confirm, delta, on, scope| {
+        let mut frame = |item, active, bottom, confirm, delta, on, scope| {
             let theme = ui::Theme::daylight();
             let mut focus = Focus::default();
             let mut result = none;
@@ -11079,7 +11098,7 @@ mod tests {
                 result.1 = armada_power_choice(&mut rows, step, "fixture");
                 result.2 = end_qam_perf_edits(ui.ctx()).map(|(id, _)| id);
             });
-            out.textures_delta.clear(); // No renderer consumes this test frame.
+            textures.finish(&mut out);
             assert!(focus.was_steppable(toggle));
             result
         };
@@ -11944,6 +11963,7 @@ mod tests {
         use crate::bigpicture::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
         use egui::{Event, Modifiers, PointerButton};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let bounds = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 250.0));
@@ -11975,7 +11995,7 @@ mod tests {
                 }
                 let _ = super::super::end_qam_perf_edits(ui.ctx());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             result
         };
         assert!(!frame(1, old, true, false, vec![]));
@@ -12005,6 +12025,7 @@ mod tests {
     fn w52_half_rate_disabled_long_reason_keeps_no_focus_or_edit_target_at_150_percent() {
         use crate::bigpicture::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 800.0));
@@ -12022,7 +12043,7 @@ mod tests {
             assert!(!rows.focus.exists(id));
             assert!(rows.y > 20.0 + 48.0 * 1.5);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Text(text) if text.galley.text() == reason => Some((text, shape.clip_rect)),
             _ => None,
@@ -12035,6 +12056,7 @@ mod tests {
     fn w25_unread_steam_profile_preserves_rows_without_setting_focus_targets() {
         use crate::bigpicture::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 1450.0));
@@ -12058,7 +12080,7 @@ mod tests {
                     assert!(!rows.focus.exists(qa_id(key)), "{key} registered while the store was unread");
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let y = |caption: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.text() == caption => Some(text.pos.y),
                 _ => None,
@@ -12098,6 +12120,7 @@ mod tests {
     fn w43_unverified_tdp_has_one_empty_rail_no_knob_or_mutation_target() {
         use crate::bigpicture::focus::{Focus, Place};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let theme = ui::Theme::daylight();
         let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(650.0, 420.0));
@@ -12115,7 +12138,7 @@ mod tests {
                     assert!(!rows.focus.exists(qa_id(item)));
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let slider_top = end - 64.0 * scale;
             let rails: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
                 egui::Shape::Rect(r) if r.rect.center().y > slider_top && r.rect.width() > 5.0 * r.rect.height() => Some(r.rect),
@@ -12159,6 +12182,7 @@ mod tests {
         use egui::{Event, Modifiers, PointerButton};
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut store = ProfileStore::default();
         let app = Some(553420);
@@ -12197,7 +12221,7 @@ mod tests {
                     assert_eq!(reveal.map(|(id, _)| id), Some(item), "hidden A only reveals");
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (changed, focus.was_steppable(item), store.active_profile(active_app).overlay_level.as_u8())
         };
         assert_eq!(frame(1, app, None, cut, false, 1, no_pointer()), (false, false, 0));
@@ -12255,11 +12279,12 @@ mod tests {
         let limits = &FpsLimit::ALL[1..];
         for scale in [1.0, 1.25, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 440.0));
             let item = qa_id("perf-profile-fps-limit");
-            let frame = |owner, scope, clip, eligible, enabled, delta, events: Vec<Event>| {
+            let mut frame = |owner, scope, clip, eligible, enabled, delta, events: Vec<Event>| {
                 let theme = ui::Theme::daylight();
                 let mut focus = Focus::default();
                 let mut next = None;
@@ -12281,7 +12306,7 @@ mod tests {
                         .and_then(|gate| gate.current.and_then(|frame| frame.fps.map(|paint| paint.bar)));
                     let _ = qa::end_qam_perf_edits(rows.ui.ctx());
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 (next, bar)
             };
             let game = ProfileScope::PerGame(101);
@@ -12345,12 +12370,13 @@ mod tests {
         use egui::{Event, Id, Key, Modifiers, Rangef, RawInput, Rect};
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 440.0));
         let item = qa_id("perf-profile-fps-limit");
         let limits = finite_fps_limits();
-        let frame = |owner, scope, basic, selected, delta, events: Vec<Event>, save| {
+        let mut frame = |owner, scope, basic, selected, delta, events: Vec<Event>, save| {
             let theme = ui::Theme::daylight();
             let mut focus = Focus::default();
             let mut next = None;
@@ -12374,7 +12400,7 @@ mod tests {
                 }
                 let _ = qa::end_qam_perf_edits(rows.ui.ctx());
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             next
         };
         let game = ProfileScope::PerGame(101);
@@ -12425,6 +12451,7 @@ mod tests {
         use egui::{Event, Id, Key, Modifiers, Rangef, RawInput, Rect};
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let mut pad = input::qam_fps_test_sender(&ctx);
@@ -12433,7 +12460,7 @@ mod tests {
         let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 440.0));
         let item = qa_id("perf-profile-fps-limit");
         let limits = finite_fps_limits();
-        let draw = |game: AppId, basic: bool, focused: bool, selected: FpsLimit, delta: i32, from_pad: bool, events: Vec<Event>| {
+        let mut draw = |game: AppId, basic: bool, focused: bool, selected: FpsLimit, delta: i32, from_pad: bool, events: Vec<Event>| {
             let theme = ui::Theme::daylight();
             let mut focus = Focus::default();
             let mut result = None;
@@ -12458,7 +12485,7 @@ mod tests {
                 }
                 let _ = qa::end_qam_perf_edits(rows.ui.ctx());
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             result
         };
 
@@ -12510,11 +12537,12 @@ mod tests {
 
         for name in ["perf-profile-per-game", "perf-profile-fps-disabled"] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 440.0));
             let item = qa_id(name);
-            let draw = |owner, scope, basic, on, delta, events: Vec<Event>| {
+            let mut draw = |owner, scope, basic, on, delta, events: Vec<Event>| {
                 let theme = ui::Theme::daylight();
                 let mut focus = Focus::default();
                 let mut next = None;
@@ -12535,7 +12563,7 @@ mod tests {
                     }
                     let _ = qa::end_qam_perf_edits(rows.ui.ctx());
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 next
             };
             let key = |key, pressed, repeat| Event::Key { key, physical_key: None, pressed,
@@ -13330,6 +13358,7 @@ mod tests {
             };
             assert_eq!(notices.iter().any(|n| n.kind == power.kind && n.armada_tweaks_active), show_power);
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             // Bind the real painter's font family to egui's bundled fonts only.
             // The desktop font loader also probes system font dirs, forbidden here.
             let mut fonts = egui::FontDefinitions::default();
@@ -13340,7 +13369,7 @@ mod tests {
             let theme = ui::Theme::daylight();
             let mut focus = Focus::default();
             let id = qa_id("perf-profile-scope");
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.current = Some(id);
                 focus.begin(ui, None, false);
                 let mut rows = DrawerRows {
@@ -13351,6 +13380,7 @@ mod tests {
                 render_conflict_banners(&mut rows, &notices);
                 assert_eq!(rows.focus.current, Some(id), "read-only cards do not acquire focus");
             });
+            textures.finish(&mut out);
             assert_eq!(out.shapes.iter().any(|s| painted(&s.shape, &power.plugins[0])), show_power);
             assert_eq!(out.shapes.iter().any(|s| painted(&s.shape, &npu.plugins[0])), show_npu);
         }
@@ -13504,6 +13534,7 @@ mod tests {
         let message = npu_read_only_notice("Odin3 NPU Power", "只读");
         assert_eq!(message.lines().nth(1), Some("/run/vela-npu/power/"));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             for width in [90.0, 145.0, 260.0] {
                 let galley = ui.painter().layout(message.clone(), egui::FontId::proportional(15.5), egui::Color32::WHITE, width);
@@ -13514,7 +13545,7 @@ mod tests {
                 }
             }
         });
-        out.textures_delta.clear(); // No renderer consumes this test frame.
+        textures.finish(&mut out);
     }
 
     fn offline_conflict_banner_context(geist: bool) -> egui::Context {
@@ -13549,6 +13580,7 @@ mod tests {
         };
         for geist in [false, true] {
             let ctx = offline_conflict_banner_context(geist);
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 for lang in [Lang::English, Lang::SimplifiedChinese] {
                     for s in [1.0, 1.25, 1.42, 1.5] {
@@ -13577,7 +13609,7 @@ mod tests {
                     }
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
         let launch = refresh_launch_preference(&egui::Context::default(), None,
             Some("ENABLE_LSFG_VK=1 %command%".into()), Instant::now());
@@ -13589,6 +13621,7 @@ mod tests {
     #[test]
     fn w32_framegen_banner_keeps_regular_layout_and_never_elides_long_names() {
         let ctx = offline_conflict_banner_context(true);
+        let mut textures = crate::test_textures::FrameTextures::default();
         let lang = i18n::Lang::English;
         let plugin = "LongUnbrokenFrameGenerationPluginName".repeat(6);
         let notice = PluginConflictNotice {
@@ -13615,7 +13648,7 @@ mod tests {
             assert!(short.job.text.ends_with("Compatibility: Not confirmed"));
             assert!(!short.elided);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[cfg(target_os = "linux")]
@@ -13771,6 +13804,7 @@ mod w21_timing_tests {
         use crate::bigpicture::{focus::{Focus, Place},steam_skin_switch::ActiveSkin};
         for skin in ActiveSkin::ALL {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), skin));
             let theme = ui::Theme::daylight();
@@ -13784,7 +13818,7 @@ mod w21_timing_tests {
                 assert!(rows.y>8.0);
                 assert!(rows.focus.current.is_none());
             });
-            out.textures_delta.clear(); // No renderer consumes this test frame.
+            textures.finish(&mut out);
         }
     }
 }

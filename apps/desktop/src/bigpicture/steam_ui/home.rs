@@ -6683,6 +6683,7 @@ mod tests {
     #[test]
     fn w52_m17h_home_friend_activity_reuses_viewport_key_outside_context_lock() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         let mut bp = BigPicture::default();
         let mut painted = false;
@@ -6702,13 +6703,14 @@ mod tests {
             assert_eq!(observed.scope.unwrap().account, Some((43, 9)));
             painted = true;
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(painted);
     }
 
     // Existing one-pass art tests still sample only their requested output
     // frame. Prime the actual layout's registration without invoking loaders.
     fn prime_recents_confirm(
+        textures: &mut crate::test_textures::FrameTextures,
         ctx: &egui::Context, bp: &mut BigPicture, screen: Rect, view: Rect, clip: Rect,
         top: f32, scale: f32, model: &HomeModel, id: Id,
     ) {
@@ -6719,7 +6721,7 @@ mod tests {
         let rect = Rect::from_min_max(
             pos2(layout.strip_rect.left(), view.top()), pos2(layout.strip_rect.right(), view.bottom()),
         );
-        ctx.run_ui(egui::RawInput {
+        let mut out = ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen), time: Some(0.5), ..Default::default()
         }, |ui| {
             ui.set_clip_rect(clip);
@@ -6728,7 +6730,8 @@ mod tests {
             bp.focus.begin(ui, None, false);
             assert!(!home_open_item(bp, ui, id, HomeOpenTarget::Recent(model.carousel[i].app_id),
                 card.rect, rect, false, false, false, false).open);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -6737,6 +6740,7 @@ mod tests {
         use egui::{Event, Modifiers, PointerButton};
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.data_mut(|d| d.insert_temp(Id::unique("home-long-recents-hit-probe"), true));
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -6761,7 +6765,7 @@ mod tests {
 
         // Use the calibrated production registration, not a hand-primed HomeOpenState.
         // 'press' is the host Focus edge; 'fresh' is its independent physical-edge proof.
-        let draw = |bp: &mut BigPicture, model: &HomeModel, now: f64, press, fresh, events| {
+        let mut draw = |bp: &mut BigPicture, model: &HomeModel, now: f64, press, fresh, events| {
             let mut action = None;
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(now), events, ..Default::default()
@@ -6775,7 +6779,7 @@ mod tests {
                 }, model, HomeBackdropStyle::Off, None, None, Some(css), &[], false, Some((7, 3)), fresh, false, None, FavoriteRailView::default(), true);
                 bp.focus.end(&[model.carousel[0].focus_id], go_to_library_id());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             action
         };
         let click = |pos, pressed| Event::PointerButton {
@@ -6884,6 +6888,7 @@ mod tests {
         use crate::bigpicture::{Page, Tab, steam_skin_switch::ActiveSkin};
         use egui::{Event, Modifiers, PointerButton};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let mut bp = BigPicture::default();
         bp.skin.set_skin(ActiveSkin::SteamGameMode);
@@ -6893,9 +6898,9 @@ mod tests {
         let original = model.carousel[0].app_id;
         let key = recent_game_focus_id(original);
         bp.focus.current = Some(key);
-        let draw = |bp: &mut BigPicture, model: &HomeModel, time, scale, press, fresh, options, events| {
+        let mut draw = |bp: &mut BigPicture, model: &HomeModel, time, scale, press, fresh, options, events| {
             let mut intent = None;
-            ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(view), time: Some(time), events, ..Default::default()
             }, |ui| {
                 bp.focus.begin(ui, None, press);
@@ -6906,7 +6911,8 @@ mod tests {
                 }, model, HomeBackdropStyle::Off, None, None, None, &[], false,
                    Some((7, 3)), fresh, false, None, FavoriteRailView::default(), true);
                 bp.focus.end(&[model.carousel[0].focus_id], go_to_library_id());
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             intent
         };
         for app in 41..50 {
@@ -6998,14 +7004,15 @@ mod tests {
             (go_to_library_id(), 0.0, HomeAction::OpenLibrary),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             paint::set_reduced_motion_ctx(&ctx, true);
             let mut bp = BigPicture::default();
             bp.focus.current = Some(id);
             bp.scroller("steam-home-carousel").pos = start_x;
             bp.scroller("steam-home-carousel").target = start_x;
-            let draw = |bp: &mut BigPicture, now, press| {
+            let mut draw = |bp: &mut BigPicture, now, press| {
                 let mut action = None;
-                ctx.run_ui(egui::RawInput {
+                let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(view), time: Some(now), ..Default::default()
                 }, |ui| {
                     ui.set_clip_rect(view);
@@ -7015,7 +7022,8 @@ mod tests {
                         glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: false,
                     }, &model);
                     assert_eq!(bp.focus.current, Some(id));
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
                 action
             };
             assert_eq!(draw(&mut bp, 1.0, false), None);
@@ -7032,6 +7040,7 @@ mod tests {
     #[test]
     fn w52_home_comment_digits_survive_narrow_activity_cards() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let row = HomeFriendActivityRow {
             focus_id: Id::unique("narrow-post"), author: 17, date: String::new(),
@@ -7054,7 +7063,7 @@ mod tests {
                 }
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -7067,6 +7076,7 @@ mod tests {
         for s in [1.0, 1.25, 1.42, 1.5] {
             for width in [280.0, 740.0] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
                 let mut bp = BigPicture::default();
                 bp.steam_home_tab = HomeTab::Friends;
@@ -7126,7 +7136,7 @@ mod tests {
                         // persistent ID can return the prior count's geometry.
                         measured = Some((height, ui.ctx().read_response(event), ui.ctx().read_response(object)));
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let (height, card, tile) = measured.expect("activity rendered");
                     let card = card.expect("real activity hit").rect;
                     let tile = tile.expect("real associated game hit").rect;
@@ -7218,6 +7228,7 @@ mod tests {
                 HomeFriendActivity::Ready(vec![row.clone()]),
             ] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
                 let mut bp = BigPicture::default();
                 bp.tab = crate::bigpicture::Tab::Home;
@@ -7237,7 +7248,7 @@ mod tests {
                     assert_eq!(action, None);
                     bp.focus.end(&[], HomeTab::Friends.id());
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let shapes = flatten_clipped_shapes(&out.shapes);
                 let has_text = |expected: &str| shapes.iter().any(|shape|
                     matches!(shape, Shape::Text(text) if text.galley.job.text == expected));
@@ -7266,6 +7277,7 @@ mod tests {
 
         for (open_scale, return_scale) in [(1.0_f32, 1.42_f32), (1.0, 1.5), (1.5, 1.0)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut bp = BigPicture::default();
             bp.tab = crate::bigpicture::Tab::Home;
@@ -7306,7 +7318,7 @@ mod tests {
                 assert!(ui.ctx().data(|d| d.get_temp::<FriendReaderOrigin>(origin_id)).is_some(),
                     "held B must retain FriendReaderOrigin instead of triggering old action");
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
 
             // Frame 2: Escape released, feed is Loading -> origin still retained.
             let mut out = ctx.run_ui(egui::RawInput {
@@ -7327,7 +7339,7 @@ mod tests {
                 assert_eq!(action, None);
                 assert!(ui.ctx().data(|d| d.get_temp::<FriendReaderOrigin>(origin_id)).is_some());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
 
             // Frame 3: Reordered Ready feed arrives -> origin consumed, scaled offset verified.
             let saved = ctx.data(|d| d.get_temp::<FriendReaderOrigin>(origin_id)).unwrap();
@@ -7349,7 +7361,7 @@ mod tests {
                 assert_eq!(action, None, "reposition frame must never trigger an action");
                 assert!(ui.ctx().data(|d| d.get_temp::<FriendReaderOrigin>(origin_id)).is_none());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -7373,14 +7385,15 @@ mod tests {
             (discovery_queue_entry_id(), HomeAction::OpenDiscoveryQueue),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut bp = BigPicture::default();
             bp.focus.current = Some(id);
             let discovery = id == discovery_queue_entry_id();
             let tab = if discovery { HomeTab::Recommended } else { HomeTab::Friends };
-            let draw = |bp: &mut BigPicture, now, press, fresh| {
+            let mut draw = |bp: &mut BigPicture, now, press, fresh| {
                 let mut action = None;
                 let top = 270.0 - bp.scroller("page").pos;
-                ctx.run_ui(egui::RawInput {
+                let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(view), time: Some(now), ..Default::default()
                 }, |ui| {
                     ui.set_clip_rect(view);
@@ -7395,7 +7408,8 @@ mod tests {
                             &activity, Some(owner), 1.0, view, true).1
                     };
                     assert_eq!(bp.focus.current, Some(id));
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
                 action
             };
             assert_eq!(draw(&mut bp, 1.0, true, true), None, "untouched offscreen route");
@@ -7413,6 +7427,7 @@ mod tests {
     #[test]
     fn w26_home_discovery_pointer_rejects_swipe_and_old_release() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 400.0));
         let rect = Rect::from_min_size(pos2(20.0, 40.0), vec2(580.0, 150.0));
@@ -7421,16 +7436,17 @@ mod tests {
         let button = |pressed| egui::Event::PointerButton {
             pos: p, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
         };
-        let draw = |bp: &mut BigPicture, now, account, events| {
+        let mut draw = |bp: &mut BigPicture, now, account, events| {
             let mut open = false;
-            ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(now), events, ..Default::default()
             }, |ui| {
                 ui.set_clip_rect(screen);
                 bp.focus.begin(ui, None, false);
                 begin_home_open_frame(bp, ui, screen, HomeTab::Recommended, Some((7, account)), 1.0, false, true);
                 open = paint_recommended_discovery_entry(bp, ui, rect, screen, &model, 1.0);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             open
         };
         assert!(!draw(&mut bp, 1.0, 1, vec![egui::Event::PointerMoved(p)]));
@@ -7602,6 +7618,7 @@ mod tests {
     #[test]
     fn recents_touch_native_home_route_fences_synthetic_click_and_uses_page_scroller() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let view = Rect::from_min_size(Pos2::ZERO, vec2(760.0, 620.0));
         let model = sample_home_model(HomeTab::WhatsNew);
@@ -7614,7 +7631,7 @@ mod tests {
         let mouse = |pressed, pos| egui::Event::PointerButton {
             pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
         };
-        let paint = |bp: &mut BigPicture, now, events| {
+        let mut paint = |bp: &mut BigPicture, now, events| {
             let mut action = None;
             let mut output = ctx.run_ui(
                 egui::RawInput { events, focused: true, time: Some(now), screen_rect: Some(view),
@@ -7628,7 +7645,7 @@ mod tests {
                     }, &model);
                 },
             );
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             action
         };
         use egui::TouchPhase::{End, Move, Start};
@@ -7692,6 +7709,7 @@ mod tests {
     fn w52_home_article_return_reordered_or_removed_card_uses_real_scrollers() {
         for removed in [false, true] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let view = Rect::from_min_size(Pos2::ZERO, vec2(850.0, 650.0));
             let clip = Rect::from_min_max(pos2(32.0, 80.0), pos2(452.0, 620.0));
             let rail = NewsRail::calibrated(32.0, 420.0, 1.0);
@@ -7710,12 +7728,13 @@ mod tests {
             let old_id = news_card_id(Some(&live), &origin);
             let next_id = news_card_id(Some(&live), &model.news[1]);
             bp.focus.current = Some(old_id);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
                 begin_home_open_frame(&bp, ui, view, HomeTab::WhatsNew, Some((1, 1)), 1.0, false, false);
                 let rect = Rect::from_min_size(pos2(rail.left, 130.0), vec2(rail.card_w, rail.img_h + rail.meta_h));
                 news_menu::remember_article(ui, &live, &model, 0, rect, clip, rail.left, rail.card_w + rail.gap);
                 news_menu::seal_article(ui.ctx(), 21, origin.app_id, origin.post_index, &origin.gid);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             if removed {
                 model.news.remove(0);
             } else {
@@ -7727,7 +7746,7 @@ mod tests {
             bp.focus.current = Some(if removed { HomeTab::WhatsNew.id() } else { old_id });
             bp.scroller("page").pos = 40.0;
             bp.scroller("page").target = 40.0;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
                 begin_home_open_frame(&bp, ui, view, HomeTab::WhatsNew, Some((1, 1)), 1.0, false, false);
                 assert!(news_menu::restore_article(&mut bp, ui, Some(&live), &model, rail, 200.0, clip));
                 assert_eq!(bp.focus.current, Some(if removed { next_id } else { old_id }));
@@ -7736,13 +7755,15 @@ mod tests {
                 assert_eq!(bp.scroller("steam-home-news").pos, if removed { 0.0 } else { rail.card_w + rail.gap });
                 assert!(!news_menu::restore_article(&mut bp, ui, Some(&live), &model, rail, 200.0, clip),
                     "return is a single immediate Home visit, never a deferred replay");
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w52_home_reader_phase_preserves_partial_retry_and_distinguishes_offline_cache() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut model = sample_home_model(HomeTab::WhatsNew);
         let mut live = w25_news_fixture(&mut model);
         use HomeNewsPhase::*;
@@ -7771,7 +7792,7 @@ mod tests {
         assert!(observed_news_focus(&ctx, &model, retry));
         let view = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 690.0));
         let rail = NewsRail::calibrated(34.0, 265.0, 1.0);
-        let draw = |bp: &mut BigPicture, press| {
+        let mut draw = |bp: &mut BigPicture, press| {
             let mut activated = false;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 bp.focus.current = Some(retry);
@@ -7781,7 +7802,7 @@ mod tests {
                 assert!(article.is_none(), "the Retry press is not an article press");
                 activated = ui.ctx().data_mut(|d| d.remove_temp::<bool>(home_news_retry_request_id())).unwrap_or(false);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(flatten_clipped_shapes(&out.shapes).iter().any(|shape|
                 matches!(shape, Shape::Text(text) if text.galley.job.text == t!("Couldn't load news"))));
             activated
@@ -7803,7 +7824,7 @@ mod tests {
             begin_home_open_frame(&bp, ui, view, HomeTab::WhatsNew, Some((1, 1)), 1.5, false, true);
             assert!(draw_whats_new_panel(rail, &mut bp, ui, 60.0, view, &model, true, 1.5).1.is_none());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(flatten_clipped_shapes(&out.shapes).iter().any(|shape|
             matches!(shape, Shape::Text(text) if text.galley.job.text == t!("Offline. Showing cached news only."))));
     }
@@ -7811,6 +7832,7 @@ mod tests {
     #[test]
     fn w52_home_reader_arriving_article_needs_same_painted_target_and_fresh_input() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let view = Rect::from_min_size(Pos2::ZERO, vec2(850.0, 650.0));
         let rail = NewsRail::calibrated(32.0, 420.0, 1.0);
@@ -7821,15 +7843,16 @@ mod tests {
         let mut loading = ready.clone();
         loading.news.clear();
         loading.news_loading = true;
-        let draw = |bp: &mut BigPicture, model: &HomeModel, observation: HomeNewsLive, focused, press, fresh| {
+        let mut draw = |bp: &mut BigPicture, model: &HomeModel, observation: HomeNewsLive, focused, press, fresh| {
             let mut action = None;
             ctx.data_mut(|d| d.insert_temp(home_news_live_id(), observation));
-            ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 bp.focus.current = Some(focused);
                 bp.focus.begin(ui, None, press);
                 begin_home_open_frame(bp, ui, view, HomeTab::WhatsNew, Some((1, 1)), 1.5, false, fresh);
                 (_, action) = draw_whats_new_panel(rail, bp, ui, 60.0, view, model, true, 1.5);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             action
         };
         let mut bp = BigPicture::default();
@@ -7853,6 +7876,7 @@ mod tests {
         for empty_recents in [false, true] {
             for online in [false, true] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
                 let mut bp = BigPicture::default();
                 bp.tab = crate::bigpicture::Tab::Home;
@@ -7880,7 +7904,7 @@ mod tests {
                     assert_eq!(action, None);
                     assert!(!bp.focus.exists(friend_id));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let shapes = flatten_clipped_shapes(&out.shapes);
                 let has_text = |expected: &str| shapes.iter().any(|shape|
                     matches!(shape, Shape::Text(text) if text.galley.job.text == expected));
@@ -7904,6 +7928,7 @@ mod tests {
         assert_eq!(friend_activity_notice(&HomeFriendActivity::Ready(vec![]), true), Some(t!("No recent activity")));
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let row = HomeFriendActivityRow {
             focus_id: Id::unique("home-reader-scaled-fixture"),
@@ -7932,12 +7957,13 @@ mod tests {
                 assert!(title.offset.x * 2.0 + title.galley.size().x <= width + 1.0);
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w25_home_rail_pad_reveals_horizontal_edge_then_requires_fresh_a() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
         let row = Rect::from_min_size(pos2(100.0, 100.0), vec2(240.0, 80.0));
@@ -7945,9 +7971,9 @@ mod tests {
         let id = Id::unique("fixture-w25-card");
         let mut bp = BigPicture::default();
         bp.focus.current = Some(id);
-        let draw = |bp: &mut BigPicture, a, clip| {
+        let mut draw = |bp: &mut BigPicture, a, clip| {
             let mut result = None;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 ui.set_clip_rect(clip);
                 bp.focus.begin(ui, None, a);
                 let input = HomeRailInput::begin(bp, ui, key, row, screen, 480.0, 1.0, true);
@@ -7955,7 +7981,8 @@ mod tests {
                 let (hit, open) = input.item(bp, ui, id, rect, 0.0);
                 result = Some((hit.response.is_some(), open, bp.focus.moved));
                 input.finish(bp, ui, 480.0);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             result.unwrap()
         };
         for offset in [130.0, 100.0] {
@@ -7984,6 +8011,7 @@ mod tests {
     #[test]
     fn w25_home_rail_touch_drops_drag_release_and_reordered_card_click() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
         let row = Rect::from_min_size(pos2(100.0, 100.0), vec2(240.0, 80.0));
@@ -7992,9 +8020,9 @@ mod tests {
         let b = Id::unique("fixture-w25-touch-b");
         let mut bp = BigPicture::default();
         bp.focus.current = Some(a);
-        let draw = |bp: &mut BigPicture, ids: [Id; 2], time, events, press| {
+        let mut draw = |bp: &mut BigPicture, ids: [Id; 2], time, events, press| {
             let mut opened = None;
-            ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(time), events, ..Default::default()
             }, |ui| {
                 bp.focus.begin(ui, None, press);
@@ -8005,7 +8033,8 @@ mod tests {
                     if input.item(bp, ui, id, rect, 0.0).1 { opened = Some(id); }
                 }
                 input.finish(bp, ui, 480.0);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             opened
         };
         let p = pos2(150.0, 135.0);
@@ -8031,6 +8060,7 @@ mod tests {
     #[test]
     fn w25_home_article_reorder_uses_focused_gid_and_never_opens_old_index() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let view = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 500.0));
         let rail = NewsRail::calibrated(40.0, 260.0, 1.0);
@@ -8046,13 +8076,14 @@ mod tests {
         bp.focus.current = Some(id);
         bp.scroller("steam-home-news").pos = rail.card_w + rail.gap;
         bp.scroller("steam-home-news").target = rail.card_w + rail.gap;
-        let draw = |bp: &mut BigPicture, model: &HomeModel, press| {
+        let mut draw = |bp: &mut BigPicture, model: &HomeModel, press| {
             let mut action = None;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, press);
                 begin_home_open_frame(bp, ui, view, HomeTab::WhatsNew, Some((1, 1)), 1.0, false, press);
                 (_, action) = draw_whats_new_panel(rail, bp, ui, 60.0, view, model, true, 1.0);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             action
         };
         assert_eq!(draw(&mut bp, &model, true), None, "offscreen A only reveals");
@@ -8077,12 +8108,14 @@ mod tests {
     #[test]
     fn w09_news_drag_suppresses_the_release_and_moves_horizontal_rail() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 350.0));
-        let run = |events| {
+        let mut run = |events| {
             let mut out = (false, 0.0);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
                 out = news_gesture(ui, "fixture", clip, 1.0);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut frame);
             out
         };
         let start = pos2(100.0, 100.0);
@@ -8134,6 +8167,7 @@ mod tests {
     #[test]
     fn w51_news_retired_login_card_and_retry_cannot_retarget_pending_confirm() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut model = sample_home_model(HomeTab::WhatsNew);
         let mut live = w25_news_fixture(&mut model);
         let mut bp = BigPicture::default();
@@ -8141,13 +8175,14 @@ mod tests {
         bp.focus.current = Some(card);
         sync_news_focus(&mut bp, &ctx, &model, Some(&live));
         live.login_epoch += 1;
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             bp.focus.begin(ui, None, true);
             assert!(bp.focus.controller_press_on(card));
             sync_news_focus(&mut bp, &ctx, &model, Some(&live));
             assert_eq!(bp.focus.current, Some(HomeTab::WhatsNew.id()));
             assert!(!bp.focus.take_press(), "retired card's confirm must not retarget");
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
         model.news.clear();
         live.failed = true;
@@ -8160,13 +8195,14 @@ mod tests {
         live.login_epoch += 1;
         ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live.clone()));
         assert!(!observed_news_focus(&ctx, &model, retry));
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             bp.focus.begin(ui, None, true);
             assert!(bp.focus.controller_press_on(retry));
             sync_news_focus(&mut bp, &ctx, &model, Some(&live));
             assert_eq!(bp.focus.current, Some(HomeTab::WhatsNew.id()));
             assert!(!bp.focus.take_press(), "retired retry's confirm must not retarget");
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
         let current_retry = home_news_retry_id(&live);
         assert!(observed_news_focus(&ctx, &model, current_retry));
@@ -8178,6 +8214,7 @@ mod tests {
     #[test]
     fn w52_news_scratch_reuses_capacity_through_hidden_and_loading_passes() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let mut model = sample_home_model(HomeTab::WhatsNew);
         let mut other = model.news[0].clone();
@@ -8227,19 +8264,21 @@ mod tests {
         assert_eq!(snapshot(&[a, b, retry]), storage);
         model.news.swap(0, 1);
         bp.focus.current = Some(a);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             bp.focus.begin(ui, None, true);
             assert!(bp.focus.controller_press_on(a));
             sync_news_focus(&mut bp, &ctx, &model, Some(&live));
             assert_eq!(snapshot(&[b, a, retry]), storage);
             assert_eq!(bp.focus.current, Some(a), "reordering retains the same GID focus");
             assert!(bp.focus.controller_press_on(a), "unchanged ownership retains the edge");
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w52_news_scratch_same_count_replacement_drops_the_stale_press() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let mut model = sample_home_model(HomeTab::WhatsNew);
         let live = w25_news_fixture(&mut model);
@@ -8251,7 +8290,7 @@ mod tests {
         let live = w25_news_fixture(&mut model);
         let replacement = news_card_id(Some(&live), &model.news[0]);
         assert_ne!(old, replacement);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             bp.focus.begin(ui, None, true);
             assert!(bp.focus.controller_press_on(old));
             sync_news_focus(&mut bp, &ctx, &model, Some(&live));
@@ -8261,7 +8300,8 @@ mod tests {
             assert!(!bp.focus.take_press(), "old edge must not confirm a replacement");
             let ids = ctx.data(|data| data.get_temp::<Vec<Id>>(home_news_visible_ids_key()));
             assert_eq!(ids.as_deref(), Some([replacement].as_slice()));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -8269,6 +8309,7 @@ mod tests {
         for tab in [HomeTab::WhatsNew, HomeTab::Friends] {
             for was_member in [false, true] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut bp = BigPicture::default();
                 let mut model = sample_home_model(HomeTab::WhatsNew);
                 let live = w25_news_fixture(&mut model);
@@ -8282,7 +8323,7 @@ mod tests {
 
                 model.active_tab = tab;
                 model.news.clear();
-                ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                     bp.focus.begin(ui, None, true);
                     assert!(bp.focus.controller_press_on(focus));
                     sync_news_focus(&mut bp, &ctx, &model, Some(&live));
@@ -8290,7 +8331,8 @@ mod tests {
                     let expected = if retire { HomeTab::WhatsNew.id() } else { focus };
                     assert_eq!(bp.focus.current, Some(expected));
                     assert_eq!(bp.focus.take_press(), !retire);
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
             }
         }
     }
@@ -8816,6 +8858,7 @@ mod tests {
     #[test]
     fn w115_home_window_blur_holds_live_hero_without_retarget_or_neighbor_prefetch() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
@@ -8843,7 +8886,7 @@ mod tests {
                     glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
                 }, &model, HomeBackdropStyle::Live, None, None);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let meshes: Vec<_> = flatten_clipped_shapes(&out.shapes).into_iter().filter_map(|s| {
                 match s {
                     Shape::Mesh(m) if matches!(m.texture_id, egui::TextureId::Managed(1150..=1152)) => Some(m),
@@ -8869,6 +8912,7 @@ mod tests {
     #[test]
     fn w115_home_live_hero_motion_reaches_production_painter_and_settles() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
@@ -8895,7 +8939,7 @@ mod tests {
                     glyph_family: GlyphFamily::Xbox, reduced_motion, odin_recents: true,
                 }, &model, HomeBackdropStyle::Live, None, None);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let meshes: Vec<_> = flatten_clipped_shapes(&out.shapes).into_iter().filter_map(|s| {
                 match s {
                     Shape::Mesh(m) if matches!(m.texture_id, egui::TextureId::Managed(1160..=1162)) => Some(m),
@@ -8947,12 +8991,13 @@ mod tests {
     fn w112_hero_three_nodes_waits_then_crossfades_and_suppresses_hidden_preload(){
         let model=sample_home_model(HomeTab::WhatsNew);
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let rect=Rect::from_min_size(Pos2::ZERO,vec2(960.0,400.0));
         let urls:Vec<_>=model.carousel.iter().map(|c|home_hero_uri(&art::hero(c.app_id),rect.size(),1.0)).collect();
         let loader=std::sync::Arc::new(HeroTestLoader{assets:std::sync::Mutex::new(urls.iter().enumerate().map(|(n,u)|(u.clone(),HeroTestState::Ready(200+n as u64))).collect()),calls:Default::default()});
         ctx.add_texture_loader(loader.clone());
         ctx.add_image_loader(loader.clone());
-        let run=|i:usize,t:f64,moving:bool| {
+        let mut run=|i:usize,t:f64,moving:bool| {
             loader.calls.lock().unwrap().clear();
             let mut meshes=Vec::new();
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(rect),time:Some(t),..Default::default()},|ui|{
@@ -8960,7 +9005,7 @@ mod tests {
                 let _=hero_motion::paint(ui,rect,&model.carousel,Some(i),None,t,1.0,true,true,moving,0,&mut shapes);
                 for shape in shapes {if let egui::Shape::Mesh(m)=shape{meshes.push(m);}}
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (meshes,loader.calls.lock().unwrap().clone())
         };
         let(first,calls)=run(0,0.0,true);
@@ -8997,6 +9042,7 @@ mod tests {
     fn w119_home_hero_rapid_pending_selections_keep_the_original_resident_mesh() {
         let model = sample_home_model(HomeTab::WhatsNew);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 400.0));
         let urls: Vec<_> = model.carousel.iter().map(|c|
             home_hero_uri(&art::hero(c.app_id), rect.size(), 1.0)).collect();
@@ -9007,7 +9053,7 @@ mod tests {
         });
         ctx.add_texture_loader(loader.clone());
         ctx.add_image_loader(loader.clone());
-        let render = |index, at| {
+        let mut render = |index, at| {
             let mut meshes = Vec::new();
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(rect), time: Some(at), ..Default::default()
@@ -9018,7 +9064,7 @@ mod tests {
                     true, true, true, 0, &mut shapes);
                 meshes = shapes.into_iter().filter_map(|s| match s { Shape::Mesh(m) => Some(m), _ => None }).collect();
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             meshes
         };
         let initial = render(0, 0.0);
@@ -9047,6 +9093,7 @@ mod tests {
     fn m25h_hero_covered_preference_edges_preserve_blend_until_owned_reverse() {
         let model = sample_home_model(HomeTab::WhatsNew);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let stage = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 400.0));
         let uris: Vec<_> = model.carousel.iter().map(|card| {
             home_hero_uri(&art::hero(card.app_id), stage.size(), 1.0)
@@ -9061,7 +9108,7 @@ mod tests {
         });
         ctx.add_texture_loader(loader.clone());
         ctx.add_image_loader(loader.clone());
-        let render = |focus, at, foreground, animate| {
+        let mut render = |focus, at, foreground, animate| {
             loader.calls.lock().unwrap().clear();
             let mut meshes = Vec::new();
             let mut out = ctx.run_ui(
@@ -9077,7 +9124,7 @@ mod tests {
                     }).collect();
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (meshes, loader.calls.lock().unwrap().clone())
         };
 
@@ -9118,6 +9165,7 @@ mod tests {
     fn home_hero_snap_pending_never_reveals_resident_art_on_header_or_clip() {
         let model = sample_home_model(HomeTab::WhatsNew);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 400.0));
         let urls = [0, 1].map(|i| home_hero_uri(
             &art::hero(model.carousel[i].app_id), rect.size(), 1.0));
@@ -9130,9 +9178,9 @@ mod tests {
         });
         ctx.add_texture_loader(loader.clone());
         ctx.add_image_loader(loader.clone());
-        let render = |focus, now, visible| {
+        let mut render = |focus, now, visible| {
             let mut result = (None, Vec::new());
-            ctx.run_ui(
+            let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(rect), time: Some(now), ..Default::default() },
                 |ui| {
                     ui.set_clip_rect(rect);
@@ -9143,7 +9191,8 @@ mod tests {
                         Shape::Mesh(mesh) => Some(mesh.texture_id), _ => None,
                     }).collect());
                 },
-            ).textures_delta.clear();
+            );
+            textures.finish(&mut out);
             result
         };
         assert_eq!(render(Some(0), 0.0, true),
@@ -9160,6 +9209,7 @@ mod tests {
     fn w17_hero_non_card_focus_upgrades_ready_bucket_without_black_frame_or_motion_restart() {
         let model = sample_home_model(HomeTab::Friends);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let sizes = [vec2(640.0, 320.0), vec2(1000.0, 500.0), vec2(1500.0, 750.0)];
         let source = art::hero(model.carousel[0].app_id);
         let [base, b, c] = sizes.map(|size| home_hero_uri(&source, size, 1.0));
@@ -9174,7 +9224,7 @@ mod tests {
         });
         ctx.add_texture_loader(loader.clone());
         ctx.add_image_loader(loader.clone());
-        let render = |size, focus, now| {
+        let mut render = |size, focus, now| {
             let rect = Rect::from_min_size(Pos2::ZERO, size);
             let mut output = (None, Vec::new());
             let mut frame = ctx.run_ui(
@@ -9189,7 +9239,7 @@ mod tests {
                     }).collect::<Vec<_>>());
                 },
             );
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
             output
         };
         assert_eq!(render(sizes[0], Some(0), 0.0).1[0].texture_id, egui::TextureId::Managed(1700));
@@ -9216,6 +9266,7 @@ mod tests {
     fn w112_hero_non_card_focus_freezes_and_resets_on_owner_or_visit_change() {
         let model = sample_home_model(HomeTab::Friends);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 400.0));
         let urls: Vec<_> = model.carousel.iter().map(|c|
             home_hero_uri(&art::hero(c.app_id), rect.size(), 1.0)).collect();
@@ -9228,7 +9279,7 @@ mod tests {
         ctx.add_image_loader(loader.clone());
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         // Relative fixture root bypasses private filesystem and network probes.
-        let run = |focus: Option<usize>, t, visible, owner, visit| {
+        let run = |textures: &mut crate::test_textures::FrameTextures, focus: Option<usize>, t, visible, owner, visit| {
             loader.calls.lock().unwrap().clear();
             let mut meshes = Vec::new();
             let mut out = ctx.run_ui(
@@ -9244,47 +9295,49 @@ mod tests {
                     }).collect();
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (meshes, loader.calls.lock().unwrap().clone())
         };
-        let (initial, calls) = run(None, 0.0, true, 7, 1);
+        let (initial, calls) = run(&mut textures, None, 0.0, true, 7, 1);
         assert_eq!(initial[0].texture_id, egui::TextureId::Managed(300));
         assert!(!calls.is_empty() && calls.iter().all(|uri| uri == &urls[0]));
-        run(Some(1), 1.0, true, 7, 1);
-        let (focused, _) = run(Some(1), 8.0, true, 7, 1);
+        run(&mut textures, Some(1), 1.0, true, 7, 1);
+        let (focused, _) = run(&mut textures, Some(1), 8.0, true, 7, 1);
         assert_eq!(focused[0].texture_id, egui::TextureId::Managed(301));
-        let (held, calls) = run(None, 10.0, true, 7, 1);
+        let (held, calls) = run(&mut textures, None, 10.0, true, 7, 1);
         assert!(calls.is_empty());
         assert_eq!(held[0].vertices, focused[0].vertices, "exact frozen mask and UV");
-        let (hidden, calls) = run(None, 20.0, false, 7, 1);
+        let (hidden, calls) = run(&mut textures, None, 20.0, false, 7, 1);
         assert!(hidden.is_empty() && calls.is_empty());
-        let (returned, calls) = run(None, 40.0, true, 7, 1);
+        let (returned, calls) = run(&mut textures, None, 40.0, true, 7, 1);
         assert!(calls.is_empty());
         assert_eq!(returned[0].vertices, held[0].vertices);
-        let (resumed, _) = run(Some(1), 40.5, true, 7, 1);
+        let (resumed, _) = run(&mut textures, Some(1), 40.5, true, 7, 1);
         assert_eq!(resumed[0].vertices, held[0].vertices, "resume excludes the paused wall time");
-        let (switched, calls) = run(None, 41.0, true, 8, 1);
+        let (switched, calls) = run(&mut textures, None, 41.0, true, 8, 1);
         assert_eq!(switched[0].texture_id, egui::TextureId::Managed(300));
         assert!(!calls.is_empty() && calls.iter().all(|uri| uri == &urls[0]));
-        run(Some(1), 42.0, true, 8, 1);
-        run(Some(1), 43.0, true, 8, 1);
-        let (new_visit, _) = run(None, 44.0, true, 8, 2);
+        run(&mut textures, Some(1), 42.0, true, 8, 1);
+        run(&mut textures, Some(1), 43.0, true, 8, 1);
+        let (new_visit, _) = run(&mut textures, None, 44.0, true, 8, 2);
         assert_eq!(new_visit[0].texture_id, egui::TextureId::Managed(300));
-        run(Some(1), 45.0, true, 8, 2);
-        run(Some(1), 46.0, true, 8, 2);
+        run(&mut textures, Some(1), 45.0, true, 8, 2);
+        run(&mut textures, Some(1), 46.0, true, 8, 2);
         // A real frame without Home is unmount, even when the next visit
         // carries the same owner and visit value.
-        let _ = ctx.run_ui(
+        let mut out = ctx.run_ui(
             egui::RawInput { screen_rect: Some(rect), time: Some(47.0), ..Default::default() },
             |_| {},
         );
-        let (reopened, _) = run(None, 48.0, true, 8, 2);
+        textures.finish(&mut out);
+        let (reopened, _) = run(&mut textures, None, 48.0, true, 8, 2);
         assert_eq!(reopened[0].texture_id, egui::TextureId::Managed(300));
     }
 
     #[test]
     fn home_hero_waits_for_local_before_using_the_same_game_cdn() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let local = "file:///fixture/appcache/librarycache/42/library_hero.png".to_owned();
         let cdn = "https://fixture.invalid/42/library_hero.jpg".to_owned();
@@ -9318,7 +9371,7 @@ mod tests {
                 let uri = paint_focused_home_hero(ui, screen, &sources, |mesh| { ui.painter().add(mesh); });
                 assert_eq!(uri.as_deref(), picked);
             });
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
             assert_eq!(*loader.calls.lock().unwrap(), calls);
             let painted = frame.shapes.iter().filter_map(|shape| match &shape.shape {
                 Shape::Mesh(mesh) if matches!(mesh.texture_id, egui::TextureId::Managed(41..=43)) => Some(mesh.texture_id),
@@ -9348,6 +9401,7 @@ mod tests {
         }
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         egui_extras::install_image_loaders(&ctx); // no HTTP/file loader
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -9371,7 +9425,7 @@ mod tests {
                         }, &model, HomeBackdropStyle::Live, None, Some((root, rt.handle(), 7)));
                     },
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let picked = bp.home_backdrop.as_deref();
                 assert!(picked.is_none() || picked == Some(uris[i].as_str()),
                     "focus must not reuse another app's Hero or jump to a remote request: {picked:?}");
@@ -9396,6 +9450,7 @@ mod tests {
     #[test]
     fn home_real_hero_tracks_every_focused_app_without_reusing_stale_art() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
@@ -9440,7 +9495,7 @@ mod tests {
                     }, &model, HomeBackdropStyle::Live, None, None);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(bp.home_backdrop.as_deref(), Some(urls[i].as_str()));
             let painted: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
                 Shape::Mesh(m) if matches!(m.texture_id, egui::TextureId::Managed(100..=102)) => {
@@ -9497,6 +9552,7 @@ mod tests {
         const COUNT: usize = 12;
         const TEXTURE_BASE: u64 = 9_000;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.data_mut(|d| d.insert_temp(Id::unique("home-long-recents-hit-probe"), true));
         paint::set_reduced_motion_ctx(&ctx, true);
         let mut bp = BigPicture::default();
@@ -9582,7 +9638,7 @@ mod tests {
                             bp.focus.focused(), hit, cached_before, cached_inside));
                     },
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert_eq!(bp.focus.current, Some(focus));
                 let expected_uri = match state {
                     Some(HeroTestState::Ready(_) | HeroTestState::Pending) => Some(urls[index].as_str()),
@@ -9680,6 +9736,7 @@ mod tests {
     #[test]
     fn home_pointer_focus_switch_never_paints_previous_hero_for_one_frame() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
         let model = sample_home_model(HomeTab::WhatsNew);
@@ -9697,7 +9754,7 @@ mod tests {
         let mut bp = BigPicture::default();
         bp.focus.current = Some(ids[0]);
 
-        let step = |bp: &mut BigPicture, now, events, expected: usize, ready| {
+        let mut step = |bp: &mut BigPicture, now, events, expected: usize, ready| {
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() },
                 |ui| {
@@ -9710,7 +9767,7 @@ mod tests {
                     assert_eq!(action, None);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(bp.focus.current, Some(ids[expected]));
             assert!(bp.bg_want.is_none(), "Home never drives the legacy wallpaper");
             assert_eq!(bp.home_backdrop.as_deref(), Some(urls[expected].as_str()));
@@ -9750,6 +9807,7 @@ mod tests {
     #[test]
     fn home_non_game_retains_selection_but_suppressed_or_missing_art_does_not_paint() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
@@ -9820,7 +9878,7 @@ mod tests {
                     }, &model, style, None, None);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(bp.home_backdrop.as_deref(), retains_uri.then_some(uri.as_str()));
             assert!(bp.bg_want.is_none());
             // The only image loader is synthetic. A cache hit may satisfy
@@ -9908,6 +9966,7 @@ mod tests {
     #[test]
     fn w19_odin_recents_real_later_card_uses_the_new_spacing_but_same_action_and_id() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
         let model = sample_home_model(HomeTab::WhatsNew);
@@ -9915,7 +9974,7 @@ mod tests {
         for measured in [false, true] {
             let mut bp = BigPicture::default();
             let mut action = None;
-            prime_recents_confirm(&ctx, &mut bp, screen, view, view, view.top(), 1.5, &model, card.focus_id);
+            prime_recents_confirm(&mut textures, &ctx, &mut bp, screen, view, view, view.top(), 1.5, &model, card.focus_id);
             let mut output = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| {
@@ -9929,7 +9988,7 @@ mod tests {
                     }, &model);
                 },
             );
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             assert_eq!(action, Some(HomeAction::OpenGame(card.app_id)));
             let layout = compute_home_carousel_layout(view, view.top(), model.carousel.len(), 0.0, 1.5);
             let expected = layout.cards[2].rect;
@@ -9944,6 +10003,7 @@ mod tests {
     #[test]
     fn w19_odin_recents_visible_tail_and_confirm_use_the_same_scroll_extent() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let mut bp = BigPicture::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -9976,7 +10036,7 @@ mod tests {
                     }, &model);
                 },
             );
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             selected
         };
         assert_eq!(paint(1.0, false, true), None);
@@ -9991,6 +10051,7 @@ mod tests {
     #[test]
     fn home_tab_hover_retains_hero_in_the_same_frame_without_prefetch() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
@@ -10018,7 +10079,7 @@ mod tests {
             })
         };
         let mut first = draw(&mut bp, 1.0, view.left_top());
-        first.textures_delta.clear();
+        textures.finish(&mut first);
         assert_eq!(bp.home_backdrop.as_deref(), Some(uri.as_str()));
         let hero = first.shapes.iter().position(|s| matches!(&s.shape, Shape::Mesh(m)
             if m.texture_id == egui::TextureId::Managed(810))).expect("Hero on the reserved layer");
@@ -10028,7 +10089,7 @@ mod tests {
         let pointer = ctx.read_response(tab).expect("visible News tab").interact_rect.center();
         loader.calls.lock().unwrap().clear();
         let mut second = draw(&mut bp, 2.0, pointer);
-        second.textures_delta.clear();
+        textures.finish(&mut second);
         assert_eq!(bp.focus.current, Some(tab));
         assert_eq!(bp.home_backdrop.as_deref(), Some(uri.as_str()));
         assert!(loader.calls.lock().unwrap().is_empty());
@@ -10039,6 +10100,7 @@ mod tests {
     #[test]
     fn home_hero_clipping_does_not_change_the_decode_key() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let url = art::hero(42);
         let uri = home_hero_uri(&url, screen.size(), 1.0);
@@ -10057,13 +10119,14 @@ mod tests {
                 assert_eq!(key.as_deref(), Some(uri.as_str()));
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(*loader.calls.lock().unwrap(), [uri.clone(), uri]);
     }
 
     #[test]
     fn home_hero_offscreen_or_invalid_rect_never_requests_art() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let url = art::hero(42);
         let loader = std::sync::Arc::new(HeroTestLoader {
@@ -10080,7 +10143,7 @@ mod tests {
                 }).is_none());
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(loader.calls.lock().unwrap().is_empty());
     }
 
@@ -10092,6 +10155,7 @@ mod tests {
         let mut baseline = None;
         for card in &model.carousel {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut bp = BigPicture::default();
             bp.focus.current = Some(card.focus_id);
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -10102,7 +10166,7 @@ mod tests {
                     glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
                 }, &model, HomeBackdropStyle::Off, Some(1.0), None);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(!flatten_clipped_shapes(&out.shapes).iter().any(|shape| matches!(shape,
                 Shape::Text(t) if t.galley.job.text == t!("Recent Games|home"))));
             let rect = ctx.read_response(HomeTab::WhatsNew.id()).expect("News tab").interact_rect;
@@ -10115,6 +10179,7 @@ mod tests {
     #[test]
     fn w112_home_draw_retains_the_hero_when_focus_moves_to_the_header() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
@@ -10141,7 +10206,7 @@ mod tests {
             })
         };
         let mut first = draw(&mut bp, 1.0);
-        first.textures_delta.clear();
+        textures.finish(&mut first);
         assert_eq!(bp.home_backdrop.as_deref(), Some(uri.as_str()));
         assert!(first.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
             if m.texture_id == egui::TextureId::Managed(810))));
@@ -10149,7 +10214,7 @@ mod tests {
         loader.calls.lock().unwrap().clear();
         bp.focus.current = Some(header);
         let mut second = draw(&mut bp, 2.0);
-        second.textures_delta.clear();
+        textures.finish(&mut second);
         assert_eq!(bp.home_backdrop.as_deref(), Some(uri.as_str()));
         assert!(loader.calls.lock().unwrap().is_empty());
         assert!(second.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
@@ -10159,6 +10224,7 @@ mod tests {
     #[test]
     fn w52_home_side_drawers_keep_hero_news_and_recents_without_background_actions() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
@@ -10215,7 +10281,7 @@ mod tests {
                 assert_eq!(bp.focus.current, Some(card.focus_id));
                 registered_tab = Some(hit);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(bp.home_backdrop.as_deref(), Some(uri.as_str()));
             assert!(flatten_clipped_shapes(&out.shapes).iter().any(|shape| matches!(shape,
                 Shape::Mesh(m) if m.texture_id == egui::TextureId::Managed(811))));
@@ -10234,6 +10300,7 @@ mod tests {
     #[test]
     fn w18_sticky_home_tab_production_mesh_and_ink_follow_absolute_time() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let row = Rect::from_min_size(pos2(80.0, 80.0), vec2(760.0, 80.0));
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
         let tabs = [
@@ -10253,6 +10320,7 @@ mod tests {
                     HomeTabRowStyle::NewsPane, Some(HomeTabTiming { visit, now: time, reduced }),
                 );
             });
+            textures.finish(&mut out);
             let hit = ctx.read_response(tabs[2].id).unwrap().rect;
             let shapes = flatten_clipped_shapes(&out.shapes);
             let ink = shapes.iter().find_map(|shape| match shape {
@@ -10277,7 +10345,6 @@ mod tests {
                     if m.vertices.iter().any(|v| hit.contains(v.pos) && v.color == bg))
             });
             // This fixture inspects geometry, not texture rendering.
-            out.textures_delta.clear();
             (result, hit, bg, ink, shadow, mesh)
         };
 
@@ -10327,6 +10394,7 @@ mod tests {
     #[test]
     fn w17_odin_tabs_draw_reference_badges_from_live_fields_without_flanking_button_names() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let row = Rect::from_min_size(pos2(450.0, 918.0), vec2(1020.0, 66.0));
         let tabs = [
@@ -10344,7 +10412,7 @@ mod tests {
                 ), None);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let shapes = flatten_clipped_shapes(&out.shapes);
         let texts: Vec<_> = shapes.iter().filter_map(|shape| match shape {
             Shape::Text(x) => Some(x.galley.job.text.as_str()),
@@ -10368,6 +10436,7 @@ mod tests {
     #[test]
     fn w17_odin_tabs_never_invent_a_friend_count_or_unread_mark() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let row = Rect::from_min_size(pos2(100.0, 350.0), vec2(1100.0, 66.0));
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let mut focus = Focus::default();
@@ -10385,7 +10454,7 @@ mod tests {
                 );
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let shapes = flatten_clipped_shapes(&out.shapes);
         assert!(!shapes.iter().any(|s| matches!(s, Shape::Text(t)
             if t.galley.job.text == "0" || t.galley.job.text == icons::USERS)));
@@ -10414,6 +10483,7 @@ mod tests {
         ];
         let render = |resting, focused| {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
@@ -10431,7 +10501,7 @@ mod tests {
                     );
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let hits: [Rect; 3] = std::array::from_fn(|i| {
                 ctx.read_response(tabs[i].id).expect("real tab").rect
             });
@@ -10530,6 +10600,7 @@ mod tests {
             }
             let mut bp = BigPicture::default();
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut action = None;
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
@@ -10547,7 +10618,7 @@ mod tests {
                     }, &model);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             if enabled {
                 assert_eq!(action, Some(HomeAction::SelectTab(HomeTab::Friends)));
             }
@@ -10571,6 +10642,7 @@ mod tests {
         let family = ui::theme::odin_home_zh_label_family();
         let render = |has_family: bool, style: HomeTabRowStyle, on_friends: bool| {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             if has_family {
                 let mut fonts = egui::FontDefinitions::default();
                 // Portable fixture for paint routing: the production face
@@ -10595,7 +10667,7 @@ mod tests {
                     );
                 },
             );
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             let hits: [Rect; 3] = std::array::from_fn(|i| ctx.read_response(tabs[i].id).unwrap().rect);
             let picked = tabs.iter().map(|tab| {
                 flatten_clipped_shapes(&output.shapes).into_iter().find_map(|s| match s {
@@ -10659,6 +10731,7 @@ mod tests {
         let native = ui::theme::odin_home_zh_label_family();
         for (s, ppp) in [(1.0, 1.0), (1.5, 1.25)] {
             let ctx = w52i_home_tab_cjk_context();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let row = Rect::from_min_size(pos2(60.0, 80.0), vec2(560.0 * s, 48.0 * s));
             let mut stable_hits = None;
             for current in [None, Some(0), Some(1)] {
@@ -10674,7 +10747,7 @@ mod tests {
                         current,
                     );
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let hits: [Rect; 3] = std::array::from_fn(|i| ctx.read_response(tabs[i].id).unwrap().rect);
                 assert_eq!(*stable_hits.get_or_insert(hits), hits);
                 assert!(hits.windows(2).all(|pair| pair[0].right() < pair[1].left()));
@@ -10719,6 +10792,7 @@ mod tests {
         let family = w::font_bold(16.0).family;
         for (s, ppp) in [(1.0, 1.0), (1.5, 1.25)] {
             let ctx = w52i_home_tab_cjk_context();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let row = Rect::from_min_size(pos2(60.0, 80.0), vec2(108.0 * s, 48.0 * s));
             for i in [0, 1, 2, 1, 0] {
                 let mut focus = Focus::default();
@@ -10734,7 +10808,7 @@ mod tests {
                     );
                     assert!(tabs.iter().all(|tab| focus.exists(tab.id)));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let hit = ctx.read_response(tabs[i].id).unwrap().rect;
                 assert!(row.expand(0.001).contains_rect(hit));
                 assert!((hit.width() - row.width()).abs() < 0.001);
@@ -10763,6 +10837,7 @@ mod tests {
     #[test]
     fn w17_odin_tab_pointer_and_shoulder_get_to_the_same_home_action() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
@@ -10780,7 +10855,7 @@ mod tests {
                     glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
                 }, &model);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             action
         };
         assert_eq!(step(1.0, vec![], false), None);
@@ -10812,6 +10887,7 @@ mod tests {
     #[test]
     fn w102_calibrated_featured_card_keeps_css_bounds_through_shared_painter() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let card = sample_home_model(HomeTab::WhatsNew).carousel.remove(0);
         for (width, height, scroll) in [(1920.0, 1080.0, 0.0), (1280.0, 720.0, 30.0), (2560.0, 1440.0, 19.0)] {
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
@@ -10836,7 +10912,7 @@ mod tests {
                             "CSS={rect:?}, painted={shown:?}, glow={glow}, reduced={reduced}");
                         assert!(shown.right() < layout.cards[1].rect.left(), "neighbor gap must survive focus animation");
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                 }
             }
         }
@@ -10925,6 +11001,7 @@ mod tests {
     #[test]
     fn featured_home_slot_only_requests_a_header_even_if_other_art_is_ready() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut card = sample_home_model(HomeTab::WhatsNew).carousel.remove(0);
         card.app_id = 982_701;
         let loader = Arc::new(W24PortraitLoader::new(card.app_id, 1));
@@ -10938,7 +11015,7 @@ mod tests {
                 paint_carousel_game_capsule(ui, card_rect, &card, HomeCapsuleArt::Featured,
                     &hit, SpCapsuleStyle::default(), 1.0);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let calls = loader.calls.lock().unwrap();
             assert_eq!(calls.len(), 1);
             assert!(w::parse_sized(&calls[0]).is_some_and(|(url, cover, ..)|
@@ -10951,6 +11028,7 @@ mod tests {
     #[test]
     fn home_portrait_slots_never_request_header_while_pending_or_missing() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let app_id = 982_702;
         let loader = Arc::new(W24PortraitLoader::new(app_id, 0));
         ctx.add_texture_loader(loader.clone());
@@ -10973,7 +11051,7 @@ mod tests {
                         ui, card, c, mode, &hit, SpCapsuleStyle::default(), 1.5,
                     ), card),
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let calls = loader.calls.lock().unwrap();
                 assert_eq!(calls.len(), 1, "{calls:?}");
                 assert!(w::parse_sized(&calls[0]).is_some_and(|(url, cover, ..)|
@@ -10990,6 +11068,7 @@ mod tests {
         let view=Rect::from_min_max(pos2(0.0,60.0),pos2(1920.0,1020.0));
         for (odin, scroll) in [(true, 0.0), (true, 32.0), (false, 0.0)] {
             let ctx=egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut model=sample_home_model(HomeTab::WhatsNew);
             let c=&mut model.carousel[1];
             c.app_id=982_703;
@@ -10999,7 +11078,7 @@ mod tests {
             ctx.add_texture_loader(loader.clone());
             let mut bp=BigPicture::default();
             let mut action=None;
-            prime_recents_confirm(&ctx, &mut bp, screen, view, screen, view.top() - scroll, 1.5, &model, game);
+            prime_recents_confirm(&mut textures, &ctx, &mut bp, screen, view, screen, view.top() - scroll, 1.5, &model, game);
             let mut out=ctx.run_ui(
                 egui::RawInput { screen_rect:Some(screen), time:Some(1.0), ..Default::default() },
                 |ui| {
@@ -11013,7 +11092,7 @@ mod tests {
                     },&model);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(action,Some(HomeAction::OpenGame(app_id)));
             let layout=if odin {compute_home_carousel_layout_with_gap(view,view.top()-scroll, model.carousel.len(),0.0,1.5,SpMetrics::CAROUSEL_CARD_GAP)}
                 else {compute_home_carousel_layout(view,view.top()-scroll,model.carousel.len(),0.0,1.5)};
@@ -11038,6 +11117,7 @@ mod tests {
         use crate::bigpicture::startup_scheduler::StartupScheduler;
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
         let mut model = sample_home_model(HomeTab::WhatsNew);
@@ -11077,7 +11157,7 @@ mod tests {
                     None, true, online, None, FavoriteRailView::default(), warm,
                 );
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             let calls = loader.calls.lock().unwrap();
             let portraits = calls.iter().filter(|uri| uri.starts_with(&loader.portrait)).count();
             let headers = calls.iter().filter(|uri| uri.starts_with(&loader.header)).count();
@@ -11108,6 +11188,7 @@ mod tests {
         // back to the low-density URL (or to wide artwork).
         for dpr in [1.0, 1.25, 2.0] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.set_pixels_per_point(dpr);
             let mut fixture = W24PortraitLoader::new(card.app_id, 2);
             fixture.portrait = art::capsule_for_locale(card.app_id, lang, true);
@@ -11121,7 +11202,7 @@ mod tests {
                 paint_carousel_game_capsule(ui, rect, &card, HomeCapsuleArt::OdinPortrait,
                     &hit, SpCapsuleStyle::default(), 1.0);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let calls = loader.calls.lock().unwrap();
             assert_eq!(calls.len(), 1, "{calls:?}");
             assert!(w::parse_sized(&calls[0]).is_some_and(|(url, cover, ..)|
@@ -11147,6 +11228,7 @@ mod tests {
         let loader = Arc::new(fixture);
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.add_texture_loader(loader.clone());
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let rect = Rect::from_min_size(pos2(960.0, 504.0), vec2(216.0, 324.0));
@@ -11167,7 +11249,7 @@ mod tests {
                         ), rect);
                     },
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let calls = loader.calls.lock().unwrap();
                 if !calls.is_empty() {
                     if owner == 7 {
@@ -11203,6 +11285,7 @@ mod tests {
             (1, HomeCapsuleArt::Portrait, false, 0.0, Color32::WHITE, 710),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let loader = Arc::new(W24PortraitLoader::new(card.app_id, phase));
             ctx.add_texture_loader(loader.clone());
             let hit = Hit { focused, activated: false, glow, response: None };
@@ -11214,7 +11297,7 @@ mod tests {
                     );
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let prim = ctx.tessellate(out.shapes, out.pixels_per_point);
             let opaque: Vec<_> = prim.iter().flat_map(|p| match &p.primitive {
                 egui::epaint::Primitive::Mesh(m) if m.texture_id == egui::TextureId::User(texture_id) => {
@@ -11248,9 +11331,10 @@ mod tests {
         ] {
             let mut bp = BigPicture::default();
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.add_texture_loader(Arc::new(W24PortraitLoader::new(model.carousel[1].app_id, 1)));
             let mut action = None;
-            prime_recents_confirm(&ctx, &mut bp, screen, view, screen, view.top() - scroll, 1.5, &model, model.carousel[target].focus_id);
+            prime_recents_confirm(&mut textures, &ctx, &mut bp, screen, view, screen, view.top() - scroll, 1.5, &model, model.carousel[target].focus_id);
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
                 |ui| {
@@ -11264,7 +11348,7 @@ mod tests {
                     }, &model);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(action, Some(HomeAction::OpenGame(model.carousel[target].app_id)));
             let prim = ctx.tessellate(out.shapes, out.pixels_per_point);
             let expected_pixels = prim.iter().any(|p| matches!(&p.primitive, egui::epaint::Primitive::Mesh(m)
@@ -11293,6 +11377,7 @@ mod tests {
             (1, HomeCapsuleArt::Portrait, false, 0.0, 0.0, 1.0, false),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.set_pixels_per_point(dpi);
             let loader = Arc::new(W24PortraitLoader::new(card.app_id, phase));
             ctx.add_texture_loader(loader.clone());
@@ -11305,7 +11390,7 @@ mod tests {
                     SpCapsuleStyle { glow_alpha: wash, ..Default::default() }, 1.5,
                 ),
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let ppp = out.pixels_per_point;
             assert!((ppp - dpi).abs() < 0.01, "expected physical DPI {dpi}, got {ppp}");
             let shapes = flatten_clipped_shapes(&out.shapes);
@@ -11333,10 +11418,11 @@ mod tests {
         let low = Color32::from_rgba_unmultiplied(6, 10, 14, 46);
         for (odin, scroll, expect_edge) in [(true, 0.0, true), (true, 48.0, false), (false, 0.0, false)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.add_texture_loader(Arc::new(W24PortraitLoader::new(model.carousel[1].app_id, 1)));
             let mut bp = BigPicture::default();
             let mut action = None;
-            prime_recents_confirm(&ctx, &mut bp, screen, view, screen, view.top() - scroll, 1.5, &model, model.carousel[0].focus_id);
+            prime_recents_confirm(&mut textures, &ctx, &mut bp, screen, view, screen, view.top() - scroll, 1.5, &model, model.carousel[0].focus_id);
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
                 |ui| {
@@ -11350,7 +11436,7 @@ mod tests {
                     }, &model);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(action, Some(HomeAction::OpenGame(model.carousel[0].app_id)));
             let shapes = flatten_clipped_shapes(&out.shapes);
             let quiet: Vec<_> = shapes.iter().filter_map(|s| match s {
@@ -11400,11 +11486,12 @@ mod tests {
             let actual = if crop { card_rect.translate(vec2(804.0, 0.0)) } else { card_rect };
             let style = if ref_style { HomeCaptionStyle::OdinPortrait(shown) } else { HomeCaptionStyle::Odin };
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| paint_focused_carousel_label(ui.painter(), band, actual, card, 1.0, 1.5, style),
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let shapes = flatten_clipped_shapes(&out.shapes);
             let title = shapes.iter().find_map(|s| match s {
                 Shape::Text(t) if t.galley.job.text == art_title => Some(t),
@@ -11451,8 +11538,9 @@ mod tests {
         for (odin, scroll, expected) in [(true, 0.0, true), (true, 36.0, false), (false, 0.0, false)] {
             let mut bp = BigPicture::default();
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut action = None;
-            prime_recents_confirm(&ctx, &mut bp, screen, view, screen, view.top() - scroll, 1.5, &model, target);
+            prime_recents_confirm(&mut textures, &ctx, &mut bp, screen, view, screen, view.top() - scroll, 1.5, &model, target);
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
                 |ui| {
@@ -11466,7 +11554,7 @@ mod tests {
                     }, &model);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(action, Some(HomeAction::OpenGame(app)));
             let shapes = flatten_clipped_shapes(&out.shapes);
             let count = shapes.iter().filter(|s| matches!(s, Shape::Path(p) if
@@ -11486,6 +11574,7 @@ mod tests {
     #[test]
     fn w26_recent_long_cjk_title_elides_in_its_visible_gutter() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let band = Rect::from_min_max(pos2(12.0, 220.0), pos2(450.0, 280.0));
         let card = Rect::from_min_max(pos2(300.0, 20.0), pos2(432.0, 220.0));
@@ -11496,7 +11585,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(480.0,320.0))),..Default::default()}, |ui| {
                 paint_focused_carousel_label(ui.painter(),band,card,card_data,1.0,1.0,style);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let (t, clip) = out.shapes.iter().find_map(|c| match &c.shape {
                 Shape::Text(t) if t.galley.job.text == card_data.title => Some((t,c.clip_rect)),
                 _ => None,
@@ -11509,6 +11598,7 @@ mod tests {
     #[test]
     fn w23_featured_caption_follows_the_painted_edge_and_fits_a_title_beyond_the_art() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let band = Rect::from_min_max(pos2(46.0, 828.0), pos2(1874.0, 906.0));
@@ -11536,7 +11626,7 @@ mod tests {
                 );
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let (title, clip) = out.shapes.iter().find_map(|clipped| match &clipped.shape {
             Shape::Text(t) if t.galley.job.text == c.title => Some((t, clipped.clip_rect)),
             _ => None,
@@ -11553,6 +11643,7 @@ mod tests {
     #[test]
     fn w23_featured_caption_marks_only_real_play_actions_and_respects_horizontal_clip() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let band = Rect::from_min_max(pos2(46.0, 828.0), pos2(1874.0, 906.0));
@@ -11584,7 +11675,7 @@ mod tests {
                     &ui.painter().with_clip_rect(scissor), band, card, c, 1.0, 1.5, requested,
                 ),
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let icon = out.shapes.iter().find_map(|clipped| match &clipped.shape {
                 Shape::Path(path) if path.closed && path.points.len() == 3
                     && path.fill == SpPalette::PLAY_GREEN => Some((path, clipped.clip_rect)),
@@ -11616,6 +11707,7 @@ mod tests {
             (true,true,0.0,true),(true,true,38.0,false),(true,false,0.0,false),(false,true,0.0,false),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut bp = BigPicture::default();
             let mut model = sample_home_model(HomeTab::WhatsNew);
@@ -11624,7 +11716,7 @@ mod tests {
             model.carousel[0].installed = true;
             let game = model.carousel[0].focus_id;
             let mut action = None;
-            prime_recents_confirm(&ctx, &mut bp, screen, view, screen, view.top() - scroll, 1.5, &model, game);
+            prime_recents_confirm(&mut textures, &ctx, &mut bp, screen, view, screen, view.top() - scroll, 1.5, &model, game);
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
                 |ui| {
@@ -11638,7 +11730,7 @@ mod tests {
                     }, &model);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let layout = compute_home_carousel_layout(view, view.top()-scroll, model.carousel.len(), 0.0, 1.5);
             let clip=out.shapes.iter().find_map(|clipped| match &clipped.shape {
                 Shape::Text(t) if t.galley.job.text == model.carousel[0].title
@@ -11658,6 +11750,7 @@ mod tests {
     #[test]
     fn w16_odin_metadata_has_a_clean_title_and_keeps_the_actual_status_on_line_two() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let band = Rect::from_min_max(pos2(46.0, 828.0), pos2(1874.0, 906.0));
         let card_rect = Rect::from_min_max(pos2(46.0, 504.0), pos2(740.0, 828.0));
@@ -11679,7 +11772,7 @@ mod tests {
                     ui.painter(), band, card_rect, &card, 1.0, 1.5, HomeCaptionStyle::Odin,
                 ),
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let texts: Vec<_> = out.shapes.iter().filter_map(|x|
                 if let Shape::Text(t) = &x.shape { Some((t, x.clip_rect)) } else { None }).collect();
             let pick = |s| texts.iter().find(|(t, _)| t.galley.job.text == s).expect("text");
@@ -11715,6 +11808,7 @@ mod tests {
             (wide, HomeCaptionStyle::OdinFeatured(wide), true, false, false, Some(MainAction::Syncing), 0, Some(60), false),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut model = sample_home_model(HomeTab::WhatsNew);
             let card = &mut model.carousel[0];
@@ -11728,7 +11822,7 @@ mod tests {
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| paint_focused_carousel_label(ui.painter(), band, rect, card, 1.0, 1.5, style),
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let expected = if expects_duration {
                 duration.clone()
             } else if friends > 0 {
@@ -11760,6 +11854,7 @@ mod tests {
     #[test]
     fn w16_odin_featured_focus_is_visible_inside_the_art_and_does_not_expand_the_clip() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let clip = Rect::from_min_max(pos2(45.0, 480.0), pos2(600.0, 950.0));
         let art = Rect::from_min_max(pos2(37.0, 500.0), pos2(747.0, 832.0));
         let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 980.0));
@@ -11771,7 +11866,7 @@ mod tests {
                 assert!(!paint_odin_featured_focus(&before, art.translate(vec2(0.0, 1000.0)), 1.5));
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|clipped| match &clipped.shape {
             Shape::Rect(stroke) => stroke.rect == art && stroke.stroke.width >= 1.0
                 && stroke.stroke.color.a() == 190 && clipped.clip_rect == clip.intersect(art),
@@ -11782,6 +11877,7 @@ mod tests {
     #[test]
     fn w16_odin_home_draw_keeps_confirm_target_and_paints_the_observed_first_screen() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
@@ -11790,7 +11886,7 @@ mod tests {
         let card = &model.carousel[0];
         let expected = compute_home_carousel_layout(view, view.top(), model.carousel.len(), 0.0, 1.5);
         let mut action = None;
-        prime_recents_confirm(&ctx, &mut bp, screen, view, view, view.top(), 1.5, &model, card.focus_id);
+        prime_recents_confirm(&mut textures, &ctx, &mut bp, screen, view, view, view.top(), 1.5, &model, card.focus_id);
         let mut output = ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| {
@@ -11804,7 +11900,7 @@ mod tests {
                 }, &model);
             },
         );
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert_eq!(action, Some(HomeAction::OpenGame(card.app_id)));
         assert_eq!(ctx.read_response(card.focus_id).expect("live item").rect, expected.cards[0].rect);
         let shapes = flatten_clipped_shapes(&output.shapes);
@@ -11846,6 +11942,7 @@ mod tests {
             SpTabItem { id: HomeTab::Recommended.id(), label: "Recommended", count: None, unread_dot: false },
         ];
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut previous = None;
         for owned in [false, true] {
             let mut focus = Focus::default();
@@ -11855,7 +11952,7 @@ mod tests {
                 assert_eq!(draw_odin_home_tab_row(ui, &mut focus, row, row, &tabs, 0,
                     GlyphFamily::Xbox, 1.5, HomeTabRowStyle::NewsPane), None);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let hits: [Rect; 3] = std::array::from_fn(|i| ctx.read_response(tabs[i].id).unwrap().rect);
             assert_eq!(*previous.get_or_insert(hits), hits);
             assert!((hits[1].left() - hits[0].right() - 2.84).abs() < 0.01);
@@ -12087,10 +12184,11 @@ mod tests {
             let target = art.translate(vec2(0.0, offset));
             let rail = NewsRail::layout(54.0, 1812.0, 1.5, odin.then_some(screen), None);
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 rail.paint_reader(ui.painter(), target, clip, summary, focus, 1.5);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let visible = target.intersect(clip);
             let labels = out.shapes.iter().filter(|c| matches!(&c.shape, Shape::Text(t)
                 if t.galley.job.text == "Real entry" && c.clip_rect == visible)).count();
@@ -12144,6 +12242,7 @@ mod tests {
         for (key, wide, owned) in [(NEWS_UPDATES, false, true), (NEWS_POPULAR, true, false),
             (NEWS_POPULAR, true, true)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut bp = BigPicture::default();
             let mut model = sample_home_model(HomeTab::WhatsNew);
             let card = HomeRecommendedCard { app_id: 42, title: "Library title".into(),
@@ -12161,7 +12260,7 @@ mod tests {
                 bp.focus.begin(ui, None, true);
                 (_, result) = news_continuation(&mut bp, ui, rail, 100.0, view, key, "Section", items, wide, 1.5);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(result, Some(if key == NEWS_POPULAR { HomeAction::OpenStoreRecommendation(42, owned) }
                 else if owned { HomeAction::OpenGame(42) } else { HomeAction::OpenStoreApp(42) }));
         }
@@ -12171,6 +12270,7 @@ mod tests {
     fn recent_update_metadata_paints_date_and_optional_size_as_distinct_labels() {
         let view = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 640.0));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut bp = BigPicture::default();
         let rail = NewsRail::calibrated(38.0, 1100.0, 1.0);
@@ -12191,7 +12291,7 @@ mod tests {
                         "Recently updated", &cards, false, 1.0);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let shapes = flatten_clipped_shapes(&out.shapes);
             let find = |label: &str| shapes.iter().find_map(|shape| match shape {
                 Shape::Text(text) if text.galley.job.text == label => Some(text),
@@ -12218,6 +12318,7 @@ mod tests {
             (true, true, true, " ", false),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut bp = BigPicture::default();
             let mut model = sample_home_model(HomeTab::WhatsNew);
             model.news[0].summary = summary.into();
@@ -12235,9 +12336,10 @@ mod tests {
                 begin_home_open_frame(&bp, ui, view, HomeTab::WhatsNew, Some((1, 1)), 1.5, false, press);
                 (_, action) = draw_whats_new_panel(rail, &mut bp, ui, 100.0, view, &model, true, 1.5);
             });
-            render(false).textures_delta.clear();
+            let mut warmup = render(false);
+            textures.finish(&mut warmup);
             let mut out = render(focused);
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(action, focused.then_some(HomeAction::OpenNews(post.app_id, 9)));
             let shapes = flatten_clipped_shapes(&out.shapes);
             assert_eq!(shapes.iter().any(|s| matches!(s, Shape::Text(t)
@@ -12292,6 +12394,7 @@ mod tests {
             (Id::unique((NEWS_POPULAR, 73_u32)), HomeAction::OpenStoreRecommendation(73, false)),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut bp = BigPicture::default();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 ui.set_clip_rect(outer);
@@ -12307,7 +12410,7 @@ mod tests {
                 assert!(bp.steam_home_navigation.news_anchor.is_some());
                 assert_eq!(bp.steam_home_navigation.news_reveal(&bp.focus), None);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
         // The What's New preference gates the news feed/store entry, not
         // independent current updates and popular shelves. Only the loss of
@@ -12324,6 +12427,7 @@ mod tests {
                 ] {
                     for confirm in [false, true] {
                         let ctx = egui::Context::default();
+                        let mut textures = crate::test_textures::FrameTextures::default();
                         let mut bp = BigPicture::default();
                         // Removing the banner and stories also shortens the flow. The
                         // former -500 tab offset leaves the first continuation completely
@@ -12340,7 +12444,7 @@ mod tests {
                                 assert!(!rect.intersect(outer).is_positive());
                             }
                         });
-                        hidden.textures_delta.clear();
+                        textures.finish(&mut hidden);
                         // Check idle and a fresh A separately after the page has
                         // settled at a visible continuation, never at the old
                         // scrolled offset. Keep the pinned tabs and source isolation.
@@ -12361,7 +12465,7 @@ mod tests {
                                 assert_eq!(bp.focus.exists(Id::unique((NEWS_UPDATES, 42_u32))), updates);
                                 assert_eq!(bp.focus.exists(Id::unique((NEWS_POPULAR, 73_u32))), popular);
                             });
-                            out.textures_delta.clear();
+                            textures.finish(&mut out);
                         }
                     }
                 }
@@ -12377,10 +12481,11 @@ mod tests {
         for (target,focused,expected) in [(rect,false,false),(rect,true,true),
             (rect.translate(vec2(0.0,1300.0)),true,false)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()}, |ui| {
                 assert_eq!(paint_news_entry_border(ui.painter(),target,clip,1.0,focused),expected);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let rings = out.shapes.iter().filter(|c| matches!(&c.shape, egui::Shape::Rect(s)
                 if s.stroke.width == 2.5 && s.stroke.color.a() == 190 && s.rect == target.expand(3.0)
                 && c.clip_rect == clip));
@@ -12404,10 +12509,11 @@ mod tests {
             (post_id, HomeAction::OpenNews(post.app_id,post.post_index), 820.0, false),
         ] {
             let ctx=egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live.clone()));
             let mut bp=BigPicture::default();
             if id == first.focus_id {
-                prime_recents_confirm(&ctx, &mut bp, screen, view, view, view.top() - offset, 1.5, &model, id);
+                prime_recents_confirm(&mut textures, &ctx, &mut bp, screen, view, view, view.top() - offset, 1.5, &model, id);
             }
             let mut render = |press, time| {
                 let mut action = None;
@@ -12422,7 +12528,7 @@ mod tests {
                         glyph_family:GlyphFamily::Keyboard, reduced_motion:true, odin_recents:true,
                     },&model,HomeBackdropStyle::Off,Some(1.0),None);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 (action, out)
             };
             if id == post_id {
@@ -12441,6 +12547,7 @@ mod tests {
         let mut empty=model.clone();
         empty.news.clear();
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp=BigPicture::default();
         let mut out=ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() },|ui| {
             bp.focus.begin(ui,None,false);
@@ -12448,7 +12555,7 @@ mod tests {
                 lb:false,rb:false,start:false,glyph_family:GlyphFamily::Keyboard,reduced_motion:true,
                 odin_recents:true },&empty,HomeBackdropStyle::Off,Some(1.0),None);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(bp.focus.exists(news_store_id()));
         assert!(bp.steam_home_navigation.news_anchor.is_some());
         assert!(!bp.focus.exists(post_id));
@@ -12489,10 +12596,11 @@ mod tests {
         let clip=Rect::from_min_max(pos2(80.,40.),pos2(264.,122.));
         let full=Rect::from_min_max(pos2(-140.,40.),pos2(570.,122.));
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
             paint_focused_carousel_label(&ui.painter().with_clip_rect(clip),full,full,card,1.,1.,HomeCaptionStyle::Legacy);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let shapes=flatten_clipped_shapes(&out.shapes);
         let text=shapes.iter().find_map(|s| match s {
             Shape::Text(t) if t.galley.job.text==card.title => Some(t), _=>None
@@ -12504,6 +12612,7 @@ mod tests {
     #[test]
     fn narrow_translated_home_tabs_keep_one_visible_confirm_target() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let row=Rect::from_min_size(pos2(20.,32.),vec2(165.,48.));
         let labels=["最近更新的超长中文标签","正在一起玩的好友","为你推荐的超长中文标签"];
         let tabs=HomeTab::ALL.map(|t|SpTabItem{id:t.id(),label:labels[t.index()],count:None,unread_dot:false});
@@ -12514,7 +12623,7 @@ mod tests {
                 assert_eq!(overflow_home_tabs(ui,&mut f,row,row,&tabs,0,1.5,0.,None),Some(Some(idx)));
                 assert!(tabs.iter().all(|tab|f.exists(tab.id)));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let boxes=flatten_clipped_shapes(&out.shapes).into_iter().filter_map(|s|match s{
                 Shape::Rect(r) if r.fill==SpPalette::FOCUS_BG => Some(r.rect),_=>None,
             }).collect::<Vec<_>>();
@@ -12542,6 +12651,7 @@ mod tests {
         // Verify both when card 0 (460:215 featured) is focused and when card 1 (2:3 portrait) is focused.
         for focused_idx in [0usize, 1usize] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.data_mut(|d| {
                 d.insert_temp(
                     Id::unique("aurora_active_skin"),
@@ -12582,7 +12692,7 @@ mod tests {
                     );
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
 
             let shapes = flatten_clipped_shapes(&out.shapes);
             let game_rects: Vec<Rect> = expected_layout.cards[..model.carousel.len()]
@@ -12702,6 +12812,7 @@ mod tests {
 
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(840.0, 420.0));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let mut fonts = egui::FontDefinitions::default();
         let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
@@ -12740,7 +12851,7 @@ mod tests {
                     activated: false,
                     response: None,
                 };
-                let frame = |phase, home_path| {
+                let mut frame = |phase, home_path| {
                     loader.phase.store(phase, Ordering::Relaxed);
                     let mut out = ctx.run_ui(
                         egui::RawInput {
@@ -12771,7 +12882,7 @@ mod tests {
                             assert_eq!(shown, rect);
                         },
                     );
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     out
                 };
                 // RE-8 Part B: MISSING renders title fallback cleanly; PENDING renders clean dark matte ONLY (0 title text).
@@ -12864,6 +12975,7 @@ mod tests {
         reduced_motion: bool,
     ) {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.data_mut(|data| {
             data.insert_temp(
                 Id::unique("aurora_active_skin"),
@@ -12934,7 +13046,7 @@ mod tests {
                     &model,
                 );
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (out.shapes, clip, action)
         };
 
@@ -13085,6 +13197,7 @@ mod tests {
         for empty in [true, false] {
             for tab in HomeTab::ALL {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut model = sample_home_model(tab);
                 if empty {
                     model.carousel.clear();
@@ -13119,7 +13232,7 @@ mod tests {
                             odin_recents: false,
                         }, &model);
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     action
                 };
                 if tab == HomeTab::WhatsNew {
@@ -13135,6 +13248,7 @@ mod tests {
     fn m14o_home_news_only_opens_a_presented_and_currently_verified_story() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         bp.tab = crate::bigpicture::Tab::Home;
         let mut model = sample_home_model(HomeTab::WhatsNew);
@@ -13161,7 +13275,7 @@ mod tests {
                     Some((live.owner, 1)), fresh, false, None, FavoriteRailView::default(), true,
                 );
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             time += 1.0 / 60.0;
             action
         };
@@ -13189,6 +13303,7 @@ mod tests {
         use crate::bigpicture::steam_skin_switch::ActiveSkin;
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -13245,7 +13360,7 @@ mod tests {
                         }, &model);
                     },
                 );
-                neutral.textures_delta.clear();
+                textures.finish(&mut neutral);
                 assert_eq!(neutral_action, None);
                 if step < 2 {
                     let (seen_at, seen_id, hit) = ctx.data(|d| d.get_temp::<LongRecentsHitProbe>(
@@ -13282,7 +13397,7 @@ mod tests {
                     );
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(action, want_action, "focus {id:?}");
             assert_eq!(bp.steam_home_navigation.footer(&bp.focus), want_footer);
             let painted = flatten_clipped_shapes(&out.shapes);
@@ -13314,6 +13429,7 @@ mod tests {
     #[test]
     fn recommended_discovery_banner_pad_survives_empty_feeds_at_all_home_scales() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let mut model = sample_home_model(HomeTab::Recommended);
@@ -13341,7 +13457,7 @@ mod tests {
                     }, &model);
                 },
             );
-            neutral.textures_delta.clear();
+            textures.finish(&mut neutral);
             assert_eq!(neutral_action, None);
             for (lb, rb, expected) in [
                 (false, false, HomeAction::OpenDiscoveryQueue),
@@ -13363,7 +13479,7 @@ mod tests {
                         }, &model);
                     },
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert_eq!(action, Some(expected));
                 // The painter and D-pad retain the full banner bounds; the
                 // pointer target must be clipped to the accessible viewport.
@@ -13398,7 +13514,7 @@ mod tests {
                             }, &model);
                         },
                     );
-                    restored.textures_delta.clear();
+                    textures.finish(&mut restored);
                     assert_eq!(restored_action, None);
                     assert_eq!(bp.focus.focused(), Some((banner, Place::Page)));
                     let state = ctx.data(|d| d.get_temp::<HomeOpenState>(state_id))
@@ -13431,6 +13547,7 @@ mod tests {
     #[test]
     fn recommended_discovery_banner_pointer_path_clips_to_visible_area() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0));
         let model = sample_home_model(HomeTab::Recommended);
@@ -13447,7 +13564,7 @@ mod tests {
                     open = paint_recommended_discovery_entry(&mut bp, ui, rect, clip, &model, 1.0);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             open
         };
         assert!(!draw_frame(vec![]));
@@ -13487,6 +13604,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
 
         // RB steps WhatsNew -> Friends.
         let model = sample_home_model(HomeTab::WhatsNew);
@@ -13519,7 +13637,7 @@ mod tests {
                 rb_action = act;
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(rb_action, Some(HomeAction::SelectTab(HomeTab::Friends)));
 
         // LB steps WhatsNew -> Recommended (cyclic wrap).
@@ -13551,7 +13669,7 @@ mod tests {
                 lb_action = act;
             },
         );
-        out2.textures_delta.clear();
+        textures.finish(&mut out2);
         assert_eq!(lb_action, Some(HomeAction::SelectTab(HomeTab::Recommended)));
     }
 
@@ -13591,6 +13709,7 @@ mod tests {
         use egui::{Event,Modifiers,PointerButton};
         for s in [1.0,1.25,1.5] {
             let ctx=egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let bounds=Rect::from_min_size(Pos2::ZERO,vec2(330.0,600.0));
             let mut bp=BigPicture::default();
             bp.tab=Tab::Home;
@@ -13613,7 +13732,7 @@ mod tests {
                 id: HomeTab::ALL[i].id(), label: labels[i].as_str(), count: None, unread_dot: false,
             });
             let tab_row = Rect::from_min_size(pos2(10.0, 2.0), vec2(310.0, 40.0 * s));
-            let draw=|bp:&mut BigPicture,now,view:FavoriteRailView,events:Vec<Event>,press,cards:&[HomeFriendFavorite]|{
+            let mut draw=|bp:&mut BigPicture,now,view:FavoriteRailView,events:Vec<Event>,press,cards:&[HomeFriendFavorite]|{
                 let mut result=(0.0,None);
                 let mut hit=None;
                 let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(bounds),time:Some(now),events,..Default::default()},|ui|{
@@ -13639,7 +13758,7 @@ mod tests {
                         assert_eq!(bp.focus.current, Some(HomeTab::Friends.id()));
                     }
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 (result,hit)
             };
             // Start with real selected identity in a narrow rail, not a
@@ -13721,6 +13840,7 @@ mod tests {
         for (favorite,compact) in [(true,false),(true,true),(false,false)] {
             for touch in [true, false] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut card = sample_home_model(HomeTab::Friends).friends.remove(0);
                 card.game_app_id = None;
                 card.owns_game = false;
@@ -13739,7 +13859,7 @@ mod tests {
                 bp.tab = Tab::Home;
                 bp.steam_home_tab = HomeTab::Friends;
                 if !touch { bp.focus.current = Some(id); }
-                let draw = |bp: &mut BigPicture, now, events, accept| {
+                let mut draw = |bp: &mut BigPicture, now, events, accept| {
                     let mut action = None;
                     let mut out = ctx.run_ui(egui::RawInput {
                         events, time: Some(now), screen_rect: Some(bounds), ..Default::default()
@@ -13756,7 +13876,7 @@ mod tests {
                         action = action.or(next);
                         bp.focus.end(&[], HomeTab::Friends.id());
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     action
                 };
                 assert_eq!(draw(&mut bp, 1.0, vec![], false), None);
@@ -13794,6 +13914,7 @@ mod tests {
 
         for tab in HomeTab::ALL {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut model = sample_home_model(tab);
             if empty_recents {
                 model.carousel.clear();
@@ -13825,9 +13946,9 @@ mod tests {
                     )
                 }
             };
-            let draw = |bp: &mut BigPicture, now, page_scroll, events| {
+            let mut draw = |bp: &mut BigPicture, now, page_scroll, events| {
                 let mut result = None;
-                ctx.run_ui(
+                let mut out = ctx.run_ui(
                     egui::RawInput {
                         events,
                         screen_rect: Some(screen),
@@ -13862,9 +13983,8 @@ mod tests {
                             (action, ui.ctx().read_response(card))
                         });
                     },
-                )
-                .textures_delta
-                .clear();
+                );
+                textures.finish(&mut out);
                 result.expect("egui ran the HOME frame")
             };
             let mut bp = BigPicture::default();
@@ -13950,6 +14070,7 @@ mod tests {
         // Render calibrated populated Home at scroll zero: no floating "Recent Games" watermark,
         // compat badge renders on verified/controller-full card, and friends count badge renders on card 1.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut model = sample_home_model(HomeTab::WhatsNew);
         model.carousel[0].recent_minutes = Some(60);
         model.carousel[0].running = false;
@@ -13988,7 +14109,7 @@ mod tests {
                 );
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let shapes = flatten_clipped_shapes(&out.shapes);
         assert!(
             !shapes.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.job.text == t!("Recent Games|home"))),
@@ -14023,6 +14144,7 @@ mod tests {
         let loader = Arc::new(fixture);
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.add_texture_loader(loader.clone());
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let rect = Rect::from_min_size(pos2(38.0, 576.0), vec2(682.0, 319.0));
@@ -14046,7 +14168,7 @@ mod tests {
                     );
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let calls = loader.calls.lock().unwrap();
             if !calls.is_empty() {
                 assert!(calls.iter().any(|uri| uri == &local_url), "expected local header override, got {calls:?}");
@@ -14068,6 +14190,7 @@ mod tests {
         //    green online count badge with white text & dynamic controller glyphs.
         for tab in HomeTab::ALL {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut model = sample_home_model(tab);
             model.friends.push(HomeFriendCard {
                 steam_id: 76561198000000002,
@@ -14110,7 +14233,7 @@ mod tests {
                     );
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let shapes = flatten_clipped_shapes(&out.shapes);
             // Active focused tab pill must render white `#FFFFFF` capsule across ALL 3 tabs.
             assert!(
@@ -14150,6 +14273,7 @@ mod tests {
         // 1. Pinned WhatsNew pane uses 58 CSS sticky tab backdrop (`rgba(0,0,0,0.5)`),
         //    hides the unread dot while viewing WhatsNew, and tracks tab labels at 0.5*css.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut model = sample_home_model(HomeTab::WhatsNew);
         model.updates.push(HomeRecommendedCard {
             app_id: 70300,
@@ -14197,7 +14321,7 @@ mod tests {
                 );
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let shapes = flatten_clipped_shapes(&out.shapes);
         assert!(
             shapes.iter().any(|s| matches!(s, Shape::Rect(r)
@@ -14251,7 +14375,7 @@ mod tests {
                 );
             },
         );
-        out2.textures_delta.clear();
+        textures.finish(&mut out2);
         let shapes2 = flatten_clipped_shapes(&out2.shapes);
         assert!(
             shapes2.iter().any(|s| matches!(s, Shape::Text(t)
@@ -14319,6 +14443,7 @@ mod tests {
         let loader = Arc::new(fixture);
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.add_texture_loader(loader.clone());
         let mut bp = BigPicture::default();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -14341,7 +14466,7 @@ mod tests {
                     );
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let calls = loader.calls.lock().unwrap();
             if !calls.is_empty() {
                 assert!(
@@ -14364,6 +14489,7 @@ mod tests {
         remote_fixture.portrait = art::capsule_for_locale(app_id, lang, false);
         let remote_loader = Arc::new(remote_fixture);
         let ctx2 = egui::Context::default();
+        let mut textures2 = crate::test_textures::FrameTextures::default();
         ctx2.add_texture_loader(remote_loader.clone());
         let mut bp2 = BigPicture::default();
         let mut out2 = ctx2.run_ui(
@@ -14384,7 +14510,7 @@ mod tests {
                 );
             },
         );
-        out2.textures_delta.clear();
+        textures2.finish(&mut out2);
         let calls2 = remote_loader.calls.lock().unwrap();
         assert!(!calls2.is_empty(), "expected remote portrait request");
         assert!(
@@ -14483,6 +14609,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 57.0), pos2(1920.0, 1021.0));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.data_mut(|d| {
             d.insert_temp(
                 Id::unique("aurora_active_skin"),
@@ -14538,7 +14665,7 @@ mod tests {
                 );
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         let calls_frame1: Vec<String> = loader.calls.lock().unwrap().clone();
         let expected_layout = compute_home_carousel_layout(view, view.top(), model.carousel.len(), 0.0, 1.42);
@@ -14593,7 +14720,7 @@ mod tests {
                 );
             },
         );
-        out2.textures_delta.clear();
+        textures.finish(&mut out2);
 
         let calls_frame2: Vec<String> = loader.calls.lock().unwrap().clone();
         let promoted_app = model.carousel[0].app_id;

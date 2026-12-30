@@ -461,6 +461,7 @@ pub(in crate::bigpicture) fn paint_keyboard_field(bp:&BigPicture,ui:&Ui,screen:R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
     fn open_fixture() -> (BigPicture,Id) {
         let mut bp=BigPicture::default();
         bp.open(Page::Friend(13),1.0);
@@ -490,10 +491,12 @@ mod tests {
         let draft = "中文 e\u{301} 👩‍👩‍👧‍👦".repeat(8);
         bp.friend_nickname.as_mut().unwrap().text=draft.clone();
         let ctx=egui::Context::default();
-        ctx.run_ui(egui::RawInput { focused:true, events:vec![egui::Event::Ime(
+        let mut textures = FrameTextures::default();
+        let mut out = ctx.run_ui(egui::RawInput { focused:true, events:vec![egui::Event::Ime(
             egui::ImeEvent::Preedit {text:"ni".into(),active_range_chars:None})], ..Default::default() }, |ui| {
             bp.friend_nickname.as_mut().unwrap().observe_ime(ui);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert!(bp.friend_nickname.as_ref().unwrap().native_preedit);
         bp.back(2.0);
         assert!(bp.osk_open(), "first B retires composition only");
@@ -520,12 +523,13 @@ mod tests {
         let contrary=Some("changed by synthetic external fixture".to_owned());
         assert!(!edit.request_ready(Some(scope),Some(&contrary),100,&final_text));
         let mut ime_frame=0;
-        ctx.run_ui(egui::RawInput { focused:true, events:vec![egui::Event::Ime(
+        let mut out = ctx.run_ui(egui::RawInput { focused:true, events:vec![egui::Event::Ime(
             egui::ImeEvent::Commit("中".into()))], ..Default::default() }, |ui| {
             edit.observe_ime(ui);
             ime_frame=ui.ctx().cumulative_frame_nr();
             assert!(!edit.request_ready(Some(scope),Some(&observed),ime_frame,&final_text));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         // Stale/offline requests do not reach the synthetic sink.
         edit.submit_with(None,Some(&observed),ime_frame+1,final_text.clone(),Instant::now(),
             |_,_,_|panic!("invalid scope must never send"));
@@ -557,10 +561,11 @@ mod tests {
         use egui::{Event,ImeEvent};
         let (mut bp,opener)=open_fixture();
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let pre=|text:&str|Event::Ime(ImeEvent::Preedit{text:text.into(),active_range_chars:None});
         let commit=|text:&str|Event::Ime(ImeEvent::Commit(text.into()));
         let text=|s:&str|Event::Text(s.into());
-        let frame=|bp:&mut BigPicture,events:Vec<Event>| {
+        let mut frame = |bp:&mut BigPicture,events:Vec<Event>| {
             let mut result=ctx.run_ui(egui::RawInput{focused:true,events,..Default::default()},|ui| {
                 prepare_native_ime(bp,ui.ctx());
                 let edit=bp.friend_nickname.as_mut().unwrap();
@@ -569,7 +574,7 @@ mod tests {
                 super::super::super::osk::edit_launcher_physical_segment(&mut bp.osk,&mut edit.text,ui.ctx(),
                     true,true,false,None);
             });
-            result.textures_delta.clear();
+            textures.finish(&mut result);
         };
         let original=bp.friend_nickname.as_ref().unwrap().text.clone();
         frame(&mut bp,vec![pre("ni")]);
@@ -603,6 +608,7 @@ mod tests {
     #[test]
     fn w52_m25l_nickname_private_review_wraps_full_long_value_at_scale() {
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let value="很长中文 e\u{301} 🧪".repeat(16);
         assert!(value.len()<=512);
@@ -616,12 +622,13 @@ mod tests {
             }
             assert!(nickname_review_layout(ui.painter(),&"a".repeat(513),w::font(18.),Color32::WHITE,260.).is_none());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
     fn m24j_nickname_real_caret_respects_both_dock_positions_and_long_graphemes() {
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(720.0,480.0));
         let theme=ui::Theme::default();
@@ -639,6 +646,7 @@ mod tests {
                     super::super::super::osk::paint_single_line_field(&p,inner,&draft,"Nickname",
                         w::font(18.0*scale),&theme,0.0,true,draft.chars().count(),false);
                 });
+                textures.finish(&mut output);
                 let caret=output.shapes.iter().find(|shape| matches!(&shape.shape,
                     egui::Shape::LineSegment{stroke,..} if stroke.width==2.5 && stroke.color==theme.accent))
                     .expect("visible real caret");
@@ -646,7 +654,6 @@ mod tests {
                 if let egui::Shape::LineSegment{points,stroke}=&caret.shape {
                     assert!(points.iter().all(|p|inner.shrink(stroke.width*0.5).expand(0.001).contains(*p)));
                 }
-                output.textures_delta.clear();
             }
         }
     }
@@ -671,6 +678,7 @@ mod tests {
         assert_eq!(bp.focus.current, Some(edit.id("clear")));
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let stale = Some("externally refreshed fixture".into());
         for key in ["clear", "save"] {
             let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
@@ -685,7 +693,7 @@ mod tests {
                 assert_eq!(bp.preferred, Some(edit.id("field")));
                 assert!(!bp.focus.take_press(), "stale activation is consumed, not redirected");
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
         assert_eq!(edit.text, "synthetic draft");
         assert_eq!(edit.original, original);
@@ -731,6 +739,7 @@ fn m26o_nickname_back_then_adjacent_friend_does_not_adopt_draft_or_ime() {
     let mut bp = BigPicture::game_drawer();
     bp.switch_tab(Tab::Friends, 0.1, true);
     let context = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let open_fixture = |bp: &mut BigPicture, recipient, visit_time, original: &str| {
         bp.open(Page::Friend(recipient), visit_time);
         let scope = Scope {
@@ -774,7 +783,7 @@ fn m26o_nickname_back_then_adjacent_friend_does_not_adopt_draft_or_ime() {
                 Event::Text(s) if s == "late fixture"))));
             assert_eq!(bp.friend_nickname.as_ref().unwrap().text, alias);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
 
         bp.back(time + 0.1);
         let edit = bp.friend_nickname.as_mut().unwrap();

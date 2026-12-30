@@ -593,7 +593,8 @@ mod family_store_nav_tests {
     fn w52_shelf_unavailable_paging_does_not_capture_a_or_page_entry() {
         let mut bp = BigPicture::default();
         let ctx = egui::Context::default();
-        let out = ctx.run_ui(Default::default(), |ui| {
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             let old = Id::new("fixture previous"); let live = Id::new("fixture next");
             let t = ui::Theme::default();
             bp.focus.current = Some(old);
@@ -607,7 +608,7 @@ mod family_store_nav_tests {
             bp.focus.end_drawer_entry(&[old, live], Id::new("fixture rail"));
             assert_eq!(bp.focus.current, Some(live));
         });
-        out.drop_without_applying_deltas();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -629,6 +630,7 @@ mod tests {
     #[test]
     fn w52_shelf_back_recovers_late_product_not_a_reordered_neighbor() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp=BigPicture{active:true,..Default::default()};
         let kind=NativeShelf::Specials;
         let shelf=Page::StoreShelf(kind,7);
@@ -656,7 +658,7 @@ mod tests {
         assert!(done.is_none());
         assert_eq!(focus,Some(next));
         let clip=Rect::from_min_max(pos2(0.0,0.0),pos2(800.0,600.0));
-        let out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
             bp.focus.begin(ui,None,true);
             super::super::store_editions::reveal_browse_focus(&mut bp,ui,next);
             let left=Rect::from_min_size(pos2(20.0,20.0),vec2(200.0,100.0));
@@ -665,7 +667,7 @@ mod tests {
             let hit=bp.focus.item(ui,next,right,clip,Place::Page);
             assert!(hit.focused&&!hit.activated);
         });
-        out.drop_without_applying_deltas();
+        textures.finish(&mut out);
         for (different_domain,different_page,different_epoch,deliberate) in [
             (Id::new("other account"),1,epoch,false),(domain,2,epoch,false),
             (domain,1,epoch+1,false),(domain,1,epoch,true),
@@ -679,6 +681,7 @@ mod tests {
     #[test]
     fn w52_store_home_return_late_same_app_uses_real_preview_id_and_revokes_on_navigation() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp=BigPicture{active:true,..Default::default()};
         let item=|app|store::Item{app_id:app,name:String::new(),header:String::new(),large:None,
             price:store::Price::default(),windows:true};
@@ -725,7 +728,7 @@ mod tests {
         outside.push(section("synthetic replacement",&[42]));
         assert_eq!(home_projection(wait,&featured,&outside,&shown),(None,true));
         let clip=Rect::from_min_max(pos2(0.0,0.0),pos2(800.0,600.0));
-        let out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
             bp.focus.begin(ui,None,true);
             super::super::store_editions::reveal_browse_focus(&mut bp,ui,replacement);
             let left=Rect::from_min_size(pos2(20.0,20.0),vec2(200.0,100.0));
@@ -733,7 +736,7 @@ mod tests {
             let returned=bp.focus.item(ui,replacement,left.translate(vec2(240.0,0.0)),clip,Place::Page);
             assert!(returned.focused&&!returned.activated);
         });
-        out.drop_without_applying_deltas();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -779,6 +782,7 @@ mod tests {
     #[test]
     fn w52_m25h_wishlist_projection_keeps_same_visit_card_and_retires_foreign_focus() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp=BigPicture {active:true,..Default::default()};
         let card=Id::unique(("bp-wish-row",42_u32));
         let fallback=Id::unique("bp-wish-filter-sale");
@@ -789,19 +793,20 @@ mod tests {
             (Id::unique("market-b"),vec![offer_fence_id(42,Some("5€"),Some(0))],vec![card],true,card),
             (Id::unique("new account"),vec![offer_fence_id(42,Some("5€"),Some(0))],vec![card],false,fallback),
         ] {
-            let out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui| {
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui| {
                 bp.focus.begin(ui,None,true);
                 fence_wishlist(&mut bp,ui,stamp,cards.clone(),offers.clone(),pos2(0.,0.),600.,1.,clip,
                     same_member,fallback);
                 assert_eq!(bp.focus.current,Some(expected));
             });
-            out.drop_without_applying_deltas();
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w52_m25h_shelf_same_item_offer_change_retires_press_without_renaming_focus() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp=BigPicture {active:true,..Default::default()};
         let card=Id::unique("synthetic exact card");
         let stamp=Id::unique("same request");
@@ -815,7 +820,7 @@ mod tests {
             (Some("4,99€"),Some(0),true,true),
             (None,None,true,false),
         ] {
-            let out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui| {
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui| {
                 bp.focus.begin(ui,None,press);
                 let _=fence_projection(&mut bp,ui,ShelfProjection{stamp,cards:vec![card],
                     offers:vec![offer_fence_id(42,label,discount)],controls:(false,true,None,2),
@@ -824,13 +829,14 @@ mod tests {
                 assert!(hit.focused);
                 assert_eq!(hit.activated,activated);
             });
-            out.drop_without_applying_deltas();
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn filtered_shelf_card_retires_old_press_and_returns_to_filter() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp=BigPicture {active:true,..Default::default()};
         let old=Id::unique("synthetic selected special");
         let neighbor=Id::unique("synthetic remaining special");
@@ -844,7 +850,7 @@ mod tests {
             (vec![neighbor],true,fallback),
             (vec![],false,fallback),
         ] {
-            let out=ctx.run_ui(egui::RawInput {screen_rect:Some(clip),..Default::default()},|ui| {
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(clip),..Default::default()},|ui| {
                 bp.focus.begin(ui,None,press);
                 let removed=fence_projection(&mut bp,ui,ShelfProjection {
                     stamp,cards:cards.clone(),offers:Vec::new(),controls:(false,true,None,2),
@@ -859,13 +865,14 @@ mod tests {
                 }
                 assert_eq!(bp.focus.current,Some(expected));
             });
-            out.drop_without_applying_deltas();
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w52_native_shelf_same_stamp_reflow_cancels_old_contact_but_keeps_exact_back_card() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp=BigPicture { active: true, ..Default::default() };
         let a=Id::unique("shelf fixture app 42");
         let b=Id::unique("shelf fixture app 43");
@@ -878,7 +885,7 @@ mod tests {
             id:egui::TouchId(id),phase,pos:pt,force:None};
         bp.focus.current=Some(a);
         let mut frame=|cards:&[Id],events,press,expected:Option<Id>| {
-            let output=ctx.run_ui(egui::RawInput {screen_rect:Some(clip),events,..Default::default()},|ui| {
+            let mut output=ctx.run_ui(egui::RawInput {screen_rect:Some(clip),events,..Default::default()},|ui| {
                 bp.focus.begin(ui,None,press);
                 let _=fence_projection(&mut bp,ui,ShelfProjection {
                     stamp,cards:cards.to_vec(),offers:Vec::new(),controls:(false,true,Some("USD"),2),
@@ -892,7 +899,7 @@ mod tests {
                 }
                 assert_eq!(fired,expected);
             });
-            output.drop_without_applying_deltas();
+            textures.finish(&mut output);
         };
         frame(&[a],vec![],false,None);
         frame(&[a],vec![],false,None);

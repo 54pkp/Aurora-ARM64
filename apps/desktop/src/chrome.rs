@@ -341,6 +341,7 @@ mod tests {
 
     fn run_frame(
         ctx: &Context,
+        textures: &mut crate::test_textures::FrameTextures,
         size: Vec2,
         maximized: bool,
         events: Vec<Event>,
@@ -372,13 +373,14 @@ mod tests {
             });
             resize_handles(ui.ctx());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         (hovered, clicked, out.platform_output.cursor_icon)
     }
 
     #[test]
     fn resize_handles_stay_thin_and_do_not_block_clicks() {
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         // Simulate Splash -> Main -> shrink -> maximize -> unmaximize.
         let stages = [
             (vec2(380.0, 250.0), false),
@@ -392,7 +394,7 @@ mod tests {
             (vec2(1266.0, 758.0), false),
         ];
         for (size, max) in stages {
-            let _ = run_frame(&ctx, size, max, vec![], pos2(100.0, 450.0));
+            let _ = run_frame(&ctx, &mut textures, size, max, vec![], pos2(100.0, 450.0));
         }
 
         // South and East handle areas must stay within their thin edge strips,
@@ -405,12 +407,13 @@ mod tests {
         // Buttons in the bottom-left (Settings nav), bottom-center (Appearance),
         // and right half must all receive hover and clicks.
         for pos in [pos2(100.0, 450.0), pos2(600.0, 650.0), pos2(900.0, 250.0)] {
-            let _ = run_frame(&ctx, vec2(1266.0, 758.0), false, vec![Event::PointerMoved(pos)], pos);
-            let (hov, _, _) = run_frame(&ctx, vec2(1266.0, 758.0), false, vec![Event::PointerMoved(pos)], pos);
+            let _ = run_frame(&ctx, &mut textures, vec2(1266.0, 758.0), false, vec![Event::PointerMoved(pos)], pos);
+            let (hov, _, _) = run_frame(&ctx, &mut textures, vec2(1266.0, 758.0), false, vec![Event::PointerMoved(pos)], pos);
             assert!(hov, "button at {pos:?} was not hovered");
 
             let _ = run_frame(
                 &ctx,
+                &mut textures,
                 vec2(1266.0, 758.0),
                 false,
                 vec![
@@ -421,6 +424,7 @@ mod tests {
             );
             let (_, clicked, _) = run_frame(
                 &ctx,
+                &mut textures,
                 vec2(1266.0, 758.0),
                 false,
                 vec![
@@ -434,8 +438,8 @@ mod tests {
 
         // Hovering the actual South edge strip still shows the vertical resize cursor.
         let edge = pos2(500.0, 756.0);
-        let _ = run_frame(&ctx, vec2(1266.0, 758.0), false, vec![Event::PointerMoved(edge)], pos2(100.0, 100.0));
-        let (_, _, cursor) = run_frame(&ctx, vec2(1266.0, 758.0), false, vec![Event::PointerMoved(edge)], pos2(100.0, 100.0));
+        let _ = run_frame(&ctx, &mut textures, vec2(1266.0, 758.0), false, vec![Event::PointerMoved(edge)], pos2(100.0, 100.0));
+        let (_, _, cursor) = run_frame(&ctx, &mut textures, vec2(1266.0, 758.0), false, vec![Event::PointerMoved(edge)], pos2(100.0, 100.0));
         assert_eq!(cursor, CursorIcon::ResizeVertical);
     }
 }

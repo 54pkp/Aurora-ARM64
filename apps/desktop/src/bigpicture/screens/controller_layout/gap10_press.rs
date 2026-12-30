@@ -615,6 +615,7 @@ mod tests {
     #[test]
     fn w38_gap10_backdrop_release_only_cancels_its_own_gesture() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
         fonts.families.insert(w::font_medium(30.0).family, fallback);
@@ -625,7 +626,7 @@ mod tests {
         let mut focus = Focus::default();
         let mut frame = |events| {
             let mut out = None;
-            let _ = ctx.run_ui(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     events,
@@ -639,6 +640,7 @@ mod tests {
                     );
                 },
             );
+            textures.finish(&mut output);
             out
         };
         let y = sheet.parent.top() + 20.0;
@@ -670,25 +672,32 @@ mod tests {
     fn m24s_gap10_long_choice_caption_stays_inside_action_and_check_lane() {
         for scale in [1.0,1.42,1.5] {
             let ctx=egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0*scale,1080.0*scale));
             let sheet=Sheet::fit(screen,screen,scale).unwrap();
+            let row=sheet.choice(2);
+            let bounds=Rect::from_min_max(pos2(row.left()+29.0*scale,row.top()+8.0*scale),
+                pos2(row.right()-63.0*scale,row.bottom()-8.0*scale));
+            let caption="Long press \u{957f}\u{6309} \u{0414}\u{043b}\u{0438}\u{043d}\u{043d}\u{043e}\u{0435} \u{043d}\u{0430}\u{0436}\u{0430}\u{0442}\u{0438}\u{0435}";
+            let mut galleys = Vec::new();
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
-                let row=sheet.choice(2);
-                let bounds=Rect::from_min_max(pos2(row.left()+29.0*scale,row.top()+8.0*scale),
-                    pos2(row.right()-63.0*scale,row.bottom()-8.0*scale));
-                let caption="Long press \u{957f}\u{6309} \u{0414}\u{043b}\u{0438}\u{043d}\u{043d}\u{043e}\u{0435} \u{043d}\u{0430}\u{0436}\u{0430}\u{0442}\u{0438}\u{0435}";
-                let galley=choice_caption(ui.painter(),bounds,caption,30.0*scale);
+                galleys.push(choice_caption(ui.painter(),bounds,caption,30.0*scale));
+            });
+            textures.finish(&mut out);
+            assert!(!galleys.is_empty());
+            for galley in galleys {
                 assert_eq!(galley.job.text,caption);
                 assert!(!galley.elided && galley.size().x<=bounds.width() && galley.size().y<=bounds.height());
                 assert!(row.contains_rect(bounds) && bounds.right()<row.right()-28.0*scale);
-            });out.textures_delta.clear();
+            }
         }
     }
 
     #[test]
     fn w196_gap10_focus_is_not_confirmation_and_entry_press_cannot_bleed_through() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         // Headless egui has no product font installation; bind a test font to
         // the real medium family. Layout/focus/hit testing still run in egui.
         let mut fonts = egui::FontDefinitions::default();
@@ -718,7 +727,7 @@ mod tests {
                     out = draw(ui, &mut focus, sheet, screen, base, p, first, ready, false);
                 },
             );
-            output.textures_delta.clear(); // Headless test has no texture uploader.
+            textures.finish(&mut output);
             (out, focus.current)
         };
         assert_eq!(

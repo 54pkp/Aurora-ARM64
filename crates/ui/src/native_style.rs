@@ -164,36 +164,38 @@ mod tests {
     #[test]
     fn native_artwork_is_validated_and_painted_with_preserved_corners() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         assert!(install(&ctx, &artwork()));
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let rect = Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(120.0, 34.0));
             assert!(paint_button(ui, false, rect, true, false, true));
         });
-        output.textures_delta.clear();
-        let meshes: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                egui::Shape::Mesh(mesh) => Some(mesh),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            meshes.len(),
-            9,
-            "native corners and center should use separate patches"
-        );
-        assert!(
-            meshes
+        textures.with_frame(&mut output, |frame, output| {
+            let meshes: Vec<_> = output
+                .shapes
                 .iter()
-                .flat_map(|m| &m.vertices)
-                .all(|v| v.pos.x >= 10.0 && v.pos.x <= 130.0 && v.pos.y >= 10.0 && v.pos.y <= 44.0)
-        );
-        assert!(
-            meshes
-                .iter()
-                .all(|m| m.texture_id != egui::TextureId::default())
-        );
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Mesh(mesh) => Some(mesh),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                meshes.len(),
+                9,
+                "native corners and center should use separate patches"
+            );
+            assert!(
+                meshes
+                    .iter()
+                    .flat_map(|m| &m.vertices)
+                    .all(|v| v.pos.x >= 10.0 && v.pos.x <= 130.0 && v.pos.y >= 10.0 && v.pos.y <= 44.0)
+            );
+            assert!(
+                meshes
+                    .iter()
+                    .all(|m| m.texture_id != egui::TextureId::default() && frame.image(m.texture_id).is_some())
+            );
+        });
         let mut invalid = artwork();
         invalid.light[0].pixels.pop();
         assert!(
@@ -211,6 +213,6 @@ mod tests {
                 true
             ));
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 }

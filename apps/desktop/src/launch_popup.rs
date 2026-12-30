@@ -1443,6 +1443,7 @@ fn w33_scoped_launch_dependency_copy_does_not_relax_turn_or_retry_input() {
 #[test]
 fn w33_scoped_launch_dependency_long_copy_reserves_visible_footer() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let pal = SteamModalPalette::steam_deck();
     let cause = client::LaunchOutcome::Failed("The Proton prefix contains an invalid registry file or drive_c directory. Back up this game's prefix and repair it before retrying.".into());
     let known = scoped_failure_copy_for_target(&cause, true, false).unwrap();
@@ -1461,7 +1462,7 @@ fn w33_scoped_launch_dependency_long_copy_reserves_visible_footer() {
             assert!(layout.footer_h >= 48.0 * scale);
             assert!(footer_top - layout.gap > inner.top());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 }
 
@@ -6380,6 +6381,7 @@ mod tests {
     #[test]
     fn w52_device_busy_retry_disabled_row_keeps_independent_cancel_across_scales() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let pal = SteamModalPalette::steam_deck();
         for scale in [1.0, 1.25, 1.5] {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
@@ -6392,7 +6394,7 @@ mod tests {
                 assert_eq!(layout.buttons.len(), 2);
                 assert!(!layout.buttons[0].local.intersect(layout.buttons[1].local).is_positive());
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 
@@ -6987,6 +6989,7 @@ mod tests {
     #[test]
     fn progress_uses_the_root_without_requesting_focus() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
         for font in [w::font_medium(14.0), w::font_bold(17.0)] {
@@ -7009,7 +7012,7 @@ mod tests {
                     let mut out = ctx.run_ui(raw, |_| {
                         assert_eq!(progress_card(&ctx, &theme, &popup, preparation), None);
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     assert_eq!(out.viewport_output.len(), 1);
                     assert!(out.viewport_output.contains_key(&egui::ViewportId::ROOT));
                     assert!(ctx.memory(|m| m.focused()).is_none());
@@ -7075,6 +7078,7 @@ mod tests {
     #[test]
     fn re8_steam_launch_stage_draws_fullscreen_black_spinner_and_abort_footer_with_zero_triangle_a() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
         for font in [w::font_medium(14.0), w::font_bold(17.0)] {
@@ -7100,7 +7104,7 @@ mod tests {
                         swap_face_ink: false }), None);
             },
         );
-        early.textures_delta.clear();
+        textures.finish(&mut early);
         let (_, _, _, early_texts) = collect_shapes_and_texts(&early.shapes);
         assert!(early_texts.iter().all(|s| !s.eq_ignore_ascii_case(&abort_label)));
         let mut frame_time = 6.0;
@@ -7133,11 +7137,11 @@ mod tests {
                         );
                     },
                 );
+                textures.finish(&mut out);
                 frame_time += 0.016;
                 assert_eq!(out.viewport_output.len(), 1);
                 assert!(out.viewport_output.contains_key(&egui::ViewportId::ROOT));
                 assert!(ctx.memory(|m| m.focused()).is_none());
-                out.textures_delta.clear();
                 last_out = Some(out);
             }
             let out = last_out.unwrap();
@@ -7205,7 +7209,7 @@ mod tests {
                         focused_action: Some(ProgressAction::Close),
                         glyph_family: GlyphFamily::SteamDeck, swap_face_ink: false });
             });
-        reduced_out.textures_delta.clear();
+        textures.finish(&mut reduced_out);
         assert_launch_black_viewport(&reduced_out.shapes, screen);
         let (_, circles, _, _) = collect_shapes_and_texts(&reduced_out.shapes);
         assert!(!circles.iter().any(|c| c.radius > 20.0 && c.stroke.width > 1.0));
@@ -7231,7 +7235,7 @@ mod tests {
                     );
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             out_steam = Some(out);
         }
         let out_steam = out_steam.unwrap();
@@ -7265,7 +7269,7 @@ mod tests {
                     );
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             out_running = Some(out);
         }
         let out_running = out_running.unwrap();
@@ -7302,6 +7306,7 @@ mod tests {
     #[test]
     fn w112_started_game_late_b_is_close_even_if_old_local_preparation_lingers() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let popup = LaunchPopup::new(42, "Synthetic game".into(), 1.0);
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
             // A same-AppID running receipt suppresses stale Local prep at
@@ -7318,7 +7323,7 @@ mod tests {
             assert_eq!(handle_steam_launch_input(&ctx, steam_launch_abort(&popup, prep, 6.0), true, Some((0, false, true))),
                 Some(ProgressAction::Cancel));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -7331,6 +7336,7 @@ mod tests {
         assert_eq!(launch_spinner_policy(false, false, true, true, false), Hidden);
         assert_eq!(launch_spinner_policy(true, false, false, true, false), Hidden);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let rect = egui::Rect::from_min_size(pos2(10.0,10.0), vec2(600.0,400.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
             let p = ui.painter().with_clip_rect(rect);
@@ -7340,7 +7346,7 @@ mod tests {
             let offscreen = rect.translate(vec2(2000.0,0.0));
             assert!(!paint_steamos_launch_spinner(&p, offscreen, 1.0, 1.0, Animated));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -7392,11 +7398,12 @@ mod tests {
     #[test]
     fn w49_family_recheck_and_back_are_bounded_on_narrow_translated_card() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let pal = SteamModalPalette::steam_deck();
         let guide = "当前家人正在使用此副本。等待新的占用报告；此请求不能自动启动游戏。 ".repeat(20);
         for scale in [1.0, 1.42, 1.5] {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(460.0, 500.0));
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
                 let layout = steam_failure_layout_secondary(&ctx, screen, 320.0, scale, scale,
                     false, Some(FailureAction::RecheckFamily), "返回游戏详情", "Fixture", &guide,
                     Some(&guide), &pal, false);
@@ -7411,13 +7418,15 @@ mod tests {
                     assert!(button.local.width() >= button.label.size().x && button.local.height() > button.label.size().y);
                 }
                 assert!(!layout.buttons[0].local.intersect(layout.buttons[1].local).is_positive());
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w45_failure_footer_plans_complete_text_and_hits_at_100_and_150() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let pal = SteamModalPalette::steam_deck();
         let long = "Synthetic recovery guidance with no live game or account. ".repeat(32);
         let label = "Return to the selected game's details and review recovery steps";
@@ -7443,7 +7452,7 @@ mod tests {
                 }
                 if scale > 1.0 { assert!(layout.buttons[2].label.rows.len() > 1); }
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
         let tiny = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(340.0, 185.0));
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(tiny), ..Default::default() }, |_| {
@@ -7454,7 +7463,7 @@ mod tests {
             assert!(!layout.offers(FailureAction::Retry));
             assert!(!layout.offers(FailureAction::Verify));
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -7477,6 +7486,7 @@ mod tests {
     #[test]
     fn w52_long_failure_reflow_reentry_has_independent_read_and_return() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let long="Synthetic reason with explicit recovery guidance. ".repeat(30);
         let mut focus=FailureFocus::default();
@@ -7499,7 +7509,7 @@ mod tests {
                 assert_eq!(focus.steam_read_visit(detail,12),first);
                 assert_eq!(focus.step_secondary(12,true,None,0,false,true),Some(FailureAction::Close));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
         let next=focus.steam_read_visit(detail.with("new instance"),13);
         assert_ne!(next,first);
@@ -7531,6 +7541,7 @@ mod tests {
     #[test]
     fn w45_failure_reader_does_not_take_covered_input_or_confirm_while_scrolling() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let press = |key| egui::Event::Key {
             key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
         };
@@ -7543,12 +7554,13 @@ mod tests {
             assert_eq!(owned.scroll, Some((1, true)));
             assert!(!owned.accept && !owned.back);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
     fn w51_failure_vertical_pad_reads_without_confirm_and_short_view_keeps_reason() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let pal = SteamModalPalette::steam_deck();
         for (viewport, scale) in [(vec2(240.0, 180.0), 1.5_f32), (vec2(200.0, 160.0), 1.5)] {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, viewport);
@@ -7567,7 +7579,7 @@ mod tests {
                 assert!(layout.offers(FailureAction::Close));
                 assert!(reading + 0.01 >= (22.0 * scale).max(20.0), "reason viewport {reading}");
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -7594,6 +7606,7 @@ mod tests {
         assert_eq!(steam_launch_abort(popup, Preparation::Local, 105.0), Delayed);
         assert_eq!(steam_launch_abort(popup, Preparation::Local, 110.0), Enabled);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut early = ctx.run_ui(egui::RawInput {
             events: vec![egui::Event::Key {
                 key: egui::Key::Escape, physical_key: Some(egui::Key::Escape),
@@ -7607,12 +7620,13 @@ mod tests {
             assert_eq!(handle_steam_launch_input(&ctx, Enabled, true, Some((0, false, true))), Some(ProgressAction::Cancel));
             assert_eq!(handle_steam_launch_input(&ctx, CloseOnly, true, Some((0, false, true))), Some(ProgressAction::Close));
         });
-        early.textures_delta.clear();
+        textures.finish(&mut early);
     }
 
     #[test]
     fn w52_app_running_actual_footer_agrees_with_b_at_auto_and_150() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|data|data.insert_temp(egui::Id::unique("aurora_active_skin"),
             crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode));
@@ -7641,7 +7655,7 @@ mod tests {
                                 focused_action:Some(ProgressAction::Close),glyph_family:GlyphFamily::SteamDeck,
                                 swap_face_ink:false}),None);
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     actual=Some(out);
                 }
                 let (_,_,_,texts)=collect_shapes_and_texts(&actual.unwrap().shapes);
@@ -7655,6 +7669,7 @@ mod tests {
     #[test]
     fn re8_steam_launch_b_and_escape_cancel_local_launch_cleanly() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         // Gamepad B cancels when can_cancel == true, closes when false.
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
             assert_eq!(handle_steam_launch_input(&ctx, SteamLaunchAbort::Enabled, true, Some((0, false, true))), Some(ProgressAction::Cancel));
@@ -7663,7 +7678,7 @@ mod tests {
             assert_eq!(handle_steam_launch_input(&ctx, SteamLaunchAbort::Enabled, true, Some((1, true, false))), None);
             assert_eq!(handle_steam_launch_input(&ctx, SteamLaunchAbort::Enabled, false, Some((0, false, true))), None);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         // Keyboard Escape cancels local launch cleanly.
         let esc_input = egui::RawInput {
@@ -7679,7 +7694,7 @@ mod tests {
         let mut out = ctx.run_ui(esc_input, |_| {
             assert_eq!(handle_steam_launch_input(&ctx, SteamLaunchAbort::Enabled, true, Some((0, false, false))), Some(ProgressAction::Cancel));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         // Keyboard Enter is consumed without triggering cancel/close.
         let enter_input = egui::RawInput {
@@ -7695,12 +7710,13 @@ mod tests {
         let mut out = ctx.run_ui(enter_input, |_| {
             assert_eq!(handle_steam_launch_input(&ctx, SteamLaunchAbort::Enabled, true, Some((0, false, false))), None);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
     fn re8_steam_failure_modal_uses_d01_backdrop_23262e_card_and_white_focus_button() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let _backdrop = modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
         let pal = SteamModalPalette::steam_deck();
@@ -7731,7 +7747,7 @@ mod tests {
                     reviewed = ready;
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             last_out = Some(out);
         }
         assert!(reviewed, "the visible launch failure card must eventually accept fresh input");
@@ -7776,6 +7792,7 @@ mod tests {
     #[test]
     fn re8_aurora_default_launch_card_remains_intact() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
         for font in [w::font_medium(14.0), w::font_bold(17.0)] {
@@ -7797,7 +7814,7 @@ mod tests {
                     assert_eq!(progress_card(&ctx, &theme, &popup, Preparation::Local), None);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             last_out = Some(out);
         }
         let (rects, _, _, texts) = collect_shapes_and_texts(&last_out.unwrap().shapes);
@@ -8025,6 +8042,7 @@ mod tests {
     #[test]
     fn w106_steam_pill_button_focused_uses_2px_white_fill_and_zero_blue_ring() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let pal = SteamModalPalette::steam_deck();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 120.0));
         for danger in [false, true] {
@@ -8034,49 +8052,50 @@ mod tests {
                     let _ = steam_pill_button(ui, &pal, "Close", danger, true, true, 1.0);
                 },
             );
-            out.textures_delta.clear();
-            let mut rects = Vec::new();
-            // The layout uses Color32::PLACEHOLDER deliberately; Painter::galley
-            // supplies the semantic ink as TextShape.fallback_color. Measure the
-            // real tessellated Close glyphs, not the placeholder layout sections
-            // (nor unrelated text). This also detects wrong effective overrides.
-            let mut label_shapes = Vec::new();
-            // Carry the original clipped host through nested vectors, as the
-            // tessellator does: its clip is already in post-transform space.
-            let mut stack: Vec<_> = out.shapes.iter().map(|c| (c, &c.shape)).collect();
-            while let Some((source, shape)) = stack.pop() {
-                match shape {
-                    egui::Shape::Rect(r) => rects.push(r.clone()),
-                    egui::Shape::Text(t) if t.galley.job.text == "Close" => {
-                        assert!(t.galley.rows.iter().any(|r| !r.visuals.glyph_vertex_range.is_empty()),
-                            "the focused button must actually lay out visible label glyphs");
-                        let mut clipped = (*source).clone();
-                        clipped.shape = shape.clone();
-                        label_shapes.push(clipped);
+            textures.with_frame(&mut out, |_, out| {
+                let mut rects = Vec::new();
+                // The layout uses Color32::PLACEHOLDER deliberately; Painter::galley
+                // supplies the semantic ink as TextShape.fallback_color. Measure the
+                // real tessellated Close glyphs, not the placeholder layout sections
+                // (nor unrelated text). This also detects wrong effective overrides.
+                let mut label_shapes = Vec::new();
+                // Carry the original clipped host through nested vectors, as the
+                // tessellator does: its clip is already in post-transform space.
+                let mut stack: Vec<_> = out.shapes.iter().map(|c| (c, &c.shape)).collect();
+                while let Some((source, shape)) = stack.pop() {
+                    match shape {
+                        egui::Shape::Rect(r) => rects.push(r.clone()),
+                        egui::Shape::Text(t) if t.galley.job.text == "Close" => {
+                            assert!(t.galley.rows.iter().any(|r| !r.visuals.glyph_vertex_range.is_empty()),
+                                "the focused button must actually lay out visible label glyphs");
+                            let mut clipped = (*source).clone();
+                            clipped.shape = shape.clone();
+                            label_shapes.push(clipped);
+                        }
+                        egui::Shape::Vec(v) => stack.extend(v.iter().map(|s| (source, s))),
+                        _ => {}
                     }
-                    egui::Shape::Vec(v) => stack.extend(v.iter().map(|s| (source, s))),
-                    _ => {}
                 }
-            }
-            assert_eq!(label_shapes.len(), 1, "one focused button label (danger={danger})");
-            let mut text_colors = Vec::new();
-            for clipped in ctx.tessellate(label_shapes, out.pixels_per_point) {
-                if let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive {
-                    text_colors.extend(mesh.vertices.iter().map(|v| v.color));
+                assert_eq!(label_shapes.len(), 1, "one focused button label (danger={danger})");
+                let mut text_colors = Vec::new();
+                for clipped in ctx.tessellate(label_shapes, out.pixels_per_point) {
+                    if let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive {
+                        text_colors.extend(mesh.vertices.iter().map(|v| v.color));
+                    }
                 }
-            }
-            assert!(
-                rects.iter().any(|r| r.fill == Color32::WHITE && r.corner_radius == CornerRadius::same(2)),
-                "focused SteamGameMode button must paint CornerRadius::same(2) + Color32::WHITE fill (danger={danger})"
-            );
-            assert!(
-                rects.iter().all(|r| r.stroke.color != pal.accent_blue && r.stroke.width == 0.0),
-                "focused SteamGameMode button must emit zero blue/outer focus ring strokes (danger={danger}): {rects:?}"
-            );
-            assert!(
-                !text_colors.is_empty() && text_colors.iter().all(|c| *c == Color32::from_rgb(0x0e, 0x14, 0x1b)),
-                "focused SteamGameMode button's actual tessellated label must use #0E141B dark ink (danger={danger}): {text_colors:?}"
-            );
+                assert!(
+                    rects.iter().any(|r| r.fill == Color32::WHITE && r.corner_radius == CornerRadius::same(2)),
+                    "focused SteamGameMode button must paint CornerRadius::same(2) + Color32::WHITE fill (danger={danger})"
+                );
+                assert!(
+                    rects.iter().all(|r| r.stroke.color != pal.accent_blue && r.stroke.width == 0.0),
+                    "focused SteamGameMode button must emit zero blue/outer focus ring strokes (danger={danger}): {rects:?}"
+                );
+                assert!(
+                    !text_colors.is_empty() && text_colors.iter().all(|c| *c == Color32::from_rgb(0x0e, 0x14, 0x1b)),
+                    "focused SteamGameMode button's actual tessellated label must use #0E141B dark ink (danger={danger}): {text_colors:?}"
+                );
+            });
         }
     }
 }

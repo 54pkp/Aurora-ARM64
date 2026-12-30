@@ -2806,6 +2806,7 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     #[test]
     fn w31_structured_group_invite_empty_and_private_text() {
@@ -3195,6 +3196,7 @@ mod tests {
     #[test]
     fn w44_voice_manager_wraps_the_full_unbroken_name_in_scroll_content() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         // Use egui's embedded synthetic font fixture for the production
         // family so this test never discovers system fonts or uses assets.
         let mut fonts = egui::FontDefinitions::default();
@@ -3213,7 +3215,7 @@ mod tests {
                 }
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -3260,6 +3262,7 @@ mod tests {
             tap: Default::default(), voice_layout: None, return_focus: Id::new("fixture-entry"),
             status: None, refreshed_unknown: false };
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let key = form.key("review", 0);
         let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(160.0, 40.0));
         let shifted = rect.translate(vec2(0.0, 60.0));
@@ -3285,7 +3288,7 @@ mod tests {
                 let hit = ManageHit { focused: true, activated, pointer_click, rect: box_ };
                 assert_eq!(form.stable_hit(key, ui.ctx().cumulative_frame_nr(), hit, ui), expected);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(!first);
         }
     }
@@ -3317,6 +3320,7 @@ mod tests {
     #[test]
     fn m21_invite_unique_id_must_fit_at_each_resolved_scale() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
         fonts.families.insert(super::super::w::font(12.0).family, fallback);
@@ -3333,7 +3337,7 @@ mod tests {
                 assert!(!InvitePicker::identity_fits(f32::NAN, scale, measured));
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -4253,8 +4257,9 @@ mod tests {
     #[test]
     fn w52_quick_voice_output_narrow_localized_invitation_keeps_decisions_separate() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             for (scale, label, action, decline) in [
                 (1.0, "Fixture invitation with a very long title", "View game details", "Decline"),
                 (1.25, "合成游戏邀请：很长的显示名称与消息", "查看游戏详情", "忽略邀请"),
@@ -4276,12 +4281,14 @@ mod tests {
                 assert_eq!(layout.secondary_text.label.job.text, decline);
                 assert!(!layout.secondary_text.label.elided);
             }
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w51_steam_invite_measures_both_localized_decisions_at_100_to_150_percent() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let title = "Fixture invitation — very long display title ".repeat(8);
         let action = "Просмотреть сведения об игре и приглашении";
@@ -4309,7 +4316,7 @@ mod tests {
             let tiny = Rect::from_min_size(pos2(10.0, 10.0), vec2(360.0, 80.0));
             assert!(steam_invite_layout(ui.painter(), tiny, 1.5, &title, action, dismiss).is_none());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -4396,6 +4403,7 @@ mod tests {
     #[test]
     fn m24p_invite_mixed_text_compact_height_preserves_actions_at_three_scales() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let title = "Fixture invitation \u{6e38}\u{623f} e\u{301} \u{0418}\u{0433}\u{0440}\u{0430} ".repeat(24);
         let action = "View game details \u{67e5}\u{770b} \u{0418}\u{0433}\u{0440}\u{0430}";
@@ -4431,7 +4439,7 @@ mod tests {
                 assert!(guard.presented_with_neutral(layout, frame + 2, false));
                 previous_layout = Some(layout);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -4654,6 +4662,7 @@ mod tests {
 
         let count_ring_shapes = |steam_skin: bool, focused_target: bool| -> usize {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             if steam_skin {
                 ctx.data_mut(|d| {
                     d.insert_temp(
@@ -4673,7 +4682,7 @@ mod tests {
                 suppress_outer_ring_if_steam(&mut bp, steam_skin, hit.focused && focused_target);
                 bp.focus.paint_ring(ui, &ui::Theme::default(), 1.0, 8.0, screen);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             output
                 .shapes
                 .iter()

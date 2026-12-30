@@ -402,6 +402,7 @@ mod tests {
         assert!(empty_pills.is_empty());
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let colors = OskSkinColors::default();
         let panel = Rect::from_min_size(pos2(0.0, 460.0), vec2(1280.0, 340.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -412,7 +413,7 @@ mod tests {
             assert_eq!(painted_popup, popup);
             assert_eq!(painted_pills.len(), variants.len());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(!out.shapes.is_empty());
     }
 
@@ -424,10 +425,11 @@ mod tests {
             let panel = Rect::from_min_size(pos2(0.0, if top { 0.0 } else { 380.0 }), vec2(1280.0, 340.0));
             let clip = panel.shrink(24.0);
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_osk_overlay_backdrop(&ui.painter().with_clip_rect(clip), screen, panel, 1.5, &colors, top);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(out.shapes.iter().any(|c| matches!(&c.shape,
                 egui::Shape::Rect(r) if r.rect == panel && r.fill == colors.shell_bg) && c.clip_rect == clip));
             let ink = if top { colors.key_accent } else { colors.border_subtle };
@@ -457,11 +459,12 @@ mod tests {
         assert!((edge_bot_dock.top() - bottom_panel.top()).abs() < 1e-4);
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let colors = OskSkinColors::default();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_osk_overlay_backdrop(ui.painter(), screen, top_panel, 1.0, &colors, true);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let has_accent_edge = out.shapes.iter().any(|s| match &s.shape {
             egui::Shape::Rect(r) => r.rect == edge_top_dock && r.fill == colors.key_accent,
             _ => false,

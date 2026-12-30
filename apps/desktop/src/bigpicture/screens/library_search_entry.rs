@@ -2641,6 +2641,7 @@ mod card_activation_tests {
         for scale in [1.0, 1.5] {
             let mut bp = BigPicture::default();
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0) * scale);
             let field = Rect::from_min_size(pos2(12.0, 12.0) * scale, vec2(400.0, 28.0) * scale);
             let pill = Rect::from_min_size(pos2(100.0, 52.0) * scale, vec2(70.0, 34.0) * scale);
@@ -2651,7 +2652,7 @@ mod card_activation_tests {
             assert!(SearchTab::visible(query, 1).contains(&SearchTab::Hidden));
             assert_eq!(SearchTab::visible(query, 0), &SearchTab::ALL);
             for frame in 0..4 {
-                ctx.run_ui(egui::RawInput {
+                let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(clip), focused: true, ..Default::default()
                 }, |ui| {
                     let browsing = search_body_registers(ui, true, frame == 3);
@@ -2676,7 +2677,8 @@ mod card_activation_tests {
                     assert!(bp.focus.exists(target), "target must be registered on frame {frame}");
                     assert!(!bp.focus.end(&[target], header));
                     assert_eq!(bp.focus.current, Some(target));
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
             }
         }
     }
@@ -2721,6 +2723,7 @@ mod card_activation_tests {
     #[test]
     fn w52_search_keyboard_clip_retires_press_then_reveals_exact_focused_row_after_resize() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.data_mut(|d|d.insert_temp(Id::unique("aurora_active_skin"),
             crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode));
         let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1353.5,761.5));
@@ -2841,7 +2844,7 @@ mod card_activation_tests {
                 assert!(gate.current.shown(neighbour,rect).is_none());
                 previous=Some(gate.current);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -2851,6 +2854,7 @@ mod card_activation_tests {
         let id = focus_id(anchor);
         let mut bp = BigPicture::default();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let now = std::time::Instant::now();
         let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 200.0));
         let rect = |x, y| Rect::from_min_size(pos2(x, y), vec2(40.0, 30.0));
@@ -2867,7 +2871,7 @@ mod card_activation_tests {
         ];
         let mut previous: Option<SearchCardPaint> = None;
         for (tick, (rect, settled, press, release, opens)) in frames.into_iter().enumerate() {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
                 bp.focus.current = Some(id);
                 bp.focus.begin(ui, None, press);
                 let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
@@ -2886,7 +2890,8 @@ mod card_activation_tests {
                     assert!(!bp.focus.take_press());
                 }
                 previous = Some(gate.current);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -2896,6 +2901,7 @@ mod card_activation_tests {
         let key = visit.friend_key(0x1_0000_0042).unwrap();
         let mut bp = BigPicture::default();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let clip = Rect::from_min_size(pos2(0.0,0.0),vec2(300.0,200.0));
         let visible = Rect::from_min_size(pos2(40.0,40.0),vec2(100.0,65.0));
         let clipped = visible.translate(vec2(0.0,130.0));
@@ -2909,7 +2915,7 @@ mod card_activation_tests {
             (visible,8,false,false,true), // fresh exact focused row after reorder
         ].into_iter().enumerate() {
             let anchor = FocusAnchor::Friend { key, slot };
-            ctx.run_ui(egui::RawInput {screen_rect:Some(clip),..Default::default()},|ui| {
+            let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(clip),..Default::default()},|ui| {
                 let id=focus_id(anchor);
                 bp.focus.current=Some(id);
                 bp.focus.begin(ui,None,press);
@@ -2922,7 +2928,8 @@ mod card_activation_tests {
                 assert_eq!(gate.accept(&mut bp,ui,anchor,rect,&hit),profile,"profile tick {tick}");
                 assert_eq!(gate.focused_shortcut_ready(anchor,rect,&hit),chat,"Y tick {tick}");
                 previous=Some(gate.current);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -2930,6 +2937,7 @@ mod card_activation_tests {
     fn w52_search_card_loses_foreground_receipt_and_needs_fresh_visible_frame() {
         let mut bp = BigPicture::default();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let anchor = FocusAnchor::Row(visit().key(Source::Library, 42));
         let id = focus_id(anchor);
         let clip = Rect::from_min_size(pos2(0.0,0.0), vec2(300.0,200.0));
@@ -2942,7 +2950,7 @@ mod card_activation_tests {
             (true,true,false,true),
             (true,true,true,true),
         ].into_iter().enumerate() {
-            ctx.run_ui(egui::RawInput {screen_rect:Some(clip), focused:foreground,..Default::default()},|ui| {
+            let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(clip), focused:foreground,..Default::default()},|ui| {
                 bp.focus.current = Some(id);
                 bp.focus.begin(ui,None,press);
                 let hit=bp.focus.item(ui,id,rect,clip,Place::Page);
@@ -2959,7 +2967,8 @@ mod card_activation_tests {
                 assert_eq!(gate.accept(&mut bp,ui,anchor,rect,&hit),expected,"frame {tick}");
                 assert_eq!(gate.current.shown(anchor,rect).is_some(),recorded);
                 previous=Some(gate.current);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -2991,6 +3000,7 @@ mod card_activation_tests {
     fn w39_search_pills_reject_clipped_or_relaid_out_confirm_and_keep_exact_keys() {
         let mut bp = BigPicture::default();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(250.0, 160.0));
         let full = Rect::from_min_size(pos2(24.0, 30.0), vec2(90.0, 40.0));
         let shifted = full.translate(vec2(8.0, 0.0));
@@ -3006,7 +3016,7 @@ mod card_activation_tests {
             (SearchTab::Store, 2, shifted, true, false),
             (SearchTab::Store, 2, shifted, true, true),
         ].into_iter().enumerate() {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
                 let anchor = SearchActionAnchor::Pill(tab, generation);
                 let id = tab_focus_id(tab);
                 bp.focus.current = Some(id);
@@ -3023,7 +3033,8 @@ mod card_activation_tests {
                 };
                 assert_eq!(gate.accept(&mut bp, ui, anchor, rect, &hit), expected, "frame {frame}");
                 previous = Some(gate.current);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -3035,6 +3046,7 @@ mod card_activation_tests {
         let prior_focus = tab_focus_id(SearchTab::All);
         let mut bp = BigPicture::default();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 200.0));
         let rect = Rect::from_min_size(pos2(46.0, 40.0), vec2(100.0, 60.0));
         let shifted = rect.translate(vec2(10.0, 0.0));
@@ -3068,7 +3080,7 @@ mod card_activation_tests {
             (shifted, 1.5, short_clip, vec![button(true)], false, false),
             (shifted, 1.5, short_clip, vec![button(false)], true, true),
         ].into_iter().enumerate() {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
                 ui.set_clip_rect(view_clip);
                 bp.focus.begin(ui, None, false);
                 bp.focus.current = Some(prior_focus);
@@ -3094,7 +3106,8 @@ mod card_activation_tests {
                     assert_eq!(hit.activated, opens, "tick {tick}");
                 }
                 previous = Some(gate.current);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -3106,6 +3119,7 @@ mod card_activation_tests {
         let id = focus_id(current_row);
         let mut bp = BigPicture::default();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 200.0));
         let rect = Rect::from_min_size(pos2(140.0, 40.0), vec2(100.0, 60.0));
         let old_rect = rect.translate(vec2(-110.0, 0.0));
@@ -3145,7 +3159,7 @@ mod card_activation_tests {
                 assert!(!bp.focus.take_press());
                 previous = Some(gate.current);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 
@@ -3190,6 +3204,7 @@ mod card_activation_tests {
         let ptr=rect.center();
         let button=|pressed|Event::PointerButton{pos:ptr,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let now=std::time::Instant::now();
         let mut bp=BigPicture::default();
         let mut previous:Option<SearchCardPaint>=None;
@@ -3200,7 +3215,7 @@ mod card_activation_tests {
             (second,vec![button(true)],false,false),
             (second,vec![button(false)],true,true),
         ].into_iter().enumerate() {
-            ctx.run_ui(egui::RawInput{screen_rect:Some(clip),events,..Default::default()},|ui| {
+            let mut out = ctx.run_ui(egui::RawInput{screen_rect:Some(clip),events,..Default::default()},|ui| {
                 bp.focus.begin(ui,None,false);
                 bp.focus.current=Some(prior);
                 bp.focus.by_pointer=false;
@@ -3214,7 +3229,8 @@ mod card_activation_tests {
                 assert_eq!(accepted,opens,"tick {tick}");
                 if click { assert_eq!(bp.focus.current,Some(if opens{id}else{prior})); }
                 previous=Some(gate.current);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -5475,6 +5491,7 @@ mod tests {
         let mut tab = SearchTab::All;
         bp.focus.current = Some(tab_focus_id(tab));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         for (lb, rb, expected) in [
             (false, true, SearchTab::Library),
             (false, true, SearchTab::Friends),
@@ -5487,7 +5504,7 @@ mod tests {
             (true, false, SearchTab::Library),
             (true, false, SearchTab::All),
         ] {
-            ctx.run_ui(Default::default(), |ui| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 let rect = Rect::from_min_size(ui.min_rect().min, vec2(20.0, 20.0));
                 let next_rect = rect.translate(vec2(30.0, 0.0));
                 bp.focus.begin(ui, None, true);
@@ -5500,7 +5517,8 @@ mod tests {
                 assert!(!bp.focus.end(&[next_id], tab_focus_id(tab)));
                 assert_eq!(bp.focus.current, Some(next_id));
                 assert_eq!(bp.preferred, Some(next_id));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             tab = expected;
         }
     }
@@ -5508,27 +5526,31 @@ mod tests {
     #[test]
     fn w52_search_shoulder_never_switches_on_discard_replay_or_focus_loss() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let current = SearchTab::All;
         bp.focus.current = Some(tab_focus_id(current));
         ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
         let mut passes = 0;
-        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             passes += 1;
             if ui.ctx().current_pass_index() == 0 {
                 ui.ctx().request_discard("search tab synthetic reflow");
             }
             assert_eq!(begin_shoulder_tab(&mut bp, ui, current, &SearchTab::ALL, false, true), None);
             assert_eq!(bp.focus.current, Some(tab_focus_id(current)));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert_eq!(passes, 2);
-        ctx.run_ui(egui::RawInput { focused: false, ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { focused: false, ..Default::default() }, |ui| {
             assert_eq!(begin_shoulder_tab(&mut bp, ui, current, &SearchTab::ALL, false, true), None);
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             assert_eq!(begin_shoulder_tab(&mut bp, ui, current, &SearchTab::ALL, false, true),
                 Some(SearchTab::Library));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -5545,6 +5567,7 @@ mod tests {
             store_motion_witness(Some(&Projection::Empty), Some(0), id));
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let key = Id::new("w52-search-store-motion-test");
         let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
         let retired = store_motion_witness(Some(&Projection::Unavailable), None, id);
@@ -5554,13 +5577,14 @@ mod tests {
             (1.05, SearchTab::Store, None, retired, false),
         ] {
             let frame = egui::RawInput { screen_rect: Some(area), time: Some(now), ..Default::default() };
-            ctx.run_ui(frame, |ui| {
+            let mut out = ctx.run_ui(frame, |ui| {
                 let (motion, _) = BodyPaint::begin(ui, key, Some(Id::new(witness)), None,
                     area, area, now, tab as u32, switch, false);
                 assert_eq!(motion.is_some(), has_motion);
                 ui.painter().rect_filled(area.shrink(30.0), 0.0, Color32::GREEN);
                 if let Some(motion) = motion { motion.finish(ui, false); }
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -5756,8 +5780,9 @@ mod tests {
         cards.push(UnifiedCard::Friend(&target));
         let grid = re5_grid_layout(0.0, 0.0, cards.len(), 1.0);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.0, 190.0));
-        ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
             bp.focus.begin(ui, None, false);
             assert_eq!(reconcile_friend_grid(&mut bp, &visit, &cards), FriendGridUpdate::Reveal);
             let rect = grid.cards[15].container;
@@ -5768,7 +5793,8 @@ mod tests {
             let sc = bp.scroller("page");
             sc.reveal(primed.top(), primed.bottom(), clip.height(), 20.0);
             assert!(sc.target > 0.0);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -5786,7 +5812,8 @@ mod tests {
         let target = FocusAnchor::Friend { key: visit.friend_key(near.steam_id).unwrap(), slot: 8 };
         let mut bp = BigPicture::default();
         let ctx = egui::Context::default();
-        ctx.run_ui(Default::default(), |ui| {
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             bp.focus.current = Some(focus_id(old));
             bp.focus.begin(ui, None, true);
             assert_eq!(reconcile_friend_grid(&mut bp, &visit, &cards), FriendGridUpdate::Replaced);
@@ -5796,7 +5823,8 @@ mod tests {
             bp.focus.current = Some(tab_focus_id(SearchTab::Friends));
             assert_eq!(reconcile_friend_grid(&mut bp, &visit, &cards), FriendGridUpdate::Unchanged);
             assert_eq!(bp.focus.current, Some(tab_focus_id(SearchTab::Friends)));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -5815,6 +5843,7 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         for (tick, events) in [vec![], vec![egui::Event::PointerMoved(at), click(true)],
             vec![click(false)], vec![click(true)], vec![click(false)]].into_iter().enumerate()
         {
@@ -5827,12 +5856,13 @@ mod tests {
                 events, screen_rect: Some(screen), time: Some(1.0 + tick as f64 * 0.025),
                 ..Default::default()
             };
-            ctx.run_ui(input, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
                 focus.begin(ui, None, false);
                 let hit = focus.item(ui, focus_id(anchor), rect, rect, Place::Page);
                 assert_eq!(hit.activated, tick == 4,
                     "only a new scoped press/release may activate the current contact");
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -6804,6 +6834,7 @@ mod re5_search_geometry_tests {
     fn w52_search_scaled_long_tab_ink_wraps_and_moves_actual_first_row_below_shared_band() {
         for scale in [1.0,1.25,1.5] {
             let ctx=search_paint_context();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(680.0*scale,900.0*scale));
             let bounds=Rect::from_min_size(pos2(20.0*scale,52.0*scale),vec2(640.0*scale,34.0*scale));
             let labels=["All matching categories in this search","Library applications installed or available",
@@ -6832,23 +6863,24 @@ mod re5_search_geometry_tests {
                 }
                 band=Some(rects);
             });
-            output.textures_delta.clear();
-            let rects=band.unwrap();
-            for (i,rect) in rects.into_iter().enumerate(){
-                let ink=|wanted:&str|output.shapes.iter().find_map(|shape|match &shape.shape {
-                    egui::Shape::Text(t) if t.galley.job.text==wanted=>{
-                        assert!(!t.galley.elided,"full label or count, not a clipped ellipsis");
-                        let ink=t.visual_bounding_rect();
-                        assert!(rect.expand(0.5).contains_rect(ink));
-                        assert!(shape.clip_rect.expand(0.5).contains_rect(ink));
-                        Some(ink)
-                    },_=>None
-                }).expect("actual tab text painted");
-                let label_ink=ink(&labels[i]);
-                let count_ink=ink(&counts[i]);
-                assert!(label_ink.bottom()<count_ink.top()||label_ink.right()<count_ink.left(),
-                    "label and true count cannot overlap");
-            }
+            textures.with_frame(&mut output, |_, output| {
+                let rects=band.unwrap();
+                for (i,rect) in rects.into_iter().enumerate(){
+                    let ink=|wanted:&str|output.shapes.iter().find_map(|shape|match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.job.text==wanted=>{
+                            assert!(!t.galley.elided,"full label or count, not a clipped ellipsis");
+                            let ink=t.visual_bounding_rect();
+                            assert!(rect.expand(0.5).contains_rect(ink));
+                            assert!(shape.clip_rect.expand(0.5).contains_rect(ink));
+                            Some(ink)
+                        },_=>None
+                    }).expect("actual tab text painted");
+                    let label_ink=ink(&labels[i]);
+                    let count_ink=ink(&counts[i]);
+                    assert!(label_ink.bottom()<count_ink.top()||label_ink.right()<count_ink.left(),
+                        "label and true count cannot overlap");
+                }
+            });
         }
     }
 
@@ -6935,6 +6967,7 @@ mod re5_search_geometry_tests {
         assert_ne!(ordered_motion_witness([1_u64, 2].into_iter()), ordered_motion_witness([2_u64, 1].into_iter()));
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
         for (now, tab, next, witness, kept) in [
             (1.0, SearchTab::All, Some((SearchTab::Library as u32, 1.0)), original, true),
@@ -6942,7 +6975,7 @@ mod re5_search_geometry_tests {
             (1.05, SearchTab::Library, None, current, false),
         ] {
             let frame = egui::RawInput { screen_rect: Some(area), time: Some(now), ..Default::default() };
-            ctx.run_ui(frame, |ui| {
+            let mut out = ctx.run_ui(frame, |ui| {
                 let (motion, _) = BodyPaint::begin(ui, Id::new("w52-ime-live-cover"), Some(Id::new(witness)),
                     None, area, area, now, tab as u32, next, false);
                 assert_eq!(motion.is_some(), kept);
@@ -6950,7 +6983,8 @@ mod re5_search_geometry_tests {
                 if let Some(motion) = motion {
                     motion.finish(ui, false);
                 }
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -6968,6 +7002,7 @@ mod re5_search_geometry_tests {
     #[test]
     fn w47_long_localized_search_notice_wraps_without_overlapping_following_control() {
         let ctx = search_paint_context();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let message = "An unavailable source has not produced a current complete response. ".repeat(5);
         for s in [1.0, 1.25, 1.5] {
             let bounds = Rect::from_min_size(pos2(38.0*s, 104.0*s), vec2(180.0*s, 700.0*s));
@@ -6976,23 +7011,25 @@ mod re5_search_geometry_tests {
                 consumed = paint_search_notice(ui.painter(), bounds.left(), bounds.right(),
                     s, bounds.top(), &message, true);
             });
-            out.textures_delta.clear();
-            let text = out.shapes.iter().find_map(|shape| {
-                if let egui::Shape::Text(t) = &shape.shape {
-                    (t.galley.job.text == message).then_some((t, shape.clip_rect))
-                } else { None }
-            }).expect("actual status text");
-            assert!(text.0.galley.rows.len() > 1);
-            assert!(consumed >= text.0.galley.rect.height() + 12.0*s);
-            assert!(consumed > 34.0*s);
-            assert!(text.1.right() <= bounds.right());
-            assert!(text.0.visual_bounding_rect().bottom() < bounds.top() + consumed);
+            textures.with_frame(&mut out, |_, out| {
+                let text = out.shapes.iter().find_map(|shape| {
+                    if let egui::Shape::Text(t) = &shape.shape {
+                        (t.galley.job.text == message).then_some((t, shape.clip_rect))
+                    } else { None }
+                }).expect("actual status text");
+                assert!(text.0.galley.rows.len() > 1);
+                assert!(consumed >= text.0.galley.rect.height() + 12.0*s);
+                assert!(consumed > 34.0*s);
+                assert!(text.1.right() <= bounds.right());
+                assert!(text.0.visual_bounding_rect().bottom() < bounds.top() + consumed);
+            });
         }
     }
 
     #[test]
     fn w47_long_missing_header_title_stays_inside_card_at_100_to_150_percent() {
         let ctx = search_paint_context();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let title = "An exceptionally long synthetic library title ".repeat(12);
         exercise_long_missing_title(&ctx, &title);
     }
@@ -7010,27 +7047,29 @@ mod re5_search_geometry_tests {
             let mut out = ctx.run_ui(Default::default(), |ui| {
                 re5_paint_art_title(ui.painter(), art, title, s);
             });
-            out.textures_delta.clear();
-            let (paint, clip) = out.shapes.iter().find_map(|shape| {
-                if let egui::Shape::Text(text) = &shape.shape {
-                    // Production deliberately trims decorative leading and
-                    // trailing whitespace, as the missing-art state test also
-                    // requires. Identify the exact normalized title, not a
-                    // nonexistent padded Galley.
-                    (text.galley.job.text == title.trim()).then_some((text, shape.clip_rect))
-                } else { None }
-            }).expect("real missing header text");
-            assert!(paint.galley.elided && paint.galley.rows.len() == 2);
-            assert!(paint.galley.num_vertices > 0);
-            let inner = art.shrink(8.0*s);
-            assert_eq!(clip, inner);
-            assert!(inner.expand(1.0).contains_rect(paint.visual_bounding_rect()));
+            textures.with_frame(&mut out, |_, out| {
+                let (paint, clip) = out.shapes.iter().find_map(|shape| {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        // Production deliberately trims decorative leading and
+                        // trailing whitespace, as the missing-art state test also
+                        // requires. Identify the exact normalized title, not a
+                        // nonexistent padded Galley.
+                        (text.galley.job.text == title.trim()).then_some((text, shape.clip_rect))
+                    } else { None }
+                }).expect("real missing header text");
+                assert!(paint.galley.elided && paint.galley.rows.len() == 2);
+                assert!(paint.galley.num_vertices > 0);
+                let inner = art.shrink(8.0*s);
+                assert_eq!(clip, inner);
+                assert!(inner.expand(1.0).contains_rect(paint.visual_bounding_rect()));
+            });
         }
     }
 
     #[test]
     fn w52_search_ime_long_literal_and_empty_pills_across_five_scales() {
         let ctx = search_paint_context();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let literal = format!(" \u{661f}\u{6cb3}{}e\u{301} ", " Very long English search text".repeat(30));
         let scope = SearchImeScope { visit: 1, account: 42, session: (3, 7), language: "schinese", edit_epoch: 1 };
         for pct in [100, 115, 125, 142, 150] {
@@ -7066,16 +7105,18 @@ mod re5_search_geometry_tests {
                 let text = empty_store_results_label();
                 paint_search_notice(ui.painter(), bounds.left(), bounds.right(), s, bounds.bottom() + 18.0 * s, &text, false);
             });
-            output.textures_delta.clear();
-            assert!(output.shapes.iter().any(|shape|
-                matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text == empty_store_results_label())
-                    && shape.clip_rect.right() <= bounds.right()));
+            textures.with_frame(&mut output, |_, output| {
+                assert!(output.shapes.iter().any(|shape|
+                    matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text == empty_store_results_label())
+                        && shape.clip_rect.right() <= bounds.right()));
+            });
         }
     }
 
     #[test]
     fn search_unloaded_header_paints_only_its_real_title_clipped_and_ellipsized() {
         let ctx = search_paint_context();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let art = Rect::from_min_size(pos2(38., 104.), vec2(172., 80.5));
         let title = "A very long real library title ".repeat(8);
         for state in [w::ImageState::Loading, w::ImageState::Missing, w::ImageState::Ready] {
@@ -7094,50 +7135,53 @@ mod re5_search_geometry_tests {
                 assert_eq!(actual, state);
                 assert_eq!(calls, 1, "do not query or request the same image twice");
             });
-            out.textures_delta.clear();
-            let text: Vec<_> = out.shapes.iter().filter_map(|shape| {
-                if let egui::Shape::Text(t) = &shape.shape { Some((t, shape.clip_rect)) } else { None }
-            }).collect();
-            assert_eq!(qa.ready_count, u64::from(state == w::ImageState::Ready));
-            assert_eq!(qa.loading_count, u64::from(state == w::ImageState::Loading));
-            assert_eq!(qa.missing_count, u64::from(state == w::ImageState::Missing));
-            assert_eq!(qa.title_count, u64::from(state == w::ImageState::Missing));
-            assert_eq!(qa.title_during_loading_count, 0);
-            assert_eq!(qa.store_link_count, 0);
-            if state != w::ImageState::Missing {
-                assert!(text.is_empty(), "never put a title over a pending or ready header");
-                if state == w::ImageState::Ready {
-                    assert!(out.shapes.iter().any(|entry| matches!(&entry.shape,
-                        egui::Shape::Mesh(mesh) if mesh.texture_id == egui::TextureId::User(7))));
+            textures.with_frame(&mut out, |_, out| {
+                let text: Vec<_> = out.shapes.iter().filter_map(|shape| {
+                    if let egui::Shape::Text(t) = &shape.shape { Some((t, shape.clip_rect)) } else { None }
+                }).collect();
+                assert_eq!(qa.ready_count, u64::from(state == w::ImageState::Ready));
+                assert_eq!(qa.loading_count, u64::from(state == w::ImageState::Loading));
+                assert_eq!(qa.missing_count, u64::from(state == w::ImageState::Missing));
+                assert_eq!(qa.title_count, u64::from(state == w::ImageState::Missing));
+                assert_eq!(qa.title_during_loading_count, 0);
+                assert_eq!(qa.store_link_count, 0);
+                if state != w::ImageState::Missing {
+                    assert!(text.is_empty(), "never put a title over a pending or ready header");
+                    if state == w::ImageState::Ready {
+                        assert!(out.shapes.iter().any(|entry| matches!(&entry.shape,
+                            egui::Shape::Mesh(mesh) if mesh.texture_id == egui::TextureId::User(7))));
+                    }
+                } else {
+                    assert_eq!(text.len(), 1);
+                    let (t, clip) = text[0];
+                    assert_eq!(t.galley.job.text, title.trim());
+                    assert_eq!(t.galley.job.sections[0].format.color, Color32::from_rgb(0xDC, 0xE1, 0xE8));
+                    assert_eq!(t.galley.job.wrap.max_rows, 2);
+                    assert_eq!(t.galley.job.wrap.overflow_character, Some('\u{2026}'));
+                    assert!(t.galley.elided && t.galley.rows.len() == 2);
+                    assert!(t.galley.num_vertices > 0, "the title must produce visible ink");
+                    assert_eq!(clip, art.shrink(8.0));
+                    assert!(clip.expand(1.0).contains_rect(t.visual_bounding_rect()), "clip={clip:?}, ink={:?}", t.visual_bounding_rect());
                 }
-            } else {
-                assert_eq!(text.len(), 1);
-                let (t, clip) = text[0];
-                assert_eq!(t.galley.job.text, title.trim());
-                assert_eq!(t.galley.job.sections[0].format.color, Color32::from_rgb(0xDC, 0xE1, 0xE8));
-                assert_eq!(t.galley.job.wrap.max_rows, 2);
-                assert_eq!(t.galley.job.wrap.overflow_character, Some('\u{2026}'));
-                assert!(t.galley.elided && t.galley.rows.len() == 2);
-                assert!(t.galley.num_vertices > 0, "the title must produce visible ink");
-                assert_eq!(clip, art.shrink(8.0));
-                assert!(clip.expand(1.0).contains_rect(t.visual_bounding_rect()), "clip={clip:?}, ink={:?}", t.visual_bounding_rect());
-            }
+            });
         }
     }
 
     #[test]
     fn search_go_to_store_keeps_text_without_counting_a_missing_header() {
         let ctx = search_paint_context();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let art = Rect::from_min_size(pos2(38., 104.), vec2(172., 80.5));
         let mut qa = SearchCoverCounts::default();
         let mut out = ctx.run_ui(Default::default(), |ui| {
             qa = SearchCoverCounts::default();
             re5_paint_store_link(ui.painter(), art, "Go to Store", 1.0, Some(&mut qa));
         });
-        out.textures_delta.clear();
-        assert!(out.shapes.iter().any(|entry| matches!(&entry.shape,
-            egui::Shape::Text(text) if text.galley.job.text == "Go to Store"
-                && text.galley.num_vertices > 0 && entry.clip_rect == art.shrink(8.0))));
+        textures.with_frame(&mut out, |_, out| {
+            assert!(out.shapes.iter().any(|entry| matches!(&entry.shape,
+                egui::Shape::Text(text) if text.galley.job.text == "Go to Store"
+                    && text.galley.num_vertices > 0 && entry.clip_rect == art.shrink(8.0))));
+        });
         assert_eq!((qa.ready_count, qa.loading_count, qa.missing_count, qa.title_count), (0, 0, 0, 0));
         assert_eq!(qa.title_during_loading_count, 0);
         assert_eq!((qa.store_link_count, qa.store_link_title_count), (1, 1));
@@ -7146,6 +7190,7 @@ mod re5_search_geometry_tests {
     #[test]
     fn search_qa_probe_detects_actual_clipped_text_even_during_loading() {
         let ctx = search_paint_context();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let art = Rect::from_min_size(pos2(38., 104.), vec2(172., 80.5));
         let mut qa = SearchCoverCounts::default();
         let mut out = ctx.run_ui(Default::default(), |ui| {
@@ -7162,8 +7207,8 @@ mod re5_search_geometry_tests {
                 w::ImageState::Missing
             });
         });
+        textures.finish(&mut out);
         assert_eq!((qa.loading_count, qa.missing_count, qa.title_count, qa.title_during_loading_count), (1, 0, 1, 1));
-        out.textures_delta.clear();
     }
 
     #[test]
@@ -7172,14 +7217,16 @@ mod re5_search_geometry_tests {
             let card = re5_grid_layout(38.0*s, 104.0*s, 1, s).cards.remove(0);
             let cells = re5_library_icon_cells(card.caption_rect, s, 1.0);
             let ctx = search_paint_context();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut out = ctx.run_ui(Default::default(), |ui| {
                 re5_paint_status(ui.painter(), &card, Some(SearchStatusIcon::Library), "In library", false, s);
             });
-            out.textures_delta.clear();
-            for cell in cells {
-                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
-                    if r.rect == cell && r.fill == RE5_STATUS_INK && r.stroke.is_empty())));
-            }
+            textures.with_frame(&mut out, |_, out| {
+                for cell in cells {
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+                        if r.rect == cell && r.fill == RE5_STATUS_INK && r.stroke.is_empty())));
+                }
+            });
             let bounds = cells[0].union(cells[3]);
             assert!((bounds.width() - (16.*s).round()).abs() < 0.001);
             assert!((bounds.height() - (16.*s).round()).abs() < 0.001);

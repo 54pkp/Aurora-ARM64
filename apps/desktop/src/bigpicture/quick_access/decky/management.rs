@@ -7516,6 +7516,7 @@ mod health_and_rollback_tests {
         // 3. Unified sticky 48px management header in SteamGameMode stays pinned at
         //    viewport.top() with compact 40px left back button and zero bottom hairline.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
         for font in [w::font(16.0), w::font_medium(16.0), w::font_bold(20.0)] {
@@ -7548,7 +7549,7 @@ mod health_and_rollback_tests {
                 body_clip_top = body.clip.top();
             });
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let back_rect = ctx.read_response(qa_id(BACK)).expect("mgmt sticky back").interact_rect;
         assert!((back_rect.top() - viewport.top()).abs() < 0.5, "management header must stick at viewport.top()");
         assert!((back_rect.width() - 40.0).abs() < 0.5, "management back button must be compact 40px");
@@ -7697,6 +7698,7 @@ mod health_and_rollback_tests {
         for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
             crate::builtin::with_language(lang, || {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut fonts = egui::FontDefinitions::default();
                 let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
                 for font in [
@@ -7839,7 +7841,7 @@ mod health_and_rollback_tests {
                             }
                         },
                     );
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     bp_paint::qa_begin_frame(false);
                     crate::bigpicture::qa_state::begin_explicit_labels(false);
                     observed_label
@@ -7959,7 +7961,7 @@ mod health_and_rollback_tests {
                         }
                     },
                 );
-                out_detail.textures_delta.clear();
+                textures.finish(&mut out_detail);
                 bp_paint::qa_begin_frame(false);
                 crate::bigpicture::qa_state::begin_explicit_labels(false);
                 assert_eq!(reload_label.as_deref(), Some(t!("Reload plugin")));

@@ -1294,6 +1294,20 @@ pub(crate) fn draw_with_shortcut(
         right_ui.painter().vline(right.left(), right.y_range(), egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8));
         let anchor = header_y.min(right.bottom() - height + pad_y).max(right.top() + pad_y);
         let mut y = anchor - scroll_pos;
+        // Closing retires Resume and Controller together. Their old screen positions
+        // now belong to other commands; restore the live Details row before painting
+        // so the highlight and scroll follow the same ID, without spending the old A.
+        if model.running_game.as_ref().is_some_and(|game| game.closing)
+            && focus.current.is_some_and(|id| {
+                id == main_menu_item_id("resume-game") || id == main_menu_item_id("controller")
+            })
+            && let Some((details, _)) = rows.iter().find(|(row, _)| {
+                matches!(row.target, MainMenuTarget::GameDetails(_))
+            })
+        {
+            focus.take_press();
+            focus.redirect_direction(details.id);
+        }
         for (row,h) in &rows {
             let rect = Rect::from_min_size(pos2(right.left(), y), vec2(right.width(), *h));
             if paint_menu_row(&right_ui, Some(&mut *focus), row, MenuPane::RunningControls, rect, clip, s, active, None,
@@ -1317,8 +1331,7 @@ pub(crate) fn draw_with_shortcut(
             focus.moved=true;
             activated=None;
         } else if focus.current.is_some_and(|id| !focus.exists(id)) {
-            // A vanished row (e.g. Resume or Controller on Closing) must not
-            // spend a queued press on the replacement first row.
+            // Other vanished rows cannot spend their queued press on a fallback.
             focus.take_press();
             activated = None;
         }
@@ -1373,6 +1386,7 @@ pub(crate) fn draw_with_shortcut(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
     use super::super::super::focus::Dir;
 
     #[test]
@@ -1380,6 +1394,7 @@ mod tests {
         let screen = Rect::from_min_size(pos2(19.0, 13.0), vec2(640.0, 360.0));
         for s in [1.0, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             paint::set_reduced_motion_ctx(&ctx, true);
             let identity = ShortcutRunningIdentity { owner: 1, login: 8, key: Id::new("m26s"), serial: 10 };
             let shortcut = MainMenuRunningShortcut {
@@ -1406,7 +1421,7 @@ mod tests {
                         Some(&shortcut), None, None, false,
                     ).0;
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let card = selection.previous.iter().find(|r| r.id == running_shortcut_item_id(identity))
                     .map(|r| r.rect);
                 let home = selection.previous.iter().find(|r| r.id == main_menu_item_id("home"))
@@ -1486,11 +1501,12 @@ mod tests {
     #[test]
     fn w45_running_control_long_text_uses_bounded_measured_focus_height_and_scroll() {
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(560.0,260.0));
         let s=1.5;
         let base=paint::row_height(SpMetrics::MAIN_MENU_ITEM_HEIGHT,s);
         let long="Game Recording: recording output could not be verified because the permitted sample interval ended. ".repeat(4);
-        ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+        let mut frame_output = ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             let width=190.0;
             let h=running_control_row_height(ui.painter(),width,s,&long,base,160.0);
             assert!(h>base&&h<=160.0);
@@ -1511,12 +1527,14 @@ mod tests {
             scroll.reveal(base,base+h,clip.height(),10.0);
             scroll.clamp(total,clip.height());
             assert!(scroll.target>=base-0.01);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut frame_output);
     }
 
     #[test]
     fn w45_expired_replay_row_returns_to_recording_parent_without_dispatch() {
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut model=sample_idle_model(MainMenuRoute::Home);
         let launch=(101,42,12);
         let ticket=std::time::Instant::now();
@@ -1529,13 +1547,14 @@ mod tests {
         let mut focus=Focus::default();focus.current=Some(replay);
         let mut scroll=Scroller::default();let mut selection=MainMenuSelection::default();
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,720.0));
-        let frame=|model:&MainMenuModel,focus:&mut Focus,scroll:&mut Scroller,selection:&mut MainMenuSelection,
+        let mut frame=|model:&MainMenuModel,focus:&mut Focus,scroll:&mut Scroller,selection:&mut MainMenuSelection,
             screen:Rect,s:f32,press:bool|{
             let mut act=None;
-            ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let mut frame_output = ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
                 focus.begin_drawer(ui,None,press,|_|false,true);
                 act=draw(focus,scroll,selection,scope,ui,screen,s,1.0,0.0,false,true,true,true,model,None).0;
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut frame_output);
             act
         };
         assert_eq!(frame(&model,&mut focus,&mut scroll,&mut selection,screen,1.0,false),None);
@@ -1554,6 +1573,7 @@ mod tests {
         use std::time::{Duration, Instant};
         for s in [1.0, 1.25, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut model = sample_idle_model(MainMenuRoute::Home);
             let launch = (101, 42, 12);
             let ticket = Instant::now();
@@ -1573,14 +1593,15 @@ mod tests {
             let mut scroll = Scroller::default();
             let mut selection = MainMenuSelection::default();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(580.0, 300.0));
-            let frame = |model: &MainMenuModel, focus: &mut Focus, scroll: &mut Scroller,
+            let mut frame = |model: &MainMenuModel, focus: &mut Focus, scroll: &mut Scroller,
                          selection: &mut MainMenuSelection, delta: f32, press: bool| {
                 let mut act = None;
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut frame_output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     focus.begin_drawer(ui, None, press, |_| false, true);
                     act = draw(focus, scroll, selection, scope, ui, screen, s, 1.0,
                         delta, delta != 0.0, true, true, true, model, None).0;
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut frame_output);
                 act
             };
             assert_eq!(frame(&model, &mut focus, &mut scroll, &mut selection, 20.0, false), None);
@@ -1615,6 +1636,7 @@ mod tests {
     fn w52_stale_running_pointer_release_cannot_refocus_a_different_command() {
         use egui::{Event, Modifiers, PointerButton};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
         let model = MainMenuModel {
             running_game: Some(MainMenuRunningGame {
@@ -1629,14 +1651,15 @@ mod tests {
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
         let mut selection = MainMenuSelection::default();
-        let frame = |focus: &mut Focus, scroll: &mut Scroller, selection: &mut MainMenuSelection,
+        let mut frame = |focus: &mut Focus, scroll: &mut Scroller, selection: &mut MainMenuSelection,
                      scope: MainMenuScope, events: Vec<Event>| {
             let mut act = None;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            let mut frame_output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                 focus.begin_drawer(ui, None, false, |_| false, true);
                 act = draw(focus, scroll, selection, scope, ui, screen, 1.0, 1.0,
                     0.0, false, true, true, true, &model, None).0;
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut frame_output);
             act
         };
         assert_eq!(frame(&mut focus, &mut scroll, &mut selection, scope, vec![]), None);
@@ -1671,6 +1694,7 @@ mod tests {
         for scale in [1.42, 1.50] {
             for (old, new) in [(&idle, &running), (&running, &idle)] {
                 let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
                 paint::set_reduced_motion_ctx(&ctx, scale == 1.50);
                 let mut selection = MainMenuSelection::default();
                 let mut scroll = Scroller::default();
@@ -1686,13 +1710,14 @@ mod tests {
                 };
                 let mut frame = |model, scope, events, press, active| {
                     let mut result = (None, false);
-                    ctx.run_ui(egui::RawInput {
+                    let mut frame_output = ctx.run_ui(egui::RawInput {
                         screen_rect: Some(screen), events, ..Default::default()
                     }, |ui| {
                         focus.begin_drawer(ui, None, press, |_| false, true);
                         result = draw(&mut focus, &mut scroll, &mut selection, scope, ui,
                             screen, scale, 1.0, 0.0, false, active, true, false, model, None);
-                    }).textures_delta.clear();
+                    });
+                    textures.finish(&mut frame_output);
                     (result, focus.current)
                 };
                 assert_eq!(frame(old, scope, vec![], false, true), ((None, false), Some(power)));
@@ -1714,6 +1739,7 @@ mod tests {
         use crate::bigpicture::focus::Dir;
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let game = |app_id| MainMenuRunningGame {
             app_id,
@@ -1746,7 +1772,7 @@ mod tests {
                 ..sample_idle_model(MainMenuRoute::Home)
             };
             let mut target = None;
-            ctx.run_ui(
+            let mut frame_output = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| {
                     focus.begin_drawer(ui, dir, press, |_| false, true);
@@ -1755,7 +1781,8 @@ mod tests {
                         screen, 1.0, 1.0, 0.0, stick_input, true, true, false, &model, None,
                     ).0;
                 },
-            ).textures_delta.clear();
+            );
+            textures.finish(&mut frame_output);
             (target, focus.current)
         };
 
@@ -1798,6 +1825,7 @@ mod tests {
             (false, None, MainMenuScope { playing_revision: 5, ..scope }),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let screen = Rect::from_min_size(pos2(19.0, 13.0), vec2(1024.0, 640.0));
             let model = |app: Option<AppId>| MainMenuModel {
                 running_game: app.map(|app_id| MainMenuRunningGame {
@@ -1810,14 +1838,15 @@ mod tests {
             let mut selection = MainMenuSelection::default();
             let mut focus = Focus::default();
             let mut scroll = Scroller::default();
-            let frame = |selection: &mut MainMenuSelection, focus: &mut Focus,
+            let mut frame = |selection: &mut MainMenuSelection, focus: &mut Focus,
                          scroll: &mut Scroller, model: &MainMenuModel, scope, right, press| {
                 let mut result = None;
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut frame_output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     focus.begin_drawer(ui, None, press, |_| false, true);
                     result = draw(focus, scroll, selection, scope, ui, screen, 1.5, 1.0,
                         0.0, false, true, true, right, model, None).0;
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut frame_output);
                 result
             };
             if !direct {
@@ -1868,6 +1897,7 @@ mod tests {
         };
         for s in [1.0, 1.25, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut focus = Focus::default();
             let mut scroll = Scroller::default();
             let mut selection = MainMenuSelection::default();
@@ -1876,7 +1906,7 @@ mod tests {
             let mut frame = |dir, press| {
                 time += 1.0 / 30.0;
                 let mut target = None;
-                ctx.run_ui(
+                let mut frame_output = ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(screen),
                         time: Some(time),
@@ -1889,7 +1919,8 @@ mod tests {
                             ui, screen, s, 1.0, 0.0, false, true, true, true, &model, None,
                         ).0;
                     },
-                ).textures_delta.clear();
+                );
+                textures.finish(&mut frame_output);
                 (target, focus.current, focus.focused().map(|(r, _)| r), scroll.pos)
             };
             assert_eq!(frame(None, false).1, Some(rows[0].id));
@@ -1933,6 +1964,7 @@ mod tests {
         };
         for s in [1.0, 1.25, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut focus = Focus::default();
             let mut scroll = Scroller::default();
             let mut selection = MainMenuSelection::default();
@@ -1941,14 +1973,15 @@ mod tests {
             let mut frame = |dir, press, events, owner, extent| {
                 time += 1.0 / 30.0;
                 let mut target = None;
-                ctx.run_ui(egui::RawInput {
+                let mut frame_output = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), time: Some(time), events, ..Default::default()
                 }, |ui| {
                     ui.set_clip_rect(host);
                     focus.begin_drawer(ui, dir, press, |_| false, true);
                     target = draw(&mut focus, &mut scroll, &mut selection, owner, ui,
                         screen, s, extent, 0.0, false, true, true, true, &model, None).0;
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut frame_output);
                 (target, focus.current, focus.focused().map(|(r, _)| r))
             };
             assert_eq!(frame(None, false, vec![], scope, 1.0).1, Some(rows[0].id));
@@ -2007,6 +2040,7 @@ mod tests {
 
         for s in [1.0, 1.25, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let chrome = screen.shrink2(vec2(0.0, 40.0 * s));
             let idle_grid = IdleLauncherGrid::from_chrome_body(chrome, s);
             let mut focus = Focus::default();
@@ -2028,7 +2062,7 @@ mod tests {
                         if playing { None } else { idle_grid }, Some(chrome), false,
                     );
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 let title_paint = output.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) if text.galley.job.text == title => {
                         Some((text.galley.elided, text.galley.rows.len(), shape.clip_rect))
@@ -2095,6 +2129,7 @@ mod tests {
         use egui::{Event, Modifiers, PointerButton};
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
         let model = sample_idle_model(MainMenuRoute::Home);
         let home = main_menu_item_id("home");
@@ -2106,13 +2141,14 @@ mod tests {
         let mut frame = |focus: &mut Focus, selection: &mut MainMenuSelection, scope, events| {
             time += 1.0 / 30.0;
             let mut result = (None, false);
-            ctx.run_ui(egui::RawInput {
+            let mut frame_output = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(time), events, ..Default::default()
             }, |ui| {
                 focus.begin_drawer(ui, None, false, |_| false, true);
                 result = draw(focus, &mut scroll, selection, scope, ui, screen, 1.0, 1.0,
                     0.0, false, true, false, false, &model, None);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut frame_output);
             result
         };
 
@@ -2193,6 +2229,7 @@ mod tests {
         let scope = MainMenuScope { owner: 101, login: 7, playing_revision: 12, page: 8, account: None };
         for s in [1.42_f32, 1.50_f32] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             paint::set_reduced_motion_ctx(&ctx, true);
             let mut running = MainMenuRunningGame {
                 app_id: 42,
@@ -2221,7 +2258,7 @@ mod tests {
                     ..sample_idle_model(MainMenuRoute::Library)
                 };
                 let mut target = None;
-                ctx.run_ui(egui::RawInput {
+                let mut frame_output = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), time: Some(time), ..Default::default()
                 }, |ui| {
                     focus.begin_drawer(ui, dir, press, |_| false, true);
@@ -2229,7 +2266,8 @@ mod tests {
                         &mut focus, &mut scroll, &mut selection, scope, ui, screen, s, 1.0,
                         0.0, false, true, true, true, &model, None,
                     ).0;
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut frame_output);
                 (target, focus.current, focus.focused().map(|(r, _)| r), scroll.pos)
             };
             assert_eq!(frame(&running, None, false).1, Some(main_menu_item_id("controller")));
@@ -2264,6 +2302,63 @@ mod tests {
     }
 
     #[test]
+    fn m28li_closing_paints_details_for_retired_controls_but_keeps_a_surviving_row() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
+        for s in [1.42_f32, 1.50] {
+            for (from, to, fresh_target) in [
+                ("controller", "game", MainMenuTarget::GameDetails(42)),
+                ("resume-game", "game", MainMenuTarget::GameDetails(42)),
+                ("running-achievements", "running-achievements", MainMenuTarget::Achievements(42)),
+            ] {
+                let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
+                paint::set_reduced_motion_ctx(&ctx, true);
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
+                let mut focus = Focus::default();
+                focus.current = Some(main_menu_item_id(from));
+                let mut scroll = Scroller::default();
+                let mut selection = MainMenuSelection::default();
+                let mut frame = |closing: bool, press| {
+                    let model = MainMenuModel {
+                        running_game: Some(MainMenuRunningGame {
+                            app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true,
+                            can_resume: !closing, closing, guides: Ok(None), achievement_notice: None,
+                            notes_available: false, recording_available: false, recording: None,
+                            can_switch_windows: false,
+                        }),
+                        ..sample_idle_model(MainMenuRoute::Library)
+                    };
+                    let mut result = (None, false);
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), ..Default::default()
+                    }, |ui| {
+                        focus.begin_drawer(ui, None, press, |_| false, true);
+                        result = draw(&mut focus, &mut scroll, &mut selection, MainMenuScope::default(),
+                            ui, screen, s, 1.0, 0.0, false, true, true, true, &model, None);
+                    });
+                    textures.finish(&mut out);
+                    assert!(!result.1, "closing cannot dismiss the menu");
+                    assert_eq!(focus.exists(main_menu_item_id("controller")), !closing);
+                    assert_eq!(focus.exists(main_menu_item_id("resume-game")), !closing);
+                    let rect = focus.focused().expect("registered running-row focus").0;
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                        egui::Shape::Rect(ink) if ink.rect == rect && ink.fill == SpPalette::FOCUS_BG
+                            && shape.clip_rect.contains_rect(rect)
+                    )), "the same pass must paint the actual focus row ({from}, closing={closing}, s={s})");
+                    (result.0, focus.current)
+                };
+                let old = Some(main_menu_item_id(from));
+                let next = Some(main_menu_item_id(to));
+                assert_eq!(frame(false, false), (None, old));
+                assert_eq!(frame(false, false), (None, old));
+                assert_eq!(frame(true, true), (None, next), "no stale A at {s} from {from}");
+                assert_eq!(frame(true, false), (None, next));
+                assert_eq!(frame(true, true), (Some(fresh_target), next));
+            }
+        }
+    }
+
+    #[test]
     fn m28c_fenced_return_from_running_pane_hands_off_immediately_on_exit_or_switch() {
         let root = running_game_item_id();
         let library = main_menu_item_id("library");
@@ -2272,6 +2367,7 @@ mod tests {
         for s in [1.42_f32, 1.50_f32] {
             for next_app in [None, Some(43)] {
                 let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
                 let make_model = |app: Option<AppId>| MainMenuModel {
                     running_game: app.map(|app_id| MainMenuRunningGame {
                         app_id, name: "Synthetic".into(), icon_uri: None, in_game: true,
@@ -2289,11 +2385,12 @@ mod tests {
                                       selection: &mut MainMenuSelection,
                                       model: &MainMenuModel, sc, active, right, press| {
                     let mut result = None;
-                    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let mut frame_output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                         focus.begin_drawer(ui, None, press, |_| false, true);
                         result = draw(focus, &mut scroll, selection, sc, ui, screen, s,
                             1.0, 0.0, false, active, true, right, model, None).0;
-                    }).textures_delta.clear();
+                    });
+                    textures.finish(&mut frame_output);
                     result
                 };
                 assert_eq!(draw_frame(&mut focus, &mut selection, &make_model(Some(42)), scope, true, true, false), None);
@@ -2334,6 +2431,7 @@ mod tests {
         for s in [1.0,1.42,1.5] {
             for running in [false,true] {
                 let ctx=egui::Context::default();
+                let mut textures = FrameTextures::default();
                 paint::set_reduced_motion_ctx(&ctx,true);
                 let model=MainMenuModel{running_game:running.then(||MainMenuRunningGame{
                     app_id:42,name:"Synthetic long game title ".repeat(10),icon_uri:None,
@@ -2348,11 +2446,12 @@ mod tests {
                 let mut frame=|dir|{
                     time+=1.0/30.0;
                     let mut target=None;
-                    ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),..Default::default()},|ui|{
+                    let mut frame_output = ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),..Default::default()},|ui|{
                         focus.begin_drawer(ui,dir,false,|_|false,true);
                         target=draw_with_shortcut(&mut focus,&mut scroll,&mut selection,MainMenuScope::default(),
                             ui,screen,s,1.0,0.0,false,true,false,false,&model,None,grid,Some(body),false).0;
-                    }).textures_delta.clear();
+                    });
+                    textures.finish(&mut frame_output);
                     (target,focus.current,focus.focused().map(|(r,_)|r),scroll.pos)
                 };
                 assert_eq!(frame(None).1,Some(rows[1].id));
@@ -2391,6 +2490,7 @@ mod tests {
     #[test]
     fn w42_main_menu_drawer_and_focus_fit_between_the_same_root_bars() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let model = sample_idle_model(MainMenuRoute::Home);
         let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let s = 1.42;
@@ -2405,7 +2505,7 @@ mod tests {
         focus.current = Some(main_menu_item_id("home"));
         let mut scroll = Scroller::default();
         let mut selection = MainMenuSelection::default();
-        ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+        let mut frame_output = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
             focus.begin_drawer(ui, None, false, |_| false, true);
             let result = draw_with_shortcut(&mut focus, &mut scroll, &mut selection,
                 MainMenuScope::default(), ui, drawer, s, 1.0, 0.0, false, true, false, false,
@@ -2415,7 +2515,8 @@ mod tests {
             assert!(body.contains_rect(hit));
             assert!((hit.width() - 240.0 * s).abs() < 1e-3);
             assert!((hit.height() - 48.0 * s).abs() < 1e-3);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut frame_output);
     }
 
     #[test]
@@ -2431,6 +2532,7 @@ mod tests {
             (Manual(1.5), 1.9, 456.0, 177.0, 91.2),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let home = main_menu_item_id("home");
             let mut focus = Focus::default();
             focus.current = Some(home);
@@ -2461,7 +2563,7 @@ mod tests {
                 });
                 // This shape-only fixture has no texture painter; retire each frame's
                 // texture delta before inspecting the still-intact output shapes.
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 assert_eq!(focus.current, Some(home));
                 let (r, _) = focus.focused().expect("Home focus rectangle");
                 assert!((r.width() - width).abs() < 0.1, "{mode:?}: {r:?}");
@@ -2507,6 +2609,7 @@ mod tests {
     #[test]
     fn m8_root_drawer_requires_a_clean_previous_frame_in_the_same_scope() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let full = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let drawer = Rect::from_min_max(full.min, pos2(1280.0, 680.0));
         let model = sample_idle_model(MainMenuRoute::Home);
@@ -2528,7 +2631,7 @@ mod tests {
                     );
                 },
             );
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             assert!(!outcome.1);
             outcome.0
         };
@@ -2582,6 +2685,7 @@ mod tests {
             (full, true, &game, 0.0, 0),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let _backdrop = in_game.then(|| super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, true));
             let mut focus = Focus::default();
             let mut scroll = Scroller::default();
@@ -2594,7 +2698,7 @@ mod tests {
                     ui, screen, 1.0, extent, 0.0, false, true, in_game, false, model, None,
                 ).1);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             if in_game {
                 assert!(!output.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Callback(_))));
             }
@@ -2733,6 +2837,7 @@ mod tests {
     fn w38_menu_rows_publish_only_the_current_static_control() {
         let rows = build_idle_menu_rows(&sample_idle_model(MainMenuRoute::Home));
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let rect = Rect::from_min_size(pos2(8.0, 16.0), vec2(176.0, 44.0));
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for row in &rows {
@@ -2754,7 +2859,7 @@ mod tests {
             assert_eq!(paint::qa_menu_label(private_row.id, rect).as_deref(), Some(t!("Running game")));
             paint::qa_begin_frame(false);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -2801,12 +2906,13 @@ mod tests {
         };
         let entry = running_game_entry(&running, false);
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         for s in [1.0, 1.5] {
             let rect = Rect::from_min_size(pos2(12.0, 28.0), vec2(240.0, 46.0) * s);
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 paint_menu_row(ui, None, &entry, MenuPane::Root, rect, rect, s, false, None, None, None);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let mut title_right = None;
             let mut caret_left = None;
             for sh in &out.shapes {
@@ -2888,6 +2994,7 @@ mod tests {
             ..sample_idle_model(MainMenuRoute::Home)
         };
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
@@ -2904,7 +3011,7 @@ mod tests {
                     ).0;
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let labels = collect_shapes(&out.shapes).into_iter().filter_map(|s| {
                 if let egui::Shape::Text(t) = s {
                     Some((t.galley.job.text.clone(), t.pos))
@@ -2949,6 +3056,7 @@ mod tests {
     #[test]
     fn headless_draw_emits_zero_profile_or_exit_text_and_activates_rows() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let full_screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let drawer_screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 680.0));
         let model = sample_idle_model(MainMenuRoute::Home);
@@ -2988,7 +3096,7 @@ mod tests {
                 assert!(!outside);
             },
         );
-        out1.textures_delta.clear();
+        textures.finish(&mut out1);
         assert_eq!(focus.current, Some(main_menu_item_id("home")));
 
         let shapes = collect_shapes(&out1.shapes);
@@ -3053,7 +3161,7 @@ mod tests {
                 target_home = target;
             },
         );
-        out2.textures_delta.clear();
+        textures.finish(&mut out2);
         assert_eq!(target_home, Some(MainMenuTarget::Tab(Tab::Home)));
 
         // Frame 3: D-pad Down moves focus from `home` -> `library`.
@@ -3083,7 +3191,7 @@ mod tests {
                 );
             },
         );
-        out3.textures_delta.clear();
+        textures.finish(&mut out3);
         assert_eq!(focus.current, Some(main_menu_item_id("library")));
 
         // Frame 4: `A` press activates `Tab::Library`.
@@ -3115,7 +3223,7 @@ mod tests {
                 target_library = target;
             },
         );
-        out4.textures_delta.clear();
+        textures.finish(&mut out4);
         assert_eq!(target_library, Some(MainMenuTarget::Tab(Tab::Library)));
     }
 
@@ -3159,6 +3267,7 @@ mod tests {
         let menu_screen = Rect::from_min_max(fhd.min, pos2(fhd.right(), fhd.bottom() - footer_h));
         let grid = IdleLauncherGrid::responsive(fhd, menu_screen, locked).unwrap();
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
         let mut selection = MainMenuSelection::default();
@@ -3171,7 +3280,7 @@ mod tests {
                 ui, menu_screen, locked, 1.0, 0.0, false, true, false, false, &model, Some(grid),
             );
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let (home_rect, _) = focus.focused().unwrap();
         assert!((home_rect.top() - 269.0).abs() < 0.5, "expected row 0 top ≈ 269px, got {}", home_rect.top());
         assert!((home_rect.height() - 68.16).abs() < 0.1, "expected 68.16px pitch, got {}", home_rect.height());
@@ -3191,6 +3300,7 @@ mod tests {
             (1280.0, 720.0, 1.0, 1.0),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let full = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
             let s = launcher_reference_scale(full, picture, 1.0);
             assert!((s - expected_scale).abs() < 1e-4);
@@ -3205,7 +3315,7 @@ mod tests {
             focus.current = Some(main_menu_item_id("home"));
             let mut scroll = Scroller::default();
             let mut selection = MainMenuSelection::default();
-            ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+            let mut frame_output = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
                 focus.begin_drawer(ui, None, false, |_| false, true);
                 assert_eq!(draw_with_shortcut(&mut focus, &mut scroll, &mut selection,
                     MainMenuScope::default(), ui, drawer, s, 1.0, 0.0, false, true,
@@ -3224,7 +3334,8 @@ mod tests {
                     assert!(home.top() >= body.top());
                     assert!(settings_y + home.height() <= body.bottom());
                 }
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut frame_output);
         }
     }
 
@@ -3243,6 +3354,7 @@ mod tests {
         // 1. Launcher mode with Glow enabled emits a PaintCallback strictly on the right-hand
         // exposed backdrop BEFORE the 0.70 dark dim rectangle.
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let _backdrop = super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
@@ -3254,7 +3366,7 @@ mod tests {
                 ui, drawer, scale, 1.0, 0.0, false, true, false, false, &model, None,
             );
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let cb_idx = out.shapes.iter().position(|s| matches!(&s.shape,
             egui::Shape::Callback(cb) if cb.rect == expected_exposed)).expect("missing right-hand blur callback");
         let dim_idx = out.shapes.iter().position(|s| matches!(&s.shape,
@@ -3271,7 +3383,7 @@ mod tests {
                     ui, drawer, scale, extent, 0.0, false, true, in_game, false, &model, None,
                 );
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(!out.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Callback(_))),
                 "unexpected blur callback for in_game={in_game}, extent={extent}");
         }
@@ -3287,8 +3399,10 @@ mod tests {
         let body_veil = egui::Color32::from_black_alpha(179);
         let model = sample_idle_model(MainMenuRoute::Home);
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let _owner = super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
         let right_ctx = egui::Context::default();
+        let mut right_textures = FrameTextures::default();
         let _right_owner = super::super::modal_backdrop_gl::PowerBackdrop::new(&right_ctx, true);
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
@@ -3312,7 +3426,7 @@ mod tests {
                     &model,None,None,None,contrast);
                 left_sigmas = super::super::modal_backdrop_gl::take_test_glass_sigmas(ui.ctx());
             });
-            left.textures_delta.clear();
+            textures.finish(&mut left);
             let mut right = right_ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
                 // The real root footer is inside this explicit full clip.
                 let p = ui.painter().with_clip_rect(full);
@@ -3321,7 +3435,7 @@ mod tests {
                     right_panel,scale,1.0,!contrast);
                 right_sigmas = super::super::modal_backdrop_gl::take_test_glass_sigmas(ui.ctx());
             });
-            right.textures_delta.clear();
+            right_textures.finish(&mut right);
             // These are admitted actual rendering callbacks, not the
             // shared constants or an unsubmitted synthetic blur marker.
             assert_eq!(left_sigmas, right_sigmas);
@@ -3342,7 +3456,7 @@ mod tests {
                     MainMenuScope::default(),ui,drawer,scale,extent,0.0,false,true,false,false,
                     &model,None,None,None,true);
             });
-            left.textures_delta.clear();
+            textures.finish(&mut left);
             assert_eq!(callback_count(&left),0);
             let alpha = egui::Color32::from_black_alpha((255.0 * 0.70 * extent).round() as u8);
             assert_eq!(left.shapes.iter().filter(|sh| matches!(&sh.shape,
@@ -3360,7 +3474,7 @@ mod tests {
                     MainMenuScope::default(),ui,drawer,scale,1.0,0.0,false,true,true,false,
                     &model,None,None,None,contrast);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(callback_count(&out),0);
             assert_eq!(count_dim(&out,footer),0);
         }
@@ -3390,6 +3504,7 @@ mod tests {
         let grid = IdleLauncherGrid::responsive(full, drawer, scale);
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let _backdrop = super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
         for route in [
             MainMenuRoute::Home,
@@ -3435,7 +3550,7 @@ mod tests {
                         use_idle_grid.then(|| grid.unwrap()),
                     );
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let cb_idx = out
                     .shapes
                     .iter()

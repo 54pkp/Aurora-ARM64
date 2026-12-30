@@ -1,0 +1,633 @@
+#!/usr/bin/env python3
+"""Conservative left-shift check for abandoned egui FullOutput texture deltas.
+
+No Rust build, dependencies or network. Scan project Rust sources/tests (not
+vendor/target); --base compares exact commit to working tree, allowing existing
+debt but not additional occurrences; --changed-only (with --base) skips files
+whose bytes match --base before scanning. This is a lexical ownership heuristic,
+not a Rust type checker or proof that a called consumer implements an atlas.
+Exit 0 clean, 1 violations, 2 malformed/empty/incomplete scan.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from dataclasses import dataclass
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+PRODUCERS = {"run_ui", "end_pass"}
+HINT = re.compile(r"\b(?:run_ui|end_pass|textures_delta|drop_without_applying_deltas)\b")
+TOKEN = re.compile(r"(?:[^\W\d]\w*|\d[\w.]*)|::|=>|->|==|!=|<=|>=|&&|\|\||[^\s]", re.UNICODE)
+RAW = re.compile(r"(?:br|cr|r)(?P<hash>#{0,255})\"")
+IDENT = re.compile(r"[^\W\d]\w*", re.UNICODE)
+OPEN = {"(": ")", "[": "]", "{": "}"}
+CLOSE = {v: k for k, v in OPEN.items()}
+EXCLUDED = {"target", "vendor", ".git", "node_modules", "__pycache__"}
+ROOTS = {"apps", "crates", "tools"}
+SOURCE_DIRS = {"src", "tests", "examples", "benches"}
+
+REASONS = {
+    "bare-clear": "textures_delta.clear() discards texture updates/releases; finish the frame or retain the real sampler",
+    "discarded-call": "FullOutput returned by run_ui/end_pass is discarded",
+    "explicit-discard": "FullOutput/TexturesDelta is explicitly discarded (drop or wildcard)",
+    "direct-field": "only a field of a fresh FullOutput is taken; texture delta is lost",
+    "unconsumed-output": "bound FullOutput reaches overwrite/scope end without an evident texture consumer or transfer",
+    "shapes-only": "shapes are used but no texture consumer or whole-output transfer is evident",
+}
+
+
+@dataclass(frozen=True)
+class Token:
+    text: str
+    line: int
+
+
+@dataclass(frozen=True)
+class Finding:
+    path: str
+    line: int
+    code: str
+    signature: str
+
+    def key(self) -> tuple[str, str]:
+        return self.code, self.signature
+
+
+def tokenize(src: str) -> list[Token]:
+    """Preserve token order and line; skip nested comments and all literal bodies."""
+    tokens: list[Token] = []
+    i, line, n = 0, 1, len(src)
+
+    def skip(end: int) -> None:
+        nonlocal i, line
+        line += src.count("\n", i, end)
+        i = end
+
+    while i < n:
+        ch = src[i]
+        if ch.isspace():
+            if ch == "\n":
+                line += 1
+            i += 1
+            continue
+        if src.startswith("//", i):
+            end = src.find("\n", i + 2)
+            skip(n if end < 0 else end)
+            continue
+        if src.startswith("/*", i):
+            depth, j = 1, i + 2
+            while depth:
+                left, right = src.find("/*", j), src.find("*/", j)
+                if right < 0:
+                    raise ValueError(f"line {line}: unterminated block comment")
+                if left >= 0 and left < right:
+                    depth, j = depth + 1, left + 2
+                else:
+                    depth, j = depth - 1, right + 2
+            skip(j)
+            continue
+        raw = RAW.match(src, i)
+        if raw:
+            endmark = '"' + raw["hash"]
+            end = src.find(endmark, raw.end())
+            if end < 0:
+                raise ValueError(f"line {line}: unterminated raw string")
+            tokens.append(Token("<literal>", line))
+            skip(end + len(endmark))
+            continue
+        # Normal and byte/C strings. A Rust lifetime is not a character literal.
+        q = i + 1 if ch in "bc" and i + 1 < n and src[i + 1] in "\"'" else i
+        if src[q] == '"':
+            j = q + 1
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == "\\" else 1
+            if j >= n:
+                raise ValueError(f"line {line}: unterminated string")
+            tokens.append(Token("<literal>", line))
+            skip(j + 1)
+            continue
+        if src[q] == "'":
+            j = q + 1
+            if j < n and src[j] == "\\":
+                j += 2
+                if src[j - 1 : j] == "u" and j < n and src[j] == "{":
+                    k = src.find("}", j + 1)
+                    j = k + 1 if k >= 0 else n
+                elif src[j - 1 : j] == "x":
+                    j += 2
+            else:
+                j += 1
+            if j < n and src[j] == "'":
+                tokens.append(Token("<literal>", line))
+                skip(j + 1)
+                continue
+        m = TOKEN.match(src, i)
+        if not m:
+            raise ValueError(f"line {line}: cannot tokenize")
+        tokens.append(Token(m.group(), line))
+        i = m.end()
+    return tokens
+
+
+class Syntax:
+    def __init__(self, tokens: list[Token]):
+        self.tokens = tokens
+        self.t = [t.text for t in tokens]
+        self.pair: dict[int, int] = {}
+        self.parent: list[int] = []
+        self.function: list[str] = []
+        self.frame_count = 0
+        stack: list[int] = []
+        names: list[str] = []
+        pending_fn = ""
+        for i, word in enumerate(self.t):
+            self.parent.append(stack[-1] if stack else -1)
+            self.function.append(next((name for name in reversed(names) if name), ""))
+            if word == "fn" and i + 1 < len(self.t) and IDENT.fullmatch(self.t[i + 1]):
+                pending_fn = self.t[i + 1]
+            if word in OPEN:
+                stack.append(i)
+                names.append(pending_fn if word == "{" else "")
+                if word == "{":
+                    pending_fn = ""
+            elif word in CLOSE:
+                if not stack or self.t[stack[-1]] != CLOSE[word]:
+                    raise ValueError(f"line {tokens[i].line}: mismatched delimiter")
+                op = stack.pop()
+                names.pop()
+                self.pair[op], self.pair[i] = i, op
+            elif word == ";" and not stack:
+                pending_fn = ""
+        if stack:
+            raise ValueError(f"line {tokens[stack[-1]].line}: unclosed delimiter")
+
+    def at(self, i: int) -> str:
+        return self.t[i] if 0 <= i < len(self.t) else ""
+
+    def seq(self, i: int, *words: str) -> bool:
+        return i >= 0 and self.t[i:i + len(words)] == list(words)
+
+    def scope_end(self, i: int) -> int:
+        parent = self.parent[i]
+        return self.pair[parent] if parent >= 0 else len(self.t)
+
+    def ancestors(self, i: int):
+        while self.parent[i] >= 0:
+            i = self.parent[i]
+            yield i
+
+    def statement_start(self, i: int) -> int:
+        # Skip balanced preceding call/struct/index expressions. A previous
+        # closed brace as a statement is a boundary (conservative for chains).
+        scope = self.parent[i]
+        j = i - 1
+        while j > scope:
+            word = self.at(j)
+            if word in {";", "=>", ","} and self.parent[j] == scope:
+                return j + 1
+            if word in CLOSE:
+                if word == "}" and self.parent[self.pair[j]] == scope:
+                    return j + 1
+                j = self.pair[j] - 1
+            else:
+                j -= 1
+        return scope + 1
+
+    def call_parens(self, i: int) -> tuple[str, int, int] | None:
+        # Nearest actual call (name, open_paren, close_paren), not an inner brace.
+        for op in self.ancestors(i):
+            if self.at(op) == "(":
+                name = self.at(op - 2) + "!" if self.at(op - 1) == "!" else self.at(op - 1)
+                return name, op, self.pair[op]
+            if self.at(op) == "{":
+                break
+        return None
+
+    def call_name(self, i: int) -> str:
+        parens = self.call_parens(i)
+        return parens[0] if parens is not None else ""
+
+    def taken_value_consumed(self, alias: str, start: int, end: int) -> tuple[bool, bool]:
+        scope = self.parent[start]
+        limit = self.scope_end(start)
+        dropped = False
+        shadow_end = -1
+        for j in range(end, limit):
+            if j < shadow_end or self.at(j) != alias or self.at(j - 1) in {".", "::"}:
+                continue
+            if self.declaration(j):
+                if self.parent[j] == scope:
+                    break
+                shadow_end = self.scope_end(j)
+                continue
+            if self.at(j + 1) == "=" and self.parent[j] == scope:
+                break
+            if self.wildcard(j) or self.call_name(j) == "drop":
+                dropped = True
+                continue
+            if (self.seq(j + 1, ".", "clear", "(")
+                or self.seq(j + 1, ".", "drop_without_applying_deltas", "(")
+                or (self.at(j + 1) == "." and self.at(j + 2) in {"set", "free"}
+                    and self.seq(j + 3, ".", "clear", "("))):
+                dropped = True
+                continue
+            if (self.at(j + 1) == "." and self.at(j + 2) in {"is_empty", "len"}
+                or (self.at(j + 1) == "." and self.at(j + 2) in {"set", "free"}
+                    and self.at(j + 3) == "." and self.at(j + 4) in {"is_empty", "len"})):
+                continue
+            return True, False
+        return False, dropped
+
+    def take_result_consumed(self, op: int, close: int) -> tuple[bool, bool]:
+        """Return (consumed, explicitly_dropped) for a mem::take/replace call."""
+        if self.call_name(op) == "drop":
+            return False, True
+        if (self.seq(close + 1, ".", "clear", "(")
+            or self.seq(close + 1, ".", "drop_without_applying_deltas", "(")
+            or (self.at(close + 1) == "." and self.at(close + 2) in {"set", "free"}
+                and self.seq(close + 3, ".", "clear", "("))):
+            return False, True
+        if self.at(close + 1) != ";":
+            return True, False
+        lhs = self.binding(op)
+        if lhs:
+            alias, _ = lhs
+            if alias == "_":
+                return False, True
+            return self.taken_value_consumed(alias, op, close + 2)
+        stmt_start = self.statement_start(op)
+        if not any(x in {"let", "=", "return", "break", "yield"} for x in self.t[stmt_start:op]):
+            return False, True
+        return True, False
+
+    def declaration(self, pos: int) -> bool:
+        return self.at(pos - 1) == "let" or self.seq(pos - 2, "let", "mut")
+
+    def wildcard(self, pos: int) -> bool:
+        # let _ = out, let _ = out.textures_delta; not an unused named binding
+        return self.seq(pos - 3, "let", "_", "=") or self.seq(pos - 4, "let", "_", "=", "&")
+
+    def binding(self, i: int) -> tuple[str, int] | None:
+        start = self.statement_start(i)
+        # Only direct local assignments. Compound expressions / pattern
+        # destructures are deliberately not presented as high confidence.
+        eqs = [j for j in range(start, i) if self.at(j) == "=" and self.parent[j] == self.parent[i]]
+        if len(eqs) != 1:
+            return None
+        eq = eqs[0]
+        lhs = self.t[start:eq]
+        if lhs and lhs[0] == "let":
+            lhs = lhs[1:]
+            if lhs and lhs[0] == "mut":
+                lhs = lhs[1:]
+            if not lhs or not IDENT.fullmatch(lhs[0]) or (len(lhs) > 1 and lhs[1] != ":"):
+                return None
+            name = lhs[0]
+        elif len(lhs) == 1 and IDENT.fullmatch(lhs[0]):
+            name = lhs[0]
+        else:
+            return None
+        # The expression before the producer must be its receiver, not a
+        # branch or an operator combining unrelated expressions.
+        if eq + 1 >= i or any(v in {"return", "if", "match", "=>", "?", "&&", "||", "+", "-", "*", "/", "&"}
+                              for v in self.t[eq + 1:i]):
+            return None
+        return name, start
+
+    def evidence(self, start: int, end: int, code: str, path: str, line_at: int | None = None) -> Finding:
+        # Location-independent, per-function token identity. Counter
+        # comparison retains multiplicity (two identical discarded frames
+        # still introduce one new violation). String contents intentionally
+        # excluded by the lexer.
+        signature = hashlib.sha256(
+            ("\0".join([self.function[start], *self.t[start:end]])).encode("utf-8")
+        ).hexdigest()
+        return Finding(path, self.tokens[line_at if line_at is not None else start].line, code, signature)
+
+    def local_usage(self, name: str, start: int, end: int, depth: int = 0) -> tuple[bool, bool, bool, int | None]:
+        """Return (consumer/transfer, shapes, bare-clear, explicit-drop position).
+
+        Follow the local until overwrite or its lexical scope ends. Unknown
+        whole-value handoffs and mutable borrows of the delta are treated as
+        transfer/consumer candidates (the callee is not type-checked here).
+        """
+        scope = self.parent[start]
+        limit = self.scope_end(start)
+        handled = shapes = cleared = False
+        dropped: int | None = None
+        parts: set[str] = set()
+        shadow_end = -1
+        for i in range(end, limit):
+            if i < shadow_end or self.at(i) != name or self.at(i - 1) in {".", "::"}:
+                continue
+            if self.declaration(i):
+                if self.parent[i] == scope:
+                    break
+                shadow_end = self.scope_end(i)
+                continue
+            if self.at(i + 1) == "=" and self.parent[i] == scope:
+                break
+            call = self.call_name(i)
+            if self.wildcard(i) or call == "drop":
+                if not handled:
+                    dropped = i
+                continue
+            if self.seq(i + 1, ".", "drop_without_applying_deltas", "("):
+                cleared = True  # independently reported by exact method name
+                continue
+            if self.seq(i + 1, ".", "textures_delta"):
+                if self.seq(i + 3, ".", "clear", "(") or (
+                    self.at(i + 3) == "." and self.at(i + 4) in {"set", "free"}
+                    and self.seq(i + 5, ".", "clear", "(")
+                ):
+                    cleared = True
+                    continue
+                if self.at(i + 3) == ".":
+                    part, method = self.at(i + 4), self.at(i + 6)
+                    if part in {"set", "free"}:
+                        if self.seq(i - 2, "&", "mut") and call in {"take", "replace"}:
+                            parens = self.call_parens(i)
+                            if parens is not None:
+                                used, was_dropped = self.take_result_consumed(parens[1], parens[2])
+                                if used:
+                                    parts.add(part)
+                                    if parts == {"set", "free"}:
+                                        handled = True
+                                elif was_dropped and not handled:
+                                    dropped = i
+                        elif (self.seq(i - 2, "&", "mut") and call in {"swap", "append"}) or (
+                            self.at(i + 5) == "." and method in {"drain", "into_iter"}
+                        ):
+                            parts.add(part)
+                            if parts == {"set", "free"}:
+                                handled = True
+                    # is_empty/assertion, set/free reads are not a consumer.
+                elif self.seq(i - 2, "&", "mut"):
+                    if call in {"take", "replace"}:
+                        parens = self.call_parens(i)
+                        if parens is not None:
+                            used, was_dropped = self.take_result_consumed(parens[1], parens[2])
+                            if used:
+                                handled = True
+                            elif was_dropped and not handled:
+                                dropped = i
+                    else:
+                        handled = True  # real mutable delta consumer (atlas, upload, append)
+                elif self.at(i - 1) != "&":
+                    handled = True  # by-value delta transfer, e.g. renderer submission
+                continue
+            if self.seq(i + 1, ".", "shapes"):
+                shapes = True
+                continue
+            if self.at(i + 1) == ".":
+                # Other fields are not evidence of texture consumption.
+                continue
+            if self.seq(i - 2, "&", "mut"):
+                handled = True  # FrameTextures.finish/with_frame or another explicit handoff
+            elif self.at(i - 1) != "&" and not call.endswith("!"):
+                # Simple local move is not consumption in its own right: an
+                # unused/dummy alias should not hide the abandoned producer.
+                if (depth < 16 and self.at(i - 1) == "=" and self.at(i + 1) == ";"
+                    and self.declaration(i - 2) and IDENT.fullmatch(self.at(i - 2))):
+                    alias = self.at(i - 2)
+                    if alias == "_":
+                        dropped = i
+                    else:
+                        used, alias_shapes, alias_clear, alias_drop = self.local_usage(alias, i, i + 2, depth + 1)
+                        handled |= used
+                        shapes |= alias_shapes
+                        cleared |= alias_clear
+                        if alias_drop is not None:
+                            dropped = alias_drop
+                else:
+                    handled = True  # return, explicit assignment or whole-output handoff
+        return handled, shapes, cleared, dropped
+
+    def scan(self, path: str) -> list[Finding]:
+        findings = []
+        for i, word in enumerate(self.t):
+            if word == "textures_delta":
+                op = i + 3 if self.seq(i + 1, ".", "clear", "(") else (
+                    i + 5 if self.at(i + 1) == "." and self.at(i + 2) in {"set", "free"}
+                    and self.seq(i + 3, ".", "clear", "(") else -1)
+                if op >= 0 and self.pair.get(op) == op + 1:
+                    # Include lexical receiver and surrounding function, never a path allowlist.
+                    start = max(0, i - 2)
+                    findings.append(self.evidence(start, op + 2, "bare-clear", path, i))
+            if word == "drop_without_applying_deltas" and self.seq(i - 1, ".", word, "("):
+                if self.pair.get(i + 1) == i + 2:
+                    findings.append(self.evidence(max(0, i - 2), i + 3, "explicit-discard", path, i))
+            if word not in PRODUCERS or not self.seq(i - 1, ".", word, "("):
+                continue
+            op, close = i + 1, self.pair[i + 1]
+            if word == "end_pass" and close != op + 1:
+                continue  # Context::end_pass() takes no argument; loader end_pass(pass_index) is not FullOutput
+            self.frame_count += 1
+            start = self.statement_start(i - 1)
+            lhs = self.binding(i - 1)
+            # If this result is directly chained to a field, no future caller
+            # can rescue the lost delta. Bare clear is already reported.
+            if self.at(close + 1) == ".":
+                field = self.at(close + 2)
+                if field == "textures_delta" and self.seq(close + 3, ".", "clear", "("):
+                    continue
+                if field in {"shapes", "platform_output", "pixels_per_point", "viewport_output"}:
+                    findings.append(self.evidence(start, close + 3, "direct-field", path, i))
+                elif field == "textures_delta" and (self.call_name(i) == "drop" or (lhs and lhs[0] == "_")):
+                    findings.append(self.evidence(start, close + 3, "explicit-discard", path, i))
+                continue
+            if self.call_name(i) == "drop":
+                findings.append(self.evidence(start, close + 1, "explicit-discard", path, i))
+                continue
+            if self.at(close + 1) != ";":
+                # Tail expressions and explicit transfer to an outer call.
+                continue
+            if lhs:
+                name, beginning = lhs
+                if name == "_":
+                    findings.append(self.evidence(beginning, close + 1, "explicit-discard", path, i))
+                    continue
+                handled, shapes, cleared, dropped = self.local_usage(name, i - 1, close + 2)
+                if cleared or handled:
+                    continue  # explicit bare-clear already emitted, or valid transfer
+                code = "explicit-discard" if dropped is not None else ("shapes-only" if shapes else "unconsumed-output")
+                findings.append(self.evidence(beginning, close + 1, code, path, i))
+            elif not any(x in {"let", "=", "return", "break", "yield"} for x in self.t[start:i]):
+                findings.append(self.evidence(start, close + 1, "discarded-call", path, i))
+        return findings
+
+
+def scan_text(path: str, source: str) -> tuple[list[Finding], int]:
+    if not HINT.search(source):
+        return [], 0
+    syntax = Syntax(tokenize(source))
+    result = syntax.scan(path)
+    return result, syntax.frame_count
+
+
+def source_path(path: str) -> bool:
+    parts = path.split("/")
+    return (len(parts) >= 3 and parts[0] in ROOTS and path.endswith(".rs")
+            and not EXCLUDED.intersection(parts) and bool(SOURCE_DIRS.intersection(parts[1:-1])))
+
+
+def source_files(root: Path):
+    def walk_error(error: OSError):
+        raise error
+
+    def local(path: Path) -> bool:
+        # Never traverse links/junctions outside the explicit checkout.
+        return (not path.is_symlink() and not getattr(os.path, "isjunction", lambda _: False)(path)
+                and path.resolve().is_relative_to(root))
+
+    for top in sorted(ROOTS):
+        base = root / top
+        if not base.is_dir() or not local(base):
+            continue
+        for directory, dirs, files in os.walk(base, followlinks=False, onerror=walk_error):
+            dirs[:] = sorted(d for d in dirs if d not in EXCLUDED and local(Path(directory) / d))
+            for name in sorted(files):
+                p = Path(directory) / name
+                rel = p.relative_to(root).as_posix()
+                if source_path(rel) and local(p):
+                    yield rel, p
+
+
+def git(root: Path, *args: str) -> bytes:
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
+    p = subprocess.run(["git", "-C", str(root), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    if p.returncode:
+        raise ValueError(f"git {' '.join(args[:3])} failed ({p.returncode}): {p.stderr.decode(errors='replace').strip()}")
+    return p.stdout
+
+
+def changed_paths(root: Path, base: str) -> tuple[dict[str, str], dict[str, str]]:
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", base):
+        raise ValueError("--base requires the full 40-character commit SHA")
+    if git(root, "cat-file", "-t", base).strip() != b"commit":
+        raise ValueError("--base is not a commit")
+    if Path(os.fsdecode(git(root, "rev-parse", "--show-toplevel").strip())).resolve() != root.resolve():
+        raise ValueError("--root is not the Git worktree root")
+    baseline = {}
+    for item in git(root, "ls-tree", "-r", "-z", base, "--", *sorted(ROOTS)).split(b"\0"):
+        if not item:
+            continue
+        header, path = item.split(b"\t", 1)
+        _, kind, oid = header.split()
+        if kind == b"blob":
+            baseline[os.fsdecode(path)] = oid.decode("ascii")
+    statuses = git(root, "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "-M", base, "--", *sorted(ROOTS)).split(b"\0")
+    previous = {}
+    i = 0
+    while i < len(statuses) and statuses[i]:
+        status = statuses[i].decode("ascii")
+        i += 1
+        if status.startswith(("R", "C")):
+            old, new = os.fsdecode(statuses[i]), os.fsdecode(statuses[i + 1])
+            i += 2
+            if status.startswith("R"):
+                previous[new] = old
+        else:
+            i += 1
+    # Use diff only to recognize renamed paths; compare actual file bytes
+    # against the base blob even when Git's worktree/index flags hide edits.
+    return baseline, previous
+
+
+def blob_matches(data: bytes, oid: str) -> bool:
+    def digest(raw: bytes) -> str:
+        return hashlib.sha1(f"blob {len(raw)}\0".encode("ascii") + raw).hexdigest()
+    return digest(data) == oid or (b"\r\n" in data and digest(data.replace(b"\r\n", b"\n")) == oid)
+
+
+def run(root: Path, base: str | None = None, changed_only: bool = False) -> int:
+    if not root.is_absolute() or not root.is_dir():
+        raise ValueError("--root must be an existing absolute source directory")
+    if changed_only and not base:
+        raise ValueError("--changed-only requires --base")
+    root = root.resolve()
+    old_files, renamed = changed_paths(root, base) if base else ({}, {})
+    all_findings: list[Finding] = []
+    new_findings: list[Finding] = []
+    file_count = changed_count = frame_count = 0
+    for path, actual in source_files(root):
+        file_count += 1
+        try:
+            raw = actual.read_bytes()
+        except OSError as err:
+            raise ValueError(f"{path}: {err}") from err
+        previous = renamed.get(path, path) if base else path
+        oid = old_files.get(previous) if base else None
+        unchanged = bool(base) and oid is not None and blob_matches(raw, oid)
+        if changed_only and unchanged:
+            continue
+        if changed_only:
+            changed_count += 1
+        try:
+            findings, frames = scan_text(path, raw.decode("utf-8"))
+        except (OSError, UnicodeError, ValueError) as err:
+            raise ValueError(f"{path}: {err}") from err
+        frame_count += frames
+        all_findings.extend(findings)
+        if not base or not findings or unchanged:
+            continue
+        if oid is not None:
+            try:
+                previous_text = git(root, "show", f"{base}:{previous}").decode("utf-8")
+                previous_findings, _ = scan_text(previous, previous_text)
+            except (OSError, UnicodeError, ValueError) as err:
+                raise ValueError(f"{base}:{previous}: {err}") from err
+            available = Counter(f.key() for f in previous_findings)
+            for finding in findings:
+                key = finding.key()
+                if available[key] > 0:
+                    available[key] -= 1
+                else:
+                    new_findings.append(finding)
+        else:
+            new_findings.extend(findings)
+        # Exact base blob (including equivalent checkout line endings) has
+        # identical lexical content. Untracked/modified files cannot bypass this.
+    if not file_count or (not changed_only and not frame_count):
+        raise ValueError(f"empty scan: {file_count} Rust files / {frame_count} run_ui/end_pass calls")
+    shown = new_findings if base else all_findings
+    for finding in sorted(shown, key=lambda f: (f.path, f.line, f.code)):
+        print(f"{finding.path}:{finding.line}: {finding.code}: {REASONS[finding.code]}")
+    if changed_only:
+        print(
+            f"Changed-only since {base}: {file_count} files compared; "
+            f"{changed_count} changed scanned; {frame_count} frame calls; "
+            f"{len(new_findings)} new violations"
+        )
+    else:
+        print(f"Scanned {file_count} Rust files; {frame_count} frame calls; {len(all_findings)} total violations"
+              + (f"; {len(new_findings)} new since {base}" if base else ""))
+    for code, count in sorted(Counter(f.code for f in shown).items()):
+        print(f"  {code}: {count}")
+    return int(bool(shown))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--base", help="full baseline commit SHA (new violations only)")
+    parser.add_argument(
+        "--changed-only",
+        action="store_true",
+        help="requires --base; skip files whose bytes match --base before scanning",
+    )
+    args = parser.parse_args(argv)
+    try:
+        return run(args.root, args.base, changed_only=args.changed_only)
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as error:
+        print(f"texture lint: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

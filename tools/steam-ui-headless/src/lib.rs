@@ -4,6 +4,10 @@ mod atlas;
 mod capture_footer;
 mod capture_viewport;
 mod fixture;
+// The included desktop painters exercise the same renderer-side texture contract.
+#[cfg(test)]
+#[path = "../../../apps/desktop/src/test_textures.rs"]
+mod test_textures;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/home_scene_paint.rs"]
 mod home_scene_paint;
 mod home_footer_software {

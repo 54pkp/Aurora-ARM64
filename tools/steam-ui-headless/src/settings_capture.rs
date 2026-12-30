@@ -1047,7 +1047,7 @@ mod tests {
         let mut out = ctx.run_ui(input, |ui| {
             capture.paint(ui.painter(), screen, Lang::English);
         });
-        out.textures_delta.clear(); // This assertion reads shapes, not a rendered frame.
+        crate::test_textures::FrameTextures::default().finish(&mut out);
         let text: Vec<_> = out
             .shapes
             .iter()
@@ -1210,7 +1210,7 @@ mod tests {
             let mut out = ctx.run_ui(input, |ui| {
                 capture.paint(ui.painter(), screen, Lang::English)
             });
-            out.textures_delta.clear();
+            crate::test_textures::FrameTextures::default().finish(&mut out);
             let fill = out
                 .shapes
                 .iter()

@@ -606,6 +606,7 @@ pub(crate) fn take_draft_edge(ctx: &Context, draft: &mut Draft) -> DraftEdge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
     fn edge(key: Key, shift: bool, ctrl: bool, repeat: bool) -> Event {
         Event::Key { key, physical_key: None, pressed: true, repeat,
             modifiers: Modifiers { shift, ctrl, command: ctrl, ..Modifiers::NONE } }
@@ -614,11 +615,11 @@ mod tests {
         Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods }
     }
 
-    fn runtime_frame(ctx: &Context, route: Option<(ScreenshotUiScope, &MenuChords)>,
+    fn runtime_frame(ctx: &Context, textures: &mut FrameTextures, route: Option<(ScreenshotUiScope, &MenuChords)>,
         events: Vec<Event>, focused: bool, competing: bool) -> (Option<Press>, Vec<Event>)
     {
         let mut result = (None, Vec::new());
-        ctx.run_ui(egui::RawInput { events, focused, ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { events, focused, ..Default::default() }, |ui| {
             let ctx = ui.ctx();
             if ctx.current_pass_index() != 0 { return; }
             // Mirrors the actual ROOT pad/pointer gate, but the only target
@@ -626,7 +627,8 @@ mod tests {
             result.0 = take_scoped_press(ctx, route).filter(|_| !competing);
             result.1 = ctx.input(|i| i.events.clone());
             assert_eq!(take_scoped_press(ctx, route), None);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         result
     }
 
@@ -673,6 +675,7 @@ mod tests {
     #[test]
     fn w52_runtime_hold_modal_and_binding_change_retire_old_and_new_keys() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let owner = ScreenshotUiScope::synthetic(42, 1, Some(2));
         let pair = MenuChords::default();
         let mut changed = pair.clone();
@@ -682,57 +685,59 @@ mod tests {
         let route = Some((owner, &pair));
         let new = Some((owner, &changed));
 
-        runtime_frame(&ctx, route, vec![], true, false);
-        runtime_frame(&ctx, route, vec![Event::ModifiersChanged(Modifiers::SHIFT)], true, false);
-        let blocked = runtime_frame(&ctx, None, vec![old(Key::J)], true, false);
+        runtime_frame(&ctx, &mut textures, route, vec![], true, false);
+        runtime_frame(&ctx, &mut textures, route, vec![Event::ModifiersChanged(Modifiers::SHIFT)], true, false);
+        let blocked = runtime_frame(&ctx, &mut textures, None, vec![old(Key::J)], true, false);
         assert!(blocked.1.contains(&old(Key::J))); // the editor/game still owns its input
         // A new committed binding and a retired old Tab cannot become
         // either a menu press or the legacy shoulder when the editor closes.
-        let (sent, remaining) = runtime_frame(&ctx, new, vec![old(Key::Tab), old(Key::J)], true, false);
+        let (sent, remaining) = runtime_frame(&ctx, &mut textures, new, vec![old(Key::Tab), old(Key::J)], true, false);
         assert_eq!(sent, None);
         assert!(!remaining.iter().any(|event| matches!(event,
             Event::Key { key: Key::Tab | Key::J, pressed: true, .. })));
-        runtime_frame(&ctx, new, vec![
+        runtime_frame(&ctx, &mut textures, new, vec![
             runtime_key(Key::Tab, Modifiers::SHIFT, false),
             runtime_key(Key::J, Modifiers::SHIFT, false), release()], true, false);
-        runtime_frame(&ctx, new, vec![], true, false);
-        assert_eq!(runtime_frame(&ctx, new, vec![
+        runtime_frame(&ctx, &mut textures, new, vec![], true, false);
+        assert_eq!(runtime_frame(&ctx, &mut textures, new, vec![
             Event::ModifiersChanged(Modifiers::SHIFT), old(Key::J)], true, false).0, Some(Press::Guide));
     }
 
     #[test]
     fn w52_runtime_hold_focus_loss_without_release_waits_for_explicit_neutral() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let owner = ScreenshotUiScope::synthetic(42, 1, Some(2));
         let pair = MenuChords::default();
         let route = Some((owner, &pair));
         let tab = || runtime_key(Key::Tab, Modifiers::SHIFT, true);
-        runtime_frame(&ctx, route, vec![], true, false);
-        assert_eq!(runtime_frame(&ctx, route, vec![
+        runtime_frame(&ctx, &mut textures, route, vec![], true, false);
+        assert_eq!(runtime_frame(&ctx, &mut textures, route, vec![
             Event::ModifiersChanged(Modifiers::SHIFT), tab()], true, false).0, Some(Press::Guide));
         // The focus transition clears egui's held snapshot, but the hardware
         // release never made it to ROOT. A regained idle pass is not proof.
-        let (sent, remaining) = runtime_frame(&ctx, route,
+        let (sent, remaining) = runtime_frame(&ctx, &mut textures, route,
             vec![Event::WindowFocused(false), tab()], false, false);
         assert_eq!(sent, None);
         assert!(!remaining.iter().any(|event| matches!(event,
             Event::Key { key: Key::Tab, pressed: true, .. })));
-        runtime_frame(&ctx, route, vec![Event::WindowFocused(true)], true, false);
-        runtime_frame(&ctx, route, vec![], true, false);
-        let (sent, remaining) = runtime_frame(&ctx, route, vec![tab()], true, false);
+        runtime_frame(&ctx, &mut textures, route, vec![Event::WindowFocused(true)], true, false);
+        runtime_frame(&ctx, &mut textures, route, vec![], true, false);
+        let (sent, remaining) = runtime_frame(&ctx, &mut textures, route, vec![tab()], true, false);
         assert_eq!(sent, None);
         assert!(!remaining.iter().any(|event| matches!(event,
             Event::Key { key: Key::Tab, pressed: true, .. })));
-        runtime_frame(&ctx, route, vec![runtime_key(Key::Tab, Modifiers::SHIFT, false),
+        runtime_frame(&ctx, &mut textures, route, vec![runtime_key(Key::Tab, Modifiers::SHIFT, false),
             Event::ModifiersChanged(Modifiers::NONE)], true, false);
-        runtime_frame(&ctx, route, vec![], true, false);
-        assert_eq!(runtime_frame(&ctx, route, vec![
+        runtime_frame(&ctx, &mut textures, route, vec![], true, false);
+        assert_eq!(runtime_frame(&ctx, &mut textures, route, vec![
             Event::ModifiersChanged(Modifiers::SHIFT), tab()], true, false).0, Some(Press::Guide));
     }
 
     #[test]
     fn w52_runtime_hold_guide_qam_and_competing_pad_spend_only_their_own_hold() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let owner = ScreenshotUiScope::synthetic(42, 1, Some(2));
         let base = MenuChords::default();
         let pair = base.replaced(Which::Guide, Chord::new(Key::J, true, false, false)).unwrap()
@@ -740,27 +745,27 @@ mod tests {
         let route = Some((owner, &pair));
         let down = |key| runtime_key(key, Modifiers::SHIFT, true);
         let up = |key| runtime_key(key, Modifiers::SHIFT, false);
-        runtime_frame(&ctx, route, vec![], true, false);
+        runtime_frame(&ctx, &mut textures, route, vec![], true, false);
         // Real legacy QAM has precedence over the configured candidate and
         // still sees its key; a second configured candidate cannot reuse it.
-        let (sent, remaining) = runtime_frame(&ctx, route, vec![
+        let (sent, remaining) = runtime_frame(&ctx, &mut textures, route, vec![
             Event::ModifiersChanged(Modifiers::SHIFT), down(Key::J),
             runtime_key(Key::F2, Modifiers::NONE, true)], true, false);
         assert_eq!(sent, None);
         assert!(remaining.iter().any(|event| matches!(event, Event::Key { key: Key::F2, .. })));
-        assert_eq!(runtime_frame(&ctx, route, vec![down(Key::K)], true, false).0, None);
-        runtime_frame(&ctx, route, vec![up(Key::J), up(Key::K), Event::ModifiersChanged(Modifiers::NONE)], true, false);
-        runtime_frame(&ctx, route, vec![], true, false);
+        assert_eq!(runtime_frame(&ctx, &mut textures, route, vec![down(Key::K)], true, false).0, None);
+        runtime_frame(&ctx, &mut textures, route, vec![up(Key::J), up(Key::K), Event::ModifiersChanged(Modifiers::NONE)], true, false);
+        runtime_frame(&ctx, &mut textures, route, vec![], true, false);
         // A real pad/pointer batch defeats mapped Guide; reusing its hold to
         // trigger QAM later is also disallowed. A fresh hold may route QAM.
-        assert_eq!(runtime_frame(&ctx, route, vec![
+        assert_eq!(runtime_frame(&ctx, &mut textures, route, vec![
             Event::ModifiersChanged(Modifiers::SHIFT), down(Key::J)], true, true).0, None);
-        assert_eq!(runtime_frame(&ctx, route, vec![down(Key::K)], true, false).0, None);
-        runtime_frame(&ctx, route, vec![up(Key::J), up(Key::K), Event::ModifiersChanged(Modifiers::NONE)], true, false);
-        runtime_frame(&ctx, route, vec![], true, false);
-        assert_eq!(runtime_frame(&ctx, route, vec![
+        assert_eq!(runtime_frame(&ctx, &mut textures, route, vec![down(Key::K)], true, false).0, None);
+        runtime_frame(&ctx, &mut textures, route, vec![up(Key::J), up(Key::K), Event::ModifiersChanged(Modifiers::NONE)], true, false);
+        runtime_frame(&ctx, &mut textures, route, vec![], true, false);
+        assert_eq!(runtime_frame(&ctx, &mut textures, route, vec![
             Event::ModifiersChanged(Modifiers::SHIFT), down(Key::K)], true, false).0, Some(Press::QuickAccess));
-        assert_eq!(runtime_frame(&ctx, route, vec![down(Key::J)], true, false).0, None);
+        assert_eq!(runtime_frame(&ctx, &mut textures, route, vec![down(Key::J)], true, false).0, None);
     }
 
     #[test]
@@ -793,14 +798,16 @@ mod tests {
     #[test]
     fn w52_capture_fixed_screenshot_never_dispatches_modal_close_or_repeat_only_new_press() {
         let ctx=Context::default();
+        let mut textures = FrameTextures::default();
         let key=|pressed,repeat| Event::Key {key:Key::F12,physical_key:None,pressed,repeat,modifiers:Modifiers::NONE};
-        ctx.run_ui(egui::RawInput::default(),|ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(),|ui| {
             let ctx=ui.ctx();
             let draft=Draft::new(EditScope{owner:ScreenshotUiScope::synthetic(11,12,Some(13)),
                 visit:1,opened:2,viewport:ViewportId::ROOT},Which::Guide,MenuChords::default(),ctx.cumulative_frame_nr());
             store_draft(ctx,Some(draft));
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput {events:vec![key(true,false)],..Default::default()},|ui| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput {events:vec![key(true,false)],..Default::default()},|ui| {
             let ctx=ui.ctx();
             assert!(!direct_screenshot_edge(ctx));
             assert!(capture_external_screenshot(ctx)); // Sway producer without a key edge
@@ -813,29 +820,34 @@ mod tests {
             ctx.input_mut(|i|i.events.push(key(true,false)));
             assert!(!direct_screenshot_edge(ctx));
             assert!(capture_external_screenshot(ctx));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         for event in [key(true,true),key(false,false)] {
-            ctx.run_ui(egui::RawInput {events:vec![event],..Default::default()},|ui| {
+            let mut out = ctx.run_ui(egui::RawInput {events:vec![event],..Default::default()},|ui| {
                 assert!(!direct_screenshot_edge(ui.ctx()));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
-        ctx.run_ui(egui::RawInput {events:vec![key(true,false)],..Default::default()},|ui| {
+        let mut out = ctx.run_ui(egui::RawInput {events:vec![key(true,false)],..Default::default()},|ui| {
             assert!(direct_screenshot_edge(ui.ctx()));
             assert!(!capture_external_screenshot(ui.ctx()));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w52_capture_exit_chord_owns_root_then_retires_release_and_repeats() {
         let ctx=Context::default();
+        let mut textures = FrameTextures::default();
         let key=|pressed,repeat| Event::Key {key:Key::B,physical_key:None,pressed,repeat,
             modifiers:Modifiers {shift:true,ctrl:true,command:true,..Modifiers::NONE}};
-        ctx.run_ui(egui::RawInput::default(),|ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(),|ui| {
             let ctx=ui.ctx();
             store_draft(ctx,Some(Draft::new(EditScope{owner:ScreenshotUiScope::synthetic(11,12,Some(13)),
                 visit:1,opened:2,viewport:ViewportId::ROOT},Which::Guide,MenuChords::default(),ctx.cumulative_frame_nr())));
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput {events:vec![key(true,false)],..Default::default()},|ui| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput {events:vec![key(true,false)],..Default::default()},|ui| {
             let ctx=ui.ctx();
             assert!(!super::super::super::exit_shortcut(ctx));
             let mut active=draft(ctx).unwrap();
@@ -845,15 +857,18 @@ mod tests {
             store_draft(ctx,None);
             ctx.input_mut(|i|i.events.push(key(true,false)));
             assert!(!super::super::super::exit_shortcut(ctx));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         for event in [key(true,true),key(false,false)] {
-            ctx.run_ui(egui::RawInput {events:vec![event],..Default::default()},|ui| {
+            let mut out = ctx.run_ui(egui::RawInput {events:vec![event],..Default::default()},|ui| {
                 assert!(!super::super::super::exit_shortcut(ui.ctx()));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
-        ctx.run_ui(egui::RawInput {events:vec![key(true,false)],..Default::default()},|ui| {
+        let mut out = ctx.run_ui(egui::RawInput {events:vec![key(true,false)],..Default::default()},|ui| {
             assert!(super::super::super::exit_shortcut(ui.ctx()));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -878,6 +893,7 @@ mod tests {
     #[test]
     fn w50_menu_root_gate_leaves_editor_events_and_consumes_exact_admitted_chord() {
         let ctx=Context::default();
+        let mut textures = FrameTextures::default();
         let original=edge(Key::Tab,true,true,false);
         let pair=MenuChords::default();
         let mut out=ctx.run_ui(egui::RawInput { events:vec![original.clone()],..Default::default() },|ui| {
@@ -887,17 +903,18 @@ mod tests {
             assert!(!ui.input(|i|i.events.contains(&original)));
             assert_eq!(take_press(ui.ctx(),&pair,true),None);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let mut out=ctx.run_ui(egui::RawInput { events:vec![Event::WindowFocused(false),
             original.clone(),Event::WindowFocused(true)],..Default::default() },|ui| {
             assert_eq!(take_press(ui.ctx(),&pair,true),None);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
     fn m22_guide_close_and_duplicate_release_do_not_replay_remapped_menu() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let pair = MenuChords::default().replaced(Which::Guide, Chord::new(Key::M, true, true, false)).unwrap();
         let rebound = edge(Key::M, true, true, false);
         let mut visible = false;
@@ -905,7 +922,7 @@ mod tests {
         for step in 0..5 {
             let mut released = rebound.clone();
             if let Event::Key { pressed, .. } = &mut released { *pressed = false; }
-            ctx.run_ui(egui::RawInput { events: vec![released, rebound.clone()], ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { events: vec![released, rebound.clone()], ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 if ctx.current_pass_index() != 0 { return; }
                 let visit = if step == 0 { 7 } else { 8 };
@@ -916,13 +933,15 @@ mod tests {
                 assert_eq!(visible, step == 0);
                 if owned { super::super::super::retire_root_return_events(ctx); }
                 assert_eq!(take_press(ctx, &pair, true), (!owned).then_some(Press::Guide));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w50_menu_modal_close_fences_the_same_root_frame() {
         let ctx=Context::default();
+        let mut textures = FrameTextures::default();
         let mut first=ctx.run_ui(egui::RawInput::default(),|ui|{
             if ui.ctx().current_pass_index()!=0 { return; }
             assert!(!modal_fenced(ui.ctx()));
@@ -935,28 +954,29 @@ mod tests {
             assert!(modal_fenced(ui.ctx())); // same-frame Back/click cannot reach lower rail/card
             assert!(draft(ui.ctx()).is_none());
         });
-        first.textures_delta.clear();
+        textures.finish(&mut first);
         let mut next=ctx.run_ui(egui::RawInput::default(),|ui|{
             assert!(!modal_fenced(ui.ctx()));
         });
-        next.textures_delta.clear();
+        textures.finish(&mut next);
     }
 
-    fn w52_open_draft(ctx: &Context) -> EditScope {
+    fn w52_open_draft(ctx: &Context, textures: &mut FrameTextures) -> EditScope {
         let scope = EditScope {
             owner: ScreenshotUiScope::synthetic(11, 12, Some(13)),
             visit: 14,
             opened: 15,
             viewport: ViewportId::ROOT,
         };
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             if ctx.current_pass_index() == 0 {
                 store_draft(ctx, Some(Draft::new(
                     scope, Which::Guide, MenuChords::default(), ctx.cumulative_frame_nr(),
                 )));
             }
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         scope
     }
 
@@ -964,12 +984,13 @@ mod tests {
     fn w52_escape_cancels_shortcut_modal_even_with_competing_input() {
         for competing_pad in [false, true] {
             let ctx = Context::default();
-            let scope = w52_open_draft(&ctx);
+            let mut textures = FrameTextures::default();
+            let scope = w52_open_draft(&ctx, &mut textures);
             let mut events = vec![edge(Key::Escape, false, false, false)];
             if !competing_pad {
                 events.push(edge(Key::Enter, false, false, false));
             }
-            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 if ctx.current_pass_index() != 0 { return; }
                 assert!(retain_draft(ctx, Some(scope)));
@@ -978,7 +999,8 @@ mod tests {
                 assert_eq!(take_draft_edge(ctx, &mut current), DraftEdge::Cancel);
                 assert_eq!(current.replacement(), Some(MenuChords::default()));
                 assert!(!ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { .. }))));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -986,12 +1008,13 @@ mod tests {
     fn w52_retired_shortcut_modal_drains_its_batch_without_replaying_into_root() {
         for focus_lost in [false, true] {
             let ctx = Context::default();
-            let scope = w52_open_draft(&ctx);
+            let mut textures = FrameTextures::default();
+            let scope = w52_open_draft(&ctx, &mut textures);
             let guide = edge(Key::Tab, true, false, false);
             let pointer = Event::PointerMoved(egui::pos2(30.0, 30.0));
             let mut events = vec![guide, Event::Text("fixture".into()), pointer.clone()];
             if focus_lost { events.push(Event::WindowFocused(false)); }
-            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 if ctx.current_pass_index() != 0 { return; }
                 if focus_lost {
@@ -1008,7 +1031,8 @@ mod tests {
                     assert!(i.events.contains(&pointer));
                     assert!(!i.events.iter().any(|e| matches!(e, Event::Key { .. } | Event::Text(_))));
                 });
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -1024,6 +1048,7 @@ mod tests {
         ] {
             for chord_first in [false, true] {
                 let ctx = Context::default();
+                let mut textures = FrameTextures::default();
                 let configured = edge(Key::Tab, true, true, false);
                 let mut events = vec![edge(key, false, false, false), configured.clone()];
                 if chord_first {
@@ -1038,7 +1063,7 @@ mod tests {
                     assert!(!ctx.input(|i| i.events.contains(&configured)));
                     assert_eq!(super::super::keyboard(ctx, false), vec![inherited]);
                 });
-                competing.textures_delta.clear();
+                textures.finish(&mut competing);
 
                 let up = Event::Key {
                     key: Key::Tab, physical_key: None, pressed: false, repeat: false,
@@ -1056,7 +1081,7 @@ mod tests {
                     assert_eq!(take_press(ctx, &pair, true), None);
                     assert!(super::super::keyboard(ctx, false).is_empty());
                 });
-                fresh.textures_delta.clear();
+                textures.finish(&mut fresh);
             }
         }
     }
@@ -1115,32 +1140,10 @@ mod tests {
         assert_eq!(recording_system_conflict(Key::Tab, Modifiers::SHIFT), Some(FixedAction::InGameOverlay));
 
         let ctx = Context::default();
-        // Common M28LM helper is outside this frozen parent list. Retain
-        // real texture lifetime across every physical key release until that union.
-        let mut resident = std::collections::HashMap::<_, std::sync::Arc<egui::ColorImage>>::new();
-        let mut consume = |mut out: egui::FullOutput| {
-            let sets = std::mem::take(&mut out.textures_delta.set);
-            let frees = std::mem::take(&mut out.textures_delta.free);
-            for (id, deltas) in sets {
-                for delta in deltas {
-                    let egui::ImageData::Color(image) = delta.image;
-                    let [w, h] = image.size;
-                    assert!(w > 0 && h > 0 && w.checked_mul(h) == Some(image.pixels.len()));
-                    if let Some([x, y]) = delta.pos {
-                        let dst = std::sync::Arc::make_mut(resident.get_mut(&id).expect("partial before upload"));
-                        assert!(x.checked_add(w).is_some_and(|n| n <= dst.size[0])
-                            && y.checked_add(h).is_some_and(|n| n <= dst.size[1]));
-                        for (row, pixels) in image.pixels.chunks_exact(w).enumerate() {
-                            let at = (y + row) * dst.size[0] + x;
-                            dst.pixels[at..at + w].copy_from_slice(pixels);
-                        }
-                    } else { resident.insert(id, image); }
-                }
-            }
-            for id in frees { resident.remove(&id); }
-        };
+        let mut textures = FrameTextures::default();
         let mut draft = Draft::new(scope, Which::Manual, base.clone(), 0);
-        consume(ctx.run_ui(egui::RawInput::default(), |_| {}));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        textures.finish(&mut out);
 
         // System combinations during recording capture report explicit conflicts.
         for (k, shift, ctrl, alt, expected) in [
@@ -1149,30 +1152,34 @@ mod tests {
             (Key::Escape, true, false, false, FixedAction::ExitBigPicture),
             (Key::Tab, true, false, false, FixedAction::InGameOverlay),
         ] {
-            consume(ctx.run_ui(egui::RawInput { events: vec![key(k, shift, ctrl, alt)], ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { events: vec![key(k, shift, ctrl, alt)], ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 if ctx.current_pass_index() != 0 { return; }
                 assert_eq!(take_draft_edge(ctx, &mut draft), DraftEdge::None);
                 assert_eq!(draft.reserved, Some(expected));
                 assert!(draft.conflict && !draft.invalid);
                 assert!(draft.replacement().is_none());
-            }));
+            });
+            textures.finish(&mut out);
             // egui derives Event::Key.repeat from keys_down across frames;
             // release each physical key before reusing it with other modifiers.
-            consume(ctx.run_ui(egui::RawInput { events: vec![release(k)], ..Default::default() }, |_| {}));
+            let mut out = ctx.run_ui(egui::RawInput { events: vec![release(k)], ..Default::default() }, |_| {});
+            textures.finish(&mut out);
         }
 
         // Same key with different modifiers: Shift+R collides with Guide,
         // while Ctrl+R, Alt+R, Shift+Ctrl+Alt+R, bare R, Shift+F12, and
         // Ctrl+Shift+Esc are invalid (not falsely mapped to system/valid chords).
-        consume(ctx.run_ui(egui::RawInput { events: vec![key(Key::R, true, false, false)], ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { events: vec![key(Key::R, true, false, false)], ..Default::default() }, |ui| {
             let ctx = ui.ctx();
             if ctx.current_pass_index() != 0 { return; }
             assert_eq!(take_draft_edge(ctx, &mut draft), DraftEdge::None);
             assert!(draft.conflict && draft.reserved.is_none() && !draft.invalid);
             assert!(draft.replacement().is_none());
-        }));
-        consume(ctx.run_ui(egui::RawInput { events: vec![release(Key::R)], ..Default::default() }, |_| {}));
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput { events: vec![release(Key::R)], ..Default::default() }, |_| {});
+        textures.finish(&mut out);
 
         for (k, shift, ctrl, alt) in [
             (Key::R, false, true, false),
@@ -1183,18 +1190,20 @@ mod tests {
             (Key::Escape, true, true, false),
             (Key::B, false, true, false),
         ] {
-            consume(ctx.run_ui(egui::RawInput { events: vec![key(k, shift, ctrl, alt)], ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { events: vec![key(k, shift, ctrl, alt)], ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 if ctx.current_pass_index() != 0 { return; }
                 assert_eq!(take_draft_edge(ctx, &mut draft), DraftEdge::None);
                 assert!(draft.invalid && !draft.conflict && draft.reserved.is_none());
                 assert!(draft.replacement().is_none());
-            }));
-            consume(ctx.run_ui(egui::RawInput { events: vec![release(k)], ..Default::default() }, |_| {}));
+            });
+            textures.finish(&mut out);
+            let mut out = ctx.run_ui(egui::RawInput { events: vec![release(k)], ..Default::default() }, |_| {});
+            textures.finish(&mut out);
         }
 
         // Shift+Ctrl+R coexists cleanly with Guide = Shift+R because modifiers differ.
-        consume(ctx.run_ui(egui::RawInput { events: vec![key(Key::R, true, true, false)], ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { events: vec![key(Key::R, true, true, false)], ..Default::default() }, |ui| {
             let ctx = ui.ctx();
             if ctx.current_pass_index() != 0 { return; }
             assert_eq!(take_draft_edge(ctx, &mut draft), DraftEdge::None);
@@ -1205,12 +1214,14 @@ mod tests {
             assert_eq!(committed.matches(Key::R, shift_ctrl), None);
             assert_eq!(committed.matches_recording(Key::R, shift_ctrl), Some(Which::Manual));
             assert_eq!(committed.matches_recording(Key::R, Modifiers::SHIFT), None);
-        }));
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
     fn m27a_recording_modal_fences_self_trigger_and_retires_held_chord_on_disconnect() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let owner = ScreenshotUiScope::synthetic(55, 2, Some(3));
         let scope = EditScope { owner, visit: 9, opened: 10, viewport: ViewportId::ROOT };
         let pair = MenuChords::default()
@@ -1220,15 +1231,16 @@ mod tests {
         let rec_up = || runtime_key(Key::R, shift_ctrl, false);
 
         // Open capture on Manual while Manual is already bound to Shift+Ctrl+R.
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             if ctx.current_pass_index() != 0 { return; }
             store_draft(ctx, Some(Draft::new(scope, Which::Manual, pair.clone(), ctx.cumulative_frame_nr())));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
         // While modal is open, pressing the already-bound recording chord is
         // owned by capture and never triggers menu/screenshot/exit routes.
-        ctx.run_ui(egui::RawInput {
+        let mut out = ctx.run_ui(egui::RawInput {
             events: vec![Event::ModifiersChanged(shift_ctrl), rec_down()],
             ..Default::default()
         }, |ui| {
@@ -1241,11 +1253,12 @@ mod tests {
             assert_eq!(take_draft_edge(ctx, &mut active), DraftEdge::None);
             assert_eq!(active.replacement(), Some(pair.clone()));
             store_draft(ctx, Some(active));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
         // Focus loss / disconnect closes the modal, drains the batch, and
         // retires the held recording chord across return to ROOT until neutral.
-        ctx.run_ui(egui::RawInput {
+        let mut out = ctx.run_ui(egui::RawInput {
             events: vec![rec_down()],
             focused: false,
             ..Default::default()
@@ -1257,18 +1270,19 @@ mod tests {
             assert!(modal_fenced(ctx));
             assert_eq!(take_scoped_press(ctx, Some((owner, &pair))), None);
             assert!(!ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { .. }))));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
         // Regained focus without an explicit neutral modifier release keeps
         // the held recording chord retired from ROOT events.
-        let (sent, remaining) = runtime_frame(&ctx, Some((owner, &pair)), vec![rec_down()], true, false);
+        let (sent, remaining) = runtime_frame(&ctx, &mut textures, Some((owner, &pair)), vec![rec_down()], true, false);
         assert_eq!(sent, None);
         assert!(!remaining.iter().any(|e| matches!(e, Event::Key { key: Key::R, pressed: true, .. })));
 
         // Explicit release + quiet frame clears the retired hold.
-        runtime_frame(&ctx, Some((owner, &pair)), vec![rec_up(), Event::ModifiersChanged(Modifiers::NONE)], true, false);
-        runtime_frame(&ctx, Some((owner, &pair)), vec![], true, false);
-        assert_eq!(runtime_frame(&ctx, Some((owner, &pair)), vec![
+        runtime_frame(&ctx, &mut textures, Some((owner, &pair)), vec![rec_up(), Event::ModifiersChanged(Modifiers::NONE)], true, false);
+        runtime_frame(&ctx, &mut textures, Some((owner, &pair)), vec![], true, false);
+        assert_eq!(runtime_frame(&ctx, &mut textures, Some((owner, &pair)), vec![
             Event::ModifiersChanged(Modifiers::SHIFT), runtime_key(Key::Tab, Modifiers::SHIFT, true)
         ], true, false).0, Some(Press::Guide));
     }

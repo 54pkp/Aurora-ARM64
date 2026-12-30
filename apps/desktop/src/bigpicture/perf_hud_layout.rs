@@ -3975,9 +3975,12 @@ mod tests {
     #[test]
     fn m27r_managed_hud_drawer_turnover_restores_the_panel_and_never_owns_touch() {
         use super::super::steam_skin_overlay::{InGameOverlaySpec, paint_ingame_overlay_drawer};
-        use super::super::steam_ui::qam::{
-            panel_paint::{compute_steam_qam_layout, paint_qam_shell},
-            rail::compute_calibrated_qam_layout,
+        use super::super::steam_ui::{
+            chrome::footer_height,
+            qam::{
+                panel_paint::{compute_steam_qam_layout, paint_qam_shell},
+                rail::compute_calibrated_qam_layout,
+            },
         };
 
         let ctx = egui::Context::default();
@@ -4034,16 +4037,25 @@ mod tests {
                                 1 => {
                                     // The native QAM calibrates its logical width from
                                     // output and text settings; DPR is not that scale.
-                                    // These non-1920x1080 outputs use the standard shell.
+                                    // These non-1920x1080 outputs use the standard shell
+                                    // and reserve the global in-game footer strip.
                                     let (live, scale) = compute_calibrated_qam_layout(
                                         bounds, 1.90 / ppp, ui.ctx().pixels_per_point(),
                                         text_pct, false, 1.0, true,
                                     );
-                                    let qam = compute_steam_qam_layout(bounds, 0.0, 0.0, scale, 1.0, true);
+                                    let footer_h = footer_height(bounds, scale);
+                                    let qam = compute_steam_qam_layout(
+                                        bounds, 0.0, footer_h, scale, 1.0, true,
+                                    );
                                     let visible = live.visible_panel().intersect(ui.clip_rect());
+                                    assert!(footer_h > 0.0 && visible.bottom() < bounds.bottom());
                                     assert_eq!(qam.panel_rect.intersect(qam.bounds).intersect(ui.clip_rect()), visible);
                                     paint_qam_shell(ui.painter(), &qam, scale);
-                                    [Some(visible), None]
+                                    let footer = Rect::from_min_max(
+                                        pos2(bounds.left(), live.bounds.bottom()), bounds.max,
+                                    ).intersect(ui.clip_rect());
+                                    assert!(footer.is_positive());
+                                    [Some(visible), Some(footer)]
                                 }
                                 2 => {
                                     let strip = Rect::from_min_max(bounds.min,
@@ -4086,6 +4098,191 @@ mod tests {
                         assert_eq!(clicked, step == 6, "one release activates the underlying target");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn m28li_managed_hud_first_frame_narrow_wide_drawer_clip_and_footer_guard() {
+        use super::super::steam_ui::{
+            chrome::footer_height,
+            qam::{
+                panel_paint::{compute_steam_qam_layout, paint_qam_shell},
+                rail::compute_calibrated_qam_layout,
+            },
+        };
+
+        let snap = sample_snapshot();
+        let fill = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+        let corner = HudCorner::BottomRight;
+        let level = PerfOverlayLevel::FpsOnly;
+        let launch = (42, 7);
+
+        // Counterexample on a narrow output: omitting the global footer strip
+        // lets a BottomRight L1 pill slip into the reserved 44pt footer band,
+        // while supplying both the calibrated QAM panel and its footer hides
+        // the HUD cleanly with zero empty plate or leaked text.
+        {
+            let ctx = egui::Context::default();
+            let viewport = Rect::from_min_size(pos2(7.25, 11.5), vec2(360.0, 240.0));
+            let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+            let mut out = ctx.run_ui(raw, |ui| {
+                let bounds = ui.ctx().content_rect().intersect(ui.clip_rect());
+                super::super::level_hud::publish_native_passive_text_factor(ui.ctx(), 1.0);
+                let (live, scale) = compute_calibrated_qam_layout(
+                    bounds, 1.90, ui.ctx().pixels_per_point(), 100, false, 1.0, true,
+                );
+                let footer_h = footer_height(bounds, scale);
+                let calibrated = compute_steam_qam_layout(bounds, 0.0, footer_h, scale, 1.0, true);
+                let uncalibrated = compute_steam_qam_layout(bounds, 0.0, 0.0, scale, 1.0, true);
+                let visible = live.visible_panel().intersect(ui.clip_rect());
+                let footer = Rect::from_min_max(pos2(bounds.left(), live.bounds.bottom()), bounds.max)
+                    .intersect(ui.clip_rect());
+                assert!(footer_h > 0.0 && footer.is_positive());
+                assert_eq!(calibrated.panel_rect.intersect(calibrated.bounds).intersect(ui.clip_rect()), visible);
+                assert!(uncalibrated.panel_rect.intersect(uncalibrated.bounds).bottom() > visible.bottom() + 1.0);
+
+                let leaked = paint_perf_hud_for_managed_game_avoiding_menu(
+                    ui.ctx(), level, &snap, corner, launch, [Some(visible), None],
+                ).expect("unprotected footer band admits a BottomRight L1 pill");
+                assert!(leaked.panel_rect.intersect(footer).is_positive());
+            });
+            out.textures_delta.clear();
+        }
+
+        for (ppp, text_factor, text_pct) in [
+            (1.0_f32, Some(1.0_f32), 100_u8),
+            (1.5, Some(1.5), 150),
+            (1.42, None, 100),
+        ] {
+            let ctx = egui::Context::default();
+            let narrow = vec2(360.0, 240.0);
+            let wide = vec2(1440.0, 1080.0);
+            let mut displaced = None;
+            let mut restored = None;
+            let mut wide_qam = None;
+            let mut wide_footer = None;
+            let steps = [
+                (narrow, true),
+                (wide, true),
+                (wide, false),
+                (wide, false),
+                (wide, false),
+                (narrow, false),
+                (wide, false),
+            ];
+            for (step, (physical, drawer_open)) in steps.into_iter().enumerate() {
+                let viewport = Rect::from_min_size(pos2(7.25, 11.5), physical / ppp);
+                let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                if matches!(step, 3 | 4) {
+                    let point = restored.as_ref().map(Rect::center).unwrap();
+                    let pressed = step == 3;
+                    raw.events.extend([
+                        egui::Event::Touch {
+                            device_id: egui::TouchDeviceId(1), id: egui::TouchId(3),
+                            phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                            pos: point, force: None,
+                        },
+                        egui::Event::PointerMoved(point),
+                        egui::Event::PointerButton {
+                            pos: point, button: egui::PointerButton::Primary, pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]);
+                }
+                let mut panel = None;
+                let mut clicked = false;
+                let mut step_bounds = Rect::NOTHING;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let bounds = ui.ctx().content_rect().intersect(ui.clip_rect());
+                    step_bounds = bounds;
+                    clicked = ui.interact(bounds, Id::unique("m28li-hud-underlay"), egui::Sense::click()).clicked();
+                    if let Some(factor) = text_factor {
+                        super::super::level_hud::publish_native_passive_text_factor(ui.ctx(), factor);
+                    }
+                    let occupied = if drawer_open {
+                        let (live, scale) = compute_calibrated_qam_layout(
+                            bounds, 1.90 / ppp, ui.ctx().pixels_per_point(),
+                            text_pct, false, 1.0, true,
+                        );
+                        let footer_h = footer_height(bounds, scale);
+                        let qam = compute_steam_qam_layout(bounds, 0.0, footer_h, scale, 1.0, true);
+                        let uncalibrated = compute_steam_qam_layout(bounds, 0.0, 0.0, scale, 1.0, true);
+                        let visible = live.visible_panel().intersect(ui.clip_rect());
+                        let footer = Rect::from_min_max(pos2(bounds.left(), live.bounds.bottom()), bounds.max)
+                            .intersect(ui.clip_rect());
+                        assert!(footer_h > 0.0 && footer.is_positive());
+                        assert_eq!(qam.panel_rect.intersect(qam.bounds).intersect(ui.clip_rect()), visible);
+                        assert!(uncalibrated.panel_rect.intersect(uncalibrated.bounds).bottom() > visible.bottom() + 1.0);
+                        paint_qam_shell(ui.painter(), &qam, scale);
+                        if step == 1 {
+                            wide_qam = Some(visible);
+                            wide_footer = Some(footer);
+                        }
+                        [Some(visible), Some(footer)]
+                    } else {
+                        [None; 2]
+                    };
+                    let painted = paint_perf_hud_for_managed_game_avoiding_menu(
+                        ui.ctx(), level, &snap, corner, launch, occupied,
+                    );
+                    if let Some(layout) = painted {
+                        assert!(bounds.expand(0.001).contains_rect(layout.panel_rect));
+                        assert!(occupied.into_iter().flatten().all(|r| !r.intersect(layout.panel_rect).is_positive()));
+                        assert_eq!(layout.text_factor, text_factor.unwrap_or(1.0));
+                        panel = Some(layout.panel_rect);
+                    }
+                });
+                out.textures_delta.clear();
+                let plates: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.fill == fill => Some((r.rect, s.clip_rect)),
+                    _ => None,
+                }).collect();
+                assert_eq!(plates, panel.into_iter().map(|r| (r, r)).collect::<Vec<_>>());
+                match step {
+                    0 => {
+                        assert!(panel.is_none(), "narrow first frame with QAM + footer must suppress HUD");
+                        assert!(!out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(_))));
+                    }
+                    1 => {
+                        let rect = panel.expect("wide frame with QAM + footer places BottomRight L1 clear");
+                        assert!(rect.right() <= wide_qam.unwrap().left());
+                        assert!(rect.bottom() <= wide_footer.unwrap().top());
+                        displaced = Some(rect);
+                    }
+                    2 => {
+                        let rect = panel.expect("first pass after drawer removal must restore BottomRight L1");
+                        assert_ne!(Some(rect), displaced);
+                        assert!(rect.right() > wide_qam.unwrap().left());
+                        assert!(rect.bottom() > wide_footer.unwrap().top());
+                        let mut saw_fps = false;
+                        for shape in &out.shapes {
+                            let Shape::Text(t) = &shape.shape else { continue };
+                            assert!(rect.expand(0.001).contains_rect(shape.clip_rect));
+                            let origin = vec2((t.pos.x * ppp).round(), (t.pos.y * ppp).round()) / ppp;
+                            let ink = t.galley.mesh_bounds.translate(origin);
+                            if ink.is_positive() {
+                                assert!(shape.clip_rect.expand(0.002).contains_rect(ink));
+                            }
+                            if t.galley.text() == "60" {
+                                saw_fps = true;
+                            }
+                        }
+                        assert!(saw_fps, "restored first pass must paint the real FPS text inside its clip");
+                        restored = Some(rect);
+                    }
+                    3 | 4 => assert_eq!(panel, restored),
+                    5 => {
+                        let rect = panel.expect("narrow frame without drawer renders L1 inside bounds");
+                        assert!(step_bounds.expand(0.001).contains_rect(rect));
+                        assert_ne!(Some(rect), restored);
+                    }
+                    6 => assert_eq!(panel, restored, "wide return must restore exact panel and clip"),
+                    _ => unreachable!(),
+                }
+                assert_eq!(clicked, step == 4, "restored HUD must never own touch");
             }
         }
     }

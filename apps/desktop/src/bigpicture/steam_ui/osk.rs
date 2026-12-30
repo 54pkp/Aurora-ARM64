@@ -819,6 +819,7 @@ mod tests {
         assert_eq!(key_shine_sample(f64::NAN), None);
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let cap = Rect::from_min_size(pos2(80.0, 80.0), vec2(30.0, 40.0));
         let clip = cap.expand(25.0);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -827,7 +828,7 @@ mod tests {
             assert!(!paint_key_shine(&painter, cap.translate(vec2(200.0, 0.0)), 0.15, 1.0));
             assert!(!paint_key_shine(&painter, cap, OSK_MOTION_SECS, 1.0));
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         let expected = Rect::from_center_size(cap.center(), cap.size() * growth);
         let shapes = output.shapes.iter().filter(|item| item.clip_rect == clip && matches!(
             &item.shape, egui::Shape::Rect(shape)
@@ -950,6 +951,7 @@ mod tests {
         use super::super::super::osk_prefs::OskThemePreset;
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
         for family in [w::font_medium(12.0).family, w::font_semibold(14.0).family, w::font_bold(12.0).family] {
@@ -990,7 +992,7 @@ mod tests {
                     label, secondary_label: None, badge, kind, compact_ime_face: compact,
                 }, skin, focused, touched, None, false, 1.0);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let painted = out.shapes.iter().find_map(|s| match &s.shape {
                 egui::Shape::Text(t) if t.galley.text() == label =>
                     t.galley.job.sections.first().map(|section| &section.format.font_id),
@@ -1040,6 +1042,7 @@ mod tests {
         use SteamOskKeyKind::{Character, Modifier, OneShotShift, ToggleOn};
         use super::super::super::osk_prefs::OskThemePreset;
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts_for_theme(&ctx,false,ui::WeightPreset::Heavy,None);
         let default=OskSkinColors::default();
         let other=OskSkinColors::for_preset(OskThemePreset::HighContrast);
@@ -1100,7 +1103,7 @@ mod tests {
                 paint_host_cap(p,rect,SteamOskHostKey{label,secondary_label:None,badge,kind,compact_ime_face:compact},
                     colors,focused,touched,None,false,1.0);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let painted=out.shapes.iter().find_map(|s| match &s.shape {
                 egui::Shape::Text(t) if t.galley.text()==label=>t.galley.job.sections.first().map(|section|&section.format.font_id),
                 _=>None,
@@ -1112,6 +1115,7 @@ mod tests {
     #[test]
     fn w114_osk_idle_named_family_falls_back_in_bare_egui_context() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(360.0,240.0));
         let rect=Rect::from_min_size(pos2(24.0,100.0),vec2(192.0,44.0));
         // No install_fonts_for_theme or synthetic named-family registration.
@@ -1125,7 +1129,7 @@ mod tests {
             paint_host_cap(p,rect.translate(vec2(0.0,-48.0)),SteamOskHostKey{label:"q",secondary_label:None,badge:None,kind:SteamOskKeyKind::Character,compact_ime_face:false},
                 &OskSkinColors::default(),false,false,None,false,1.0);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         for (label,expected) in [("Tab",w::font(12.0)),("q",w::font(16.0))] {
             assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label
                 && t.galley.job.sections.first().is_some_and(|section|section.format.font_id==expected))));
@@ -1135,16 +1139,18 @@ mod tests {
     #[test]
     fn w114_osk_regular_family_retains_configured_custom_primary() {
         let source=egui::Context::default();
+        let mut source_textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts_for_theme(&source,false,ui::WeightPreset::Heavy,None);
         let mut bundled=None;
         let mut source_out=source.run_ui(egui::RawInput::default(),|egui_ui| {
             bundled=Some(egui_ui.painter().fonts_mut(|f|f.definitions().font_data["inter-bold"].bytes().to_vec()));
         });
-        source_out.textures_delta.clear();
+        source_textures.finish(&mut source_out);
         // Use only existing in-memory bundled bytes as a synthetic custom
         // font (no external assets, paths or global font changes).
         let custom=ui::CustomFonts{regular:bundled,..Default::default()};
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts_for_theme(&ctx,false,ui::WeightPreset::Heavy,Some(&custom));
         let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(360.0,240.0));
         let rect=Rect::from_min_size(pos2(24.0,100.0),vec2(192.0,44.0));
@@ -1158,7 +1164,7 @@ mod tests {
             paint_host_cap(p,rect.translate(vec2(0.0,-48.0)),SteamOskHostKey{label:"a",secondary_label:None,badge:None,kind:SteamOskKeyKind::Character,compact_ime_face:false},
                 &OskSkinColors::default(),false,false,None,false,1.0);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         for (label,expected) in [("Tab",expected),("a",egui::FontId::new(16.0,family))] {
             assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label
                 && t.galley.job.sections.first().is_some_and(|section|section.format.font_id==expected))));
@@ -1168,6 +1174,7 @@ mod tests {
     #[test]
     fn w118_osk_plain_regular_does_not_change_heavy_dual_legends_or_the_unlabeled_space() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts_for_theme(&ctx,false,ui::WeightPreset::Heavy,None);
         let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(480.0,300.0));
         let rect=Rect::from_min_size(pos2(24.0,100.0),vec2(84.5,44.0));
@@ -1179,7 +1186,7 @@ mod tests {
             paint_host_cap(p,rect.translate(vec2(0.0,48.0)),SteamOskHostKey{label:"",secondary_label:None,badge:Some(SteamGlyph::FaceY),kind:SteamOskKeyKind::Character,compact_ime_face:false},
                 &colors,false,false,None,false,1.0);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         for label in ["1","!"] {
             let text=out.shapes.iter().find_map(|s|match &s.shape {egui::Shape::Text(t) if t.galley.text()==label=>Some(t),_=>None})
                 .expect("both reference legends still paint");
@@ -1210,6 +1217,7 @@ mod tests {
     #[test]
     fn w52_text_board_owned_notice_wraps_within_real_passive_grid() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
         fonts.families.insert(w::font_medium(16.0).family, proportional);
@@ -1227,7 +1235,7 @@ mod tests {
                 rects.push(rect);
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         for rect in rects {
             assert!(out.shapes.iter().any(|shape| {
                 let egui::Shape::Text(t) = &shape.shape else { return false };
@@ -1273,6 +1281,7 @@ mod tests {
     #[test]
     fn w10_steam_osk_extended_labels_are_clipped_to_their_own_touch_cells() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
         fonts.families.insert(w::font_medium(20.0).family, proportional);
@@ -1289,7 +1298,7 @@ mod tests {
                 ).1;
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(cells.len(), 3);
         for (i, cell) in cells.iter().enumerate() {
             let label = ['\u{00e0}', '\u{00e1}', '\u{00e2}'][i].to_string();
@@ -1316,6 +1325,7 @@ mod tests {
             }
         }
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
         for family in [w::font_medium(14.0).family, w::font_semibold(20.0).family] {
@@ -1359,7 +1369,7 @@ mod tests {
                     }, &colors, focused, false, None, false, s);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let painted = |name: &str| {
                 out.shapes.iter().find_map(|v| painted_text(&v.shape, name)).expect("painted legend")
             };
@@ -1393,6 +1403,7 @@ mod tests {
     #[test]
     fn w52_search_osk_narrow_default_dual_legends_keep_both_meshes_inside_the_cap() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(950.0, 640.0));
         let colors = OskSkinColors::default();
         for s in [1.0_f32, 1.25, 1.42, 1.5] {
@@ -1410,7 +1421,7 @@ mod tests {
                         kind: SteamOskKeyKind::Character, compact_ime_face: false,
                     }, &colors, focused, false, None, false, s);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let ink = |label: &str| {
                     out.shapes.iter().find_map(|s| match &s.shape {
                         egui::Shape::Text(t) if t.galley.text() == label => {
@@ -1432,6 +1443,7 @@ mod tests {
     #[test]
     fn w52_search_osk_narrow_back_cap_preserves_the_mapped_badge_and_caption() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(950.0, 640.0));
         let colors = OskSkinColors::default();
         for s in [1.0_f32, 1.25, 1.42, 1.5] {
@@ -1449,7 +1461,7 @@ mod tests {
                         compact_ime_face: false,
                     }, &colors, focused, false, Some(GlyphFamily::Xbox), swapped, s);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let expected = if swapped { "A" } else { "B" };
                 let wrong = if swapped { "B" } else { "A" };
                 assert!(out.shapes.iter().any(|s| has_text(&s.shape, expected)));
@@ -1464,6 +1476,7 @@ mod tests {
     #[test]
     fn host_cap_and_hint_paint_the_same_back_mapping_and_leave_keyboard_fallback() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let cap = Rect::from_min_size(pos2(100.0, 480.0), vec2(140.0, 44.0));
         let hint = Rect::from_min_size(pos2(100.0, 440.0), vec2(840.0, 28.0));
@@ -1490,7 +1503,7 @@ mod tests {
                         }
                     },
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let expected = if swapped { "A" } else { "B" };
                 let wrong = if swapped { "B" } else { "A" };
                 assert!(out.shapes.iter().any(|shape| has_text(&shape.shape, expected)));
@@ -1507,6 +1520,7 @@ mod tests {
     #[test]
     fn tb1d3_host_cap_shift_lock_oneshot_and_borderless_white_focus() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
         for family in [w::font_bold(12.0).family, w::font_medium(12.0).family, w::font_semibold(14.0).family] {
@@ -1539,7 +1553,7 @@ mod tests {
                 kind: SteamOskKeyKind::ToggleOn, compact_ime_face: false,
             }, &colors, false, false, Some(GlyphFamily::Xbox), false, 1.0);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         // One-shot Shift: #23262E fill, r=0
         assert!(out.shapes.iter().any(|s| matches!(
@@ -1576,6 +1590,7 @@ mod tests {
     #[test]
     fn w92_b7_host_cap_steamos_action_alignment_and_spacebar_centering() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let colors = OskSkinColors::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.5, 761.5));
         let r_tab = Rect::from_min_size(pos2(38.0, 574.0), vec2(89.5, 44.0));
@@ -1607,7 +1622,7 @@ mod tests {
                 kind: SteamOskKeyKind::OneShotShift, compact_ime_face: false,
             }, &colors, false, false, Some(GlyphFamily::Xbox), false, 1.0);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         let text_rect = |target: &str| {
             out.shapes.iter().find_map(|s| match &s.shape {

@@ -4771,6 +4771,7 @@ mod tests {
     #[test]
     fn w38_collection_title_and_count_stay_inside_real_high_scale_tile() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let p = ui.ctx().layer_painter(egui::LayerId::background());
             let long = "收藏超长名字 FavoriteMIXED".repeat(16);
@@ -4786,12 +4787,13 @@ mod tests {
                 assert!(y + title.size().y + 6.0 * s + count.size().y <= area.bottom() + 0.01);
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w52_compact_collection_keeps_zero_count_and_long_title_on_separate_rows() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let p = ui.ctx().layer_painter(egui::LayerId::background());
             let long = "周末收藏 FavoriteMIXED".repeat(16);
@@ -4814,7 +4816,7 @@ mod tests {
                 assert!(cy + text.count.size().y <= text.area.bottom() + 0.01);
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -4833,13 +4835,13 @@ mod tests {
         assert!(local.preview_input.begin(15, false));
     }
 
-    fn preview_frame(ctx: &egui::Context, focus: &mut super::super::focus::Focus,
+    fn preview_frame(ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures, focus: &mut super::super::focus::Focus,
         input: &mut PreviewInput, screen: Rect, time: f64, press: bool,
         events: Vec<egui::Event>, cancel_id: Id) -> (bool, Vec<String>) {
-        preview_frame_scope(ctx, focus, input, screen, time, press, events, cancel_id, true, true)
+        preview_frame_scope(ctx, textures, focus, input, screen, time, press, events, cancel_id, true, true)
     }
 
-    fn preview_frame_scope(ctx: &egui::Context, focus: &mut super::super::focus::Focus,
+    fn preview_frame_scope(ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures, focus: &mut super::super::focus::Focus,
         input: &mut PreviewInput, screen: Rect, time: f64, press: bool,
         events: Vec<egui::Event>, cancel_id: Id, enabled: bool, focused: bool) -> (bool, Vec<String>) {
         let mut outcome = None;
@@ -4851,7 +4853,7 @@ mod tests {
             if !enabled { ui.disable(); }
             outcome = draw_create_preview(ui, focus, input, screen, 1.0, cancel_id);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         (outcome.expect("valid preview layout"), preview_labels(&out))
     }
 
@@ -5124,6 +5126,7 @@ mod tests {
     fn w52_collection_short_ime_field_paints_a_clipped_scrolling_fullwidth_caret() {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let card = Rect::from_min_size(pos2(200.0, 60.0), vec2(400.0, 159.375));
         let body = collection_editor_body(card, 1.5, true);
         let (ink, size) = collection_editor_field_ink(body.field, 1.5);
@@ -5135,7 +5138,7 @@ mod tests {
                 super::super::osk::paint_single_line_field(&ui.painter().with_clip_rect(card), ink,
                     &text, "", ui::widgets::font_semibold(size), &theme, 0.0, true, caret, false);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(out.shapes.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::LineSegment { .. })
                     && shape.clip_rect.is_positive() && body.field.contains_rect(shape.clip_rect)
@@ -5145,6 +5148,7 @@ mod tests {
 
     fn collection_physical_frame(state: &mut super::super::osk::OskState, text: &mut String, events: Vec<egui::Event>) {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut edited = false;
         let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
             if !edited {
@@ -5153,7 +5157,7 @@ mod tests {
                 edited = true;
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(edited);
     }
 
@@ -5192,6 +5196,7 @@ mod tests {
         use super::super::{osk::{OskState, OskInput}, osk_prefs::OskPreferences,
             steam_skin_switch::{publish_active_skin, ActiveSkin}};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         publish_active_skin(&ctx, ActiveSkin::SteamGameMode);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
         let mut state = OskState::local_draft();
@@ -5215,7 +5220,7 @@ mod tests {
                         1.42, screen, now, input));
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(closed, Some(false), "candidate or literal is not modal confirmation");
         };
         // Real keyboard rows: n, i, h, a, o. Set focus only to an existing
@@ -5271,30 +5276,31 @@ mod tests {
         // Exercise the actual one-shot controller latch as in the rendered
         // editor. Recovery retires the coalesced press, not the next edge.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
             focus.current = Some(old);
             assert!(!editor.reconcile_controls(&mut focus, 7, vec![filter, old], filter));
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
             focus.begin(ui, None, true);
             assert!(editor.reconcile_controls(&mut focus, 8, vec![filter, remaining], filter));
             assert!(!focus.take_press());
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
             assert!(!editor.reconcile_controls(&mut focus, 9, vec![filter, remaining], filter));
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
             focus.begin(ui, None, true);
             assert!(!editor.reconcile_controls(&mut focus, 10, vec![filter, remaining], filter));
             assert!(focus.take_press());
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -5377,6 +5383,7 @@ mod tests {
         let parent = visit.parent_page();
         let overlay = Id::unique("owner-of-disabled-background");
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0));
         for (n, (owner, source)) in [(42, PreviewParent::LibraryRoot), (41, PreviewParent::Manager)]
             .into_iter().enumerate()
@@ -5391,7 +5398,7 @@ mod tests {
                 ui.disable();
                 assert_eq!(take_visible_preview_return(&mut bp, ui, owner, source, PREVIEW_LOGIN), None);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(bp.local_groups.preview_return.is_none());
             assert!(!bp.memory.contains_key(&parent.key()));
             assert_eq!(bp.focus.current, Some(overlay), "invalid retirement cannot steal overlay focus");
@@ -5409,6 +5416,7 @@ mod tests {
         assert_eq!(bp.local_groups.owner, 41, "creation binds the genuine opener owner without storage I/O");
         assert!(bp.local_groups.shelf.is_none(), "open/cancel never loads or writes a shelf");
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0));
         let mut out = ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen), time: Some(3.0), focused: true, ..Default::default()
@@ -5419,7 +5427,7 @@ mod tests {
             // Exercise only the pure owner-binding operation, never Shelf::load.
             bp.local_groups.rebind_shelf_owner(41);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(bp.local_groups.preview_return, Some(PreviewReturn::from_visit(visit)));
         let mut target = None;
         let mut out = ctx.run_ui(egui::RawInput {
@@ -5429,7 +5437,7 @@ mod tests {
                 target = take_visible_preview_return(&mut bp, ui, 41, PreviewParent::LibraryRoot, PREVIEW_LOGIN);
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(target, Some(visit.opener()));
         assert!(bp.local_groups.preview_return.is_none());
         assert!(bp.local_groups.shelf.is_none() && bp.local_groups.draft.is_empty());
@@ -5454,26 +5462,27 @@ mod tests {
     #[test]
     fn cancel_preview_disabled_and_lost_window_never_steals_focus_or_replays_a() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let id = Id::unique("preview-cancel-owner");
         let overlay = Id::unique("other-modal-focus");
         let mut focus = super::super::focus::Focus::default();
         let mut guard = PreviewInput::default();
-        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.0, false, vec![], id).0);
-        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.1, false, vec![], id).0);
+        assert!(!preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.0, false, vec![], id).0);
+        assert!(!preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.1, false, vec![], id).0);
         focus.current = Some(overlay);
-        assert!(!preview_frame_scope(&ctx, &mut focus, &mut guard, screen, 1.2, true, vec![], id, false, true).0);
+        assert!(!preview_frame_scope(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.2, true, vec![], id, false, true).0);
         assert_eq!(focus.current, Some(overlay), "disabled paint must leave overlay focus alone");
-        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.3, true, vec![], id).0);
+        assert!(!preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.3, true, vec![], id).0);
         assert_eq!(focus.current, Some(id));
         focus.current = Some(overlay);
         let edges = vec![egui::Event::WindowFocused(false), egui::Event::WindowFocused(true)];
-        assert!(!preview_frame_scope(&ctx, &mut focus, &mut guard, screen, 1.4, true, edges, id, true, true).0);
+        assert!(!preview_frame_scope(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.4, true, edges, id, true, true).0);
         assert_eq!(focus.current, Some(overlay), "same-frame window loss must beat regained focus");
-        assert!(!preview_frame_scope(&ctx, &mut focus, &mut guard, screen, 1.5, true, vec![], id, true, false).0);
+        assert!(!preview_frame_scope(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.5, true, vec![], id, true, false).0);
         assert_eq!(focus.current, Some(overlay));
-        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.6, true, vec![], id).0);
-        assert!(preview_frame(&ctx, &mut focus, &mut guard, screen, 1.7, true, vec![], id).0);
+        assert!(!preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.6, true, vec![], id).0);
+        assert!(preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.7, true, vec![], id).0);
     }
 
     #[test]
@@ -5485,6 +5494,7 @@ mod tests {
         bp.back(3.0);
         let marker = bp.local_groups.preview_return;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0));
         let overlay = Id::unique("other-modal-focus");
         bp.focus.current = Some(overlay);
@@ -5494,7 +5504,7 @@ mod tests {
             ui.disable();
             assert_eq!(take_visible_preview_return(&mut bp, ui, 41, PreviewParent::Manager, PREVIEW_LOGIN), None);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(bp.local_groups.preview_return, marker);
         assert_eq!(bp.focus.current, Some(overlay));
         let mut out = ctx.run_ui(egui::RawInput {
@@ -5502,7 +5512,7 @@ mod tests {
         }, |ui| {
             assert_eq!(take_visible_preview_return(&mut bp, ui, 41, PreviewParent::Manager, PREVIEW_LOGIN), None);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(bp.local_groups.preview_return, marker);
         let mut target = None;
         let mut out = ctx.run_ui(egui::RawInput {
@@ -5512,7 +5522,7 @@ mod tests {
                 target = take_visible_preview_return(&mut bp, ui, 41, PreviewParent::Manager, PREVIEW_LOGIN);
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(target, Some(visit.opener()));
         assert!(bp.local_groups.preview_return.is_none());
     }
@@ -5520,23 +5530,25 @@ mod tests {
     #[test]
     fn cancel_preview_real_painter_suppresses_opening_a_and_has_no_create_action() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let id = Id::unique("cancel-preview-regression");
         let mut focus = super::super::focus::Focus::default();
         let mut guard = PreviewInput::default();
         focus.current = Some(id);
-        let (closed, labels) = preview_frame(&ctx, &mut focus, &mut guard, screen, 1.0, true, vec![], id);
+        let (closed, labels) = preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.0, true, vec![], id);
         assert!(!closed, "inherited A cannot dismiss even if Cancel is already focused");
         assert_eq!(focus.current, Some(id));
         assert!(labels.iter().any(|label| label.contains(t!("Collection name"))));
         assert!(labels.iter().any(|label| label.contains(t!("Unavailable"))));
-        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.1, false, vec![], id).0);
-        assert!(preview_frame(&ctx, &mut focus, &mut guard, screen, 1.2, true, vec![], id).0);
+        assert!(!preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.1, false, vec![], id).0);
+        assert!(preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.2, true, vec![], id).0);
     }
 
     #[test]
     fn cancel_preview_real_painter_ignores_disabled_row_and_accepts_outside_after_focus_drift() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let [_, _, _, blocked, cancel] = create_preview_layout(screen, 1.0).unwrap();
         let id = Id::unique("cancel-preview-pointer-regression");
@@ -5544,22 +5556,22 @@ mod tests {
         let mut guard = PreviewInput::default();
         let outside = pos2(8.0, 8.0);
         // Enter with the pointer already down on the parent's opening region.
-        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.0, false, pointer_at(outside, true), id).0);
-        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.05, false, pointer_at(outside, false), id).0);
+        assert!(!preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.0, false, pointer_at(outside, true), id).0);
+        assert!(!preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.05, false, pointer_at(outside, false), id).0);
         // "Create" is a passive row, so a real click cannot dismiss or write.
         let inside = blocked.center();
-        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.1, false, pointer_at(inside, true), id).0);
-        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.15, false, pointer_at(inside, false), id).0);
+        assert!(!preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.1, false, pointer_at(inside, true), id).0);
+        assert!(!preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.15, false, pointer_at(inside, false), id).0);
         // Losing Cancel focus must not re-arm the opening gate and swallow Back.
         focus.current = Some(Id::unique("other-chrome"));
-        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.2, false, pointer_at(outside, true), id).0);
-        assert!(preview_frame(&ctx, &mut focus, &mut guard, screen, 1.25, false, pointer_at(outside, false), id).0);
+        assert!(!preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.2, false, pointer_at(outside, true), id).0);
+        assert!(preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.25, false, pointer_at(outside, false), id).0);
         // Reopen in the SAME egui context and with the SAME owner/control
         // ID. A fresh visit first registers logical focus, but the opening
         // frame deliberately suppresses pointer interaction. egui hit-tests
         // the previous pass's registered widgets, not just its painted rect.
         guard = PreviewInput::default();
-        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.3, false, vec![], id).0);
+        assert!(!preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.3, false, vec![], id).0);
         assert_eq!(focus.current, Some(id));
         assert!(focus.exists(id), "opening Cancel is logically registered");
         assert!(!ctx.interactive_rects_last_pass().contains(&cancel),
@@ -5568,30 +5580,31 @@ mod tests {
         // Even a press at the right coordinate cannot retroactively acquire
         // the widget that was absent during hit testing. Preserve this whole
         // independent gesture as a negative case, including its late release.
-        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.35, false, pointer_at(cancel.center(), true), id).0);
+        assert!(!preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.35, false, pointer_at(cancel.center(), true), id).0);
         assert!(!ctx.read_response(id).is_some_and(|response| response.is_pointer_button_down_on()));
-        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.4, false, pointer_at(cancel.center(), false), id).0);
+        assert!(!preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.4, false, pointer_at(cancel.center(), false), id).0);
         assert!(!ctx.read_response(id).is_some_and(|response| response.clicked()));
 
         // A separate ready paint must actually register the visible button
         // before the next fresh press. Use its real egui hit rectangle, not
         // a manufactured controller confirmation or a guessed paint location.
-        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.45, false, vec![], id).0);
+        assert!(!preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.45, false, vec![], id).0);
         assert!(ctx.interactive_rects_last_pass().contains(&cancel),
             "ready preview registered the actual Cancel hit rectangle");
         let hit = ctx.read_response(id).expect("registered Cancel response");
         assert!(hit.enabled());
         assert_eq!(hit.interact_rect, cancel);
         let point = hit.interact_rect.center();
-        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.5, false, pointer_at(point, true), id).0);
+        assert!(!preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.5, false, pointer_at(point, true), id).0);
         assert!(ctx.read_response(id).expect("fresh Cancel press").is_pointer_button_down_on());
-        assert!(preview_frame(&ctx, &mut focus, &mut guard, screen, 1.55, false, pointer_at(point, false), id).0);
+        assert!(preview_frame(&ctx, &mut textures, &mut focus, &mut guard, screen, 1.55, false, pointer_at(point, false), id).0);
         assert!(ctx.read_response(id).expect("fresh Cancel release").clicked());
     }
 
     #[test]
     fn create_preview_invalid_background_layout_does_not_dismiss_or_replay_a() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 480.0));
         let cancel = Id::unique("collection-preview-clipped-background");
         let small = Rect::from_min_size(screen.min, vec2(219.0, 159.0));
@@ -5600,7 +5613,7 @@ mod tests {
             let mut guard = PreviewInput::default();
             let mut frame = |tick: u32, view: Rect, enabled: bool, focused: bool, press: bool| {
                 let mut result = None;
-                let _ = ctx.run_ui(egui::RawInput {
+                let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), time: Some((case as u32 * 8 + tick) as f64),
                     focused, ..Default::default()
                 }, |ui| {
@@ -5609,6 +5622,7 @@ mod tests {
                     if !enabled { ui.disable(); }
                     result = draw_create_preview(ui, &mut focus, &mut guard, view, 1.0, cancel);
                 });
+                textures.finish(&mut out);
                 result
             };
             assert_eq!(frame(1, screen, true, true, false), Some(false));
@@ -5657,6 +5671,7 @@ mod tests {
         assert!(bp.local_groups.preview_visit.is_none());
         // Reproduce the host's actual late Focus::end on the retired paint.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 480.0));
         let retired = Id::unique("retired-cancel");
         let rect = Rect::from_min_size(pos2(30.0, 30.0), vec2(250.0, 58.0));
@@ -5667,7 +5682,7 @@ mod tests {
             bp.focus.item(ui, retired, rect, screen, super::super::focus::Place::Page);
             bp.focus.end(&[retired], retired);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(bp.focus.current, Some(retired));
         // Parent recovery consumes an inherited A and wins even if the
         // ordinary painter prefers the first unrelated card.
@@ -5694,7 +5709,7 @@ mod tests {
                 super::super::focus::Place::Page);
             bp.focus.end(&[unrelated], unrelated);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(bp.focus.current, Some(visit.opener()));
         assert!(bp.focus.moved);
         assert_eq!(restored, Some(visit.opener()));
@@ -5705,6 +5720,7 @@ mod tests {
     #[test]
     fn manager_passive_preview_rows_register_only_available_recovery_controls() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 480.0));
         let rect = Rect::from_min_size(pos2(30.0, 30.0), vec2(250.0, 58.0));
         let mut focus = super::super::focus::Focus::default();
@@ -5725,7 +5741,7 @@ mod tests {
                     assert_eq!(focus.exists(id), available && recovering);
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -5800,6 +5816,7 @@ mod tests {
         let visit = PreviewVisit::new(41, ACCOUNT_HIDDEN_DETAIL, PreviewParent::LibraryRoot, PREVIEW_LOGIN).unwrap();
         let tab = super::super::steam_ui::library::LibraryTab::Collections.id();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 480.0));
         // A painted/registered fallback remains real, not merely an ID.
         for (n, registered) in [tab, visit.opener()].into_iter().enumerate() {
@@ -5812,7 +5829,7 @@ mod tests {
                 finish_library_preview_focus(&mut bp, visit.opener());
                 assert_eq!(bp.focus.current, Some(registered));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
         assert!(open_bound_preview(&mut bp, visit, 1.0));
         bp.back(2.0);
@@ -6047,6 +6064,7 @@ mod tests {
         assert_eq!(manager_preview_target(owner, old_inline, true, true, true), tab);
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0));
         let rail = Rect::from_min_size(pos2(400.0, 50.0), vec2(100.0, 44.0));
         let mut out = ctx.run_ui(egui::RawInput {
@@ -6062,7 +6080,7 @@ mod tests {
             restore_preview_focus(&mut bp, safe);
             assert!(!bp.focus.end(&[account_create_entry(owner)], tab));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(bp.local_groups.preview_return.is_none());
         let mut out = ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen), time: Some(5.0), focused: true, ..Default::default()
@@ -6074,7 +6092,7 @@ mod tests {
             assert!(bp.focus.exists(tab));
             assert!(!bp.focus.exists(old_inline));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -6566,6 +6584,7 @@ mod tests {
 
         let count_ring_shapes = |steam_skin: bool, focused_target: bool| -> usize {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             if steam_skin {
                 ctx.data_mut(|d| {
                     d.insert_temp(
@@ -6585,7 +6604,7 @@ mod tests {
                 suppress_outer_ring_if_steam(&mut bp, steam_skin, hit.focused && focused_target);
                 bp.focus.paint_ring(ui, &ui::Theme::default(), 1.0, 8.0, screen);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             output
                 .shapes
                 .iter()
@@ -6608,6 +6627,7 @@ mod tests {
 
     fn collection_d01_frame(
         ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
         focus: &mut super::super::focus::Focus,
         base: Id,
         screen: Rect,
@@ -6642,7 +6662,7 @@ mod tests {
             drain_blocked_d01(focus, ready);
             result = Some(CollectionD01Frame { ready, affirmative, cancel: canceled, shown });
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(!focus.take_press(), "a blocked edge may not survive the draw");
         result.expect("synthetic modal frame")
     }
@@ -6654,11 +6674,12 @@ mod tests {
         // Identical official guard and exact hit processing for each producer.
         for (reduced, entry) in [false,true].into_iter().flat_map(|r| [ "retry", "options", "delete", "rename", "create", "field" ].map(move |e| (r,e))) {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             super::super::paint::set_reduced_motion_ctx(&ctx, reduced);
             let base = Id::new(("synthetic-collection-d01", entry));
             let mut focus = super::super::focus::Focus::default();
             focus.current = Some(base.with("confirm"));
-            let mut frame = |t, press| collection_d01_frame(&ctx, &mut focus, base, screen, card, screen, t, press, vec![], true);
+            let mut frame = |t, press| collection_d01_frame(&ctx, &mut textures, &mut focus, base, screen, card, screen, t, press, vec![], true);
             let first = frame(1.0, true);
             assert!(!first.ready && !first.affirmative);
             if !reduced && !zoo::motion_low_power() {
@@ -6682,6 +6703,7 @@ mod tests {
     #[test]
     fn w112_collection_d01_held_and_shifted_same_point_pointer_requires_new_click() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         super::super::paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
         let card = Rect::from_center_size(screen.center(), vec2(500.0, 220.0));
@@ -6690,7 +6712,7 @@ mod tests {
         let pos = card.left_bottom() + vec2(340.0, -46.0);
         let mut focus = super::super::focus::Focus::default();
         focus.current = Some(base.with("confirm"));
-        let mut frame = |now, geometry, events| collection_d01_frame(&ctx, &mut focus, base, screen, geometry, screen, now, false, events, true);
+        let mut frame = |now, geometry, events| collection_d01_frame(&ctx, &mut textures, &mut focus, base, screen, geometry, screen, now, false, events, true);
         assert!(!frame(1.0, card, vec![]).affirmative);
         assert!(frame(1.1, card, vec![]).ready);
         assert!(!frame(1.2, card, pointer_at(pos, true)).affirmative);
@@ -6709,6 +6731,7 @@ mod tests {
     #[test]
     fn w112_collection_d01_partial_clip_and_cancel_do_not_dispatch_affirmative() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         super::super::paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
         let card = Rect::from_center_size(screen.center(), vec2(500.0, 220.0));
@@ -6716,14 +6739,14 @@ mod tests {
         let base = Id::new("synthetic-collection-clipped");
         let mut focus = super::super::focus::Focus::default();
         focus.current = Some(base.with("confirm"));
-        assert!(!collection_d01_frame(&ctx,&mut focus,base,screen,card,clip,1.0,true,vec![],true).affirmative);
-        assert!(!collection_d01_frame(&ctx,&mut focus,base,screen,card,clip,1.1,true,vec![],true).affirmative);
-        let returned = collection_d01_frame(&ctx,&mut focus,base,screen,card,screen,1.2,true,vec![],true);
+        assert!(!collection_d01_frame(&ctx, &mut textures, &mut focus,base,screen,card,clip,1.0,true,vec![],true).affirmative);
+        assert!(!collection_d01_frame(&ctx, &mut textures, &mut focus,base,screen,card,clip,1.1,true,vec![],true).affirmative);
+        let returned = collection_d01_frame(&ctx, &mut textures, &mut focus,base,screen,card,screen,1.2,true,vec![],true);
         assert!(!returned.ready && !returned.affirmative);
         // B/cancel remains a nonaffirmative escape even on the first frame.
         let cancel_visit = base.with("fresh-cancel");
         focus.current = Some(cancel_visit.with("cancel"));
-        let canceled = collection_d01_frame(&ctx,&mut focus,cancel_visit,screen,card,screen,1.3,true,vec![],true);
+        let canceled = collection_d01_frame(&ctx, &mut textures, &mut focus,cancel_visit,screen,card,screen,1.3,true,vec![],true);
         assert!(!canceled.ready && canceled.cancel && !canceled.affirmative);
         let mut local = Local { mode: Mode::Delete(7), ..Default::default() };
         assert!(local.cancel()); // only transient local mode; never Shelf.apply

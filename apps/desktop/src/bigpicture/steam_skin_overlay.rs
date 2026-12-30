@@ -1030,7 +1030,7 @@ fn m29l_left_drawer_exit_strip_routes_only_conflicting_overflow_to_shell() {
                 if draw { crate::shell::reserve_left_drawer_rect(ui.ctx(), closing); }
                 assert_eq!(stack.left_drawer_blocks_overflow(ui.ctx(), band), draw && conflict);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 }

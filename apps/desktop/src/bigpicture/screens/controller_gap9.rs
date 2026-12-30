@@ -414,6 +414,7 @@ mod tests {
     #[test]
     fn w196_gap9_live_focus_skips_disabled_rows_and_entry_press_does_not_write() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut focus = Focus::default();
         let view = Rect::from_min_size(pos2(0., 80.), vec2(1920., 920.));
         let grid = sheet(view.width(), view.height(), 1.).unwrap();
@@ -425,7 +426,7 @@ mod tests {
         };
         let mut draw = |dir, press, ready, events| {
             let mut out = Outcome::Idle;
-            let _ = ctx.run_ui(
+            let mut frame = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(view),
                     events,
@@ -438,6 +439,7 @@ mod tests {
                     );
                 },
             );
+            textures.finish(&mut frame);
             (out, focus.current)
         };
         let id = |i: usize| Some(root.with(("r5-cmd", i)));

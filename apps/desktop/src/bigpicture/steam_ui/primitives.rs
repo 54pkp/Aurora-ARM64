@@ -3487,6 +3487,7 @@ fn dropdown_overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     #[derive(Default)]
     struct W07PickerInput {
@@ -3499,6 +3500,7 @@ mod tests {
 
     struct W07Picker {
         ctx: egui::Context,
+        textures: FrameTextures,
         focus: Focus,
         screen: Rect,
         now: f64,
@@ -3516,6 +3518,7 @@ mod tests {
             paint::set_reduced_motion_ctx(&ctx, reduced_motion);
             Self {
                 ctx,
+                textures: FrameTextures::default(),
                 focus: Focus::default(),
                 screen: Rect::from_min_size(Pos2::ZERO, vec2(900., 500.)),
                 now: 1.0,
@@ -3589,7 +3592,7 @@ mod tests {
                         observed = Some((outcome, state));
                     },
                 );
-            output.textures_delta.clear();
+            self.textures.finish(&mut output);
             self.focused_response = focused_response;
             self.shapes = output.shapes;
             observed.expect("picker rendered")
@@ -4175,13 +4178,15 @@ mod tests {
     #[test]
     fn w14_toggle_sample_reverses_at_80ms_and_finishes_200ms_after_retarget() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let a = Id::new("w14-a");
         let b = Id::new("w14-b");
         let mut sample = |time, id, enabled, moving| {
             let mut out = (f32::NAN, f32::NAN);
-            ctx.run_ui(egui::RawInput { time: Some(time), focused: true, ..Default::default() }, |ui| {
+            let mut frame = ctx.run_ui(egui::RawInput { time: Some(time), focused: true, ..Default::default() }, |ui| {
                 out = toggle_motion_sample(ui.ctx(), id, enabled, moving);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut frame);
             out
         };
         assert_eq!(sample(1.0, a, false, true), (0.0, 0.0));
@@ -4214,13 +4219,14 @@ mod tests {
         assert!((track.center().y - container.center().y).abs() < 1e-4);
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
 
         // OFF idle (`anim_t = 0.0`): translucent track + thumb at left edge.
         let mut out_off = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             sp_toggle(ui.painter(), track, false, false, 0.0, 1.0);
         });
-        out_off.textures_delta.clear();
+        textures.finish(&mut out_off);
         assert_all_shapes_finite(&out_off.shapes);
         let off_track = out_off
             .shapes
@@ -4247,7 +4253,7 @@ mod tests {
         let mut out_off_focus = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             sp_toggle(ui.painter(), track, false, true, 0.0, 1.0);
         });
-        out_off_focus.textures_delta.clear();
+        textures.finish(&mut out_off_focus);
         let off_focus_fill = out_off_focus
             .shapes
             .iter()
@@ -4262,7 +4268,7 @@ mod tests {
         let mut out_on = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             sp_toggle(ui.painter(), track, true, false, 1.0, 1.0);
         });
-        out_on.textures_delta.clear();
+        textures.finish(&mut out_on);
         assert_all_shapes_finite(&out_on.shapes);
         let on_fill = out_on
             .shapes
@@ -4294,9 +4300,10 @@ mod tests {
             (true, 0.75, on_thumb.center.x, 1.0),
             (false, 0.25, off_thumb.center.x, -1.0),
         ] {
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 sp_toggle(ui.painter(), track, enabled, false, anim_t, 1.0);
             });
+            textures.finish(&mut out);
             let clipped = out.shapes.iter().find(|shape| {
                 matches!(&shape.shape, egui::Shape::Circle(c) if c.fill == SpPalette::FOCUS_BG)
             }).expect("elastic thumb");
@@ -4311,7 +4318,7 @@ mod tests {
         let mut out_rm = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             sp_toggle(ui.painter(), track, true, false, 0.35, 1.0);
         });
-        out_rm.textures_delta.clear();
+        textures.finish(&mut out_rm);
         let rm_thumb = out_rm
             .shapes
             .iter()
@@ -4333,7 +4340,7 @@ mod tests {
                 f32::NAN,
             );
         });
-        out_nan.textures_delta.clear();
+        textures.finish(&mut out_nan);
         assert!(out_nan.shapes.is_empty());
     }
 
@@ -4341,10 +4348,11 @@ mod tests {
     fn w120_toggle_rail_is_distinct_from_elastic_thumb_and_clipped_at_eased_edge() {
         let track = Rect::from_min_size(pos2(40.0, 30.0), vec2(38.0, 22.0));
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             sp_toggle(ui.painter(), track, true, false, 0.5, 1.0);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let blue = out.shapes.iter().find(|shape| {
             matches!(&shape.shape, egui::Shape::Rect(r) if r.rect == track && r.fill == SpPalette::BLUE_8)
         }).expect("visible transitioning blue overlay");
@@ -4359,16 +4367,17 @@ mod tests {
     #[test]
     fn w120_slider_focus_pop_is_edge_triggered_and_preserves_travel() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let track = Rect::from_min_size(pos2(60.0, 70.0), vec2(220.0, 6.0));
         let id = Id::new("slider-pop-w120");
-        let draw = |time: f64, focused: bool, animate: bool, shift: f32| {
+        let mut draw = |time: f64, focused: bool, animate: bool, shift: f32| {
             let rect = track.translate(vec2(0.0, shift));
             let mut travel = Rect::NOTHING;
             let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
                 travel = paint_sp_slider_control(ui.painter(), rect, 0.5, None, focused, false, 1.0, true,
                     Some(SpSliderFocus { id, animate }));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let geom = compute_sp_slider_geometry(rect, 0.5, 1.0);
             assert_eq!(travel, geom.track);
             let thumb = out.shapes.iter().find_map(|shape| match &shape.shape {
@@ -4404,6 +4413,7 @@ mod tests {
         assert_eq!(state.advance(false, false, 1.14), (0.0, false));
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ctx.data_mut(|data| data.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
         let rect = Rect::from_min_size(pos2(60.0, 70.0), vec2(120.0, 48.0));
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
@@ -4417,7 +4427,7 @@ mod tests {
                 assert_eq!(hit.activated, activate);
                 assert_eq!(focus.focused().expect("original focus bounds").0, rect);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Rect(r) if r.fill == Color32::WHITE => Some(r.rect),
                 _ => None,
@@ -4444,13 +4454,14 @@ mod tests {
         assert!((geom.active_fill.width() - geom.track.width() * 0.5).abs() < 1e-3);
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
 
         // Dark background, focused with 5 notches.
         let mut out_dark = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_sp_slider_track(ui.painter(), thin_rect, 0.5, Some(5), true, false, 1.0);
         });
-        out_dark.textures_delta.clear();
+        textures.finish(&mut out_dark);
         assert_all_shapes_finite(&out_dark.shapes);
 
         // Zero vertical rectangle handle shapes (every Rect must be a horizontal 6px track/fill).
@@ -4498,7 +4509,7 @@ mod tests {
         let mut out_light = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_sp_slider_track(ui.painter(), thin_rect, 0.4, None, true, true, 1.0);
         });
-        out_light.textures_delta.clear();
+        textures.finish(&mut out_light);
         assert_all_shapes_finite(&out_light.shapes);
         let has_light_unfilled = out_light.shapes.iter().any(|s| match &s.shape {
             egui::Shape::Rect(r) => r.fill == SpPalette::SLIDER_UNFILLED_ON_LIGHT,
@@ -4523,7 +4534,7 @@ mod tests {
         let mut out_nan = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_sp_slider_track(ui.painter(), nan_rect, f32::NAN, Some(4), true, false, f32::NAN);
         });
-        out_nan.textures_delta.clear();
+        textures.finish(&mut out_nan);
         assert!(out_nan.shapes.is_empty());
     }
 
@@ -4538,6 +4549,7 @@ mod tests {
         assert!(!rect_is_finite(Rect::NOTHING));
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
         let card = Rect::from_min_size(pos2(40.0, 40.0), vec2(120.0, 60.0));
         let divider = Rect::from_min_size(pos2(0.0, 120.0), vec2(640.0, 1.0));
@@ -4553,7 +4565,7 @@ mod tests {
             sp_focus_frame(ui.painter(), card, 4.0, 1.0, collapsing);
             sp_gradient_divider(ui.painter(), divider, SpPalette::FOOTER_TOP_HAIRLINE);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_all_shapes_finite(&out.shapes);
 
         let fills = out
@@ -4593,7 +4605,7 @@ mod tests {
         let mut out_rm = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             sp_focus_frame(ui.painter(), card, 4.0, 1.0, collapsing);
         });
-        out_rm.textures_delta.clear();
+        textures.finish(&mut out_rm);
         assert_eq!(
             out_rm
                 .shapes
@@ -4621,7 +4633,7 @@ mod tests {
         let mut out_hc = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_sp_legacy_row_bg(ui.painter(), row, true, 1.0);
         });
-        out_hc.textures_delta.clear();
+        textures.finish(&mut out_hc);
         assert_all_shapes_finite(&out_hc.shapes);
         assert!(out_hc.shapes.iter().any(|s| match &s.shape {
             egui::Shape::Rect(r) => {
@@ -4651,21 +4663,22 @@ mod tests {
             sp_gradient_divider(ui.painter(), divider, Color32::TRANSPARENT);
             paint_sp_legacy_row_bg(ui.painter(), bad_rect, true, f32::NAN);
         });
-        out_nan.textures_delta.clear();
+        textures.finish(&mut out_nan);
         assert!(out_nan.shapes.is_empty(), "non-finite inputs must emit zero shapes");
     }
 
     #[test]
     fn settled_capsule_has_fewer_tessellated_vertices_than_focused() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         let card = Rect::from_min_size(pos2(100.0, 80.0), vec2(172.0, 258.0));
-        let vertices = |focused| {
+        let mut vertices = |focused| {
             let hit = Hit { focused, activated: false, glow: if focused { 1.0 } else { 0.0 }, response: None };
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 sp_capsule_card(ui, card, &[], &hit, SpCapsuleStyle { glow_alpha: 0.5, ..Default::default() }, 1.0);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             ctx.tessellate(out.shapes, out.pixels_per_point).iter().map(|prim| match &prim.primitive {
                 egui::epaint::Primitive::Mesh(mesh) => mesh.vertices.len(),
                 _ => 0,
@@ -4705,6 +4718,7 @@ mod tests {
 
         // 2. Headless paint: unfocused & focused emit strictly ZERO `Shape::Text` shapes.
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         let hit_idle = Hit {
             focused: false,
@@ -4722,7 +4736,7 @@ mod tests {
                 shown_idle = sp_capsule_card(ui, card, &[], &hit_idle, SpCapsuleStyle::default(), 1.0);
             },
         );
-        out_idle.textures_delta.clear();
+        textures.finish(&mut out_idle);
         assert_eq!(shown_idle, card);
         assert_all_shapes_finite(&out_idle.shapes);
         let idle_flat = flatten_clipped_shapes(&out_idle.shapes);
@@ -4762,7 +4776,7 @@ mod tests {
                 shown_focused = sp_capsule_card(ui, card, &[], &hit_focused, focus_style, 1.0);
             },
         );
-        out_focused.textures_delta.clear();
+        textures.finish(&mut out_focused);
         assert!((shown_focused.width() - card.width() * 1.04).abs() < 1e-3);
         assert_all_shapes_finite(&out_focused.shapes);
         let focused_flat = flatten_clipped_shapes(&out_focused.shapes);
@@ -4787,7 +4801,7 @@ mod tests {
                 shown_rm = sp_capsule_card(ui, card, &[], &hit_focused, focus_style, 1.0);
             },
         );
-        out_rm.textures_delta.clear();
+        textures.finish(&mut out_rm);
         assert_eq!(shown_rm, card);
         assert_all_shapes_finite(&out_rm.shapes);
         assert_eq!(
@@ -4815,7 +4829,7 @@ mod tests {
                 );
             },
         );
-        out_nan.textures_delta.clear();
+        textures.finish(&mut out_nan);
         assert!(out_nan.shapes.is_empty());
     }
 
@@ -4838,13 +4852,14 @@ mod tests {
             fn byte_size(&self) -> usize { 0 }
         }
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ctx.add_texture_loader(Arc::new(Loader));
         let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(100.0, 150.0));
         let source = Id::unique("w05-source");
         let old = "https://fixture.invalid/old.jpg";
         let new = "https://fixture.invalid/new.jpg";
         let wait = "https://fixture.invalid/pending.jpg";
-        let frame = |time, account, app_id, origin, url| {
+        let mut frame = |time, account, app_id, origin, url| {
             let hit = Hit { focused: false, activated: false, glow: 0.0, response: None };
             let meta = CapsuleCoverMeta { account, app_id, kind: CapsuleCoverKind::Portrait,
                 request_size: rect.size(), upstream_pending: CardArtProbe::Checked(origin) };
@@ -4853,9 +4868,8 @@ mod tests {
                 sp_capsule_card_with_meta(ui, rect, &[url], meta, &hit, SpCapsuleStyle::default(), 1.0, 0.0,
                     CapsuleArtTreatment::Standard, |_, _| panic!("pending or ready cover must never paint a fallback title"));
             });
-            // This shape-only fixture has no renderer to consume texture updates.
-            // Discard the deltas explicitly without changing the painted shapes.
-            out.textures_delta.clear();
+            // Apply the real egui uploads; fixture User texture ids are only shape witnesses.
+            textures.finish(&mut out);
             flatten_clipped_shapes(&out.shapes).into_iter().filter_map(|shape| {
                 let (id, alpha) = match shape {
                     egui::Shape::Mesh(m) => (m.texture_id, m.vertices.first()?.color.a()),
@@ -5158,6 +5172,7 @@ mod tests {
             fn byte_size(&self) -> usize { 0 }
         }
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let loader = Arc::new(Fixture { phase: AtomicU8::new(0), calls: Mutex::new(Vec::new()) });
         ctx.add_texture_loader(loader.clone());
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 500.0));
@@ -5165,7 +5180,7 @@ mod tests {
         let hit = Hit { focused: false, glow: 0.0, activated: false, response: None };
         let meta = CapsuleCoverMeta { account: 7, app_id: 52, kind: CapsuleCoverKind::Portrait,
             request_size: slot.size(), upstream_pending: CardArtProbe::Checked(Id::new("checked-fixture-source")) };
-        let frame = |phase, time| {
+        let mut frame = |phase, time| {
             loader.phase.store(phase, Ordering::Relaxed);
             loader.calls.lock().unwrap().clear();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() }, |ui| {
@@ -5174,7 +5189,7 @@ mod tests {
                     |_, _| panic!("loading or admitted fallback must never paint missing title"));
                 assert_eq!(shown, slot);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let calls = loader.calls.lock().unwrap().clone();
             // The image rectangle owns the sampling UV, before epaint
             // expands transparent feather vertices and insets opaque ones.
@@ -5320,6 +5335,7 @@ mod tests {
         }
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let loader = Arc::new(PhaseLoader {
             phase: AtomicU8::new(PENDING),
             calls: Mutex::new(Vec::new()),
@@ -5347,7 +5363,7 @@ mod tests {
         let root_b = std::env::temp_dir().join("w112-steam-b");
         let source = super::super::library::gap15::card_art_source;
         let english_a = source(Some(&root_a), "english");
-        let run_scoped = |account: u32, glow: f32, urls: &[&str], pending: bool, origin: Id, kind| {
+        let run_scoped = |textures: &mut FrameTextures, account: u32, glow: f32, urls: &[&str], pending: bool, origin: Id, kind| {
             let hit = Hit { focused: glow > 0.5, glow, activated: false, response: None };
             let meta = CapsuleCoverMeta {
                 account,
@@ -5378,28 +5394,28 @@ mod tests {
                     },
                 );
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             out.shapes
         };
 
-        let run_card = |account, glow, urls: &[&str], pending| {
-            run_scoped(account, glow, urls, pending, english_a, CapsuleCoverKind::Portrait)
+        let run_card = |textures: &mut FrameTextures, account, glow, urls: &[&str], pending| {
+            run_scoped(textures, account, glow, urls, pending, english_a, CapsuleCoverKind::Portrait)
         };
 
         // Frame 1: Cold Pending -> dark matte ONLY (0 title glyphs, 0 texture).
-        let f1 = run_card(7, 0.0, &[url], false);
+        let f1 = run_card(&mut textures, 7, 0.0, &[url], false);
         assert!(!has_title(&f1), "cold Pending must paint 0 title glyphs");
         assert!(!has_tex(&f1, egui::TextureId::User(501)));
 
         // Frame 2: Cold upstream Lookup::Pending (empty urls + upstream_pending=true) -> 0 title glyphs.
-        let f2 = run_card(7, 0.0, &[], true);
+        let f2 = run_card(&mut textures, 7, 0.0, &[], true);
         assert!(!has_title(&f2), "cold upstream Lookup::Pending must paint 0 title glyphs");
 
         // Frame 3: Ready unfocused (glow=0.0) & Frame 4: Ready focused (glow=1.0) -> SAME #sir-fit= URI!
         loader.phase.store(READY, Ordering::Relaxed);
         loader.calls.lock().unwrap().clear();
-        let f3 = run_card(7, 0.0, &[url], false);
-        let f4 = run_card(7, 1.0, &[url], false);
+        let f3 = run_card(&mut textures, 7, 0.0, &[url], false);
+        let f4 = run_card(&mut textures, 7, 1.0, &[url], false);
         assert!(!has_tex(&f3, egui::TextureId::User(501)) && !has_title(&f3), "cold Ready starts on the already-painted matte");
         assert!(has_tex(&f4, egui::TextureId::User(501)) && !has_title(&f4));
         {
@@ -5411,20 +5427,20 @@ mod tests {
 
         // Frame 5: Transient return to Pending (or upstream Lookup::Pending) RETAINS resident User(501)!
         loader.phase.store(PENDING, Ordering::Relaxed);
-        let f5a = run_card(7, 1.0, &[url], false);
-        let f5b = run_card(7, 1.0, &[], true);
+        let f5a = run_card(&mut textures, 7, 1.0, &[url], false);
+        let f5b = run_card(&mut textures, 7, 1.0, &[], true);
         assert!(has_tex(&f5a, egui::TextureId::User(501)) && !has_title(&f5a), "TexturePoll::Pending must retain resident cover");
         assert!(has_tex(&f5b, egui::TextureId::User(501)) && !has_title(&f5b), "Lookup::Pending must retain resident cover");
 
         // Same-source Header may retain the Portrait during a dual-aspect switch.
-        let header = run_scoped(7, 1.0, &[], true, english_a, CapsuleCoverKind::Header);
+        let header = run_scoped(&mut textures, 7, 1.0, &[], true, english_a, CapsuleCoverKind::Header);
         assert!(has_tex(&header, egui::TextureId::User(501)) && !has_title(&header));
         // An empty upstream lookup cannot be identified by URL. Isolate both the
         // exact Portrait and fallback Header paths, for both pending stages.
         for origin in [source(Some(&root_a), "schinese"), source(Some(&root_b), "english"), source(None, "english")] {
             for kind in [CapsuleCoverKind::Portrait, CapsuleCoverKind::Header] {
                 for (urls, pending) in [(&[][..], true), (&[url][..], false)] {
-                    let cold = run_scoped(7, 1.0, urls, pending, origin, kind);
+                    let cold = run_scoped(&mut textures, 7, 1.0, urls, pending, origin, kind);
                     assert!(!has_tex(&cold, egui::TextureId::User(501)), "another source's resident art leaked");
                     assert!(!has_title(&cold), "cold Loading must stay matte, even after a source switch");
                 }
@@ -5432,31 +5448,31 @@ mod tests {
         }
         // Missing in root B must not erase root A's warm entry on return.
         loader.phase.store(MISSING, Ordering::Relaxed);
-        let missing_b = run_scoped(7, 1.0, &[url], false, source(Some(&root_b), "english"), CapsuleCoverKind::Portrait);
+        let missing_b = run_scoped(&mut textures, 7, 1.0, &[url], false, source(Some(&root_b), "english"), CapsuleCoverKind::Portrait);
         assert!(has_title(&missing_b));
         loader.phase.store(PENDING, Ordering::Relaxed);
-        assert!(has_tex(&run_card(7, 1.0, &[], true), egui::TextureId::User(501)));
+        assert!(has_tex(&run_card(&mut textures, 7, 1.0, &[], true), egui::TextureId::User(501)));
 
         // Frame 6: Different account (account=8) MUST NOT inherit account 7's resident cover!
-        let f6 = run_card(8, 0.0, &[url], false);
+        let f6 = run_card(&mut textures, 8, 0.0, &[url], false);
         assert!(!has_tex(&f6, egui::TextureId::User(501)), "resident retention must be account-scoped");
         assert!(!has_title(&f6), "account 8 cold Pending still paints dark matte only");
 
         // Frame 7: Permanent HTTP 404 (CoverStatus::Missing) paints title fallback cleanly!
         loader.phase.store(MISSING, Ordering::Relaxed);
-        let pending_missing=run_card(7,0.0,&[url],true);
+        let pending_missing=run_card(&mut textures, 7,0.0,&[url],true);
         assert!(has_tex(&pending_missing,egui::TextureId::User(501))&&!has_title(&pending_missing),
             "a failed first candidate cannot retire the live thumbnail while the app probe is pending");
-        let f7 = run_card(7, 0.0, &[url], false);
+        let f7 = run_card(&mut textures, 7, 0.0, &[url], false);
         assert!(has_title(&f7), "CoverStatus::Missing must paint title-text fallback");
         assert!(!has_tex(&f7, egui::TextureId::User(501)));
 
         // Frame 8: forget_all_images() invalidates resident cache cleanly.
         loader.phase.store(READY, Ordering::Relaxed);
-        let _ = run_card(7, 0.0, &[url], false);
+        let _ = run_card(&mut textures, 7, 0.0, &[url], false);
         ctx.forget_all_images();
         loader.phase.store(PENDING, Ordering::Relaxed);
-        let f8 = run_card(7, 0.0, &[url], false);
+        let f8 = run_card(&mut textures, 7, 0.0, &[url], false);
         assert!(!has_tex(&f8, egui::TextureId::User(501)), "forget_all_images must clear resident cover cache");
         assert!(!has_title(&f8));
     }
@@ -5472,6 +5488,7 @@ mod tests {
         ];
         for library in [true, false] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut focus = Focus::default();
             focus.current = Some(ids[1]);
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -5485,7 +5502,7 @@ mod tests {
                 let hit = ui.ctx().read_response(ids[1]).expect("current tab target").interact_rect;
                 assert!(hit.height() >= paint::MIN_HIT_TARGET_PX && rect.contains_rect(hit));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let filled_tab = |fill| out.shapes.iter().find_map(|s| match &s.shape {
                 egui::Shape::Rect(r) if r.fill == fill && r.rect.height() > 55.0 && r.rect.width() > 80.0 => Some(r),
                 _ => None,
@@ -5508,6 +5525,7 @@ mod tests {
     #[test]
     fn tab_bar_flanks_lb_rb_and_activates_clicked_tab() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let bar_rect = Rect::from_min_size(pos2(0.0, 320.0), vec2(1280.0, 48.0));
         let tabs = [
@@ -5565,7 +5583,7 @@ mod tests {
                     tab_rects[idx] = hit_rect;
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_all_shapes_finite(&out.shapes);
 
             // Focus ring must be suppressed when a tab pill owns `#ffffff` focus styling.
@@ -5579,7 +5597,7 @@ mod tests {
                     focus.paint_ring(ui, &ui::Theme::default(), 1.0, 2.0, screen);
                 },
             );
-            out_ring.textures_delta.clear();
+            textures.finish(&mut out_ring);
             assert!(
                 out_ring.shapes.is_empty(),
                 "sp_tab_bar must call focus.hide_ring() on focused tab"
@@ -5643,7 +5661,7 @@ mod tests {
                 );
             },
         );
-        out_pad.textures_delta.clear();
+        textures.finish(&mut out_pad);
         assert_eq!(pad_activated, Some(1), "gamepad A press must activate focused tab");
 
         // 3. Pointer press + release on tab 2 activates tab 2.
@@ -5677,7 +5695,7 @@ mod tests {
                 );
             },
         );
-        out_down.textures_delta.clear();
+        textures.finish(&mut out_down);
 
         let mut click_activated = None;
         let mut out_up = ctx.run_ui(
@@ -5706,7 +5724,7 @@ mod tests {
                 );
             },
         );
-        out_up.textures_delta.clear();
+        textures.finish(&mut out_up);
         assert_eq!(click_activated, Some(2), "pointer click on tab 2 must return Some(2)");
 
         // 4. Empty tabs and NaN rect return None and emit 0 shapes.
@@ -5736,13 +5754,14 @@ mod tests {
                 );
             },
         );
-        out_bad.textures_delta.clear();
+        textures.finish(&mut out_bad);
         assert!(out_bad.shapes.is_empty());
     }
 
     #[test]
     fn slide_drawer_and_scroll_fades_bounds_and_nan_guards() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let bounds = Rect::from_min_size(pos2(0.0, 40.0), vec2(1280.0, 640.0));
         let width = SpMetrics::MAIN_MENU_WIDTH;
@@ -5770,7 +5789,7 @@ mod tests {
                     assert!(!dismissed);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_all_shapes_finite(&out.shapes);
             assert!((panel.left() - expected_left).abs() < 1e-3);
             assert!((panel.width() - width).abs() < 1e-3);
@@ -5820,7 +5839,7 @@ mod tests {
                     assert!(!dismissed);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_all_shapes_finite(&out.shapes);
             assert!((panel.left() - expected_left).abs() < 1e-3);
             assert!((panel.width() - width).abs() < 1e-3);
@@ -5849,7 +5868,7 @@ mod tests {
                 assert!(!dismissed);
             },
         );
-        out_warm.textures_delta.clear();
+        textures.finish(&mut out_warm);
 
         let mut out_d1 = ctx.run_ui(
             egui::RawInput {
@@ -5880,7 +5899,7 @@ mod tests {
                 assert!(!dismissed);
             },
         );
-        out_d1.textures_delta.clear();
+        textures.finish(&mut out_d1);
 
         let mut dismissed_outside = false;
         let mut out_d2 = ctx.run_ui(
@@ -5909,7 +5928,7 @@ mod tests {
                 dismissed_outside = dismissed;
             },
         );
-        out_d2.textures_delta.clear();
+        textures.finish(&mut out_d2);
         assert!(dismissed_outside, "clicking scrim outside left drawer must dismiss");
 
         let inside_pos = pos2(width * 0.5, bounds.center().y);
@@ -5941,7 +5960,7 @@ mod tests {
                 );
             },
         );
-        out_in1.textures_delta.clear();
+        textures.finish(&mut out_in1);
         let mut dismissed_inside = true;
         let mut out_in2 = ctx.run_ui(
             egui::RawInput {
@@ -5969,7 +5988,7 @@ mod tests {
                 dismissed_inside = dismissed;
             },
         );
-        out_in2.textures_delta.clear();
+        textures.finish(&mut out_in2);
         assert!(!dismissed_inside, "clicking inside drawer panel must not dismiss");
 
         // 4. `sp_scroll_fades`: none when no overflow; 1 at top/bottom; 2 at mid-scroll.
@@ -5996,7 +6015,7 @@ mod tests {
                     );
                 },
             );
-            out_f.textures_delta.clear();
+            textures.finish(&mut out_f);
             assert_all_shapes_finite(&out_f.shapes);
             let meshes = flatten_clipped_shapes(&out_f.shapes)
                 .iter()
@@ -6044,13 +6063,14 @@ mod tests {
                 sp_scroll_fades(ui.painter(), vp, 10.0, 500.0, Color32::TRANSPARENT, f32::NAN);
             },
         );
-        out_nan.textures_delta.clear();
+        textures.finish(&mut out_nan);
         assert!(out_nan.shapes.is_empty(), "NaN inputs must emit zero shapes");
     }
 
     #[test]
     fn gradients_and_radial_backdrop_emit_finite_shapes_and_guard_nan() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let btn = Rect::from_min_size(pos2(40.0, 40.0), vec2(218.0, 48.0));
         let hero_top = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 75.0));
@@ -6072,7 +6092,7 @@ mod tests {
                 );
             },
         );
-        out_rad.textures_delta.clear();
+        textures.finish(&mut out_rad);
         assert_all_shapes_finite(&out_rad.shapes);
         let rad_flat = flatten_clipped_shapes(&out_rad.shapes);
         assert!(
@@ -6103,7 +6123,7 @@ mod tests {
                 );
             },
         );
-        out_hc.textures_delta.clear();
+        textures.finish(&mut out_hc);
         assert_all_shapes_finite(&out_hc.shapes);
         let hc_flat = flatten_clipped_shapes(&out_hc.shapes);
         assert_eq!(hc_flat.len(), 1);
@@ -6141,7 +6161,7 @@ mod tests {
                 );
             },
         );
-        out_grad.textures_delta.clear();
+        textures.finish(&mut out_grad);
         assert_all_shapes_finite(&out_grad.shapes);
         let meshes: Vec<_> = flatten_clipped_shapes(&out_grad.shapes)
             .into_iter()
@@ -6216,7 +6236,7 @@ mod tests {
                 );
             },
         );
-        out_bad.textures_delta.clear();
+        textures.finish(&mut out_bad);
         assert!(out_bad.shapes.is_empty(), "degenerate/NaN gradient calls must emit 0 shapes");
 
         // 5. Non-finite center_uv on a valid rect sanitizes safely without panicking.
@@ -6236,13 +6256,14 @@ mod tests {
                 );
             },
         );
-        out_uv.textures_delta.clear();
+        textures.finish(&mut out_uv);
         assert_all_shapes_finite(&out_uv.shapes);
     }
 
     #[test]
     fn sp_button_all_kinds_and_progress_bar_render_and_activate() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let kinds = [
             (SpButtonKind::PlayGreen, Some(icons::PLAY), "Play", Rect::from_min_size(pos2(40.0, 40.0), vec2(218.0, 48.0))),
@@ -6278,7 +6299,7 @@ mod tests {
                     );
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(hit_activated, "button {kind:?} must activate on gamepad A press");
             assert_all_shapes_finite(&out.shapes);
 
@@ -6293,7 +6314,7 @@ mod tests {
                     focus.paint_ring(ui, &ui::Theme::default(), 1.0, 2.0, screen);
                 },
             );
-            out_ring.textures_delta.clear();
+            textures.finish(&mut out_ring);
             assert!(out_ring.shapes.is_empty(), "sp_button must call focus.hide_ring() when focused");
 
             let flat = flatten_clipped_shapes(&out.shapes);
@@ -6358,7 +6379,7 @@ mod tests {
                 );
             },
         );
-        out_prog.textures_delta.clear();
+        textures.finish(&mut out_prog);
         assert_all_shapes_finite(&out_prog.shapes);
         assert!(
             flatten_clipped_shapes(&out_prog.shapes)
@@ -6391,13 +6412,14 @@ mod tests {
                 assert!(!hit.focused && !hit.activated);
             },
         );
-        out_nan.textures_delta.clear();
+        textures.finish(&mut out_nan);
         assert!(out_nan.shapes.is_empty());
     }
 
     #[test]
     fn field_rows_modal_shell_and_dropdown_overlay_work_headlessly() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
 
         // 1. `sp_section_header`, `sp_row_action` (normal + danger), `sp_row_toggle`, `sp_row_info`, `sp_warning_callout`.
@@ -6473,7 +6495,7 @@ mod tests {
                 );
             },
         );
-        out_rows.textures_delta.clear();
+        textures.finish(&mut out_rows);
         assert!(act_hit, "focused sp_row_action must activate on A press");
         assert_all_shapes_finite(&out_rows.shapes);
         let flat_rows = flatten_clipped_shapes(&out_rows.shapes);
@@ -6519,7 +6541,7 @@ mod tests {
                 assert!(hd.focused);
             },
         );
-        out_danger.textures_delta.clear();
+        textures.finish(&mut out_danger);
         assert!(
             flatten_clipped_shapes(&out_danger.shapes)
                 .iter()
@@ -6544,7 +6566,7 @@ mod tests {
                 assert_eq!(chrome.content_rect.bottom(), card.bottom());
             },
         );
-        out_m0.textures_delta.clear();
+        textures.finish(&mut out_m0);
         assert_all_shapes_finite(&out_m0.shapes);
         let m0_flat = flatten_clipped_shapes(&out_m0.shapes);
         assert!(m0_flat.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == SpPalette::MODAL_SCRIM_40)));
@@ -6570,7 +6592,7 @@ mod tests {
                 assert!(!chrome.dismissed_outside);
             },
         );
-        out_m1.textures_delta.clear();
+        textures.finish(&mut out_m1);
 
         let mut dismissed = false;
         let mut out_m2 = ctx.run_ui(
@@ -6590,7 +6612,7 @@ mod tests {
                 dismissed = chrome.dismissed_outside;
             },
         );
-        out_m2.textures_delta.clear();
+        textures.finish(&mut out_m2);
         assert!(dismissed, "clicking scrim outside sp_modal_shell must set dismissed_outside");
 
         // Inside-card click must NOT dismiss.
@@ -6614,7 +6636,7 @@ mod tests {
                 let _ = sp_modal_shell(ui, screen, card, 1.0, Some("Manage"), 1.0);
             },
         );
-        out_in1.textures_delta.clear();
+        textures.finish(&mut out_in1);
         let mut inside_dismissed = true;
         let mut out_in2 = ctx.run_ui(
             egui::RawInput {
@@ -6633,7 +6655,7 @@ mod tests {
                 inside_dismissed = chrome.dismissed_outside;
             },
         );
-        out_in2.textures_delta.clear();
+        textures.finish(&mut out_in2);
         assert!(!inside_dismissed, "clicking inside sp_modal_shell card must not dismiss");
 
         // 3. `sp_dropdown_overlay`: Open -> Selected(1) via A press -> Cancelled via outside click & empty options.
@@ -6661,7 +6683,7 @@ mod tests {
                 );
             },
         );
-        out_dd1.textures_delta.clear();
+        textures.finish(&mut out_dd1);
         assert_eq!(outcome_open, SpDropdownOutcome::Open);
         assert_all_shapes_finite(&out_dd1.shapes);
         let dd_texts: Vec<String> = flatten_clipped_shapes(&out_dd1.shapes)
@@ -6694,7 +6716,7 @@ mod tests {
                 );
             },
         );
-        out_dd2.textures_delta.clear();
+        textures.finish(&mut out_dd2);
         assert_eq!(outcome_sel, SpDropdownOutcome::Selected(1));
 
         // Selection ended the previous generation. Reopen with a clean
@@ -6713,7 +6735,7 @@ mod tests {
                     "Automatic Updates", &options, 1, 1.0);
             },
         );
-        out_reopened.textures_delta.clear();
+        textures.finish(&mut out_reopened);
         assert_eq!(reopened, SpDropdownOutcome::Open);
 
         // Press/release in the real outside hit region cancels the new sheet.
@@ -6747,7 +6769,7 @@ mod tests {
                 );
             },
         );
-        out_dd3.textures_delta.clear();
+        textures.finish(&mut out_dd3);
         assert_eq!(outcome_down, SpDropdownOutcome::Open);
 
         let mut outcome_cancel = SpDropdownOutcome::Open;
@@ -6776,7 +6798,7 @@ mod tests {
                 );
             },
         );
-        out_dd4.textures_delta.clear();
+        textures.finish(&mut out_dd4);
         assert_eq!(outcome_cancel, SpDropdownOutcome::Cancelled);
 
         // Empty options & NaN screen cancel cleanly with 0 shapes.
@@ -6805,13 +6827,14 @@ mod tests {
                 );
             },
         );
-        out_dd_empty.textures_delta.clear();
+        textures.finish(&mut out_dd_empty);
         assert!(out_dd_empty.shapes.is_empty());
     }
 
     #[test]
     fn m4_modal_dialog_shell_paints_and_dismisses_outside() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let card = Rect::from_center_size(screen.center(), vec2(660.0, 300.0));
 
@@ -6825,7 +6848,7 @@ mod tests {
                 chrome = Some(sp_modal_dialog_shell(ui, screen, card, 1.0, 1.0));
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_all_shapes_finite(&out.shapes);
         let chrome = chrome.expect("modal chrome");
         assert_eq!(chrome.content_rect, card);
@@ -6875,7 +6898,7 @@ mod tests {
                 sp_modal_dialog_shell(ui, screen, card, 1.0, 1.0);
             },
         );
-        out_down.textures_delta.clear();
+        textures.finish(&mut out_down);
         let mut dismissed = false;
         let mut out_up = ctx.run_ui(
             egui::RawInput {
@@ -6893,7 +6916,7 @@ mod tests {
                 dismissed = sp_modal_dialog_shell(ui, screen, card, 1.0, 1.0).dismissed_outside;
             },
         );
-        out_up.textures_delta.clear();
+        textures.finish(&mut out_up);
         assert!(dismissed, "outside click must set dismissed_outside");
 
         // NaN / Rect::ZERO inputs guard cleanly without painting.
@@ -6916,7 +6939,7 @@ mod tests {
                 zero_chrome = Some(sp_modal_dialog_shell(ui, screen, Rect::ZERO, 1.0, 1.0));
             },
         );
-        out_nan.textures_delta.clear();
+        textures.finish(&mut out_nan);
         assert!(out_nan.shapes.is_empty(), "NaN/ZERO modal shell must emit zero shapes");
         let nan_chrome = nan_chrome.expect("nan chrome");
         assert!(!nan_chrome.dismissed_outside);

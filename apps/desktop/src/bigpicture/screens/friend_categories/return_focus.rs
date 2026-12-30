@@ -303,6 +303,28 @@ fn m26o_favorite_return_follows_actual_sorted_row_or_original_header_once() {
     assert!(collapse.toggle(258));
     collapse.observe(Some(live), &groups);
 
+    // Headless frames share the common test texture store across frames,
+    // covering first-frame font atlas upload, mesh bindings, and drop cleanup.
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let mut frames = 0usize;
+    let mut consume_frame = |mut out: egui::FullOutput| {
+        let uploaded = out.textures_delta.set.len();
+        textures.with_frame(&mut out, |frame, output| {
+            assert!(frame.image(egui::TextureId::default()).is_some());
+            for primitive in ctx.tessellate(output.shapes.clone(), output.pixels_per_point) {
+                if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+                    assert!(frame.image(mesh.texture_id).is_some(), "mesh used an unbound texture");
+                }
+            }
+        });
+        frames += 1;
+        if frames == 1 {
+            assert!(uploaded > 0);
+        }
+        assert!(out.textures_delta.is_empty());
+        drop(out);
+    };
+
     for (step, ordinary_member, source_present, collapsed, departed) in [
         (0, &renamed[..], true, false, false),
         (1, &moved[..], true, false, false),
@@ -344,7 +366,7 @@ fn m26o_favorite_return_follows_actual_sorted_row_or_original_header_once() {
         let expanded = Collapse::default();
         let current_collapse = if collapsed { &collapse } else { &expanded };
         let mut restored = false;
-        let _ = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+        let out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             if ui.ctx().current_pass_index() != 0 {
                 return;
             }
@@ -354,8 +376,21 @@ fn m26o_favorite_return_follows_actual_sorted_row_or_original_header_once() {
             assert!(!restore_friend_category_return(&mut bp, ui, &state, &roster, current_collapse, 0));
             restored = true;
         });
+        consume_frame(out);
         assert!(restored);
+        // Next frame keeps the restored focus and never replays the one-shot return.
+        let mut replayed = false;
+        let next = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            if ui.ctx().current_pass_index() != 0 {
+                return;
+            }
+            replayed = restore_friend_category_return(&mut bp, ui, &state, &roster, current_collapse, 0);
+        });
+        consume_frame(next);
+        assert!(!replayed);
+        assert_eq!(bp.focus.current, Some(expected));
     }
+    assert_eq!(frames, 10);
 }
 
 #[cfg(test)]

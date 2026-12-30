@@ -2023,6 +2023,7 @@ mod tests {
         }
         let mut categories = std::collections::BTreeSet::new();
         let layout_ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         for lang in i18n::Lang::ALL {
             i18n::set_language(lang);
             let category = t!("Controller");
@@ -2067,7 +2068,7 @@ mod tests {
                             assert!(narrow.size().y >= wide.size().y);
                         }
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                 }
             }
         }
@@ -2093,7 +2094,7 @@ mod tests {
         assert_eq!(face_property_scope(true, None), t!("Per-game override"));
         let ctx = egui::Context::default();
         let detail = format!("{unresolved}\n{}", "LongUnbrokenFixtureDeviceName".repeat(12));
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for scale in [1.0, 1.42, 1.5] {
                 let width = 122.0 * scale;
                 let g = layout_target_property_detail(ui.painter(), detail.clone(), scale, width);
@@ -2101,6 +2102,7 @@ mod tests {
                 assert_eq!(g.text(), detail);
             }
         });
+        crate::test_textures::FrameTextures::default().finish(&mut output);
     }
 
     #[test]
