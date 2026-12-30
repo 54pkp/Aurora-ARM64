@@ -62,6 +62,7 @@ enum Edge {
     Start {
         after_cancel: bool,
         fresh_direct: Option<Instant>,
+        force_direct: bool,
         target: Option<odin_stop::Scope>,
         peer: Option<LivePeer>,
         hdr: Option<Box<hdr::Candidate>>,
@@ -145,12 +146,27 @@ impl RunUpdate {
         if !self.run.ptr_eq(&Arc::downgrade(current)) { return None; }
         Some(match self.edge {
             Edge::LeaderExited(pid) => LaunchUpdate::LeaderExited(pid),
-            Edge::Start { after_cancel, target, peer, reply, .. } if pending => {
+            Edge::Start { after_cancel, target, peer, force_direct, reply, .. } if pending => {
                 use odin_stop::Owned;
                 // Never replace another foreground game's stop route on a late recovery.
-                LaunchUpdate::Started(take_start(after_cancel, current, target, |scope| {
-                    playing.is_none_or(|id| id == app) && scope.app() == app && peer.is_some_and(|p| p.current(scope))
-                }, reply)?)
+                let mut target = take_start(after_cancel, current, target, |scope| {
+                    playing.is_none_or(|id| id == app) && scope.app() == app
+                        && peer.as_ref().is_some_and(|p| p.current(scope))
+                }, reply)?;
+                if let Some(scope) = target.as_mut() {
+                    scope.clear_force_peer();
+                    // fresh_direct is emitted only for one directly owned
+                    // game window peer of the first fresh observation.
+                    // Normal Stop retains its original eligibility, even
+                    // without this additional proof; cancel recovery cannot use it.
+                    if !after_cancel && force_direct && playing.is_none()
+                        && scope.app() == app && !current.load(Ordering::Acquire)
+                        && let Some(peer) = peer.filter(|p| p.current(scope))
+                    {
+                        scope.bind_force_peer(peer.pid, peer.birth, peer.handle);
+                    }
+                }
+                LaunchUpdate::Started(target)
             }
             Edge::Start { .. } => return None,
             Edge::Stopped(Some(terminal)) if !pending && playing == Some(app)
@@ -660,7 +676,14 @@ impl Probe {
                             hdr::Candidate::capture(&self, scope, peer, Arc::downgrade(stop), tearing).map(Box::new),
                         _ => None,
                     };
-                    if send(Edge::Start { after_cancel: cancelled, fresh_direct, target, peer, hdr, reply }).is_err() { break; }
+                    // The ordinary fresh-window/abort evidence is unchanged.
+                    // Only a distinct direct game child can be force-reviewed;
+                    // never use the original launcher's own process, even if
+                    // it has a matching window or is the last live member.
+                    let force_direct = fresh_direct.is_some()
+                        && login.is_some_and(|(owner, epoch)| owner != 0 && epoch != 0)
+                        && peer.as_ref().is_some_and(|p| p.pid != child.id());
+                    if send(Edge::Start { after_cancel: cancelled, fresh_direct, force_direct, target, peer, hdr, reply }).is_err() { break; }
                     match decision.recv() {
                         Ok(Decision::Accepted) => {
                             drop(events.take());
@@ -998,7 +1021,7 @@ mod waiter_receipts {
         assert!(stop().take_for(7, Some(&next), true, None).is_none());
         let offer = || {
             let (reply, rx) = std::sync::mpsc::channel();
-            (RunUpdate { run: Arc::downgrade(&old), edge: Edge::Start { after_cancel: false, fresh_direct: None, target: None, peer: None, hdr: None, reply } }, rx)
+            (RunUpdate { run: Arc::downgrade(&old), edge: Edge::Start { after_cancel: false, fresh_direct: None, force_direct: false, target: None, peer: None, hdr: None, reply } }, rx)
         };
         let (o, rx) = offer();
         assert!(o.take_for(7, Some(&next), true, None).is_none());
