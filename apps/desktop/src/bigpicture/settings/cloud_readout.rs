@@ -116,6 +116,7 @@ fn is_successful_readout(result: CloudRunResult) -> bool {
 #[derive(Clone, Default)]
 struct Receipts {
     pending: CloudPendingReadout,
+    pending_retry: Option<(CloudPendingKey, u64, bool)>,
     working: BTreeMap<AppId, u64>,
     // A conflict can count without granting Settings a manual review turn.
     conflicts: BTreeMap<AppId, Option<u64>>,
@@ -125,6 +126,21 @@ struct Receipts {
 }
 
 impl Receipts {
+    /// Reserve at most one click per frame, and never duplicate an admitted read.
+    fn reserve_pending_retry(&mut self, key: CloudPendingKey, frame: u64) -> bool {
+        if !matches!(self.pending, CloudPendingReadout::Failed)
+            || self.pending_retry.is_some_and(|(old, prior_frame, accepted)|
+                old == key && (accepted || prior_frame == frame)) { return false; }
+        self.pending_retry = Some((key, frame, false));
+        true
+    }
+
+    fn finish_pending_retry(&mut self, key: CloudPendingKey, frame: u64, accepted: bool) {
+        if self.pending_retry == Some((key, frame, false)) {
+            self.pending_retry = Some((key, frame, accepted));
+        }
+    }
+
     // The actor can drop its transport before the UI receives Link. Neither
     // side alone can prove that the old per-connection receipts are still live.
     fn for_display(self, link: Link, actor_online: bool) -> (CloudConnection, Self) {
@@ -207,6 +223,9 @@ impl Receipts {
         // Use the State reducer's paired account/epoch/connection/read projection,
         // not the handoff view's historical snapshot of the online queue.
         self.pending = state.cloud_pending_readout().clone();
+        if self.pending_retry.is_some_and(|(key, _, _)| client::failed_cloud_pending_key(state) != Some(key)) {
+            self.pending_retry = None;
+        }
     }
 }
 
@@ -430,6 +449,35 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
         else { current_check(id).and_then(CheckProgress::nonterminal_or_failure_label) }
     };
     if let Some(pending_count) = pending_count { rows.push(pending_count); }
+    if online && matches!(receipts.pending, CloudPendingReadout::Failed)
+        && let Some(key) = client::failed_cloud_pending_key(state)
+        && let Some((_, page, _)) = presentation
+    {
+        if receipts.pending_retry.is_some_and(|(old, _, accepted)| old == key && accepted) {
+            rows.push(info(t!("Retry"), t!("Loading")));
+        } else {
+            let retry_visit = visit.clone();
+            rows.push(action_row("cloud-pending-retry", ui::icons::REFRESH, t!("Retry"),
+                act(move |bp, f, ctx| {
+                    if !page.current(bp, f, ctx) || !current(&retry_visit, f)
+                        || !retry_visit.transport.current_actor_online()
+                        || client::failed_cloud_pending_key(&f.app.state) != Some(key) { unavailable(f); return; }
+                    let reserved = OVERVIEW.with_borrow_mut(|slot| {
+                        let Some((_, current)) = slot.as_mut() else { return false; };
+                        current.reserve_pending_retry(key, page.frame)
+                    });
+                    if !reserved { return; }
+                    let accepted = f.app.client.try_retry_cloud_pending(&f.app.state, key);
+                    OVERVIEW.with_borrow_mut(|slot| {
+                        if let Some((_, current)) = slot.as_mut() {
+                            current.finish_pending_retry(key, page.frame, accepted);
+                        }
+                    });
+                    if !accepted { unavailable(f); }
+                    ctx.request_repaint();
+                })));
+        }
+    }
     let wall_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let known_time = |stamp| crate::builtin::library::Library::cloud_time_is_known(stamp, wall_now);
@@ -629,9 +677,10 @@ fn present_cloud_page(bp: &super::super::BigPicture, f: &Frame<'_>, ctx: &egui::
         return None;
     }
     let owner = owner?;
+    let frame = ctx.cumulative_frame_nr();
     ctx.data_mut(|data| {
         let key = page_witness_key();
-        let next = PresentedPage::observe(data.get_temp(key), ctx.cumulative_frame_nr(),
+        let next = PresentedPage::observe(data.get_temp(key), frame,
             bp.page_focus_epoch, bp.page_since.to_bits(), owner)?;
         data.insert_temp(key, next);
         Some(next.witness)
@@ -1147,6 +1196,7 @@ mod tests {
             last: Some((44, 100, CloudRunResult::Failed, 1)),
             last_issue: Some(CloudIssue::PermissionChanged),
             last_transfer: Some((45, 90, 1)),
+            pending_retry: None,
         };
         let reconnect = Link::Reconnecting { attempt: 1, retry_in: 3 };
         for (ui, actor, expected) in [
@@ -1186,6 +1236,7 @@ mod tests {
             last: Some((44, 100, CloudRunResult::Failed, 1)),
             last_issue: Some(CloudIssue::PermissionChanged),
             last_transfer: Some((45, 90, 1)),
+            pending_retry: None,
         };
         let mut transport = TransportObservation::new(true);
         let mut connection = Arc::new(());
@@ -1315,6 +1366,21 @@ mod tests {
             assert!(page.last_issue.is_none());
             assert_eq!(page.conflicts[&41], manual.then_some(state.cloud_readout_stamp(41).unwrap().turn));
         }
+    }
+
+    #[test]
+    fn m29i_cloud_pending_retry_rejects_duplicate_gesture_and_reopens_only_next_frame() {
+        let a = CloudPendingKey { owner: 7, login_epoch: 9, connection: 3, read: 1 };
+        let mut r = Receipts { pending: CloudPendingReadout::Failed, ..Receipts::default() };
+        assert!(r.reserve_pending_retry(a, 20));
+        assert!(!r.reserve_pending_retry(a, 20));
+        r.finish_pending_retry(a, 20, false);
+        assert!(!r.reserve_pending_retry(a, 20));
+        assert!(r.reserve_pending_retry(a, 21));
+        r.finish_pending_retry(a, 21, true);
+        assert!(!r.reserve_pending_retry(a, 22));
+        r.pending = CloudPendingReadout::Loading;
+        assert!(!r.reserve_pending_retry(CloudPendingKey { read: 2, ..a }, 23));
     }
 
     #[test]

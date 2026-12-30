@@ -129,8 +129,9 @@ pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui
             value: t!("Available in the launcher").into() });
         return rows;
     }
-    if account.is_some() && bp.settings.family_readout.begin_refresh(&f.app.state, now, false) {
-        f.app.client.send(Command::LoadFamily { language: i18n::language().steam_name().to_owned() });
+    if account.is_some() {
+        bp.settings.family_readout.submit_refresh(&f.app.state, now, false, |request|
+            f.app.client.try_load_settings_family(&f.app.state, request, i18n::language().steam_name().to_owned()));
     }
     let mut rows = bp.settings.family_readout.rows(ctx, &f.app.state, now);
     // Neither navigation nor an explicit refresh is a management mutation.
@@ -159,8 +160,8 @@ pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui
                 if !bp.in_game() && origin.current(bp, f, ctx)
                     && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
                     && family_action_session(&f.app.state) == Some(session)
-                    && bp.settings.family_readout.begin_refresh(&f.app.state, FamilyReceiptStamp::now(), true) {
-                    f.app.client.send(Command::LoadFamily { language: i18n::language().steam_name().to_owned() });
+                    && bp.settings.family_readout.submit_refresh(&f.app.state, FamilyReceiptStamp::now(), true,
+                        |request| f.app.client.try_load_settings_family(&f.app.state, request, i18n::language().steam_name().to_owned())) {
                 } else { stale_security(f, ctx); }
             })));
     }

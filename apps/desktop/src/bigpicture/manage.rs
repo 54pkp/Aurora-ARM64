@@ -2406,7 +2406,7 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     }) {
         let target = if snap.language.is_empty() { proven_language.as_deref() } else { Some(snap.language.as_str()) };
         let status = if snap.language.is_empty() {
-            target.map(super::game_language::label).unwrap_or_else(|| t!("Keep game language")).to_owned()
+            target.map_or_else(|| t!("Keep game language").to_owned(), |key| super::game_language::label(key).into_owned())
         } else {
             let selected = client::game_language::canonical_token(&snap.language);
             let verdict = if selected.is_some() && selected == proven_language { t!("Installed") }
@@ -2868,11 +2868,8 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             }
             if let Some(rep) = report.as_ref().filter(|r| !r.conflicts.is_empty() && r.errors.is_empty() && r.review.is_some()) {
                 let drive = super::cloud_conflict::DriveLocation::for_install(f.app, &g.install_dir);
-                let conflict_line = if rep.conflicts.len() == 1 {
-                    format!("{} · {}", t!("1 conflicting file · Review before syncing"), drive.label())
-                } else {
-                    format!("{} · {}", t!("{n} conflicting files · Review before syncing", n = rep.conflicts.len()), drive.label())
-                };
+                let conflict_line = format!("{} · {}",
+                    i18n::counts::CONFLICT_REVIEW.format(rep.conflicts.len() as u64), drive.label());
                 paint::line(
                     ui.painter(),
                     pos2(left + 4.0 * s, y),

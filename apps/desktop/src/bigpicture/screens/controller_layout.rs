@@ -5346,6 +5346,10 @@ impl Picker {
         self.after_catalog_tab = None;
     }
 
+    fn take_catalog_return_for_render(&mut self, scope: Visit, login: (u64, u64)) -> Option<CatalogOpener> {
+        self.return_catalog.take().filter(|opener| opener.current(scope, login))
+    }
+
     pub(in crate::bigpicture) fn back(&mut self) -> bool {
         if let Some(edit) = self.template_copy.take() {
             self.template_copy_return = Some(edit.cancel());
@@ -8289,7 +8293,7 @@ fn draw_steam_choose_config(
     saved: &BindingChoice,
     evidence: &ChooserEvidence,
 ) -> f32 {
-    let restored = picker.return_catalog.take().filter(|opener| opener.current(scope, catalog_login(f)));
+    let restored = picker.take_catalog_return_for_render(scope, catalog_login(f));
     let template_restored = picker.return_template_opener.take().filter(|opener|
         opener.current(scope, catalog_login(f)) && picker.return_template == Some(opener.template));
     let personal_restored = picker.return_personal_catalog.take().filter(|opener|
@@ -16277,9 +16281,18 @@ mod tests {
         assert!(!picker.catalog_search.editing());
         assert!(picker.catalog_search.draft.is_empty());
         assert_eq!(picker.catalog_search.query, committed);
-        picker.catalog_opener = Some(test_catalog_opener(BindingChoice::Community(17)));
+        let opener = test_catalog_opener(BindingChoice::Community(17));
+        let (visit, login) = (opener.visit, opener.login);
+        picker.catalog_opener = Some(opener);
         assert!(picker.back() && picker.view == View::Templates);
         assert_eq!(picker.catalog_search.query, "肩键");
+        // Back from the preview queued a chooser return; a duplicate edge
+        // cannot leave before the chooser consumes it on its next render.
+        assert!(picker.back() && picker.view == View::Templates);
+        assert_eq!(picker.catalog_search.query, committed);
+        let restored = picker.take_catalog_return_for_render(visit, login).unwrap();
+        assert_eq!(restored.item.choice, BindingChoice::Community(17));
+        assert!(picker.take_catalog_return_for_render(visit, login).is_none());
         assert!(picker.back() && picker.view == View::Browse);
         assert!(picker.catalog_search.query.is_empty());
         assert!(Picker::retire_to_entry().catalog_search.query.is_empty());

@@ -477,6 +477,7 @@ dependencies = [
  "egui",
  "futures-util",
  "image",
+ "libc",
  "quote",
  "serde",
  "serde_json",

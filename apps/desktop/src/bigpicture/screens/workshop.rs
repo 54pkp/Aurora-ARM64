@@ -2314,6 +2314,33 @@ impl History {
             .map(SyncFailure::label)
     }
 
+    // Read-only source admission uses the very same viewer/owner gate as the
+    // destination. Cache evidence additionally belongs to this login and app.
+    pub(super) fn detail_entry(&self, exiting: bool, demo: bool, viewer: Option<SteamId>,
+        session: SteamId, epoch: u64, app: AppId, link: &client::Link, declared: bool)
+        -> Option<(SteamId, bool)> {
+        let owner = viewer?;
+        if access_state(exiting, demo, viewer, owner, app, self.allows(demo, session, owner, app)) != AccessState::Ready
+            || epoch == 0 || self.detail_launch_epoch != epoch { return None; }
+        let cached = self.detail_cached_entry(viewer, epoch, app);
+        match link {
+            client::Link::Online if !self.disconnected && (declared || cached) => Some((owner, false)),
+            client::Link::Offline if cached => Some((owner, true)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn detail_cached_entry(&self, viewer: Option<SteamId>, epoch: u64, app: AppId) -> bool {
+        self.owner != 0 && viewer == Some(self.owner) && epoch != 0 && self.detail_launch_epoch == epoch && app != 0
+            && self.items.iter().any(|(&file, record)| file != 0 && record.app == app
+                && !self.blocked.contains_key(&(app, file)) && (record.detail_cached || record.subscription().is_some()))
+    }
+
+    pub(super) fn show_cached_entry(&mut self, app: AppId) {
+        self.reset_catalog_for_app(app);
+        self.active_tab = WorkshopTab::History;
+    }
+
     pub(crate) fn has(&self, app: AppId) -> bool {
         app != 0 && (self.sync_notice(app).is_some() || self.items.values().any(|r| r.app == app))
     }
@@ -5642,6 +5669,35 @@ mod tests {
     }
 
     #[test]
+    fn m29g_detail_workshop_entry_shares_viewer_epoch_and_readonly_history_gate() {
+        let mut h = History::default();
+        h.bind(41);
+        h.observe_detail_epoch(41, 3);
+        let entry = |h: &History, viewer, session, epoch, app, link, catalog|
+            h.detail_entry(false, false, viewer, session, epoch, app, &link, catalog);
+        assert_eq!(entry(&h, Some(41), 41, 3, 11, client::Link::Online, true), Some((41, false)));
+        assert_eq!(entry(&h, Some(41), 41, 3, 11, client::Link::Offline, true), None);
+        assert_eq!(entry(&h, None, 41, 3, 11, client::Link::Online, true), None);
+        assert_eq!(entry(&h, Some(42), 42, 3, 11, client::Link::Online, true), None);
+        assert_eq!(entry(&h, Some(41), 42, 3, 11, client::Link::Online, true), None);
+        assert_eq!(entry(&h, Some(41), 41, 4, 11, client::Link::Online, true), None);
+        assert!(h.detail_entry(true, false, Some(41), 41, 3, 11, &client::Link::Online, true).is_none());
+        assert!(h.detail_entry(false, true, Some(41), 41, 3, 11, &client::Link::Online, true).is_none());
+        h.fixture_item(&detail());
+        h.event(&Event::Link(client::Link::Offline));
+        assert_eq!(entry(&h, Some(41), 41, 3, 11, client::Link::Offline, false), Some((41, true)));
+        assert_eq!(entry(&h, Some(41), 41, 3, 12, client::Link::Offline, true), None);
+        assert_eq!(entry(&h, Some(41), 41, 3, 11, client::Link::Online, true), None);
+        assert_eq!(entry(&h, Some(41), 41, 3, 11,
+            client::Link::Reconnecting { attempt: 2, retry_in: 5 }, true), None);
+        h.show_cached_entry(11);
+        assert_eq!(h.active_tab, WorkshopTab::History);
+        h.event(&Event::LoggedIn { steam_id: 41, account: "synthetic".into() });
+        h.observe_detail_epoch(41, 4);
+        assert_eq!(entry(&h, Some(41), 41, 4, 11, client::Link::Offline, false), None);
+    }
+
+    #[test]
     fn disconnected_workshop_refuses_late_changes_and_never_reuses_catalog_request_ids() {
         let (mut h, target) = tracked_fixture();
         let req = h.allocate_req();
@@ -6452,19 +6508,57 @@ mod tests {
         let mut history = History::default();
         history.fixture_item(&detail());
         assert!(!history.has(11));
-        history.bind(41);
-        history.fixture_item(&detail());
+
+        let visit = DetailVisit { parent: None, ..detail_visit(7) };
+        let now = Instant::now();
+        history = detail_history(visit);
+        history.reset_catalog_for_app(visit.app);
+        let read = history.start_detail_read(visit, now).unwrap();
+        let Event::Hub(Response::Item { result: Ok(mut item), .. }) = detail()
+            else { panic!("expected Workshop detail fixture"); };
+        item.entry.creator = 88;
+        history.event(&Event::Hub(Response::WorkshopItem { ticket: read, result: Ok(item) }));
+        assert!(history.poll_detail_read(visit, now).is_none());
+
         history.bind(41);
         let row = history.items.get(&7).unwrap();
         assert_eq!(row.subscription(), Some(true));
         assert_eq!(row.related, vec![(8, "项目 8".into())]);
         assert_eq!(row.download, None);
         assert!(!history.has(12));
-        history.fixture_receipt(11,7,false,Err("failed".into()));
+        history.fixture_receipt(11, 7, false, Err("failed".into()));
         assert_eq!(history.items.get(&7).unwrap().subscription(), Some(true));
-        history.fixture_receipt(11,7,false,Ok(()));
+        assert_eq!(history.is_subscribed_in_view(11, 7), None);
+
+        history.event(&Event::WorkshopSync {
+            app_id: 11,
+            result: Ok(client::workshop::Report {
+                downloaded: vec![(7, "downloaded".into())],
+                failed: vec![],
+            }),
+        });
+        assert_eq!(history.items.get(&7).unwrap().download, Some(true));
+        assert_eq!(history.is_subscribed_in_view(11, 7), None);
+        assert!(history.track_command(
+            UnsubscribeTarget { owner: 41, app: 11, item: 7 },
+            Command::UnsubscribeWorkshop { app_id: 11, file_id: 7 },
+        ).is_none());
+
+        // A lost mutation receipt requires a scoped read before any retry.
+        let mut cache = hub::Cache::default();
+        let Some(Command::Hub(hub::Request::FileMembership { ticket, set_favorite: None })) =
+            history.start_membership_check(visit, &cache, now)
+        else { panic!("expected read-only membership"); };
+        cache.apply(&hub::Response::FileMembership { ticket, result: Ok(true) });
+        history.poll_membership_check(Some(visit), &cache, now, &egui::Context::default());
+        assert_eq!(history.is_subscribed_in_view(11, 7), Some(true));
+        assert_eq!(history.items.get(&7).unwrap().download, Some(true));
+
+        history.fixture_receipt(11, 7, false, Ok(()));
         history.fixture_item(&detail());
-        assert_eq!(history.items.get(&7).unwrap().subscription(), Some(false));
+        let row = history.items.get(&7).unwrap();
+        assert_eq!(row.subscription(), Some(false));
+        assert_eq!(row.download, Some(true));
         history.bind(42);
         assert!(!history.has(11));
     }

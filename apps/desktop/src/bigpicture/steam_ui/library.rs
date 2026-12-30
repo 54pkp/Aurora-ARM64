@@ -6822,6 +6822,7 @@ fn draw_non_steam_grid(
     let body_clip = clip.intersect(input.view);
     let mut activation = LibraryCardActivation::begin(bp, ui, input, model, "non-steam", false);
     let import_action = |source| library_import_action(model, source);
+    let toolbar_import = import_action(ImportOrigin::Toolbar);
 
     // Only hide inline actions when this native, signed-in Recent view can
     // really open scoped Options. Empty, searching and fallback layouts keep
@@ -6829,7 +6830,7 @@ fn draw_non_steam_grid(
     let compact = input.shortcut_recent_options && !model.shortcuts.is_empty()
         && !model.search_open && model.search_query.trim().is_empty()
         && model.shortcut_view.sort == ShortcutSort::Recent
-        && import_action(ImportOrigin::Toolbar).is_some();
+        && toolbar_import.is_some();
 
     let import_label = if compact { t!("Options") } else { t!("Import from Steam") };
     let add_full_label = t!("Add a non-Steam game");
@@ -6856,13 +6857,29 @@ fn draw_non_steam_grid(
     // The picker already restores this exact toolbar ID. In the populated
     // view that ID is the real Options opener, not a hidden focus sentinel.
     let import_id = steam_import_id();
-    let import_hit = primitives::sp_button(ui, &mut bp.focus, import_id, import_rect, clip,
-        (!compact).then_some(icons::DOWNLOAD), import_label, SpButtonKind::Neutral, None, s);
-    if let Some(response) = &import_hit.response {
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), import_label));
-    }
-    if activation.allow(bp, ui, import_id.with(compact), import_rect, body_clip, &import_hit) {
-        action = if compact { Some(LibraryAction::LibraryOptions) } else { import_action(ImportOrigin::Toolbar) };
+    if let Some(ticket) = toolbar_import {
+        let import_hit = primitives::sp_button(ui, &mut bp.focus, import_id, import_rect, clip,
+            (!compact).then_some(icons::DOWNLOAD), import_label, SpButtonKind::Neutral, None, s);
+        if let Some(response) = &import_hit.response {
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), import_label));
+        }
+        if activation.allow(bp, ui, import_id.with(compact), import_rect, body_clip, &import_hit) {
+            action = Some(if compact { LibraryAction::LibraryOptions } else { ticket });
+        }
+    } else {
+        // Keep the disabled explanation visible, without a gamepad item or
+        // activation witness that could outlive its verified import ticket.
+        let visible = import_rect.intersect(body_clip).intersect(ui.clip_rect());
+        if visible.is_positive() {
+            let p = ui.painter().with_clip_rect(visible);
+            p.rect_filled(import_rect, primitives::corner_radius(4.0 * s), SpPalette::GREYNEUTRAL_6);
+            p.text(import_rect.center(), Align2::CENTER_CENTER, import_label,
+                w::font_semibold(14.0 * s), SpPalette::GREYNEUTRAL_11);
+            let response = ui.interact(visible, import_id, egui::Sense::hover());
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, false, import_label));
+            let _ = response.on_hover_text(t!("Unavailable"));
+            paint::qa_record_control(&p, visible, import_label);
+        }
     }
     let add_id = super::super::shortcuts::add_program_id();
     let add_hit = primitives::sp_button(ui, &mut bp.focus, add_id, add_rect, clip,
@@ -8457,8 +8474,11 @@ fn draw_w08_nonsteam(
     let initial = entries.iter().find(|(_, _, _, enabled, _)| *enabled)
         .map_or(Row::Cancel.id(), |(row, _, _, _, _)| row.id());
     if opening { state.focus.current = Some(initial); state.gap16.started = true; }
-    let dir = state.dir.take().filter(|d| matches!(d, Dir::Up | Dir::Down));
-    let activate = std::mem::take(&mut state.press) && dir.is_none() && !opening && !touch.blocks_tap;
+    // Horizontal edges do not navigate this list, but are still part of
+    // the input batch and must suppress a simultaneous confirmation.
+    let raw_dir = state.dir.take();
+    let activate = std::mem::take(&mut state.press) && raw_dir.is_none() && !opening && !touch.blocks_tap;
+    let dir = raw_dir.filter(|d| matches!(d, Dir::Up | Dir::Down));
     let body = menu::clipped_child(ui, clip, clip);
     let content = row_h * entries.len() as f32;
     touch.apply(&mut state.scroll);
@@ -12803,6 +12823,131 @@ mod tests {
         assert_eq!(shortcut_frame(&ctx, &mut bp, &model, false, vec![]), None);
         assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None,
             "a settled discovery card without import authority cannot launch or open an import");
+    }
+
+    #[test]
+    fn w53_nonsteam_toolbar_ticket_controls_focus_and_pointer() {
+        use crate::bigpicture::shortcuts::{ImportOrigin, LibraryImportScope, LibraryImportTicket,
+            add_program_id, steam_import_id};
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let mut model = sample_model(LibraryTab::NonSteam);
+        let parent = model.filter_scope.unwrap();
+        let scope = LibraryImportScope { parent, login: 4, viewport: egui::ViewportId::ROOT };
+        let id = steam_import_id();
+        let add = add_program_id();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let theme = Theme::default();
+        let frame = |bp: &mut BigPicture, model: &LibraryModel, press, events| {
+            let mut result = None;
+            let mut hit = None;
+            let create = std::cell::Cell::new(false);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, events, ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, press);
+                let metrics = shortcut_grid_metrics(view, 1.0);
+                let mut input = base_draw_input(view, &theme);
+                input.create_program = Some(&create);
+                result = draw_non_steam_grid(bp, ui, metrics.gutter, 0.0, view.width() - 2.0 * metrics.gutter,
+                    view, &input, &metrics, model, 1.0).1;
+                hit = ui.ctx().read_response(id).map(|r| (r.interact_rect.center(), r.clicked(), r.sense.senses_click()));
+            }).textures_delta.clear();
+            (result, hit.expect("visible toolbar control"), create.get())
+        };
+
+        bp.focus.current = Some(id);
+        let (action, (point, clicked, actionable), _) = frame(&mut bp, &model, true, vec![]);
+        assert!(action.is_none() && !clicked && !actionable && !bp.focus.exists(id));
+        assert!(bp.focus.exists(add));
+        let button = |pressed| egui::Event::PointerButton {
+            pos: point, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut bp, &model, false, vec![egui::Event::PointerMoved(point), button(true)]);
+        let (action, (_, clicked, actionable), _) = frame(&mut bp, &model, false, vec![button(false)]);
+        assert!(action.is_none() && !clicked && !actionable && !bp.focus.exists(id));
+
+        model.import_scope = Some(scope);
+        bp.focus.current = Some(id);
+        let (action, (_, _, actionable), _) = frame(&mut bp, &model, true, vec![]);
+        assert!(action.is_none() && actionable, "new ticket first paints");
+        assert!(bp.focus.exists(id));
+        let expected = Some(LibraryAction::OpenImportShortcuts(LibraryImportTicket {
+            scope, revision: model.shortcut_revision, source: ImportOrigin::Toolbar,
+        }));
+        assert_eq!(frame(&mut bp, &model, true, vec![]).0, expected);
+        frame(&mut bp, &model, false, vec![egui::Event::PointerMoved(point), button(true)]);
+        assert_eq!(frame(&mut bp, &model, false, vec![button(false)]).0, expected);
+
+        frame(&mut bp, &model, false, vec![button(true)]);
+        model.filter_scope.as_mut().unwrap().visit += 1;
+        assert!(frame(&mut bp, &model, false, vec![button(false)]).0.is_none(),
+            "retiring a parent cancels the held mouse gesture");
+        assert!(!bp.focus.exists(id));
+        assert!(frame(&mut bp, &model, true, vec![]).0.is_none());
+
+        model.import_scope = None;
+        bp.focus.current = Some(add);
+        assert!(!frame(&mut bp, &model, false, vec![]).2);
+        assert!(frame(&mut bp, &model, true, vec![]).2, "Add is independently available");
+    }
+
+    #[test]
+    fn w53_nonsteam_options_direction_chords_never_confirm() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 365.0));
+        for row_kind in 0..3 {
+            let mut model = sample_model(LibraryTab::NonSteam);
+            let key = model.shortcuts[0].focus_id;
+            let scope = model.filter_scope.unwrap();
+            let (opener, row, expected) = match row_kind {
+                0 => {
+                    model.shortcuts[0].stop = Some(ShortcutStop::Ready { owner: scope.owner, launch_id: 42 });
+                    (Some(key), ShortcutOptionsRow::Stop { owner: scope.owner, key, launch_id: 42 },
+                        LibraryAction::StopShortcut { owner: scope.owner, key, launch_id: 42 })
+                }
+                1 => {
+                    model.shortcuts[0].has_custom_cover = true;
+                    (Some(key), ShortcutOptionsRow::ClearCover { owner: scope.owner, key },
+                        LibraryAction::ClearShortcutCover { owner: scope.owner, key })
+                }
+                _ => (None, ShortcutOptionsRow::Search, LibraryAction::OpenSearch),
+            };
+            let frame = |drawer: &mut LibraryFilterDrawerState, dir, confirm| {
+                if let Some(dir) = dir { assert!(!drawer.handle_press(Press::Move(dir), 1.0)); }
+                if confirm { assert!(!drawer.handle_press(Press::A, 1.0)); }
+                let mut result = (None, false);
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                    w08_store_view(ui, W08View {
+                        owner: scope.owner, frame: ui.ctx().cumulative_frame_nr(), tab: LibraryTab::NonSteam,
+                        ready: false, shortcut_scope: model.shortcut_view.scope,
+                        shortcut_alphabetical: false, shortcut_opener: opener,
+                    });
+                    result = draw_library_overlay(drawer, ui, screen, 1.5, 0.0, &model, true);
+                }).textures_delta.clear();
+                result
+            };
+            let mut drawer = LibraryFilterDrawerState::options_menu(0.0);
+            assert_eq!(frame(&mut drawer, None, false), (None, false));
+            if row_kind == 1 {
+                assert_eq!(frame(&mut drawer, Some(Dir::Down), true), (None, false));
+                assert_eq!(drawer.focus.current, Some(row.id()), "vertical chord only navigates");
+            }
+            assert_eq!(drawer.focus.current, Some(row.id()));
+            for dir in [Dir::Left, Dir::Right] {
+                assert_eq!(frame(&mut drawer, Some(dir), true), (None, false));
+                assert_eq!(drawer.focus.current, Some(row.id()));
+            }
+            assert_eq!(frame(&mut drawer, None, false), (None, false), "no deferred confirmation");
+            assert!(drawer.handle_press(Press::B, 1.0), "back closes without an action");
+
+            let mut reopened = LibraryFilterDrawerState::options_menu(0.0);
+            assert_eq!(frame(&mut reopened, None, false), (None, false));
+            if row_kind == 1 {
+                assert_eq!(frame(&mut reopened, Some(Dir::Down), false), (None, false));
+            }
+            assert_eq!(frame(&mut reopened, None, true), (Some(LibraryAction::ScopedFilter {
+                scope, collection: None, change: Box::new(expected),
+            }), true), "confirm emits only the synthetic scoped action, never executes it");
+        }
     }
 
     #[test]

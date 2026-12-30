@@ -1467,17 +1467,13 @@ pub(crate) fn draw(
     let interface_high_contrast = super::chrome::launcher_detail_high_contrast(bp, ui, steam_surface);
     // The existing age-filtered store gallery is shown as store media only;
     // the account's typed UserNews stream belongs to the separate Activity tab.
-    let store_shots = if model.active_tab == DetailTab::Community && steam_launcher
-        && !model.is_soundtrack && !f.app.demo && model.app_id != 0
-        && interface_high_contrast == Some(false) && super::gap2_wide(f.view, f.s) {
-        match super::super::screens::store_shot_feed(bp, f, model.app_id) {
-            StoreShotFeed::Ready(mut shots) => {
-                shots.truncate(3);
-                shots
-            }
-            _ => Vec::new(),
-        }
-    } else { Vec::new() };
+    let (store_shots, gallery_notice) = if model.active_tab == DetailTab::Community && steam_launcher
+        && !model.is_soundtrack && !f.app.demo && model.app_id != 0 {
+        detail_store_gallery(super::super::screens::store_shot_feed(bp, f, model.app_id), model.app_id)
+    } else { (Vec::new(), None) };
+    let (workshop_entry, workshop_notice) = if model.active_tab == DetailTab::Community && steam_launcher && !model.is_soundtrack {
+        super::super::screens::detail_workshop_source(bp, f, model.app_id)
+    } else { (None, None) };
     let logo_anchor = f.app.state.apps.as_ref()
         .and_then(|apps| apps.get(&model.app_id))
         .and_then(|app| app.logo_anchor);
@@ -1539,7 +1535,7 @@ pub(crate) fn draw(
         && !bp.launch_modal_owns_input() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
         && !bp.cloud_conflict.is_open() && !f.app.overlay.is_visible()
         && super::super::handoff::focused(ui.ctx()))
-        .then(|| detail_secondary_scope_key(primary_scope.key, bp, f, model));
+        .then(|| detail_secondary_scope_key(primary_scope.legacy_key, bp, f, model));
     let family_review_witness = family.as_ref()
         .filter(|detail| detail.remedy == Some(FamilyRemedy::ReviewCopies) && detail.review_available)
         .and_then(|_| super::super::identity::copy_review_witness(&f.app.state, model.app_id));
@@ -1560,7 +1556,7 @@ pub(crate) fn draw(
             detail.occupancy=format!("{} · {}",detail.occupancy,t!("Copy availability recheck failed."));
         }
     }
-    let achievement = detail_achievement_view(bp, ui, f, model, primary_scope.key);
+    let achievement = detail_achievement_view(bp, ui, f, model, primary_scope.legacy_key);
     let expanded_achievements: Option<Vec<DetailAchievementItem>> = if achievement.is_some()
         && detail_achievements_expanded(ui.ctx(), model.app_id, bp.page_focus_epoch)
     {
@@ -1589,12 +1585,16 @@ pub(crate) fn draw(
             library.recent_playtime_label(ui.ctx(), ctx.state, model.app_id)).flatten()
     } else { None };
     let navigation = DetailNavView {
+        community_read: DetailCommunityRead { gallery_notice, workshop_notice, workshop_entry,
+            compact_gallery: interface_high_contrast != Some(false) || !super::gap2_wide(f.view, f.s) },
         family_review_binding,
         recent_playtime: recent_playtime.as_deref(),
         expanded_achievements: expanded_achievements.as_deref(),
         family_availability_retry,
-        tab_scope: secondary_scope.is_some().then(|| detail_tab_view_scope(bp, f, model)),
+        tab_scope: (secondary_scope.is_some() && bp.menu.is_none() && bp.quick_access.is_none())
+            .then(|| detail_tab_view_scope(bp, f, model)),
         scope: detail_nav_scope(bp, f, model),
+        achievement_scope: detail_achievement_nav_scope(bp, f, model),
         interactive: notes_interact,
         cards: detail_has_cards(f, model, steam_launcher),
         dlc: detail_has_dlc(f, model, steam_launcher),
@@ -1684,16 +1684,36 @@ pub(crate) fn draw(
         }
     }
 
+    // Personal media and compatibility are body routes, not launch actions.
+    // A tab/visit or outer input owner can change after body layout.
+    if matches!(&action, Some(GameDetailAction::OpenCompatibilityDetails | GameDetailAction::OpenMedia)) {
+        let tab_ok = match &action {
+            Some(GameDetailAction::OpenCompatibilityDetails) => model.active_tab == DetailTab::GameInfo,
+            _ => model.has_media_page && matches!(model.active_tab, DetailTab::YourStuff | DetailTab::Community),
+        };
+        if !tab_ok || !row_surface_current || bp.menu.is_some() || bp.quick_access.is_some()
+            || bp.steam_detail_tab != model.active_tab
+            || navigation.tab_scope != Some(detail_tab_view_scope(bp, f, model)) {
+            action = None;
+        }
+    }
+
     // Community routes are not launch actions, but must still belong to the
     // exact uncovered app/tab receipt at return. In particular a late store
     // shot cannot become another app's screenshot.
     if model.active_tab == DetailTab::Community
         && action.as_ref().and_then(community_route_action).is_some() {
-        let current = row_surface_current && bp.steam_detail_tab == model.active_tab
+        let current = row_surface_current && bp.menu.is_none() && bp.quick_access.is_none()
+            && bp.steam_detail_tab == model.active_tab
             && navigation.tab_scope == Some(detail_tab_view_scope(bp, f, model));
         let shot_current = !matches!(&action, Some(GameDetailAction::OpenStoreShot(shot))
             if shot.scope.app != model.app_id);
-        if !current || !shot_current { action = None; }
+        let workshop_current = !matches!(&action, Some(GameDetailAction::OpenWorkshop))
+            || workshop_entry.is_some() && super::super::screens::detail_workshop_source(bp, f, model.app_id).0 == workshop_entry;
+        if current && !workshop_current {
+            f.actions.push(extensions::Action::Toast(t!("Unavailable").into()));
+        }
+        if !current || !shot_current || !workshop_current { action = None; }
     }
 
     // The row receipt is visit-local. Recheck the live binding immediately
@@ -1705,7 +1725,7 @@ pub(crate) fn draw(
     {
         let still_current = row_surface_current && {
                 let current = super::super::screens::detail_primary_scope(bp, f, model.app_id);
-                Some(detail_secondary_scope_key(current.key, bp, f, model)) == secondary_scope
+                Some(detail_secondary_scope_key(current.legacy_key, bp, f, model)) == secondary_scope
             };
         let same_favorite = still_current && (!matches!(action.as_ref(), Some(GameDetailAction::ToggleFavorite))
             || (model.is_soundtrack && super::super::screens::with_library(f.app, f.actions,
@@ -1730,7 +1750,7 @@ pub(crate) fn draw(
     if action.is_none() && !open_share {
         match auxiliary {
             Some(DetailAuxiliary::ReviewFamilyCopies)
-                if take_primary_release(ui) == Some(super::super::screens::detail_primary_scope(bp, f, model.app_id).key)
+                if take_primary_release(ui) == Some(super::super::screens::detail_primary_scope(bp, f, model.app_id).legacy_key)
                     && row_surface_current
                     && family.as_ref().is_some_and(|detail| {
                         detail.remedy == Some(FamilyRemedy::ReviewCopies) && detail.review_available
@@ -1746,7 +1766,7 @@ pub(crate) fn draw(
                 super::game_menus::open_family_copy_review(bp, ui, &f.app.state, model.app_id, f.now);
             }
             Some(DetailAuxiliary::RetryFamilyAvailability)
-                if take_primary_release(ui) == Some(super::super::screens::detail_primary_scope(bp,f,model.app_id).key)
+                if take_primary_release(ui) == Some(super::super::screens::detail_primary_scope(bp,f,model.app_id).legacy_key)
                     && row_surface_current && family_availability_retry.is_some()
                     && family_availability_painted(ui.ctx()) =>
             {
@@ -1765,9 +1785,13 @@ pub(crate) fn draw(
                 }
             }
             Some(DetailAuxiliary::Navigate(intent)) => {
+                let scope_current = if intent.target == DetailNavTarget::Achievements {
+                    navigation.achievement_scope == Some((intent.scope, f.app.state.online()))
+                        && detail_achievement_nav_scope(bp, f, model) == navigation.achievement_scope
+                } else { detail_nav_scope(bp, f, model) == Some(intent.scope) };
                 if detail_retry_input(bp, ui, f)
                     && bp.focus.current == Some(intent.scope.focus_id(intent.target))
-                    && detail_nav_scope(bp, f, model) == Some(intent.scope)
+                    && scope_current
                 {
                     let destination = match intent.target {
                         DetailNavTarget::Activity(target) if activity_enabled
@@ -1776,6 +1800,10 @@ pub(crate) fn draw(
                         {
                             Some(Page::Profile(target.actor))
                         }
+                        DetailNavTarget::Achievements if row_surface_current && bp.menu.is_none() && bp.quick_access.is_none()
+                            && navigation.tab_scope == Some(detail_tab_view_scope(bp, f, model))
+                            && achievement.is_some_and(AchievementView::has_destination) =>
+                            intent.achievement_page(),
                         DetailNavTarget::Cards if detail_has_cards(f, model, steam_launcher) =>
                             Some(Page::ProfileCards(intent.scope.owner, model.app_id, false)),
                         DetailNavTarget::Dlc if detail_has_dlc(f, model, steam_launcher) => {
@@ -1870,6 +1898,7 @@ enum DetailAuxiliary {
 enum DetailNavTarget {
     Activity(DetailActivityTarget),
     Cards,
+    Achievements,
     Dlc,
     Comments(DetailActivityTarget),
 }
@@ -1898,10 +1927,22 @@ struct DetailNavIntent {
     target: DetailNavTarget,
 }
 
+impl DetailNavIntent {
+    fn achievement_page(self) -> Option<Page> {
+        (self.target == DetailNavTarget::Achievements && self.scope.tab == DetailTab::YourStuff
+            && self.scope.app != 0 && self.scope.owner != 0 && self.scope.epoch != 0)
+            .then(|| Page::Embedded("achievements".into(), Some(self.scope.app.to_string())))
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct DetailNavView<'a> {
+    community_read: DetailCommunityRead,
     recent_playtime: Option<&'a str>,
     expanded_achievements: Option<&'a [DetailAchievementItem]>,
+    // Only the achievement Hub can use this receipt offline. Other personal
+    // destinations keep their existing online scope.
+    achievement_scope: Option<(DetailNavScope, bool)>,
     scope: Option<DetailNavScope>,
     tab_scope: Option<Id>,
     interactive: bool,
@@ -1969,9 +2010,27 @@ pub(in crate::bigpicture) fn current_presented_tab(bp:&BigPicture,app:&SteamApp,
 }
 
 fn detail_nav_scope(bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel) -> Option<DetailNavScope> {
+    if !f.app.state.online() { return None; }
+    detail_personal_scope(bp, f, model)
+}
+
+fn detail_achievement_nav_scope(bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel)
+    -> Option<(DetailNavScope, bool)> {
+    if model.active_tab != DetailTab::YourStuff { return None; }
+    Some((detail_personal_scope(bp, f, model)?, achievement_entry_receipt(&f.app.state, model.app_id)?))
+}
+
+fn achievement_entry_receipt(state: &client::State, app: AppId) -> Option<bool> {
+    if app == 0 || (!state.online() && !matches!(state.link, client::Link::Offline))
+        || !state.achievement_list.get(&app).is_some_and(|rows| matches!(rows, Ok(rows) if !rows.is_empty()))
+    { return None; }
+    Some(state.online())
+}
+
+fn detail_personal_scope(bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel) -> Option<DetailNavScope> {
     let state = &f.app.state;
     let owner = crate::offline_ui::session_owner(state)?;
-    if !bp.is_steam_skin() || bp.in_game() || f.app.demo || !state.online()
+    if !bp.is_steam_skin() || bp.in_game() || f.app.demo
         || state.launch_epoch == 0 || model.app_id == 0 || model.is_soundtrack
         || model.full_game.is_some() || bp.page() != Page::Game(model.app_id)
         || bp.steam_detail_tab != model.active_tab
@@ -2089,6 +2148,13 @@ struct AchievementView {
     show_rarity: bool,
     hidden_locked_count: usize,
     disclosed_total: Option<usize>,
+}
+
+impl AchievementView {
+    fn has_destination(self) -> bool {
+        // Keep pending/failed/empty receipts on their existing read/retry path.
+        self.read == AchievementRead::Ready && self.disclosed_total.is_some_and(|n| n > 0)
+    }
 }
 
 const DETAIL_ACHIEVEMENT_PREVIEW_LIMIT: usize = 6;
@@ -2242,7 +2308,7 @@ fn retry_detail_achievements(
     let Some(scope) = detail_achievement_binding(bp, f, model, language) else {
         return;
     };
-    let primary = super::super::screens::detail_primary_scope(bp, f, model.app_id).key;
+    let primary = super::super::screens::detail_primary_scope(bp, f, model.app_id).legacy_key;
     if detail_achievement_view(bp, ui, f, model, primary).and_then(|view| view.retry) != Some(observed) {
         return;
     }
@@ -2983,6 +3049,8 @@ enum DetailSecondaryAction {
     Gear { soundtrack: bool },
     Favorite { was_favorite: bool },
     Workshop,
+    Compatibility,
+    Achievements,
     Community(CommunityRoute),
     Tab { active: usize, target: usize },
 }
@@ -3245,6 +3313,22 @@ fn detail_primary_gesture_keeps_pressed_semantics_and_requires_fresh_controller_
     assert!(!g.observe(12, Some(play), true, true, true, false, false, false));
     assert!(!g.observe(13, Some(later), false, true, false, true, true, true));
     assert!(!g.observe(16, Some(later), false, false, false, false, false, true));
+
+    // The same semantic target and geometry may still release after a
+    // repaint. Moving its hit rectangle must retire the held pointer.
+    let clip = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
+    let bounds = Rect::from_min_size(pos2(20.0, 20.0), vec2(210.0, 48.0));
+    let presented = detail_gesture_geometry(later, bounds, clip);
+    let moved = detail_gesture_geometry(later, bounds.translate(vec2(10.0, 0.0)), clip);
+    let mut painted = DetailPrimaryGesture::default();
+    assert!(!painted.observe_presented(1, Some(presented), false, false, false, false, false, false, false));
+    assert!(!painted.observe_presented(2, Some(presented), true, true, true, false, false, false, false));
+    assert!(!painted.observe_presented(3, Some(presented), false, true, true, false, false, false, false));
+    assert!(painted.observe_presented(4, Some(presented), false, true, false, true, true, true, false));
+    assert!(!painted.observe_presented(4, Some(presented), false, true, false, true, true, true, false));
+    assert!(!painted.observe_presented(5, Some(presented), false, false, false, false, false, false, false));
+    assert!(!painted.observe_presented(6, Some(presented), true, true, true, false, false, false, false));
+    assert!(!painted.observe_presented(7, Some(moved), false, true, false, true, true, true, false));
 }
 
 fn detail_action_header_height(screen: Rect, view: Rect, frame_scale: f32, calibrated: bool) -> f32 {
@@ -3730,8 +3814,18 @@ fn draw_inner_observed(
             PrimaryCtaKind::Running { can_resume: false } | PrimaryCtaKind::Exiting { .. }))
             && (scope.is_some_and(|scope| scope.actionable) || fixture),
     } && !gear_owns_input && ui.is_enabled() && (fixture || input.secondary_scope.is_some());
-    let binding = scope.zip(input.secondary_scope).map(|(scope, view_scope)| private_ui_id((
-        scope.key, view_scope, match remedy {
+    let release_key = scope.map(|scope| {
+        if remedy.is_none() { scope.key } else { scope.legacy_key }
+    });
+    let binding = scope.zip(release_key).zip(input.secondary_scope).map(|((scope, release_key), view_scope)| {
+        // Secondary scope remains the surface admission gate. Its global
+        // refresh counters must not re-enter the ordinary primary witness.
+        let view_scope = if scope.ordinary && remedy.is_none() {
+            private_ui_id((scope.key, model.active_tab.index()))
+        } else {
+            view_scope
+        };
+        private_ui_id((release_key, view_scope, match remedy {
             Some(FamilyRemedy::ReviewCopies) => 1u8,
             Some(FamilyRemedy::ViewStore) => 2,
             Some(FamilyRemedy::NoAction) => 3,
@@ -3739,7 +3833,8 @@ fn draw_inner_observed(
             None => 0,
         }, if remedy == Some(FamilyRemedy::ReviewCopies) { navigation.family_review_binding }
         else if remedy==Some(FamilyRemedy::RetryAvailability) {navigation.family_availability_retry.map(|paint|paint.binding)}
-        else {None})));
+        else {None}))
+    });
     let primary_controller = detail_secondary_controller(bp, play_id);
     let primary_navigation = input.start || input.lb || input.rb
         || bp.focus.last_dir.is_some() || bp.focus.moved;
@@ -3802,9 +3897,9 @@ fn draw_inner_observed(
     if accepted && action.is_none() && auxiliary.is_none()
         && (remedy.is_none() || !bp.focus.moved)
     {
-        if let Some(scope) = scope {
+        if let Some(release_key) = release_key {
             let receipt_key = primary_release_id(ui);
-            ui.ctx().data_mut(|d| d.insert_temp(receipt_key, scope.key));
+            ui.ctx().data_mut(|d| d.insert_temp(receipt_key, release_key));
         }
         match remedy {
             Some(FamilyRemedy::ReviewCopies) => auxiliary = Some(DetailAuxiliary::ReviewFamilyCopies),
@@ -4104,14 +4199,18 @@ fn draw_inner_observed(
                 && !retire_old_body && !input.lb && !input.rb && !input.start;
             let admission = (!fixture || input.secondary_scope.is_some()).then_some(CommunityAdmission {
                 scope: (if fixture { input.secondary_scope } else { navigation.tab_scope }).filter(|_| eligible),
-                workshop_scope: input.secondary_scope.filter(|_| eligible),
+                workshop_scope: input.secondary_scope.filter(|_| eligible).and_then(|scope|
+                    if fixture { Some(scope) } else {
+                        navigation.tab_scope.and_then(|tab| navigation.community_read.workshop_entry.map(|entry| scope.with((tab, entry))))
+                    }),
             });
-            draw_community_tab(bp, content_ui, panel_area, body_clip, model, s, gap2, &input.store_shots,
-                style.native_rail && !style.high_contrast, admission)
+            draw_community_tab_observed(bp, content_ui, panel_area, body_clip, model, s, gap2, &input.store_shots,
+                style.native_rail && !style.high_contrast, admission, navigation.community_read)
         },
         DetailTab::GameInfo => draw_game_info_tab(
-            bp, content_ui, panel_area, body_clip, model, s,
-            style.native_rail && !style.high_contrast,
+            bp, content_ui, panel_area, body_clip, model, s, style.native_rail && !style.high_contrast,
+            navigation.tab_scope.filter(|_| secondary_eligible && !retire_old_body
+                && action.is_none() && auxiliary.is_none() && !input.start && !input.lb && !input.rb),
         ),
     };
     if action.is_none() {
@@ -7426,6 +7525,23 @@ fn draw_your_stuff_tab(
         y += h;
     }
 
+    if let Some((scope, online)) = navigation.achievement_scope.filter(|_| achievement.is_some_and(AchievementView::has_destination)) {
+        let intent = DetailNavIntent { scope, target: DetailNavTarget::Achievements };
+        let id = scope.focus_id(intent.target);
+        let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h.max(paint::MIN_HIT_TARGET_PX)));
+        let controller = detail_secondary_controller(bp, id);
+        let navigated = bp.focus.last_dir.is_some();
+        let hit = bp.focus.item(ui, id, rect, clip, super::super::focus::Place::Page);
+        let open = body_detail_hit(bp, ui, id, navigation.tab_scope.map(|tab| tab.with((scope, online))),
+            DetailSecondaryAction::Achievements, rect, clip, &hit, navigation.interactive && retry.is_none(),
+            controller, navigated);
+        paint_detail_profile_entry(ui, rect, clip, t!("Achievements"), t!("Open"), hit.focused, hit.glow, s);
+        if open && action.is_none() && auxiliary.is_none() {
+            *auxiliary = Some(DetailAuxiliary::Navigate(intent));
+        }
+        y += rect.height();
+    }
+
     // DLC summary.
     if model.dlc_count > 0 {
         y += 14.0 * s;
@@ -7464,11 +7580,15 @@ fn draw_your_stuff_tab(
             stock_heading,
         );
         y += header_h + header_gap;
+        let id = Id::unique(("bp-steam-detail-media", model.app_id));
+        let rect = Rect::from_min_size(pos2(left, y), vec2(width, sub_row_h));
+        let controller = detail_secondary_controller(bp, id);
+        let navigated = bp.focus.last_dir.is_some();
         let hit = primitives::sp_row_action(
             ui,
             &mut bp.focus,
-            Id::unique(("bp-steam-detail-media", model.app_id)),
-            Rect::from_min_size(pos2(left, y), vec2(width, sub_row_h)),
+            id,
+            rect,
             clip,
             t!("Screenshots"),
             Some(t!("Media")),
@@ -7476,7 +7596,8 @@ fn draw_your_stuff_tab(
             false,
             s,
         );
-        if hit.activated && action.is_none() {
+        if body_detail_hit(bp, ui, id, navigation.tab_scope, DetailSecondaryAction::Community(CommunityRoute::Media),
+            rect, clip, &hit, navigation.interactive && auxiliary.is_none(), controller, navigated) && action.is_none() {
             action = Some(GameDetailAction::OpenMedia);
         }
         y += sub_row_h;
@@ -7641,6 +7762,17 @@ fn detail_note_short_view_keeps_unclipped_reading_height() {
     out.textures_delta.clear();
 }
 
+#[allow(clippy::too_many_arguments)]
+fn body_detail_hit(bp: &mut BigPicture, ui: &Ui, id: Id, scope: Option<Id>, action: DetailSecondaryAction,
+    rect: Rect, clip: Rect, hit: &super::super::focus::Hit, eligible: bool, controller: bool, navigated: bool) -> bool {
+    // Preserve the first clipped press as a reveal (including touch); never
+    // turn an edge that started outside the complete row into a route.
+    if eligible && scope.is_some() && hit.activated && hit.focused && !detail_secondary_hit_clip(ui, rect, clip).is_positive() {
+        bp.focus.moved = true;
+    }
+    observe_detail_secondary(ui,id,scope,action,rect,clip,hit,eligible,controller,navigated)
+}
+
 fn community_row_hit(bp: &mut BigPicture, ui: &Ui, id: Id, row: Rect, clip: Rect,
     label: &str, s: f32) -> (Rect, super::super::focus::Hit) {
     let hint = t!("Open");
@@ -7667,8 +7799,54 @@ fn community_row_hit(bp: &mut BigPicture, ui: &Ui, id: Id, row: Rect, clip: Rect
     (rect, hit)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GalleryNotice { Waiting, Empty, Failed, Unavailable }
+
+impl GalleryNotice {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Waiting => t!("Loading…"),
+            Self::Empty => t!("No screenshots"),
+            Self::Failed => t!("Failed"),
+            Self::Unavailable => t!("Unavailable"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct DetailCommunityRead {
+    workshop_entry: Option<(SteamId, bool)>,
+    gallery_notice: Option<GalleryNotice>,
+    workshop_notice: Option<&'static str>,
+    compact_gallery: bool,
+}
+
+fn detail_store_gallery(feed: StoreShotFeed, app: AppId) -> (Vec<StoreShot>, Option<GalleryNotice>) {
+    let notice = match feed {
+        StoreShotFeed::Waiting => GalleryNotice::Waiting,
+        StoreShotFeed::Empty => GalleryNotice::Empty,
+        StoreShotFeed::Failed => GalleryNotice::Failed,
+        StoreShotFeed::Unavailable => GalleryNotice::Unavailable,
+        StoreShotFeed::Ready(shots) => {
+            let shots: Vec<_> = shots.into_iter().filter(|shot| shot.scope.app == app && app != 0).take(3).collect();
+            if !shots.is_empty() { return (shots, None); }
+            GalleryNotice::Unavailable
+        }
+    };
+    (Vec::new(), Some(notice))
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-fn draw_community_tab(
+fn draw_community_tab(bp: &mut BigPicture, ui: &Ui, area: Rect, clip: Rect, model: &GameDetailModel,
+    s: f32, gap2: bool, store_shots: &[StoreShot], stock_heading: bool, admission: Option<CommunityAdmission>)
+    -> (f32, Option<GameDetailAction>) {
+    draw_community_tab_observed(bp, ui, area, clip, model, s, gap2, store_shots, stock_heading, admission,
+        DetailCommunityRead::default())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_community_tab_observed(
     bp: &mut BigPicture,
     ui: &Ui,
     area: Rect,
@@ -7679,6 +7857,7 @@ fn draw_community_tab(
     store_shots: &[StoreShot],
     stock_heading: bool,
     admission: Option<CommunityAdmission>,
+    read: DetailCommunityRead,
 ) -> (f32, Option<GameDetailAction>) {
     let left = area.left();
     let width = area.width();
@@ -7722,30 +7901,59 @@ fn draw_community_tab(
         GameDetailAction::OpenDiscussions,
     ));
 
-    if gap2 {
-        let shots: Vec<_> = store_shots.iter().filter(|shot| shot.scope.app == model.app_id).take(3).collect();
-        if !shots.is_empty() {
-            let title = t!("Store screenshots");
-            paint_detail_friends_heading(ui.painter(), Rect::from_min_size(pos2(left, y),
-                vec2(width, header_h)), title, s, stock_heading);
-            let gallery = Rect::from_min_size(pos2(left, y + header_h + header_gap), vec2(width, 1.0));
-            let labels: Vec<_> = shots.iter().map(|shot| format!("{} {}", title, shot.ordinal + 1)).collect();
-            let tiles = community_tiles(ui.painter(), gallery, &labels, s);
-            for ((shot, label), tile) in shots.into_iter().zip(labels.iter()).zip(tiles) {
+    let shots: Vec<_> = store_shots.iter().filter(|shot| read.gallery_notice.is_none() && shot.scope.app == model.app_id)
+        .take(3).collect();
+    let shot_id = |shot: &StoreShot| Id::unique(("bp-steam-detail-store-shot", model.app_id, &shot.key));
+    let ids: Vec<_> = shots.iter().map(|shot| shot_id(shot)).collect();
+    let key = private_ui_id(("detail-community-gallery-focus", ui.ctx().viewport_id()));
+    let retired = ui.ctx().data_mut(|data| {
+        let old = data.get_temp::<Vec<Id>>(key).unwrap_or_default();
+        let retired = bp.focus.current.is_some_and(|id| old.contains(&id) && !ids.contains(&id));
+        data.insert_temp(key, ids);
+        retired
+    });
+    if retired {
+        bp.focus.current = Some(Id::unique(("bp-steam-detail-comm-hub", model.app_id)));
+        bp.focus.moved = true;
+    }
+
+    if let Some(label) = read.workshop_notice {
+        let notice = format!("{}: {}", t!("Workshop"), label);
+        y += detail_note_body(ui, clip, left, y, width, s, &notice);
+    }
+    let title = t!("Store screenshots");
+    if let Some(notice) = read.gallery_notice {
+        let text = format!("{}: {}", title, notice.label());
+        // A wrapped, content-sized status, not a skeleton, hit target or old tile.
+        y += detail_note_body(ui, clip, left, y, width, s, &text);
+    } else if !shots.is_empty() {
+        paint_detail_friends_heading(ui.painter(), Rect::from_min_size(pos2(left, y),
+            vec2(width, header_h)), title, s, stock_heading);
+        y += header_h + header_gap;
+        let labels: Vec<_> = shots.iter().map(|shot| format!("{} {}", title, shot.ordinal + 1)).collect();
+        let tiles = (gap2 && !read.compact_gallery).then(|| community_tiles(ui.painter(),
+            Rect::from_min_size(pos2(left, y), vec2(width, 1.0)), &labels, s));
+        for (idx, (shot, label)) in shots.into_iter().zip(&labels).enumerate() {
+            let id = shot_id(shot);
+            let controller = detail_secondary_controller(bp, id);
+            let navigated = bp.focus.last_dir.is_some();
+            let (rect, hit) = if let Some(tile) = tiles.as_ref().and_then(|t| t.get(idx)) {
                 let rect = tile.rect;
-                let id = Id::unique(("bp-steam-detail-store-shot", model.app_id, &shot.key));
-                let controller = detail_secondary_controller(bp, id);
-                let navigated = bp.focus.last_dir.is_some();
-                let hit = gap2_card_painted(bp, ui, rect, clip, id,
-                    label, None, icons::CAMERA, Some(&shot.key.thumb), s, Some((&tile.caption, tile.footer)));
-                let current = shot.scope.app == model.app_id && (admission.is_none() || community_shot_current(ui, id, shot));
-                if community_route_hit(ui, id, admission, DetailSecondaryAction::Community(CommunityRoute::StoreShot),
-                    rect, clip, &hit, current && action.is_none(), controller, navigated) && action.is_none() && current {
-                    action = Some(GameDetailAction::OpenStoreShot(shot.clone()));
-                }
-                y = rect.bottom() + 14.0*s;
+                (rect, gap2_card_painted(bp, ui, rect, clip, id, label, None, icons::CAMERA,
+                    Some(&shot.key.thumb), s, Some((&tile.caption, tile.footer))))
+            } else {
+                community_row_hit(bp, ui, id, Rect::from_min_size(pos2(left, y), vec2(width, row_h)), clip, label, s)
+            };
+            let current = admission.is_none() || community_shot_current(ui, id, shot);
+            if community_route_hit(ui, id, admission, DetailSecondaryAction::Community(CommunityRoute::StoreShot),
+                rect, clip, &hit, current && action.is_none(), controller, navigated) && current && action.is_none() {
+                action = Some(GameDetailAction::OpenStoreShot(shot.clone()));
             }
+            y = rect.bottom();
         }
+        y += 10.0 * s;
+    }
+    if gap2 {
         if model.has_media_page {
             rows.push((Id::unique(("bp-steam-detail-comm-media", model.app_id)), t!("Screenshots"),
                 GameDetailAction::OpenMedia));
@@ -7798,6 +8006,7 @@ fn draw_game_info_tab(
     model: &GameDetailModel,
     s: f32,
     stock_heading: bool,
+    tab_scope: Option<Id>,
 ) -> (f32, Option<GameDetailAction>) {
     let left = area.left();
     let width = area.width();
@@ -7823,13 +8032,18 @@ fn draw_game_info_tab(
         let compat_sub = (!model.compat_summary.is_empty()).then_some(model.compat_summary.as_str());
         let h = if compat_sub.is_some() { sub_row_h } else { row_h };
         let compat_rect = Rect::from_min_size(pos2(left, y), vec2(width, h));
+        let id = Id::unique(("bp-steam-detail-info-compat", model.app_id));
+        let controller = detail_secondary_controller(bp, id);
+        let navigated = bp.focus.last_dir.is_some();
         let hit = bp.focus.item(
             ui,
-            Id::unique(("bp-steam-detail-info-compat", model.app_id)),
+            id,
             compat_rect,
             clip,
             super::super::focus::Place::Page,
         );
+        let activated = body_detail_hit(bp, ui, id, tab_scope, DetailSecondaryAction::Compatibility,
+            compat_rect, clip, &hit, true, controller, navigated);
         if hit.focused {
             bp.focus.hide_ring();
         }
@@ -7892,7 +8106,7 @@ fn draw_game_info_tab(
                 details_w,
             );
         }
-        if hit.activated && action.is_none() {
+        if activated && action.is_none() {
             action = Some(GameDetailAction::OpenCompatibilityDetails);
         }
         y += h + 14.0 * s;
@@ -9922,6 +10136,121 @@ mod tests {
     }
 
     #[test]
+    fn m29g_achievement_entry_uses_successful_app_readback_not_summary_or_connection() {
+        let mut state = client::State::default();
+        state.link = client::Link::Offline;
+        assert_eq!(achievement_entry_receipt(&state, 11), None);
+        state.achievement_list.insert(11, Err("synthetic failure".into()));
+        assert_eq!(achievement_entry_receipt(&state, 11), None);
+        state.achievement_list.insert(11, Ok(vec![]));
+        assert_eq!(achievement_entry_receipt(&state, 11), None);
+        state.achievement_list.insert(11, Ok(vec![model::Achievement { name: "Synthetic".into(), ..Default::default() }]));
+        assert_eq!(achievement_entry_receipt(&state, 11), Some(false));
+        assert_eq!(achievement_entry_receipt(&state, 12), None);
+        state.link = client::Link::Reconnecting { attempt: 1, retry_in: 2 };
+        assert_eq!(achievement_entry_receipt(&state, 11), None);
+        state.link = client::Link::Online;
+        assert_eq!(achievement_entry_receipt(&state, 11), Some(true));
+    }
+
+    #[test]
+    fn m29g_detail_body_routes_require_full_genuine_input_and_restore_opener() {
+        use egui::{Event, Modifiers, PointerButton};
+        for kind in 0..3 {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            let mut bp = BigPicture::new(&ctx);
+            let tab = if kind == 0 { DetailTab::GameInfo } else { DetailTab::YourStuff };
+            let mut model = sample_game_model(tab);
+            model.achievements.clear();
+            model.achievements_total = 0;
+            model.achievements_unlocked = 0;
+            model.dlc_count = 0;
+            bp.open(Page::Game(model.app_id), 1.0);
+            bp.steam_detail_tab = tab;
+            let scope = DetailNavScope { owner: 41, epoch: 3, app: model.app_id,
+                visit: bp.page_focus_epoch, arrived: bp.page_since.to_bits(), tab, language: detail_language() };
+            let id = match kind {
+                0 => Id::unique(("bp-steam-detail-info-compat", model.app_id)),
+                1 => Id::unique(("bp-steam-detail-media", model.app_id)),
+                _ => scope.focus_id(DetailNavTarget::Achievements),
+            };
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 1500.0));
+            let area = Rect::from_min_size(pos2(40.0, 50.0), vec2(680.0, 1.0));
+            let view = AchievementView { read: AchievementRead::Ready, keep_summary: false,
+                retry: None, show_rarity: false, hidden_locked_count: 0, disclosed_total: Some(1) };
+            let step = |bp: &mut BigPicture, clip, tab_scope, scope: DetailNavScope, press,
+                events, view: AchievementView| {
+                let mut opened = false;
+                let mut rect = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                    events, ..Default::default() }, |ui| {
+                    bp.recording_fresh_a = press;
+                    bp.focus.begin(ui, None, press);
+                    if kind == 0 {
+                        opened = draw_game_info_tab(bp, ui, area, clip, &model, 1.25,
+                            false, tab_scope).1 == Some(GameDetailAction::OpenCompatibilityDetails);
+                    } else {
+                        let mut aux = None;
+                        let nav = DetailNavView { scope: Some(scope), achievement_scope: Some((scope, false)), tab_scope,
+                            interactive: true, ..Default::default() };
+                        let (_, action, _) = draw_your_stuff_tab(bp, ui, area, clip, &model, 1.25, false,
+                            Some(view), nav, &mut aux);
+                        opened = if kind == 1 { action == Some(GameDetailAction::OpenMedia) }
+                            else { matches!(aux, Some(DetailAuxiliary::Navigate(intent))
+                                if intent.achievement_page() == Some(Page::Embedded("achievements".into(), Some(model.app_id.to_string())))) };
+                    }
+                    rect = ui.ctx().read_response(id).map(|r| r.rect);
+                });
+                out.textures_delta.clear();
+                (opened, rect)
+            };
+            let a = Some(Id::new(("tab", 3, tab)));
+            let b = Some(Id::new(("tab", 4, tab)));
+            bp.focus.current = Some(id);
+            let (_, r) = step(&mut bp, screen, a, scope, false, vec![], view);
+            let row = r.expect("actual painted body control");
+            assert!(!step(&mut bp, Rect::NOTHING, a, scope, true, vec![], view).0);
+            assert!(bp.focus.moved);
+            let partial = Rect::from_min_max(pos2(screen.left(), row.center().y), screen.max);
+            let point = pos2(row.center().x, row.center().y + 3.0);
+            let contact = |pressed| vec![Event::PointerMoved(point), Event::PointerButton {
+                pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+                Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), pos: point,
+                    phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End }, force: None }];
+            assert!(!step(&mut bp, partial, a, scope, false, vec![], view).0);
+            assert!(!step(&mut bp, partial, a, scope, false, contact(true), view).0);
+            assert!(!step(&mut bp, partial, a, scope, false, contact(false), view).0);
+            assert!(!step(&mut bp, screen, None, scope, true, vec![], view).0);
+            bp.focus.by_pointer = false;
+            assert!(!step(&mut bp, screen, a, scope, true, vec![], view).0);
+            assert!(step(&mut bp, screen, a, scope, true, vec![], view).0);
+            assert!(!step(&mut bp, screen, a, scope, false, contact(true), view).0);
+            assert!(!step(&mut bp, screen, b, scope, false, contact(false), view).0, "old held contact");
+            assert!(!step(&mut bp, screen, b, scope, false, vec![], view).0);
+            assert!(!step(&mut bp, screen, b, scope, false, contact(true), view).0);
+            assert!(step(&mut bp, screen, b, scope, false, contact(false), view).0);
+            assert!(!step(&mut bp, screen, b, scope, false, vec![], view).0);
+            if kind == 2 {
+                let intent = DetailNavIntent { scope, target: DetailNavTarget::Achievements };
+                bp.open(intent.achievement_page().unwrap(), 2.0);
+                bp.back(3.0);
+                assert_eq!(bp.page(), Page::Game(model.app_id));
+                assert_eq!(bp.steam_detail_tab, tab);
+                assert_eq!(bp.focus.current, Some(id));
+                let current = DetailNavScope { epoch: 4, ..scope };
+                assert!(!step(&mut bp, screen, b, current, true, vec![], view).0);
+                for read in [AchievementRead::Empty, AchievementRead::Unavailable, AchievementRead::Loading] {
+                    assert!(!AchievementView { read, ..view }.has_destination());
+                    assert!(!step(&mut bp, screen, a, scope, true, vec![], AchievementView { read, ..view }).0);
+                    assert!(!bp.focus.exists(id));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w52_detail_community_guides_only_accept_fresh_visible_current_surface() {
         let ctx = egui::Context::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
@@ -10002,6 +10331,57 @@ mod tests {
                 matches!(shape, Shape::Text(text) if text.galley.text() == header.as_str())
             ), "{lang:?}: missing gallery header {expected:?}");
         }
+    }
+
+    #[test]
+    fn m29g_detail_gallery_keeps_passive_states_and_retires_old_focus() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let mut bp = BigPicture::default();
+        let model = sample_game_model(DetailTab::Community);
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 1100.0));
+        let rect = Rect::from_min_size(pos2(14.0, 45.0), vec2(251.0, 1.0));
+        let shot = StoreShot::fixture(model.app_id, 7, crate::builtin::store::StoreShotKey {
+            full: "https://example.invalid/shot/full.png".into(), thumb: "https://example.invalid/shot/thumb.png".into(),
+        });
+        let id = Id::unique(("bp-steam-detail-store-shot", model.app_id, &shot.key));
+        let hub = Id::unique(("bp-steam-detail-comm-hub", model.app_id));
+        let allowed = Some(CommunityAdmission { scope: Some(Id::new("same-tab")), workshop_scope: None });
+        let tick = |bp: &mut BigPicture, feed, app, press| {
+            let (shots, notice) = detail_store_gallery(feed, app);
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+                bp.recording_fresh_a = press;
+                bp.focus.begin(ui, None, press);
+                let (h, act) = draw_community_tab_observed(bp, ui, rect, view, &model, 1.20, false, &shots,
+                    false, allowed, DetailCommunityRead { compact_gallery: true, gallery_notice: notice, ..Default::default() });
+                assert!(h.is_finite() && h > 0.0 && h < view.height(), "wrapped compact layout");
+                result = act;
+            });
+            if let Some(notice) = notice {
+                let expected = format!("{}: {}", t!("Store screenshots"), notice.label());
+                assert!(flatten_clipped_shapes(&out.shapes).iter().any(|shape|
+                    matches!(shape, Shape::Text(t) if t.galley.text() == expected)));
+                assert!(!bp.focus.exists(id), "notice is not a photo control");
+            }
+            out.textures_delta.clear();
+            (result, notice)
+        };
+        let ready = || StoreShotFeed::Ready(vec![shot.clone()]);
+        bp.focus.current = Some(id);
+        assert!(tick(&mut bp, ready(), model.app_id, false).0.is_none());
+        assert!(tick(&mut bp, ready(), model.app_id, false).0.is_none());
+        assert_eq!(tick(&mut bp, ready(), model.app_id, true).0, Some(GameDetailAction::OpenStoreShot(shot.clone())));
+        for (feed, expected) in [(StoreShotFeed::Waiting, GalleryNotice::Waiting), (StoreShotFeed::Empty, GalleryNotice::Empty),
+            (StoreShotFeed::Failed, GalleryNotice::Failed), (StoreShotFeed::Unavailable, GalleryNotice::Unavailable)] {
+            assert_eq!(tick(&mut bp, feed, model.app_id, false), (None, Some(expected)));
+            assert_eq!(bp.focus.current, Some(hub));
+        }
+        assert_eq!(tick(&mut bp, ready(), model.app_id + 1, false).1, Some(GalleryNotice::Unavailable));
+        bp.focus.current = Some(id);
+        assert!(tick(&mut bp, ready(), model.app_id, true).0.is_none());
+        assert_eq!(tick(&mut bp, ready(), model.app_id, true).0, Some(GameDetailAction::OpenStoreShot(shot)));
     }
 
     #[test]
@@ -13216,6 +13596,174 @@ mod tests {
 
 
     #[test]
+    fn m29h_unrelated_catalogue_refresh_preserves_held_primary() {
+        // Reuse the real app/Library but only behind the isolated demo transport.
+        // The sink consumes the real rendered receipt; it never calls Play/Install.
+        const CHILD: &str = "AURORA_M29H_DETAIL_PRIMARY_CHILD";
+        const DONE: &str = "M29H_DETAIL_PRIMARY_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::m29h_unrelated_catalogue_refresh_preserves_held_primary");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] {
+                child.env(key, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+
+        use super::super::super::{Frame, PictureSurface, screens, steam_skin_switch::ActiveSkin};
+        const A: AppId = 4_000_010;
+        const B: AppId = 4_000_011;
+        const OWNER: u64 = 7;
+        const EPOCH: u64 = 41;
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+
+        for installed in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+            assert!(app.demo && app.local.games.is_empty());
+            // Exercise the live route checks on a fabricated account, without
+            // replacing the demo transport or enabling any outgoing command.
+            app.demo = false;
+            app.state = client::State::default();
+            w16_owned_detail_login(&mut app.state, A, EPOCH);
+            app.state.apply(&client::Event::FamilyRunningApps { steam_id: OWNER, family_id: 1,
+                apps: vec![model::FamilyRunningApp { app_id: A, playing_members: vec![] }] });
+            let row = |app_id, name: &str, dir: &str| model::OwnedApp {
+                app_id, name: name.into(), kind: "game".into(), install_dir: dir.into(), ..Default::default()
+            };
+            let update_rows = |app: &mut crate::app::SteamApp, dir_a, name_b| {
+                app.state.apply(&client::Event::Apps(vec![row(A, "Synthetic A", dir_a), row(B, name_b, "b")]));
+                app.apps_rev = app.apps_rev.wrapping_add(1);
+            };
+            update_rows(&mut app, "a", "Initial B");
+            app.state.apply(&w16_detail_catalog(OWNER, EPOCH, 1, None));
+            app.state.apply(&w16_detail_catalog(OWNER, EPOCH, 1, Some(&[A, B])));
+            assert!(app.state.has_current_catalog_license(A));
+            let root = app.local.steam_root.clone();
+            if installed {
+                let copy = model::InstalledGame {
+                    app_id: A, name: "Synthetic A".into(), library: root.clone(),
+                    install_dir: root.join("steamapps").join("common").join("a"),
+                    state: model::InstallState::Installed, size_on_disk: 1, last_updated: Some(20),
+                    last_update_bytes: None, last_played: None, playtime_minutes: None,
+                };
+                app.local.games = vec![copy.clone()];
+                app.local.installations = vec![copy];
+            }
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.surface = PictureSurface::Launcher;
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+            bp.open(Page::Game(A), 1.0);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+            let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+            let mut model = sample_game_model(DetailTab::Activity);
+            model.app_id = A;
+            model.primary_cta = if installed { PrimaryCtaKind::Play } else { PrimaryCtaKind::Install };
+            let play = detail_play_id(A);
+            bp.focus.current = Some(play);
+            let frame = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, events| {
+                let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+                let mut receipt = None;
+                let mut center = None;
+                let mut secondary = None;
+                let mut dispatched = 0;
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                    time: Some(now), events, ..Default::default() }, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.begin(ui, None, false);
+                    let mut actions = Vec::new();
+                    let mut f = Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                        s: 1.0, view, pad: 24.0, now, x: false, y: false, lb: false, rb: false,
+                        lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                    let scope = screens::detail_primary_scope(bp, &mut f, A);
+                    assert!(scope.ordinary && scope.actionable);
+                    let (family, _) = current_family_detail(ui, &f.app.state, A);
+                    let view_scope = detail_secondary_scope_key(scope.legacy_key, bp, &f, &model);
+                    let (_, action, auxiliary, _) = draw_inner_observed(bp, ui, DetailDrawInput {
+                        view, top: view.top(), scale: 1.0, lb: false, rb: false, start: false,
+                        glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                        interface_high_contrast: Some(false), steam_launcher: true, standard_text_scale: true,
+                        steam_art: None, store_shots: Vec::new(), social: None, share: None, family: family.as_ref(),
+                        primary_scope: Some(scope), secondary_scope: Some(view_scope),
+                    }, &model, None, None, None, None, DetailNavView::default(), None);
+                    assert!(auxiliary.is_none());
+                    let release = take_primary_release(ui);
+                    assert_eq!(take_primary_release(ui), None, "a release receipt only exists once");
+                    let live = screens::detail_primary_scope(bp, &mut f, A);
+                    if action == Some(GameDetailAction::PrimaryCta) {
+                        assert!(screens::detail_primary_release_matches(release, live.key, live.actionable));
+                        assert!(family_primary_release_current(bp, ui, &f, A, false));
+                        dispatched += 1;
+                    } else {
+                        assert_eq!((action, release), (None, None));
+                    }
+                    assert!(f.actions.is_empty(), "synthetic sink emits no real command");
+                    receipt = Some(live.key);
+                    secondary = Some(view_scope);
+                    center = ui.ctx().read_response(play).map(|r| r.interact_rect.center());
+                }).textures_delta.clear();
+                (receipt.unwrap(), secondary.unwrap(), center, dispatched)
+            };
+
+            let initial = frame(&mut bp, &mut app, vec![]);
+            let at = initial.2.expect("real visible CTA");
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            let down = || vec![egui::Event::PointerMoved(at), button(true)];
+            let up = || vec![button(false)];
+
+            assert_eq!(frame(&mut bp, &mut app, down()).3, 0);
+            update_rows(&mut app, "a", "Only B changed");
+            let held = frame(&mut bp, &mut app, vec![]);
+            assert_eq!((held.0, held.2, held.3), (initial.0, Some(at), 0));
+            assert_ne!(held.1, initial.1, "secondary keeps the original catalogue fence");
+            app.local_rev = app.local_rev.wrapping_add(1); // unchanged rescan publication
+            let released = frame(&mut bp, &mut app, up());
+            assert_eq!((released.0, released.2, released.3), (initial.0, Some(at), 1));
+            assert_eq!(frame(&mut bp, &mut app, vec![]).3, 0);
+
+            assert_eq!(frame(&mut bp, &mut app, down()).3, 0);
+            update_rows(&mut app, "moved-a", "Only B changed");
+            let retired = frame(&mut bp, &mut app, up());
+            assert_ne!(retired.0, initial.0, "same-game install/launch metadata retargets the receipt");
+            assert_eq!((retired.2, retired.3), (Some(at), 0));
+
+            if installed {
+                assert_eq!(frame(&mut bp, &mut app, down()).3, 0);
+                app.local.games[0].install_dir = root.join("steamapps").join("common").join("other-a");
+                app.local.installations[0] = app.local.games[0].clone();
+                app.local_rev = app.local_rev.wrapping_add(1);
+                let replaced = frame(&mut bp, &mut app, up());
+                assert_ne!(replaced.0, retired.0, "the same Play label cannot act on a replacement copy");
+                assert_eq!((replaced.2, replaced.3), (Some(at), 0));
+            }
+            let current = frame(&mut bp, &mut app, vec![]);
+            assert_eq!(frame(&mut bp, &mut app, down()).3, 0);
+            app.state.apply(&w16_detail_catalog(OWNER, EPOCH, 2, None));
+            app.state.apply(&w16_detail_catalog(OWNER, EPOCH, 2, Some(&[B])));
+            assert!(!app.state.has_current_catalog_license(A));
+            let withdrawn = frame(&mut bp, &mut app, up());
+            assert_ne!(withdrawn.0, current.0, "withdrawn A entitlement retires the held receipt");
+            assert_eq!(withdrawn.3, 0);
+        }
+        println!("{DONE}");
+    }
+
+    #[test]
     fn w52_m20_family_focus_live_reducer_retires_retry_play_contacts_and_focus() {
         use client::Event;
         use model::{FamilyPlayingMember, FamilyRunningApp};
@@ -14820,7 +15368,7 @@ mod tests {
         let mut bp = BigPicture::default();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             bp.focus.begin(ui, None, false);
-            let _ = draw_game_info_tab(&mut bp, ui, area, screen, &model, 1.42, true);
+            let _ = draw_game_info_tab(&mut bp, ui, area, screen, &model, 1.42, true, None);
         });
         out.textures_delta.clear();
         let shapes = flatten_clipped_shapes(&out.shapes);

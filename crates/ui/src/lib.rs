@@ -40,14 +40,18 @@ pub fn ago(unix: u64) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let s = now.saturating_sub(unix);
+    ago_elapsed(i18n::language(), now.saturating_sub(unix))
+}
+
+fn ago_elapsed(lang: i18n::Lang, s: u64) -> String {
+    use i18n::counts;
     match s {
-        0..60 => t!("just now").to_string(),
-        60..3600 => t!("{n} min ago", n = s / 60),
-        3600..86400 => t!("{n} hr ago", n = s / 3600),
-        86400..2_592_000 => t!("{n} days ago", n = s / 86400),
-        2_592_000..31_536_000 => t!("{n} months ago", n = s / 2_592_000),
-        _ => t!("{n} years ago", n = s / 31_536_000),
+        0..60 => t!("just now", @lang lang).to_string(),
+        60..3600 => t!("{n} min ago", @lang lang, n = s / 60),
+        3600..86400 => t!("{n} hr ago", @lang lang, n = s / 3600),
+        86400..2_592_000 => counts::DAYS_AGO.format_for_language(lang, s / 86400),
+        2_592_000..31_536_000 => counts::MONTHS_AGO.format_for_language(lang, s / 2_592_000),
+        _ => counts::YEARS_AGO.format_for_language(lang, s / 31_536_000),
     }
 }
 
@@ -92,6 +96,31 @@ pub fn date(unix: u64) -> String {
 
 #[cfg(test)]
 mod calendar_tests {
+    #[test]
+    fn m29d_age_uses_the_same_thresholds_and_localized_count_messages() {
+        use i18n::{counts, Lang};
+        for lang in Lang::ALL {
+            let ago = |elapsed| super::ago_elapsed(lang, elapsed);
+            assert_eq!(ago(0), i18n::tr_for_language(lang, "just now"));
+            assert_eq!(ago(59), ago(0));
+            for (s, unit, n) in [(60, "{n} min ago", 1), (3599, "{n} min ago", 59),
+                                 (3600, "{n} hr ago", 1), (86399, "{n} hr ago", 23)] {
+                assert_eq!(ago(s), i18n::trf_for_language(lang, unit, &[("n", n.to_string())]));
+            }
+            for (s, label, n) in [
+                (86_400, counts::DAYS_AGO, 1), (2_591_999, counts::DAYS_AGO, 29),
+                (2_592_000, counts::MONTHS_AGO, 1), (31_535_999, counts::MONTHS_AGO, 12),
+                (31_536_000, counts::YEARS_AGO, 1),
+            ] {
+                assert_eq!(ago(s), label.format_for_language(lang, n));
+            }
+            for n in [1, 2, 3, 4, 5, 11, 21, 22, 25] {
+                assert_eq!(ago(n * 86_400), counts::DAYS_AGO.format_for_language(lang, n));
+                assert_eq!(ago(n * 31_536_000), counts::YEARS_AGO.format_for_language(lang, n));
+            }
+        }
+    }
+
     #[test]
     fn calendar_handles_epoch_leap_day_and_year_boundary() {
         assert_eq!(super::calendar_date(0), (1970, 1, 1));

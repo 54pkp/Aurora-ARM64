@@ -1637,7 +1637,7 @@ fn w52_initial_family_running_retired_same_account_source_cannot_prove_idle() {
 }
 
 fn family_request(command: &Command) -> bool {
-    matches!(command, Command::LoadFamily { .. } | Command::RecheckFamilyCopies(_) | Command::ReadInitialFamilyRunning(_) | Command::CreateFamily { .. }
+    matches!(command, Command::LoadFamily { .. } | Command::LoadSettingsFamily { .. } | Command::RecheckFamilyCopies(_) | Command::ReadInitialFamilyRunning(_) | Command::CreateFamily { .. }
         | Command::RenameFamily { .. } | Command::InviteToFamily { .. }
         | Command::CancelFamilyInvite { .. } | Command::ResendFamilyInvite { .. }
         | Command::JoinFamily { .. } | Command::RemoveFromFamily { .. } | Command::DeleteFamily { .. }
@@ -7240,6 +7240,14 @@ impl ActiveFrozenDlc {
         sink(Event::DlcPlanReceipt { owner: self.plan.owner, login_epoch: self.plan.login_epoch,
             app_id: self.plan.app_id, ticket: self.plan.ticket, accepted });
     }
+
+    fn blocks_manual_pause(&self) -> bool {
+        self.receipt != Some(true)
+    }
+
+    fn review_expired_at(&self, now: std::time::Instant) -> bool {
+        self.receipt.is_none() && now >= self.expires
+    }
 }
 
 #[derive(Default)]
@@ -7872,24 +7880,58 @@ struct Online {
     prefix_setups: launch::odin_helper::PrefixSetups,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FreeToolReplyOutcome {
+    Accepted,
+    Refused,
+    TimedOut,
+    Unknown,
+}
+
+fn classify_free_license_response(
+    app_id: AppId,
+    result: Result<CMsgClientRequestFreeLicenseResponse, net::Error>,
+) -> (FreeToolReplyOutcome, Result<(), String>) {
+    match result {
+        // Steam answers OK even when it grants nothing (not free here).
+        Ok(r) if r.eresult() == 1 && (r.granted_appids.contains(&app_id) || !r.granted_packageids.is_empty()) => {
+            (FreeToolReplyOutcome::Accepted, Ok(()))
+        }
+        Ok(r) if r.eresult() == 1 => (
+            FreeToolReplyOutcome::Refused,
+            Err("Steam didn't add it: this game isn't free in your region, or you already have it.".to_string()),
+        ),
+        Ok(r) => (
+            FreeToolReplyOutcome::Refused,
+            Err(format!("Steam refused (error {})", r.eresult())),
+        ),
+        Err(net::Error::Timeout) => (
+            FreeToolReplyOutcome::TimedOut,
+            Err(net::Error::Timeout.to_string()),
+        ),
+        Err(e) => (FreeToolReplyOutcome::Unknown, Err(e.to_string())),
+    }
+}
+
 // The existing free-license command is a server-validated, no-purchase
 // request. A nonempty package reply is an acknowledgement, NOT entitlement.
-async fn request_free_only(conn:&Connection,app_id:AppId)->Result<(),String> {
+async fn request_free_only_typed(
+    conn: &Connection,
+    app_id: AppId,
+) -> (FreeToolReplyOutcome, Result<(), String>) {
     match conn.request(emsg::CLIENT_REQUEST_FREE_LICENSE, &CMsgClientRequestFreeLicense { appids: vec![app_id] }).await {
-        Ok(p) => match p.body::<CMsgClientRequestFreeLicenseResponse>() {
-            // Steam answers OK even when it grants nothing (not free here).
-            Ok(r) if r.eresult() == 1 && (r.granted_appids.contains(&app_id) || !r.granted_packageids.is_empty()) => Ok(()),
-            Ok(r) if r.eresult() == 1 => Err("Steam didn't add it: this game isn't free in your region, or you already have it.".to_string()),
-            Ok(r) => Err(format!("Steam refused (error {})", r.eresult())),
-            Err(e) => Err(e.to_string()),
-        },
-        Err(e) => Err(e.to_string()),
+        Ok(p) => classify_free_license_response(app_id, p.body::<CMsgClientRequestFreeLicenseResponse>()),
+        Err(e) => classify_free_license_response(app_id, Err(e)),
     }
+}
+
+async fn request_free_only(conn: &Connection, app_id: AppId) -> Result<(), String> {
+    request_free_only_typed(conn, app_id).await.1
 }
 
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
 struct FreeToolTicket {owner:SteamId,generation:u64,app_id:AppId}
-enum FreeToolEvent { Metadata(FreeToolTicket,Option<OwnedApp>), Reply(FreeToolTicket,bool), Timeout(FreeToolTicket) }
+enum FreeToolEvent { Metadata(FreeToolTicket,Option<OwnedApp>), Reply(FreeToolTicket,FreeToolReplyOutcome), Timeout(FreeToolTicket) }
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
 enum FreeToolStage { Metadata, Requesting, WaitingMembership }
 #[derive(Default)]
@@ -7901,6 +7943,9 @@ struct FreeToolGate {
     // cached OwnedApp can discharge this; only an accepted package receipt can.
     required:HashSet<(SteamId,AppId)>,
     active:HashMap<AppId,(FreeToolTicket,FreeToolStage,std::sync::Arc<()>)>,
+    // Ephemeral owner-scoped projection of the explicit request's latest state.
+    // Never grants ownership, never authorizes a retry, and resets on disconnect.
+    outcomes:HashMap<(SteamId,AppId),crate::download::FreeToolLicenseState>,
 }
 impl FreeToolGate {
     fn begin(&mut self,t:FreeToolTicket)->bool {
@@ -7923,18 +7968,67 @@ impl FreeToolGate {
         self.required.insert((t.owner,t.app_id));
         *stage=FreeToolStage::Requesting;Some(std::sync::Arc::downgrade(permit))
     }
-    fn reply(&mut self,t:FreeToolTicket,accepted:bool)->bool {
+    fn reply_outcome(&mut self,t:FreeToolTicket,outcome:FreeToolReplyOutcome)->bool {
+        use crate::download::FreeToolLicenseState as State;
         if !self.at(t,FreeToolStage::Requesting){return false;}
-        if !accepted {self.active.remove(&t.app_id);return false;}
-        self.active.get_mut(&t.app_id).unwrap().1=FreeToolStage::WaitingMembership;
+        match outcome {
+            FreeToolReplyOutcome::Accepted => {
+                self.outcomes.insert((t.owner,t.app_id),State::AwaitingMembership);
+                self.active.get_mut(&t.app_id).unwrap().1=FreeToolStage::WaitingMembership;
+                true
+            }
+            FreeToolReplyOutcome::Refused => {
+                self.active.remove(&t.app_id);
+                self.outcomes.insert((t.owner,t.app_id),State::Refused);
+                false
+            }
+            FreeToolReplyOutcome::TimedOut => {
+                self.active.remove(&t.app_id);
+                self.outcomes.insert((t.owner,t.app_id),State::TimedOut);
+                false
+            }
+            FreeToolReplyOutcome::Unknown => {
+                self.active.remove(&t.app_id);
+                self.outcomes.insert((t.owner,t.app_id),State::Unknown);
+                false
+            }
+        }
+    }
+    #[cfg(test)]
+    fn reply(&mut self,t:FreeToolTicket,accepted:bool)->bool {
+        self.reply_outcome(t, if accepted { FreeToolReplyOutcome::Accepted } else { FreeToolReplyOutcome::Refused })
+    }
+    fn timeout(&mut self,t:FreeToolTicket)->bool {
+        if !self.at(t,FreeToolStage::WaitingMembership){return false;}
+        self.forget(t.app_id);
+        self.outcomes.insert((t.owner,t.app_id),crate::download::FreeToolLicenseState::TimedOut);
         true
     }
+    fn outcome(&self,owner:SteamId,app_id:AppId)->Option<crate::download::FreeToolLicenseState> {
+        self.outcomes.get(&(owner,app_id)).copied()
+    }
+    fn clear_outcome(&mut self,owner:SteamId,app_id:AppId) {
+        self.outcomes.remove(&(owner,app_id));
+    }
+    fn accept_owned_apps(&mut self,owner:SteamId,owned:&HashSet<AppId>)->Vec<AppId> {
+        let mut confirmed:Vec<_>=self.required.iter().chain(self.outcomes.keys())
+            .filter_map(|&(o,id)|(o==owner && owned.contains(&id)).then_some(id))
+            .collect();
+        confirmed.sort_unstable();
+        confirmed.dedup();
+        for &id in &confirmed {
+            self.required.remove(&(owner,id));
+            self.outcomes.remove(&(owner,id));
+            self.forget(id);
+        }
+        confirmed
+    }
+    #[cfg(test)]
     fn accept_owned(&mut self,owner:SteamId,owned:&HashSet<AppId>) {
-        let confirmed:Vec<_>=self.required.iter().filter_map(|(o,id)|(*o==owner && owned.contains(id)).then_some(*id)).collect();
-        for id in confirmed {self.required.remove(&(owner,id));self.forget(id);}
+        let _ = self.accept_owned_apps(owner, owned);
     }
     fn forget(&mut self,id:AppId) {self.clicks.remove(&id);self.active.remove(&id);}
-    fn disconnect(&mut self) {self.clicks.clear();self.active.clear();}
+    fn disconnect(&mut self) {self.clicks.clear();self.active.clear();self.outcomes.clear();}
 }
 
 // Manual installs need independent, current-generation positive evidence.
@@ -13092,6 +13186,14 @@ async fn online(
                     let (conn, sink) = (st.conn.clone(), sink.clone());
                     tokio::spawn(async move { sink(Event::AccountSecurity(crate::account::security(&conn).await)) });
                 }
+                Some(Command::RetryCloudPending(key)) => {
+                    if st.live_social() && st.account != "demo"
+                        && key.owner == st.me && key.login_epoch == st.launch_epoch
+                        && st.generation.checked_add(1) == Some(key.connection)
+                        && key.read != 0 && st.cloud_pending_read.load(std::sync::atomic::Ordering::Relaxed) == key.read {
+                        st.send_pending_saves(sink);
+                    }
+                }
                 Some(ref cmd) if family_request(cmd) && st.link != Link::Online => continue,
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(ref cmd) if family_request(cmd) && issued <= st.family_since => continue,
@@ -13139,6 +13241,23 @@ async fn online(
                             let _ = reply.send(outcome);
                         });
                     }
+                }
+                Some(Command::LoadSettingsFamily { request, language }) => {
+                    if !st.live_social() || st.account == "demo"
+                        || st.me != request.owner || st.launch_epoch != request.epoch
+                        || !st.inventory_writes.matches_read_key(request.owner, &request.connection)
+                        || !request.take() { continue; }
+                    let (conn, me) = (st.conn.clone(), st.me);
+                    let sink = st.family_events.chat.clone();
+                    let turn = st.family_events.family_turn(family_gate.clone());
+                    tokio::spawn(async move {
+                        let Some(_guard) = turn.await else { return; };
+                        if !social_transport(Link::Online, me, conn.steam_id(), conn.is_logged_on() && !conn.is_closed()) { return; }
+                        let result = fetch_family(&conn, me, &language).await;
+                        // Keep established passive consumers and their authority unchanged.
+                        sink(Event::Family { steam_id: me, result: result.clone() });
+                        sink(Event::SettingsFamilyReadback { request, result });
+                    });
                 }
                 Some(Command::LoadFamily { language }) => {
                     let (conn, sink, me, family_gate) = (st.conn.clone(), st.family_events.events.clone(), st.me, family_gate.clone());
@@ -13396,6 +13515,7 @@ async fn online(
                         let expires = std::time::Instant::now() + std::time::Duration::from_secs(120);
                         let worker = crate::download::FrozenDlcWorker { language:language.clone(), plan: plan.clone(), live: live.clone(),
                             expires, ready: dlc_ready_tx.clone() };
+                        st.held.set_worker_frozen(Some(crate::download::FrozenWorkerStage::ReviewPending));
                         st.frozen_dlc_active = Some(ActiveFrozenDlc { language, plan, live, expires, receipt: None });
                         st.start_tracked_download(req, app, owned, sink, &dl_tx, Some(worker));
                     }
@@ -13454,6 +13574,12 @@ async fn online(
                 }
                 Some(Command::PauseDownload { app_id }) => {
                     if !st.active.as_ref().is_some_and(|(id, _)| *id == app_id) { continue; }
+                    if st.frozen_preparing_blocks_pause(app_id) {
+                        if st.frozen_dlc_active.as_ref().is_some_and(|r| r.review_expired_at(std::time::Instant::now())) {
+                            st.revoke_frozen_dlc(sink);
+                        }
+                        continue;
+                    }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     {
                         if !st.active_req.as_ref().is_some_and(|r| r.app_id == app_id) { continue; }
@@ -13825,7 +13951,7 @@ async fn online(
                 }
             },
             Some(event)=free_tool_rx.recv() => {
-                st.on_free_tool_event(event);
+                st.on_free_tool_event(event,sink);
                 st.pump(sink,&dl_tx);
             }
             Some(receipt)=manual_app_rx.recv() => {
@@ -13878,7 +14004,17 @@ async fn online(
                         let scope=ManualCatalogScope{owner,generation:st.generation,turn};
                         if st.manual_catalog.membership(scope,owned,complete) {
                             if let Some(m)=st.manual_catalog.membership.as_ref() {
-                                st.free_tools.accept_owned(st.me,&m.owned);
+                                let confirmed = st.free_tools.accept_owned_apps(st.me,&m.owned);
+                                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                                {
+                                    let mut cleared = false;
+                                    for id in confirmed {
+                                        cleared |= st.held.clear_free_tool_license(st.me, id);
+                                    }
+                                    if cleared { st.publish_held(sink); }
+                                }
+                                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                                let _ = confirmed;
                             }
                             st.pump(sink,&dl_tx);
                         }
@@ -13926,7 +14062,17 @@ async fn online(
                 }
                 st.cache_gaps = std::sync::Arc::new(gaps);
                 st.apps = apps.iter().map(|a| (a.app_id, a.clone())).collect();
-                st.free_tools.accept_owned(st.me, &st.apps.keys().copied().collect());
+                let confirmed = st.free_tools.accept_owned_apps(st.me, &st.apps.keys().copied().collect());
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    let mut cleared = false;
+                    for id in confirmed {
+                        cleared |= st.held.clear_free_tool_license(st.me, id);
+                    }
+                    if cleared { st.publish_held(sink); }
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let _ = confirmed;
                 let scope = library::StoreOsScope {
                     owner: st.me, generation: st.generation, epoch: st.launch_epoch, turn: license_turn,
                 };
@@ -14078,7 +14224,15 @@ async fn online(
                 if current {
                     let delivered = proof.advance.send(true).is_ok();
                     if let Some(r) = st.frozen_dlc_active.as_mut() { r.report(delivered, sink); }
-                    if !delivered { st.revoke_frozen_dlc(sink); }
+                    if delivered {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        {
+                            st.held.set_worker_frozen(Some(crate::download::FrozenWorkerStage::Accepted));
+                            st.publish_held(sink);
+                        }
+                    } else {
+                        st.revoke_frozen_dlc(sink);
+                    }
                 } else {
                     let _ = proof.advance.send(false);
                     if st.frozen_dlc_active.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(&r.plan, &proof.plan)) {
@@ -15790,14 +15944,27 @@ impl Online {
         { None }
     }
 
+    fn frozen_preparing_blocks_pause(&self, app_id: AppId) -> bool {
+        self.frozen_dlc_active
+            .as_ref()
+            .is_some_and(|r| r.plan.app_id == app_id && r.blocks_manual_pause())
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn apply_manual_download(&mut self, request: &crate::ManualDownloadRequest, sink: &Sink) {
         use std::sync::atomic::Ordering::Release;
         let Some((app, progress)) = &self.active else { return; };
-        let Some(req) = &self.active_req else { return; };
+        if self.active_req.is_none() { return; }
         let app = *app;
         let progress = progress.clone();
         let resume = request.intent.direction == crate::ManualDownloadDirection::Resume;
+        if !resume && self.frozen_preparing_blocks_pause(app) {
+            if self.frozen_dlc_active.as_ref().is_some_and(|r| r.review_expired_at(std::time::Instant::now())) {
+                self.revoke_frozen_dlc(sink);
+            }
+            return;
+        }
+        let Some(req) = &self.active_req else { return; };
         let online = self.link == Link::Online;
         let playing = self.download_gameplay();
         let req_app = req.app_id;
@@ -15834,7 +16001,8 @@ impl Online {
             || !grant.request.matches(self.me, worker) { return; }
         let blocked = progress.cancel.load(std::sync::atomic::Ordering::Acquire)
             || progress.ended.load(std::sync::atomic::Ordering::Acquire)
-            || matches!(progress.phase(), depot::Phase::Finishing | depot::Phase::Done);
+            || matches!(progress.phase(), depot::Phase::Finishing | depot::Phase::Done)
+            || self.frozen_preparing_blocks_pause(*id);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let blocked = blocked || self.held.manually_paused(*id) || self.held.paused_for_game(*id)
             || self.held.paused.is_some_and(|(app, _)| app == *id)
@@ -15848,7 +16016,7 @@ impl Online {
     fn refresh_active_throttle(&mut self, sink: &Sink) {
         let (playing, per_game) = crate::download::playing_gameplay_throttle(self.playing, &self.download_games);
         let Some((id, p)) = &self.active else { return };
-        let id = *id;
+        let (id, p) = (*id, p.clone());
         if !self.active_req.as_ref().is_some_and(|req| req.app_id == id)
             || p.cancel.load(std::sync::atomic::Ordering::Acquire)
             || p.ended.load(std::sync::atomic::Ordering::Acquire)
@@ -15857,9 +16025,17 @@ impl Online {
         if (!self.auto_paused && self.held.manually_paused(id)) || self.held.paused.is_some_and(|(held, _)| held == id) {
             self.throttle.owns_pause = false;
             p.limit_kbps.store(crate::download::speed_limit_kbps(), std::sync::atomic::Ordering::Release);
+            let cleared = self.held.worker().filter(|(worker, _)| *worker == id)
+                .is_some_and(|(_, job)| self.held.sync_game_pause(job, false, std::iter::empty()));
+            if cleared { self.save_downloads(sink); }
             return;
         }
         if self.throttle.owns_sleep() {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some((_, job)) = self.held.worker().filter(|(worker, _)| *worker == id)
+                && self.held.sync_game_pause(job, false, std::iter::empty()) {
+                self.save_downloads(sink);
+            }
             // Connectivity and gameplay cannot release a sleep pause. A wake
             // received offline stays pending until its exact worker is eligible.
             let worker = self.sleep_worker();
@@ -15869,7 +16045,7 @@ impl Online {
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
-                if crate::odin_install_finish::publishing(p) { return; }
+                if crate::odin_install_finish::publishing(&p) { return; }
                 let check = self.active_req.as_ref().and_then(|r| r.target.as_ref())
                     .ok_or(local::odin_storage::StorageError::ConfirmationRequired)
                     .and_then(|t| t.check(id));
@@ -15888,21 +16064,46 @@ impl Online {
         }
         let was_owned = self.throttle.owns_pause;
         let online = self.link == Link::Online;
-        if self.throttle.apply(p, playing, per_game,
+        if self.throttle.apply(&p, playing, per_game,
             self.auto_paused, online)
         {
             self.auto_paused = false;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some((_, job)) = self.held.worker().filter(|(worker, _)| *worker == id) {
+                self.held.sync_game_pause(job, false, std::iter::empty());
+            }
             self.resume_download(id, sink);
         } else if self.throttle.owns_pause {
             // Reconnect may not independently release a gameplay-owned pause.
             self.auto_paused = false;
-            if !was_owned {
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if let Some((worker, job)) = self.held.worker()
-                    && worker == id && let Some(game) = self.playing.or_else(|| self.download_games.iter().next().copied()) {
-                    // Publish the reason only after this specific worker claimed the pause.
-                    self.held.game_pause(job, game, true, false);
-                }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let marker_changed = self.held.worker().filter(|(worker, _)| *worker == id)
+                .is_some_and(|(_, job)| {
+                    // Sync the full active game set on this exact job every refresh.
+                    let games = self.playing.into_iter().chain(self.download_games.iter().copied());
+                    self.held.sync_game_pause(job, true, games)
+                });
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let marker_changed = false;
+            if !was_owned || marker_changed {
+                self.save_downloads(sink);
+            }
+        } else {
+            // Gameplay no longer owns the pause (e.g. last game exited while
+            // offline and throttle transferred ownership to NetworkLost).
+            // Never unpause offline; record connectivity ownership and clear
+            // the stale GameplayPolicy marker on this exact job.
+            let transferred_to_network = was_owned
+                && self.throttle.pause_origin() == Some(crate::download::PauseOrigin::NetworkLost);
+            if transferred_to_network {
+                self.auto_paused = true;
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let marker_changed = self.held.worker().filter(|(worker, _)| *worker == id)
+                .is_some_and(|(_, job)| self.held.sync_game_pause(job, false, std::iter::empty()));
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let marker_changed = false;
+            if transferred_to_network || marker_changed {
                 self.save_downloads(sink);
             }
         }
@@ -15974,6 +16175,9 @@ impl Online {
         self.queue.retain(|q| q.app_id != app_id);
         self.manual_requests.remove(&app_id);
         self.free_tools.forget(app_id);
+        self.free_tools.clear_outcome(self.me, app_id);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.held.clear_free_tool_license(self.me, app_id); }
         self.manual_catalog.cancel(app_id);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         self.restored_paused.remove(&app_id);
@@ -16063,7 +16267,9 @@ impl Online {
         }
     }
 
-    fn on_free_tool_event(&mut self,event:FreeToolEvent) {
+    fn on_free_tool_event(&mut self,event:FreeToolEvent,sink:&Sink) {
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = sink;
         let t=match &event {FreeToolEvent::Metadata(t,_)|FreeToolEvent::Reply(t,_)|FreeToolEvent::Timeout(t)=>*t};
         if t.owner!=self.me || t.generation!=self.generation {return;}
         match event {
@@ -16074,23 +16280,42 @@ impl Online {
                 let (conn,tx)=(self.conn.clone(),self.free_tool_tx.clone());
                 tokio::spawn(async move {
                     if permit.strong_count()==0 || conn.is_closed() || !conn.is_logged_on()
-                        || conn.steam_id()!=t.owner {let _=tx.send(FreeToolEvent::Reply(t,false));return;}
-                    let ok=matches!(tokio::time::timeout(Duration::from_secs(30),
-                        request_free_only(&conn,t.app_id)).await,Ok(Ok(())));
-                    let _=tx.send(FreeToolEvent::Reply(t,ok));
+                        || conn.steam_id()!=t.owner {let _=tx.send(FreeToolEvent::Reply(t,FreeToolReplyOutcome::Unknown));return;}
+                    let outcome = match tokio::time::timeout(Duration::from_secs(30),
+                        request_free_only_typed(&conn,t.app_id)).await {
+                        Ok((outcome, _)) => outcome,
+                        Err(_) => FreeToolReplyOutcome::TimedOut,
+                    };
+                    let _=tx.send(FreeToolEvent::Reply(t,outcome));
                 });
             }
-            FreeToolEvent::Reply(_,accepted)=>{
-                if self.free_tools.reply(t,accepted) {
+            FreeToolEvent::Reply(_,outcome)=>{
+                if self.free_tools.reply_outcome(t,outcome) {
                     // A grant reply never publishes membership. Bound the wait
                     // for an independently resolved license-list notification.
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if self.me != 0 && self.launch_epoch != 0 {
+                        self.held.set_free_tool_license(crate::download::FreeToolLicenseProjection {
+                            owner: self.me,
+                            login_epoch: self.launch_epoch,
+                            app_id: t.app_id,
+                            row_id: None,
+                            state: crate::download::FreeToolLicenseState::AwaitingMembership,
+                        });
+                        self.publish_held(sink);
+                    }
                     let tx=self.free_tool_tx.clone();
                     tokio::spawn(async move {tokio::time::sleep(Duration::from_secs(60)).await;
                         let _=tx.send(FreeToolEvent::Timeout(t));});
                 }
             }
             FreeToolEvent::Timeout(_)=>{
-                if self.free_tools.at(t,FreeToolStage::WaitingMembership){self.free_tools.forget(t.app_id);}
+                if self.free_tools.timeout(t) {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if self.held.clear_free_tool_license(self.me, t.app_id) {
+                        self.publish_held(sink);
+                    }
+                }
             }
         }
     }
@@ -16207,12 +16432,43 @@ impl Online {
         let mut old=std::mem::take(&mut self.queue);
         while let Some(req)=old.pop_front(){
             if !denied.contains(&req.app_id){self.queue.push_back(req);continue;}
-            self.manual_requests.remove(&req.app_id);
-            self.manual_catalog.cancel(req.app_id);
+            let app_id = req.app_id;
+            let free_tool_state = self.free_tools.required.contains(&(self.me, app_id)).then(|| {
+                self.free_tools
+                    .outcome(self.me, app_id)
+                    .filter(|state| *state != crate::download::FreeToolLicenseState::AwaitingMembership)
+                    .unwrap_or(crate::download::FreeToolLicenseState::Unknown)
+            });
+            self.manual_requests.remove(&app_id);
+            self.manual_catalog.cancel(app_id);
             #[cfg(all(target_os="linux",target_arch="aarch64"))]
-            self.held.hold(req,crate::download::held::Reason::NotReady);
+            {
+                let row_id = self.held.hold(req,crate::download::held::Reason::NotReady);
+                if let Some(state) = free_tool_state && self.me != 0 && self.launch_epoch != 0 {
+                    self.held.set_free_tool_license(crate::download::FreeToolLicenseProjection {
+                        owner: self.me,
+                        login_epoch: self.launch_epoch,
+                        app_id,
+                        row_id: Some(row_id),
+                        state,
+                    });
+                } else {
+                    self.held.clear_free_tool_license(self.me, app_id);
+                }
+            }
             #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
-            sink(Event::DownloadFinished{app_id:req.app_id,result:Err("This game is not in the current owned license inventory.".into())});
+            {
+                let msg = match free_tool_state {
+                    Some(crate::download::FreeToolLicenseState::Refused) =>
+                        "Steam refused the free license request for this tool.",
+                    Some(crate::download::FreeToolLicenseState::TimedOut) =>
+                        "Timed out waiting for Steam to confirm the free license for this tool.",
+                    Some(crate::download::FreeToolLicenseState::Unknown) =>
+                        "Could not confirm the free license request for this tool.",
+                    _ => "This game is not in the current owned license inventory.",
+                };
+                sink(Event::DownloadFinished{app_id,result:Err(msg.into())});
+            }
         }
         self.save_downloads(sink);
     }
@@ -16511,6 +16767,8 @@ impl Online {
                         review.live.store(false, std::sync::atomic::Ordering::Release);
                         review.report(false, sink);
                     }
+                    self.held.finish(app_id, None, false);
+                    self.publish_held(sink);
                 } else {
                     // Contention after selection is not a download failure.
                     self.queue.push_front(req);
@@ -16704,7 +16962,9 @@ impl Online {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn held_persisted_pause(&self) -> bool {
         self.active.as_ref().is_some_and(|(id, p)| self.held.manually_paused(*id)
-            || (!self.auto_paused && !self.throttle.owns_pause && !self.throttle.owns_sleep() && !self.held.paused_for_game(*id)
+            || (!self.auto_paused && !self.throttle.owns_pause
+                && self.throttle.pause_origin() != Some(crate::download::PauseOrigin::NetworkLost)
+                && !self.throttle.owns_sleep() && !self.held.paused_for_game(*id)
                 && p.paused.load(std::sync::atomic::Ordering::Relaxed)))
     }
 
@@ -16718,7 +16978,14 @@ impl Online {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn save_downloads(&mut self, sink: &Sink) {
         self.held.refresh_queue_revision();
-        self.held.unsaved = self.persist_held().is_err();
+        let saved = self.persist_held().is_ok();
+        self.held.unsaved = !saved;
+        let worker_persisted = saved
+            && self.frozen_dlc_active.is_none()
+            && self.active_req.as_ref().is_some_and(|req| {
+                self.held.worker().is_some_and(|(id, _)| id == req.app_id)
+            });
+        self.held.set_worker_persisted(worker_persisted);
         self.publish_held(sink);
     }
 
@@ -19387,8 +19654,11 @@ impl Online {
         self.manual_requests.clear();
         self.free_tools.disconnect();
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
-        for req in self.queue.iter_mut().chain(self.held.rows.iter_mut().map(|r|&mut r.request)) {
-            if let Some(t)=req.target.as_mut() { t.retry=None; t.pending_retry=None; }
+        {
+            self.held.clear_all_free_tool_licenses();
+            for req in self.queue.iter_mut().chain(self.held.rows.iter_mut().map(|r|&mut r.request)) {
+                if let Some(t)=req.target.as_mut() { t.retry=None; t.pending_retry=None; }
+            }
         }
     }
 
@@ -20915,6 +21185,11 @@ fn invite_link(app_id: AppId, connect: &str) -> String {
 /// members/inviters, and emit `Event::Family`.
 async fn reload_family(gate: &tokio::sync::Mutex<()>, conn: &Connection, sink: &Sink, me: SteamId, language: &str) {
     let _guard = gate.lock().await;
+    let result = fetch_family(conn, me, language).await;
+    sink(Event::Family { steam_id: me, result });
+}
+
+async fn fetch_family(conn: &Connection, me: SteamId, language: &str) -> Result<model::FamilyStatus,String> {
     let r = crate::account::family(conn, me, language).await;
     if let Ok(f) = &r {
         let mut ids: Vec<SteamId> = f.invites.iter().map(|i| i.inviter).collect();
@@ -20926,7 +21201,7 @@ async fn reload_family(gate: &tokio::sync::Mutex<()>, conn: &Connection, sink: &
             let _ = conn.send(emsg::CLIENT_REQUEST_FRIEND_DATA, &CMsgClientRequestFriendData { persona_state_requested: Some(PERSONA_FLAGS), friends: ids });
         }
     }
-    sink(Event::Family { steam_id: me, result: r });
+    r
 }
 
 #[cfg(test)]
@@ -21390,5 +21665,166 @@ mod m27b_direct_wire_tests {
         assert!(direct_history_rows(me,peer,Some((30,2)),response(&[(30,3,12,"forward")])).is_none());
         assert!(direct_history_rows(me,peer,None,response(&[(12,0,13,"foreign")])).is_none());
         assert!(direct_history_rows(me,peer,None,response(&[(12,0,12,"other"),(12,0,12,"conflict")])).is_none());
+    }
+}
+
+#[cfg(test)]
+mod m29d_dl_exit_hold_tests {
+    use super::*;
+    use crate::download::{
+        FreeToolLicenseState, FrozenDlcPlan, InstallRequest, PauseOrigin, WorkerThrottle,
+    };
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn m29d_frozen_preparing_blocks_manual_pause_and_expires_after_180s_without_persisting() {
+        let root = if cfg!(windows) { "C:/fixture" } else { "/fixture" };
+        let plan = Arc::new(FrozenDlcPlan {
+            owner: 7, login_epoch: 9, app_id: 42, ticket: 10,
+            request: InstallRequest {
+                app_id: 42, library: root.into(), steam_root: root.into(),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                target: None,
+                branch: "public".into(), language: "english".into(), platform: "linux".into(),
+                skip_dlc: vec![], add_dlc: vec![44],
+            },
+            installed_build: 22,
+            depot_manifests: vec![(5, 20)],
+            target_manifests: vec![(5, 21)],
+        });
+        let started = Instant::now();
+        let mut pending = ActiveFrozenDlc {
+            language: None,
+            plan: plan.clone(),
+            live: Arc::new(AtomicBool::new(true)),
+            expires: started + Duration::from_secs(120),
+            receipt: None,
+        };
+        assert!(pending.blocks_manual_pause());
+        assert!(!pending.review_expired_at(started + Duration::from_secs(119)));
+        assert!(pending.review_expired_at(started + Duration::from_secs(180)));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink: Sink = Arc::new(move |ev| { let _ = tx.send(ev); });
+        pending.report(true, &sink);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::DlcPlanReceipt { owner: 7, login_epoch: 9, app_id: 42, ticket: 10, accepted: true })
+        ));
+        // Accepted frozen job is no longer subject to the 120s preparing review timeout.
+        assert!(!pending.blocks_manual_pause());
+        assert!(!pending.review_expired_at(started + Duration::from_secs(180)));
+        assert!(pending.live.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn m29d_free_tool_outcomes_distinguish_waiting_refused_timeout_unknown_and_later_owned_receipt() {
+        let mut gate = FreeToolGate::default();
+        let owner = 17;
+        let tool = |id| OwnedApp { app_id: id, kind: "tool".into(), ..Default::default() };
+
+        // 1. Refused free-license reply keeps required & once-per-login limit, records Refused.
+        let t_refused = FreeToolTicket { owner, generation: 1, app_id: 1001 };
+        gate.clicks.insert(1001);
+        assert!(gate.begin(t_refused));
+        assert!(gate.offer(t_refused, Some(&tool(1001))).is_some());
+        assert!(!gate.reply_outcome(t_refused, FreeToolReplyOutcome::Refused));
+        assert_eq!(gate.outcome(owner, 1001), Some(FreeToolLicenseState::Refused));
+        assert!(gate.required.contains(&(owner, 1001)));
+        gate.clicks.insert(1001);
+        assert!(!gate.begin(FreeToolTicket { generation: 2, ..t_refused }));
+
+        // 2. Accepted reply enters WaitingMembership (AwaitingMembership), then 60s timeout -> TimedOut.
+        let t_timeout = FreeToolTicket { owner, generation: 1, app_id: 1002 };
+        gate.clicks.insert(1002);
+        assert!(gate.begin(t_timeout));
+        assert!(gate.offer(t_timeout, Some(&tool(1002))).is_some());
+        assert!(gate.reply_outcome(t_timeout, FreeToolReplyOutcome::Accepted));
+        assert_eq!(gate.outcome(owner, 1002), Some(FreeToolLicenseState::AwaitingMembership));
+        assert!(gate.required.contains(&(owner, 1002)));
+        assert!(gate.timeout(t_timeout));
+        assert_eq!(gate.outcome(owner, 1002), Some(FreeToolLicenseState::TimedOut));
+        assert!(gate.required.contains(&(owner, 1002)));
+        assert!(!gate.active.contains_key(&1002));
+        // Stale timeout cannot fire twice or alter another generation.
+        assert!(!gate.timeout(t_timeout));
+
+        // 3. Transport/unknown reply records Unknown without granting ownership.
+        let t_unknown = FreeToolTicket { owner, generation: 1, app_id: 1003 };
+        gate.clicks.insert(1003);
+        assert!(gate.begin(t_unknown));
+        assert!(gate.offer(t_unknown, Some(&tool(1003))).is_some());
+        assert!(!gate.reply_outcome(t_unknown, FreeToolReplyOutcome::Unknown));
+        assert_eq!(gate.outcome(owner, 1003), Some(FreeToolLicenseState::Unknown));
+
+        // 4. Independent owned receipt for wrong owner does nothing; right owner clears required & outcome
+        // while keeping attempted once-per-login bound intact.
+        assert!(gate.accept_owned_apps(owner + 1, &HashSet::from([1001, 1002, 1003])).is_empty());
+        assert_eq!(gate.outcome(owner, 1002), Some(FreeToolLicenseState::TimedOut));
+        let confirmed = gate.accept_owned_apps(owner, &HashSet::from([1002]));
+        assert_eq!(confirmed, vec![1002]);
+        assert!(!gate.required.contains(&(owner, 1002)));
+        assert_eq!(gate.outcome(owner, 1002), None);
+        assert_eq!(gate.outcome(owner, 1001), Some(FreeToolLicenseState::Refused));
+        gate.clicks.insert(1002);
+        assert!(!gate.begin(FreeToolTicket { generation: 2, ..t_timeout }));
+
+        // 5. Response classification maps EResult refusal vs timeout vs transport unknown cleanly.
+        let mut refused_resp = CMsgClientRequestFreeLicenseResponse::default();
+        refused_resp.eresult = Some(15);
+        assert_eq!(classify_free_license_response(1001, Ok(refused_resp)).0, FreeToolReplyOutcome::Refused);
+        let mut empty_ok = CMsgClientRequestFreeLicenseResponse::default();
+        empty_ok.eresult = Some(1);
+        assert_eq!(classify_free_license_response(1001, Ok(empty_ok)).0, FreeToolReplyOutcome::Refused);
+        let mut granted = CMsgClientRequestFreeLicenseResponse::default();
+        granted.eresult = Some(1);
+        granted.granted_appids.push(1001);
+        assert_eq!(classify_free_license_response(1001, Ok(granted)).0, FreeToolReplyOutcome::Accepted);
+        assert_eq!(classify_free_license_response(1001, Err(net::Error::Timeout)).0, FreeToolReplyOutcome::TimedOut);
+        assert_eq!(classify_free_license_response(1001, Err(net::Error::Disconnected)).0, FreeToolReplyOutcome::Unknown);
+
+        // 6. Disconnect retires ephemeral outcomes without resetting attempted/required.
+        gate.disconnect();
+        assert_eq!(gate.outcome(owner, 1001), None);
+        assert!(gate.required.contains(&(owner, 1001)));
+        assert!(gate.attempted.contains(&(owner, 1001)));
+    }
+
+    #[test]
+    fn m29d_two_game_rotation_offline_exit_transfers_to_network_pause_without_stealing_manual() {
+        let p = depot::Progress::default();
+        let mut throttle = WorkerThrottle::default();
+        // Game 1 starts -> gameplay owns pause.
+        assert!(!throttle.apply(&p, true, crate::download::GameplayThrottleOverride::NeverAllow, false, true));
+        assert!(throttle.owns_pause);
+        assert_eq!(throttle.pause_origin(), Some(PauseOrigin::InGame));
+        assert!(p.paused.load(Ordering::Acquire));
+
+        // Game 2 rotates in while Game 1 exits -> still gameplay pause.
+        assert!(!throttle.apply(&p, true, crate::download::GameplayThrottleOverride::NeverAllow, false, true));
+        assert!(throttle.owns_pause);
+        assert_eq!(throttle.pause_origin(), Some(PauseOrigin::InGame));
+
+        // Last game exits while offline -> transfers to NetworkLost, owns_pause=false, stays paused.
+        let was_owned = throttle.owns_pause;
+        assert!(!throttle.apply(&p, false, crate::download::GameplayThrottleOverride::UseGlobal, false, false));
+        assert!(was_owned && !throttle.owns_pause);
+        assert_eq!(throttle.pause_origin(), Some(PauseOrigin::NetworkLost));
+        assert!(p.paused.load(Ordering::Acquire));
+
+        // Still reconnecting (offline) -> remains paused as NetworkLost.
+        assert!(!throttle.apply(&p, false, crate::download::GameplayThrottleOverride::UseGlobal, true, false));
+        assert!(!throttle.owns_pause);
+        assert_eq!(throttle.pause_origin(), Some(PauseOrigin::NetworkLost));
+
+        // Explicit manual pause is never stolen by gameplay or released by reconnect.
+        throttle.manual(false, false);
+        assert_eq!(throttle.pause_origin(), Some(PauseOrigin::User));
+        assert!(!throttle.apply(&p, true, crate::download::GameplayThrottleOverride::NeverAllow, false, true));
+        assert!(!throttle.owns_pause);
+        assert_eq!(throttle.pause_origin(), Some(PauseOrigin::User));
+        assert!(!throttle.apply(&p, false, crate::download::GameplayThrottleOverride::UseGlobal, true, true));
+        assert_eq!(throttle.pause_origin(), Some(PauseOrigin::User));
     }
 }

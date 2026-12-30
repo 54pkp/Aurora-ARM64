@@ -320,6 +320,77 @@ pub fn trf_for_code(code: &str, english: &'static str, args: &[(&str, String)]) 
     trf_for_language(Lang::from_code_or_default(code), english, args)
 }
 
+/// Cardinal forms for the non-negative integer counts displayed by this UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluralCategory {
+    One,
+    Few,
+    Many,
+    Other,
+}
+
+/// Integer cardinal rules for the supported locales. This is not a decimal or ordinal API.
+pub const fn plural_category(lang: Lang, n: u64) -> PluralCategory {
+    use PluralCategory::*;
+    match lang {
+        Lang::English | Lang::Spanish => if n == 1 { One } else { Other },
+        Lang::French => if n <= 1 { One } else { Other },
+        Lang::SimplifiedChinese => Other,
+        Lang::Russian => match (n % 10, n % 100) {
+            (1, tail) if tail != 11 => One,
+            (2..=4, 12..=14) => Many,
+            (2..=4, _) => Few,
+            _ => Many,
+        },
+    }
+}
+
+/// A count-bearing family of catalog keys. Each template has the same `{n}` slot.
+/// English fallback always agrees with the *English* count, even for a Russian 21.
+#[derive(Clone, Copy)]
+pub struct PluralForms {
+    pub one: &'static str,
+    pub few: &'static str,
+    pub many: &'static str,
+    pub other: &'static str,
+}
+
+impl PluralForms {
+    pub fn format(self, n: u64) -> String {
+        self.format_for_language(language(), n)
+    }
+
+    pub fn format_for_language(self, lang: Lang, n: u64) -> String {
+        let key = match plural_category(lang, n) {
+            PluralCategory::One => self.one,
+            PluralCategory::Few => self.few,
+            PluralCategory::Many => self.many,
+            PluralCategory::Other => self.other,
+        };
+        let english = if n == 1 { self.one } else { self.other };
+        let base = rebrand(strip_context(english));
+        let template = lookup(lang, key).filter(|s| placeholders_compatible(base, s)).unwrap_or(base);
+        format_placeholders(template, &[("n", n.to_string())])
+    }
+}
+
+/// Count messages shared by the relative clock and cloud-file views. Keep the usual
+/// English-text-as-key convention; `|few` distinguishes the additional Russian form.
+pub mod counts {
+    use super::PluralForms;
+    macro_rules! forms {
+        ($one:literal, $plural:literal) => {
+            PluralForms { one: $one, few: concat!($plural, "|few"), many: $plural, other: $plural }
+        };
+    }
+    pub const DAYS_AGO: PluralForms = forms!("{n} day ago", "{n} days ago");
+    pub const MONTHS_AGO: PluralForms = forms!("{n} month ago", "{n} months ago");
+    pub const YEARS_AGO: PluralForms = forms!("{n} year ago", "{n} years ago");
+    pub const FILES: PluralForms = forms!("{n} file", "{n} files");
+    pub const MORE_FILES: PluralForms = forms!("and {n} more file", "and {n} more files");
+    pub const CONFLICT_REVIEW: PluralForms = forms!("{n} conflicting file · Review before syncing", "{n} conflicting files · Review before syncing");
+}
+
 #[macro_export]
 macro_rules! t {
     ($s:literal) => {
@@ -330,6 +401,9 @@ macro_rules! t {
     ($s:literal, @lang $lang:expr $(,)?) => {
         $crate::tr_for_language($lang, $s)
     };
+    ($s:literal, @lang $lang:expr, $($k:ident = $v:expr),+ $(,)?) => {
+        $crate::trf_for_language($lang, $s, &[$((stringify!($k), ($v).to_string())),+])
+    };
     ($s:literal, $($k:ident = $v:expr),+ $(,)?) => {
         $crate::trf($s, &[$((stringify!($k), ($v).to_string())),+])
     };
@@ -338,6 +412,83 @@ macro_rules! t {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m29d_count_messages_use_integer_cardinals_in_all_five_languages() {
+        use counts::*;
+        use PluralCategory::{Few, Many, One, Other};
+        let messages = [DAYS_AGO, MONTHS_AGO, YEARS_AGO, FILES, MORE_FILES, CONFLICT_REVIEW];
+        // Index 0: one; 1: few; 2: many/other. Independent fixture, including all teens.
+        const N: [u64; 18] = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 21, 22, 25, 101, 111, 112, 114, u64::MAX];
+        const EN_ES: [usize; 18] = [2, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2];
+        const FR: [usize; 18] = [0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2];
+        const RU: [usize; 18] = [2, 0, 1, 1, 1, 2, 2, 2, 2, 2, 0, 1, 2, 0, 2, 2, 2, 2];
+        const ZH: [usize; 18] = [2; 18];
+        for (lang, forms, texts) in [
+            (Lang::English, EN_ES, [
+                ["{n} day ago", "", "{n} days ago"],
+                ["{n} month ago", "", "{n} months ago"],
+                ["{n} year ago", "", "{n} years ago"],
+                ["{n} file", "", "{n} files"],
+                ["and {n} more file", "", "and {n} more files"],
+                ["{n} conflicting file · Review before syncing", "", "{n} conflicting files · Review before syncing"],
+            ]),
+            (Lang::French, FR, [
+                ["il y a {n} jour", "", "il y a {n} jours"],
+                ["il y a {n} mois", "", "il y a {n} mois"],
+                ["il y a {n} an", "", "il y a {n} ans"],
+                ["{n} fichier", "", "{n} fichiers"],
+                ["et {n} autre fichier", "", "et {n} autres fichiers"],
+                ["{n} fichier en conflit · Examiner avant de synchroniser", "", "{n} fichiers en conflit · Examiner avant de synchroniser"],
+            ]),
+            (Lang::Spanish, EN_ES, [
+                ["hace {n} día", "", "hace {n} días"],
+                ["hace {n} mes", "", "hace {n} meses"],
+                ["hace {n} año", "", "hace {n} años"],
+                ["{n} archivo", "", "{n} archivos"],
+                ["y {n} archivo más", "", "y {n} archivos más"],
+                ["{n} archivo en conflicto · Revisar antes de sincronizar", "", "{n} archivos en conflicto · Revisar antes de sincronizar"],
+            ]),
+            (Lang::Russian, RU, [
+                ["{n} день назад", "{n} дня назад", "{n} дней назад"],
+                ["{n} месяц назад", "{n} месяца назад", "{n} месяцев назад"],
+                ["{n} год назад", "{n} года назад", "{n} лет назад"],
+                ["{n} файл", "{n} файла", "{n} файлов"],
+                ["и ещё {n} файл", "и ещё {n} файла", "и ещё {n} файлов"],
+                ["{n} файл с конфликтом · Проверьте перед синхронизацией", "{n} файла с конфликтом · Проверьте перед синхронизацией", "{n} файлов с конфликтом · Проверьте перед синхронизацией"],
+            ]),
+            (Lang::SimplifiedChinese, ZH, [
+                ["", "", "{n} 天前"],
+                ["", "", "{n} 个月前"],
+                ["", "", "{n} 年前"],
+                ["", "", "{n} 个文件"],
+                ["", "", "另有 {n} 个文件"],
+                ["", "", "{n} 个冲突文件 · 同步前请先查看"],
+            ]),
+        ] {
+            for (n, slot) in N.into_iter().zip(forms) {
+                let category = match slot { 0 => One, 1 => Few, _ if lang == Lang::Russian => Many, _ => Other };
+                assert_eq!(plural_category(lang, n), category, "{lang:?} / {n}");
+                for (message, variants) in messages.iter().zip(&texts) {
+                    assert_eq!(message.format_for_language(lang, n), variants[slot].replace("{n}", &n.to_string()),
+                        "{lang:?} / {n} / {}", message.other);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m29d_missing_forms_fall_back_using_english_cardinals() {
+        let missing = PluralForms {
+            one: "{n} apple|absent one", few: "{n} apples|absent few",
+            many: "{n} apples|absent many", other: "{n} apples|absent other",
+        };
+        assert_eq!(missing.format_for_language(Lang::French, 0), "0 apples");
+        assert_eq!(missing.format_for_language(Lang::Russian, 1), "1 apple");
+        assert_eq!(missing.format_for_language(Lang::Russian, 21), "21 apples");
+        assert_eq!(missing.format_for_language(Lang::Russian, 22), "22 apples");
+        assert_eq!(missing.format_for_language(Lang::SimplifiedChinese, 1), "1 apple");
+    }
 
     #[test]
     fn falls_back_and_formats() {

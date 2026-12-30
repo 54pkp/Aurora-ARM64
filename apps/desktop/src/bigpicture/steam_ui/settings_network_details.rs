@@ -2368,33 +2368,82 @@ mod tests {
             settings_paint::publish_native_text_scale(&ctx, 150);
             let mut focus = Focus::default();
             focus.current = Some(target);
-            for (snapshot, expected_status, expected_name, expected_ip) in [
-                (&old, old_status.as_str(), ssid, "192.0.2.27/24"),
-                (&withdrawn, pending_status.as_str(), t!("Unknown"), t!("Unknown")),
-                (&replacement, new_status.as_str(), ssid, "198.51.100.27/24"),
+            for (snapshot, expected_status, expected_name, expected_routes) in [
+                (&old, old_status.as_str(), ssid, ["192.0.2.27/24", "192.0.2.1", "192.0.2.53"]),
+                (&withdrawn, pending_status.as_str(), t!("Unknown"), [t!("Unknown"); 3]),
+                (&replacement, new_status.as_str(), ssid, [
+                    "198.51.100.27/24", "198.51.100.1", "198.51.100.53",
+                ]),
             ] {
                 let fields = project(snapshot);
                 assert_eq!(fields[0].value, expected_status);
                 assert_eq!(fields[1].value, expected_name);
-                assert_eq!(fields[2].value, expected_ip);
-                let mut output = ctx.run_ui(
-                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-                    |ui| {
-                        focus.begin(ui, None, false);
-                        let result = draw(ui, &mut focus, pane, pane.x_range(),
-                            pane.top(), scale, true, Place::Page, snapshot);
-                        assert_eq!(result.action, None);
-                        assert_eq!(focus.current, Some(target));
-                        assert!(pane.contains_rect(focus.focused().expect("actual readout row").0));
-                    },
-                );
-                output.textures_delta.clear();
-                assert!(output.shapes.iter().any(|entry| matches!(&entry.shape, Shape::Text(text)
-                    if text.galley.job.text == expected_status)));
-                if !snapshot.address_receipt_current {
-                    assert!(!output.shapes.iter().any(|entry| matches!(&entry.shape, Shape::Text(text)
-                        if text.galley.job.text == old_status || text.galley.job.text == ssid)));
+                for (field, expected) in fields[2..5].iter().zip(expected_routes) {
+                    assert_eq!(field.value, expected, "route field {}", field.key);
                 }
+
+                let mut frame = |offset: f32, pressed| {
+                    let origin = pane.top() - offset;
+                    let mut focused = Rect::NOTHING;
+                    let mut extent = 0.0;
+                    let mut requested_reveal = false;
+                    let mut output = ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                        |ui| {
+                            focus.begin(ui, None, pressed);
+                            let result = draw(ui, &mut focus, pane, pane.x_range(),
+                                origin, scale, true, Place::Page, snapshot);
+                            assert_eq!(result.action, None);
+                            assert_eq!(result.readout_scroll, None, "the SSID alone fits in the pane");
+                            assert_eq!(focus.current, Some(target));
+                            let (row, place) = focus.focused().expect("actual readout row");
+                            assert_eq!(place, Place::Page);
+                            focused = row;
+                            extent = result.next_y - origin;
+                            requested_reveal = focus.moved;
+                        },
+                    );
+                    output.textures_delta.clear();
+                    (focused, extent, requested_reveal, output.shapes)
+                };
+
+                // Keep testing the actual status paint at the top. At large V/T, the
+                // wrapped status plus SSID need not fit at that same scroll offset.
+                let (row, extent, reveal, top_shapes) = frame(0.0, true);
+                assert!(top_shapes.iter().any(|entry| has_value(&entry.shape, expected_status)));
+                let assert_no_retired_paint = |shapes: &[egui::epaint::ClippedShape]| {
+                    let old_values = [
+                        old_status.as_str(), "192.0.2.27/24", "192.0.2.1", "192.0.2.53",
+                    ];
+                    let paints = |value| shapes.iter().any(|entry| matches!(&entry.shape,
+                        Shape::Text(text) if text.galley.job.text == value));
+                    if expected_status != old_status.as_str() {
+                        for value in old_values {
+                            assert!(!paints(value), "must not paint retired readout {value}");
+                        }
+                    }
+                    if !snapshot.address_receipt_current {
+                        assert!(!paints(ssid), "must not paint the retired receipt's SSID");
+                    }
+                };
+                assert_no_retired_paint(&top_shapes);
+
+                let (row, shown_shapes) = if pane.contains_rect(row) {
+                    (row, top_shapes)
+                } else {
+                    assert!(reveal, "confirm requests a reveal of the same SSID");
+                    let mut scroll = crate::bigpicture::focus::Scroller::default();
+                    scroll.reveal(row.top() - pane.top(), row.bottom() - pane.top(),
+                        pane.height(), 16.0 * scale);
+                    scroll.clamp(extent, pane.height());
+                    assert!(scroll.target > 0.0);
+                    let (shown, _, _, shapes) = frame(scroll.target, false);
+                    (shown, shapes)
+                };
+                assert!(pane.contains_rect(row), "the same SSID is fully revealed at V={scale}");
+                assert!(shown_shapes.iter().any(|entry| entry.clip_rect == row
+                    && has_value(&entry.shape, expected_name)));
+                assert_no_retired_paint(&shown_shapes);
             }
         }
     }

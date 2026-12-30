@@ -10,7 +10,7 @@
 
 use egui::ColorImage;
 use egui::load::{BytesPoll, ImageLoadResult, ImageLoader, ImagePoll, LoadError, SizeHint};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -87,6 +87,118 @@ impl ScrollCover<'_> {
     }
 }
 
+/// Exact entries remain the sole owners. This secondary index contains only
+/// keys of current unblurred portrait covers, grouped by their full source URI.
+/// It lives under the same cache lock and every structural mutation goes
+/// through these methods. No decoded pixels, texture IDs, generation tokens,
+/// or lifetime/budget accounting belong to the index. Ordered sets visit only
+/// live keys, even after churn; no sparse-table capacity scan or arbitrary
+/// candidate cutoff can alter the existing ranking.
+pub(crate) struct CoverEntries<V> {
+    entries: HashMap<String, V>,
+    by_source: HashMap<String, BTreeSet<String>>,
+    #[cfg(test)]
+    candidate_visits: std::cell::Cell<usize>,
+}
+
+impl<V> Default for CoverEntries<V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            by_source: HashMap::new(),
+            #[cfg(test)]
+            candidate_visits: Default::default(),
+        }
+    }
+}
+
+// Read-only map access; deliberately no DerefMut or entry() bypass.
+impl<V> std::ops::Deref for CoverEntries<V> {
+    type Target = HashMap<String, V>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl<V> CoverEntries<V> {
+    pub(crate) fn get_mut(&mut self, uri: &str) -> Option<&mut V> {
+        self.entries.get_mut(uri)
+    }
+
+    pub(crate) fn insert(&mut self, uri: String, entry: V) -> Option<V> {
+        if !self.entries.contains_key(&uri)
+            && let Some(cover) = scroll_cover(&uri)
+        {
+            self.by_source.entry(cover.source.to_owned()).or_default().insert(uri.clone());
+        }
+        self.entries.insert(uri, entry)
+    }
+
+    fn unindex(index: &mut HashMap<String, BTreeSet<String>>, uri: &str) {
+        let Some(cover) = scroll_cover(uri) else { return };
+        if let Some(owners) = index.get_mut(cover.source) {
+            owners.remove(uri);
+            if owners.is_empty() {
+                index.remove(cover.source);
+            }
+        }
+    }
+
+    pub(crate) fn remove(&mut self, uri: &str) -> Option<V> {
+        let removed = self.entries.remove(uri);
+        if removed.is_some() {
+            Self::unindex(&mut self.by_source, uri);
+        }
+        removed
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&String, &mut V) -> bool) {
+        let index = &mut self.by_source;
+        self.entries.retain(|uri, entry| {
+            let retained = keep(uri, entry);
+            if !retained {
+                Self::unindex(index, uri);
+            }
+            retained
+        });
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.by_source.clear();
+    }
+
+    pub(crate) fn candidates<'a>(
+        &'a self, source: &'a str,
+    ) -> impl Iterator<Item = (&'a String, &'a V)> + 'a {
+        self.by_source.get(source).into_iter().flat_map(|owners| owners.iter())
+            .filter_map(move |uri| {
+                // Count visits on the actual lazy selection iterator, even on
+                // short-circuiting decode competition. Not on a parallel test path.
+                #[cfg(test)]
+                self.candidate_visits.set(self.candidate_visits.get() + 1);
+                self.entries.get_key_value(uri)
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_candidate_visits(&self) -> usize {
+        self.candidate_visits.replace(0)
+    }
+}
+
+#[cfg(test)]
+impl<V, const N: usize> From<[(String, V); N]> for CoverEntries<V> {
+    fn from(entries: [(String, V); N]) -> Self {
+        let mut map = Self::default();
+        for (uri, value) in entries {
+            map.insert(uri, value);
+        }
+        map
+    }
+}
+
 /// Keep a single sufficiently large resized raster serving adjacent buckets;
 /// only return its existing URI, never pin another copy of the decoded pixels.
 pub(crate) fn existing_scroll_raster(request: ScrollCover<'_>, uri: &str) -> Option<String> {
@@ -94,8 +206,13 @@ pub(crate) fn existing_scroll_raster(request: ScrollCover<'_>, uri: &str) -> Opt
         return None;
     }
     let entries = SHARED_SIZED_LOADER.get()?.entries.lock().ok()?;
-    let now = Instant::now();
-    entries.iter().filter_map(|(owner, entry)| {
+    best_scroll_raster(&entries, request, uri, Instant::now())
+}
+
+fn best_scroll_raster(
+    entries: &CoverEntries<Entry>, request: ScrollCover<'_>, uri: &str, now: Instant,
+) -> Option<String> {
+    entries.candidates(request.source).filter_map(|(owner, entry)| {
         let Entry::Ready(image, at) = entry else { return None };
         let bucket = request.nearby(owner)?;
         (owner != uri && request.fits(bucket, image.size)
@@ -116,7 +233,7 @@ fn rgba_ready_bytes(image: &ColorImage) -> usize {
 }
 
 fn evict_sized_entries(
-    map: &mut HashMap<String, Entry>,
+    map: &mut CoverEntries<Entry>,
     keep_uri: Option<&str>,
     now: Instant,
     max_ready_bytes: usize,
@@ -261,7 +378,7 @@ impl SizedWake {
 }
 struct Job { uri: String, request: std::sync::Weak<DecodeRequest>, origin: SizedWake }
 pub struct SizedLoader {
-    entries: Arc<Mutex<HashMap<String, Entry>>>,
+    entries: Arc<Mutex<CoverEntries<Entry>>>,
     jobs: Mutex<SyncSender<Job>>,
     meter: Arc<Mutex<LimitsUsed>>,
     swept: Mutex<Instant>,
@@ -329,7 +446,7 @@ impl SizedLoader {
     /// windows) reuse the same decode worker threads and decoded cache.
     pub fn shared() -> Arc<Self> {
         Arc::clone(SHARED_SIZED_LOADER.get_or_init(|| {
-            let entries: Arc<Mutex<HashMap<String, Entry>>> = Default::default();
+            let entries: Arc<Mutex<CoverEntries<Entry>>> = Default::default();
             let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(MAX_QUEUED_JOBS);
             let rx = Arc::new(Mutex::new(rx));
             let source_retry = Arc::new(Mutex::new(SourceRetry::default()));
@@ -369,7 +486,7 @@ enum DecodeOutcome {
     Retired,
 }
 fn live_decode_demand(
-    entries: &mut HashMap<String, Entry>,
+    entries: &mut CoverEntries<Entry>,
     uri: &str,
     request: &Arc<DecodeRequest>,
     now: Instant,
@@ -435,7 +552,7 @@ fn decode_request(
     }))
 }
 
-fn worker(rx: &Mutex<Receiver<Job>>, entries: &Mutex<HashMap<String, Entry>>, source_retry: &Mutex<SourceRetry>) {
+fn worker(rx: &Mutex<Receiver<Job>>, entries: &Mutex<CoverEntries<Entry>>, source_retry: &Mutex<SourceRetry>) {
     let mut resizer = fast_image_resize::Resizer::new();
     loop {
         let Ok(job) = rx.lock().unwrap().recv() else { return };
@@ -791,15 +908,18 @@ impl ImageLoader for SizedLoader {
             // it a chance to publish before admitting a competing reservation.
             // Do not renew its demand from this size: scrolling away must
             // still retire an old generation at the original idle deadline.
-            if let Some(request) = scroll_cover(uri) && map.iter().any(|(other, entry)| {
-                request.nearby(other).is_some()
-                    && match entry {
-                        Entry::Probing(_) => true,
-                        Entry::Pending { last_demand, .. } =>
-                            now.saturating_duration_since(*last_demand) < IDLE_PENDING,
-                        _ => false,
-                    }
-            }) {
+            let competing = scroll_cover(uri).is_some_and(|request|
+                map.candidates(request.source).any(|(other, entry)| {
+                    request.nearby(other).is_some()
+                        && match entry {
+                            Entry::Probing(_) => true,
+                            Entry::Pending { last_demand, .. } =>
+                                now.saturating_duration_since(*last_demand) < IDLE_PENDING,
+                            _ => false,
+                        }
+                })
+            );
+            if competing {
                 drop(map);
                 ctx.request_repaint_after(SOURCE_RETRY);
                 return Ok(ImagePoll::Pending { size: None });
@@ -924,7 +1044,7 @@ mod tests {
     fn ui_w14_current_ready_image_is_not_exempt_from_single_entry_cap() {
         let now = Instant::now();
         let bitmap = Arc::new(ColorImage::filled([8, 8], egui::Color32::BLACK));
-        let mut entries = HashMap::from([("retained".into(), Entry::Ready(bitmap, now))]);
+        let mut entries = CoverEntries::from([("retained".into(), Entry::Ready(bitmap, now))]);
         evict_sized_entries(&mut entries, Some("retained"), now, 128, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
         assert!(entries.is_empty());
     }
@@ -938,7 +1058,7 @@ mod tests {
             bytes: egui::load::Bytes::Static(&[]), cover: false, blur: Blur::None, w: 1, h: 1,
         });
         let queued = Arc::downgrade(&request);
-        let mut entries = HashMap::from([("old".into(), Entry::Pending {
+        let mut entries = CoverEntries::from([("old".into(), Entry::Pending {
             job: request, waiters: Vec::new(), last_demand: at,
         })]);
         evict_sized_entries(&mut entries, None, at + IDLE_PENDING, MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
@@ -958,7 +1078,7 @@ mod tests {
         });
         let stale = make_request();
         let replacement = make_request();
-        let mut entries = HashMap::from([("A@1.5".into(), Entry::Pending {
+        let mut entries = CoverEntries::from([("A@1.5".into(), Entry::Pending {
             job: Arc::clone(&stale), waiters: Vec::new(), last_demand: at,
         })]);
         let now = at + IDLE_PENDING;
@@ -985,7 +1105,7 @@ mod tests {
         let back = start + Duration::from_millis(50);
         let late = back + Duration::from_millis(10);
         let pixels = || Ok(ColorImage::filled([1, 1], egui::Color32::WHITE));
-        let mut map = HashMap::from([
+        let mut map = CoverEntries::from([
             ("A@1.5".into(), decoded_entry(pixels(), back, back)),
             ("B@1.0".into(), decoded_entry(pixels(), start, late)),
             ("A@1.0".into(), decoded_entry(pixels(), start, start)),
@@ -1153,7 +1273,7 @@ mod tests {
         let meter = Arc::new(Mutex::new(LimitsUsed::default()));
         let request = Arc::new(DecodeRequest { reservation: Mutex::new(Reservation::acquire(&meter, 16).unwrap()), source: String::new(),
             bytes: egui::load::Bytes::Static(&[]), cover: false, blur: Blur::None, w:1, h:1 });
-        let map = HashMap::from([
+        let map = CoverEntries::from([
             ("ready".to_owned(), Entry::Ready(Arc::clone(&decoded), at)),
             ("pending".to_owned(), Entry::Pending { job: request, waiters: Vec::new(), last_demand: at }),
             ("failed".to_owned(), Entry::Failed("fixture".into(), at)),
@@ -1183,7 +1303,7 @@ mod tests {
     #[test]
     fn sized_cache_evicts_expired_and_lru_ready_and_failed_entries() {
         let base = Instant::now();
-        let mut map = HashMap::new();
+        let mut map = CoverEntries::default();
         // 5 decoded 10x10 images = 400 bytes each (2000 bytes total).
         for i in 0..5usize {
             let img = Arc::new(ColorImage::filled([10, 10], egui::Color32::WHITE));
@@ -1430,6 +1550,101 @@ mod admission_tests {
             Err(LoadError::Loading(error)) if error == "no decoder"));
         assert!(!loader.has_pending());
         assert_eq!(loader.meter.lock().unwrap().jobs, 0);
+    }
+
+    #[test]
+    fn m29i_cover_raster_index_visits_only_source_and_retires_owners() {
+        let now = Instant::now();
+        let url = |source: &str, w, h| ui::widgets::sized_url(source, egui::vec2(w, h), true);
+        let exact = url(W52_SOURCE, 64.0, 96.0);
+        let old = url(W52_SOURCE, 64.0, 128.0);
+        let other = url(W52_SOURCE, 96.0, 128.0);
+        let far = url(W52_SOURCE, 384.0, 512.0);
+        let failed = url(W52_SOURCE, 96.0, 192.0);
+        let ready = |size| Entry::Ready(Arc::new(ColorImage::filled(size, egui::Color32::WHITE)), now);
+        let mut entries = CoverEntries::default();
+        for n in 0..512 {
+            let foreign = format!("https://fixture.invalid/unrelated/{n}.png");
+            entries.insert(url(&foreign, 64.0, 96.0), Entry::Failed("fixture".into(), now));
+        }
+        let prefix = format!("{W52_SOURCE}&different=1");
+        entries.insert(url(&prefix, 64.0, 128.0), ready([64, 128]));
+        entries.insert(exact.clone(), ready([64, 96]));
+        entries.insert(old.clone(), ready([64, 128]));
+        entries.insert(other.clone(), ready([96, 128]));
+        entries.insert(far.clone(), ready([1, 1]));
+        entries.insert(failed, Entry::Failed("fixture".into(), now));
+        let request = scroll_cover(&exact).unwrap();
+        assert_eq!(best_scroll_raster(&entries, request, &exact, now), Some(old.clone()));
+        assert_eq!(entries.take_candidate_visits(), 5);
+        assert_eq!(entries.len(), 518);
+        assert!(entries.remove(&old).is_some());
+        assert_eq!(best_scroll_raster(&entries, request, &exact, now), Some(other.clone()));
+        assert_eq!(entries.take_candidate_visits(), 4);
+        entries.insert(other, Entry::Failed("retired".into(), now));
+        assert_eq!(best_scroll_raster(&entries, request, &exact, now), None);
+        assert_eq!(entries.take_candidate_visits(), 4, "replacement must not duplicate an owner");
+        evict_sized_entries(&mut entries, None, now + UNCLAIMED_FOR + FAILED_TTL,
+            MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
+        assert_eq!(entries.candidates(W52_SOURCE).count(), 0);
+        assert_eq!(entries.take_candidate_visits(), 0);
+        entries.insert(old, ready([64, 128]));
+        entries.clear();
+        assert_eq!(entries.candidates(W52_SOURCE).count(), 0);
+    }
+
+    #[test]
+    fn m29i_cover_decode_competition_is_source_bounded_and_generation_safe() {
+        let ctx = egui::Context::default();
+        ctx.add_bytes_loader(Arc::new(W52Bytes));
+        let (loader, rx) = w52_suspended_queue();
+        let a = ui::widgets::sized_url(W52_SOURCE, egui::vec2(96.0, 160.0), true);
+        let b = ui::widgets::sized_url(W52_SOURCE, egui::vec2(128.0, 192.0), true);
+        {
+            let mut entries = loader.entries.lock().unwrap();
+            for n in 0..512 {
+                let source = format!("https://fixture.invalid/unrelated/{n}.png");
+                let uri = ui::widgets::sized_url(&source, egui::vec2(96.0, 160.0), true);
+                entries.insert(uri, Entry::Failed("foreign".into(), Instant::now()));
+            }
+        }
+        assert!(matches!(loader.load(&ctx, &a, SizeHint::default()), Ok(ImagePoll::Pending { .. })));
+        let old = rx.try_recv().unwrap();
+        assert_eq!(loader.entries.lock().unwrap().take_candidate_visits(), 0);
+        assert!(matches!(loader.load(&ctx, &a, SizeHint::default()), Ok(ImagePoll::Pending { .. })));
+        assert_eq!(loader.entries.lock().unwrap().take_candidate_visits(), 0, "exact lookup is primary");
+        assert!(matches!(loader.load(&ctx, &b, SizeHint::default()), Ok(ImagePoll::Pending { .. })));
+        assert_eq!(loader.entries.lock().unwrap().take_candidate_visits(), 1);
+        assert_eq!(loader.meter.lock().unwrap().jobs, 1);
+        assert!(rx.try_recv().is_err());
+        {
+            let mut entries = loader.entries.lock().unwrap();
+            let Some(Entry::Pending { last_demand, .. }) = entries.get_mut(&a) else { unreachable!() };
+            *last_demand = Instant::now() - IDLE_PENDING;
+        }
+        assert!(matches!(loader.load(&ctx, &b, SizeHint::default()), Ok(ImagePoll::Pending { .. })));
+        assert_eq!(loader.entries.lock().unwrap().take_candidate_visits(), 1);
+        let replacement = rx.try_recv().unwrap();
+        assert_eq!(replacement.uri, b);
+        let generated = old.request.upgrade().unwrap();
+        {
+            let mut entries = loader.entries.lock().unwrap();
+            assert!(live_decode_demand(&mut entries, &a, &generated, Instant::now()).is_none());
+            assert_eq!(entries.candidates(W52_SOURCE).map(|(k, _)| k.as_str()).collect::<Vec<_>>(), vec![b.as_str()]);
+        }
+        loader.forget(&b);
+        assert_eq!(loader.entries.lock().unwrap().candidates(W52_SOURCE).count(), 0);
+        loader.forget_all();
+        assert!(loader.entries.lock().unwrap().is_empty());
+
+        let (disconnected, rx) = w52_suspended_queue();
+        drop(rx);
+        assert!(matches!(disconnected.load(&ctx, &a, SizeHint::default()),
+            Err(LoadError::Loading(error)) if error == "no decoder"));
+        assert!(matches!(disconnected.load(&ctx, &b, SizeHint::default()),
+            Err(LoadError::Loading(error)) if error == "no decoder"));
+        assert_eq!(disconnected.entries.lock().unwrap().take_candidate_visits(), 1);
+        assert_eq!(disconnected.meter.lock().unwrap().jobs, 0);
     }
 
     #[test]

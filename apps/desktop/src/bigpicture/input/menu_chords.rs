@@ -1102,6 +1102,10 @@ mod tests {
             key, physical_key: None, pressed: true, repeat: false,
             modifiers: Modifiers { shift, ctrl, alt, command: ctrl, ..Modifiers::NONE },
         };
+        let release = |key| Event::Key {
+            key, physical_key: None, pressed: false, repeat: false,
+            modifiers: Modifiers::NONE,
+        };
         // Rebind Guide away from Shift+Tab so Shift+Tab tests the fixed
         // gameplay overlay fallback, while Guide holds Shift+R (same key as
         // recording Shift+Ctrl+R with a different modifier set).
@@ -1115,13 +1119,13 @@ mod tests {
         ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
 
         // System combinations during recording capture report explicit conflicts.
-        for (evt, expected) in [
-            (key(Key::F12, false, false, false), FixedAction::Screenshot),
-            (key(Key::B, true, true, false), FixedAction::ExitBigPicture),
-            (key(Key::Escape, true, false, false), FixedAction::ExitBigPicture),
-            (key(Key::Tab, true, false, false), FixedAction::InGameOverlay),
+        for (k, shift, ctrl, alt, expected) in [
+            (Key::F12, false, false, false, FixedAction::Screenshot),
+            (Key::B, true, true, false, FixedAction::ExitBigPicture),
+            (Key::Escape, true, false, false, FixedAction::ExitBigPicture),
+            (Key::Tab, true, false, false, FixedAction::InGameOverlay),
         ] {
-            ctx.run_ui(egui::RawInput { events: vec![evt], ..Default::default() }, |ui| {
+            ctx.run_ui(egui::RawInput { events: vec![key(k, shift, ctrl, alt)], ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 if ctx.current_pass_index() != 0 { return; }
                 assert_eq!(take_draft_edge(ctx, &mut draft), DraftEdge::None);
@@ -1129,6 +1133,9 @@ mod tests {
                 assert!(draft.conflict && !draft.invalid);
                 assert!(draft.replacement().is_none());
             }).textures_delta.clear();
+            // egui derives Event::Key.repeat from keys_down across frames;
+            // release each physical key before reusing it with other modifiers.
+            ctx.run_ui(egui::RawInput { events: vec![release(k)], ..Default::default() }, |_| {}).textures_delta.clear();
         }
 
         // Same key with different modifiers: Shift+R collides with Guide,
@@ -1141,23 +1148,25 @@ mod tests {
             assert!(draft.conflict && draft.reserved.is_none() && !draft.invalid);
             assert!(draft.replacement().is_none());
         }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput { events: vec![release(Key::R)], ..Default::default() }, |_| {}).textures_delta.clear();
 
-        for invalid_evt in [
-            key(Key::R, false, true, false),
-            key(Key::R, false, false, true),
-            key(Key::R, true, true, true),
-            key(Key::R, false, false, false),
-            key(Key::F12, true, false, false),
-            key(Key::Escape, true, true, false),
-            key(Key::B, false, true, false),
+        for (k, shift, ctrl, alt) in [
+            (Key::R, false, true, false),
+            (Key::R, false, false, true),
+            (Key::R, true, true, true),
+            (Key::R, false, false, false),
+            (Key::F12, true, false, false),
+            (Key::Escape, true, true, false),
+            (Key::B, false, true, false),
         ] {
-            ctx.run_ui(egui::RawInput { events: vec![invalid_evt], ..Default::default() }, |ui| {
+            ctx.run_ui(egui::RawInput { events: vec![key(k, shift, ctrl, alt)], ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 if ctx.current_pass_index() != 0 { return; }
                 assert_eq!(take_draft_edge(ctx, &mut draft), DraftEdge::None);
                 assert!(draft.invalid && !draft.conflict && draft.reserved.is_none());
                 assert!(draft.replacement().is_none());
             }).textures_delta.clear();
+            ctx.run_ui(egui::RawInput { events: vec![release(k)], ..Default::default() }, |_| {}).textures_delta.clear();
         }
 
         // Shift+Ctrl+R coexists cleanly with Guide = Shift+R because modifiers differ.

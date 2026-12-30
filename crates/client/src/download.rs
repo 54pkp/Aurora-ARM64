@@ -52,6 +52,142 @@ pub struct InstallRequest {
     pub platform: String,
 }
 
+/// Ephemeral session-only review stage for an active frozen DLC or language
+/// worker. Never serialized to disk and never authorizes resume after exit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrozenWorkerStage {
+    /// Preparing and verifying the frozen target within the bounded review
+    /// window before actor acceptance. Pausing here cannot promise recovery.
+    ReviewPending,
+    /// Accepted by the actor for this session only; never persisted across exit.
+    Accepted,
+}
+
+/// Whether pausing an active worker can promise a resumable pause. Unaccepted
+/// frozen review jobs expire at their bounded review deadline instead of
+/// becoming an ordinary resumable pause.
+pub const fn frozen_preparing_pause_allowed(stage: Option<FrozenWorkerStage>) -> bool {
+    !matches!(stage, Some(FrozenWorkerStage::ReviewPending))
+}
+
+/// Typed UI projection for whether current download work can resume on next
+/// launch. Derived strictly from the active worker/receipt and durable save
+/// confirmation; never guesses from an AppId or raw active row alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitDownloadContinuity {
+    /// Frozen DLC/language job still in its unaccepted preparing/review window.
+    /// Exiting stops it and it will not resume on next launch.
+    FrozenReviewPending,
+    /// Frozen DLC/language job accepted for this session only; excluded from
+    /// durable queue persistence, so exiting stops it without auto-resume.
+    FrozenAccepted,
+    /// Ordinary download/queue with confirmed durable persistence.
+    PersistedOrdinary,
+    /// Continuity cannot be confirmed (unsaved/unreadable queue, unconfirmed
+    /// split snapshot, local verification, or no persistence receipt).
+    Unknown,
+}
+
+/// Observed session/held inputs used to derive [`ExitDownloadContinuity`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExitContinuityInput {
+    pub authenticated: bool,
+    pub has_active_or_queued: bool,
+    pub has_verifying: bool,
+    pub worker: Option<(AppId, u64)>,
+    pub worker_frozen: Option<FrozenWorkerStage>,
+    pub worker_persisted: bool,
+    pub has_unmatched_active_row: bool,
+    pub has_queued: bool,
+    pub queue_persisted: bool,
+    pub persistence_unsaved: bool,
+    pub persistence_unreadable: bool,
+}
+
+/// Project exit continuity strictly from verified worker/persistence receipts.
+pub fn project_exit_continuity(input: ExitContinuityInput) -> ExitDownloadContinuity {
+    if !input.authenticated || !input.has_active_or_queued {
+        return ExitDownloadContinuity::Unknown;
+    }
+    if let (Some((app, job)), Some(stage)) = (input.worker, input.worker_frozen) {
+        if app != 0 && job != 0 {
+            return match stage {
+                FrozenWorkerStage::ReviewPending => ExitDownloadContinuity::FrozenReviewPending,
+                FrozenWorkerStage::Accepted => ExitDownloadContinuity::FrozenAccepted,
+            };
+        }
+        return ExitDownloadContinuity::Unknown;
+    }
+    if input.persistence_unsaved
+        || input.persistence_unreadable
+        || input.has_verifying
+        || input.has_unmatched_active_row
+    {
+        return ExitDownloadContinuity::Unknown;
+    }
+    let worker_ok = match input.worker {
+        Some((app, job)) => app != 0 && job != 0 && input.worker_persisted,
+        None => true,
+    };
+    let queue_ok = !input.has_queued || input.queue_persisted;
+    if (input.worker.is_some() || input.has_queued) && worker_ok && queue_ok {
+        ExitDownloadContinuity::PersistedOrdinary
+    } else {
+        ExitDownloadContinuity::Unknown
+    }
+}
+
+/// Ephemeral, read-only status of an explicit free-runtime license request.
+/// Never persisted to disk, never proves ownership, and never authorizes a
+/// second free-license request or automatic held-row recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreeToolLicenseState {
+    /// Free-only request was acknowledged; still waiting for an independent
+    /// license-list / membership receipt.
+    AwaitingMembership,
+    /// Steam refused or did not grant the free-only request.
+    Refused,
+    /// No independent membership receipt arrived within the bounded wait
+    /// (or the free-only request timed out).
+    TimedOut,
+    /// Outcome could not be confirmed (e.g. transport error or disconnect).
+    Unknown,
+}
+
+/// Owner/login/row-scoped free-runtime license projection. Ephemeral only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreeToolLicenseProjection {
+    pub owner: model::SteamId,
+    pub login_epoch: u64,
+    pub app_id: AppId,
+    /// `Some(row_id)` when bound to a retired held row; `None` while still
+    /// queued and awaiting an independent membership receipt.
+    pub row_id: Option<u64>,
+    pub state: FreeToolLicenseState,
+}
+
+impl FreeToolLicenseProjection {
+    pub fn matches_scope(
+        self,
+        owner: model::SteamId,
+        login_epoch: u64,
+        app_id: AppId,
+        row_id: Option<u64>,
+    ) -> bool {
+        owner != 0
+            && login_epoch != 0
+            && app_id != 0
+            && self.owner == owner
+            && self.login_epoch == login_epoch
+            && self.app_id == app_id
+            && match (self.row_id, row_id) {
+                (Some(expected), Some(actual)) => expected != 0 && expected == actual,
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 /// Reviewed DLC intent, not a receipt. Source manifests are the currently
 /// installed baseline from one ACF snapshot. The request and separately
 /// captured target manifests identify the proposed installation.
@@ -775,6 +911,10 @@ pub(crate) struct WorkerThrottle {
 }
 
 impl WorkerThrottle {
+    pub(crate) fn pause_origin(&self) -> Option<PauseOrigin> {
+        self.pause_origin
+    }
+
     pub(crate) fn owns_sleep(&self) -> bool {
         self.pause_origin == Some(PauseOrigin::Sleep) && self.sleep.is_some()
     }
@@ -1532,9 +1672,36 @@ async fn wait_prepare_control(progress: &depot::Progress) -> PrepareControl {
     }
 }
 
+async fn wait_frozen_expired(frozen: Option<&FrozenDlcWorker>) {
+    if let Some(review) = frozen {
+        loop {
+            if review.review_expired_at(std::time::Instant::now()) {
+                return;
+            }
+            let remaining = review
+                .expires
+                .saturating_duration_since(std::time::Instant::now())
+                .min(std::time::Duration::from_millis(50));
+            tokio::time::sleep(remaining).await;
+        }
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 async fn wait_if_paused(progress: &depot::Progress) -> Result<(), depot::Error> {
+    wait_if_paused_for(progress, None).await
+}
+
+async fn wait_if_paused_for(
+    progress: &depot::Progress,
+    frozen: Option<&FrozenDlcWorker>,
+) -> Result<(), depot::Error> {
     loop {
-        if progress.cancel.load(Ordering::Acquire) {
+        if progress.cancel.load(Ordering::Acquire)
+            || frozen.is_some_and(|review| review.review_expired_at(std::time::Instant::now()))
+        {
             return Err(depot::Error::Cancelled);
         }
         if !progress.paused.load(Ordering::Acquire) {
@@ -1548,15 +1715,29 @@ async fn wait_if_paused(progress: &depot::Progress) -> Result<(), depot::Error> 
 /// `progress.cancel` immediately. If paused mid-RPC, drops the in-flight call,
 /// suspends cleanly in `Paused` state (never returning `PausedFailure`), and
 /// re-runs the step once resumed.
-async fn run_pausable<T, F, Fut>(progress: &depot::Progress, mut op: F) -> Result<T, depot::Error>
+#[cfg_attr(not(test), allow(dead_code))]
+async fn run_pausable<T, F, Fut>(progress: &depot::Progress, op: F) -> Result<T, depot::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, depot::Error>>,
+{
+    run_pausable_for(progress, None, op).await
+}
+
+async fn run_pausable_for<T, F, Fut>(
+    progress: &depot::Progress,
+    frozen: Option<&FrozenDlcWorker>,
+    mut op: F,
+) -> Result<T, depot::Error>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, depot::Error>>,
 {
     loop {
-        wait_if_paused(progress).await?;
+        wait_if_paused_for(progress, frozen).await?;
         tokio::select! {
             biased;
+            _ = wait_frozen_expired(frozen) => return Err(depot::Error::Cancelled),
             sig = wait_prepare_control(progress) => match sig {
                 PrepareControl::Cancelled => return Err(depot::Error::Cancelled),
                 PrepareControl::Paused => continue,
@@ -1566,7 +1747,9 @@ where
                 // Retain only interrupted transport work while a pause
                 // is actually held. Never turn an auth/storage error into
                 // a successful wake, and never clear the pause here.
-                if progress.cancel.load(Ordering::Acquire) {
+                if progress.cancel.load(Ordering::Acquire)
+                    || frozen.is_some_and(|review| review.review_expired_at(std::time::Instant::now()))
+                {
                     return Err(depot::Error::Cancelled);
                 }
                 if progress.paused.load(Ordering::Acquire)
@@ -2205,8 +2388,11 @@ impl FrozenDlcWorker {
     fn current(&self) -> bool {
         self.live.load(Ordering::Acquire) && self.language.as_ref().is_none_or(|r| r.live())
     }
+    pub(crate) fn review_expired_at(&self, now: std::time::Instant) -> bool {
+        !self.current() || now >= self.expires
+    }
     async fn authorize(&self, progress: &Arc<depot::Progress>, resolved: Vec<(u32,u64)>) -> Result<(), Failure> {
-        if !self.current() || std::time::Instant::now() >= self.expires
+        if self.review_expired_at(std::time::Instant::now())
             || progress.cancel.load(Ordering::Acquire) || !self.plan.matches_target(&resolved) {
             return Err("Frozen DLC review expired or the target changed".into());
         }
@@ -2355,7 +2541,7 @@ pub(crate) async fn run_tracked_frozen(
     }
     ACTIVE_THROTTLE_POLICY.write().unwrap_or_else(|e| e.into_inner()).attach(&progress);
     progress.set_phase(depot::Phase::Preparing);
-    wait_if_paused(&progress).await?;
+    wait_if_paused_for(&progress, frozen.as_ref()).await?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (placement, writer) = odin::open_writer(&req)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2396,7 +2582,7 @@ pub(crate) async fn run_tracked_frozen(
             }
         }
     }
-    let mut servers = run_pausable(&progress, || {
+    let mut servers = run_pausable_for(&progress, frozen.as_ref(), || {
         let mut rx = conn_rx.clone();
         let ids = filter_app_ids.clone();
         async move {
@@ -2432,9 +2618,9 @@ pub(crate) async fn run_tracked_frozen(
         }
         .into());
     }
-    wait_if_paused(&progress).await?;
+    wait_if_paused_for(&progress, frozen.as_ref()).await?;
     cdn.rank().await;
-    wait_if_paused(&progress).await?;
+    wait_if_paused_for(&progress, frozen.as_ref()).await?;
 
     let mut jobs = Vec::new();
     let mut installed = Vec::new();
@@ -2443,11 +2629,11 @@ pub(crate) async fn run_tracked_frozen(
     let picked: HashSet<u32> = depots.iter().map(|d| d.id).collect();
     for d in depots {
         let Some((gid, size)) = d.manifest(&req.branch) else { continue };
-        if frozen.as_ref().is_some_and(|review| !review.current()) {
+        if frozen.as_ref().is_some_and(|review| review.review_expired_at(std::time::Instant::now())) {
             return Err("Frozen DLC session changed".into());
         }
-        wait_if_paused(&progress).await?;
-        let key_res: Result<Result<Vec<u8>, DepotKeyError>, depot::Error> = run_pausable(&progress, || {
+        wait_if_paused_for(&progress, frozen.as_ref()).await?;
+        let key_res: Result<Result<Vec<u8>, DepotKeyError>, depot::Error> = run_pausable_for(&progress, frozen.as_ref(), || {
             let mut rx = conn_rx.clone();
             let app_id = app.app_id;
             let depot_id = d.id;
@@ -2481,7 +2667,7 @@ pub(crate) async fn run_tracked_frozen(
                 continue;
             }
         };
-        let code = run_pausable(&progress, || {
+        let code = run_pausable_for(&progress, frozen.as_ref(), || {
             let mut rx = conn_rx.clone();
             let app_id = app.app_id;
             let depot_id = d.id;
@@ -2495,9 +2681,9 @@ pub(crate) async fn run_tracked_frozen(
             }
         })
         .await?;
-        wait_if_paused(&progress).await?;
+        wait_if_paused_for(&progress, frozen.as_ref()).await?;
         let manifest_attempt = std::sync::atomic::AtomicU32::new(0);
-        let raw = match run_pausable(&progress, || {
+        let raw = match run_pausable_for(&progress, frozen.as_ref(), || {
             if manifest_attempt.fetch_add(1, Ordering::Relaxed) > 0 {
                 cdn.reset_http_pool();
             }
@@ -2508,8 +2694,8 @@ pub(crate) async fn run_tracked_frozen(
             Ok(raw) => raw,
             Err(err) if err.is_auth_forbidden() => {
                 // MRCs rotate on 5-minute buckets; refresh MRC once on 401/403 before failing.
-                wait_if_paused(&progress).await?;
-                let fresh_code = run_pausable(&progress, || {
+                wait_if_paused_for(&progress, frozen.as_ref()).await?;
+                let fresh_code = run_pausable_for(&progress, frozen.as_ref(), || {
                     let mut rx = conn_rx.clone();
                     let app_id = app.app_id;
                     let depot_id = d.id;
@@ -2527,7 +2713,7 @@ pub(crate) async fn run_tracked_frozen(
                 .await;
                 let fresh_code = refreshed_manifest_code(code, err.into(), fresh_code)?;
                 let retry_attempt = std::sync::atomic::AtomicU32::new(0);
-                run_pausable(&progress, || {
+                run_pausable_for(&progress, frozen.as_ref(), || {
                     if retry_attempt.fetch_add(1, Ordering::Relaxed) > 0 {
                         cdn.reset_http_pool();
                     }
@@ -5254,5 +5440,138 @@ mod loopback_resilience_tests {
 
         shutdown.store(true, Ordering::SeqCst);
         let _ = srv.await;
+    }
+
+    #[test]
+    fn m29d_exit_continuity_projection_distinguishes_ordinary_frozen_and_unknown() {
+        let base = ExitContinuityInput {
+            authenticated: true,
+            has_active_or_queued: true,
+            worker: Some((42, 7)),
+            worker_persisted: true,
+            ..Default::default()
+        };
+        assert_eq!(project_exit_continuity(base), ExitDownloadContinuity::PersistedOrdinary);
+        assert_eq!(
+            project_exit_continuity(ExitContinuityInput {
+                worker_frozen: Some(FrozenWorkerStage::ReviewPending),
+                worker_persisted: false,
+                ..base
+            }),
+            ExitDownloadContinuity::FrozenReviewPending,
+        );
+        assert_eq!(
+            project_exit_continuity(ExitContinuityInput {
+                worker_frozen: Some(FrozenWorkerStage::Accepted),
+                worker_persisted: false,
+                ..base
+            }),
+            ExitDownloadContinuity::FrozenAccepted,
+        );
+        for unknown in [
+            ExitContinuityInput { authenticated: false, ..base },
+            ExitContinuityInput { persistence_unsaved: true, ..base },
+            ExitContinuityInput { persistence_unreadable: true, ..base },
+            ExitContinuityInput { worker_persisted: false, ..base },
+            ExitContinuityInput { has_verifying: true, ..base },
+            ExitContinuityInput { has_unmatched_active_row: true, ..base },
+            ExitContinuityInput { worker: Some((42, 0)), ..base },
+            ExitContinuityInput { worker: None, has_queued: true, queue_persisted: false, ..base },
+        ] {
+            assert_eq!(project_exit_continuity(unknown), ExitDownloadContinuity::Unknown);
+        }
+        assert_eq!(
+            project_exit_continuity(ExitContinuityInput {
+                worker: None,
+                worker_persisted: false,
+                has_queued: true,
+                queue_persisted: true,
+                ..base
+            }),
+            ExitDownloadContinuity::PersistedOrdinary,
+        );
+        assert!(frozen_preparing_pause_allowed(None));
+        assert!(!frozen_preparing_pause_allowed(Some(FrozenWorkerStage::ReviewPending)));
+        assert!(frozen_preparing_pause_allowed(Some(FrozenWorkerStage::Accepted)));
+    }
+
+    #[tokio::test]
+    async fn m29d_frozen_preparing_180s_pause_expires_instead_of_resumable_pause() {
+        let drive = if cfg!(windows) { "C:/synthetic-library" } else { "/synthetic-library" };
+        let plan = Arc::new(FrozenDlcPlan {
+            owner: 9, login_epoch: 7, ticket: 4, app_id: 123,
+            request: InstallRequest {
+                app_id: 123, library: drive.into(), steam_root: drive.into(),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                target: None,
+                branch: "public".into(), language: "english".into(), platform: "linux".into(),
+                skip_dlc: vec![], add_dlc: vec![125],
+            },
+            installed_build: 79,
+            depot_manifests: vec![(19, 41)],
+            target_manifests: vec![(19, 42)],
+        });
+        let started = std::time::Instant::now();
+        let review_budget = std::time::Duration::from_secs(120);
+        let pause_180s = std::time::Duration::from_secs(180);
+        let (ready, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let worker = FrozenDlcWorker {
+            language: None,
+            plan: plan.clone(),
+            live: live.clone(),
+            expires: started + review_budget,
+            ready,
+        };
+        assert!(!worker.review_expired_at(started + std::time::Duration::from_secs(119)));
+        assert!(worker.review_expired_at(started + review_budget));
+        assert!(worker.review_expired_at(started + pause_180s));
+
+        // Even if Progress::paused is set during Preparing, an expired frozen
+        // review terminates instead of remaining suspended as a resumable pause.
+        let (ready2, _rx2) = tokio::sync::mpsc::unbounded_channel();
+        let expired_worker = FrozenDlcWorker {
+            language: None,
+            plan,
+            live,
+            expires: started,
+            ready: ready2,
+        };
+        let progress = Arc::new(depot::Progress::default());
+        progress.paused.store(true, Ordering::Release);
+        assert!(matches!(
+            wait_if_paused_for(&progress, Some(&expired_worker)).await,
+            Err(depot::Error::Cancelled)
+        ));
+        assert!(matches!(
+            run_pausable_for(&progress, Some(&expired_worker), || async { Ok::<(), depot::Error>(()) }).await,
+            Err(depot::Error::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn m29d_free_tool_license_projection_requires_exact_owner_epoch_and_row() {
+        let queued = FreeToolLicenseProjection {
+            owner: 7,
+            login_epoch: 3,
+            app_id: 3029110,
+            row_id: None,
+            state: FreeToolLicenseState::AwaitingMembership,
+        };
+        assert!(queued.matches_scope(7, 3, 3029110, None));
+        assert!(!queued.matches_scope(8, 3, 3029110, None));
+        assert!(!queued.matches_scope(7, 4, 3029110, None));
+        assert!(!queued.matches_scope(7, 3, 3029111, None));
+        assert!(!queued.matches_scope(7, 3, 3029110, Some(99)));
+        let held = FreeToolLicenseProjection {
+            row_id: Some(99),
+            state: FreeToolLicenseState::TimedOut,
+            ..queued
+        };
+        assert!(held.matches_scope(7, 3, 3029110, Some(99)));
+        assert!(!held.matches_scope(7, 3, 3029110, Some(100)));
+        assert!(!held.matches_scope(7, 3, 3029110, None));
+        assert!(!held.matches_scope(0, 3, 3029110, Some(99)));
+        assert!(!held.matches_scope(7, 0, 3029110, Some(99)));
     }
 }

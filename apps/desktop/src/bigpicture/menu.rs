@@ -169,6 +169,7 @@ struct Review {
     playing: Option<AppId>,
     playing_revision: u64,
     download_consent: Option<DownloadConsent>,
+    download_continuity: Option<client::download::ExitDownloadContinuity>,
     power: Option<PowerReview>,
 }
 
@@ -274,6 +275,7 @@ fn review_snapshot(view: View, state: &client::State, power: &PowerStatus) -> (R
         playing: state.playing,
         playing_revision: state.playing_revision,
         download_consent: bound.then(|| DownloadConsent::capture(state)),
+        download_continuity: (bound && download.is_some()).then(|| crate::app::exit_download_continuity(state)),
         power: power_review,
     };
     (review, download)
@@ -5320,10 +5322,12 @@ fn confirm_rows(
         (View::ConfirmDesktop | View::ConfirmLeave { .. }, Some(_)) => rows.note(t!("A download is in progress. It may be interrupted.")),
         (View::ConfirmQuit, Some(id)) => {
             let game = game_name(&f.app.state, id);
-            rows.note(&t!(
-                "{game} is still downloading. If you exit, it continues the next time you open Aurora.",
-                game = game
-            ));
+            let (body, _) = crate::app::exit_download_copy(
+                crate::app::exit_download_continuity(&f.app.state),
+                &game,
+                i18n::language(),
+            );
+            rows.note(&body);
         }
         (View::ConfirmStop(id), _) => {
             rows.note(&game_name(&f.app.state, id));
@@ -6396,10 +6400,12 @@ fn show_steam_modal(
                 }
                 (View::ConfirmQuit, Some(id)) => {
                     let game = game_name(&f.app.state, id);
-                    warning_callout = Some(t!(
-                        "{game} is still downloading. If you exit, it continues the next time you open Aurora.",
-                        game = game
-                    ));
+                    let (body, _) = crate::app::exit_download_copy(
+                        crate::app::exit_download_continuity(&f.app.state),
+                        &game,
+                        i18n::language(),
+                    );
+                    warning_callout = Some(body);
                 }
                 (View::ConfirmStop(id), _) => {
                     body_lines.push(game_name(&f.app.state, id));
@@ -7143,6 +7149,7 @@ mod tests {
             playing: None,
             playing_revision: state.playing_revision,
             download_consent: Some(DownloadConsent::capture(&state)),
+            download_continuity: Some(crate::app::exit_download_continuity(&state)),
             power: None,
         };
         // First frame must be reviewed before confirmation can succeed.
@@ -7567,6 +7574,7 @@ mod power_tests {
         playing: Some(42),
         playing_revision: 0,
         download_consent: None,
+        download_continuity: None,
         power: None,
     };
 
@@ -9433,16 +9441,20 @@ mod power_tests {
             }
             assert_eq!(frame(&mut menu, live, a), Some(MainMenuTarget::ResumeGame(440)));
 
-            assert_eq!(frame(&mut menu, live, &[(Press::B, false)]), None);
+            assert!(menu.input(&[(Press::B, false)], 2.0) == Outcome::None);
             assert_eq!(menu.view, View::Main);
-            assert_eq!(menu.focus.current, Some(running_game_item_id()));
+            assert_eq!(menu.focus.current, Some(running_game_item_id()), "Back input restores the provisional opener");
+            // The visible Back paint checks the live launch even though its
+            // selection is fenced. The same AppID need not be the same launch.
+            assert_eq!(frame(&mut menu, live, &[]), None, "Back paint cannot activate a row");
+            let root_focus = if live == scope { running_game_item_id() } else { main_menu_item_id("home") };
+            assert_eq!(menu.focus.current, Some(root_focus), "Back paint checks the opener's owner");
             assert_eq!(frame(&mut menu, live, a), None, "right pane evidence cannot arm left");
+            assert_eq!(menu.focus.current, Some(root_focus), "rejected A must not move focus");
 
             if live != scope {
-                // B restores a provisional opener ID, not the previous
-                // launch's authority. The active root must keep the new
-                // game reachable without selecting it on the stale edge.
-                assert_eq!(menu.focus.current, Some(main_menu_item_id("home")));
+                // The new game remains reachable via a fresh direction, not
+                // by transferring the previous launch's actionable opener.
                 assert_eq!(frame(&mut menu, live, &[]), None, "the rejected A must not replay");
                 assert_eq!(menu.focus.current, Some(main_menu_item_id("home")));
                 assert_eq!(frame(&mut menu, live, &[(Press::Move(Dir::Up), false)]), None);
@@ -10122,4 +10134,60 @@ fn w19_nav_policy_menu_cancel_owns_mixed_input_without_early_confirm() {
         assert!(muted.closing.is_some());
     });
     assert_eq!(cues, vec![Cue::Back]);
+}
+
+#[cfg(test)]
+#[test]
+fn m29d_confirm_quit_review_invalidates_on_continuity_or_job_change() {
+    use client::download::ExitDownloadContinuity as C;
+    let mut state = client::State::default();
+    state.phase = client::state::Phase::LoggedIn;
+    state.steam_id = 7;
+    state.launch_epoch = 4;
+    state.downloads.insert(
+        42,
+        DownloadStatus {
+            app_id: 42,
+            phase: DownloadPhase::Downloading,
+            ..Default::default()
+        },
+    );
+    let power = PowerStatus::default();
+    let (mut first, download) = review_snapshot(View::ConfirmQuit, &state, &power);
+    assert_eq!(download, Some(42));
+    assert_eq!(first.download_continuity, Some(crate::app::exit_download_continuity(&state)));
+
+    let mut menu = Menu::new(0.0);
+    menu.set_view(View::ConfirmQuit);
+    first.download_continuity = Some(C::PersistedOrdinary);
+    assert!(!menu.review(&first, false));
+    assert!(menu.review(&first, false));
+
+    // Even for the same AppId, continuity changing from PersistedOrdinary ->
+    // FrozenReviewPending / FrozenAccepted / Unknown must invalidate the open
+    // confirmation and snap focus back to Cancel for re-review.
+    for next_continuity in [C::FrozenReviewPending, C::FrozenAccepted, C::Unknown] {
+        menu.focus.current = View::ConfirmQuit.confirm_id();
+        let next = Review { download_continuity: Some(next_continuity), ..first.clone() };
+        assert!(!menu.review(&next, false));
+        assert_eq!(menu.focus.current, Some(menu_id("cancel")));
+        assert!(menu.review(&next, false));
+    }
+
+    // Swapping to another job also invalidates permits_dispatch.
+    let (live_review, _) = review_snapshot(View::ConfirmQuit, &state, &power);
+    assert!(!menu.review(&live_review, false));
+    assert!(menu.review(&live_review, false));
+    assert!(menu.permits_dispatch(View::ConfirmQuit, &state, &power, false));
+    state.downloads.remove(&42);
+    state.downloads.insert(
+        99,
+        DownloadStatus {
+            app_id: 99,
+            phase: DownloadPhase::Preparing,
+            ..Default::default()
+        },
+    );
+    assert!(!menu.permits_dispatch(View::ConfirmQuit, &state, &power, false));
+    assert_eq!(menu.focus.current, Some(menu_id("cancel")));
 }

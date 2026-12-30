@@ -26,6 +26,11 @@ include!(concat!(env!("OUT_DIR"), "/real_renderer_module.rs"));
 include!(concat!(env!("OUT_DIR"), "/redaction_module.rs"));
 
 mod bigpicture {
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) mod quick_access {
+        include!(concat!(env!("OUT_DIR"), "/framegen_status_module.rs"));
+    }
+
     pub(crate) mod system {
         include!(concat!(env!("OUT_DIR"), "/process_guard_module.rs"));
     }
