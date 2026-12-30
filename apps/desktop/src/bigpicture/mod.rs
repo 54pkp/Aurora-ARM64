@@ -12833,6 +12833,9 @@ impl BigPicture {
                     input_page_epoch, caret_owner_login) == Some(*scope));
             osk::set_launcher_caret_scope(&ctx, scope, screen, s);
         }
+        if steam_launcher && let Some(qam) = self.quick_access.as_ref() {
+            qam.reserve_preset_glass(ui.painter(), screen);
+        }
         if draw_header {
             let mut bar_ui = paint::faded(ui, screen, (1.0 - self.bar_hide).clamp(0.0, 1.0));
             if controller_layout_bars {

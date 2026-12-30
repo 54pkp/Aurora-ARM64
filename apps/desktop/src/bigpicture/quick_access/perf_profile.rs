@@ -32,7 +32,7 @@ use super::{
 };
 use super::super::focus::{Dir, Focus};
 use super::super::input::Press;
-use super::super::steam_ui::primitives::{SpDropdownOutcome, sp_dropdown_overlay};
+use super::super::steam_ui::primitives::{SpDropdownOutcome, sp_dropdown_overlay_with_backdrop};
 use client::perf_profile::{
     FpsLimit, LaunchFrameLimitSource, LoadStatus, MAX_SHARPNESS, NativePerfContext, NativePerfFeedback, NativePerfPhase,
     NativePerfTicket, OverlayLevel, PerformanceProfile, PowerProfilePreset,
@@ -2876,7 +2876,13 @@ impl PresetDropdown {
             scope:ProfileScope::Global},checked,deadline,wake);
     }
 
+    #[cfg(test)]
     pub(super) fn draw(&mut self, ui: &egui::Ui, screen: egui::Rect, scale: f32, presets: [&str; 3]) -> bool {
+        self.draw_with_backdrop(ui, screen, scale, presets, false)
+    }
+
+    pub(super) fn draw_with_backdrop(&mut self, ui: &egui::Ui, screen: egui::Rect, scale: f32,
+        presets: [&str; 3], backdrop_painted: bool) -> bool {
         self.presented=None;
         let Some(checked) = self.checked else { return false; };
         if self.retire_if_woke(super::current_wake_epoch()) { return true; }
@@ -2904,7 +2910,9 @@ impl PresetDropdown {
             egui::Event::MouseWheel{delta,phase:egui::TouchPhase::Move,modifiers,..}
                 if !modifiers.command && delta.y.is_finite() && delta.y!=0.0)));
         self.focus.begin(ui, self.dir.take(), std::mem::take(&mut self.confirm));
-        let outcome = sp_dropdown_overlay(ui, &mut self.focus, screen, "", &options, checked, scale);
+        let outcome = sp_dropdown_overlay_with_backdrop(
+            ui, &mut self.focus, screen, "", &options, checked, scale, backdrop_painted,
+        );
         if self.retire_if_woke(super::current_wake_epoch()) { return true; }
         match outcome {
             SpDropdownOutcome::Open => {
