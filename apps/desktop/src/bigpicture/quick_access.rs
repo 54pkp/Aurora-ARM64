@@ -9839,6 +9839,8 @@ struct QamPerfEditFrame {
     fps_pad_scope: Option<Id>,
     fps_pad_hold: Option<QamFpsPadHold>,
     color_revision: Option<u64>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    color_output: Option<color::EditOutput>,
     // Two independent color rails, not just their clipped grab rectangles.
     color_rails: [Option<(Id, Rect, Rect)>; 2],
     gpu_proof: Option<perf_profile::GpuEditProof>,
@@ -9869,7 +9871,10 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
         gate.current = Some(QamPerfEditFrame {
             number, owner, profile: None, viewport, input, rows: Vec::new(),
             fps: None, fps_keys_owned: false, fps_pad_scope: None, fps_pad_hold: None,
-            color_revision: None, color_rails: [None; 2], gpu_proof: None, gpu_rail: None, profile_rails: [None; 2],
+            color_revision: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            color_output: None,
+            color_rails: [None; 2], gpu_proof: None, gpu_rail: None, profile_rails: [None; 2],
             half_rate_proof: None, boundary: None,
         });
     });
@@ -10041,6 +10046,27 @@ fn qam_color_edit_revision(ui: &Ui, revision: Option<u64>) {
             ui, owner, Rect::NOTHING, Rect::NOTHING, false, false, false,
         );
     }
+}
+
+// The preference revision scopes the selected values, not the physical
+// output. Retire only the color evidence on an output edge, even when the
+// new output is also SDR and the preference's bytes are unchanged.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn qam_color_live_revision(ui: &Ui, revision: Option<u64>, output: Option<color::EditOutput>) {
+    let output_changed = ui.ctx().data(|data| {
+        data.get_temp::<QamPerfEditGate>(qam_perf_edit_key())
+            .and_then(|gate| gate.previous)
+            .is_some_and(|prior| prior.color_revision.is_some()
+                && color::matching_edit_output(prior.color_output, output).is_none())
+    });
+    if output_changed { qam_color_edit_revision(ui, None); }
+    qam_color_edit_revision(ui, revision.filter(|_| output.is_some()));
+    ui.ctx().data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        if let Some(frame) = &mut gate.current {
+            frame.color_output = frame.color_revision.and(output);
+        }
+    });
 }
 
 fn end_qam_perf_edits(ctx: &egui::Context) -> Option<(Id, Rect)> {
@@ -11525,6 +11551,66 @@ fn w52_qam_color_return_retires_same_revision_late_pointer_and_back() {
     assert_eq!(run(true, true, vec![button(false)]), None, "Back cannot apply a buffered release");
     assert_eq!(run(true, true, vec![button(true)]), None);
     assert_eq!(run(true, true, vec![button(false)]), Some(3), "fresh restored drag still works");
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn w52_qam_color_same_revision_output_switch_retires_capture() {
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+    let ctx = egui::Context::default();
+    let theme = Theme::daylight();
+    let bounds = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 180.0));
+    let bar = Rect::from_min_max(pos2(70.0, 75.0), pos2(310.0, 85.0));
+    let visible = Rect::from_min_max(pos2(45.0, 48.0), pos2(335.0, 112.0));
+    let point = pos2(250.0, 80.0);
+    let item = qa_id("display-color-vibrancy");
+    let other = qa_id("perf-profile-half-rate-shading");
+    let unrelated = Id::new("unchanged-reference");
+    let run = |observation: Option<color::EditOutput>, events: Vec<Event>| {
+        let mut focus = Focus::default();
+        let mut selected = None;
+        let mut output = ctx.run_ui(RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
+            begin_qam_perf_edits(ui.ctx(), Id::new("same-display-row-owner"), bounds,
+                QamPerfEditInput { eligible: true, focus: Some(item), touch: true, ..Default::default() });
+            ui.ctx().data_mut(|data| {
+                let frame = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key()).current.as_mut().unwrap();
+                frame.rows.push((other, visible));
+                frame.half_rate_proof = Some(unrelated);
+            });
+            qam_color_live_revision(ui, Some(17), observation);
+            let rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: bounds,
+                span: Rangef::new(45.0, 335.0), y: 48.0, s: 1.0,
+                active: true, place: Place::Page, open_style: true,
+            };
+            selected = qam_color_rail_edit(&rows, Step { item: None, delta: 0 },
+                item, visible, bar, true, 17, 5, 1);
+            ui.ctx().data(|data| {
+                let gate = data.get_temp::<QamPerfEditGate>(qam_perf_edit_key()).unwrap();
+                let frame = gate.current.as_ref().unwrap();
+                assert!(frame.rows.contains(&(other, visible)));
+                assert_eq!(frame.half_rate_proof, Some(unrelated));
+            });
+            let _ = end_qam_perf_edits(ui.ctx());
+        });
+        output.textures_delta.clear();
+        selected
+    };
+    let button = |pressed| Event::PointerButton {
+        pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+    };
+    let a = Some(color::EditOutput::Sdr { wake: 7, identity: (23, 5) });
+    let b = Some(color::EditOutput::Sdr { wake: 7, identity: (24, 6) });
+    assert_eq!(run(a, vec![Event::PointerMoved(point)]), None);
+    assert_eq!(run(a, vec![button(true)]), None);
+    assert_eq!(run(b, vec![]), None);
+    assert_eq!(run(b, vec![button(false)]), None, "old A release does not change B at same preference revision");
+    assert_eq!(run(b, vec![button(true)]), None);
+    assert_eq!(run(b, vec![button(false)]), Some(3), "fresh B capture works");
+    assert_eq!(run(b, vec![button(true)]), None);
+    assert_eq!(run(None, vec![]), None);
+    assert_eq!(run(b, vec![]), None);
+    assert_eq!(run(b, vec![button(false)]), None, "lost receipt cannot resurrect the old capture");
 }
 
 fn toggle_value(on: bool) -> &'static str {
@@ -17224,15 +17310,25 @@ fn performance_rows(
     rows.separator();
     section_caption(rows, steam_skin, palette, t!("Display"));
     let ctx = rows.ui.ctx();
+    let input_active = !f.app.demo && !f.app.exiting && !ctx.will_discard()
+        && super::handoff::focused(ctx);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let prior_output = input_active.then(color::edit_output).flatten();
     let (painted_color, hdr_notice) = bp.settings.qam_color_preference(ctx);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let painted_output = prior_output.and_then(|prior| color::matching_edit_output(Some(prior), color::edit_output()));
     let color_revision = painted_color.revision();
     // Only a confirmed unavailable/HDR-protected receipt changes the row's
     // presentation. Transient paint/input fences still gate writes but do not
     // turn supported controls into permanently grey placeholders.
     let color_available = hdr_notice.is_none();
-    let accepts_color = !f.app.demo && !f.app.exiting && !ctx.will_discard()
-        && super::handoff::focused(ctx) && color_available;
+    let accepts_color = input_active && color_available;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let accepts_color = accepts_color && painted_output.is_some();
     if steam_skin {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        qam_color_live_revision(rows.ui, accepts_color.then_some(color_revision), painted_output);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         qam_color_edit_revision(rows.ui, accepts_color.then_some(color_revision));
     }
     let s_cfg = painted_color.settings;
@@ -17261,19 +17357,29 @@ fn performance_rows(
     );
     // Ambiguous input cannot create a second writer; there is no optimistic
     // engine copy or deferred result that can be replayed after a handoff.
-    if accepts_color {
-        match ((next_preset != s_cfg.preset).then_some(next_preset), next_vib, next_temp) {
-            (Some(preset), None, None) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
-                |color| color.apply_preset(preset)) => play_sound(ctx, bp, f, Cue::Confirm),
-            (None, Some(idx), None) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
-                |color| color.set_vibrancy(DISPLAY_VIBRANCY_STEPS[idx])) => play_sound(ctx, bp, f, Cue::FocusMove),
-            (None, None, Some(idx)) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
-                |color| color.set_temperature_k(DISPLAY_TEMP_STEPS_K[idx])) => play_sound(ctx, bp, f, Cue::FocusMove),
-            _ => {}
+    let changed = next_preset != s_cfg.preset || next_vib.is_some() || next_temp.is_some();
+    if accepts_color && changed {
+        // No queued edit or guessed mapping: update only when the exact
+        // current output still owns the paint. The existing broker then
+        // rechecks HDR protection and the confirmed preference revision.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let settled = color::matching_edit_output(painted_output, color::edit_output()).is_some();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let settled = true;
+        if settled {
+            match ((next_preset != s_cfg.preset).then_some(next_preset), next_vib, next_temp) {
+                (Some(preset), None, None) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
+                    |color| color.apply_preset(preset)) => play_sound(ctx, bp, f, Cue::Confirm),
+                (None, Some(idx), None) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
+                    |color| color.set_vibrancy(DISPLAY_VIBRANCY_STEPS[idx])) => play_sound(ctx, bp, f, Cue::FocusMove),
+                (None, None, Some(idx)) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
+                    |color| color.set_temperature_k(DISPLAY_TEMP_STEPS_K[idx])) => play_sound(ctx, bp, f, Cue::FocusMove),
+                _ => {}
+            }
+        } else if steam_skin {
+            qam_color_edit_revision(rows.ui, None);
         }
-        if next_preset != s_cfg.preset || next_vib.is_some() || next_temp.is_some() {
-            ctx.request_repaint();
-        }
+        ctx.request_repaint();
     }
     if let Some(notice) = hdr_notice {
         rows.note(notice);
