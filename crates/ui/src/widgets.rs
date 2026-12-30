@@ -2863,7 +2863,7 @@ mod markup_tests {
         // Distinct independently published decoded pixels for the same URL;
         // two fresh egui managers may use exactly the same numeric id.
         let other_images: Vec<_> = images.iter()
-            .map(|image| egui::ColorImage::filled(image.size, Color32::MAGENTA)).collect();
+            .map(|image| egui::ColorImage::filled(image.size, Color32::from_rgb(255, 0, 255))).collect();
         let expected_a = images[0].clone();
         let expected_b = other_images[0].clone();
         assert_ne!(expected_a.pixels, expected_b.pixels);
