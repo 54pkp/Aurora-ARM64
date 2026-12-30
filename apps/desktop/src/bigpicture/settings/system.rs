@@ -1905,9 +1905,15 @@ fn steam_system_controls(
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     rows.push(Row::SystemGroupHeading { group: SystemGroup::Device });
     rows.push(info(t!("Aurora version"), env!("CARGO_PKG_VERSION")));
+    // Keep the installed release/build in the existing device detail, not as
+    // a second primary update status. The passive version is independent of
+    // the managed channel and includes the booted build when it is known.
+    let name = hw.map_or("", |hw| hw.system.os_name.trim());
+    let version = updates.installed_os_version.as_deref()
+        .unwrap_or_else(|| hw.map_or("", |hw| hw.system.os_version.trim()));
+    let os = format!("{name} {version}");
+    if !os.trim().is_empty() { rows.push(info(t!("OS Version"), os.trim())); }
     if let Some(hw) = hw {
-        let os = format!("{} {}", hw.system.os_name.trim(), hw.system.os_version.trim());
-        if !os.trim().is_empty() { rows.push(info(t!("OS Version"), os.trim())); }
         if !hw.system.kernel_release.is_empty() { rows.push(info(t!("Kernel"), &hw.system.kernel_release)); }
         if !hw.system.mesa_driver.is_empty() { rows.push(info(t!("Mesa Driver"), &hw.system.mesa_driver)); }
     }
@@ -12606,6 +12612,39 @@ mod uiw06_system_controls {
             if step.menu.is_none() && value == t!("Unknown") && !note.is_empty()));
         assert!(matches!(&rows[os], Row::Choice {step, ..} if step.menu.is_none()));
         assert!(matches!(&rows[client], Row::Choice {step, ..} if step.menu.is_none()));
+    }
+
+    #[test]
+    fn m28e_system_installed_build_reuses_the_device_version_detail() {
+        let mut hw = HardwareProbeSnapshot::default();
+        hw.system.os_name = "Armada".into();
+        hw.system.os_version = "44".into();
+        for (installed, hw, expected) in [
+            (Some("44 · 20261211.61f7c3c"), Some(&hw), Some("Armada 44 · 20261211.61f7c3c")),
+            (Some("44 · 20261211.61f7c3c"), None, Some("44 · 20261211.61f7c3c")),
+            (None, Some(&hw), Some("Armada 44")),
+            (None, None, None),
+        ] {
+            let mut updates = update_channels::unavailable_fixture_rows();
+            updates.installed_os_version = installed.map(str::to_owned);
+            let rows = steam_system_controls(SteamClockPreference::default(), false, hw, updates);
+            let start = rows.iter().position(|row| matches!(row,
+                Row::SystemGroupHeading { group: SystemGroup::Updates })).unwrap();
+            let beta = rows.iter().position(|row| matches!(row,
+                Row::SystemGroupHeading { group: SystemGroup::BetaParticipation })).unwrap();
+            let device = rows.iter().position(|row| matches!(row,
+                Row::SystemGroupHeading { group: SystemGroup::Device })).unwrap();
+            assert_eq!(beta - start, 3, "only the update control and its status precede beta");
+            let versions = rows.iter().enumerate().filter_map(|(index, row)| match row {
+                Row::Info { label, value } if label == t!("OS Version") => Some((index, value.as_str())),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(versions.len(), expected.is_some() as usize);
+            if let Some(expected) = expected {
+                assert!(versions[0].0 > device);
+                assert_eq!(versions[0].1, expected);
+            }
+        }
     }
 
     #[test]
