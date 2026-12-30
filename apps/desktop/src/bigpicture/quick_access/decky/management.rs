@@ -1050,6 +1050,7 @@ struct StoreBrowser {
     last_checked_update: Option<(StoreIdentity, String)>,
     entries: Option<Vec<staging::StorePluginEntry>>,
     window_page: usize,
+    page_focus: Option<(usize, bool)>,
     window_cache: Option<StoreWindowCache>,
     updates_cache: Option<StoreUpdatesCache>,
     result_fence_pending: bool,
@@ -1060,14 +1061,22 @@ struct StoreBrowser {
 
 impl StoreBrowser {
     fn invalidate_projection(&mut self) {
+        self.page_focus = None;
         self.window_cache = None;
         self.updates_cache = None;
     }
 
     fn reset_window(&mut self) {
         self.window_page = 0;
+        self.page_focus = None;
         self.window_cache = None;
         self.last_row = None;
+    }
+
+    fn take_page_focus(&mut self, window: &StoreWindow) -> Option<Id> {
+        let (page, forward) = self.page_focus.take()?;
+        let button_present = if forward { page + 1 < window.pages() } else { page > 0 };
+        (window.page == page && button_present).then(|| store_page_id(page, forward))
     }
 
     // A search edit retires the old result input, not the text editor. Spend
@@ -5117,6 +5126,15 @@ impl Management {
                     let search = self.store.search.filter();
                     if edited || filter_change.is_some() { self.store.reset_window(); }
                     let window = self.store.window_for(&search, updates_only, &available_updates);
+                    // Apply this dynamic Id only on a paint of the destination window.
+                    // The page-change suppression still fences A/touch for that paint.
+                    if store_active && !protected && !store_loading && !refresh
+                        && ctx.current_pass_index() == 0
+                        && let Some(window) = &window
+                        && let Some(id) = self.store.take_page_focus(window)
+                    {
+                        body.focus.redirect_direction(id);
+                    }
                     if let (Some(entries), Some(window)) = (&self.store.entries, window) {
                         if entries.is_empty() {
                             mgmt_note(body, t!("No plugins available in Decky Store."));
@@ -5228,7 +5246,8 @@ impl Management {
                     // The next paint owns a new page-specific navigation ID;
                     // no old A/touch can activate an artifact on that page.
                     let next = if forward { page + 1 < pages } else { page == 0 };
-                    Some(Navigation::Focus(store_page_id(page, next)))
+                    self.store.page_focus = Some((page, next));
+                    None
                 }
                 StoreOutcome::Choose(entry) => {
                     self.launch_stage_store_entry(f, ctx, entry, None);
@@ -7195,6 +7214,25 @@ mod health_and_rollback_tests {
         assert!(!page.store.open && page.store.updates_checked && page.store.entries.is_none());
         assert_eq!(section.focus.current, Some(qa_id("decky-manage-check-updates")));
         assert_eq!(page.store.last_checked_update, Some((StoreIdentity::from_entry(&original), "1.0.0".into())));
+    }
+
+    #[test]
+    fn store_pagination_focus_uses_destination_id_once_and_discards_stale_targets() {
+        let mut store = StoreBrowser::default();
+        let matched = 2 * staging::MAX_STORE_ENTRIES + 1;
+        let window = |page| StoreWindow { page, matched, rows: vec![] };
+        store.page_focus = Some((1, true));
+        assert_eq!(store.take_page_focus(&window(1)), Some(store_page_id(1, true)));
+        assert_eq!(store.take_page_focus(&window(1)), None);
+        store.page_focus = Some((2, false));
+        assert_eq!(store.take_page_focus(&window(2)), Some(store_page_id(2, false)));
+        store.page_focus = Some((2, true));
+        assert_eq!(store.take_page_focus(&window(2)), None); // no Next on last page
+        store.page_focus = Some((2, false));
+        assert_eq!(store.take_page_focus(&window(0)), None); // clamped after shrink
+        store.page_focus = Some((1, true));
+        store.reset_window();
+        assert_eq!(store.take_page_focus(&window(1)), None);
     }
 
     #[test]
