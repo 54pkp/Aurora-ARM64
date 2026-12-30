@@ -1565,21 +1565,34 @@ impl GameMenu {
         })
     }
 
-    pub(super) fn push_unbridged_pad_press(&mut self, press: Press) {
+    #[cfg(test)]
+    fn push_unbridged_pad_press(&mut self, press: Press) {
+        self.push_unbridged_pad_press_with_direction(press, false);
+    }
+
+    pub(super) fn push_unbridged_pad_press_with_direction(&mut self, press: Press, fresh: bool) {
         if self.has_unbridged_drawer() && let Some(drawer) = &mut self.drawer {
             if press == Press::B { drawer.cancel_native_pad(); }
             if press == Press::A && drawer.sheet.menu.as_ref().is_some_and(|menu| menu.native_pad_blocks_press()) {
                 return;
             }
+            drawer.fresh_unbridged_direction = (fresh && drawer.unbridged_presses.is_empty())
+                .then_some(press);
             drawer.unbridged_presses.push(press);
         }
     }
 
+    #[cfg(test)]
     fn take_unbridged_pad_presses(&mut self) -> Vec<Press> {
+        self.take_unbridged_pad_presses_with_direction().0
+    }
+
+    fn take_unbridged_pad_presses_with_direction(&mut self) -> (Vec<Press>, Option<Press>) {
         let eligible = self.has_unbridged_drawer();
-        let Some(drawer) = &mut self.drawer else { return Vec::new() };
+        let Some(drawer) = &mut self.drawer else { return (Vec::new(), None) };
         let mut keys = std::mem::take(&mut drawer.unbridged_presses);
-        if !eligible { drawer.cancel_native_pad(); return Vec::new(); }
+        let fresh = drawer.fresh_unbridged_direction.take();
+        if !eligible { drawer.cancel_native_pad(); return (Vec::new(), None); }
         if keys.contains(&Press::B) {
             drawer.cancel_native_pad();
             keys.clear();
@@ -1590,7 +1603,8 @@ impl GameMenu {
             drawer.cancel_native_pad();
             keys.retain(|k| *k != Press::A);
         }
-        keys
+        let fresh = fresh.filter(|&press| keys.as_slice() == [press]);
+        (keys, fresh)
     }
 
     // This is about the actual game/overlay lifetime, not whether InputPlumber
@@ -1861,6 +1875,8 @@ struct Drawer {
     replay_notice_visible: Option<NativeReplayNotice>,
     events: Vec<egui::Event>,
     keys: Vec<Press>,
+    fresh_queued_direction: Option<Press>,
+    fresh_unbridged_direction: Option<Press>,
     native_decky_input: input::NativeDeckyInputDrain,
     native_web_exclusive: bool,
     // Owned by this particular drawer, never by a later game, panel or reader.
@@ -2070,7 +2086,9 @@ impl Drawer {
         self.cancel_native_pad();
         drop(self.sheet.quick_access.take());
         self.pending_since = None;
+        self.fresh_queued_direction = None;
         self.keys.clear();
+        self.fresh_unbridged_direction = None;
         self.unbridged_presses.clear();
         self.events.clear();
     }
@@ -2083,6 +2101,8 @@ impl Drawer {
         // frame's queued controller/raw input. Those old confirmations and
         // edits must not operate on the newly activated field.
         let dismiss = |key: &Press| *key == Press::B || overlay_trigger(*key).is_some();
+        self.fresh_queued_direction = None;
+        self.fresh_unbridged_direction = None;
         self.keys.retain(dismiss);
         self.unbridged_presses.retain(dismiss);
         if self.keys.is_empty() { self.pending_since = None; }
@@ -2094,7 +2114,14 @@ impl Drawer {
             | egui::Event::Key { pressed: false, .. }));
     }
 
+    #[cfg(test)]
     fn enqueue_press(&mut self, main: &Context, key: Press, osk_owner: impl FnOnce() -> Option<Owner>) {
+        self.enqueue_press_with_direction(main, key, false, osk_owner);
+    }
+
+    fn enqueue_press_with_direction(
+        &mut self, main: &Context, key: Press, fresh: bool, osk_owner: impl FnOnce() -> Option<Owner>,
+    ) {
         if self.closing || self.keys.len() > 16 {
             return;
         }
@@ -2123,6 +2150,7 @@ impl Drawer {
             self.pending_since = Some(Instant::now());
             main.request_repaint_after_for(if self.tcg { TCG_LIMIT } else { INPUT_LIMIT }, ViewportId::ROOT);
         }
+        self.fresh_queued_direction = (fresh && self.keys.is_empty()).then_some(key);
         self.keys.push(key);
         self.dirty = true;
     }
@@ -2300,6 +2328,7 @@ impl Drawer {
         // no layer keyboard target. In a callback-only modal (e.g. KWin
         // without SWAYSOCK), that ToggleOsk would cancel the new editor on
         // its first frame. The authenticated request is the opening action.
+        self.fresh_queued_direction = None;
         self.keys.clear();
         self.root_focus_layer = ForegroundLayer::OnScreenKeyboard;
         self.keyboard_owner = Some(owner);
@@ -2424,6 +2453,8 @@ impl Drawer {
             replay_notice_visible: None,
             events: vec![],
             keys: if keyboard.is_some() { vec![] } else { vec![press] },
+            fresh_queued_direction: None,
+            fresh_unbridged_direction: None,
             unbridged_presses: Vec::new(),
             native_instance,
             native_perf_birth,
@@ -2571,13 +2602,15 @@ impl Drawer {
                     }
                     self.input_epoch=epoch;
                     self.events.clear();
+                    self.fresh_unbridged_direction = None;
                     self.unbridged_presses.clear();
                     self.pending_since=None;
                     self.cancel_native_pad();
                     if first {
                         self.keys.truncate(1);
+                        self.fresh_queued_direction = None;
                         self.keys.retain(|k|overlay_trigger(*k).is_some());
-                    } else {self.keys.clear();}
+                    } else {self.fresh_queued_direction = None; self.keys.clear();}
                     // A synthetic button-up can turn an old press into a click.
                     // Forget the previous seat without injecting any input.
                     if let Some(rt)=&self.runtime {
@@ -2665,7 +2698,9 @@ impl Drawer {
                         if focus == Some(false) {
                             super::input::revoke_voice_input(main);
                             self.events.clear();
+                            self.fresh_queued_direction = None;
                             self.keys.clear();
+                            self.fresh_unbridged_direction = None;
                             self.unbridged_presses.clear();
                             self.pending_since=None;
                             self.cancel_native_pad();
@@ -2678,6 +2713,7 @@ impl Drawer {
                             qa.system_focus(focus != Some(false));
                         }
                         if focus != Some(true) && self.sheet.guard_decky(false, &app.state) {
+                            self.fresh_queued_direction = None;
                             self.keys.clear();
                             self.events.clear();
                             self.pending_since = None;
@@ -2766,6 +2802,7 @@ impl Drawer {
             qa.system_focus(self.keyboard_focus != Some(false));
         }
         if self.sheet.quick_access.is_some() && self.sheet.guard_decky(self.keyboard_focus != Some(false), &app.state) {
+            self.fresh_queued_direction = None;
             self.keys.clear();
             self.events.clear();
             self.pending_since = None;
@@ -2917,6 +2954,7 @@ impl Drawer {
         bp.managed_game_hud_profile.begin_sheet(&root.managed_game_hud_profile, hud_editor_current);
         bp.decky_pending = root.decky_pending;
         if probe && self.keys.is_empty() && self.events.is_empty() && let Some(key) = self.ime.before_frame(bp) {
+            self.fresh_queued_direction = None;
             self.keys.push(key);
         }
         let mut transitioned = false;
@@ -3074,8 +3112,12 @@ impl Drawer {
             self.native_decky_input.observe_presses(&self.keys, shield_now);
             let saw_input = !physical.is_empty()
                 || self.keys.iter().any(|&press| press != Press::QuickAccess);
+            let edge = self.fresh_queued_direction.take();
+            let fresh_direction = edge.filter(|&press|
+                owned && !probe && physical.is_empty() && self.keys.as_slice() == [press]);
             let mut presses: Vec<_> = physical.into_iter().map(|p| (p, true)).collect();
             presses.extend(self.keys.drain(..).map(|p| (p, false)));
+            quick_access::app_volume_target::stamp_gain_direction(ui.ctx(), 0);
             let decky_back_scope = bp.quick_access.as_ref()
                 .is_some_and(quick_access::QuickAccess::native_decky_back_scope);
             if let Some(qa) = bp.quick_access.as_ref() {
@@ -3186,6 +3228,17 @@ impl Drawer {
                         if let Some(qa) = &mut bp.quick_access {
                             let before = qa.section;
                             qa.input(&[(press, keyboard)], now);
+                            if fresh_direction == Some(press) && !keyboard
+                                && before == quick_access::Section::System && qa.section == before
+                            {
+                                use super::focus::Dir;
+                                let delta = match press {
+                                    Press::Move(Dir::Left) => -1,
+                                    Press::Move(Dir::Right) => 1,
+                                    _ => 0,
+                                };
+                                quick_access::app_volume_target::stamp_gain_direction(ui.ctx(), delta);
+                            }
                             if qa.take_native_decky_returned() {
                                 self.native_decky_input.arm(shield_now);
                             }
@@ -5891,16 +5944,18 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     {
         return;
     }
+    let (unbridged_presses, fresh_unbridged) = state.take_unbridged_pad_presses_with_direction();
     let mut buttons: Vec<(Press, bool, Option<CaptureEpoch>, Option<super::ReplayQueueStamp>,
-        Option<crate::overlay::shot_route::PadStamp>)> =
-        state.take_unbridged_pad_presses().into_iter().map(|press| (press, false, None, None, None)).collect();
+        Option<crate::overlay::shot_route::PadStamp>, bool)> =
+        unbridged_presses.into_iter().map(|press|
+            (press, false, None, None, None, fresh_unbridged == Some(press))).collect();
     buttons.extend(std::mem::take(&mut state.replay_queue).into_iter()
-        .map(|queued| (Press::SaveClip, false, None, Some(queued), None)));
+        .map(|queued| (Press::SaveClip, false, None, Some(queued), None, false)));
     let mut screenshot_requests = std::mem::take(&mut state.screenshot_queue);
     if probe && let Some(keys) = &state.test {
         for event in keys.try_iter() {
             match event {
-                ProbeEvent::Key(key) => buttons.push((key, false, None, None, None)),
+                ProbeEvent::Key(key) => buttons.push((key, false, None, None, None, false)),
                 ProbeEvent::ActivatePlugin => {
                     if let Some(drawer) = &mut state.drawer
                         && !drawer.closing
@@ -5956,7 +6011,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let mut bridge_pressed = false;
     if let Some(bridge) = &mut state.controller {
         loop {
-            let (press, capture, replay, screenshot) = match bridge.next_scoped_press(app.prefs.bigpicture_swap_ab) {
+            let (press, capture, replay, screenshot, fresh) = match bridge.next_scoped_press_with_direction(app.prefs.bigpicture_swap_ab) {
                 Ok(Some(event)) => event,
                 Ok(None) => break,
                 Err(()) => {
@@ -5965,14 +6020,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 }
             };
             bridge_pressed = true;
-            buttons.push((press, true, capture, replay, screenshot));
+            buttons.push((press, true, capture, replay, screenshot, fresh));
         }
     }
     if failed {
         state.clear_recovery();
         // Drop input from the failed bridge. Sway ticks have their own
         // authenticated source and must still be drained on this wake.
-        buttons.retain(|(_, from_bridge, _, _, _)| !*from_bridge);
+        buttons.retain(|(_, from_bridge, _, _, _, _)| !*from_bridge);
         bridge_pressed = false;
         let failed_drawer = state.drawer.take_if(|drawer| drawer.bridge_owned);
         state.toast_layer = None;
@@ -6009,7 +6064,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         state = &mut app.bigpicture.odin;
     }
     for press in app.overlay.drain_sway_odin_presses() {
-        buttons.push((press, false, None, None, None));
+        buttons.push((press, false, None, None, None, false));
     }
     // A wake scheduled while draining the bridge will invalidate the
     // drawer in SteamApp::logic. Never dispatch these keys in the meantime.
@@ -6049,13 +6104,13 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     // End the mutable layer borrow before the read-only app/library snapshots.
     // A bare game frame never needs to poll the shortcut child.
     let check_shortcut = game_levels && (state.drawer.is_some()
-        || buttons.iter().any(|(key, _, _, _, _)| overlay_trigger(*key).is_some()));
+        || buttons.iter().any(|(key, _, _, _, _, _)| overlay_trigger(*key).is_some()));
     let recording_visible = matches!(playing, Playback::Steam(app_id)
         if super::recording_uncovered(app, &app.bigpicture, app_id, main_now));
     let shortcut_scope = if check_shortcut { current_shortcut_battery_scope(app) } else { None };
     // The producer stamp survives the secondary Odin queue unchanged. An
     // opener/Back in either input source wins over all same-batch shots.
-    let shot_cover_edge = buttons.iter().any(|(key, _, _, _, _)| matches!(*key, Press::B | Press::ForceQuitPrompt) || overlay_trigger(*key).is_some());
+    let shot_cover_edge = buttons.iter().any(|(key, _, _, _, _, _)| matches!(*key, Press::B | Press::ForceQuitPrompt) || overlay_trigger(*key).is_some());
     // Keep authenticated keyboard events separate from raw pad presses.
     // Never forge a guard socket epoch, and never race a cover or pad action.
     if recording_key_failed && requested_recording_key.is_some()
@@ -6088,7 +6143,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let mut layer = std::mem::take(&mut bp.odin);
     let mut actions = vec![];
     let mut bridge_instant_action = false;
-    let opening=buttons.iter().any(|(key,_,_,_,_)|overlay_trigger(*key).is_some());
+    let opening=buttons.iter().any(|(key,_,_,_,_,_)|overlay_trigger(*key).is_some());
     if opening || layer.drawer.is_some() {
         super::input::revoke_voice_input(main);
         crate::odin_sway::game_input::revoke();
@@ -6099,20 +6154,20 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         app.overlay.sync_managed_shortcut_hud(main,None,None,false);
         if let Some(tl) = layer.toast_layer.as_mut().filter(|tl| tl.shortcut_visit.is_some()) { tl.close(); }
     }
-    if buttons.iter().any(|(key, _, _, _, _)| *key == Press::B) {
+    if buttons.iter().any(|(key, _, _, _, _, _)| *key == Press::B) {
         let keep_qam = layer.drawer.as_mut().is_some_and(|drawer| {
             drawer.cancel_native_pad();
             drawer.native_decky_input.blocked() || drawer.native_web_exclusive
                 || drawer.sheet.quick_access.as_ref().is_some_and(quick_access::QuickAccess::native_decky_back_scope)
         });
         let mut kept_back = false;
-        buttons.retain(|(key, _, _, _, _)| match key {
+        buttons.retain(|(key, _, _, _, _, _)| match key {
             Press::B => !std::mem::replace(&mut kept_back, true),
             Press::QuickAccess => keep_qam,
             _ => false,
         });
     }
-    for (key, from_bridge, capture, replay, screenshot) in buttons {
+    for (key, from_bridge, capture, replay, screenshot, fresh) in buttons {
         let trigger = overlay_trigger(key);
         if from_bridge && (trigger.is_some() || capture.is_some())
             && !capture.as_ref().is_some_and(|epoch| {
@@ -6266,7 +6321,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             {
                 continue;
             }
-            drawer.enqueue_press(main, key, || {
+            drawer.enqueue_press_with_direction(main, key, fresh, || {
                 if can_open_overlay { hotkey_keyboard_owner(probe, playing) } else { None }
             });
         } else if can_open_overlay && matches!(key, Press::Guide | Press::QuickAccess | Press::ToggleOsk) {
@@ -8447,6 +8502,8 @@ mod tests {
             replay_notice_visible: None,
             events: Vec::new(),
             keys: Vec::new(),
+            fresh_queued_direction: None,
+            fresh_unbridged_direction: None,
             unbridged_presses: Vec::new(),
             native_instance: next_native_drawer_id(),
             native_perf_birth: None,
@@ -8604,6 +8661,23 @@ mod tests {
             retired.closing = true;
             retired.claim_open_bridge(Some(&mut captures), |_, _| panic!("closed before guard arrived"));
         }
+    }
+
+    #[test]
+    fn m29zt_qam_unbridged_direction_requires_an_isolated_new_edge() {
+        let mut menu = GameMenu::default();
+        let left = Press::Move(super::super::Dir::Left);
+        menu.drawer = Some(test_drawer(None));
+        menu.push_unbridged_pad_press_with_direction(left, true);
+        assert_eq!(menu.take_unbridged_pad_presses_with_direction(), (vec![left], Some(left)));
+        menu.push_unbridged_pad_press_with_direction(left, false);
+        assert_eq!(menu.take_unbridged_pad_presses_with_direction(), (vec![left], None));
+        menu.push_unbridged_pad_press_with_direction(left, true);
+        menu.push_unbridged_pad_press(Press::B);
+        assert_eq!(menu.take_unbridged_pad_presses_with_direction(), (vec![Press::B], None));
+        menu.push_unbridged_pad_press_with_direction(left, true);
+        menu.drawer.as_mut().unwrap().bridge_owned = true;
+        assert_eq!(menu.take_unbridged_pad_presses_with_direction(), (vec![], None));
     }
 
     #[test]

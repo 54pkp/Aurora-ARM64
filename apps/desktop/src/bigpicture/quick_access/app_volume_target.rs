@@ -200,6 +200,15 @@ fn display(playing: Option<AppId>, latest: Publication<'_>) -> Option<&AppAudioS
 /// incarnation. Keep malformed competitors in the candidate set; neither a
 /// label nor a client-reported PID grants another track authority.
 fn secure_cohort<'a>(
+    candidates: Vec<&'a AppAudioStream>,
+    latest: Publication<'a>,
+    required_birth: Option<(u32, u64)>,
+) -> Option<Vec<&'a AppAudioStream>> {
+    let tracks = secure_cohort_identity(candidates, latest, required_birth)?;
+    tracks.iter().all(|stream| stream.observed_pulse_volume().is_some()).then_some(tracks)
+}
+
+fn secure_cohort_identity<'a>(
     mut candidates: Vec<&'a AppAudioStream>,
     latest: Publication<'a>,
     required_birth: Option<(u32, u64)>,
@@ -218,7 +227,6 @@ fn secure_cohort<'a>(
             || receipt.serial == 0 || stream.stream_id != id.to_string()
             || required_birth.is_some_and(|birth| birth != (pid, proof.process_start))
             || !has_label(stream) || transient_source(stream)
-            || stream.observed_pulse_volume().is_none()
             || latest.streams.iter().filter(|s| numeric_id(&s.stream_id) == Some(id)).count() != 1
             || latest.streams.iter().filter(|s| s.pulse_receipt.is_some_and(|r| r.serial == receipt.serial)).count() != 1
         {
@@ -234,6 +242,10 @@ fn secure_cohort<'a>(
 }
 
 fn steam_cohort(game: AppId, latest: Publication<'_>) -> Option<Vec<&AppAudioStream>> {
+    secure_cohort(steam_cohort_candidates(game, latest)?, latest, None)
+}
+
+fn steam_cohort_candidates(game: AppId, latest: Publication<'_>) -> Option<Vec<&AppAudioStream>> {
     if game == 0 || !latest.owner.is_some_and(|scope| scope.account != 0
         && scope.login != 0 && scope.playing == Some(game))
     {
@@ -243,7 +255,23 @@ fn steam_cohort(game: AppId, latest: Publication<'_>) -> Option<Vec<&AppAudioStr
     if candidates.iter().any(|s| !s.pulse_receipt.is_some_and(|r| r.game == Some(game))) {
         return None;
     }
-    secure_cohort(candidates, latest, None)
+    Some(candidates)
+}
+
+/// A torn gain value never grants a lone writable target. Admit a separate,
+/// same-process/daemon/route display population with independently observed
+/// values. Full gain cohorts (including multi-process writes) stay unchanged.
+fn steam_partial_readback(game: AppId, latest: Publication<'_>) -> Option<Vec<&AppAudioStream>> {
+    let tracks = secure_cohort_identity(steam_cohort_candidates(game, latest)?, latest, None)?;
+    let first = tracks.first()?.pulse_receipt?;
+    let route = (first.sink, first.track_owner?.sink_serial);
+    (tracks.iter().any(|track| track.observed_pulse_volume().is_none())
+        && tracks.iter().any(|track| track.observed_pulse_volume().is_some()
+            || track.observed_pulse_mute().is_some())
+        && tracks.iter().all(|track| track.app_id == Some(game)
+            && track.pulse_receipt.is_some_and(|r|
+                r.track_owner.is_some_and(|p| (r.sink, p.sink_serial) == route))))
+        .then_some(tracks)
 }
 
 // Keep the original same-process selector unchanged. A second, explicitly
@@ -514,23 +542,7 @@ fn select_bound(
 fn select_bound_cohort(
     kind:BindingKind,latest:Publication<'_>,stream:&AppAudioStream,multi_cohort:Option<Arc<MultiCohort>>,
 )->Option<Binding>{
-    let receipt = stream.pulse_receipt?;
-    if !has_label(stream) || kind.steam_game().is_some_and(|id| receipt.game != Some(id)) {
-        return None;
-    }
-    let binding = Binding {
-        kind,
-        owner: latest.owner,
-        numeric_id: numeric_id(&stream.stream_id)?,
-        receipt,
-        app_id: stream.app_id,
-        app_name: stream.app_name.clone(),
-        binary_name: stream.binary_name.clone(),
-        app_identity: stream.app_identity.clone(),
-        launch_observation: None,
-        multi_cohort,
-        multi_observation:None,
-    };
+    let binding = binding_for_row(kind, latest, stream, multi_cohort)?;
     // The receipt identifies a track, but does not certify either editable
     // value. The game shortcut is gain-only; the full mixer can also admit
     // a mute-only row, never one where both observations are unknown.
@@ -545,6 +557,22 @@ fn select_bound_cohort(
         return None;
     }
     Some(binding)
+}
+
+fn binding_for_row(
+    kind: BindingKind, latest: Publication<'_>, stream: &AppAudioStream,
+    multi_cohort: Option<Arc<MultiCohort>>,
+) -> Option<Binding> {
+    let receipt = stream.pulse_receipt?;
+    if !has_label(stream) || kind.steam_game().is_some_and(|id| receipt.game != Some(id)) {
+        return None;
+    }
+    Some(Binding {
+        kind, owner: latest.owner, numeric_id: numeric_id(&stream.stream_id)?,
+        receipt, app_id: stream.app_id, app_name: stream.app_name.clone(),
+        binary_name: stream.binary_name.clone(), app_identity: stream.app_identity.clone(),
+        launch_observation: None, multi_cohort, multi_observation: None,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1947,6 +1975,9 @@ pub(super) struct Gate {
     group_rows: BTreeMap<u32, Gate>,
     group_current: Option<Id>,
     group_member: bool,
+    // A zero Step between repeats is not evidence the direction was released.
+    // After a partial cohort, only a newly admitted direction may rearm it.
+    fresh_direction_after_gap: bool,
     focus_hold: TrackFocusHold,
 }
 
@@ -2112,6 +2143,9 @@ impl Gate {
         let active_ids: BTreeSet<_> = bindings.iter().map(|binding| binding.numeric_id).collect();
         self.group_rows.retain(|id, _| active_ids.contains(id));
         let mut intent = None;
+        let fresh_direction = fresh_gain_direction(&ctx, step);
+        let allow_direction = !matches!(&kind, BindingKind::Steam(_))
+            || !self.fresh_direction_after_gap || fresh_direction;
         let total = bindings.len();
         for (index, (stream, binding)) in tracks.into_iter().zip(bindings).enumerate() {
             let name = numbered_track_label(
@@ -2120,7 +2154,8 @@ impl Gate {
             let gate = self.group_rows.entry(binding.numeric_id).or_default();
             gate.group_member = true;
             let next = gate.draw_stream(rows, step, stream, latest.backend, &name, Some(binding),
-                usable, "app-volume-readonly:cohort", pending || intent.is_some(), false);
+                usable, "app-volume-readonly:cohort", pending || intent.is_some(), false,
+                allow_direction);
             if intent.is_none() {
                 intent = next;
             }
@@ -2131,7 +2166,78 @@ impl Gate {
         self.group_current = intent.as_ref().map(Intent::track_id).or_else(||
             self.group_current.filter(|id| self.group_rows.values()
                 .any(|gate| gate.current_track() == Some(*id))));
+        if intent.is_some() && fresh_direction && matches!(&kind, BindingKind::Steam(_)) {
+            self.fresh_direction_after_gap = false;
+        }
         intent
+    }
+
+    fn observe_cohort_gain_gap(&mut self, game: AppId, latest: Publication<'_>) {
+        if latest.backend != StreamBackend::ObservedPulseSinkInput
+            || latest.owner.is_none_or(|owner| owner.playing != Some(game))
+        {
+            return;
+        }
+        let mut tracks = latest.streams.iter().filter(|track| game_candidate(track, game));
+        if let (Some(first), Some(second)) = (tracks.next(), tracks.next())
+            && std::iter::once(first).chain(std::iter::once(second)).chain(tracks)
+                .any(|track| track.observed_pulse_volume().is_none())
+        {
+            self.fresh_direction_after_gap = true;
+            self.clear_group_rows();
+            self.reset_single();
+        }
+    }
+
+    fn draw_partial_readback(
+        &mut self, rows: &mut DrawerRows<'_>, game: AppId,
+        latest: Publication<'_>, tracks: Vec<&AppAudioStream>,
+    ) {
+        // Pending writes and held gestures from every member retire
+        // immediately, including the track that still has a known gain.
+        self.reset_single();
+        self.clear_group();
+        let now = Instant::now();
+        let ctx = rows.ui.ctx().clone();
+        let bindings = tracks.iter().map(|track|
+            binding_for_row(BindingKind::Steam(game), latest, track, None))
+            .collect::<Option<Vec<_>>>();
+        let Some(mut bindings) = bindings.filter(|bindings|
+            bindings.iter().all(|binding| self.track_births.permits(binding)))
+        else {
+            self.steam_launch_readback.clear();
+            Self::draw_unavailable_cohort(rows);
+            return;
+        };
+        if !bindings.iter_mut().all(|binding|
+            self.steam_launch_readback.bind(binding, now, &ctx)
+                && self.game_processes.permits(binding, latest))
+        {
+            Self::draw_unavailable_cohort(rows);
+            return;
+        }
+        let total = bindings.len();
+        for (index, (track, binding)) in tracks.into_iter().zip(bindings).enumerate() {
+            let name = numbered_track_label(Some(super::t!("Per-app volume")),
+                &track.app_name, index + 1, total);
+            let key = binding.row_key();
+            let muted = dedicated_mute_confirmed(track, latest.backend, Some(&binding));
+            let _ = level(rows, Step { item: None, delta: 0 }, &key,
+                if muted { super::icons::SPEAKER_X } else { super::icons::SPEAKER_HIGH },
+                &name, track.observed_pulse_volume(), 0, false);
+            if track_label_overflows(rows, &name, super::is_steam_skin(&ctx)) {
+                draw_track_overflow(rows, &name);
+            }
+            if muted {
+                draw_dedicated_mute_note(rows, &name);
+            }
+        }
+    }
+
+    fn draw_unavailable_cohort(rows: &mut DrawerRows<'_>) {
+        let _ = level(rows, Step { item: None, delta: 0 }, "app-volume-unknown",
+            super::icons::SPEAKER_HIGH, super::t!("Per-app volume"), None, 0, false);
+        rows.note(super::t!("Unavailable"));
     }
 
     fn reduce(
@@ -2249,11 +2355,13 @@ impl Gate {
         let scope = Some(game);
         if let Some(latest)=latest {self.game_processes.observe(latest);}
         let latest = latest.filter(|p| p.backend.is_pulse());
-        let grouped=latest.is_some_and(|p|steam_cohort(game,p).is_some()||steam_multi_candidates(game,p).is_some());
+        let grouped=latest.is_some_and(|p|steam_cohort(game,p).is_some()
+            ||steam_multi_candidates(game,p).is_some()||steam_partial_readback(game,p).is_some());
         if !grouped && latest.and_then(|p| display(scope, p)).is_none() {
             self.steam_launch_readback.clear();
             if let Some(latest) = latest {
                 self.track_births.observe(latest);
+                self.observe_cohort_gain_gap(game, latest);
             }
             self.reset();
             level(rows, step, "app-volume-unknown", super::icons::SPEAKER_HIGH,
@@ -2326,7 +2434,7 @@ impl Gate {
             return None;
         }
         self.draw_stream(rows,step,stream,latest.backend,&name,Some(binding),
-            usable,"app-volume-readonly:shortcut",pending,false)
+            usable,"app-volume-readonly:shortcut",pending,false,true)
     }
 
     /// Reuse exactly the existing `level` widget (not a second focus/slider
@@ -2348,11 +2456,16 @@ impl Gate {
         self.game_processes.observe(latest);
         self.track_births.observe(latest);
         if let Some(game)=playing{
+            self.observe_cohort_gain_gap(game, latest);
             if let Some(tracks)=steam_cohort(game,latest){
                 return self.draw_cohort(rows,step,latest,tracks,BindingKind::Steam(game),None,usable,pending);
             }
             if let Some((tracks,cohort))=steam_multi_candidates(game,latest){
                 return self.draw_cohort(rows,step,latest,tracks,BindingKind::Steam(game),Some(cohort),usable,pending);
+            }
+            if let Some(tracks) = steam_partial_readback(game, latest) {
+                self.draw_partial_readback(rows, game, latest, tracks);
+                return None;
             }
         }
         self.clear_group();
@@ -2387,8 +2500,14 @@ impl Gate {
         } else {
             super::t!("Per-app volume").to_owned()
         };
-        self.draw_stream(rows,step,stream,latest.backend,&name,Some(presentation),
-            usable,"app-volume-readonly:game",pending,false)
+        let fresh_direction = fresh_gain_direction(&ctx, step);
+        let intent = self.draw_stream(rows,step,stream,latest.backend,&name,Some(presentation),
+            usable,"app-volume-readonly:game",pending,false,
+            !self.fresh_direction_after_gap || fresh_direction);
+        if intent.is_some() && fresh_direction {
+            self.fresh_direction_after_gap = false;
+        }
+        intent
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2404,6 +2523,7 @@ impl Gate {
         readonly_key: &str,
         pending: bool,
         show_mute: bool,
+        allow_direction: bool,
     ) -> Option<Intent> {
         let ctx = rows.ui.ctx().clone();
         let frame = ctx.cumulative_frame_nr();
@@ -2574,7 +2694,7 @@ impl Gate {
         // a moved row, new scale or viewport must paint before it accepts a fresh step.
         let mut volume = self.reduce(frame, leased, gesture, pending,
             proposed.filter(|_| gain_continuous && gain_same
-                && (!pointer_frame || (in_gain && pointer_changed))));
+                && (if pointer_frame { in_gain && pointer_changed } else { allow_direction })));
         self.gain_pointer_pos = if self.pointer_owner && gain_visible { pointer } else { None };
         self.surface = Some(surface);
         self.gain_rect = gain_rect;
@@ -2624,6 +2744,29 @@ impl Gate {
         }
         volume
     }
+}
+
+// The native view writes a per-frame stamp from the same accepted input
+// drain as its directional Step. Raw keyboard edges are checked separately
+// (a held repeat is never evidence). A simultaneous pointer is independent.
+pub(in crate::bigpicture) fn stamp_gain_direction(ctx: &egui::Context, delta: i32) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|data| data.insert_temp(Id::new("qam-fresh-game-gain-direction"), (frame, delta)));
+}
+
+fn fresh_gain_direction(ctx: &egui::Context, step: Step) -> bool {
+    use egui::Key;
+    let key = match step.delta.signum() {
+        -1 => Key::ArrowLeft,
+        1 => Key::ArrowRight,
+        _ => return false,
+    };
+    let frame = ctx.cumulative_frame_nr();
+    let native = ctx.data(|data| data.get_temp::<(u64, i32)>(Id::new("qam-fresh-game-gain-direction")))
+        == Some((frame, step.delta.signum()));
+    ctx.input(|i| !i.pointer.primary_down() && !i.pointer.button_released(egui::PointerButton::Primary)
+        && (native || i.raw.events.iter().any(|event| matches!(event,
+            egui::Event::Key { key: current, pressed: true, repeat: false, .. } if *current == key))))
 }
 
 /// Paint facts for two independent controls on one exact track. The sibling
@@ -3299,7 +3442,7 @@ impl Mixer {
             }
             let next = gate.draw_stream(
                 rows, step, stream, latest.backend, &name,
-                presentation, usable, &readonly_key, pending || intent.is_some(), true,
+                presentation, usable, &readonly_key, pending || intent.is_some(), true, true,
             );
             if offered_focus.0.as_ref().is_some_and(|h|
                 rows.focus.current == Some(h.id) && rows.focus.exists(h.id)) {
@@ -6850,7 +6993,7 @@ use crate::test_textures::FrameTextures;
                     active: true, place: Place::Page, open_style: true };
                 issued = gate.draw_stream(&mut rows, Step { item: Some(id), delta: 1 },
                     &gain_only[0], StreamBackend::ObservedPulseSinkInput, "Fixture", Some(gain.clone()), true,
-                    "fixture-readonly", false, false);
+                    "fixture-readonly", false, false, true);
                 rows.focus.end(&[id], id);
             });
             textures.finish(&mut output);
@@ -6959,6 +7102,168 @@ use crate::test_textures::FrameTextures;
             );
         });
         ctx
+    }
+
+    struct PartialCohortFrames {
+        ctx: egui::Context,
+        textures: FrameTextures,
+        focus: Focus,
+        gate: Gate,
+        focused_track: Id,
+        scale: f32,
+    }
+
+    impl PartialCohortFrames {
+        fn new(complete: Publication<'_>, scale: f32) -> Self {
+            let focused_track = select_bound(BindingKind::Steam(42), complete, &complete.streams[0])
+                .expect("exact original track").row_id();
+            let mut focus = Focus::default();
+            focus.current = Some(focused_track);
+            Self { ctx: w53_steam_ctx(), textures: FrameTextures::default(), focus,
+                gate: Gate::default(), focused_track, scale }
+        }
+
+        fn frame(
+            &mut self, latest: Publication<'_>, delta: i32, fresh: bool, events: Vec<Event>,
+        ) -> (Option<Intent>, Vec<String>) {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 960.0));
+            let mut raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(self.scale);
+            let theme = Theme::default();
+            let mut intent = None;
+            let mut out = self.ctx.run_ui(raw, |ui| {
+                if fresh {
+                    stamp_gain_direction(ui.ctx(), delta.signum());
+                }
+                let prev = self.focus.current;
+                self.focus.begin(ui, None, false);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut self.focus, clip: screen,
+                    span: Rangef::new(160.0, 790.0), y: 90.0, s: self.scale, active: true,
+                    place: Place::Page, open_style: true,
+                };
+                intent = self.gate.draw_live_game(&mut rows, Step { item: prev, delta },
+                    42, Some(latest), true, false);
+                rows.focus.end(&[self.focused_track], self.focused_track);
+            });
+            let texts = self.textures.with_frame(&mut out, |frame, output| {
+                assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                w53_frame_texts(output, screen)
+            });
+            (intent, texts)
+        }
+    }
+
+    #[test]
+    fn m29zt_qam_verified_cohort_keeps_partial_readback_without_authority() {
+        let _witness = SyntheticLaunch::new(w52_observed_launch());
+        let a = w37_secure_game_track(41, 74, 19, 38);
+        let b = w37_secure_game_track(42, 75, 19, 21).replace("Mute: no", "Mute: yes");
+        let missing = b.lines().filter(|line| !line.starts_with("Volume:")).collect::<Vec<_>>().join("
+") + "
+";
+        let full = w33_observed(&format!("{a}{b}"));
+        let partial = w33_observed(&format!("{a}{missing}"));
+        assert_eq!(partial[0].observed_pulse_volume(), Some(38));
+        assert_eq!(partial[1].observed_pulse_volume(), None);
+        assert_eq!(partial[1].observed_pulse_mute(), Some(true));
+        assert!(partial[1].pulse_receipt.and_then(PulseStreamReceipt::secure_process).is_some());
+        let full = w37_live_game(&full);
+        let seen = w37_live_game(&partial);
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.42, 1.5] {
+                    let mut frames = PartialCohortFrames::new(full, scale);
+                    assert!(frames.frame(full, 0, false, vec![]).0.is_none());
+                    let held = frames.frame(full, 1, false, vec![]).0.expect("full cohort can write");
+                    assert!(held.authorize(seen).is_none(), "even an earlier live intent cannot use a partial snapshot");
+                    let hint = super::super::t!("Use the mixer to unmute.");
+                    for delta in [1, 0, -1] {
+                        let (intent, text) = frames.frame(seen, delta, true, vec![]);
+                        assert!(intent.is_none() && !held.active() && frames.gate.group_rows.is_empty());
+                        assert!(text.iter().any(|s| s == "38%") && !text.iter().any(|s| s == "100%" || s == "21%"));
+                        assert!(text.iter().any(|s| s == super::super::level_readout(None)));
+                        let note = text.iter().find(|s| s.contains(hint)).expect("muted #42 has its own hint");
+                        assert!(note.contains("2/2") && !note.contains("1/2"));
+                    }
+
+                    let unknown = w33_observed(&format!("{a}{}", missing.replace("Mute: yes", "Mute: unknown")));
+                    let (_, text) = frames.frame(w37_live_game(&unknown), 0, false, vec![]);
+                    assert!(text.iter().any(|s| s == "38%") && !text.iter().any(|s| s.contains(hint)));
+
+                    for alter in [0, 1, 2, 3] {
+                        let mut conflict = partial.clone();
+                        let r = conflict[1].pulse_receipt.as_mut().unwrap();
+                        match alter {
+                            0 => r.serial = 74,
+                            1 => r.track_owner.as_mut().unwrap().process_start += 1,
+                            2 => r.track_owner.as_mut().unwrap().sink_serial += 1,
+                            _ => r.track_owner = None,
+                        }
+                        let (intent, text) = frames.frame(w37_live_game(&conflict), 1, true, vec![]);
+                        assert!(intent.is_none() && !text.iter().any(|s| s == "38%" || s.contains(hint)),
+                            "conflicting member {alter} must not authorize a sibling or borrow a mute");
+                    }
+                    for scope in [
+                        AudioScope { account: 99, ..w15_owner() },
+                        AudioScope { playing: Some(77), ..w15_owner() },
+                    ] {
+                        let (intent, text) = frames.frame(Publication { owner: Some(scope), ..seen }, 1, true, vec![]);
+                        assert!(intent.is_none() && !text.iter().any(|s| s == "38%" || s.contains(hint)));
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn m29zt_qam_verified_cohort_gain_recovery_requires_fresh_gesture() {
+        let _witness = SyntheticLaunch::new(w52_observed_launch());
+        let a = w37_secure_game_track(41, 74, 19, 38);
+        let b = w37_secure_game_track(42, 75, 19, 21);
+        let missing = b.lines().filter(|line| !line.starts_with("Volume:")).collect::<Vec<_>>().join("
+") + "
+";
+        let full = w33_observed(&format!("{a}{b}"));
+        let partial = w33_observed(&format!("{a}{missing}"));
+        let full = w37_live_game(&full);
+        let partial = w37_live_game(&partial);
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.42, 1.5] {
+                    let mut frames = PartialCohortFrames::new(full, scale);
+                    assert!(frames.frame(full, 0, false, vec![]).0.is_none());
+                    let rect = frames.gate.group_rows[&41].gain_rect.unwrap();
+                    let at = |x: f32| Pos2::new(rect.left() + rect.width() * x, rect.center().y);
+                    let mouse = |pos, pressed| vec![Event::PointerMoved(pos), Event::PointerButton {
+                        pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                    }];
+                    let old = frames.frame(full, 0, false, mouse(at(0.75), true)).0.expect("real press");
+                    assert!(frames.frame(partial, 1, false, vec![Event::PointerMoved(at(0.85))]).0.is_none());
+                    assert!(!old.active());
+                    let (restored, text) = frames.frame(full, 1, false, vec![]);
+                    assert!(restored.is_none() && text.iter().any(|s| s == "21%"));
+                    assert!(frames.frame(full, 0, false, mouse(at(0.85), false)).0.is_none());
+                    frames.focus.current = Some(frames.focused_track);
+                    for delta in [1, 0, 1, 0, 1] {
+                        assert!(frames.frame(full, delta, false, vec![]).0.is_none(),
+                            "neutral-looking repaint gaps cannot turn a stale repeated direction into a new edge");
+                    }
+                    let fresh = frames.frame(full, 1, true, vec![]).0.expect("fresh proven direction");
+                    assert_eq!(fresh.authorize(full), Some(("41", TrackChange::Volume(43))));
+
+                    assert!(frames.frame(partial, 0, false, vec![]).0.is_none());
+                    frames.focus.current = Some(frames.focused_track);
+                    assert!(frames.frame(full, 0, false, vec![]).0.is_none());
+                    let new_rect = frames.gate.group_rows[&41].gain_rect.unwrap();
+                    let point = Pos2::new(new_rect.left() + new_rect.width() * 0.71, new_rect.center().y);
+                    let fresh_mouse = frames.frame(full, 0, false, mouse(point, true)).0.expect("new pointer press");
+                    assert_eq!(fresh_mouse.authorize(full).map(|(id, _)| id), Some("41"));
+                }
+            });
+        }
     }
 
     #[test]

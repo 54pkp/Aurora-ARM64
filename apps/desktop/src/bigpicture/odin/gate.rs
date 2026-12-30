@@ -31,6 +31,10 @@ pub(super) enum Key {
     Keyboard,
     Screenshot,
     SaveClip,
+    // Transport-only freshness for physical horizontal edges. Repeats
+    // keep the original direction packets and ordinary navigation.
+    FreshLeft,
+    FreshRight,
 }
 
 impl Key {
@@ -533,7 +537,11 @@ impl Gate {
             // otherwise fire while that acknowledgement is still in flight.
             self.pending_guide = None;
         }
-        self.send(key, now)
+        self.send(match key {
+            Key::Left => Key::FreshLeft,
+            Key::Right => Key::FreshRight,
+            other => other,
+        }, now)
     }
 
     fn guide_partner(&mut self, key: Key, now: Instant) -> Step {
@@ -1638,6 +1646,20 @@ mod tests {
         assert_eq!(g.closed(t_qam2 + Duration::from_millis(30)), Step::Release);
         assert!(!g.is_captured());
     }
+    #[test]
+    fn m29zt_horizontal_transport_marks_only_new_edges() {
+        let mut gate = Gate::default();
+        let now = Instant::now();
+        open(&mut gate, now);
+        assert_eq!(gate.event("ui_right", 1.0, now), Step::Key(Key::FreshRight));
+        gate.ack();
+        assert_eq!(gate.due(now + Duration::from_millis(380)), Step::Key(Key::Right));
+        gate.ack();
+        assert_eq!(gate.event("ui_right", 0.0, now + Duration::from_millis(400)), Step::Ignore);
+        assert_eq!(gate.event("ui_right", 1.0, now + Duration::from_millis(410)),
+            Step::Key(Key::FreshRight));
+    }
+
     #[test]
     fn repeat_only_when_held_and_stop_after_release() {
         let mut g = Gate::default();
