@@ -19,6 +19,38 @@ pub(crate) struct FrameTextures {
     resident: HashMap<TextureId, ResidentTexture>,
 }
 
+/// Test-only cache stored in the current Context's temporary, type-keyed data.
+/// The private newtype avoids collisions with other helpers storing a mutex
+/// at the same Id. Context clones share the entry, distinct contexts do not.
+#[derive(Clone, Default)]
+struct ContextFrameTextures(Arc<std::sync::Mutex<FrameTextures>>);
+
+fn context_frame_textures(ctx: &egui::Context) -> ContextFrameTextures {
+    // Only clone the handle while holding egui's data lock. Never validate
+    // deltas or acquire the cache lock inside data_mut (nested locks).
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<ContextFrameTextures>(egui::Id::unique(
+            "aurora::test_textures::context_frame_textures",
+        ))
+        .clone()
+    })
+}
+
+/// Consume real texture deltas for a shape/input-only test frame. All frames
+/// of one Context (including clones and sizing passes) must use this same
+/// consumer. Pixel/texture assertions should instead use one explicit
+/// FrameTextures with with_frame throughout that Context's lifetime.
+pub(crate) fn finish_frame(ctx: &egui::Context, output: &mut FullOutput) {
+    let cache = context_frame_textures(ctx);
+    let mut textures = cache
+        .0
+        .lock()
+        // An invalid batch propagates its original panic after FrameGuard
+        // rejects and drains it. A subsequent frame may use the intact cache.
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    textures.finish(output);
+}
+
 impl FrameTextures {
     /// Apply all real image updates, then retire any textures freed this frame.
     /// The output's nontexture fields remain available for later assertions.
@@ -579,5 +611,175 @@ mod tests {
         let mut next = FullOutput::default();
         cache.finish(&mut next);
         assert!(next.textures_delta.is_empty());
+    }
+
+    // Test-only observation after the helper has released both locks; the
+    // production-facing shape-only helper doesn't expose its resident state.
+    fn context_image(ctx: &Context, id: TextureId) -> Option<ColorImage> {
+        let cache = context_frame_textures(ctx);
+        let textures = cache
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        textures.image(id).cloned()
+    }
+
+    #[test]
+    fn m28lv_finish_frame_preserves_real_partial_across_context_clones() {
+        let ctx = Context::default();
+        let clone = ctx.clone();
+        let mut handle = ctx.load_texture(
+            "m28lv generated",
+            color([3, 2], Color32::RED),
+            TextureOptions::NEAREST,
+        );
+        let id = handle.id();
+        let mut first = ctx.run_ui(raw_input(), |ui| paint_generated(ui, id));
+        let actual_full = first.textures_delta.set.contains_key(&id);
+        finish_frame(&ctx, &mut first);
+        assert!(actual_full);
+        assert!(first.textures_delta.is_empty());
+        assert!(!first.shapes.is_empty());
+        assert_eq!(context_image(&clone, id), Some(color([3, 2], Color32::RED)));
+
+        handle.set_partial(
+            [1, 0],
+            color([1, 2], Color32::GREEN),
+            TextureOptions::LINEAR,
+        );
+        let mut next = clone.run_ui(raw_input(), |ui| paint_generated(ui, id));
+        let actual_partial = next
+            .textures_delta
+            .set
+            .get(&id)
+            .is_some_and(|deltas| deltas.iter().any(|d| d.pos == Some([1, 0])));
+        finish_frame(&clone, &mut next);
+        assert!(actual_partial);
+        assert!(next.textures_delta.is_empty());
+        let mut expected = color([3, 2], Color32::RED);
+        expected.pixels[1] = Color32::GREEN;
+        expected.pixels[4] = Color32::GREEN;
+        assert_eq!(context_image(&ctx, id), Some(expected.clone()));
+        assert_eq!(context_image(&clone, id), Some(expected));
+
+        // A real released handle retires its resident image. After release,
+        // inject a malformed late partial into a real UI frame to ensure
+        // the helper rejects it rather than creating a placeholder.
+        drop(handle);
+        let mut release = clone.run_ui(raw_input(), |_| {});
+        let actual_free = release.textures_delta.free.contains(&id);
+        finish_frame(&clone, &mut release);
+        assert!(actual_free);
+        assert!(release.textures_delta.is_empty());
+        assert!(context_image(&ctx, id).is_none());
+
+        let mut late = ctx.run_ui(raw_input(), |_| {});
+        late.textures_delta.push(
+            id,
+            ImageDelta::partial(
+                [0, 0],
+                color([1, 1], Color32::BLACK),
+                TextureOptions::LINEAR,
+            ),
+        );
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            finish_frame(&clone, &mut late);
+        }))
+        .expect_err("late partial after free must fail");
+        assert!(panic_message(&*panic).contains("partial update before full upload"));
+        assert!(
+            late.textures_delta.is_empty(),
+            "no second epaint Drop panic"
+        );
+        assert!(context_image(&clone, id).is_none());
+
+        // A caught validation failure must not corrupt the context cache or
+        // turn later valid updates into poisoned-lock panics.
+        let replacement = ctx.load_texture(
+            "m28lv new generated",
+            color([2, 1], Color32::BLUE),
+            TextureOptions::NEAREST,
+        );
+        let fresh_id = replacement.id();
+        let mut fresh = clone.run_ui(raw_input(), |ui| paint_generated(ui, fresh_id));
+        finish_frame(&ctx, &mut fresh);
+        assert!(fresh.textures_delta.is_empty());
+        assert_eq!(
+            context_image(&clone, fresh_id),
+            Some(color([2, 1], Color32::BLUE))
+        );
+    }
+
+    #[test]
+    fn m28lv_finish_frame_isolates_same_managed_id_and_context_lifetime() {
+        let first_ctx = Context::default();
+        let second_ctx = Context::default();
+        let mut first_handle = first_ctx.load_texture(
+            "m28lv first",
+            color([2, 2], Color32::RED),
+            TextureOptions::NEAREST,
+        );
+        let mut second_handle = second_ctx.load_texture(
+            "m28lv second",
+            color([2, 2], Color32::BLUE),
+            TextureOptions::NEAREST,
+        );
+        let first_id = first_handle.id();
+        let second_id = second_handle.id();
+        let mut first = first_ctx.run_ui(raw_input(), |ui| paint_generated(ui, first_id));
+        finish_frame(&first_ctx, &mut first);
+        let mut second = second_ctx.run_ui(raw_input(), |ui| paint_generated(ui, second_id));
+        finish_frame(&second_ctx, &mut second);
+        assert_eq!(
+            first_id, second_id,
+            "independent contexts allocate the same managed id"
+        );
+        assert!(first.textures_delta.is_empty() && second.textures_delta.is_empty());
+        assert_eq!(
+            context_image(&first_ctx, first_id),
+            Some(color([2, 2], Color32::RED))
+        );
+        assert_eq!(
+            context_image(&second_ctx, second_id),
+            Some(color([2, 2], Color32::BLUE))
+        );
+
+        first_handle.set_partial(
+            [0, 0],
+            color([1, 1], Color32::GREEN),
+            TextureOptions::NEAREST,
+        );
+        second_handle.set_partial(
+            [1, 1],
+            color([1, 1], Color32::WHITE),
+            TextureOptions::NEAREST,
+        );
+        let mut first_patch = first_ctx.run_ui(raw_input(), |ui| paint_generated(ui, first_id));
+        finish_frame(&first_ctx, &mut first_patch);
+        let mut second_patch = second_ctx.run_ui(raw_input(), |ui| paint_generated(ui, second_id));
+        finish_frame(&second_ctx, &mut second_patch);
+        let mut first_expected = color([2, 2], Color32::RED);
+        first_expected.pixels[0] = Color32::GREEN;
+        let mut second_expected = color([2, 2], Color32::BLUE);
+        second_expected.pixels[3] = Color32::WHITE;
+        assert_eq!(context_image(&first_ctx, first_id), Some(first_expected));
+        assert_eq!(
+            context_image(&second_ctx, second_id),
+            Some(second_expected.clone())
+        );
+
+        // No global registry retains the renderer. It survives a Context
+        // clone and is freed when that Context's last owner is dropped.
+        let clone = first_ctx.clone();
+        let weak = Arc::downgrade(&context_frame_textures(&first_ctx).0);
+        drop(first_handle);
+        let mut release = clone.run_ui(raw_input(), |_| {});
+        finish_frame(&clone, &mut release);
+        assert!(context_image(&clone, first_id).is_none());
+        assert_eq!(context_image(&second_ctx, second_id), Some(second_expected));
+        drop(first_ctx);
+        assert!(weak.upgrade().is_some());
+        drop(clone);
+        assert!(weak.upgrade().is_none());
     }
 }
