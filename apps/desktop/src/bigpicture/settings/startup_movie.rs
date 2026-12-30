@@ -145,7 +145,10 @@ impl OwnedRow {
         let witness = if verb == "preview" {
             Id::new(("startup-movie-preview-row", self.id, &self.playable))
         } else {
-            Id::new(("startup-movie-row", self))
+            // A delayed localized title is presentation, not a different
+            // selector. Keep the admitted artwork/source and scope witnesses;
+            // the action closure still rechecks the complete catalog stamp.
+            Id::new(("startup-movie-row", self.id, &self.playable, &self.thumbnail))
         };
         scope.key(witness, &format!("{verb}-{}", self.id))
     }
@@ -876,7 +879,19 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
         mode == LaunchMode::Default,
         change_act(scope, stamp, observed, Change::Choose(None)),
     ));
-    if mode == LaunchMode::Fallback {
+    // Keep the remembered check and switches, but report what will actually
+    // happen when all currently chosen automatic sources just failed.
+    let automatic_sources = catalog.rows.iter().filter_map(|row| {
+        let item = row.playable.as_ref()?;
+        (mode == LaunchMode::Shuffle || mode == LaunchMode::Fixed(item.id))
+            .then_some(item.url.as_str())
+    });
+    let retry_wait = bp.startup_movie.automatic_fallback_remaining(scope.owner, scope.epoch,
+        std::time::Instant::now(), automatic_sources);
+    if let Some(wait) = retry_wait {
+        ctx.request_repaint_after_for(wait, egui::ViewportId::ROOT);
+    }
+    if mode == LaunchMode::Fallback || retry_wait.is_some() {
         out.push(info(
             t!("Startup movie"),
             t!("Your saved startup movie is unavailable. Using the default for now."),
@@ -1228,6 +1243,23 @@ mod tests {
         assert_ne!(replaced[3].0, before[1].0);
         assert_eq!(&replaced[..2], &shifted[..2]);
         assert_ne!(rows(&original, Scope { visit: 6, ..scope }, saved)[1].0, before[1].0);
+    }
+
+    #[test]
+    fn m28g_movie_title_arrival_preserves_focus_but_not_stale_action_stamp() {
+        let scope = Scope { owner: 11, epoch: 1, visit: 5, since: 0 };
+        let original = synthetic_catalog();
+        let mut refreshed = original.clone();
+        refreshed.rows[0].name = "Localized fixture title arrived".into();
+        let old = &original.rows[0];
+        let new = &refreshed.rows[0];
+        assert_ne!(original.stamp(), refreshed.stamp());
+        assert_eq!(old.key(scope, "select"), new.key(scope, "select"));
+        assert_eq!(old.key(scope, "preview"), new.key(scope, "preview"));
+        refreshed.rows[0].playable = None;
+        assert_ne!(old.key(scope, "select"), refreshed.rows[0].key(scope, "unavailable"));
+        assert_ne!(old.key(scope, "select"),
+            old.key(Scope { epoch: scope.epoch + 1, ..scope }, "select"));
     }
 
     #[test]

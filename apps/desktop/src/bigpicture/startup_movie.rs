@@ -12,6 +12,7 @@ use super::input::Press;
 
 const LOAD_LIMIT: Duration = Duration::from_secs(4);
 const PLAY_LIMIT: Duration = Duration::from_secs(60);
+const FAILED_SOURCE_COOLDOWN: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Scope { owner:u64, epoch:u64 }
@@ -43,6 +44,34 @@ impl Cause {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Choice { id:u64, app_id:model::AppId, url:String }
 
+fn source_key(url: &str) -> Id {
+    // Different owned IDs may resolve to the same admitted decoder source.
+    Id::new(("startup-movie-decoder-source", url))
+}
+
+impl Choice {
+    fn source_key(&self) -> Id { source_key(&self.url) }
+}
+
+#[derive(Clone, Copy)]
+struct FailedSource {
+    scope: Scope,
+    source: Id,
+    at: Instant,
+}
+
+impl FailedSource {
+    fn current(self, scope: Scope, now: Instant) -> Option<Id> {
+        self.remaining(scope, now).map(|_| self.source)
+    }
+
+    fn remaining(self, scope: Scope, now: Instant) -> Option<Duration> {
+        if self.scope != scope { return None; }
+        let left = FAILED_SOURCE_COOLDOWN.saturating_sub(now.saturating_duration_since(self.at));
+        (!left.is_zero()).then_some(left)
+    }
+}
+
 /// Shared with the customization row: a valid owner-list item is not
 /// necessarily supported by the current decoder. WebM is separate from MP4.
 pub(crate) fn playable_url(item:&ProfileItemChoice)->Option<String> {
@@ -51,7 +80,8 @@ pub(crate) fn playable_url(item:&ProfileItemChoice)->Option<String> {
     playback::source(&url).map(|_|url)
 }
 
-fn choose(items:&[ProfileItemChoice], prefs:Prefs, cause:Cause, seed:u64)->Option<Choice> {
+fn choose(items:&[ProfileItemChoice], prefs:Prefs, cause:Cause, seed:u64,
+    unavailable: Option<Id>) -> Option<Choice> {
     let mut unique=std::collections::BTreeMap::new();
     for item in items {
         use std::collections::btree_map::Entry;
@@ -61,7 +91,9 @@ fn choose(items:&[ProfileItemChoice], prefs:Prefs, cause:Cause, seed:u64)->Optio
             Entry::Occupied(mut entry)=>{entry.insert(None);}
         }
     }
-    let mut candidates:Vec<_>=unique.into_values().flatten().collect();
+    let mut candidates: Vec<_> = unique.into_values().flatten()
+        .filter(|candidate| cause.preview() || unavailable != Some(candidate.source_key()))
+        .collect();
     match cause {
         Cause::Preview(id)=>candidates.into_iter().find(|c| c.id==id && id!=0),
         _ if prefs.shuffle && !candidates.is_empty()=>{
@@ -291,9 +323,22 @@ pub(super) struct Runtime {
     preview_return: Option<PreviewReturn>,
     runtime_return: Option<(Scope, CoverReturnKeys)>,
     handed_off_home: Option<Scope>,
+    failed_source: Option<FailedSource>,
     suppress_legacy:bool,
 }
 impl Runtime {
+    /// Settings supplies only current, admitted automatic candidates. The
+    /// status is a temporary fallback, not a write to the saved selection or
+    /// proof that anything is downloaded.
+    pub(super) fn automatic_fallback_remaining<'a>(&self, owner: u64, epoch: u64, now: Instant,
+        mut sources: impl Iterator<Item = &'a str>) -> Option<Duration>
+    {
+        let failed = self.failed_source?;
+        let remaining = failed.remaining(Scope { owner, epoch }, now)?;
+        (source_key(sources.next()?) == failed.source
+            && sources.all(|url| source_key(url) == failed.source)).then_some(remaining)
+    }
+
     pub(super) fn arm_entry(&mut self) {
         self.gate.arm();
         self.suppress_legacy=false;
@@ -309,6 +354,7 @@ impl Runtime {
 
     pub(super) fn retire(&mut self,ctx:&Context) {
         self.handed_off_home = None;
+        self.failed_source = None;
         self.retire_cover(ctx);
     }
 
@@ -334,6 +380,9 @@ impl Runtime {
     pub(super) fn check_login(&mut self,ctx:&Context,owner:u64,epoch:u64) {
         let next=Scope{owner,epoch};
         if self.handed_off_home != Some(next) { self.handed_off_home=None; }
+        if self.failed_source.is_some_and(|failed| failed.scope != next) {
+            self.failed_source = None;
+        }
         if self.gate.last_safe.is_some_and(|old|old!=next)
             || self.gate.wake.is_some_and(|old|old!=next)
             || self.active.as_ref().is_some_and(|a|a.scope!=next)
@@ -506,22 +555,45 @@ impl Runtime {
 
     fn finish_if_due(&mut self, skip: bool, now: Instant) -> Option<FrameResult> {
         let attempt = self.active.as_ref()?;
-        let fallback = if skip || attempt.retiring {
-            false
-        } else if (attempt.cause == Cause::Wake && !attempt.prefs.shuffle && attempt.prefs.id == 0)
-            || attempt.remaining(now.saturating_duration_since(attempt.at)).is_zero()
-        {
-            true
+        if skip || attempt.retiring {
+            Some(self.finish(false))
+        } else if attempt.cause == Cause::Wake && !attempt.prefs.shuffle && attempt.prefs.id == 0 {
+            Some(self.finish(true))
+        } else if attempt.remaining(now.saturating_duration_since(attempt.at)).is_zero() {
+            Some(self.finish_source_timeout(now))
         } else {
-            return None;
-        };
-        Some(self.finish(fallback))
+            None
+        }
     }
 
     fn finish_late_runtime_poll(&mut self, now: Instant) -> Option<FrameResult> {
         let attempt = self.active.as_ref()?;
         (!attempt.cause.preview() && attempt.remaining(now.saturating_duration_since(attempt.at)).is_zero())
-            .then(|| self.finish(true))
+            .then(|| self.finish_source_timeout(now))
+    }
+
+    fn finish_source_timeout(&mut self, now: Instant) -> FrameResult {
+        if self.active.as_ref().is_some_and(|attempt|
+            attempt.player.as_ref().is_some_and(playback::Movie::has_presented_frame))
+        {
+            // The hard playback cap is not evidence that the source failed.
+            self.finish(true)
+        } else {
+            self.finish_failed_source(now)
+        }
+    }
+
+    fn finish_failed_source(&mut self, now: Instant) -> FrameResult {
+        if let Some(attempt) = self.active.as_ref().filter(|attempt| !attempt.cause.preview())
+            && let Some(choice) = &attempt.selected
+        {
+            // Store only a short-lived, login-scoped identity. Preview, a
+            // skipped cover and an ownership change are not decoder failures.
+            self.failed_source = Some(FailedSource {
+                scope: attempt.scope, source: choice.source_key(), at: now,
+            });
+        }
+        self.finish(true)
     }
 
     fn finish(&mut self,fallback:bool)->FrameResult {
@@ -594,7 +666,10 @@ impl Runtime {
         if items.is_none() && a.selected.is_some() { return self.finish(true); }
         if a.selected.is_none() {
             if let Some(items)=items {
-                let Some(choice)=choose(items,a.prefs,a.cause,random_seed()) else{return self.finish(true);};
+                let now = Instant::now();
+                let unavailable = self.failed_source.and_then(|failed| failed.current(a.scope, now));
+                let Some(choice)=choose(items,a.prefs,a.cause,random_seed(),unavailable)
+                    else{return self.finish(true);};
                 if a.preview.as_ref().is_some_and(|preview|preview.choice!=choice) {return self.finish(true);}
                 a.selected=Some(choice);
                 // Existing FFmpeg capability check may spawn a process on
@@ -612,7 +687,7 @@ impl Runtime {
             if !items.is_some_and(|items|choice_still_owned(items,choice)){return self.finish(true);}
             let player=a.player.as_mut().expect("selected movie has its decoder attempt");
             match player.advance(app._rt.handle(),&ctx,&choice.url) {
-                playback::Progress::Failed=>return self.finish(true),
+                playback::Progress::Failed=>return self.finish_failed_source(Instant::now()),
                 playback::Progress::Ended=>return self.finish(false),
                 _=>{}
             }
@@ -845,7 +920,7 @@ mod tests {
         let scope=Scope{owner:12,epoch:4};
         let prefs=Prefs{owner:12,id:9,shuffle:true,resume:true};
         let item=ProfileItemChoice {id:17,app_id:10,movie:"items/10/fixture.webm".into(),..Default::default()};
-        let choice=choose(std::slice::from_ref(&item),prefs,Cause::Preview(17),0).expect("real admitted fixture");
+        let choice=choose(std::slice::from_ref(&item),prefs,Cause::Preview(17),0,None).expect("real admitted fixture");
         let ticket=Preview{scope,visit:8,choice:choice.clone(),prefs,frame:4};
         assert!(ticket.current(scope,prefs,Some(8),17));
         assert!(!ticket.current(scope,Prefs{id:17,..prefs},Some(8),17));
@@ -1082,6 +1157,80 @@ mod tests {
     }
 
     #[test]
+    fn m28g_failed_source_is_skipped_by_automatic_launch_and_wake_only_within_login() {
+        fn fixture(id: u64, raw: &str) -> ProfileItemChoice {
+            ProfileItemChoice { id, app_id: 10, movie: raw.into(), ..Default::default() }
+        }
+
+        let now = Instant::now();
+        let mut runtime = synthetic_launch(now, false);
+        let (scope, prefs) = { let a = runtime.active.as_ref().unwrap(); (a.scope, a.prefs) };
+        let prefs = Prefs { id: 8, shuffle: false, resume: true, ..prefs };
+        let first = fixture(8, "items/10/failed.webm");
+        let alias = fixture(9, "items/10/failed.webm");
+        let other = fixture(10, "items/10/other.mp4");
+        let rows = [first.clone(), alias, other];
+        let picked = choose(&rows, prefs, Cause::Launch, 0, None).unwrap();
+        runtime.active.as_mut().unwrap().selected = Some(picked.clone());
+        assert_eq!(runtime.finish_failed_source(now), FrameResult::RestartIntro);
+        let failed = runtime.failed_source.unwrap();
+        let window = now + Duration::from_secs(1);
+        let current = failed.current(scope, window);
+        assert_eq!(current, Some(picked.source_key()));
+        assert_eq!(runtime.automatic_fallback_remaining(scope.owner, scope.epoch, window,
+            [picked.url.as_str(), picked.url.as_str()].into_iter()), Some(FAILED_SOURCE_COOLDOWN - Duration::from_secs(1)));
+        let different = playable_url(&rows[2]).unwrap();
+        assert_eq!(runtime.automatic_fallback_remaining(scope.owner, scope.epoch, window,
+            [picked.url.as_str(), different.as_str()].into_iter()), None);
+        assert_eq!(runtime.automatic_fallback_remaining(scope.owner, scope.epoch + 1, window,
+            [picked.url.as_str()].into_iter()), None);
+        assert!(choose(&rows, prefs, Cause::Wake, 0, current).is_none(),
+            "a recently failed fixed source falls back, never chooses a different movie");
+        let shuffle = Prefs { shuffle: true, ..prefs };
+        for cause in [Cause::Launch, Cause::Wake] {
+            assert_eq!(choose(&rows, shuffle, cause, 0, current).unwrap().id, 10);
+            assert!(choose(&rows[..2], shuffle, cause, 1, current).is_none());
+        }
+        assert_eq!(choose(&rows, shuffle, Cause::Preview(8), 0, current).unwrap().id, 8);
+        assert_eq!(choose(&rows, shuffle, Cause::Preview(9), 0, current).unwrap().id, 9);
+        assert_eq!(failed.current(Scope { epoch: scope.epoch + 1, ..scope }, window), None);
+        assert_eq!(failed.current(Scope { owner: scope.owner + 1, ..scope }, window), None);
+        assert_eq!(failed.current(scope, now + FAILED_SOURCE_COOLDOWN), None);
+        let replacement = fixture(8, "items/10/replacement.webm");
+        assert_eq!(choose(&[replacement], prefs, Cause::Wake, 0, current).unwrap().id, 8);
+        assert!(choose(&[first.clone(), first], prefs, Cause::Preview(8), 0, current).is_none());
+        runtime.check_login(&Context::default(), scope.owner, scope.epoch + 1);
+        assert!(runtime.failed_source.is_none());
+    }
+
+    #[test]
+    fn m28g_failed_source_is_not_inferred_from_skip_or_playback_cap() {
+        let now = Instant::now();
+        let choice = Choice { id: 8, app_id: 10, url: "synthetic source witness".into() };
+        let mut skipped = synthetic_launch(now, false);
+        skipped.active.as_mut().unwrap().selected = Some(choice.clone());
+        assert_eq!(skipped.finish_if_due(true, now + LOAD_LIMIT), Some(FrameResult::Completed));
+        assert!(skipped.failed_source.is_none());
+
+        let mut painted = synthetic_launch(now, true);
+        painted.active.as_mut().unwrap().selected = Some(choice.clone());
+        assert_eq!(painted.finish_if_due(false, now + PLAY_LIMIT), Some(FrameResult::Completed));
+        assert!(painted.failed_source.is_none());
+
+        let mut expired = synthetic_launch(now, false);
+        expired.active.as_mut().unwrap().selected = Some(choice.clone());
+        assert_eq!(expired.finish_if_due(false, now + LOAD_LIMIT), Some(FrameResult::RestartIntro));
+        assert_eq!(expired.failed_source.unwrap().source, choice.source_key());
+
+        let mut preview = synthetic_launch(now, false);
+        let active = preview.active.as_mut().unwrap();
+        active.cause = Cause::Preview(8);
+        active.selected = Some(choice);
+        assert_eq!(preview.finish_failed_source(now), FrameResult::PreviewFailed);
+        assert!(preview.failed_source.is_none());
+    }
+
+    #[test]
     fn w49_preview_default_or_other_owner_cannot_start_and_url_format_is_real() {
         let owner=Scope {owner:1,epoch:2};let next=Scope {owner:1,epoch:3};
         let preview=Preview{scope:owner,visit:41,choice:Choice{id:8,app_id:10,
@@ -1093,38 +1242,38 @@ mod tests {
         assert!(preview_cause(&preview,owner,Some(owner),Some(42),21).is_none());
         assert!(preview_cause(&preview,owner,Some(owner),Some(41),22).is_none());
         let p=Prefs{owner:1,id:0,shuffle:false,resume:true};
-        assert!(choose(&[],p,Cause::Preview(0),1).is_none());
-        assert!(choose(&[],p,Cause::Launch,1).is_none());
+        assert!(choose(&[],p,Cause::Preview(0),1,None).is_none());
+        assert!(choose(&[],p,Cause::Launch,1,None).is_none());
         let item=ProfileItemChoice {id:8,app_id:10,movie:"file:///tmp/test.mp4".into(),..Default::default()};
         assert!(playable_url(&item).is_none());
         let mut item=item;item.movie="https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/10/fixture.webm".into();
         let url=playable_url(&item).expect("owned canonical WebM");
         assert!(matches!(playback::source(&url),Some(video::Source::Webm(_))));
-        assert!(choose(std::slice::from_ref(&item),p,Cause::Preview(8),0).is_some());
+        assert!(choose(std::slice::from_ref(&item),p,Cause::Preview(8),0,None).is_some());
         item.movie="items/11/fixture.webm".into();
         assert!(playable_url(&item).is_none());
         item.movie="items/10/synthetic.mp4".into();
         let mut second=item.clone();second.id=9;second.movie="items/10/synthetic2.mp4".into();
         let mut selected=p;selected.id=item.id;
         let rows=[item.clone(),second.clone()];
-        let first=choose(&rows,selected,Cause::Launch,0).expect("owned canonical MP4");
+        let first=choose(&rows,selected,Cause::Launch,0,None).expect("owned canonical MP4");
         assert_eq!(first.id,item.id);
         assert!(choice_still_owned(&rows,&first));
         assert!(!choice_still_owned(&[second.clone()],&first));
-        assert_eq!(choose(&rows,selected,Cause::Preview(second.id),0).unwrap().id,second.id);
+        assert_eq!(choose(&rows,selected,Cause::Preview(second.id),0,None).unwrap().id,second.id);
         selected.shuffle=true;
-        assert_eq!(choose(&rows,selected,Cause::Launch,1).unwrap().id,second.id);
+        assert_eq!(choose(&rows,selected,Cause::Launch,1,None).unwrap().id,second.id);
         let mut revoked=item.clone();revoked.movie="items/10/changed.mp4".into();
         assert!(!choice_still_owned(&[revoked],&first));
-        assert!(choose(&[item.clone(),item.clone()],p,Cause::Preview(item.id),0).is_none());
+        assert!(choose(&[item.clone(),item.clone()],p,Cause::Preview(item.id),0,None).is_none());
         // Same ID and convenient valid URL are not the exact selected movie.
         let ticket=Preview { scope:owner,visit:41,choice:first.clone(),prefs:selected,frame:21 };
         assert!(choice_still_owned(&rows,&ticket.choice));
         let changed_url=ProfileItemChoice {movie:"items/10/replacement.webm".into(),..item.clone()};
-        assert!(choose(std::slice::from_ref(&changed_url),p,Cause::Preview(item.id),0).is_some());
+        assert!(choose(std::slice::from_ref(&changed_url),p,Cause::Preview(item.id),0,None).is_some());
         assert!(!choice_still_owned(&[changed_url],&ticket.choice));
         let changed_app=ProfileItemChoice {app_id:11,movie:"items/11/replacement.webm".into(),..item.clone()};
-        assert!(choose(std::slice::from_ref(&changed_app),p,Cause::Preview(item.id),0).is_some());
+        assert!(choose(std::slice::from_ref(&changed_app),p,Cause::Preview(item.id),0,None).is_some());
         assert!(!choice_still_owned(&[changed_app],&ticket.choice));
         assert!(!choice_still_owned(&[item.clone(),item],&ticket.choice));
     }
