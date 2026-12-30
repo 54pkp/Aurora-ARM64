@@ -7,9 +7,9 @@ pub mod compat_feedback;
 use super::discovery_preferences::{AuthenticatedStore, EXPIRED};
 use crate::{StoreAccountExcludedTags, StoreAccountPreferences, discovery::QueueReadLane};
 use model::SteamId;
-use net::Connection;
+use net::{Connection, Packet, emsg, eresult};
 use prost::{Message, encoding};
-use std::{future::Future, sync::Weak, time::Duration};
+use std::{future::Future, sync::{Arc, Weak, atomic::{AtomicU64, Ordering}}, time::Duration};
 use tokio::sync::oneshot;
 
 const INVALID: &str = "Steam did not return valid Store account preferences.";
@@ -104,6 +104,33 @@ fn decode_preferences(body: &[u8]) -> Result<StoreAccountPreferences, String> {
     Ok(result)
 }
 
+// A notification is a hint only; its optional/opaque body is never used as
+// preferences. Accept the same authenticated CM sender convention as the
+// other Store/account notifications, without granting a new operation.
+pub(super) fn changed_hint(packet: &Packet, owner: SteamId) -> bool {
+    owner != 0 && packet.emsg == emsg::SERVICE_METHOD
+        && matches!(packet.header.target_job_name(),
+            "StoreClient.NotifyStorePreferencesChanged#1" | "StoreClient.NotifyStorePreferencesChanged")
+        && packet.header.steamid.is_none_or(|sender| sender == 0 || sender == owner)
+        && packet.header.eresult.is_none_or(|result| result == eresult::OK)
+}
+
+// Separate from the discovery queue lane: a global preference hint must
+// never retire queue writes or an unrelated confirmed read.
+#[derive(Clone, Default)]
+pub(super) struct ChangeFence(Arc<AtomicU64>);
+
+impl ChangeFence {
+    pub(super) fn changed(&self) -> u64 {
+        self.0.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+            |old| old.checked_add(1)).map_or(u64::MAX, |old| old + 1)
+    }
+    fn revision(&self) -> u64 { self.0.load(Ordering::Acquire) }
+    fn current(&self, revision: u64) -> bool {
+        revision != u64::MAX && self.revision() == revision
+    }
+}
+
 async fn read_current<F: Future<Output = Result<StoreAccountPreferences, String>>>(
     read: impl FnOnce() -> F, current: &impl Fn() -> bool,
 ) -> Result<StoreAccountPreferences, String> {
@@ -113,11 +140,13 @@ async fn read_current<F: Future<Output = Result<StoreAccountPreferences, String>
 }
 
 pub(super) fn submit(
-    conn: Connection, lane: QueueReadLane, owner: SteamId, request: Weak<()>, reply: Reply,
+    conn: Connection, lane: QueueReadLane, changes: ChangeFence, owner: SteamId,
+    request: Weak<()>, reply: Reply,
 ) {
     let store = AuthenticatedStore::new(conn, owner);
+    let revision = changes.revision(); // capture at admission, not when the queued future runs
     tokio::spawn(async move {
-        let current = || lane.is_live() && request.strong_count() != 0
+        let current = || lane.is_live() && changes.current(revision) && request.strong_count() != 0
             && !reply.is_closed() && store.is_live();
         let result = if !current() {
             Err(EXPIRED.into())
@@ -144,6 +173,49 @@ mod tests {
     use super::*;
     fn envelope(flags: Vec<Vec<u8>>, tags: Vec<Vec<u8>>) -> Vec<u8> {
         Envelope { preferences: flags, tags }.encode_to_vec()
+    }
+
+    #[test]
+    fn m24_store_preferences_hint_is_exact_authenticated_and_never_decodes_values() {
+        let mut packet = Packet { emsg: emsg::SERVICE_METHOD, header: proto::CMsgProtoBufHeader {
+            steamid: Some(7), target_job_name: Some("StoreClient.NotifyStorePreferencesChanged#1".into()),
+            ..Default::default()
+        }, body: vec![0xff] }; // incomplete/malformed body cannot grant autoplay
+        assert!(changed_hint(&packet, 7));
+        assert!(!changed_hint(&packet, 8));
+        assert!(!changed_hint(&packet, 0));
+        packet.header.steamid = None;
+        packet.header.target_job_name = Some("StoreClient.NotifyStorePreferencesChanged".into());
+        assert!(changed_hint(&packet, 7));
+        packet.header.eresult = Some(2);
+        assert!(!changed_hint(&packet, 7));
+        packet.header.eresult = None;
+        packet.header.target_job_name = Some("StoreClient.NotifyStorePreferencesChanged#2".into());
+        assert!(!changed_hint(&packet, 7));
+        packet.header.target_job_name = Some("StoreClient.NotifyStorePreferencesChanged#1".into());
+        packet.emsg = emsg::SERVICE_METHOD_RESPONSE;
+        assert!(!changed_hint(&packet, 7));
+    }
+
+    #[tokio::test]
+    async fn m24_store_preference_read_generation_retires_before_or_during_read() {
+        let fence = ChangeFence::default();
+        let first = fence.revision();
+        let newer = fence.changed();
+        assert_eq!(newer, first + 1);
+        assert!(read_current(|| async { panic!("retired read may not start") },
+            &|| fence.current(first)).await.is_err());
+        let result = read_current(|| async {
+            fence.changed();
+            Ok(StoreAccountPreferences { disable_microtrailers: Some(false), ..Default::default() })
+        }, &|| fence.current(newer)).await;
+        assert!(result.is_err());
+        let now = fence.revision();
+        assert!(fence.current(now));
+        let fresh = read_current(|| async {
+            Ok(StoreAccountPreferences { disable_microtrailers: Some(true), ..Default::default() })
+        }, &|| fence.current(now)).await.unwrap();
+        assert_eq!(fresh.disable_microtrailers, Some(true));
     }
 
     #[test]
