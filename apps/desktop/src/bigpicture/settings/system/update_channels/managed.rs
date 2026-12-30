@@ -319,6 +319,11 @@ pub(super) fn fake_peer(target: Target, instance: u64) -> Peer {
 }
 
 #[cfg(test)]
+pub(super) fn fake_ticket(target: Target, id: u64, issued: Instant) -> Ticket {
+    Ticket { target, id, issued, peer: fake_peer(target, 1) }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use super::super::{Channel, Observation};
@@ -468,6 +473,40 @@ mod tests {
         reads.drive(&mut port, later + TIMEOUT);
         assert_eq!(reads.lookup(Target::Client), Lookup::TimedOut);
         assert!(reads.status(Target::Client).is_none());
+    }
+
+    #[test]
+    fn m25d_retagged_past_observations_do_not_satisfy_a_new_ticket() {
+        let start = Instant::now();
+        let mut port = FakePort::default();
+        port.contacts[1] = Contact::Unavailable(Lookup::ManualArchive);
+        let mut reads = Readbacks::default();
+        reads.drive(&mut port, start);
+        let old = port.reads[0].clone();
+        reply(&mut port, &old, status(&old, 1, start));
+        reads.drive(&mut port, start);
+
+        let now = start + REFRESH;
+        reads.drive(&mut port, now);
+        let current = port.reads.last().unwrap().clone();
+        assert_ne!(old.id, current.id);
+        port.replies[0].push_back(Readback::Denied { ticket: old });
+        reads.drive(&mut port, now);
+        assert_eq!(reads.lookup(Target::Os), Lookup::Checking);
+
+        let mut replay = status(&current, 2, now);
+        replay.candidate.seen = now - Duration::from_millis(1);
+        reply(&mut port, &current, replay);
+        reads.drive(&mut port, now);
+        assert_eq!(reads.lookup(Target::Os), Lookup::Invalid);
+        assert!(reads.status(Target::Os).is_none());
+
+        let next = now + RETRY;
+        reads.drive(&mut port, next);
+        let retry = port.reads.last().unwrap().clone();
+        reply(&mut port, &retry, status(&retry, 3, next));
+        reads.drive(&mut port, next);
+        assert_eq!(reads.status(Target::Os).map(|s| s.revision), Some(3));
     }
 
     #[test]

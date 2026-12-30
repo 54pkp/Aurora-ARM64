@@ -16,6 +16,10 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const CACHE_MAX_AGE: Duration = Duration::from_secs(300);
 const PREVIEW_MAX_AGE: Duration = Duration::from_secs(30);
 const NOTICE_MAX_AGE: Duration = Duration::from_secs(8);
+// A manual visit may wait for a retired read, discover the configured source,
+// and then acquire a new ticket. Bound the whole interaction as well.
+const OS_CHECK_MAX_AGE: Duration = Duration::from_secs(15);
+const STATE_KEY: &str = "sys-managed-update-channels";
 const OS_ROW: &str = "sys-os-update-channel";
 const CLIENT_ROW: &str = "sys-client-update-channel";
 
@@ -110,7 +114,8 @@ impl ManagedStatus {
     fn valid_receipt(&self, target: Target, peer: &managed::Peer, issued: Instant, now: Instant) -> bool {
         self.belongs_to(target) && &self.peer == peer && now >= issued
             && self.live(now) && issued.checked_add(CACHE_MAX_AGE).is_some_and(|limit| self.expires <= limit)
-            && [self.current.seen, self.allowed.seen, self.candidate.seen].into_iter().all(|at| now >= at)
+            && [self.current.seen, self.allowed.seen, self.candidate.seen]
+                .into_iter().all(|at| issued <= at && at <= now)
             && self.allowed.value.len() <= 16
             && self.candidate.value.as_deref().is_none_or(valid_version)
     }
@@ -299,6 +304,7 @@ struct UpdateState {
     // A previously accepted readback must not get a new visual lease just
     // because the Settings page repaints after a wake or logind reconnect.
     badge_wake: Option<(u64, Option<Instant>)>,
+    os_check: OsCheckFeedback,
 }
 
 impl UpdateState {
@@ -324,6 +330,7 @@ impl UpdateState {
             None => self.badge_wake = Some((epoch, None)),
             Some((previous, _)) if previous != epoch => {
                 self.badge_wake = Some((epoch, Some(now)));
+                self.os_check = OsCheckFeedback::Idle;
                 self.native.retire_steam_channel(now);
                 self.native.retire_installed_os(now);
             }
@@ -332,6 +339,8 @@ impl UpdateState {
         self.managed.drive_native(&mut self.native, now);
         self.sync_catalogs();
         self.poll(now); // revoke superseded reviews before drawing or accepting actions
+        let readout = os_update_readout(self.status(Target::Os), self.lookup(Target::Os), now);
+        self.os_check = self.os_check.observe(readout, self.status(Target::Os), now);
     }
 
     fn cached_badge_deadline(&self, now: Instant, wake_epoch: u64) -> Option<Instant> {
@@ -351,6 +360,7 @@ impl UpdateState {
     fn suspend_managed(&mut self) {
         self.preview = None;
         self.resolution = None;
+        self.os_check = OsCheckFeedback::Idle;
         self.pending = None;
         self.cache = None;
         self.managed.suspend_native(&mut self.native);
@@ -473,6 +483,52 @@ fn can_act(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
     !f.app.demo && !f.app.exiting && !bp.in_game() && bp.settings.section == SYSTEM
         && ctx.viewport_id() == egui::ViewportId::ROOT
         && listed_dropdown_root(bp) && crate::bigpicture::handoff::focused(ctx)
+}
+
+fn can_own_os_check(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
+    can_act(bp, f, ctx) && !settings_dropdown_open(bp) && !bp.is_lock_screen_active()
+        && !f.app.overlay.is_visible()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OsCheckAttempt {
+    page_epoch: u64,
+    wake_epoch: u64,
+    issued: Instant,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OsCheckFeedback {
+    #[default]
+    Idle,
+    Checking(OsCheckAttempt),
+    Failed { attempt: OsCheckAttempt, reason: Lookup, shown_at: Option<u64> },
+}
+
+impl OsCheckFeedback {
+    fn attempt(self) -> Option<OsCheckAttempt> {
+        match self {
+            Self::Idle => None,
+            Self::Checking(attempt) | Self::Failed { attempt, .. } => Some(attempt),
+        }
+    }
+
+    fn observe(self, readout: OsUpdateReadout<'_>, status: Option<&ManagedStatus>, now: Instant) -> Self {
+        let Self::Checking(attempt) = self else { return self };
+        let fresh_result = status.is_some_and(|status| {
+            status.current.seen >= attempt.issued && status.candidate.seen >= attempt.issued
+        });
+        let reason = match readout {
+            OsUpdateReadout::Available(..) | OsUpdateReadout::NoUpdateReported if fresh_result => {
+                return Self::Idle;
+            }
+            OsUpdateReadout::Unavailable(reason)
+                if !matches!(reason, Lookup::Paused | Lookup::Platform) => reason,
+            _ if !fresh(now, attempt.issued, OS_CHECK_MAX_AGE) => Lookup::TimedOut,
+            _ => return self,
+        };
+        Self::Failed { attempt, reason, shown_at: None }
+    }
 }
 
 fn info(label: &str, value: impl Into<String>) -> Row {
@@ -845,7 +901,7 @@ struct RowProjection {
 
 pub(super) fn rows(ctx: &egui::Context) -> UpdateRows {
     let state = ctx.data_mut(|data| {
-        let key = egui::Id::new("sys-managed-update-channels");
+        let key = Id::new(STATE_KEY);
         data.get_temp::<Shared>(key).unwrap_or_else(|| {
             let state = Shared::default();
             data.insert_temp(key, state.clone());
@@ -859,7 +915,7 @@ pub(super) fn rows(ctx: &egui::Context) -> UpdateRows {
         state.cached_badge_deadline(now, current_wake_epoch())
     });
     let now = Instant::now();
-    let (installed_os, steam_channel, os, client, os_epoch, client_epoch, os_lookup, client_lookup,
+    let (installed_os, steam_channel, os, client, os_epoch, client_epoch, mut os_lookup, client_lookup,
         retry_os, retry_client, managed_wake, cache, running, seen_request, preview, resolution) = {
         let mut value = lock(&state);
         let frame = ctx.cumulative_frame_nr();
@@ -882,7 +938,10 @@ pub(super) fn rows(ctx: &egui::Context) -> UpdateRows {
             value.managed.can_recheck(&value.native, Target::Os),
             value.managed.can_recheck(&value.native, Target::Client),
             if focused {
-                value.managed.next_wake(now).into_iter().chain(value.native.next_wake(now)).min()
+                value.managed.next_wake(now).into_iter().chain(value.native.next_wake(now))
+                    .chain(if let OsCheckFeedback::Checking(attempt) = value.os_check {
+                        attempt.issued.checked_add(OS_CHECK_MAX_AGE).map(|end| end.saturating_duration_since(now))
+                    } else { None }).min()
             } else { None },
             cache_value(&value, now),
             value.pending.as_ref().map(|pending| pending.id),
@@ -892,6 +951,15 @@ pub(super) fn rows(ctx: &egui::Context) -> UpdateRows {
         )
     };
     if let Some(wake) = managed_wake { ctx.request_repaint_after(wake); }
+    // Keep the initiating field inert even if the only visible receipt is
+    // still from before this manual check.
+    match lock(&state).os_check {
+        OsCheckFeedback::Checking(_) if !matches!(os_lookup, Lookup::Checking | Lookup::WaitingForReader) => {
+            os_lookup = Lookup::Checking;
+        }
+        OsCheckFeedback::Failed { shown_at: None, .. } => ctx.request_repaint(),
+        _ => {}
+    }
     if let Some(note) = &resolution
         && let Some(left) = NOTICE_MAX_AGE.checked_sub(now.saturating_duration_since(note.at))
     {
@@ -921,8 +989,99 @@ pub(super) fn rows(ctx: &egui::Context) -> UpdateRows {
 // This is the primary Software Updates field in the official Updates group.
 // Button labels are its right-side action text; an Info variant is genuinely
 // noninteractive while the read is pending or temporarily unavailable.
-const OS_CHECK_ROW: &str = "sys-os-update-read-retry";
-const OS_REVIEW_ROW: &str = "sys-os-review-release";
+pub(in crate::bigpicture::settings) const OS_CHECK_ROW: &str = "sys-os-update-read-retry";
+pub(in crate::bigpicture::settings) const OS_REVIEW_ROW: &str = "sys-os-review-release";
+
+fn os_check_row_id() -> Id { Id::unique(("bp-set-row", SYSTEM, OS_CHECK_ROW)) }
+fn os_check_dismiss_id() -> Id { Id::unique("sys-os-check-failure-dismiss") }
+fn os_check_back_id() -> Id { Id::unique("sys-os-check-failure-back") }
+
+pub(in crate::bigpicture::settings) fn consume_os_check_back(bp: &mut BigPicture) -> bool {
+    if bp.settings.section != SYSTEM || !listed_dropdown_root(bp)
+        || !matches!(bp.settings.last_focus, Some(id) if id == os_check_dismiss_id() || id == os_check_back_id())
+    {
+        return false;
+    }
+    bp.settings.last_focus = Some(os_check_back_id());
+    true
+}
+
+pub(in crate::bigpicture::settings) fn show_os_check_failure(
+    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
+) -> bool {
+    let ctx = ui.ctx();
+    let Some(shared) = ctx.data(|d| d.get_temp::<Shared>(Id::new(STATE_KEY))) else {
+        return false;
+    };
+    let frame = ctx.cumulative_frame_nr();
+    let mut state = lock(&shared);
+    let Some(attempt) = state.os_check.attempt() else { return false };
+    if !can_own_os_check(bp, f, ctx) || attempt.page_epoch != bp.page_focus_epoch
+        || attempt.wake_epoch != current_wake_epoch()
+        || state.last_frame.is_none_or(|last| frame.saturating_sub(last) > 2)
+    {
+        state.os_check = OsCheckFeedback::Idle;
+        if matches!(bp.settings.last_focus, Some(id) if id == os_check_dismiss_id() || id == os_check_back_id()) {
+            bp.settings.last_focus = None;
+        }
+        return false;
+    }
+    let OsCheckFeedback::Failed { reason, shown_at, .. } = state.os_check else { return false };
+    if !ctx.will_discard() {
+        state.last_frame = Some(frame);
+    }
+    drop(state);
+
+    let close = os_check_dismiss_id();
+    let armed = shown_at.is_some_and(|first| frame > first) && !ctx.will_discard();
+    let back = bp.settings.last_focus == Some(os_check_back_id());
+    bp.focus.current = Some(close);
+    bp.preferred = Some(close);
+    let scale = f.s.max(0.5);
+    let text_scale = bt_pair_text_scale(bp, ctx);
+    let width = (480.0 * scale).min(ctx.content_rect().width() * 0.8).max(1.0);
+    let title = steam_system_text(
+        "System update check failed", "Échec de la recherche de mises à jour", "Falló la búsqueda de actualizaciones",
+        "Не удалось проверить обновления ОС", "检查系统更新失败",
+    );
+    let dialog = egui::Modal::new(Id::unique(("sys-os-check-failure", ctx.viewport_id())))
+        .backdrop_color(Color32::from_black_alpha(180))
+        .frame(egui::Frame::new().fill(steam_skin_settings::COLOR_CONTENT_BG)
+            .corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::same(18)))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.add(egui::Label::new(egui::RichText::new(title).size(22.0 * scale * text_scale).strong()).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(os_lookup_note(reason)).size(16.0 * scale * text_scale)).wrap());
+            ui.add_space(8.0 * scale);
+            let (rect, _) = ui.allocate_exact_size(vec2(width, (40.0 * scale * text_scale).max(40.0)), egui::Sense::hover());
+            let hit = bp.focus.item(ui, close, rect, ui.clip_rect(), Place::Bar);
+            let label = ui.painter().layout_no_wrap(t!("OK").to_owned(), w::font(17.0 * scale * text_scale), f.t.on_accent);
+            bt_pair_paint_button(ui.painter(), f, rect, label, hit.focused, f.t.text);
+            if let Some(response) = &hit.response {
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, t!("OK")));
+            }
+            hit.activated
+        });
+    let mut state = lock(&shared);
+    if !ctx.will_discard() {
+        if armed && (back || bt_pair_escape(ui) || dialog.inner) {
+            state.os_check = OsCheckFeedback::Idle;
+            let opener = os_check_row_id();
+            bp.focus.redirect_direction(opener);
+            bp.preferred = Some(opener);
+            bp.settings.last_focus = Some(opener);
+            bp.settings.pending_step = None;
+            ctx.request_repaint();
+        } else {
+            if shown_at.is_none() {
+                state.os_check = OsCheckFeedback::Failed { attempt, reason, shown_at: Some(frame) };
+                ctx.request_repaint();
+            }
+            if !back { bp.settings.last_focus = Some(close); }
+        }
+    }
+    true // The read-only dialog owns this pass; never dispatch a body row under it.
+}
 
 fn verified_candidate_label() -> &'static str {
     steam_system_text(
@@ -1002,9 +1161,18 @@ fn managed_recheck_row(state: &Shared, target: Target, epoch: u64, lookup: Looku
         let mut model = lock(&state);
         let now = Instant::now();
         model.refresh_managed(now);
-        if model.catalog_epoch(target) == epoch && model.lookup(target) == lookup {
-            // recheck_managed re-evaluates native.can_recheck, so a newly
-            // pending read or superseded contact must not get another request.
+        if model.catalog_epoch(target) == epoch && model.lookup(target) == lookup
+            && model.managed.can_recheck(&model.native, target)
+        {
+            if target == Target::Os {
+                if !can_own_os_check(bp, f, ctx) || model.os_check != OsCheckFeedback::Idle {
+                    return;
+                }
+                model.os_check = OsCheckFeedback::Checking(OsCheckAttempt {
+                    page_epoch: bp.page_focus_epoch, wake_epoch: current_wake_epoch(), issued: now,
+                });
+                bp.focus.redirect_direction(os_check_row_id());
+            }
             model.recheck_managed(target, now);
         }
         ctx.request_repaint();
@@ -1356,6 +1524,41 @@ mod tests {
         assert_eq!(os_update_readout(Some(&unknown),Lookup::Ready,now),Unavailable(Lookup::Invalid));
         let fresh=status(Target::Os,later);
         assert_eq!(os_update_readout(Some(&fresh),Lookup::Ready,later),Available(&fresh,"0.8.1-rc1"));
+    }
+
+    #[test]
+    fn m25d_os_check_feedback_is_manual_fresh_and_bounded() {
+        use OsCheckFeedback::*;
+        let earlier = Instant::now();
+        let issued = earlier + Duration::from_secs(1);
+        let deadline = issued + OS_CHECK_MAX_AGE;
+        let attempt = OsCheckAttempt { page_epoch: 7, wake_epoch: 11, issued };
+        let pending = Checking(attempt);
+        let failure = Failed { attempt, reason: Lookup::ProviderGone, shown_at: None };
+        let unavailable = OsUpdateReadout::Unavailable(Lookup::ProviderGone);
+        // Passive source loss does not seize focus or show a dialog.
+        assert_eq!(Idle.observe(unavailable, None, issued), Idle);
+        assert_eq!(pending.observe(unavailable, None, issued), failure);
+        assert_eq!(failure.observe(OsUpdateReadout::NoUpdateReported, None, issued), failure);
+        assert_eq!(Idle.observe(unavailable, None, issued), Idle); // closed; no repeat
+
+        let old = status(Target::Os, earlier);
+        let old_readout = os_update_readout(Some(&old), Lookup::Ready, issued);
+        assert!(matches!(old_readout, OsUpdateReadout::Available(..)));
+        assert_eq!(pending.observe(old_readout, Some(&old), issued), pending);
+
+        let mut new = status(Target::Os, issued);
+        let found = os_update_readout(Some(&new), Lookup::Ready, issued);
+        assert_eq!(pending.observe(found, Some(&new), issued), Idle);
+        new.candidate.value = None;
+        let none = os_update_readout(Some(&new), Lookup::Ready, issued);
+        assert_eq!(none, OsUpdateReadout::NoUpdateReported);
+        assert_eq!(pending.observe(none, Some(&new), issued), Idle);
+
+        let draining = OsUpdateReadout::Checking(Lookup::WaitingForReader);
+        assert_eq!(pending.observe(draining, None, deadline - Duration::from_millis(1)), pending);
+        assert_eq!(pending.observe(draining, None, deadline),
+            Failed { attempt, reason: Lookup::TimedOut, shown_at: None });
     }
 
     #[test]

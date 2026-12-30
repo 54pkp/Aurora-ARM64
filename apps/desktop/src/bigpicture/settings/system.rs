@@ -7,6 +7,7 @@ use audio_mixer::{
 use audio_mixer::SettingsAudioServer;
 
 mod update_channels;
+pub(super) use update_channels::{consume_os_check_back, show_os_check_failure, OS_CHECK_ROW, OS_REVIEW_ROW};
 #[cfg(any(test, target_os = "linux"))]
 mod game_input_use;
 
