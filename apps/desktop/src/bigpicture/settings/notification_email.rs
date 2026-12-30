@@ -663,6 +663,7 @@ pub(super) fn append(rows:&mut Vec<Row>,bp:&mut BigPicture,f:&Frame,ctx:&egui::C
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
     #[test]
     fn w52_email_ui_fourteen_unique_public_rows_and_inverted_effective_values() {
         let mut keys=std::collections::HashSet::new();
@@ -707,6 +708,7 @@ mod tests {
     #[test]
     fn w52_email_matrix_uses_current_plan_and_global_opt_out_without_changing_row_value() {
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let global=option_key(EmailOption::AllMarketing).unwrap();
         let optional=option_key(EmailOption::SeasonalPromo).unwrap();
         for global_on in [Some(true),Some(false),None] {
@@ -726,7 +728,7 @@ mod tests {
                     "masking does not rewrite retained provider value");
                 assert!(matrix_value(ctx,option_key(EmailOption::WishlistSales).unwrap()).is_none());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -833,6 +835,7 @@ mod tests {
     #[test]
     fn w52_email_ui_full_confirm_label_wraps_within_narrow_scaled_native_button() {
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut output=ctx.run_ui(Default::default(),|ui|{
             let text="Confirmar: Mensajes y novedades de desarrolladores que sigues, contenido nuevo disponible — Desactivado";
             for width in [360.0,660.0] {for scale in [1.0,1.25,1.5] {
@@ -844,12 +847,13 @@ mod tests {
                 assert!(!galley.elided);
             }}
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
     fn w52_email_ui_end_pass_retires_unpainted_unique_handle_even_if_retained() {
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut hold=None;
         let mut output=ctx.run_ui(Default::default(),|ui| {
             let ctx=ui.ctx();register_retirement(ctx);
@@ -859,10 +863,10 @@ mod tests {
             ctx.data_mut(|d|{d.insert_temp(key,handle.clone());d.insert_temp(book,PaintBook{prior:None,current:Some(Painted{stamp:s,visible:true,visible_keys:vec![OPEN],hits:vec![]})});});
             hold=Some(handle);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert!(current_handle(&ctx).is_some());
         let mut output=ctx.run_ui(Default::default(),|_|{});
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert!(current_handle(&ctx).is_none());assert!(hold.unwrap().lock().unwrap().is_none());
     }
 }
