@@ -3819,9 +3819,11 @@ impl BigPicture {
     }
 
     fn sync_news_scope(&mut self, scope: Option<&screens::NewsScope>) {
-        // Invalidate hidden reader tickets too; a return cannot resurrect a
-        // previous login or a different locale's article and position.
-        self.retain_news_entries(|_, ticket| scope.is_some_and(|scope| ticket.in_scope(scope)));
+        // A locale-only handoff may keep the currently displayed exact GID
+        // and reading coordinates, not a hidden ticket or former identity.
+        let top_news = self.news_entry().and_then(|_| self.stack.len().checked_sub(1));
+        self.retain_news_entries(|depth, ticket| scope.is_some_and(|scope|
+            ticket.in_scope(scope) || (Some(depth) == top_news && ticket.can_relocalize(scope))));
     }
 
     fn remember(&mut self) {
@@ -12432,6 +12434,8 @@ impl BigPicture {
                 && self.menu.is_none() && self.quick_access.is_none() && !self.launch_dialog
                 && !app.demo && !app.exiting && app.state.playing.is_none()
                 && identity::viewer(&app.state) == Some(*owner) && handoff::focused(&ctx)
+                && view.is_current_article(app.qam_identity_epochs().0, app.state.hub.news_scope(),
+                    i18n::language().steam_name())
             {
                 view.toggle();
             }
@@ -14273,7 +14277,7 @@ impl BigPicture {
                 hints[0].1 = t!("Play / pause").into();
                 hints.push((Press::X, t!("Mute / unmute").into()));
             } else if let Some(Page::CommunityNews(_, screens::community_news::View::Article { alternate, revealed, .. })) = self.stack.last() {
-                if alternate.is_some() {
+                if alternate.is_some() && !self.news_body_unavailable {
                     hints[0].1 = if *revealed { t!("Hide spoilers") } else { t!("Show spoilers") }.into();
                 } else {
                     hints.remove(0);

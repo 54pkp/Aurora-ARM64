@@ -219,6 +219,7 @@ struct ArticleReturn {
     post_index: usize,
     order: usize,
     old: Vec<Option<Id>>,
+    old_focus: Id,
     gap_columns: f32,
     gap_y: f32,
     sealed: bool,
@@ -260,8 +261,18 @@ fn article_return_gap(offset: f32, extent: f32, view: f32) -> Option<f32> {
         else if offset + extent <= 0.0 { 0.0 } else { offset })
 }
 
-fn article_ids(live: &HomeNewsLive, model: &HomeModel) -> Vec<Option<Id>> {
-    model.news.iter().map(|card| card_key(live, card).map(|_| news_card_id(Some(live), card))).collect()
+// A return anchor identifies the story, not a localized card or its input
+// ticket. Resolve it only from a fresh observation in the active language;
+// the actual focus ID below is still the current language-scoped card ID.
+fn article_anchor_ids(live: &HomeNewsLive, model: &HomeModel) -> Vec<Option<Id>> {
+    model.news.iter().map(|card| {
+        let key = card_key(live, card)?;
+        Some(Id::unique(("home-news-return-anchor", key.0, &key.1)))
+    }).collect()
+}
+
+fn article_return_session(live: &HomeNewsLive, launch: u64) -> Id {
+    Id::unique(("article-return-scope", live.owner, launch, live.login_epoch, &live.country))
 }
 fn article_frame(ui: &Ui, live: &HomeNewsLive) -> Option<(HomeOpenScope, Id, bool, bool)> {
     let key = home_open_state_id(ui);
@@ -274,7 +285,7 @@ fn article_frame(ui: &Ui, live: &HomeNewsLive) -> Option<(HomeOpenScope, Id, boo
     if scope.tab != HomeTab::WhatsNew || owner == 0 || owner != live.owner || launch == 0
         || live.login_epoch == 0 || !scope.scale.is_finite() || scope.scale <= 0.0
         || !scope.view.is_finite() || !scope.view.is_positive() { return None; }
-    let session = Id::unique(("article-return-scope", owner, launch, live.login_epoch, &live.country, live.language));
+    let session = article_return_session(live, launch);
     Some((scope, session, active, manual))
 }
 
@@ -287,7 +298,8 @@ pub(super) fn remember_article(ui: &Ui, live: &HomeNewsLive, model: &HomeModel, 
     let body = clip.intersect(home.view);
     if !body.is_finite() || !body.is_positive() || !rect.intersect(body).is_positive() { return; }
     let origin = ArticleReturn { session, home_visit: home.visit, frame: ui.ctx().cumulative_frame_nr(),
-        key, post_index: card.post_index, order, old: article_ids(live, model),
+        key, post_index: card.post_index, order, old: article_anchor_ids(live, model),
+        old_focus: news_card_id(Some(live), card),
         gap_columns: (rect.left() - left) / stride, gap_y: (rect.top() - body.top()) / home.scale,
         sealed: false, first_back: None };
     let key = article_return_id(ui.ctx());
@@ -321,7 +333,7 @@ pub(super) fn restore_article(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNe
     let frame = ctx.cumulative_frame_nr();
     let delayed = r.first_back.is_some();
     let first = *r.first_back.get_or_insert(frame);
-    let old_focus = r.old.get(r.order).copied().flatten();
+    let old_focus = Some(r.old_focus);
     // sync_news_focus legitimately retires a missing card to the tab.
     // Don't take focus back from a subsequent manual selection.
     if frame.saturating_sub(first) > 120 || (bp.focus.current != old_focus && bp.focus.current != Some(HomeTab::WhatsNew.id()))
@@ -331,14 +343,20 @@ pub(super) fn restore_article(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNe
         || ui.input(|i| i.pointer.any_pressed() || i.pointer.any_down()) {
         return false;
     }
-    let ids = article_ids(live, model);
+    let ids = article_anchor_ids(live, model);
+    let origin_ready = r.old.get(r.order).copied().flatten().is_some_and(|origin| {
+        ids.iter().filter(|id| **id == Some(origin)).count() == 1
+    });
     let inactive = !active || !ui.is_enabled() || !ui.is_visible();
-    if inactive || !live.scope_valid || ((live.pending || model.news_loading) && !ids.iter().any(|id| id.is_some() && *id == old_focus)) {
-        if inactive || live.pending || model.news_loading { ctx.data_mut(|d| d.insert_temp(key, r)); }
+    if inactive || !live.scope_valid || ((live.pending || model.news_loading) && !origin_ready) {
+        // A not-yet-bound localized read can report no pending work on
+        // its first frame. Hold this same-session receipt, never issue a
+        // speculative substitute before the real scope is observable.
+        ctx.data_mut(|d| d.insert_temp(key, r));
         return false;
     }
     let Some(i) = article_return_index(&r.old, &ids, r.order) else { return false; };
-    let Some(target) = ids[i] else { return false; };
+    let target = news_card_id(Some(live), &model.news[i]);
     let stride = rail.card_w + rail.gap;
     if !stride.is_finite() || stride <= 0.0 { return false; }
     let Some(dx) = article_return_gap(r.gap_columns * stride, rail.card_w, rail.width) else { return false; };
@@ -393,6 +411,100 @@ mod article_return_tests {
         assert_eq!(article_return_index(&[Some(9), Some(9)], &[Some(9)], 1), None);
         assert_eq!(article_return_index(&old, &[], 2), None);
         assert_eq!(article_return_index(&old, &[Some(7)], 5), None);
+    }
+
+    #[test]
+    fn w52_home_news_locale_return_waits_for_verified_current_card() {
+        use super::*;
+        for (withdrawn, new_login, old_release) in
+            [(false, false, false), (true, false, false), (false, true, false), (false, false, true)]
+        {
+            let ctx = egui::Context::default();
+            let open_view = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 650.0));
+            let open_rail = NewsRail::calibrated(32.0, 440.0, 1.0);
+            let close_view = Rect::from_min_size(Pos2::ZERO, egui::vec2(720.0, 575.0));
+            let close_rail = NewsRail::calibrated(36.0, 500.0, 1.5);
+            let card = |post_index, gid: &str| HomeNewsCard {
+                app_id: 7, post_index, gid: gid.into(), title: "Synthetic article".into(),
+                summary: String::new(), source_meta: String::new(), image_urls: vec![],
+            };
+            let mut model = HomeModel {
+                installed_ready: true, carousel: vec![], active_tab: HomeTab::WhatsNew,
+                show_whats_new: true, news_loading: false,
+                news: vec![card(0, "neighbor"), card(1, "opened")],
+                updates: vec![], popular: vec![], specials: HomeSpecials::Inactive,
+                online_friends_count: 0, friends: vec![], friend_owner: None, friend_favorites: vec![],
+                friend_activity: HomeFriendActivity::Inactive, recommended: vec![],
+                store_scope: None, store_unconfirmed: false,
+            };
+            let mut bp = BigPicture::default();
+            bp.tab = Tab::Home;
+            bp.page_focus_epoch = 20;
+            let observation = |news: &[HomeNewsCard], language, pending| HomeNewsLive {
+                scope_valid: true, online: true, pending, failed: false, exhausted: false,
+                owner: 42, login_epoch: 9, country: "us".into(), language,
+                articles: news.iter().map(|c| (c.app_id, c.post_index, c.gid.clone())).collect(),
+            };
+            let old = observation(&model.news, "english", false);
+            let old_id = news_card_id(Some(&old), &model.news[1]);
+            bp.focus.current = Some(old_id);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(open_view), focused: true, ..Default::default()
+            }, |ui| {
+                begin_home_open_frame(&bp, ui, open_view, HomeTab::WhatsNew, Some((42, 7)), 1.0, false, false);
+                let rect = Rect::from_min_size(pos2(56.0, 140.0),
+                    egui::vec2(open_rail.card_w, open_rail.img_h + open_rail.meta_h));
+                remember_article(ui, &old, &model, 1, rect, open_view, open_rail.left, open_rail.card_w + open_rail.gap);
+                seal_article(ui.ctx(), 21, 7, 1, "opened");
+            });
+            out.textures_delta.clear();
+
+            bp.page_focus_epoch = 22; // B visits the immediate original Home tab.
+            bp.focus.current = Some(HomeTab::WhatsNew.id());
+            model.news = vec![card(0, "replacement"), card(3, "neighbor")];
+            for bound in [false, true] {
+                let mut pending = observation(&model.news, "french", bound);
+                pending.scope_valid = bound;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(close_view), focused: true, ..Default::default()
+                }, |ui| {
+                    begin_home_open_frame(&bp, ui, close_view, HomeTab::WhatsNew, Some((42, 7)), 1.5, false, false);
+                    assert!(!restore_article(&mut bp, ui, Some(&pending), &model, close_rail, 180.0, close_view));
+                    assert_eq!(bp.focus.current, Some(HomeTab::WhatsNew.id()),
+                        "never use a substitute from an unbound or pending localized feed");
+                });
+                out.textures_delta.clear();
+            }
+
+            if !withdrawn { model.news.push(card(4, "opened")); }
+            let mut current = observation(&model.news, "french", false);
+            if new_login { current.login_epoch += 1; }
+            let target = news_card_id(Some(&current), model.news.last().unwrap());
+            assert_ne!(old_id, target, "focus is still bound to the live language");
+            let events = if old_release {
+                vec![egui::Event::PointerButton { pos: pos2(80.0, 205.0),
+                    button: egui::PointerButton::Primary, pressed: false,
+                    modifiers: egui::Modifiers::NONE }]
+            } else { vec![] };
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(close_view), focused: true, events, ..Default::default()
+            }, |ui| {
+                begin_home_open_frame(&bp, ui, close_view, HomeTab::WhatsNew, Some((42, 7)), 1.5, false, false);
+                let restored = restore_article(&mut bp, ui, Some(&current), &model, close_rail, 180.0, close_view);
+                assert_eq!(restored, !new_login && !old_release);
+                if restored {
+                    assert_eq!(bp.focus.current, Some(target));
+                    let stride = close_rail.card_w + close_rail.gap;
+                    let x = close_rail.left + (model.news.len() - 1) as f32 * stride
+                        - bp.scroller("steam-home-news").pos;
+                    assert!(x < close_rail.left + close_rail.width && x + close_rail.card_w > close_rail.left);
+                    assert!(!restore_article(&mut bp, ui, Some(&current), &model, close_rail, 180.0, close_view));
+                } else {
+                    assert_eq!(bp.focus.current, Some(HomeTab::WhatsNew.id()));
+                }
+            });
+            out.textures_delta.clear();
+        }
     }
 
     #[test]

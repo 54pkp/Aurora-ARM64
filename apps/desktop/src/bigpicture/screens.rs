@@ -4616,6 +4616,12 @@ pub(super) struct NewsScope {
     session: Option<u64>,
 }
 
+impl NewsScope {
+    fn reader_identity(&self) -> (u64, u64, &str, bool, Option<u64>) {
+        (self.owner, self.login_epoch, self.country.as_str(), self.online, self.session)
+    }
+}
+
 pub(super) fn news_scope(app: &SteamApp) -> Option<NewsScope> {
     if app.demo { return None; }
     let state = &app.state;
@@ -4638,6 +4644,7 @@ pub(super) struct NewsVisit {
     // The card projection is capped, but a still-observed GID can move
     // outside it while a child page is open. Keep only this visit's body.
     published: Option<std::sync::Arc<store::events::GameEvent>>,
+    locale_handoff: bool,
 }
 
 impl NewsVisit {
@@ -4647,6 +4654,11 @@ impl NewsVisit {
 
     pub(super) fn in_scope(&self, scope: &NewsScope) -> bool {
         &self.scope == scope
+    }
+
+    pub(super) fn can_relocalize(&self, scope: &NewsScope) -> bool {
+        scope.online && scope.session.is_some() && !self.gid.trim().is_empty() && self.scope.language != scope.language
+            && self.scope.reader_identity() == scope.reader_identity()
     }
 }
 
@@ -4694,7 +4706,7 @@ fn open_news_bound(bp: &mut BigPicture, ui: &Ui, f: &Frame, app: AppId, index: u
     };
     if !valid_origin { return; }
     let from_home = bp.page() == Page::Tab(Tab::Home);
-    bp.open_news_visit(NewsVisit { scope, app, index, gid: gid.to_owned(), published: None }, f.now);
+    bp.open_news_visit(NewsVisit { scope, app, index, gid: gid.to_owned(), published: None, locale_handoff: false }, f.now);
     if from_home && bp.page() == Page::News(app, index)
         && bp.news_visit().is_some_and(|ticket| ticket.gid == gid) {
         super::steam_ui::home::news_menu::seal_article(ui.ctx(), bp.page_focus_epoch, app, index, gid);
@@ -4944,7 +4956,7 @@ mod w20_news_visits {
     }
 
     fn ticket(gid: &str) -> NewsVisit {
-        NewsVisit { scope: scope(), app: 11, index: 2, gid: gid.into(), published: None }
+        NewsVisit { scope: scope(), app: 11, index: 2, gid: gid.into(), published: None, locale_handoff: false }
     }
 
     fn article(gid: &str, title: &str) -> store::events::GameEvent {
@@ -5045,6 +5057,25 @@ mod w20_news_visits {
             assert!(bp.news_entries.is_empty() && bp.news_visit().is_none());
             assert!(!bp.scroll.contains_key(&format!("{first}/page")));
         }
+    }
+
+    #[test]
+    fn w52_news_locale_only_hand_off_keeps_only_top_exact_route() {
+        let mut bp = BigPicture::default();
+        bp.open_news_visit(ticket("exact-gid"), 1.0);
+        let page = bp.page_state_key();
+        bp.scroller("page").pos = 123.0;
+        let french = NewsScope { language: "french", ..scope() };
+        bp.sync_news_scope(Some(&french));
+        let visit = bp.news_visit().expect("current article only");
+        assert!(visit.can_relocalize(&french) && !visit.in_scope(&french));
+        assert_eq!(visit.gid, "exact-gid");
+        assert_eq!(bp.page_state_key(), page);
+        assert_eq!(bp.scroller("page").pos, 123.0);
+        let relogin = NewsScope { login_epoch: french.login_epoch + 1, ..french };
+        bp.sync_news_scope(Some(&relogin));
+        assert!(bp.news_visit().is_none());
+        assert!(!bp.scroll.contains_key(&format!("{page}/page")));
     }
 
     #[test]
@@ -5565,7 +5596,7 @@ fn news_visible_action(ids: &[Id], source: Id, dir: super::focus::Dir) -> Option
 // The article's failure control is a fixed, visit-scoped presentation. The
 // scroll owner must not clamp the saved long article against this short status.
 #[derive(Clone, Copy)]
-struct NewsStatusFocus { visit: Id, prior: Option<Id>, by_pointer: bool, scroll_pos: f32 }
+struct NewsStatusFocus { visit: Id, prior: Option<Id>, by_pointer: bool, scroll_pos: f32, scroll_target: f32 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct NewsRetryOffer { id: Id, frame: u64, rect: Rect }
@@ -5659,7 +5690,7 @@ fn w52_news_status_focus_consumes_only_real_current_visit_and_retry_offer() {
     assert!(take_news_status_focus(&ctx, visit).is_none());
     let publish = |saved_visit| ctx.data_mut(|d| {
         d.insert_temp(news_status_focus_store(), NewsStatusFocus { visit: saved_visit, prior,
-            by_pointer: true, scroll_pos: 324.5 });
+            by_pointer: true, scroll_pos: 324.5, scroll_target: 348.0 });
         d.insert_temp(news_retry_offer_store(), NewsRetryOffer { id: Id::new("fixture-retry"),
             frame: 7, rect: Rect::from_min_size(pos2(10.0, 20.0), vec2(80.0, 24.0)) });
     });
@@ -5718,6 +5749,26 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     let steam_skin = paint_steam_viewport_bg(ui, f, top);
     let scope = news_scope(f.app);
     let status_column = Rect::from_min_size(pos2(left, f.view.top()), vec2(width, f.view.height()));
+    let active = news_retry_reader_active(bp, ui, f);
+    if let Some(scope) = scope.as_ref()
+        && let Some(original) = bp.news_visit().filter(|visit|
+            visit.app == id && visit.index == index && visit.can_relocalize(scope))
+    {
+        let gid = original.gid.clone();
+        let started = active && with_library(f.app, f.actions, |lib, ctx|
+            lib.begin_open_news_locale(ctx.state, id, &gid)).unwrap_or(false);
+        if started && let Some(visit) = bp.news_visit_mut() {
+            visit.scope = scope.clone();
+            visit.published = None;
+            visit.locale_handoff = true;
+        } else {
+            bp.news_body_unavailable = true;
+            news_reader_status(bp, ui, f, status_column, t!("Loading…"), "", None, steam_skin);
+            if active { ui.ctx().request_repaint_after(std::time::Duration::from_millis(120)); }
+            let scroll = bp.scroller("page");
+            return f.view.height() + scroll.pos.max(scroll.target).max(0.0);
+        }
+    }
     let Some(visit) = bp.news_visit().filter(|visit|
         visit.app == id && visit.index == index && scope.as_ref().is_some_and(|scope| visit.in_scope(scope)))
     else {
@@ -5736,13 +5787,15 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     let retry_epoch = bp.page_focus_epoch;
     // The current single-app raw publication proves the exact GID afresh, even
     // when it moved outside the capped card list. No ordinal or old-body fallback.
-    let mut read = with_library(f.app, f.actions, |lib, ctx|
-        lib.read_open_news_article(ctx.state, id, &gid));
+    let locale_handoff = visit.locale_handoff;
+    let mut read = with_library(f.app, f.actions, |lib, ctx| {
+        if locale_handoff { lib.read_localized_open_news_article(ctx.state, id, &gid) }
+        else { lib.read_open_news_article(ctx.state, id, &gid) }
+    });
     let event = read.as_mut().and_then(|read| read.article.take()).and_then(|(ordinal, event)| {
         let witness = [(id, ordinal, event.gid.clone())];
         select_news_event(vec![(id, ordinal, event)], true, &witness, visit)
     });
-    let active = news_retry_reader_active(bp, ui, f);
     let frame = ui.ctx().cumulative_frame_nr();
     let Some(event) = event else {
         if read.as_ref().is_none_or(|read| read.retire_body()) && let Some(visit) = bp.news_visit_mut() {
@@ -5754,9 +5807,10 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         let generation = read.as_ref().and_then(|read| read.retry_generation());
         let retry_id = generation.map(|generation| status_visit.with((retry_epoch, generation)));
         let (previous, original_focus) = if active {
-            let scroll_pos = bp.scroller("page").pos;
+            let scroll = bp.scroller("page");
+            let (scroll_pos, scroll_target) = (scroll.pos, scroll.target);
             let focus = NewsStatusFocus { visit: status_visit, prior: bp.focus.current,
-                by_pointer: bp.focus.by_pointer, scroll_pos };
+                by_pointer: bp.focus.by_pointer, scroll_pos, scroll_target };
             ui.ctx().data_mut(|d| {
                 let previous = d.get_temp::<NewsRetryOffer>(news_retry_offer_store());
                 let first = d.get_temp::<NewsStatusFocus>(news_status_focus_store())
@@ -5805,7 +5859,8 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                 ui.ctx().data_mut(|d| d.insert_temp(news_retry_offer_store(), offer));
             }
         }
-        return 420.0 * s;
+        let held = if locale_handoff { f.view.height() + bp.scroller("page").pos.max(0.0) } else { 0.0 };
+        return (420.0 * s).max(held);
     };
     if active {
         let saved = take_news_status_focus(ui.ctx(), status_visit);
@@ -5815,7 +5870,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             bp.focus.moved = false;
             let scroll = bp.scroller("page");
             scroll.pos = saved.scroll_pos;
-            scroll.target = saved.scroll_pos;
+            scroll.target = if locale_handoff { saved.scroll_target } else { saved.scroll_pos };
             // Suppress first recovered frame's automatic focus reveal. The
             // measured ArticleFlow below may still re-anchor this same text.
             bp.news_body_unavailable = true;
@@ -5823,6 +5878,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     }
     if let Some(visit) = bp.news_visit_mut() {
         visit.published = Some(std::sync::Arc::clone(&event));
+        visit.locale_handoff = false;
     }
     bp.bg_want = Some(id);
 
@@ -5870,9 +5926,12 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     let previous = last.filter(|old| old.immediately_before(&video));
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let mut flow = community_news::ArticleFlow::new(video.visit, video.frame);
+    let flow_scope = private_ui_id(("bp-news-reading-flow", bp.page_state_key(),
+        scope.as_ref().map(NewsScope::reader_identity), id, event.gid.as_str(), event.time));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let flow_scope = video.visit;
+    let mut flow = community_news::ArticleFlow::new(flow_scope, video.frame);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    flow.reader_language(i18n::language().steam_name());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let game_top = y;
     let game_name = f.app.state.app_name(id).unwrap_or_default().to_string();
