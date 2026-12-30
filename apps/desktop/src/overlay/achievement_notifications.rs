@@ -45,6 +45,10 @@ pub(super) struct Notifications {
     queue: VecDeque<PendingAchievement>,
     waiting: VecDeque<PendingAchievement>,
     active: Option<ActiveAchievement>,
+    // Independent game/fallback viewports can start or finish a card after
+    // ROOT already scheduled the longer pending TTL. Keep ROOT's handle so
+    // expiry and frame-interruption recovery can wake advance() on time.
+    root_ctx: Option<egui::Context>,
     quiet: bool,
     private: bool,
 }
@@ -241,7 +245,15 @@ fn steam_achievement_galley(
     job.wrap.max_rows = rows;
     job.wrap.break_anywhere = rows == 1;
     job.wrap.overflow_character = Some('…');
-    painter.layout_job(job)
+    let galley = painter.layout_job(job.clone());
+    if !job.wrap.break_anywhere && galley.rect.union(galley.mesh_bounds).width() > width {
+        // Long unbroken localized words (e.g. compound nouns or unspaced CJK)
+        // need character wrapping to stay inside the two-row text lane.
+        job.wrap.break_anywhere = true;
+        painter.layout_job(job)
+    } else {
+        galley
+    }
 }
 
 /// Keep ordinary Steam cards unchanged when both lines fit. For an elided
@@ -333,7 +345,13 @@ impl Notifications {
 
     fn start_at(&mut self, app_id: AppId, since: u64) {
         self.retire_active();
-        *self = Self { quiet: self.quiet, private: self.private, last_since: self.last_since, ..Self::default() };
+        *self = Self {
+            quiet: self.quiet,
+            private: self.private,
+            last_since: self.last_since,
+            root_ctx: self.root_ctx.clone(),
+            ..Self::default()
+        };
         if app_id == 0 {
             return;
         }
@@ -592,6 +610,7 @@ impl Notifications {
     }
 
     pub(super) fn update(&mut self, visible: bool, ctx: &egui::Context) {
+        self.root_ctx = Some(ctx.clone());
         let now = Instant::now();
         let had_live_offer = self.active.as_ref().is_some_and(|toast| now < toast.deadline());
         if let Some(until) = self.advance(now, visible) {
@@ -665,14 +684,31 @@ impl Notifications {
         if !content.width().is_finite() || !content.height().is_finite() || !content.is_positive() {
             return None;
         }
-        let remaining = active.begin_paint_at(now)?;
+        let was_unpainted = active.visible_until.get().is_none()
+            || active.screenshot_remaining.get().is_some();
+        let Some(remaining) = active.begin_paint_at(now) else {
+            if now >= active.deadline()
+                && let Some(root_ctx) = self.root_ctx.as_ref()
+            {
+                // A frame interruption past expiry must immediately wake ROOT
+                // to retire the stale card and promote any queued unlock.
+                root_ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            return None;
+        };
         let duration_ms = TOAST_DURATION.as_millis() as u32;
         let elapsed_ms = TOAST_DURATION.saturating_sub(remaining).as_millis() as u32;
         let viewport = ctx.viewport_id();
         let _ = active.paint_target.replace(Some((ctx.clone(), viewport)));
         // ROOT previously scheduled the pending deadline. The independent
         // game painter also needs the real expiry, even with reduced motion.
-        ctx.request_repaint_after_for(active.deadline().saturating_duration_since(now), viewport);
+        let expiry_delay = active.deadline().saturating_duration_since(now);
+        ctx.request_repaint_after_for(expiry_delay, viewport);
+        if was_unpainted
+            && let Some(root_ctx) = self.root_ctx.as_ref()
+        {
+            root_ctx.request_repaint_after_for(expiry_delay, egui::ViewportId::ROOT);
+        }
         if crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx) {
             let spec = crate::bigpicture::steam_skin_overlay::SteamToastSpec {
                 kind: self.steam_achievement_kind(achievement),
