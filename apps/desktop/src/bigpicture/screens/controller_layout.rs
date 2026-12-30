@@ -9844,6 +9844,29 @@ pub(super) fn open_from_overview(
     bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, opener: Id,
     section: Option<ControllerBindingSection>, start_in_catalog: bool,
 ) {
+    open_from_overview_bound(bp, ui, f, id, opener, section, start_in_catalog, None);
+}
+
+/// A selection made implicitly for a sole native pad must not follow a
+/// replacement into the mapping editor. This handoff is not a write grant.
+pub(super) fn open_mapping_from_device_gear(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, endpoint: &NativeEndpoint,
+) {
+    let snapshot = client::poll_controllers();
+    if overview_selected_endpoint(bp, &snapshot).as_ref() != Some(endpoint) {
+        f.actions.push(extensions::Action::Toast(t!("Controller-specific settings are unavailable.").into()));
+        return;
+    }
+    let opener = super::super::steam_ui::controller::settings_id(id);
+    open_from_overview_bound(bp, ui, f, id, opener, Some(ControllerBindingSection::Buttons), false,
+        Some((endpoint, snapshot)));
+}
+
+fn open_from_overview_bound(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, opener: Id,
+    section: Option<ControllerBindingSection>, start_in_catalog: bool,
+    gear_device: Option<(&NativeEndpoint, client::DetectionSnapshot)>,
+) {
     let Some(scope) = visit(bp, f, id) else { return };
     if bp.focus.moved || !interactive(bp, ui) {
         return;
@@ -9892,7 +9915,15 @@ pub(super) fn open_from_overview(
     picker.seen = ui.ctx().cumulative_frame_nr();
     picker.wake = wake;
     picker.pads = Some(bp.pads);
-    picker.input_roster = Some(editor_input_roster(&client::poll_controllers()));
+    let snapshot = match gear_device {
+        Some((endpoint, snapshot)) => {
+            // Bind after any root/wake reset, against the very same readback.
+            picker.native_endpoint = Some(endpoint.clone());
+            snapshot
+        }
+        None => client::poll_controllers(),
+    };
+    picker.input_roster = Some(editor_input_roster(&snapshot));
     let saved = client::app_binding(id);
     picker.selection.bind(scope, &saved);
     picker.selection.items.clear();
@@ -10725,7 +10756,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             vec2((570.0 * s).min(screen.width() * 0.92), (246.0 * s).min(screen.height() * 0.92)));
         let chrome = primitives::sp_modal_shell(ui, screen, r, 1.0, Some(t!("Controller help")), s);
         let inner = chrome.content_rect.shrink(14.0 * s);
-        paint::wrapped(ui.painter(), inner.min, t!("View the current layout without changing it. Edit Layout changes this game's bindings. Use the gear to open controller settings."),
+        paint::wrapped(ui.painter(), inner.min, t!("Edit Layout opens this game's layout editor. Device options depend on the selected controller."),
             w::font(17.0 * s), f.t.text_dim, inner.width(), 5);
         let close_rect = Rect::from_min_max(pos2(inner.left(), inner.bottom()-44.0*s), inner.max);
         bp.focus.current = Some(key(0));

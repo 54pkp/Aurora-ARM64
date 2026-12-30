@@ -7088,6 +7088,11 @@
 # W50 controller, System and scoped filter/gyro labels
 "For games without official controller support, browse Community Layouts." = "Для игр без официальной поддержки контроллеров можно выбрать раскладку сообщества."
 "Controller-specific changes are available through the gear icon menu above." = "Настройки конкретного контроллера доступны в меню со значком шестерёнки выше."
+"Use the gear to view calibration. Device settings can't be changed here." = "Через шестерёнку можно посмотреть калибровку. Изменять настройки устройства здесь нельзя."
+"Controller-specific settings are unavailable." = "Настройки отдельного контроллера недоступны."
+"Use View Layout to inspect the bindings or Edit Layout to open the editor." = "Выберите «Просмотреть раскладку», чтобы увидеть назначения кнопок, или «Изменить раскладку», чтобы открыть редактор."
+"Use View Layout to inspect the current bindings." = "Выберите «Просмотреть раскладку», чтобы увидеть текущие назначения кнопок."
+"Edit Layout opens this game's layout editor. Device options depend on the selected controller." = "Чтобы открыть редактор раскладки этой игры, выберите «Изменить раскладку». Параметры устройства зависят от выбранного контроллера."
 "Quick Settings by Action Set" = "Быстрые настройки по наборам действий"
 "Add command" = "Добавить команду"
 "Beta Participation" = "Бета-тестирование"

@@ -1072,6 +1072,113 @@ impl FamilyRecheckOffer {
     }
 }
 
+/// The initial read is driven by admitted catalogue/transport events, never by
+/// paint, a poll timer, an ACK, or the arrival of a running notification.
+#[derive(Clone, Debug, Default)]
+pub struct InitialRunningReads {
+    login: (SteamId, u64),
+    groups: BTreeMap<u64, InitialRunningTurn>,
+}
+
+#[derive(Clone, Debug)]
+struct InitialRunningTurn {
+    catalogue: Generation,
+    connection: Generation,
+    issued: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl InitialRunningReads {
+    pub(crate) fn retire(&mut self) {
+        for turn in self.groups.values() { turn.live.store(false, Ordering::Release); }
+        *self = Self::default();
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct InitialFamilyRunningRead {
+    owner: SteamId,
+    epoch: u64,
+    group: u64,
+    turn: InitialRunningTurn,
+}
+
+impl InitialFamilyRunningRead {
+    pub(crate) fn group(&self) -> u64 { self.group }
+
+    pub(crate) fn after_event(state: &mut State, event: &crate::Event) -> Option<Self> {
+        use crate::Event;
+        // In either order, the State has already admitted or rejected the
+        // event. A foreign or stale callback is never a reason to enqueue.
+        match event {
+            Event::Family { steam_id, .. } if *steam_id == state.steam_id => {}
+            Event::InventoryAccess { owner, key } if *owner == state.steam_id
+                && state.inventory_access.as_ref().is_some_and(|k| std::sync::Arc::ptr_eq(k, key)) => {}
+            Event::LaunchEpoch { owner, epoch } if *owner == state.steam_id && *epoch == state.launch_epoch => {}
+            _ => return None,
+        }
+        let (owner, epoch) = (viewer(state)?, state.launch_epoch);
+        if epoch == 0 || !state.online() { return None; }
+        let index = current_index(state).filter(|i| i.scope.has_connection_identity());
+        // Revoke queued work even when an old UI snapshot still owns its
+        // catalogue/key. Keep the per-group send budget across errors and ABA.
+        for (&group, turn) in &state.family_initial_reads.groups {
+            if !index.is_some_and(|i| i.scope.family_id == group
+                && i.scope.generation.as_ref() == Some(&turn.connection)
+                && turn.catalogue.0.ptr_eq(&std::sync::Arc::downgrade(&i.revision))) {
+                turn.live.store(false, Ordering::Release);
+            }
+        }
+        let index = index?;
+        let group = index.scope.family_id;
+        let connection = index.scope.generation.clone()?;
+        let catalogue = Generation(std::sync::Arc::downgrade(&index.revision));
+        let same_login = state.family_initial_reads.login == (owner, epoch);
+        let previous = state.family_initial_reads.groups.get(&group).filter(|_| same_login);
+        if previous.is_some_and(|turn| turn.issued.load(Ordering::Acquire)
+            || (turn.live.load(Ordering::Acquire) && turn.catalogue == catalogue && turn.connection == connection)) {
+            return None;
+        }
+        let now = RunningReportStamp::now();
+        if !index.apps.iter().any(|(&app, row)| !row.excluded &&
+            !app_running_report(state, index, app).is_some_and(|(_, witness)|
+                witness.received.display_remaining(now).is_some())) {
+            return None;
+        }
+        // A newer catalogue may replace a queued, now-invalid ticket, but
+        // all replacements share one actual send budget for this login/group.
+        let issued = previous.map(|turn| turn.issued.clone()).unwrap_or_default();
+        let turn = InitialRunningTurn { catalogue, connection, issued, live: std::sync::Arc::new(true.into()) };
+        let reads = &mut state.family_initial_reads;
+        if !same_login {
+            reads.groups.clear();
+            reads.login = (owner, epoch);
+        }
+        reads.groups.insert(group, turn.clone());
+        Some(Self { owner, epoch, group, turn })
+    }
+
+    fn try_issue(&self, state: &State) -> bool {
+        if !FamilyLaunchSnapshot::matches_transport(state, self.owner, self.epoch)
+            || !self.turn.live.load(Ordering::Acquire)
+            || self.turn.catalogue.0.upgrade().is_none() || self.turn.connection.0.upgrade().is_none()
+            || !current_index(state).is_some_and(|i| i.scope.family_id == self.group && i.scope.has_connection_identity()
+                && i.apps.values().any(|row| !row.excluded)) {
+            return false;
+        }
+        self.turn.issued.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+}
+
+impl FamilyLaunchSnapshot {
+    /// The actor independently verifies the actual catalogue and the retained
+    /// connection after acquiring the family gate. Its launch permissions and
+    /// evidence are not changed by an attempted, failed, or successful RPC.
+    pub(crate) fn take_initial_running_read(&self, request: &InitialFamilyRunningRead) -> bool {
+        self.0.lock().is_ok_and(|cache| request.try_issue(&cache.state))
+    }
+}
+
 /// The request result only acknowledges the existing GetFamilyGroup call.
 /// NotifyRunningApps is a separate unsolicited observation and has no RPC id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1312,6 +1419,100 @@ mod tests {
         s.apply(&Event::InventoryAccess { owner, key: std::sync::Arc::new(()) });
     }
 
+
+    fn initial_step(ui: &mut State, event: &Event) -> Option<InitialFamilyRunningRead> {
+        ui.apply(event);
+        InitialFamilyRunningRead::after_event(ui, event)
+    }
+
+    #[test]
+    fn w52_initial_family_running_after_catalogue_and_credential_in_either_order() {
+        let app = 42;
+        for catalogue_first in [true, false] {
+            let (owner, epoch, group) = (7, 11, 5);
+            let catalogue = Event::Family { steam_id: owner, result: Ok(make_family(group, &[7,8],
+                vec![SharedApp { app_id: app, owners: vec![8], ..Default::default() }], vec![])) };
+            let access = Event::InventoryAccess { owner, key: std::sync::Arc::new(()) };
+            let report = |me, id, rows| Event::FamilyRunningApps { steam_id: me, family_id: id, apps: rows };
+            let idle_row = || FamilyRunningApp { app_id: app, playing_members: vec![] };
+            let mut ui = State::default();
+            initial_step(&mut ui, &Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+            initial_step(&mut ui, &Event::Link(Link::Online));
+            initial_step(&mut ui, &Event::LaunchEpoch { owner, epoch });
+            let actor = FamilyLaunchSnapshot::connected(owner, epoch);
+            let (first, last) = if catalogue_first { (&catalogue, &access) } else { (&access, &catalogue) };
+            if catalogue_first { actor.observe(&catalogue); }
+            assert!(initial_step(&mut ui, first).is_none());
+            let early = report(owner, group, vec![idle_row()]);
+            actor.observe(&early);
+            assert!(initial_step(&mut ui, &early).is_none());
+            assert_eq!(inspect(&ui, app).availability, Availability::Unknown);
+            if !catalogue_first { actor.observe(&catalogue); }
+            let read = initial_step(&mut ui, last).expect("one read after both gates");
+            assert_eq!(read.group(), group);
+            assert!(initial_step(&mut ui, &catalogue).is_none());
+            assert!(initial_step(&mut ui, &access).is_none());
+            assert!(!FamilyLaunchSnapshot::connected(8, epoch).take_initial_running_read(&read));
+            assert!(!FamilyLaunchSnapshot::connected(owner, epoch+1).take_initial_running_read(&read));
+            assert!(actor.take_initial_running_read(&read));
+            assert!(!actor.take_initial_running_read(&read.clone()), "actual send is single-use");
+            // No RPC outcome enters this reducer: send, timeout or ACK leave it unknown.
+            for not_proof in [report(8,group,vec![idle_row()]), report(owner,group+1,vec![idle_row()]),
+                report(owner,group,vec![])] {
+                assert!(initial_step(&mut ui, &not_proof).is_none());
+                assert_eq!(inspect(&ui, app).availability, Availability::Unknown);
+            }
+            let busy = report(owner, group, vec![FamilyRunningApp { app_id: app,
+                playing_members: vec![FamilyPlayingMember {member:8,owner:8}] }]);
+            assert!(initial_step(&mut ui, &busy).is_none());
+            assert!(inspect(&ui, app).is_busy());
+            initial_step(&mut ui, &report(owner, group, vec![idle_row()]));
+            assert_eq!(inspect(&ui, app).copy_counts(), Some((1,1)));
+            assert!(initial_step(&mut ui, &catalogue).is_none());
+        }
+    }
+
+    #[test]
+    fn w52_initial_family_running_skips_complete_and_retires_stale_or_replaced_reads() {
+        let (owner, epoch, group) = (7,11,5);
+        let status = make_family(group, &[7,8], vec![
+            SharedApp { app_id: 42, owners: vec![8], ..Default::default() },
+            SharedApp { app_id: 43, owners: vec![7], excluded: true, ..Default::default() }], vec![]);
+        let cat = Event::Family { steam_id: owner, result: Ok(status.clone()) };
+        let mut ui = logged_in_state(owner, status.clone());
+        ui.launch_epoch = epoch;
+        let actor = FamilyLaunchSnapshot::connected(owner, epoch);
+        actor.observe(&cat);
+        let row = FamilyRunningApp { app_id: 42, playing_members: vec![FamilyPlayingMember {member:8,owner:8}] };
+        ui.apply(&Event::FamilyRunningApps { steam_id: owner, family_id: group, apps: vec![row.clone()] });
+        assert!(initial_step(&mut ui, &cat).is_none(), "fresh complete rows need no read; excluded does not count");
+        let now = RunningReportStamp::now();
+        apply_running_report_at(&mut ui, owner, group, &[row], RunningReportStamp {
+            monotonic: now.monotonic-COPY_DISPLAY_AGE, wall: now.wall-COPY_DISPLAY_AGE });
+        let stale_read = initial_step(&mut ui, &cat).expect("expired display evidence is not a fresh report");
+        assert!(inspect(&ui,42).is_busy(), "expiry is not permission");
+        let old_snapshot = ui.clone(); // even a retained page cannot keep its old ticket valid
+        let err = Event::Family { steam_id: owner, result: Err("synthetic".into()) };
+        actor.observe(&err);
+        assert!(initial_step(&mut ui, &err).is_none());
+        assert!(!actor.take_initial_running_read(&stale_read));
+        actor.observe(&cat);
+        let current = initial_step(&mut ui, &cat).unwrap();
+        assert!(inspect(&old_snapshot, 42).is_busy());
+        assert!(!actor.take_initial_running_read(&stale_read), "stale catalogue is not usable after ABA");
+        assert!(actor.take_initial_running_read(&current));
+        initial_step(&mut ui, &err);
+        assert!(initial_step(&mut ui,&cat).is_none(), "reload and failure cannot trigger a retry loop");
+        assert!(FamilyRecheckOffer::current_availability(&ui, 42).is_some(), "manual read still offered");
+        actor.retire();
+        assert!(!actor.take_initial_running_read(&current));
+        let mut no_access = State::default();
+        assert!(initial_step(&mut no_access, &cat).is_none());
+        let no_group = Event::Family { steam_id: owner, result: Ok(Default::default()) };
+        assert!(initial_step(&mut ui, &no_group).is_none());
+        assert!(initial_step(&mut ui, &Event::Link(Link::Offline)).is_none());
+        assert!(initial_step(&mut ui, &cat).is_none());
+    }
 
     #[test]
     fn w52_family_availability_read_only_offer_requires_live_app_and_independent_report() {
