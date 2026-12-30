@@ -1242,6 +1242,29 @@ fn open_downloads_recovery(bp: &mut super::BigPicture, now: f64) -> bool {
     true
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn release_vanished_stop_focus(
+    bp: &mut super::BigPicture,
+    ctx: &egui::Context,
+    ticket: &client::odin_storage::MoveTicket,
+) -> bool {
+    let stop_id = super::move_ui::stop_row_id(ticket);
+    if bp.focus.current != Some(stop_id)
+        || ctx.current_pass_index() != 0
+        || ctx.will_discard()
+    {
+        return false;
+    }
+    if bp.preferred == Some(stop_id) {
+        bp.preferred = None;
+    }
+    bp.focus.current = None;
+    bp.focus.take_press();
+    bp.focus.pause_frame();
+    ctx.request_repaint();
+    true
+}
+
 /// Return true when opening a review or leaving Manage so the old page stops registering actions.
 pub(super) fn show(
     bp: &mut super::BigPicture,
@@ -1316,6 +1339,10 @@ pub(super) fn show(
             .then(|| Summary::MoveTerminal(snapshot.phase, snapshot.storage_failure()))
     });
     let Some(summary) = summary else {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(snapshot) = scoped_move {
+            release_vanished_stop_focus(bp, ui.ctx(), &snapshot.ticket);
+        }
         return false;
     };
     // Keep the underlying worker busy. Uncertain discovery only withdraws
@@ -1481,11 +1508,14 @@ pub(super) fn show(
         *y = bar.bottom() + 12.0 * s;
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut stop_row_drawn = false;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if matches!(summary, Summary::Moving(_))
         && same_copy
         && receipt.is_some_and(|r| !r.stale_stage)
         && let Some(snapshot) = super::move_ui::stoppable_move(bp, ui, f, id)
     {
+        stop_row_drawn = true;
         let row = Rect::from_min_size(pos2(left, *y), vec2(width, (58.0 * s).max(44.0)));
         let hit = super::steam_or_aurora_row(
             bp, ui, f, super::move_ui::stop_row_id(&snapshot.ticket), row,
@@ -1523,6 +1553,12 @@ pub(super) fn show(
             ui.ctx().request_repaint();
         }
         return storage_row(bp, ui, f, id, y, width);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !stop_row_drawn
+        && let Some(snapshot) = scoped_move
+    {
+        release_vanished_stop_focus(bp, ui.ctx(), &snapshot.ticket);
     }
     if !summary.opens_downloads() {
         return false;
@@ -2715,4 +2751,104 @@ fn w52_m16l_retired_transfer_readout_does_not_follow_another_copy() {
         Some((3, 60)),
     );
     assert_eq!(receipt_location(Some(original), false, Some(replacement)), ReceiptLocation::Other(replacement));
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn w53_m30w_noncancellable_move_phase_releases_focused_stop_row() {
+    use crate::bigpicture::{BigPicture, focus::Place};
+    use client::odin_storage::{MoveTicket, Selection};
+    use egui::{Rect, pos2, vec2};
+    use local::manage::MovePhase;
+    use local::odin_storage::LibraryId;
+
+    let volume = |root: &str, mount: u64| -> LibraryId {
+        serde_json::from_value(serde_json::json!({
+            "root": root, "canonical": root, "boot": "fixture-boot",
+            "mount": mount, "unique_mount": mount, "mount_point": "/fixture",
+            "device": mount, "root_inode": 1, "apps_inode": 2, "apps_device": mount
+        })).unwrap()
+    };
+    let source = model::InstalledGame {
+        app_id: 42,
+        name: "Fixture".into(),
+        library: "/fixture/source".into(),
+        install_dir: "/fixture/source/steamapps/common/Title".into(),
+        size_on_disk: 32,
+        last_updated: Some(1),
+        last_update_bytes: None,
+        last_played: None,
+        playtime_minutes: None,
+        state: model::InstallState::Installed,
+    };
+    let selection = Selection::selected(
+        volume("/fixture/source", 10),
+        volume("/fixture/target", 20),
+    ).unwrap();
+    let ticket = MoveTicket::new(10, 3, 42, 9, selection, &source);
+    let stop_id = super::move_ui::stop_row_id(&ticket);
+
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+    let stop_rect = Rect::from_min_size(pos2(24.0, 120.0), vec2(320.0, 58.0));
+    let trailing_rect = Rect::from_min_size(pos2(24.0, 192.0), vec2(320.0, 58.0));
+
+    for phase in [
+        MovePhase::Publishing,
+        MovePhase::Committing,
+        MovePhase::StopRequested,
+        MovePhase::Completed,
+    ] {
+        let in_flight = phase != MovePhase::Completed;
+        assert!(!phase.can_cancel(), "{phase:?} must be non-cancellable");
+        assert!(
+            !move_inspection_needed(phase, in_flight, true, true),
+            "{phase:?} with both healthy mounts must not trigger inspection redirect"
+        );
+
+        let mut bp = BigPicture::default();
+        let trailing_id = egui::Id::unique(("bp-manage-after-stop", phase as u8));
+        bp.preferred = Some(stop_id);
+        bp.focus.current = Some(stop_id);
+
+        // Frame 1 (Copying): Stop move row is drawn and holds controller focus.
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            let stop_hit = bp.focus.item(ui, stop_id, stop_rect, screen, Place::Page);
+            let _ = bp.focus.item(ui, trailing_id, trailing_rect, screen, Place::Page);
+            assert!(stop_hit.focused);
+            bp.focus.end(&[stop_id, trailing_id], stop_id);
+        });
+        textures.finish(&mut out);
+        assert_eq!(bp.focus.current, Some(stop_id));
+
+        // Frame 2 (non-cancellable phase with residual A press): Stop move row is
+        // not drawn; focus is cleared, press is consumed, repaint is requested,
+        // and the trailing action row cannot misfire.
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, true);
+            assert!(release_vanished_stop_focus(&mut bp, ui.ctx(), &ticket));
+            assert_eq!(bp.focus.current, None);
+            assert_eq!(bp.preferred, None);
+            assert!(!bp.focus.take_press(), "residual A press must be consumed");
+            let trailing = bp.focus.item(ui, trailing_id, trailing_rect, screen, Place::Page);
+            assert!(!trailing.activated, "trailing row must not fire after Stop row vanishes");
+        });
+        assert_eq!(
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::ZERO,
+            "vanished Stop row focus release must request repaint"
+        );
+        textures.finish(&mut out);
+
+        // Focus on an unrelated row must remain untouched.
+        bp.focus.current = Some(trailing_id);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            assert!(!release_vanished_stop_focus(&mut bp, ui.ctx(), &ticket));
+            assert_eq!(bp.focus.current, Some(trailing_id));
+        });
+        textures.finish(&mut out);
+    }
 }
