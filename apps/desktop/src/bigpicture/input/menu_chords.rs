@@ -1102,6 +1102,10 @@ mod tests {
             key, physical_key: None, pressed: true, repeat: false,
             modifiers: Modifiers { shift, ctrl, alt, command: ctrl, ..Modifiers::NONE },
         };
+        let release = |key| Event::Key {
+            key, physical_key: None, pressed: false, repeat: false,
+            modifiers: Modifiers::NONE,
+        };
         // Rebind Guide away from Shift+Tab so Shift+Tab tests the fixed
         // gameplay overlay fallback, while Guide holds Shift+R (same key as
         // recording Shift+Ctrl+R with a different modifier set).
@@ -1111,57 +1115,86 @@ mod tests {
         assert_eq!(recording_system_conflict(Key::Tab, Modifiers::SHIFT), Some(FixedAction::InGameOverlay));
 
         let ctx = Context::default();
+        // Common M28LM helper is outside this frozen parent list. Retain
+        // real texture lifetime across every physical key release until that union.
+        let mut resident = std::collections::HashMap::<_, std::sync::Arc<egui::ColorImage>>::new();
+        let mut consume = |mut out: egui::FullOutput| {
+            let sets = std::mem::take(&mut out.textures_delta.set);
+            let frees = std::mem::take(&mut out.textures_delta.free);
+            for (id, deltas) in sets {
+                for delta in deltas {
+                    let egui::ImageData::Color(image) = delta.image;
+                    let [w, h] = image.size;
+                    assert!(w > 0 && h > 0 && w.checked_mul(h) == Some(image.pixels.len()));
+                    if let Some([x, y]) = delta.pos {
+                        let dst = std::sync::Arc::make_mut(resident.get_mut(&id).expect("partial before upload"));
+                        assert!(x.checked_add(w).is_some_and(|n| n <= dst.size[0])
+                            && y.checked_add(h).is_some_and(|n| n <= dst.size[1]));
+                        for (row, pixels) in image.pixels.chunks_exact(w).enumerate() {
+                            let at = (y + row) * dst.size[0] + x;
+                            dst.pixels[at..at + w].copy_from_slice(pixels);
+                        }
+                    } else { resident.insert(id, image); }
+                }
+            }
+            for id in frees { resident.remove(&id); }
+        };
         let mut draft = Draft::new(scope, Which::Manual, base.clone(), 0);
-        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        consume(ctx.run_ui(egui::RawInput::default(), |_| {}));
 
         // System combinations during recording capture report explicit conflicts.
-        for (evt, expected) in [
-            (key(Key::F12, false, false, false), FixedAction::Screenshot),
-            (key(Key::B, true, true, false), FixedAction::ExitBigPicture),
-            (key(Key::Escape, true, false, false), FixedAction::ExitBigPicture),
-            (key(Key::Tab, true, false, false), FixedAction::InGameOverlay),
+        for (k, shift, ctrl, alt, expected) in [
+            (Key::F12, false, false, false, FixedAction::Screenshot),
+            (Key::B, true, true, false, FixedAction::ExitBigPicture),
+            (Key::Escape, true, false, false, FixedAction::ExitBigPicture),
+            (Key::Tab, true, false, false, FixedAction::InGameOverlay),
         ] {
-            ctx.run_ui(egui::RawInput { events: vec![evt], ..Default::default() }, |ui| {
+            consume(ctx.run_ui(egui::RawInput { events: vec![key(k, shift, ctrl, alt)], ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 if ctx.current_pass_index() != 0 { return; }
                 assert_eq!(take_draft_edge(ctx, &mut draft), DraftEdge::None);
                 assert_eq!(draft.reserved, Some(expected));
                 assert!(draft.conflict && !draft.invalid);
                 assert!(draft.replacement().is_none());
-            }).textures_delta.clear();
+            }));
+            // egui derives Event::Key.repeat from keys_down across frames;
+            // release each physical key before reusing it with other modifiers.
+            consume(ctx.run_ui(egui::RawInput { events: vec![release(k)], ..Default::default() }, |_| {}));
         }
 
         // Same key with different modifiers: Shift+R collides with Guide,
         // while Ctrl+R, Alt+R, Shift+Ctrl+Alt+R, bare R, Shift+F12, and
         // Ctrl+Shift+Esc are invalid (not falsely mapped to system/valid chords).
-        ctx.run_ui(egui::RawInput { events: vec![key(Key::R, true, false, false)], ..Default::default() }, |ui| {
+        consume(ctx.run_ui(egui::RawInput { events: vec![key(Key::R, true, false, false)], ..Default::default() }, |ui| {
             let ctx = ui.ctx();
             if ctx.current_pass_index() != 0 { return; }
             assert_eq!(take_draft_edge(ctx, &mut draft), DraftEdge::None);
             assert!(draft.conflict && draft.reserved.is_none() && !draft.invalid);
             assert!(draft.replacement().is_none());
-        }).textures_delta.clear();
+        }));
+        consume(ctx.run_ui(egui::RawInput { events: vec![release(Key::R)], ..Default::default() }, |_| {}));
 
-        for invalid_evt in [
-            key(Key::R, false, true, false),
-            key(Key::R, false, false, true),
-            key(Key::R, true, true, true),
-            key(Key::R, false, false, false),
-            key(Key::F12, true, false, false),
-            key(Key::Escape, true, true, false),
-            key(Key::B, false, true, false),
+        for (k, shift, ctrl, alt) in [
+            (Key::R, false, true, false),
+            (Key::R, false, false, true),
+            (Key::R, true, true, true),
+            (Key::R, false, false, false),
+            (Key::F12, true, false, false),
+            (Key::Escape, true, true, false),
+            (Key::B, false, true, false),
         ] {
-            ctx.run_ui(egui::RawInput { events: vec![invalid_evt], ..Default::default() }, |ui| {
+            consume(ctx.run_ui(egui::RawInput { events: vec![key(k, shift, ctrl, alt)], ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 if ctx.current_pass_index() != 0 { return; }
                 assert_eq!(take_draft_edge(ctx, &mut draft), DraftEdge::None);
                 assert!(draft.invalid && !draft.conflict && draft.reserved.is_none());
                 assert!(draft.replacement().is_none());
-            }).textures_delta.clear();
+            }));
+            consume(ctx.run_ui(egui::RawInput { events: vec![release(k)], ..Default::default() }, |_| {}));
         }
 
         // Shift+Ctrl+R coexists cleanly with Guide = Shift+R because modifiers differ.
-        ctx.run_ui(egui::RawInput { events: vec![key(Key::R, true, true, false)], ..Default::default() }, |ui| {
+        consume(ctx.run_ui(egui::RawInput { events: vec![key(Key::R, true, true, false)], ..Default::default() }, |ui| {
             let ctx = ui.ctx();
             if ctx.current_pass_index() != 0 { return; }
             assert_eq!(take_draft_edge(ctx, &mut draft), DraftEdge::None);
@@ -1172,7 +1205,7 @@ mod tests {
             assert_eq!(committed.matches(Key::R, shift_ctrl), None);
             assert_eq!(committed.matches_recording(Key::R, shift_ctrl), Some(Which::Manual));
             assert_eq!(committed.matches_recording(Key::R, Modifiers::SHIFT), None);
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]

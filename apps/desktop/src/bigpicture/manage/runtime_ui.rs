@@ -1928,36 +1928,45 @@ mod tests {
             },
             DiscoveredTool {
                 name: "wc".into(),
-                display: "Wine Cellar Proton 10".into(),
+                display: "Wine Cellar Proton\x07 10".into(),
                 origin: CompatToolOrigin::WineCellar,
                 arm64: true,
             },
         ];
 
-        let both = tool_choices(true, true, Some("Proton\x07 11"), &tools);
-        let default = !cfg!(all(target_os = "linux", target_arch = "aarch64"));
-        assert_eq!(both.len(), 4 + usize::from(default));
-        assert_eq!(both[0].value, None);
-        assert_eq!(both[1].value.as_deref(), Some(client::NATIVE));
-        if default {
+        // The picker receives an already architecture-eligible resolver default,
+        // not an arbitrary display string to look up in the registration list.
+        // Use an actual, unique ARM64-capable registration and exercise both
+        // architecture paths even when the host is Windows.
+        let resolved = named_compat_tool_eligibility(&tools, "wc", true).unwrap();
+        let default = Some(resolved.display.as_str());
+        for both in [
+            tool_choices(true, true, default, &tools),
+            tool_choices_for_arch(true, true, default, &tools, false),
+            tool_choices_for_arch(true, true, default, &tools, true),
+        ] {
+            assert_eq!(both.len(), 5);
+            assert_eq!(both[0].value, None);
+            assert_eq!(both[1].value.as_deref(), Some(client::NATIVE));
             assert_eq!(both[2].value.as_deref(), Some(client::DEFAULT_PROTON));
-            assert_eq!(both[2].label, steam_compat_tool_display_summary(Some(client::DEFAULT_PROTON), Some("Proton 11"), &[]));
+            assert_eq!(both[2].label, steam_compat_tool_display_summary(Some(client::DEFAULT_PROTON), Some("Wine Cellar Proton 10"), &[]));
+            assert_eq!(both[3].value.as_deref(), Some("empty-display"));
+            assert_eq!(both[3].label, t!("Unavailable"));
+            assert_eq!(both[3].badge, t!("Wine Cellar"));
+            assert_eq!(both[4].value.as_deref(), Some("wc"));
+            assert_eq!(both[4].label, "Wine Cellar Proton 10");
+            assert_eq!(both[4].badge, t!("Wine Cellar"));
         }
-        let first = 2 + usize::from(default);
-        assert_eq!(both[first].value.as_deref(), Some("empty-display"));
-        assert_eq!(both[first].label, t!("Unavailable"));
-        assert_eq!(both[first].badge, t!("Wine Cellar"));
-        assert_eq!(both[first + 1].value.as_deref(), Some("wc"));
         let stale = unavailable_tool_rows(true, true, None, &tools, Some("CUSTOM-TOOL"), false, true);
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].label, "My Tool");
         assert_eq!(stale[0].reason, t!("Ambiguous compatibility tool registration"));
 
-        let linux_only = tool_choices(true, false, Some("Proton 11"), &tools);
+        let linux_only = tool_choices(true, false, default, &tools);
         assert_eq!(linux_only.len(), 2);
         assert_eq!(linux_only[1].value.as_deref(), Some(client::NATIVE));
 
-        let no_builds = tool_choices(false, false, Some("Proton 11"), &tools);
+        let no_builds = tool_choices(false, false, default, &tools);
         assert_eq!(no_builds.len(), 1);
         assert_eq!(no_builds[0].value, None);
 
