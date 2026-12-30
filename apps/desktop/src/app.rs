@@ -10054,7 +10054,8 @@ impl SteamApp {
             return;
         }
         let (page, arg) = match dialog {
-            "friends" | "players" | "invite" | "invite_connect" => ("community".into(), None),
+            "friends" | "invite" | "invite_connect" => ("community".into(), None),
+            "players" => ("community".into(), Some("players".into())),
             "settings" => ("settings".into(), None),
             "community" | "officialgamegroup" => View::Hub { app: app_id, tab: HubTab::All }.to_page(),
             "stats" | "achievements" => View::Achievements { app: app_id, friend: None }.to_page(),
@@ -10068,6 +10069,9 @@ impl SteamApp {
             }
             _ => return,
         };
+        if dialog == "players" {
+            self.overlay.desktop_navigation_changed();
+        }
         self.overlay.open_for_game_request(ctx);
         self.overlay.show_page(page, arg);
     }
@@ -14575,6 +14579,141 @@ mod steam_handoff_fallback_tests {
         });
         textures.finish(&mut out);
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn w53_overlay_players_dialog_selects_recent_players_only_after_admission() {
+        const CHILD_ENV: &str = "AURORA_TEST_W53_OVERLAY_PLAYERS_CHILD";
+        const DONE: &str = "w53_overlay_players_ok";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .arg("--exact")
+                .arg("app::steam_handoff_fallback_tests::w53_overlay_players_dialog_selects_recent_players_only_after_admission")
+                .arg("--nocapture")
+                .env(CHILD_ENV, "1");
+            for key in [
+                "HOME",
+                "USERPROFILE",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_CACHE_HOME",
+                "STEAM_ROOT",
+            ] {
+                child.env(key, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE),
+                "{out:?}"
+            );
+            return;
+        }
+
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(true);
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut app = super::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.client = client::Client::from_sender(tx);
+        app.state = client::State::default();
+        app.state.apply(&client::Event::LoggedIn {
+            steam_id: 76561198000000001,
+            account: "fixture-owner".into(),
+        });
+        app.state.apply(&client::Event::Link(client::Link::Online));
+        app.registry = extensions::Registry::default();
+        app.registry.register(crate::builtin::community::Community::default());
+
+        let active_app: model::AppId = 570;
+        let foreign_app: model::AppId = 730;
+        app.overlay.game_started(active_app, true);
+        assert!(!app.overlay.open);
+
+        let drain_loads = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<client::Command>| -> usize {
+            let mut count = 0;
+            while let Ok(cmd) = rx.try_recv() {
+                if matches!(cmd, client::Command::LoadRecentPlayers) {
+                    count += 1;
+                }
+            }
+            count
+        };
+        let mut pump_overlay = |app: &mut super::SteamApp| {
+            let mut actions = Vec::new();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(1280.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |_| {
+                    crate::overlay::show(app, &ctx, &mut actions);
+                },
+            );
+            textures.finish(&mut out);
+        };
+
+        // Case 1: Cold start (default Friends tab).
+        // Non-target App B is rejected by accepts_game_request.
+        let mut actions = Vec::new();
+        app.handle_game_overlay(&ctx, foreign_app, "players", "", &mut actions);
+        assert!(!app.overlay.open);
+        assert_eq!(drain_loads(&mut rx), 0);
+
+        // Active App A is admitted and routes directly to community/Some("players").
+        app.handle_game_overlay(&ctx, active_app, "players", "", &mut actions);
+        assert!(app.overlay.open);
+        pump_overlay(&mut app);
+        assert!(drain_loads(&mut rx) >= 1, "admitted players dialog must trigger LoadRecentPlayers");
+
+        // B / close overlay returns to game.
+        app.overlay.toggle();
+        crate::overlay::logic(&mut app, &ctx);
+        assert!(!app.overlay.open);
+
+        // Case 2: Initial Invites tab before GameOverlay("players").
+        app.registry.navigate("community", Some("invites"));
+        let _ = drain_loads(&mut rx);
+        app.handle_game_overlay(&ctx, foreign_app, "players", "", &mut actions);
+        assert!(!app.overlay.open);
+        assert_eq!(drain_loads(&mut rx), 0);
+
+        app.handle_game_overlay(&ctx, active_app, "players", "", &mut actions);
+        assert!(app.overlay.open);
+        pump_overlay(&mut app);
+        assert!(
+            drain_loads(&mut rx) >= 1,
+            "admitted players dialog from Invites must re-enter Players and trigger LoadRecentPlayers"
+        );
+
+        // B / close overlay returns to game again.
+        app.overlay.toggle();
+        crate::overlay::logic(&mut app, &ctx);
+        assert!(!app.overlay.open);
+
+        // Case 3: friends/invite dialogs remain on community/None and do not trigger Players load.
+        app.registry = extensions::Registry::default();
+        app.registry.register(crate::builtin::community::Community::default());
+        let _ = drain_loads(&mut rx);
+        app.handle_game_overlay(&ctx, active_app, "friends", "", &mut actions);
+        assert!(app.overlay.open);
+        pump_overlay(&mut app);
+        assert_eq!(drain_loads(&mut rx), 0);
+        app.overlay.toggle();
+        crate::overlay::logic(&mut app, &ctx);
+        assert!(!app.overlay.open);
+
+        println!("{DONE}");
     }
 }
 
