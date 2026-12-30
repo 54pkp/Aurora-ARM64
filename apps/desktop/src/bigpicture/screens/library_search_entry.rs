@@ -286,7 +286,7 @@ impl SearchIme {
         self.retired_boundary = false;
     }
 
-    fn retire_explicit_replacement(&mut self) {
+    fn retire_explicit_replacement(&mut self, frame: u64) {
         if self.preediting {
             // Known candidate retirement must not rearm on a second terminal.
             self.retire_candidate();
@@ -296,9 +296,11 @@ impl SearchIme {
             self.retired = true;
             self.needs_new_preedit = true;
         } else {
-            // Preserve direct-commit IMEs when there was no known candidate.
-            self.retired = true;
-            self.retired_boundary = false;
+            // No active candidate was interrupted: fence only this replacement
+            // frame (and its one-frame drain) without leaving `retired` armed
+            // to drop the next fresh composition or direct commit after Clear.
+            self.frame = Some(frame);
+            self.fenced = true;
         }
     }
 
@@ -2358,7 +2360,7 @@ mod card_activation_tests {
         let mut ext = SearchTabExt::default();
         ext.ime.take(scope, 0, true, &mut vec![]);
         assert!(ext.ime.take(scope, 1, true, &mut vec![preedit()]).1);
-        ext.ime.retire_explicit_replacement();
+        ext.ime.retire_explicit_replacement(2);
         ext.ime.fenced = true;
         ext.ime.frame = Some(2);
         assert_eq!(ext.ime.take(changed, 2, true, &mut vec![terminal()]), (String::new(), true));
@@ -2367,6 +2369,117 @@ mod card_activation_tests {
         let candidate = "\u{65b0}\u{4eba}";
         assert_eq!(ext.ime.take(changed, 5, true, &mut vec![preedit(), Event::Ime(ImeEvent::Commit(candidate.into()))]),
             (candidate.into(), true));
+    }
+
+    #[test]
+    fn m28o_clear_without_preedit_keeps_next_ime_candidate_fenced_and_commits_on_reopen() {
+        use egui::{Event, ImeEvent};
+        let initial = SearchImeScope { visit: 5, account: 42, session: (1, 2),
+            language: "schinese", edit_epoch: 3 };
+        let cleared = SearchImeScope { edit_epoch: 4, ..initial };
+        let reopened = SearchImeScope { visit: 6, edit_epoch: 5, ..initial };
+        let preedit = || Event::Ime(ImeEvent::Preedit { text: "ni".into(), active_range_chars: None });
+        let commit = |s: &str| Event::Ime(ImeEvent::Commit(s.into()));
+
+        // Case 1: X Clear while idle (no active preedit) fences the Clear frame
+        // and its one-frame drain, then properly fences and commits the next CJK preedit.
+        let mut ext = SearchTabExt::default();
+        assert_eq!(ext.ime.take(initial, 1, true, &mut vec![]), (String::new(), false));
+        ext.ime.retire_explicit_replacement(2);
+        assert_eq!(ext.ime.take(cleared, 2, true, &mut vec![commit("\u{65e7}")]), (String::new(), true));
+        assert_eq!(ext.ime.take(cleared, 3, true, &mut vec![]), (String::new(), true)); // drain frame
+        assert_eq!(ext.ime.take(cleared, 4, true, &mut vec![preedit()]), (String::new(), true));
+        assert!(ext.ime.preediting, "fresh preedit after idle Clear must remain fenced");
+        assert_eq!(ext.ime.take(cleared, 5, true, &mut vec![]), (String::new(), true));
+        assert_eq!(ext.ime.take(cleared, 6, true, &mut vec![commit("\u{4f60}")]), ("\u{4f60}".into(), true));
+
+        // Case 2: Clear -> exit Search -> reopen Search (new visit) still accepts
+        // fresh composition and direct commit without dropping the first entry.
+        let mut ext = SearchTabExt::default();
+        assert_eq!(ext.ime.take(initial, 1, true, &mut vec![]), (String::new(), false));
+        ext.ime.retire_explicit_replacement(2);
+        assert_eq!(ext.ime.take(cleared, 2, true, &mut vec![]), (String::new(), true));
+        assert_eq!(ext.ime.take(reopened, 10, true, &mut vec![]), (String::new(), false));
+        assert_eq!(ext.ime.take(reopened, 11, true, &mut vec![commit("\u{661f}")]), ("\u{661f}".into(), true));
+
+        // Case 3: Chinese blur protection during active preedit remains intact.
+        let mut ext = SearchTabExt::default();
+        assert_eq!(ext.ime.take(reopened, 1, true, &mut vec![]), (String::new(), false));
+        assert_eq!(ext.ime.take(reopened, 2, true, &mut vec![preedit()]), (String::new(), true));
+        assert!(ext.ime.preediting);
+        assert_eq!(ext.ime.take(reopened, 3, true, &mut vec![Event::WindowFocused(false)]), (String::new(), true));
+        assert!(!ext.ime.preediting);
+        assert_eq!(ext.ime.take(reopened, 4, true, &mut vec![commit("\u{65e7}")]), (String::new(), true));
+    }
+
+    #[test]
+    fn m28o_multitab_fast_switch_slow_network_empty_and_clear_reopen_counts_and_focus() {
+        let who = Owner { account: 42, language: "schinese", country: Some("CN".into()),
+            online: true, demo: false, store_allowed: true };
+        let session = (3, 7);
+        let mut visit = Visit::default();
+        let mut ext = SearchTabExt::default();
+        visit.sync_session(session);
+
+        // 1. Fast query switch A -> B -> A with Store loading (slow network) then 0 results.
+        visit.sync(who.clone(), "alpha", 1, 10, false);
+        ext.tab = SearchTab::Store;
+        visit.scope = ext.tab.projection_scope();
+        assert_eq!(visit.store_poll(&who, session, "alpha", 1, "alpha", false), Some(true));
+        visit.update_store_response(true, &Projection::<Vec<u32>>::Ready(vec![101]), Some(25));
+        let old_store_key = visit.key(Source::Store, 101);
+        let old_store = FocusAnchor::Row(old_store_key);
+        visit.remember_focus(old_store);
+
+        // Switch quickly to "beta" before Store finishes, then back to "alpha":
+        // old Store slot and counts must retire immediately.
+        assert_eq!(visit.sync(who.clone(), "beta", 2, 10, false), (true, false));
+        ext.clear_counts();
+        assert!(visit.store_poll(&who, session, "beta", 2, "alpha", false).is_none());
+        assert_eq!(visit.sync(who.clone(), "alpha", 3, 10, false), (true, false));
+        assert!(visit.fresh_store_slot());
+        assert!(!visit.current(old_store_key, &who, "alpha", 3));
+        assert!(visit.focus_anchor().is_none());
+
+        // 2. While IME candidate is unconfirmed (editor_fenced=true), Store is not polled
+        // and All/Store pill counts show "—" rather than stale 25 or fake 0.
+        assert!(visit.store_poll(&who, session, "alpha", 3, "alpha", true).is_none());
+        ext.library_games_count = Some(0);
+        ext.friends_count = Some(0);
+        ext.tools_count = Some(0);
+        let loading_counts = search_pill_counts(false, || SearchCounts::default(),
+            || ext.filtered_counts(&visit, false));
+        assert_eq!(re5_count_text(loading_counts), ["\u{2014}", "0", "0", "\u{2014}", "0"]);
+
+        // 3. Slow network resolves to 0 Store results: all 5 tabs settle to "0"
+        // and retired card focus falls back to the active tab pill, not a stale card.
+        assert_eq!(visit.store_poll(&who, session, "alpha", 3, "alpha", false), Some(true));
+        visit.update_store_response(true, &Projection::<Vec<u32>>::Empty, Some(0));
+        let empty_counts = search_pill_counts(false, || SearchCounts::default(),
+            || ext.filtered_counts(&visit, true));
+        assert_eq!(re5_count_text(empty_counts), ["0", "0", "0", "0", "0"]);
+        assert_eq!(complete_search_empty_label(false), Some(empty_store_results_label()));
+
+        // 4. Clear -> Reopen resets scope/tab to All, clears stale counts, and
+        // preserves idle 5-tab layout bounds across 100% and 150% scale.
+        assert_eq!(visit.sync(who.clone(), "", 4, 10, false), (true, false));
+        ext.clear_counts();
+        assert_eq!(visit.sync(who, "", 4, 11, false), (true, false));
+        assert_eq!(visit.scope, Scope::All);
+        if visit.scope != ext.tab.projection_scope() {
+            ext.tab = SearchTab::All;
+        }
+        assert_eq!(ext.tab, SearchTab::All);
+        let idle = search_pill_counts(true,
+            || SearchCounts::idle(Some(12), Some(3), Some(2)),
+            || SearchCounts::default());
+        assert_eq!(re5_count_text(idle), ["17", "12", "3", "0", "2"]);
+        for scale in [1.0f32, 1.5] {
+            let bounds = Rect::from_min_size(pos2(38.0 * scale, 52.0 * scale), vec2(1277.5 * scale, 34.0 * scale));
+            let rects = re5_pill_layout(bounds, [90.0 * scale; 5], scale);
+            assert_eq!(rects.len(), 5);
+            assert!(rects.iter().all(|r| bounds.contains_rect(*r)));
+        }
     }
 
     #[test]
@@ -3282,7 +3395,7 @@ impl Entry {
         if replacement && ext.ime.frame != Some(frame) {
             // The physical editor already applied the explicit replacement;
             // a late candidate from the previous field must not amend it.
-            ext.ime.retire_explicit_replacement();
+            ext.ime.retire_explicit_replacement(frame);
         }
         let (committed, ime_fenced) = ctx.input_mut(|input| {
             ext.ime.take(ime_scope, frame, owns_editor, &mut input.events)
@@ -3417,9 +3530,10 @@ impl Entry {
     /// system candidate or a pending keyboard/result return. Save the fence
     /// before the parent prepares a second pass for the blank query.
     pub(in crate::bigpicture::screens) fn fence_clear(&mut self, ctx: &egui::Context) {
-        self.ext.ime.retire_explicit_replacement();
+        let frame = ctx.cumulative_frame_nr();
+        self.ext.ime.retire_explicit_replacement(frame);
         self.ext.ime.fenced = true;
-        self.ext.ime.frame = Some(ctx.cumulative_frame_nr());
+        self.ext.ime.frame = Some(frame);
         self.ext.keyboard_result = None;
         self.ext.keyboard_return_pending = false;
         self.ext.grid_focus = None;
