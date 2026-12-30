@@ -1787,13 +1787,9 @@ fn measured_wifi_strength(signal: Option<u8>, known_disconnected: bool) -> Optio
 }
 
 fn observed_download_fraction(completed: u64, total: u64) -> Option<(f32, u8)> {
-    if total == 0 || completed >= total {
-        return None;
-    }
-    // Floor independently of f32/format rounding: the final nonterminal
-    // sample may be less than one byte-percentage point short of equality.
-    let percent = (u128::from(completed) * 100 / u128::from(total)) as u8;
-    Some(((completed as f64 / total as f64) as f32, percent))
+    // Even a fully received byte axis does not prove the app is ready.
+    super::super::screens::measured_transfer_progress(completed, total)
+        .filter(|&(_, percent)| percent < 100)
 }
 
 fn header_download(f: &mut Frame<'_>) -> Option<crate::builtin::downloads::CapsuleTransfer> {
@@ -4745,7 +4741,10 @@ mod tests {
         assert!(!gate.accepts(other_account, false));
         assert_ne!(download_worker_hero(first), download_worker_hero(same_app_new_job));
         assert_ne!(download_worker_hero(same_app_new_job), download_worker_hero(other_account));
-        assert_eq!(observed_download_fraction(u64::MAX - 1, u64::MAX).unwrap().1, 99);
+        let (fraction, percent) = observed_download_fraction(u64::MAX - 1, u64::MAX).unwrap();
+        assert!(fraction < 1.0);
+        assert_eq!(percent, 99);
+        assert_eq!(observed_download_fraction(u64::MAX, u64::MAX), None);
     }
 
     #[test]

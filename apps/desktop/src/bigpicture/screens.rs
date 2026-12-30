@@ -20037,6 +20037,7 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[path = "download_rate.rs"]
 mod download_rate;
+pub(super) use download_rate::measured_transfer_progress;
 
 // Shared download selection and fresh-input helpers are used by every skin/platform.
 // The module itself fences the native ARM queue/review implementation.
