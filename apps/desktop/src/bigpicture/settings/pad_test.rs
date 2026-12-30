@@ -303,13 +303,14 @@ fn gyro_calibration_row(
     )
 }
 
-const GYRO_ACTIVATIONS: [GyroActivation; 6] = [
+const GYRO_ACTIVATIONS: [GyroActivation; 7] = [
     GyroActivation::AlwaysOn,
     GyroActivation::LeftTriggerPull,
     GyroActivation::RightTriggerPull,
     GyroActivation::StickTouch,
     GyroActivation::BackPaddle,
     GyroActivation::ButtonHold,
+    GyroActivation::ButtonNotHeld,
 ];
 
 fn gyro_activation_name(mode: GyroActivation) -> &'static str {
@@ -321,6 +322,7 @@ fn gyro_activation_name(mode: GyroActivation) -> &'static str {
         GyroActivation::StickTouch => t!("Trackpad Touch"),
         GyroActivation::BackPaddle => t!("Back Grip Paddle"),
         GyroActivation::ButtonHold => t!("Button Hold"),
+        GyroActivation::ButtonNotHeld => t!("Released"),
     }
 }
 
@@ -346,7 +348,7 @@ fn gyro_activation_button_index(choices: &[(u16, &str)], mask: u16) -> usize {
 fn next_gyro_activation_button(config: GyroConfig, change: ChoiceChange) -> Option<u16> {
     // A picker left open while the activation mode changes cannot bind a
     // button for that obsolete mode. Dismissal does not dispatch a change.
-    if config.activation != GyroActivation::ButtonHold {
+    if !config.activation.requires_button() {
         return None;
     }
     let choices = gyro_activation_button_choices();
@@ -361,6 +363,7 @@ fn next_gyro_activation_button(config: GyroConfig, change: ChoiceChange) -> Opti
 fn gyro_activation_button_row(config: GyroConfig, save_failed: bool, receipt:Option<GyroActivationReceipt>) -> Row {
     let choices = gyro_activation_button_choices();
     let selected = gyro_activation_button_index(&choices, config.activation_button_mask);
+    let presented_mode = config.activation;
     let note = if save_failed {
         t!("Gyro mapping could not be saved.")
     } else if selected == 0 {
@@ -369,14 +372,17 @@ fn gyro_activation_button_row(config: GyroConfig, save_failed: bool, receipt:Opt
         ""
     };
     choice(
-        "ctrl-gyro-activation-button", t!("Button Hold"), note,
+        "ctrl-gyro-activation-button", gyro_activation_name(presented_mode), note,
         choices[selected].1.to_owned(), selected == 0, selected + 1 == choices.len(),
         keyed_menu_step(
             choices.iter().map(|(mask, label)| (format!("{mask:04x}"), (*label).to_owned())),
             Some(selected),
             move |_, _, ctx, change| {
                 let mut config = client::pads::gyro_config();
-                if receipt.as_ref().is_some_and(|r|!r.allows_now(GyroActivation::ButtonHold)) {
+                // A held popup cannot retarget the inverse gate. Reverse
+                // changes also require the current exact native receipt.
+                if config.activation != presented_mode || receipt.as_ref()
+                    .map_or(presented_mode == GyroActivation::ButtonNotHeld, |r| !r.allows_now(presented_mode)) {
                     ctx.request_repaint();
                     return;
                 }
@@ -423,7 +429,7 @@ fn gyro_activation_pick(current:GyroActivation,shown:&[GyroActivation],change:Ch
 fn gyro_activation_note(cfg:GyroConfig,save_failed:bool,caps:GyroActivationCapabilities)->String{
     let mut note=if save_failed {
         t!("Gyro mapping could not be saved.").to_owned()
-    } else if cfg.activation==GyroActivation::ButtonHold && cfg.activation_button_mask==0 {
+    } else if cfg.activation.requires_button() && cfg.activation_button_mask==0 {
         t!("No activation button is assigned.").to_owned()
     } else {String::new()};
     for mode in [GyroActivation::StickTouch,GyroActivation::BackPaddle] {
@@ -716,9 +722,10 @@ pub(super) mod odin_game {
         gyro_activation_button_choices().into_iter().filter(|(mask, _)| supported_button(*mask)).collect()
     }
 
-    const MODES: [GyroActivation; 4] = [
+    const MODES: [GyroActivation; 5] = [
         GyroActivation::AlwaysOn, GyroActivation::LeftTriggerPull,
         GyroActivation::RightTriggerPull, GyroActivation::ButtonHold,
+        GyroActivation::ButtonNotHeld,
     ];
 
     fn seed(config: GyroConfig) -> GyroConfig {
@@ -736,7 +743,7 @@ pub(super) mod odin_game {
     }
 
     fn valid(config: GyroConfig) -> bool {
-        config == seed(config) && (config.activation != GyroActivation::ButtonHold
+        config == seed(config) && (!config.activation.requires_button()
             || config.activation_button_mask != 0)
     }
 
@@ -844,10 +851,10 @@ pub(super) mod odin_game {
                     MODES.into_iter().map(|m| (m, gyro_activation_name(m))).collect(),
                     |cfg, mode| cfg.activation = mode, blocked),
             ];
-            if cfg.activation == GyroActivation::ButtonHold {
+            if cfg.activation.requires_button() {
                 let opts = buttons();
                 let label = opts[gyro_activation_button_index(&opts, cfg.activation_button_mask)].1;
-                rows.push(self.choice("button", t!("Button Hold"), cfg.activation_button_mask,
+                rows.push(self.choice("button", gyro_activation_name(cfg.activation), cfg.activation_button_mask,
                     label.to_owned(), opts, |cfg, mask| cfg.activation_button_mask = mask, blocked));
             }
             rows.push(self.choice("gain", t!("Gyro sensitivity"), cfg.sensitivity,
@@ -1303,7 +1310,7 @@ fn gyro_mapping_rows_for_capabilities(cfg: GyroConfig, save_failed: bool,
                         // old popup cannot use a newly attached same-model
                         // device. Unknown capability cannot authorize a new
                         // hardware-specific global preference.
-                        let hardware_specific=matches!(target,GyroActivation::StickTouch|GyroActivation::BackPaddle);
+                        let hardware_specific=matches!(target,GyroActivation::StickTouch|GyroActivation::BackPaddle|GyroActivation::ButtonNotHeld);
                         let allowed=receipt.as_ref().map_or(!hardware_specific,|r|r.allows_now(target));
                         if allowed && caps.for_mode(target)==GyroActivationCapability::Supported {
                             live.activation=target;
@@ -1314,7 +1321,7 @@ fn gyro_mapping_rows_for_capabilities(cfg: GyroConfig, save_failed: bool,
                 ctx.request_repaint();
             })),
     ];
-    if cfg.activation == GyroActivation::ButtonHold {
+    if cfg.activation.requires_button() {
         rows.push(gyro_activation_button_row(cfg,save_failed,button_receipt));
     }
     rows.extend([
@@ -5030,12 +5037,12 @@ mod selection_tests {
         use GyroActivationCapability::*;
         let caps=GyroActivationCapabilities{trackpad_touch:Missing,back_paddle:Unknown};
         let options=gyro_activation_modes(AlwaysOn,caps);
-        assert_eq!(options,[AlwaysOn,LeftTriggerPull,RightTriggerPull,ButtonHold]);
+        assert_eq!(options,[AlwaysOn,LeftTriggerPull,RightTriggerPull,ButtonHold,ButtonNotHeld]);
         assert_eq!(gyro_activation_pick(RightTriggerPull,&options,ChoiceChange::Step(1)),Some(ButtonHold));
         assert_eq!(gyro_activation_pick(AlwaysOn,&options,ChoiceChange::Pick(options.len())),None);
         let retained=GyroConfig{activation:StickTouch,..GyroConfig::default()};
         let options=gyro_activation_modes(retained.activation,caps);
-        assert_eq!(options,[AlwaysOn,LeftTriggerPull,RightTriggerPull,StickTouch,ButtonHold]);
+        assert_eq!(options,[AlwaysOn,LeftTriggerPull,RightTriggerPull,StickTouch,ButtonHold,ButtonNotHeld]);
         assert_eq!(gyro_activation_pick(StickTouch,&options,ChoiceChange::Pick(3)),None);
         assert_eq!(gyro_activation_pick(StickTouch,&options,ChoiceChange::Step(1)),Some(ButtonHold));
         let rows=gyro_mapping_rows_for_capabilities(retained,false,caps,None);
@@ -5107,6 +5114,13 @@ mod selection_tests {
         assert_eq!(value, options[1].1);
         assert_eq!(note, t!("Gyro mapping could not be saved."));
         assert_eq!(step.menu.as_ref().unwrap().selected, Some(1));
+        let reverse=GyroConfig{activation:GyroActivation::ButtonNotHeld,..cfg};
+        let rows=gyro_mapping_rows_for(reverse,false);
+        let Row::Choice{value,..}=&rows[0] else{panic!("reverse activation choice")};
+        assert_eq!(value,t!("Released"));
+        let Row::Choice{value,..}=&rows[1] else{panic!("reverse button choice")};
+        assert_eq!(value,options[1].1);
+        assert_eq!(next_gyro_activation_button(reverse,ChoiceChange::Pick(2)),Some(second));
     }
 
     #[test]

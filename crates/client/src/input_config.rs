@@ -2547,8 +2547,7 @@ pub struct ScopedGyroGate {
 }
 impl ScopedGyroGate {
     pub fn valid(self)->bool {
-        use crate::pads::gyro::GyroActivation;
-        if self.activation==GyroActivation::ButtonHold {
+        if self.activation.requires_button() {
             crate::pads::gyro::activation_buttons().iter().any(|&(_,mask)|mask==self.button_mask)
         } else { self.button_mask==0 }
     }
