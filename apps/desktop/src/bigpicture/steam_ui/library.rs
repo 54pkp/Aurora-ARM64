@@ -3113,6 +3113,7 @@ fn draw_inner(
         LibraryTab::Collections => {
             if let Some((key, col_name)) = &model.drilled_collection {
                 let crumb = collection_back_id(key, library_grid_focus_scope(&input, model));
+                let mut back_gate = LibraryCardActivation::begin(bp, ui, &input, model, "collection-back", false);
                 let (grid_top, crumb_action) = draw_collection_breadcrumb(
                     bp,
                     ui,
@@ -3122,6 +3123,7 @@ fn draw_inner(
                     clip,
                     crumb,
                     col_name,
+                    &mut back_gate,
                     {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         { if is_typed_collection(model) { model.typed_members.len() } else { model.games.len() } }
@@ -3130,6 +3132,7 @@ fn draw_inner(
                     },
                     s,
                 );
+                back_gate.finish(ui);
                 let (bottom, grid_action) = {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     {
@@ -3754,7 +3757,14 @@ impl LibraryCardActivation {
         bp: &mut BigPicture, ui: &Ui, input: &LibraryDrawInput<'_>,
         model: &LibraryModel, source: &'static str, paging: bool,
     ) -> Self {
-        let key = Id::unique((if source=="store-os-resume" {"bp-store-os-resume-input"} else {"bp-library-card-input"}, bp.in_game(), ui.ctx().viewport_id()));
+        // The breadcrumb and the grid both paint every frame. Their receipts
+        // cannot share a history or they would evict each other before input.
+        let slot = match source {
+            "store-os-resume" => "bp-store-os-resume-input",
+            "collection-back" => "bp-library-collection-back-input",
+            _ => "bp-library-card-input",
+        };
+        let key = Id::unique((slot, bp.in_game(), ui.ctx().viewport_id()));
         let scope = Id::new((
             source, model.filter_scope, bp.page_since.to_bits(), bp.page_focus_epoch,
             (model.active_tab, input.shelf.is_some()), model.drilled_collection.as_ref().map(|(key, _)| key),
@@ -3991,6 +4001,42 @@ impl LibraryGridFocusObservation {
             && (empty_control || (!by_pointer && current.is_none_or(|current| current == id))))
             .then_some(id)
     }
+}
+
+/// Preserve a real, scoped row across an empty projection. Transfer its
+/// outstanding input only on the boundary, never on later empty frames:
+/// Clear and Back must accept a fresh press once their paint is settled.
+fn observe_empty_grid(
+    bp: &mut BigPicture, ui: &Ui, model: &LibraryModel, scope: Option<LibraryGridFocusScope>,
+    observation_key: Id, old: Option<LibraryGridFocusObservation>,
+) {
+    let Some(mut old) = old.filter(|old| scope.is_some() && old.focused.is_some()
+        && !model.loading_library && !model.offline_library_empty) else {
+        ui.data_mut(|d| d.remove::<LibraryGridFocusObservation>(observation_key));
+        return;
+    };
+    if !old.empty && old.focused.map(|(id, _)| id) == bp.focus.current {
+        let next = EmptyClearSelection::from_model(model).map(|_| Id::unique("bp-steam-lib-empty-clear-filters"))
+            .or_else(|| old.collection.as_ref().map(|key| collection_back_id(key, scope)));
+        bp.focus.take_press();
+        bp.focus.suppress_drawer_pointer();
+        if let Some(id) = next {
+            bp.focus.redirect_direction(id);
+            ui.ctx().request_repaint();
+        }
+    }
+    old.scope = scope;
+    old.empty = true;
+    old.geometry = None;
+    old.opened_detail = false;
+    old.revealing = None;
+    old.manual_owner = None;
+    ui.data_mut(|d| d.insert_temp(observation_key, old));
+}
+
+fn quiet_grid_refill(bp: &BigPicture, ui: &Ui, input: &LibraryDrawInput<'_>) -> bool {
+    !bp.focus.moved && !ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released())
+        && !input.x && !input.y && !input.lb && !input.rb && !input.lt && !input.rt
 }
 
 fn grid_focus_interactive(ui: &Ui, model: &LibraryModel, clip: Rect) -> bool {
@@ -4479,21 +4525,7 @@ fn draw_capsule_grid(
             data.remove::<FocusArtCache>(focus_art_slot);
         });
         if interactive {
-            ui.ctx().data_mut(|data| {
-                let keep = old.filter(|old| scope.is_some() && old.focused.is_some()
-                    && !model.loading_library && !model.offline_library_empty);
-                if let Some(mut old) = keep {
-                    old.scope = scope;
-                    old.empty = true;
-                    old.geometry = None;
-                    old.opened_detail = false;
-                    old.revealing = None;
-                    old.manual_owner = None;
-                    data.insert_temp(observation_key, old);
-                } else {
-                    data.remove::<LibraryGridFocusObservation>(observation_key);
-                }
-            });
+            observe_empty_grid(bp, ui, model, scope, observation_key, old);
         }
         // A typed collection can still show shortcuts after losing its last
         // Steam game. Keep its original layout without dropping the game anchor.
@@ -4578,9 +4610,7 @@ fn draw_capsule_grid(
     // The host can still hold the original ID when an empty body has no
     // controls. Treat that case as a return too: the empty frame may have
     // reset the page scroller, even if the ID and row have not moved.
-    let resumed = if interactive && !bp.focus.moved && !pointer_gesture
-        && !input.x && !input.y && !input.lb && !input.rb && !input.lt && !input.rt
-    {
+    let resumed = if interactive && quiet_grid_refill(bp, ui, input) {
         old.as_ref().and_then(|old| plan.resume_after_empty(old, bp.focus.current, bp.focus.by_pointer))
     } else {
         None
@@ -5620,6 +5650,7 @@ fn draw_collection_breadcrumb(
     clip: Rect,
     back_id: Id,
     name: &str,
+    activation: &mut LibraryCardActivation,
     count: usize,
     s: f32,
 ) -> (f32, Option<LibraryAction>) {
@@ -5628,6 +5659,7 @@ fn draw_collection_breadcrumb(
     let back_w = (paint::text_width(ui.painter(), back_label, w::font_semibold(14.0 * s)) + 52.0 * s)
         .max(96.0 * s).min(width);
     let back_rect = Rect::from_min_size(pos2(left, top), vec2(back_w, row_h));
+    let previous_focus = (bp.focus.current, bp.focus.by_pointer);
     let hit = primitives::sp_button(
         ui,
         &mut bp.focus,
@@ -5660,8 +5692,16 @@ fn draw_collection_breadcrumb(
     paint::line(&painter, pos2(count_x, title_y), Align2::LEFT_CENTER,
         &counter, font, SpPalette::HIGH_EMPHASIS, count_w);
 
-    let action = (hit.activated && !bp.focus.moved && super::super::recording_full_rect(back_rect, clip))
-        .then_some(LibraryAction::ExitCollection);
+    // Back keeps its logical identity, but a press from an empty section
+    // must not exit a refilled collection (or vice versa) before the grid
+    // gets a chance to restore the member that owned focus.
+    let settled = activation.allow(bp, ui, back_id.with(count == 0), back_rect, clip, &hit);
+    let action = (settled && !bp.focus.moved).then_some(LibraryAction::ExitCollection);
+    if !settled && hit.response.as_ref().is_some_and(|r| r.clicked()) && previous_focus.0 != Some(back_id) {
+        bp.focus.current = previous_focus.0;
+        bp.focus.by_pointer = previous_focus.1;
+        ui.ctx().request_repaint();
+    }
     let bottom = if on_same_row { back_rect.bottom() } else { title_y + row_h * 0.5 };
     (bottom + 16.0 * s, action)
 }
@@ -8513,6 +8553,79 @@ mod tests {
         assert_eq!(bp.focus.current, Some(picked.focus_id));
         assert_eq!(frame(&mut bp, &model, false), None);
         assert_eq!(frame(&mut bp, &model, true), Some(LibraryAction::OpenGame(picked.app_id)));
+    }
+
+    #[test]
+    fn w52_dynamic_sections_last_row_clear_back_and_refill_require_fresh_input() {
+        use egui::{Event, Modifiers, PointerButton};
+        let theme = Theme::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
+        let state = w41_fixture_identity();
+        for filtered in [false, true] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            let mut full = sample_model(LibraryTab::Collections);
+            let collection = CollectionKey::AccountDynamic {owner: 7, id: "fictional-orchard".into()};
+            full.drilled_collection = Some((collection.clone(), "Fictional Orchard".into()));
+            full.active_filter_count = usize::from(filtered);
+            full.games.truncate(1);
+            let game = &mut full.games[0];
+            game.app_id = 9_000_123;
+            game.title = "Fictional Apricot".into();
+            game.focus_id = Id::unique(("w52-orchard", game.app_id));
+            let target = game.focus_id;
+            let mut empty = full.clone();
+            empty.games.clear();
+            let mut input = base_draw_input(view, &theme);
+            input.family_state = Some(&state);
+            let back = collection_back_id(&collection, library_grid_focus_scope(&input, &full));
+            let clear = Id::unique("bp-steam-lib-empty-clear-filters");
+            let control = if filtered {clear} else {back};
+            let frame = |bp: &mut BigPicture, m: &LibraryModel, press: bool, events: Vec<Event>| {
+                let mut action = None;
+                ctx.run_ui(egui::RawInput {screen_rect: Some(view), focused: true, events,
+                    ..Default::default()}, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.preferred = None;
+                    bp.focus.begin(ui, None, press);
+                    // Include the real breadcrumb ahead of the body, as in draw().
+                    // A body-only harness cannot detect a stale A exiting here.
+                    let mut g = LibraryCardActivation::begin(bp, ui, &input, m, "collection-back", false);
+                    let (top, crumb) = draw_collection_breadcrumb(bp, ui, 24.0, 20.0,
+                        1200.0, view, back, "Fictional Orchard", &mut g, m.games.len(), 1.0);
+                    g.finish(ui);
+                    let metrics = compute_library_grid_metrics(view, 1.0);
+                    let (_, grid) = draw_capsule_grid(bp, ui, 24.0, top, 1200.0, view, &input, &metrics, m, 1.0);
+                    action = crumb.or(grid);
+                    let preferred: Vec<_> = bp.preferred.into_iter().collect();
+                    bp.focus.end(&preferred, LibraryTab::Collections.id());
+                }).textures_delta.clear();
+                action
+            };
+            bp.focus.current = Some(target);
+            assert_eq!(frame(&mut bp, &full, false, vec![]), None);
+            assert_eq!(frame(&mut bp, &empty, true, vec![]), None);
+            assert_eq!(bp.focus.current, Some(control));
+            assert_eq!(frame(&mut bp, &empty, false, vec![]), None);
+            assert_eq!(frame(&mut bp, &empty, true, vec![]),
+                Some(if filtered {LibraryAction::ClearFilters} else {LibraryAction::ExitCollection}));
+            assert_eq!(frame(&mut bp, &full, true, vec![]), None, "refill must not exit/open");
+            assert_eq!(bp.focus.current, Some(target));
+            assert_eq!(frame(&mut bp, &full, true, vec![]), Some(LibraryAction::OpenGame(9_000_123)));
+
+            // Last row disappears while Back is held. Its stable logical ID
+            // and geometry cannot certify a release from the other section.
+            bp.focus.current = Some(back);
+            frame(&mut bp, &full, false, vec![]);
+            let pos = bp.focus.focused().unwrap().0.center();
+            let edge = |pressed| Event::PointerButton {pos, button: PointerButton::Primary,
+                pressed, modifiers: Modifiers::NONE};
+            frame(&mut bp, &full, false, vec![Event::PointerMoved(pos)]);
+            assert_eq!(frame(&mut bp, &full, false, vec![edge(true)]), None);
+            assert_eq!(frame(&mut bp, &empty, false, vec![edge(false)]), None);
+            assert_eq!(frame(&mut bp, &empty, false, vec![edge(true)]), None);
+            assert_eq!(frame(&mut bp, &empty, false, vec![edge(false)]), Some(LibraryAction::ExitCollection));
+        }
     }
 
     #[test]
