@@ -838,6 +838,79 @@ fn activity_pointer_allows(
     })
 }
 
+// A level/seek rail commits once, on a release that began on the same
+// presented rail and stayed in its horizontal touch band. A vertical scroll,
+// lost contact, offscreen frame, changed geometry or replacement ID cancels.
+#[derive(Clone, Copy)]
+struct SoundtrackRailHold {
+    row: Rect, band: Rect, frame: u64, touch: Option<(egui::TouchDeviceId, egui::TouchId)>,
+}
+impl SoundtrackRailHold {
+    fn same(self, row:Rect, band:Rect, frame:u64, touch:Option<(egui::TouchDeviceId,egui::TouchId)>) -> bool {
+        self.row == row && self.band == band && (self.frame == frame || self.frame.checked_add(1) == Some(frame))
+            && touch.is_none_or(|id| self.touch == Some(id))
+    }
+}
+fn soundtrack_rail_fraction(band:Rect, track:Rect, at:egui::Pos2) -> Option<f64> {
+    (band.is_finite() && band.is_positive() && band.contains(at) && track.is_finite() && track.width() > 0.0)
+        .then(|| f64::from(((at.x - track.left()) / track.width()).clamp(0.0, 1.0)))
+}
+#[test]
+fn qam_soundtrack_scrub_needs_same_visible_geometry_and_consecutive_contact() {
+    for scale in [1.0,1.25,1.42,1.5] {
+        for width in [157.0,268.0,300.0] {
+            let row=Rect::from_min_size(pos2(10.0,20.0),vec2(width,64.0*scale));
+            let track=Rect::from_min_max(pos2(row.left()+12.0*scale,row.bottom()-21.0*scale),
+                pos2(row.right()-12.0*scale,row.bottom()-18.0*scale));
+            let band=track.expand(5.0*scale);
+            let held=SoundtrackRailHold{row,band,frame:10,touch:None};
+            assert!(held.same(row,band,11,None)); assert!(!held.same(row,band,12,None));
+            assert!(!held.same(row.translate(vec2(1.0,0.0)),band,11,None));
+            assert!(!held.same(row,band.shrink(1.0),11,None));
+            for (p,v) in [(track.left_center(),0.0),(track.center(),0.5),(track.right_center(),1.0)] {
+                assert!((soundtrack_rail_fraction(band,track,p).unwrap()-v).abs()<0.00001);
+            }
+            assert!(soundtrack_rail_fraction(band,track,row.min).is_none());
+            assert!(soundtrack_rail_fraction(band,Rect::NOTHING,track.center()).is_none());
+        }
+    }
+}
+
+pub(crate) fn soundtrack_rail_release(
+    ui: &Ui, id: Id, row: Rect, track: Rect, scale: f32, live: bool, response: Option<&egui::Response>,
+) -> Option<f64> {
+    let band = Rect::from_min_max(pos2(row.left(), track.center().y - 14.0 * scale),
+        pos2(row.right(), track.center().y + 14.0 * scale)).intersect(row);
+    let key = ui.id().with(("qam-soundtrack-rail", ui.ctx().viewport_id(), id));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let (input, down, point) = ui.input(|i| (NoticeContact::from_events(&i.events, band),
+        i.pointer.primary_down(), i.pointer.interact_pos()));
+    let eligible = live && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard()
+        && track.is_finite() && track.width() > 0.0 && !input.invalid;
+    ui.ctx().data_mut(|data| {
+        let previous = data.get_temp::<SoundtrackRailHold>(key);
+        data.remove::<SoundtrackRailHold>(key);
+        if !eligible { return None; }
+        let same = previous.filter(|old| old.same(row, band, frame, input.touch));
+        let start = input.press.is_some_and(|p| band.contains(p)) && (input.touch.is_none() || input.touch_start)
+            && response.is_some_and(|r| r.is_pointer_button_down_on() || r.clicked());
+        let contact = if start { Some(input.touch) } else if input.press.is_none() { same.map(|h| h.touch) } else { None }?;
+        if let Some(end) = input.release {
+            if !band.contains(end) || contact != input.touch || (contact.is_some() && !input.touch_end) { return None; }
+            return soundtrack_rail_fraction(band,track,end);
+        }
+        if down && point.is_some_and(|p| band.contains(p)) {
+            data.insert_temp(key, SoundtrackRailHold { row, band, frame, touch: contact });
+        }
+        None
+    })
+}
+
+pub(crate) fn soundtrack_toggle_allows(ui: &Ui, id: Id, row: Rect, live: bool,
+    response: Option<&egui::Response>) -> bool {
+    activity_pointer_allows(ui, ActivityPressDomain::Soundtrack, id, row, live, response)
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn audio_output_pointer_allows(
     ui: &Ui, id: Id, rect: Rect, active: bool, response: Option<&egui::Response>,
