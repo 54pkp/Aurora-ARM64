@@ -2862,6 +2862,15 @@ fn notification_owner(state: &client::State) -> Option<model::SteamId> {
     (state.steam_id != 0 && state.phase == client::state::Phase::LoggedIn).then_some(state.steam_id)
 }
 
+fn friend_presence_card_current(
+    owner: Option<model::SteamId>, state: &client::State, feed: &FriendPresenceFeed,
+    notice: FriendPresenceNotice,
+) -> bool {
+    // Signing in/cancelling can retire the live owner before State applies
+    // its next event. Do not read or show the previous roster's queued card.
+    owner == Some(state.steam_id) && feed.keeps_visible(state, notice)
+}
+
 fn notification_toast_app(kind: ToastKind) -> Option<model::AppId> {
     match kind {
         ToastKind::FriendPresence(notice) => match notice.kind {
@@ -3524,6 +3533,17 @@ mod popup_policy_tests {
         let notices = receive(incoming.clone());
         assert_eq!(notices.len(), 2);
         assert!(receive(incoming).is_empty());
+
+        // Between frames, a switch/cancel can withdraw the live owner
+        // without another persona event. Both queued categories retire.
+        assert!(notices.iter().all(|&notice| feed.keeps_visible(&state, notice)));
+        assert!(notices.iter().all(|&notice|
+            !super::friend_presence_card_current(Some(8), &state, &feed, notice)));
+        let mut queued = notices.clone();
+        for (owner, remaining) in [(Some(7), 2), (None, 0), (Some(7), 0)] {
+            queued.retain(|&notice| super::friend_presence_card_current(owner, &state, &feed, notice));
+            assert_eq!(queued.len(), remaining);
+        }
 
         for notice in notices {
             let kind = ToastKind::FriendPresence(notice);
@@ -7320,7 +7340,7 @@ impl SteamApp {
         let direct_scope = DirectNoticeScope::current(state, room_covered);
         let account_popup_owner = notification_owner(state).filter(|_| state.online() && !room_covered);
         self.toasts.retain(|toast| match toast.kind {
-            ToastKind::FriendPresence(notice) => presence.keeps_visible(state, notice),
+            ToastKind::FriendPresence(notice) => friend_presence_card_current(owner, state, presence, notice),
             ToastKind::DirectChat(scope) => direct_scope == Some(scope),
             ToastKind::GroupChat(notice) => !room_covered && notice.current(state),
             ToastKind::Steam(..) => account_popup_owner.is_some_and(|owner|
