@@ -258,6 +258,18 @@ impl RuntimeHold {
     }
 }
 
+/// Presentation-only projection of the same ROOT route observed by input.
+pub(crate) fn current_root_pair(ctx: &Context, owner: ScreenshotUiScope) -> Option<MenuChords> {
+    if ctx.viewport_id() != ViewportId::ROOT || !super::super::handoff::focused(ctx) {
+        return None;
+    }
+    let id = Id::unique("w52-menu-chord-runtime-hold-root");
+    let frame = ctx.cumulative_frame_nr();
+    let state = ctx.data(|d| d.get_temp::<RuntimeHold>(id))?;
+    let (seen_owner, pair) = state.route?;
+    (state.frame == Some(frame) && owner == seen_owner).then_some(pair)
+}
+
 /// Observe the exact ROOT owner and committed configuration on every
 /// first pass. Ineligible surfaces are observed only; their events stay
 /// with their original owner. If a modifier hold has been retired, even
