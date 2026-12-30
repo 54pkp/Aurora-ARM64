@@ -2619,6 +2619,7 @@ impl Mixer {
 
 #[cfg(test)]
 mod tests {
+use crate::test_textures::FrameTextures;
     use egui::{Event, Modifiers, PointerButton, Pos2, Rangef, Rect, vec2};
     use ui::{Theme, icons};
 
@@ -2661,6 +2662,7 @@ mod tests {
 
     fn slider(
         ctx: &egui::Context,
+        textures: &mut FrameTextures,
         focus: &mut Focus,
         key: &str,
         current: u8,
@@ -2670,7 +2672,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         let theme = Theme::default();
         let mut result = None;
-        let _ = ctx
+        let mut output = ctx
             .run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -2713,9 +2715,8 @@ mod tests {
                     });
                     result = Some((result_level, captures));
                 },
-            )
-            .textures_delta
-            .clear();
+            );
+        textures.finish(&mut output);
         result.expect("real QAM slider")
     }
 
@@ -2734,6 +2735,7 @@ mod tests {
 
     fn draw(
         ctx: &egui::Context,
+        textures: &mut FrameTextures,
         focus: &mut Focus,
         gate: &mut Gate,
         playing: Option<AppId>,
@@ -2744,7 +2746,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         let theme = Theme::default();
         let mut result = None;
-        let _ = ctx
+        let mut output = ctx
             .run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -2782,9 +2784,8 @@ mod tests {
                         result = candidate;
                     }
                 },
-            )
-            .textures_delta
-            .clear();
+            );
+        textures.finish(&mut output);
         result
     }
 
@@ -2823,30 +2824,32 @@ mod tests {
         let replacement = [stream("88", "Synthetic chat", None, 47)];
         let key = "app-volume";
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut focus = Focus::default();
         focus.current = Some(qa_id(key));
         let original = old_selector(42, &playing).unwrap();
         assert_eq!(original.stream_id, "41");
-        slider(&ctx, &mut focus, key, original.volume_pct, 0, vec![]);
+        slider(&ctx, &mut textures, &mut focus, key, original.volume_pct, 0, vec![]);
         let chosen = old_selector(42, &replacement).unwrap();
-        let pad = slider(&ctx, &mut focus, key, chosen.volume_pct, 1, vec![]).0;
+        let pad = slider(&ctx, &mut textures, &mut focus, key, chosen.volume_pct, 1, vec![]).0;
         assert_eq!(
             pad.map(|pct| (chosen.stream_id.as_str(), pct)),
             Some(("88", 52))
         );
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut focus = Focus::default();
-        slider(&ctx, &mut focus, key, original.volume_pct, 0, vec![]);
-        let (_, held) = slider(&ctx, &mut focus, key, original.volume_pct, 0, pointer(true));
+        slider(&ctx, &mut textures, &mut focus, key, original.volume_pct, 0, vec![]);
+        let (_, held) = slider(&ctx, &mut textures, &mut focus, key, original.volume_pct, 0, pointer(true));
         assert!(held, "real original row owns the press");
-        let (pct, clicked) = slider(&ctx, &mut focus, key, chosen.volume_pct, 0, pointer(false));
+        let (pct, clicked) = slider(&ctx, &mut textures, &mut focus, key, chosen.volume_pct, 0, pointer(false));
         assert!(clicked, "same old widget ID treats release as its click");
         assert_eq!(pct.map(|_| chosen.stream_id.as_str()), Some("88"));
 
         focus.current = Some(qa_id("volume"));
         assert_eq!(
-            slider(&ctx, &mut focus, "volume", 33, 1, vec![]).0,
+            slider(&ctx, &mut textures, &mut focus, "volume", 33, 1, vec![]).0,
             Some(38)
         );
     }
@@ -2861,11 +2864,13 @@ mod tests {
         assert_ne!(a.row_id(), b.row_id());
         let mut gate = Gate::default();
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut focus = Focus::default();
         focus.current = Some(a.row_id());
         assert!(
             draw(
                 &ctx,
+                &mut textures,
                 &mut focus,
                 &mut gate,
                 Some(42),
@@ -2877,6 +2882,7 @@ mod tests {
         );
         let own = draw(
             &ctx,
+            &mut textures,
             &mut focus,
             &mut gate,
             Some(42),
@@ -2889,6 +2895,7 @@ mod tests {
         assert!(
             draw(
                 &ctx,
+                &mut textures,
                 &mut focus,
                 &mut gate,
                 Some(77),
@@ -2906,6 +2913,7 @@ mod tests {
         assert_eq!(
             draw(
                 &ctx,
+                &mut textures,
                 &mut focus,
                 &mut gate,
                 Some(77),
@@ -2920,10 +2928,12 @@ mod tests {
 
         let mut gate = Gate::default();
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut focus = Focus::default();
         assert!(
             draw(
                 &ctx,
+                &mut textures,
                 &mut focus,
                 &mut gate,
                 Some(42),
@@ -2935,6 +2945,7 @@ mod tests {
         );
         let press = draw(
             &ctx,
+            &mut textures,
             &mut focus,
             &mut gate,
             Some(42),
@@ -2950,6 +2961,7 @@ mod tests {
         assert!(
             draw(
                 &ctx,
+                &mut textures,
                 &mut focus,
                 &mut gate,
                 Some(42),
@@ -2962,6 +2974,7 @@ mod tests {
         assert!(
             draw(
                 &ctx,
+                &mut textures,
                 &mut focus,
                 &mut gate,
                 None,
@@ -3029,20 +3042,21 @@ mod tests {
         let tracks = [stream("41", "Fixture", Some(42), 26)];
         let latest = pulse(&tracks);
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut focus = Focus::default();
         let mut gate = Gate::default();
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, vec![]).is_none());
-        let sent = draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, pointer(true))
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 0, vec![]).is_none());
+        let sent = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 0, pointer(true))
             .expect("starting gesture reaches the exact visible stream");
         assert!(gate.owns_receipt(&sent));
         gate.cancel_receipt_gesture(&sent);
         assert!(gate.owns_receipt(&sent), "failure remains attributable to current row");
         // Still going through the live draw path and a held pointer, not a
         // fabricated provider completion or a real volume command.
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0,
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 0,
             vec![Event::PointerMoved(Pos2::new(570.0, 135.0))]).is_none());
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, pointer(false)).is_none());
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, pointer(true))
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 0, pointer(false)).is_none());
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 0, pointer(true))
             .is_some_and(|new| new.authorize(latest).is_some_and(|(id, _)| id == "41")));
     }
 
@@ -3052,6 +3066,7 @@ mod tests {
         let latest = pulse(&tracks);
         let binding = select(Some(42), latest).unwrap();
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut focus = Focus::default();
         let mut gate = Gate::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
@@ -3071,7 +3086,7 @@ mod tests {
                     Some(42), Some(latest), true, false);
                 rows.focus.end(&[binding.row_id()], binding.row_id());
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             result
         };
         assert!(frame(90.0, 600.0, 0, vec![]).is_none());
@@ -3093,6 +3108,7 @@ mod tests {
     #[test]
     fn w44_qam_long_duplicate_track_keeps_its_number_before_elision() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         let theme = Theme::default();
         let mut focus = Focus::default();
@@ -3119,7 +3135,7 @@ mod tests {
                 }
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -3128,6 +3144,7 @@ mod tests {
         let latest = pulse(&tracks);
         let selected = select(Some(42), latest).unwrap().row_id();
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut focus = Focus::default();
         focus.current = Some(selected);
         let theme = Theme::default();
@@ -3148,7 +3165,7 @@ mod tests {
                     Some(42), Some(latest), true, false);
                 assert_eq!(rows.focus.current, Some(selected));
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             result
         };
         assert!(frame(800.0, 1.0, 0).is_none());
@@ -3166,11 +3183,12 @@ mod tests {
         let latest = pulse(&playing);
         let binding = select(Some(42), latest).unwrap();
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut focus = Focus::default();
         let mut gate = Gate::default();
         focus.current = Some(binding.row_id());
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, vec![]).is_none());
-        let pressed = draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, pointer(true))
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 0, vec![]).is_none());
+        let pressed = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 0, pointer(true))
             .expect("fresh press on the exclusive Steam track");
         assert_eq!(pressed.authorize(latest).map(|(id, _)| id), Some("41"));
         assert!(gate.pointer_owner && pressed.active());
@@ -3189,7 +3207,7 @@ mod tests {
             gate.draw_ambiguous_game(&mut rows, Step { item: Some(binding.row_id()), delta: 1 });
             assert!(rows.y > 90.0, "the read-only row is still laid out");
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert_eq!(gate.current_track(), None);
         assert!(!gate.pointer_owner && !pressed.active());
         assert!(pressed.authorize(latest).is_none(), "old queued intent is revoked");
@@ -3200,9 +3218,9 @@ mod tests {
 
         // Even if B disappears before the button is released, that release
         // belongs to the retired A visit, not a newly presented slider.
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, pointer(false)).is_none());
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 0, pointer(false)).is_none());
         focus.current = Some(binding.row_id());
-        let fresh = draw(&ctx, &mut focus, &mut gate, Some(42), latest, 1, vec![])
+        let fresh = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 1, vec![])
             .expect("new directed gesture on the uniquely running game");
         assert_eq!(fresh.authorize(latest), Some(("41", TrackChange::Volume(31))));
         assert!(pressed.authorize(latest).is_none(), "new visit cannot revive prior intent");
@@ -3214,10 +3232,11 @@ mod tests {
         let original = [stream.clone()];
         let changed = [AppAudioStream { volume_pct: 18, ..stream }];
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut focus = Focus::default();
         let mut gate = Gate::default();
         let mut frame = |streams: &[AppAudioStream], events| {
-            draw(&ctx, &mut focus, &mut gate, Some(42), pulse(streams), 0, events)
+            draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), pulse(streams), 0, events)
         };
 
         assert!(frame(&original, vec![]).is_none());
@@ -3238,6 +3257,7 @@ mod tests {
     fn qam_per_app_volume_real_draw_rejects_drag_that_started_off_the_row() {
         let desktop = [stream("88", "Synthetic app", Some(42), 33)];
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut focus = Focus::default();
         let mut gate = Gate::default();
         let outside = Pos2::new(100.0, 30.0);
@@ -3245,6 +3265,7 @@ mod tests {
         assert!(
             draw(
                 &ctx,
+                &mut textures,
                 &mut focus,
                 &mut gate,
                 Some(42),
@@ -3266,6 +3287,7 @@ mod tests {
         assert!(
             draw(
                 &ctx,
+                &mut textures,
                 &mut focus,
                 &mut gate,
                 Some(42),
@@ -3278,6 +3300,7 @@ mod tests {
         assert!(
             draw(
                 &ctx,
+                &mut textures,
                 &mut focus,
                 &mut gate,
                 Some(42),
@@ -3290,6 +3313,7 @@ mod tests {
         assert!(
             draw(
                 &ctx,
+                &mut textures,
                 &mut focus,
                 &mut gate,
                 Some(42),
@@ -4043,12 +4067,13 @@ mod tests {
         let initial = w37_live_game(&clean);
         let id = select_stream(Some(42), initial, &clean[1]).unwrap().row_id();
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ctx.options_mut(|opt| opt.max_passes = 1.try_into().unwrap());
         let mut gate = Gate::default();
         let mut focus = Focus::default();
         focus.current = Some(id);
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), initial, 0, vec![]).is_none());
-        let old = draw(&ctx, &mut focus, &mut gate, Some(42), initial, 1, vec![]).unwrap();
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), initial, 0, vec![]).is_none());
+        let old = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), initial, 1, vec![]).unwrap();
         assert_eq!(old.authorize(initial), Some(("42", TrackChange::Volume(26))));
 
         // Both streams still share PID, game and label. Only the target's
@@ -4086,8 +4111,8 @@ mod tests {
         let new_id = select_stream(Some(42), current, &rebuilt[0]).unwrap().row_id();
         assert_ne!(new_id, id);
         focus.current = Some(new_id);
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), current, 0, vec![]).is_none());
-        let fresh = draw(&ctx, &mut focus, &mut gate, Some(42), current, 1, vec![]).unwrap();
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), current, 0, vec![]).is_none());
+        let fresh = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), current, 1, vec![]).unwrap();
         assert_eq!(fresh.authorize(current), Some(("42", TrackChange::Volume(68))));
         assert!(fresh.authorize(initial).is_none());
         let renamed = named_hotplug_tracks(&format!("{sibling}{new_row}"), "bluez.fixture.renamed");
@@ -4180,6 +4205,7 @@ mod tests {
         assert_eq!(exact.row_id(),new.row_id());assert_ne!(new.row_id(),replacement.row_id());
         let id=qa_id(&format!("{}:mute",exact.row_key()));
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         ctx.options_mut(|opts|opts.max_passes=1.try_into().unwrap());
         ui::install_fonts(&ctx);
         let mut focus=Focus::default();
@@ -4198,7 +4224,7 @@ mod tests {
                 observed=rows.focus.exists(id);
                 rows.focus.end(&[exact.row_id()],exact.row_id());
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             (result,focus.current,observed)
         };
         assert!(draw(Some(p),false).0.is_none());
@@ -4314,6 +4340,7 @@ mod tests {
         assert_eq!(a.streams[0].app_name, b.streams[0].app_name);
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
         let mut focus = Focus::default();
         let mut gate = Gate::default();
@@ -4322,22 +4349,22 @@ mod tests {
         assert_ne!(a_id, b_id);
         focus.current = Some(a_id);
         let _a = SyntheticLaunch::new(w52_observed_launch());
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), a, 0, vec![]).is_none());
-        let old = draw(&ctx, &mut focus, &mut gate, Some(42), a, 0, pointer(true))
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), a, 0, vec![]).is_none());
+        let old = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), a, 0, pointer(true))
             .expect("fresh A press");
         assert!(gate.pointer_owner && old.active());
         assert_eq!(old.authorize(a).map(|(id, _)| id), Some("41"));
 
         let _b = SyntheticLaunch::new(SteamLaunch { scope: b_owner, app: 99, process: (20, 733) });
         focus.current = Some(b_id);
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(99), b, 0, pointer(false)).is_none());
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(99), b, 0, pointer(false)).is_none());
         assert!(!old.active() && !gate.pointer_owner);
         assert!(!execute_pulse(&old, 100, || true, |_, _| panic!("old game reached the provider")));
-        let fresh = draw(&ctx, &mut focus, &mut gate, Some(99), b, 1, vec![])
+        let fresh = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(99), b, 1, vec![])
             .expect("fresh explicit nudge on current B");
         assert_eq!(fresh.authorize(b), Some(("43", TrackChange::Volume(56))));
         assert!(fresh.authorize(later).is_none(), "51% paint is not the later 61% readback");
-        let next = draw(&ctx, &mut focus, &mut gate, Some(99), later, 1, vec![])
+        let next = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(99), later, 1, vec![])
             .expect("fresh nudge is based on current observed gain");
         assert_eq!(next.authorize(later), Some(("43", TrackChange::Volume(66))));
     }
@@ -4757,6 +4784,7 @@ mod tests {
         let selected=select_bound_cohort(BindingKind::Steam(42),latest,tracks[1],Some(cohort.clone())).unwrap();
         let _both=SyntheticMultiWitness::new(cohort.launches.clone());
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(900.0,1080.0));
         let mut focus=Focus::default();
@@ -4772,7 +4800,7 @@ mod tests {
                     Some(publication),true,false);
                 rows.focus.end(&[selected.row_id()],selected.row_id());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             result
         };
         assert!(paint(latest,0).is_none());
@@ -4921,14 +4949,15 @@ mod tests {
         let mut gate = Gate::default();
         let mut focus = Focus::default();
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         focus.current = Some(old_id);
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), old, 1, vec![]).is_none());
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), old, 1, vec![]).is_none());
         assert!(gate.current_track().is_none());
         let _witness = SyntheticLaunch::new(SteamLaunch { scope: next_scope, ..w52_observed_launch() });
         focus.current = Some(next_id);
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), next, 0, vec![]).is_none());
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), next, 0, vec![]).is_none());
         focus.current = Some(next_id);
-        let sent = draw(&ctx, &mut focus, &mut gate, Some(42), next, 1, vec![])
+        let sent = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), next, 1, vec![])
             .expect("the new generation independently confirms the early Pulse track");
         assert_eq!(sent.authorize(next), Some(("41", TrackChange::Volume(43))));
     }
@@ -4949,6 +4978,7 @@ mod tests {
         let selected = select_bound(BindingKind::Steam(42), initial, tracks[0]).unwrap().row_id();
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
         ui::install_fonts(&ctx);
         assert!(super::super::is_steam_skin(&ctx));
@@ -4986,7 +5016,7 @@ mod tests {
                     Some(latest), true, false);
                 rows.focus.end(&[selected], selected);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             let rects = [41, 42].map(|id| {
                 let row = &gate.group_rows[&id];
                 assert!(row.mute_rect.is_none(), "dedicated status has no interactive mute row");
@@ -5033,6 +5063,7 @@ mod tests {
         let mute_id = qa_id(&format!("{}:mute", muted.row_key()));
         let opener = qa_id("audio-mixer");
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
         ui::install_fonts(&ctx);
         let mut mixer = Mixer::default();
@@ -5049,7 +5080,7 @@ mod tests {
                 receipt = mixer.draw(&mut rows, Step { item: Some(mute_id), delta: 0 }, Some(p), true, false);
                 rows.focus.end(&[mute_id], mute_id);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
         let receipt = receipt.unwrap();
         assert_eq!(receipt.authorize(p), Some(("42", TrackChange::Mute { was: false, set: true })));
@@ -5077,7 +5108,7 @@ mod tests {
                 section.scroll.pos = section.scroll.target;
                 if n == 0 { assert!(section.scroll.pos < 1000., "B brings the actual opener back into view"); }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -5100,6 +5131,7 @@ mod tests {
         let tail = ids[18];
         for scale in [1.0_f32, 1.25, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
             crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
             let clip = Rect::from_min_size(egui::pos2(25., 40.), vec2(500. * scale, 120. * scale));
@@ -5143,7 +5175,7 @@ mod tests {
                     scroll.clamp(content, clip.height());
                     scroll.step(rows.ui);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
             }
         }
     }
@@ -5166,13 +5198,14 @@ mod tests {
             "the same app/name/process is not the same stream");
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut focus = Focus::default();
         let mut gate = Gate::default();
         focus.current = Some(second.row_id());
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, vec![]).is_none());
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 0, vec![]).is_none());
         let reordered = w33_observed(&format!("{one}{two}"));
         let reordered_latest = w37_live_game(&reordered);
-        let issued = draw(&ctx, &mut focus, &mut gate, Some(42), reordered_latest, 1, vec![])
+        let issued = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), reordered_latest, 1, vec![])
             .expect("same exact focused row after enumeration reorders");
         assert_eq!(issued.authorize(reordered_latest), Some(("42", TrackChange::Volume(26))));
         assert_eq!(focus.current, Some(second.row_id()));
@@ -5202,14 +5235,14 @@ mod tests {
         let changed = w33_observed(&format!("{one}{replacement}"));
         let new_latest = w37_live_game(&changed);
         assert!(issued.authorize(new_latest).is_none());
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), new_latest, 1, vec![]).is_none());
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), new_latest, 1, vec![]).is_none());
         assert!(!issued.active());
 
         let fresh = steam_cohort(42, new_latest).unwrap();
         let new_binding = select_bound(BindingKind::Steam(42), new_latest, fresh[1]).unwrap();
         assert_ne!(new_binding.row_id(), second.row_id());
         focus.current = Some(new_binding.row_id());
-        let fresh_intent = draw(&ctx, &mut focus, &mut gate, Some(42), new_latest, 1, vec![])
+        let fresh_intent = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), new_latest, 1, vec![])
             .unwrap();
         assert_eq!(fresh_intent.authorize(new_latest), Some(("42", TrackChange::Volume(65))));
         // No background/closed view can preserve this group's old worker lease.
@@ -5227,11 +5260,12 @@ mod tests {
         let latest = w37_live_game(&streams);
         let first_id = select_bound(BindingKind::Steam(42), latest, &streams[0]).unwrap().row_id();
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut focus = Focus::default();
         let mut gate = Gate::default();
         focus.current = Some(first_id);
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, vec![]).is_none());
-        let first = draw(&ctx, &mut focus, &mut gate, Some(42), latest, 1, vec![]).unwrap();
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 0, vec![]).is_none());
+        let first = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 1, vec![]).unwrap();
         assert_eq!(first.authorize(latest), Some(("41", TrackChange::Volume(43))));
 
         let row_offset = gate.group_rows[&42].gain_rect.unwrap().top()
@@ -5240,7 +5274,7 @@ mod tests {
         let button = |pressed| vec![Event::PointerMoved(pos), Event::PointerButton {
             pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
         }];
-        let sent = draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, button(true))
+        let sent = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 0, button(true))
             .expect("visible second track owns the real press");
         assert_eq!(sent.authorize(latest).map(|(id, _)| id), Some("42"));
         assert!(gate.group_rows[&42].pointer_owner);
@@ -5254,15 +5288,15 @@ mod tests {
         assert!(!gate.group_rows[&42].pointer_owner);
         assert!(gate.owns_receipt(&sent), "the live failure remains attributable");
         let moved = vec![Event::PointerMoved(Pos2::new(570.0, pos.y))];
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, moved).is_none());
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, button(false)).is_none());
-        let fresh = draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, button(true)).unwrap();
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 0, moved).is_none());
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 0, button(false)).is_none());
+        let fresh = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 0, button(true)).unwrap();
         assert_eq!(fresh.authorize(latest).map(|(id, _)| id), Some("42"));
 
         let replacement = w37_secure_game_track(42, 99, 19, 21);
         let replaced_streams = w33_observed(&format!("{one}{replacement}"));
         let replaced = w37_live_game(&replaced_streams);
-        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), replaced, 0, button(false)).is_none());
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), replaced, 0, button(false)).is_none());
         assert!(!gate.owns_receipt(&sent) && !gate.owns_receipt(&fresh));
         assert!(gate.owns_receipt(&first), "unchanged track keeps its own receipt lease");
     }
@@ -5417,6 +5451,7 @@ mod tests {
         let initial=w37_live_game(&streams);
         let id=select(Some(42),initial).unwrap().row_id();
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let theme=Theme::default();
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(800.0,600.0));
         let mut focus=Focus::default();
@@ -5437,7 +5472,7 @@ mod tests {
                     span:Rangef::new(160.0,620.0),y:90.0,s:1.0,active:true,place:Place::Page,open_style:true};
                 intent=gate.draw(&mut rows,Step{item:Some(id),delta},game,Some(scope),true,false);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (intent,out.shapes.iter().any(|shape|contains_label(&shape.shape)))
         };
         assert_eq!(paint(initial,Some(42),0).1,true);
@@ -5531,6 +5566,7 @@ mod tests {
             // header, overflow continuation and independent mute control.
             for scale in [1.25, 1.5] {
                 let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
                 ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
                 ui::install_fonts(&ctx);
                 let theme = Theme::default();
@@ -5547,7 +5583,7 @@ mod tests {
                     assert!(mixer.draw(&mut rows, Step { item: None, delta: 0 },
                         Some(p), true, false).is_none());
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, String)>) {
                     match shape {
                         egui::Shape::Text(text) => {
@@ -5609,6 +5645,7 @@ mod tests {
         assert!(!dedicated_mute_confirmed(&streams[1], publication.backend, Some(&bindings[1])),
             "the original independently actionable mixer row is not a dedicated badge");
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
         ui::install_fonts(&ctx);
         let theme = Theme::default();
@@ -5648,7 +5685,7 @@ mod tests {
                     Some(publication), true, false);
                 rows.focus.end(&[selected], selected);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let rects = [41, 42].map(|id| {
                 let gate = &mixer.rows[&id];
                 (gate.gain_rect, gate.mute_rect)
@@ -5712,6 +5749,7 @@ mod tests {
         assert_ne!(neighbor, gain_id);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 900.0));
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
         ui::install_fonts(&ctx);
         let theme = Theme::default();
@@ -5737,7 +5775,7 @@ mod tests {
                     assert_eq!(rows.focus.current, Some(id));
                 },
             );
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             intent
         };
         assert!(frame(&complete, gain_id, false, 0).is_none());
@@ -5789,6 +5827,7 @@ mod tests {
             for dpr in [1.0, 1.5] {
                 for value in [super::super::t!("Off"), super::super::t!("On")] {
                     let ctx = egui::Context::default();
+                    let mut textures = FrameTextures::default();
                     ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
                     ui::install_fonts(&ctx);
                     let selected = Id::new("synthetic-mixer-mute-ink");
@@ -5811,7 +5850,7 @@ mod tests {
                         result = draw_mixer_mute_button(&mut rows, selected, &title, value);
                         rows.focus.end(&[selected], selected);
                     });
-                    output.textures_delta.clear();
+                    textures.finish(&mut output);
                     assert_eq!(actual_dpr, dpr);
                     assert_eq!(result, (false, true), "only a visible readback, not an input action");
                     let mut painted = Vec::new();
@@ -5852,10 +5891,11 @@ mod tests {
         assert_eq!((streams[1].stream_id.as_str(), start), ("42", 21));
         let one_right = {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut focus = Focus::default();
             focus.current = Some(b_id);
             let key = b.row_key();
-            let mut step = |delta| slider(&ctx, &mut focus, &key, start, delta, vec![]).0;
+            let mut step = |delta| slider(&ctx, &mut textures, &mut focus, &key, start, delta, vec![]).0;
             assert_eq!(step(0), None);
             assert_eq!(step(-1), Some(start - 5));
             let raised = step(1).unwrap();
@@ -5863,6 +5903,7 @@ mod tests {
             raised
         };
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let theme = Theme::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         let mut focus = Focus::default();
@@ -5891,7 +5932,7 @@ mod tests {
                 assert!(!rows.focus.end(&[a_id], a_id));
                 assert_eq!(rows.focus.current, previous);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             result
         };
         assert!(frame(true, 0, None).is_none());
@@ -6006,6 +6047,7 @@ mod tests {
         // directed pad gesture may issue exactly one visible lease; after
         // the crop the old response cannot retain the dedicated gain lease.
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let theme = Theme::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         let cropped = Rect::from_min_max(Pos2::new(180.0, 0.0), screen.max);
@@ -6026,7 +6068,7 @@ mod tests {
                     "fixture-readonly", false, false);
                 rows.focus.end(&[id], id);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             match i {
                 0 => assert!(issued.is_none()),
                 1 => {
