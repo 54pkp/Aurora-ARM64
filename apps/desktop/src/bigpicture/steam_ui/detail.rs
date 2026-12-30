@@ -10329,7 +10329,7 @@ mod tests {
                     }
                     rect = ui.ctx().read_response(id).map(|r| r.rect);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 (opened, rect)
             };
             let a = Some(Id::new(("tab", 3, tab)));
@@ -10487,13 +10487,13 @@ mod tests {
                 assert!(h.is_finite() && h > 0.0 && h < view.height(), "wrapped compact layout");
                 result = act;
             });
+            crate::test_textures::finish_frame(&ctx, &mut out);
             if let Some(notice) = notice {
                 let expected = format!("{}: {}", t!("Store screenshots"), notice.label());
                 assert!(flatten_clipped_shapes(&out.shapes).iter().any(|shape|
                     matches!(shape, Shape::Text(t) if t.galley.text() == expected)));
                 assert!(!bp.focus.exists(id), "notice is not a photo control");
             }
-            out.textures_delta.clear();
             (result, notice)
         };
         let ready = || StoreShotFeed::Ready(vec![shot.clone()]);
@@ -14152,7 +14152,7 @@ mod tests {
                 let mut center = None;
                 let mut secondary = None;
                 let mut dispatched = 0;
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
                     time: Some(now), events, ..Default::default() }, |ui| {
                     ui.set_clip_rect(view);
                     bp.focus.begin(ui, None, false);
@@ -14186,7 +14186,8 @@ mod tests {
                     receipt = Some(live.key);
                     secondary = Some(view_scope);
                     center = ui.ctx().read_response(play).map(|r| r.interact_rect.center());
-                }).textures_delta.clear();
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 (receipt.unwrap(), secondary.unwrap(), center, dispatched)
             };
 
@@ -15299,7 +15300,7 @@ mod tests {
                 }
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -15328,7 +15329,7 @@ mod tests {
             assert!(action.is_none() && retry.is_none());
             assert!(bp_empty.focus.exists(private_ui_id(("detail-achievement-empty-read", empty_model.app_id, bp_empty.page_focus_epoch)).with(0usize)));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
 
         // 2. Perfect game badge + 10 achievements: collapsed shows 6 + toggle, expanded shows all 10,
         // and the last row at the bottom of the page registers a reachable focus stop.
@@ -15366,7 +15367,7 @@ mod tests {
             let row_9 = private_ui_id(("detail-achievement-read", full_model.app_id, bp.page_focus_epoch, 9usize, &full_model.achievements[9].name)).with(0usize);
             assert!(!bp.focus.exists(row_9), "row 9 must not render while collapsed");
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
 
         // Expand for this app/epoch and verify all 10 rows render and the page-bottom row is focus-reachable.
         set_detail_achievements_expanded(&ctx, full_model.app_id, bp.page_focus_epoch, true);
@@ -15382,7 +15383,7 @@ mod tests {
             let row_9 = private_ui_id(("detail-achievement-read", full_model.app_id, bp.page_focus_epoch, 9usize, &full_model.achievements[9].name)).with(0usize);
             assert!(bp.focus.exists(row_9), "last expanded achievement row at page bottom must be focus-reachable");
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(expanded_h > collapsed_h + 100.0, "expanding must increase content height");
 
         // Navigating to a new page_focus_epoch automatically resets expansion state.
