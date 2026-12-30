@@ -326,17 +326,30 @@ impl PanelScope {
 mod tests {
     use super::*;
 
+    // The normal receipt boundary requires a completed nonempty file. Keep
+    // the synthetic image alive in a private temp directory for each test.
+    fn saved_shot_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic.png");
+        image::RgbImage::new(1, 1).save(&path).unwrap();
+        (dir, path)
+    }
+
     #[test]
     fn g13_overlay_session_isolation_clears_achievements_and_receipts_on_exit_or_switch() {
         use super::super::{achievement_notifications::Notifications, screenshot_receipts::ReceiptLog};
         let mut notices = Notifications::default();
         let mut receipts = ReceiptLog::default();
         let ctx = egui::Context::default();
+        let (_dir, saved) = saved_shot_fixture();
         for (active, next) in [(7, 0), (7, 8), (7, 7)] { // Exit, switch, same-app generation.
             notices.start(active);
             notices.enqueue_stored(active, &[model::Achievement { unlocked: true, ..Default::default() }]);
             notices.update(true, &ctx);
-            receipts.record_saved(active, 11, None);
+            assert!(!receipts.record_saved(active, 11, None), "a pathless ack is not a save");
+            assert!(receipts.latest_for(active, 11).is_none());
+            assert!(receipts.record_saved(active, 11, Some(saved.clone())));
+            assert!(receipts.latest_for(active, 12).is_none(), "the same game cannot expose another account's receipt");
             let (mut focused, mut had, mut window) = (true, true, 42);
             assert!(notices.visible() && receipts.latest_for(active, 11).is_some());
             retire_presentation(next, PresentationBoundary::LaunchOrAccount,
@@ -361,7 +374,8 @@ mod tests {
         notices.start(7);
         notices.enqueue_stored(7, &[unlocked.clone()]);
         notices.update(true, &ctx);
-        receipts.record_saved(7, 11, None);
+        let (_dir, saved) = saved_shot_fixture();
+        assert!(receipts.record_saved(7, 11, Some(saved)));
         assert!(notices.visible() && receipts.latest_for(7, 11).is_some());
 
         retire_presentation(7, PresentationBoundary::Renderer, &mut notices,
