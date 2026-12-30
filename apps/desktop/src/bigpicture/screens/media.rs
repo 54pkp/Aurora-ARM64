@@ -3981,13 +3981,32 @@ struct TrimCompletion {
 }
 
 struct VerifiedTrimCompletion {
-    source: PathBuf,
-    before: recording::TrimSourceStamp,
+    key: TrimReviewKey,
+    duration_ms: u64,
     path: PathBuf,
     published: recording::TrimSourceStamp,
     scope: recording::RecordingScope,
     job_id: u64,
     tagged_app: AppId,
+}
+
+// The publication index records the measured duration of the output video,
+// not the requested rail position or the container's possible audio tail.
+fn trim_output_duration_matches(key: &TrimReviewKey, measured_ms: u64) -> bool {
+    key.total <= key.header_ms
+        && checked_trim_range_ms(key.range.start_ms, key.range.end_ms, key.total) == Some(key.range)
+        && key.range.duration_ms() == measured_ms
+}
+
+fn trim_publication_matches(key: &TrimReviewKey, captured: recording::TrimSourceStamp,
+    reported: recording::TrimSourceStamp, measured_ms: u64) -> bool {
+    captured == reported && trim_output_duration_matches(key, measured_ms)
+}
+
+impl VerifiedTrimCompletion {
+    fn matches_selection(&self, key: &TrimReviewKey) -> bool {
+        &self.key == key && trim_output_duration_matches(key, self.duration_ms)
+    }
 }
 
 impl TrimCompletion {
@@ -4197,8 +4216,11 @@ fn verify_trim_output(job: &TrimJob, scope: &recording::RecordingScope, output: 
     // Capture the stamp before the owned receipt verifies the actual bytes. A
     // different stamp at any following step invalidates that same receipt.
     let published = recording::TrimSourceStamp::read(&output)?;
-    recording::checked_trim_publication(&job.root, scope, job.job_id, &output, cancelled)
+    let receipt = recording::checked_trim_publication(&job.root, scope, job.job_id, &output, cancelled)
         .ok_or("Recording publication receipt changed")?;
+    if !trim_publication_matches(&job.key, published, receipt.publication_stamp(), receipt.duration_ms) {
+        return Err("Recording publication receipt changed");
+    }
     let done = TrimCompletion { source: job.key.source.clone(), before: job.key.stamp, output, published };
     let path = done.verified_path()?;
     let tagged_app = path.file_name().and_then(|name|
@@ -4207,7 +4229,7 @@ fn verify_trim_output(job: &TrimJob, scope: &recording::RecordingScope, output: 
     if tagged_app != scope.app_id || cancelled.load(Ordering::Acquire) {
         return Err("Recording publication scope changed");
     }
-    Ok(VerifiedTrimCompletion { source: done.source, before: done.before, path,
+    Ok(VerifiedTrimCompletion { key: job.key.clone(), duration_ms: receipt.duration_ms, path,
         published: done.published, scope: scope.clone(), job_id: job.job_id, tagged_app })
 }
 
@@ -4424,7 +4446,7 @@ pub(crate) fn poll_recording_trim(app: &mut SteamApp, owner: Option<u64>, now: f
             && view.shows_source(&bp.page(), bp.page_focus_epoch, selected.as_deref(), key)
     };
     match outcome {
-        TrimTerminal::Saved(done) if done.source == key.source && done.before == key.stamp
+        TrimTerminal::Saved(done) if done.matches_selection(key)
             && done.job_id == pending.job.job_id && done.scope.account == view.owner
             && pending.job.trace.scope.get() == Some(&done.scope)
             && done.scope.app_id == done.tagged_app && (view.view_game == 0 || done.tagged_app == view.view_game) =>
@@ -15646,10 +15668,11 @@ mod tests {
         let path = dir.path().join("aurora_clip_42_100_trim_5_15.mp4");
         std::fs::write(&path, synthetic_movie(10)).unwrap();
         let done = VerifiedTrimCompletion {
-            source: pending.job.key.source.clone(), before: pending.job.key.stamp,
+            key: pending.job.key.clone(), duration_ms: pending.job.key.range.duration_ms(),
             published: recording::TrimSourceStamp::read(&path).unwrap(), path: path.clone(),
             scope, job_id: pending.job.job_id, tagged_app: 42,
         };
+        assert!(done.matches_selection(&pending.job.key));
         // Inject only at the verified-worker boundary. This is not a fixture
         // receipt or a claim that the synthetic file was actually published.
         assert!(tx.send(TrimTerminal::Saved(done)).is_ok());
@@ -15688,6 +15711,62 @@ mod tests {
         let output = dir.path().join("aurora_clip_42_100_trim_5_15.mp4");
         std::fs::write(&output, synthetic_movie(10)).unwrap();
         assert!(verify_trim_output(&pending.job, &scope, output, 42, &pending.cancelled).is_err());
+    }
+
+    #[test]
+    fn m27e_trim_terminal_owns_measured_subsecond_duration_and_exact_source_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _tx) = w18_trim_fixture(dir.path());
+        let pending = root.pending.as_ref().unwrap();
+        let mut key = pending.job.key.clone();
+        // The original timeline may have a nonzero trim start and the final
+        // segment may be less than one second. Keep integral milliseconds.
+        key.total = 29_973;
+        key.header_ms = 30_000;
+        key.range = ClipTrimRangeMs { start_ms: 29_850, end_ms: 29_973 };
+        assert!(trim_output_duration_matches(&key, 123));
+        let other = dir.path().join("synthetic-stamp-only");
+        std::fs::write(&other, b"fake replacement identity").unwrap();
+        let other_stamp = recording::TrimSourceStamp::read(&other).unwrap();
+        assert_ne!(key.stamp, other_stamp);
+        assert!(trim_publication_matches(&key, key.stamp, key.stamp, 123));
+        assert!(!trim_publication_matches(&key, key.stamp, other_stamp, 123));
+        for wrong in [0, 1, 122, 124, 150, 1_000, 30_000] {
+            assert!(!trim_publication_matches(&key, key.stamp, key.stamp, wrong));
+        }
+        let mut invalid = key.clone();
+        invalid.range.end_ms = 30_000;
+        assert!(!trim_output_duration_matches(&invalid, 150));
+        invalid = key.clone();
+        invalid.header_ms = key.total - 1;
+        assert!(!trim_output_duration_matches(&invalid, 123));
+
+        let scope = recording::RecordingScope { account: 7, app_id: 42, session: 6, output: "synthetic".into() };
+        let mut done = VerifiedTrimCompletion {
+            key: key.clone(), duration_ms: 123, path: dir.path().join("synthetic-output.mp4"),
+            published: key.stamp, scope, job_id: pending.job.job_id, tagged_app: 42,
+        };
+        // A fake worker at the existing verified-worker boundary cannot
+        // make a result from another range, source or measured duration
+        // update this visit. No encoder or real recording is invoked.
+        assert!(done.matches_selection(&key));
+        let mut stale = key.clone();
+        stale.range = ClipTrimRangeMs { start_ms: 29_849, end_ms: 29_972 };
+        assert_eq!(stale.range.duration_ms(), key.range.duration_ms());
+        assert!(!done.matches_selection(&stale));
+        stale = key.clone();
+        stale.source = dir.path().join("replacement-replay.mp4");
+        assert!(!done.matches_selection(&stale));
+        stale = key.clone();
+        stale.stamp = other_stamp;
+        assert!(!done.matches_selection(&stale));
+        stale = key.clone();
+        stale.total += 1;
+        assert!(!done.matches_selection(&stale));
+        done.duration_ms = 122;
+        assert!(!done.matches_selection(&key));
+        done.duration_ms = 123;
+        assert!(done.matches_selection(&key));
     }
 
     #[test]
