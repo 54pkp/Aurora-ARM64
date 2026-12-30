@@ -1,8 +1,10 @@
 use super::tests::{m5_steam_context, preedit, w41_steam_fixture};
 use super::*;
+use crate::test_textures::FrameTextures;
 
 fn frame(
     ctx: &egui::Context,
+    textures: &mut FrameTextures,
     state: &mut OskState,
     target: Id,
     text: &mut String,
@@ -42,7 +44,7 @@ fn frame(
             }
         },
     );
-    output.textures_delta.clear();
+    textures.finish(&mut output);
     receipt
 }
 
@@ -53,6 +55,7 @@ fn w52_globe_switch_retires_platform_ime_without_replacing_activity_selection_at
     use egui::{Event, ImeEvent};
     for scale in [1.0, 1.5] {
         let ctx = m5_steam_context();
+        let mut textures = FrameTextures::default();
         let mut state = w41_steam_fixture();
         state.allow_pinyin(true);
         let saved = OskPreferences {
@@ -77,8 +80,8 @@ fn w52_globe_switch_retires_platform_ime_without_replacing_activity_selection_at
             ..Default::default()
         };
         let globe = Id::unique(("bp-osk-k", 4usize, 1usize));
-        let tick = |state: &mut OskState, text: &mut String, time, input, events| {
-            frame(&ctx, state, target, text, scale, time, input, events)
+        let mut tick = |state: &mut OskState, text: &mut String, time, input, events| {
+            frame(&ctx, &mut textures, state, target, text, scale, time, input, events)
         };
         assert!(tick(&mut state, &mut text, 1.0, idle, vec![]).is_none());
         assert!(
@@ -222,6 +225,7 @@ fn m25l_paged_candidate_replaces_one_mixed_selection() {
     };
     for (scale, scale_pct) in [(1.0, 100), (1.5, 150)] {
         let ctx = m5_steam_context();
+        let mut textures = FrameTextures::default();
         let mut state = w41_steam_fixture();
         state.allow_pinyin(true);
         state.apply_preferences(OskPreferences {
@@ -243,8 +247,8 @@ fn m25l_paged_candidate_replaces_one_mixed_selection() {
         });
 
         preedit(&mut state, "shi");
-        let tick = |state: &mut OskState, text: &mut String, now, events| {
-            frame(&ctx, state, target, text, scale, now, OskInput::default(), events)
+        let mut tick = |state: &mut OskState, text: &mut String, now, events| {
+            frame(&ctx, &mut textures, state, target, text, scale, now, OskInput::default(), events)
         };
         assert!(tick(&mut state, &mut text, 2.0, vec![]).is_none());
         assert!(tick(&mut state, &mut text, 2.1, vec![event(Key::ArrowRight, true, false)]).is_none());
