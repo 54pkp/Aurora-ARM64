@@ -5047,6 +5047,8 @@ mod tests {
         let text = "A long public action title for the controller keypad";
         for requested in [1.0, 1.25, 1.5] {
             let ctx = egui::Context::default();
+            // The production font id is the named bold family, not egui's default.
+            ui::install_fonts(&ctx);
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(340.0, 420.0));
             let mut rects = None;
             let output = ctx.run_ui(egui::RawInput {
@@ -5072,11 +5074,13 @@ mod tests {
             let rects = rects.unwrap();
             for rect in rects {
                 assert!(output.shapes.iter().any(|shape| match &shape.shape {
-                    egui::Shape::Text(t) => t.galley.job.text == text
+                    egui::Shape::Text(t) => t.galley.job.text == text && !t.galley.elided
+                        && t.galley.mesh_bounds.is_positive()
                         && rect.expand(0.5).contains_rect(shape.clip_rect)
-                        && rect.expand(0.5).contains_rect(t.galley.rect.translate(t.pos.to_vec2())),
+                        && rect.expand(0.5).contains_rect(t.galley.rect.translate(t.pos.to_vec2()))
+                        && shape.clip_rect.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2())),
                     _ => false,
-                }), "full fitted label remains in its own clip");
+                }), "full fitted label remains in its own clip at scale {requested}");
             }
         }
     }
