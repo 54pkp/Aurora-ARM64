@@ -13531,7 +13531,11 @@ impl BigPicture {
                 }
             };
             if nickname_keyboard {screens::friend_nickname::paint_keyboard_field(self,ui,screen,&t,s,now);}
-            if status_keyboard && let Some(draft) = self.detail_status.as_ref() {
+            if status_keyboard && self.detail_status.as_ref().is_some_and(|d| d.scope.app_id.is_some()) {
+                // Do not feed the relocated Detail field into the next auto-dock decision.
+                self.osk.field_rect = None;
+            }
+            if status_keyboard && let Some(draft) = self.detail_status.as_ref().filter(|d| d.scope.app_id.is_none()) {
                 // A real, scale-aware editor immediately above the OSK even
                 // when the Activity entry is below today's page scroll.
                 let h = osk::overlay_height_for_ctx(&ctx, screen, s, &self.osk);
@@ -13580,6 +13584,26 @@ impl BigPicture {
             let (key_actions, owned_emoticon) = osk::draw_overlay_for_chat(
                 &mut self.osk, ui, &t, s, screen, now, go_label, osk_input, chat_assets,
             );
+            if status_keyboard
+                && let Some(draft) = self.detail_status.as_ref().filter(|d| d.scope.app_id.is_some())
+                && let Some(keyboard) = osk::painted_keyboard_rect(&ctx)
+                && let Some((field, inner, label)) = steam_ui::detail::activity_compose_rects(
+                    screen.intersect(ui.clip_rect()), keyboard, s, true)
+            {
+                let p = ui.painter().with_clip_rect(field);
+                p.rect_filled(field, egui::CornerRadius::ZERO, Color32::from_rgb(27,31,40));
+                if let Some(label) = label {
+                    paint::line(&p,label.min,Align2::LEFT_TOP,t!("Status draft · Friends"),w::font(15.0*s),
+                        Color32::WHITE,label.width());
+                }
+                if let Some(id) = self.status_osk_target(&overlay_page) {
+                    if !ctx.will_discard() && ctx.current_pass_index() == 0 && ui.is_enabled()
+                        && ui.is_visible() && status_input_origin == Some(id)
+                    { self.osk.observe_activity_selection(&ctx, id); }
+                    osk::paint_single_line_selection(&p,inner,&draft.text,t!("Write your status…"),w::font((18.0*s).min(inner.height()*0.76)),
+                        &t,now,true,self.osk.caret,self.osk.activity_selection_range(&draft.text));
+                }
+            }
             if let Some(receipt) = self.osk.take_globe_switch(&ctx) {
                 let current = launcher_globe_scope(self, f.app, &page, &ctx, input_page_epoch,
                     !local_keyboard && ui.is_enabled() && ui.is_visible());
