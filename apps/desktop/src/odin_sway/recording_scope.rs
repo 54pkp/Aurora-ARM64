@@ -404,6 +404,36 @@ mod tests {
         assert!(focus::recording_candidate(&tree,&outputs,&json!([{"focus":43}]),10,7,process).is_none());
     }
     #[test]
+    fn w53_recording_candidate_rejects_pidless_and_sticky_auxiliary_windows() {
+        let (base, outputs, seats) = fixture();
+        let candidate = |tree: &serde_json::Value| {
+            focus::recording_candidate(tree, &outputs, &seats, 10, 7, |pid| {
+                (pid == 20).then(|| focus::Process::test_game("user.slice/app-aurora-game7-10.scope", 55))
+            })
+        };
+        let expected = candidate(&base).expect("exclusive native game");
+        for (here, node, accept) in [
+            (true, json!({"id":91,"type":"floating_con","pid":null,"shell":"xwayland","visible":true}), false),
+            (true, json!({"id":92,"type":"con","window":51}), false),
+            (true, json!({"id":42,"type":"con","shell":{}}), false), // not the target, even if IPC ID aliases it
+            (false, json!({"id":93,"pid":99,"sticky":true,"visible":true}), false),
+            (false, json!({"id":94,"shell":"xdg_shell","fullscreen_mode":2,"visible":true}), false),
+            (false, json!({"id":95,"window":52,"sticky":false,"visible":false}), true),
+            (false, json!({"id":96,"shell":"xwayland","sticky":false,"visible":true}), true),
+            (true, json!({"id":97,"type":"con","pid":null,"window":null,"shell":null}), true),
+        ] {
+            let mut tree = base.clone();
+            let workspaces = tree["nodes"][0]["nodes"].as_array_mut().unwrap();
+            if here {
+                workspaces[0]["floating_nodes"] = json!([node]);
+            } else {
+                workspaces.push(json!({"id":6,"type":"workspace","floating_nodes":[node]}));
+            }
+            assert_eq!(candidate(&tree).as_ref(), accept.then_some(&expected), "auxiliary {node}");
+        }
+    }
+
+    #[test]
     fn w41_capture_geometry_tracks_absolute_output_and_relative_source_without_using_pixels() {
         let (mut tree,mut outputs,seats)=fixture();
         tree["nodes"][0]["id"]=json!(1);

@@ -257,6 +257,27 @@ impl CaptureBinding {
                 o.matches_at(&self.scope, self.eligible, &self.candidate, lease_now())))
             && self.is_live()
     }
+
+    // The timestamp comes from the start of the caller's double snapshot.
+    // Existing grants must still be continuous at *both* edges of that I/O.
+    fn verify_observation(&self, require_existing: bool,
+        verify: impl FnOnce() -> io::Result<Instant>) -> io::Result<Instant> {
+        if require_existing && !self.is_current() {
+            self.live.end(StreamStatus::Lost);
+            return Err(invalid());
+        }
+        let at = verify()?;
+        if !self.is_live() { return Err(invalid()); }
+        let sample = Observation { scope: self.scope.clone(), eligible: self.eligible,
+            candidate: self.candidate.clone(), at };
+        let mut slot = self.observed.lock().map_err(|_| invalid())?;
+        if !self.live.active() || (require_existing && slot.is_none())
+            || !Observation::install_at(&mut slot, sample, lease_now()) {
+            self.live.end(StreamStatus::Lost);
+            return Err(invalid());
+        }
+        Ok(at)
+    }
 }
 
 /// Opaque, non-Clone and consumed even on failure. Creating it does not
@@ -814,27 +835,16 @@ impl Work {
             pump_ready(&conn, queue, s, Duration::ZERO)?;
             if next.is_some() { Ok(at) } else { s.revoke(); Err(invalid()) }
         };
+        let binding = CaptureBinding { scope, eligible, candidate: candidate.clone(),
+            live: self.live.clone(), heartbeat: self.heartbeat.clone(), observed: self.observed.clone() };
         let require_current = |s: &mut State| -> io::Result<()> {
-            if !self.observed.lock().is_ok_and(|observed| observed.as_ref().is_some_and(|o|
-                o.matches_at(&scope, eligible, &candidate, Instant::now())))
-            {
-                s.revoke();
-                return Err(invalid());
-            }
+            if !binding.is_current() { s.revoke(); return Err(invalid()); }
             Ok(())
         };
-        let renew = |queue: &mut EventQueue<State>, s: &mut State| -> io::Result<Instant> {
-            let at = verify(queue, s)?;
-            if !is_live(&self.live, &self.heartbeat) { return Err(invalid()); }
-            let sample = Observation { scope: scope.clone(), eligible, candidate: candidate.clone(), at };
-            let mut observed = self.observed.lock().map_err(|_| invalid())?;
-            if !self.live.active() || !Observation::install_at(&mut observed, sample, Instant::now()) {
-                s.revoke();
-                return Err(invalid());
-            }
-            Ok(at)
+        let renew = |queue: &mut EventQueue<State>, s: &mut State, require_existing| {
+            binding.verify_observation(require_existing, || verify(queue, s)).inspect_err(|_| s.revoke())
         };
-        let mut next = renew(&mut queue, &mut s)? + OBSERVE;
+        let mut next = renew(&mut queue, &mut s, false)? + OBSERVE;
         let mut frames = None;
         let mut start_deadline = None;
         while is_live(&self.live, &self.heartbeat) {
@@ -842,16 +852,16 @@ impl Work {
             if Instant::now() >= next {
                 // Check the old witness both before and after the asynchronous
                 // verification. Do not repair an elapsed gap on this worker.
-                require_current(&mut s)?;
-                next = renew(&mut queue, &mut s)? + OBSERVE;
+                next = renew(&mut queue, &mut s, true)? + OBSERVE;
             }
             if !is_live(&self.live, &self.heartbeat) { break; }
             while let Ok(command) = self.incoming.try_recv() {
                 if !is_live(&self.live, &self.heartbeat) { break; }
                 match command {
                     Command::Start { epoch, frames: tx } if s.started_at_ns.is_none() && epoch == eligible.epoch => {
-                        require_current(&mut s)?;
-                        verify(&mut queue, &mut s)?;
+                        // Start verifies and installs a continuous observation just like a
+                        // periodic renewal; never discard its newly established timestamp.
+                        next = renew(&mut queue, &mut s, true)? + OBSERVE;
                         if !is_live(&self.live, &self.heartbeat) { break; }
                         require_current(&mut s)?;
                         let (hi, lo) = pair(epoch);
@@ -1104,6 +1114,55 @@ mod tests {
     fn fixture_observation(binding: &CaptureBinding, at: Instant) -> Observation {
         Observation { scope: binding.scope.clone(), eligible: binding.eligible,
             candidate: binding.candidate.clone(), at }
+    }
+
+    #[test]
+    fn w53_start_verify_renews_continuous_observation_without_repairing_gap() {
+        let origin = Instant::now();
+        let clock = ScopedLeaseClock::start(origin);
+        let (worker, scope) = fixture_worker();
+        let binding = worker.binding(&scope).unwrap();
+        let begin = origin + Duration::from_millis(500);
+        clock.set(begin);
+        worker.touch();
+        assert_eq!(binding.verify_observation(true, || {
+            clock.set(origin + LEASE); // last valid tick of previous observation
+            Ok(begin)
+        }).unwrap(), begin);
+        clock.set(origin + LEASE + TICK);
+        assert!(binding.is_current(), "first frame can arrive beyond the old lease");
+        assert_eq!(binding.observed.lock().unwrap().as_ref().unwrap().at, begin);
+
+        for gap_before_verify in [true, false] {
+            clock.set(origin);
+            let (worker, scope) = fixture_worker();
+            let binding = worker.binding(&scope).unwrap();
+            clock.set(begin);
+            worker.touch();
+            let after_gap = origin + LEASE + TICK;
+            if gap_before_verify { clock.set(after_gap); }
+            let mut invoked = false;
+            assert!(binding.verify_observation(true, || {
+                invoked = true;
+                clock.set(after_gap);
+                Ok(begin)
+            }).is_err());
+            assert_eq!(invoked, !gap_before_verify);
+            assert_eq!(binding.live.status(), StreamStatus::Lost);
+            assert_eq!(binding.observed.lock().unwrap().as_ref().unwrap().at, origin);
+        }
+
+        for geometry_change in [false, true] {
+            clock.set(origin);
+            let (worker, scope) = fixture_worker();
+            let binding = worker.binding(&scope).unwrap();
+            let mut current = binding.observed.lock().unwrap();
+            let other = Arc::make_mut(&mut current.as_mut().unwrap().candidate);
+            if geometry_change { other.geometry = None; } else { other.scene.view.id += 1; }
+            drop(current);
+            assert!(binding.verify_observation(true, || panic!("retired candidate must not be verified")).is_err());
+            assert_eq!(binding.live.status(), StreamStatus::Lost);
+        }
     }
 
     #[test]
