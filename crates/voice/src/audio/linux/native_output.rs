@@ -10,6 +10,9 @@ use crate::input_processing::PLAYED_WINDOW;
 use std::time::Duration;
 
 const RATE: u64 = 48_000;
+// The C adapter negotiates at most 16 KiB of one interleaved S16 stereo
+// plane. A graph quantum is not the codec's 960-sample mixer frame.
+const MAX_QUANTUM: usize = 16_384 / (2 * size_of::<i16>());
 const LIMIT: usize = 9_600; // strictly transient, at most 200ms, no persistence
 const NS: u64 = 1_000_000_000;
 const MAX_CLOCK_AGE: Duration = Duration::from_millis(60);
@@ -35,6 +38,8 @@ struct Progress {
 struct Timeline {
     prior: Option<(Clock, PcmTime)>,
     presented: Option<Progress>,
+    // Set only by distinct, time-validated reports on this stream.
+    queue_end: Option<(u64, bool)>,
 }
 fn ns_for_frames(frames: u64) -> Option<u64> {
     frames.checked_mul(NS).map(|n| n / RATE)
@@ -51,6 +56,42 @@ fn elapsed(a: PcmTime, b: PcmTime) -> Option<Duration> {
     (m.abs_diff(w) < Duration::from_millis(5)).then_some(m)
 }
 impl Timeline {
+    /// A single end-of-queue observation can be the normal handoff between
+    /// two buffers. Two advancing graph reports at the same accepted end
+    /// prove an interval with no submitted PCM. Cut once, not on each poll.
+    fn cut_drained(&mut self, frontier: u64, accepted: u64) -> bool {
+        if frontier != accepted || accepted == 0 {
+            self.queue_end = None;
+            return false;
+        }
+        if let Some((position, cut)) = self.queue_end.as_mut()
+            && *position == accepted
+        {
+            return !std::mem::replace(cut, true);
+        }
+        self.queue_end = Some((accepted, false));
+        false
+    }
+
+    fn observe_frontier(
+        &mut self, p: Progress, accepted: u64, staged: &mut StagedFrame,
+        stable: &mut usize, history: &mut History, source: &PresentedQueue,
+    ) {
+        use crate::engine::PresentedReference;
+        if self.cut_drained(p.frontier, accepted) {
+            // Route and microphone authorization have not changed. However,
+            // neither staged PCM nor the DSP overlap can cross the dry gap.
+            staged.reset();
+            *stable = 0;
+            history.clear();
+            source.discard();
+        } else if history.publish(p, source).is_err() {
+            history.clear();
+            source.discard();
+            *self = Self::default();
+        }
+    }
+
     /// Only a *later* STREAMING report, after the last accepted submission,
     /// can establish a playback frontier. queued/buffered are app frames;
     /// delay and elapsed are graph ticks. No chosen frame is called played
@@ -189,7 +230,7 @@ impl History {
             self.clear();
             return;
         };
-        if stereo.len() % 2 != 0 || stereo.len() / 2 > FRAME {
+        if stereo.len() % 2 != 0 || stereo.len() / 2 > MAX_QUANTUM {
             self.clear();
             return;
         }
@@ -314,9 +355,22 @@ impl StagedFrame {
         verified: bool,
         pcm: &mut [i16],
     ) -> StagedChunk {
+        self.fill_checked(pull, signal, source, epoch, verified, pcm, PcmTime::now)
+    }
+    fn fill_checked(
+        &mut self, pull: &mut super::Pull, signal: &super::Signal, source: &PresentedQueue,
+        epoch: u64, verified: bool, pcm: &mut [i16], mut now: impl FnMut() -> PcmTime,
+    ) -> StagedChunk {
+        // Check the actual worker clock, not merely the supervisor's latest
+        // poll: a resumed worker may run first. Do not renew the last receipt
+        // with an already stale suffix or consume another frame for it.
+        let mut current = || {
+            signal.fail_overdue_pcm(super::Direction::Output, now());
+            signal.playback_current(epoch)
+        };
         pcm.fill(0);
-        if pcm.is_empty() || pcm.len() % 2 != 0 || pcm.len() > FRAME * 2
-            || !verified || !signal.playback_current(epoch)
+        if pcm.is_empty() || pcm.len() % 2 != 0 || pcm.len() > MAX_QUANTUM * 2
+            || !verified || !current()
         {
             self.reset();
             return StagedChunk::silent();
@@ -328,6 +382,11 @@ impl StagedFrame {
         let mut result = StagedChunk { ticket: None, contiguous: true, media_ok: true };
         for i in 0..pcm.len() / 2 {
             if self.cursor == FRAME {
+                if !current() {
+                    self.reset();
+                    pcm.fill(0);
+                    return StagedChunk::silent();
+                }
                 self.samples.fill(0.0);
                 self.ticket = source.begin_window(); // before Pull, never retrospectively
                 let Some(_permit) = signal.admit_playback_callback(epoch) else {
@@ -338,7 +397,7 @@ impl StagedFrame {
                 pull(&mut self.samples);
                 // No second stale callback, even if this callback itself
                 // caused the cut. The buffer has not been submitted yet.
-                if !signal.playback_current(epoch) {
+                if !current() {
                     self.reset();
                     pcm.fill(0);
                     return StagedChunk::silent();
@@ -359,12 +418,25 @@ impl StagedFrame {
         // A cut may also race the copied suffix without another Pull.
         // Keep checks at chunk/callback boundaries rather than per sample;
         // the separate real queue admission checks once more before C.
-        if !signal.playback_current(epoch) {
+        if !current() {
             self.reset();
             pcm.fill(0);
             return StagedChunk::silent();
         }
         result
+    }
+}
+
+// A queue return accounts for its actual frames; it is neither proof of
+// presentation nor a complete mixer period. A trickle of tiny requests
+// must not keep a pre-stall suffix alive by renewing the watchdog forever.
+fn note_completed_mix(signal: &super::Signal, partial: &mut usize, n: usize, at: PcmTime) {
+    let total = *partial + n; // n <= MAX_QUANTUM, partial < FRAME
+    *partial = total % FRAME;
+    let complete = total / FRAME;
+    if complete != 0 {
+        signal.note_pcm_transfer(at);
+        signal.pulse.fetch_add(complete as u64, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -434,7 +506,7 @@ mod sdk {
         fn begin(&mut self) -> Result<Option<usize>, ()> {
             let mut frames = 0;
             match unsafe { aurora_pw_begin(self.0.as_ptr(), &mut frames) } {
-                1 if frames > 0 && frames as usize <= FRAME => Ok(Some(frames as usize)),
+                1 if frames > 0 && frames as usize <= MAX_QUANTUM => Ok(Some(frames as usize)),
                 0 => Ok(None),
                 _ => Err(()),
             }
@@ -443,7 +515,7 @@ mod sdk {
             unsafe { aurora_pw_abort(self.0.as_ptr()) }
         }
         fn submit(&mut self, pcm: &[i16]) -> Result<u64, ()> {
-            if pcm.is_empty() || pcm.len() > FRAME * 2 || pcm.len() % 2 != 0 {
+            if pcm.is_empty() || pcm.len() > MAX_QUANTUM * 2 || pcm.len() % 2 != 0 {
                 return Err(());
             }
             let mut ns = 0;
@@ -524,7 +596,7 @@ mod sdk {
         let mut epoch = state.signal.playback_epoch.load(Ordering::Acquire);
         let mut staged = StagedFrame::new();
         let mut stable_samples = 0usize;
-        let mut pcm = [0i16; FRAME * 2];
+        let mut pcm = [0i16; MAX_QUANTUM * 2];
         let mut identity = None;
         while !state.signal.stopping() {
             if !h.iterate() {
@@ -557,15 +629,14 @@ mod sdk {
                 stable_samples = 0;
                 state.source.discard();
             }
+            state.signal.fail_overdue_pcm(Direction::Output, PcmTime::now());
+            if state.signal.stopping() { break; }
             if state.signal.live() {
                 if let Some((c, before, after)) = h.clock() {
                     match clock.sample(c, accepted, last_ns, before, after) {
                         Ok(Some(p)) => {
-                            if history.publish(p, &state.source).is_err() {
-                                history.clear();
-                                state.source.discard();
-                                clock = Timeline::default();
-                            }
+                            clock.observe_frontier(p, accepted, &mut staged, &mut stable_samples,
+                                &mut history, &state.source);
                         }
                         Ok(None) => {}
                         Err(()) => {
@@ -598,6 +669,7 @@ mod sdk {
                 h.abort();
                 break;
             };
+            state.signal.fail_overdue_pcm(Direction::Output, PcmTime::now());
             if state.signal.stopping() || (verified && !state.signal.live()) {
                 h.abort();
                 break;
@@ -613,6 +685,11 @@ mod sdk {
             }
             match h.submit(&pcm[..n * 2]) {
                 Ok(ns) => {
+                    // A queued buffer cannot be recalled. Do not let a late
+                    // queue return become fresh readiness or an AEC receipt.
+                    let finished = PcmTime::now();
+                    state.signal.fail_overdue_pcm(Direction::Output, finished);
+                    if state.signal.stopping() { break; }
                     let Some(end) = accepted.checked_add(n as u64) else {
                         state.fail("native playback position overflow");
                         break;
@@ -640,12 +717,7 @@ mod sdk {
                         && state.signal.live()
                         && state.signal.playback_epoch.load(Ordering::Acquire) == epoch
                     {
-                        state.signal.note_pcm_transfer(PcmTime::now());
-                        stable_samples += n;
-                        if stable_samples >= FRAME {
-                            stable_samples -= FRAME;
-                            state.signal.pulse.fetch_add(1, Ordering::Relaxed);
-                        }
+                        note_completed_mix(&state.signal, &mut stable_samples, n, finished);
                     } else {
                         stable_samples = 0;
                     }
@@ -1045,6 +1117,166 @@ mod tests {
         assert!(staged.fill(&mut pull, &signal, &q, 1, true, &mut pcm).media_ok);
         assert_eq!(calls.load(Ordering::Relaxed), 3);
         assert!(pcm.iter().all(|&v| v == 16384));
+    }
+
+    #[test]
+    fn w52_duplex_variable_quantum_crosses_codec_frames_without_drops_or_extra_pulls() {
+        use super::super::{Pull, Signal};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let signal = Signal::default();
+        assert!(signal.verify());
+        let q = PresentedQueue::new();
+        assert!(q.attach_once() && q.arm_scope(scope(14)));
+        let called = Arc::new(AtomicUsize::new(0));
+        let count = called.clone();
+        let mut pull: Pull = Box::new(move |out| {
+            assert_eq!(out.len(), FRAME);
+            let start = count.fetch_add(1, Ordering::Relaxed) * FRAME;
+            for (i, v) in out.iter_mut().enumerate() { *v = (start + i + 1) as f32 / 32768.0; }
+        });
+        let mut staged = StagedFrame::new();
+        let mut pcm = [0i16; MAX_QUANTUM * 2];
+        let mut total = 0;
+        let mut history = History::default();
+        for n in [1, 127, 480, 960, 1024, 2048, 4096, 73] {
+            pcm.fill(-9);
+            let admitted = staged.fill(&mut pull, &signal, &q, 0, true, &mut pcm[..n * 2]);
+            assert!(admitted.media_ok && admitted.contiguous && admitted.ticket.is_some());
+            for (i, stereo) in pcm[..n * 2].chunks_exact(2).enumerate() {
+                assert_eq!(stereo, &[(total + i + 1) as i16; 2]);
+            }
+            assert!(pcm[n * 2..].iter().all(|&v| v == -9));
+            history.append(total as u64, admitted.ticket, &pcm[..n * 2]);
+            total += n;
+            assert_eq!(history.end, total as u64);
+            assert_eq!(history.start, 0);
+            assert_eq!(called.load(Ordering::Relaxed), total.div_ceil(FRAME));
+        }
+        for n in [0, 3, MAX_QUANTUM * 2 + 2] {
+            let mut invalid = vec![-1; n];
+            assert!(!staged.fill(&mut pull, &signal, &q, 0, true, &mut invalid).media_ok);
+            assert!(invalid.iter().all(|&v| v == 0));
+        }
+        assert_eq!(called.load(Ordering::Relaxed), total.div_ceil(FRAME));
+    }
+
+    #[test]
+    fn w52_duplex_proven_empty_retires_suffix_and_echo_once_without_retiring_the_route() {
+        use super::super::{Pull, Signal};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let signal = Signal::default();
+        assert!(signal.verify());
+        let q = PresentedQueue::new();
+        assert!(q.attach_once() && q.arm_scope(scope(14)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let mut pull: Pull = Box::new(move |out| {
+            let values = [0.25f32, -0.5];
+            out.fill(values[count.fetch_add(1, Ordering::Relaxed)]);
+        });
+        let mut staged = StagedFrame::new();
+        let mut pcm = [0i16; 256 * 2];
+        let part = staged.fill(&mut pull, &signal, &q, 0, true, &mut pcm);
+        let t = part.ticket.unwrap();
+        let mut history = History::default();
+        history.append(0, Some(t), &pcm);
+        let mut stable = 256;
+        let base = PcmTime::now();
+        let mut clock = Timeline::default();
+        let observe = |ms, clock: &mut Timeline, staged: &mut StagedFrame,
+                           history: &mut History, stable: &mut usize| {
+            let mut c = report(ms);
+            c.delay=0; c.queued=0; c.buffered=0;
+            let stamp=at(base,ms);
+            if let Some(p) = clock.sample(c, 256, 999_000_000, stamp, stamp).unwrap() {
+                clock.observe_frontier(p, 256, staged, stable, history, &q);
+            }
+        };
+        for ms in [0,20,20] {
+            observe(ms,&mut clock,&mut staged,&mut history,&mut stable);
+            assert_eq!(staged.cursor,256);
+            assert!(q.begin_window().unwrap().same_scope(t));
+        }
+        observe(40,&mut clock,&mut staged,&mut history,&mut stable);
+        assert_eq!((staged.cursor, stable, history.end), (FRAME, 0, 0));
+        assert!(q.begin_window().is_none());
+        // Refill under existing authorization. Further dry reports for this
+        // position must not revoke the newly armed scope again.
+        assert!(q.arm_scope(scope(14)));
+        let fresh=q.begin_window().unwrap();
+        assert!(!fresh.same_scope(t));
+        observe(60,&mut clock,&mut staged,&mut history,&mut stable);
+        assert!(q.begin_window().unwrap().same_scope(fresh));
+        assert!(signal.playback_current(0));
+        assert!(staged.fill(&mut pull,&signal,&q,0,true,&mut pcm).media_ok);
+        assert!(pcm.iter().all(|&v| v == -16384));
+        assert_eq!(calls.load(Ordering::Relaxed),2);
+        signal.retire();
+        assert!(!staged.fill(&mut pull,&signal,&q,0,true,&mut pcm).media_ok);
+        assert!(pcm.iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn w52_duplex_older_than_continuity_limit_cannot_pull_again_or_renew_readiness() {
+        use super::super::{Pull, Signal};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        for suspend in [false, true] {
+            for during_fill in [false, true] {
+                let signal = Signal::default();
+                let base = PcmTime::now();
+                signal.arm_pcm_watch(base);
+                assert!(signal.verify());
+                let mut late = at(base, 250);
+                if suspend { late.monotonic = base.monotonic; }
+                let q = PresentedQueue::new();
+                let mut staged = StagedFrame::new();
+                let calls = Arc::new(AtomicUsize::new(0));
+                let count = calls.clone();
+                let mut pull: Pull = Box::new(move |out| {
+                    count.fetch_add(1, Ordering::Relaxed); out.fill(0.5);
+                });
+                let mut pcm = [1; MAX_QUANTUM * 2];
+                assert!(staged.fill_checked(&mut pull,&signal,&q,0,true,&mut pcm[..128],
+                    ||base).media_ok);
+                let mut checks=0;
+                let refused = staged.fill_checked(&mut pull,&signal,&q,0,true,&mut pcm, || {
+                    checks+=1;
+                    if during_fill && checks<=2 {base} else {late}
+                });
+                assert!(!refused.media_ok && refused.ticket.is_none());
+                assert!(pcm.iter().all(|&v| v == 0));
+                assert!(signal.stopping() && !signal.playback_current(0));
+                assert_eq!(calls.load(Ordering::Relaxed),if during_fill {2} else {1});
+                assert!(signal.pcm_overdue(late)); // no late return rearmed the watch
+            }
+        }
+    }
+
+    #[test]
+    fn w52_duplex_short_queue_trickle_cannot_renew_an_unfinished_mix_period() {
+        use super::super::{Direction, Signal};
+        use std::sync::atomic::Ordering;
+        let base = PcmTime::now();
+        let old = Signal::default();
+        assert!(old.verify());
+        old.arm_pcm_watch(base);
+        let mut partial = 0;
+        for ms in [60, 120, 180, 249] {
+            note_completed_mix(&old, &mut partial, 1, at(base, ms));
+        }
+        assert_eq!((partial, old.pulse.load(Ordering::Relaxed)), (4, 0));
+        old.fail_overdue_pcm(Direction::Output, at(base, 250));
+        assert!(!old.live());
+        let fresh = Signal::default();
+        assert!(fresh.verify());
+        fresh.arm_pcm_watch(base);
+        let mut partial = 0;
+        for (ms, n) in [(10, 479), (20, 480), (21, 1), (55, 4096)] {
+            note_completed_mix(&fresh, &mut partial, n, at(base, ms));
+        }
+        assert_eq!((partial, fresh.pulse.load(Ordering::Relaxed)), (256, 5));
+        assert!(!fresh.pcm_overdue(at(base, 304)));
+        assert!(fresh.pcm_overdue(at(base, 305)));
     }
 
     #[test]
