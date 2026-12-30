@@ -4911,7 +4911,10 @@ mod tests {
             rx.activate_output();
             assert!(rx.replace(vec![replacement]));
             assert!(!rx.receive(old_version, member.ssrc, 9999, &packet));
-            for seq in 1..5 { assert!(rx.receive(rx.version, replacement.ssrc, seq, &packet)); }
+            for seq in 1..5 {
+                let replacement_version = rx.version;
+                assert!(rx.receive(replacement_version, replacement.ssrc, seq, &packet));
+            }
         }
         let (mut fresh, _) = w40_receive_policy();
         assert!(fresh.replace(vec![replacement]));
