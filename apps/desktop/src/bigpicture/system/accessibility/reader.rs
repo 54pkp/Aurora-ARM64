@@ -72,6 +72,7 @@ struct Mailbox {
     settings: ReaderSettings,
     language: i18n::Lang,
     generation: u64,
+    scalar_settle_until: Option<Instant>,
     pending: Option<Utterance>,
     active: Option<u64>,
     active_unhanded: Option<OfferTiming>,
@@ -95,6 +96,7 @@ impl Default for Mailbox {
             settings: ReaderSettings::default(),
             language: i18n::Lang::English,
             generation: 0,
+            scalar_settle_until: None,
             pending: None,
             active: None,
             active_unhanded: None,
@@ -181,10 +183,22 @@ impl Mailbox {
     /// Repeated frame publication is idempotent. Changes, including locale,
     /// invalidate the old ticket; disabling also discards pending text.
     fn configure(&mut self, settings: ReaderSettings, language: i18n::Lang) -> bool {
+        self.configure_at(settings, language, Instant::now())
+    }
+
+    fn configure_at(&mut self, settings: ReaderSettings, language: i18n::Lang, now: Instant) -> bool {
         let settings = settings.bounded();
         if self.settings == settings && self.language == language {
             return false;
         }
+        // A confirmed scalar edit clears the old queue before ROOT can
+        // admit a fresh label. Keep a time-only settle fence across that
+        // empty mailbox so rapid adjustments cannot each start speech.
+        // Enable, mute and voice/interface changes retain their own gates.
+        let scalar_only = self.settings.enabled && settings.enabled
+            && self.settings.volume > 0 && settings.volume > 0
+            && self.settings.language == settings.language && self.language == language;
+        self.scalar_settle_until = scalar_only.then_some(now + FOCUS_SETTLE);
         self.retire();
         self.settings = settings;
         self.language = language;
@@ -286,10 +300,12 @@ impl Mailbox {
             return SpeechAdmission::Unchanged;
         }
         let replacing = self.pending.is_some() || self.active.is_some();
+        let ready_at = if replacing { now + FOCUS_SETTLE } else { now };
+        let ready_at = self.scalar_settle_until.map_or(ready_at, |settle| ready_at.max(settle));
         self.retire();
         self.pending = Some(Utterance {
             generation: self.generation,
-            ready_at: if replacing { now + FOCUS_SETTLE } else { now },
+            ready_at,
             expires_at: now + MAX_HANDOFF_AGE,
             text: text.to_owned(),
             settings: self.settings,
@@ -1328,7 +1344,7 @@ mod tests {
         // Lost monitor / a mere input invalidation cannot unpause a real sleep.
         assert!(!state.resume_boundary(ResumeBoundary::Retire));
         assert!(state.paused);
-        state.configure(ReaderSettings { rate: 30, ..on() }, en);
+        state.configure_at(ReaderSettings { rate: 30, ..on() }, en, start);
         assert!(state.paused);
         assert!(matches!(state.next_work(start + FOCUS_SETTLE, en), Work::Idle));
         assert!(state.resume_boundary(ResumeBoundary::Resume));
@@ -1487,6 +1503,108 @@ mod tests {
         frame(&mut box_, 96, false, true);
         assert!(box_.clipped_offer.is_none() && box_.pending.is_none());
         assert_eq!(sink.0, [(public.to_owned(), en)]);
+    }
+
+    #[test]
+    fn w26a_confirmed_reader_scalar_burst_settles_across_idle_mailbox() {
+        let start = Instant::now();
+        let en = i18n::Lang::English;
+        let mut state = Mailbox::default();
+        assert!(state.configure_at(on(), en, start));
+        accept_probe(&mut state, start, en);
+        assert_eq!(state.admit("Public initial focus", start, en), SpeechAdmission::Claimed);
+        let first = ready(&mut state, start, en);
+        state.finish_output(first.generation, en, Some(true));
+
+        let edits = [
+            (10, ReaderSettings { rate: 41, ..on() }, "Public rate 41%"),
+            (30, ReaderSettings { rate: 42, ..on() }, "Public rate 42%"),
+            (48, ReaderSettings { rate: 42, pitch: 55, volume: 85, ..on() }, "Public volume 85%"),
+        ];
+        for (ms, settings, label) in edits {
+            let at = start + Duration::from_millis(ms);
+            // The settings path revokes before saving/readback.
+            state.revoke_if_live();
+            assert!(state.configure_at(settings, en, at));
+            accept_probe(&mut state, at, en);
+            let offer_at = at + Duration::from_millis(3);
+            assert_eq!(state.admit(label, offer_at, en), SpeechAdmission::Claimed);
+            assert_eq!(state.pending.as_ref().unwrap().expires_at, offer_at + MAX_HANDOFF_AGE);
+            assert!(matches!(state.next_work(offer_at, en), Work::WaitUntil(until)
+                if until == at + FOCUS_SETTLE));
+        }
+
+        let ready_at = start + Duration::from_millis(48) + FOCUS_SETTLE;
+        // Identical repaint does not renew the quiet window or ticket.
+        assert!(!state.configure_at(edits[2].1, en, ready_at - Duration::from_millis(1)));
+        let job = ready(&mut state, ready_at, en);
+        assert_eq!(job.text, "Public volume 85%");
+        assert_eq!(job.settings, edits[2].1);
+        state.finish_output(job.generation, en, Some(true));
+        assert!(matches!(state.next_work(ready_at, en), Work::Idle));
+    }
+
+    #[test]
+    fn w26a_scalar_settle_never_replays_after_private_cover_locale_or_mute() {
+        let start = Instant::now();
+        let en = i18n::Lang::English;
+        let fr = i18n::Lang::French;
+        for boundary in 0..4 {
+            let mut state = Mailbox::default();
+            state.configure_at(on(), en, start);
+            accept_probe(&mut state, start, en);
+            let changed = ReaderSettings { rate: 40, ..on() };
+            state.configure_at(changed, en, start);
+            accept_probe(&mut state, start, en);
+            assert_eq!(state.admit("Old public label", start, en), SpeechAdmission::Claimed);
+            assert!(matches!(state.next_work(start, en), Work::WaitUntil(_)));
+            let now = start + Duration::from_millis(10);
+            let lang = if boundary == 1 { fr } else { en };
+            match boundary {
+                0 => assert!(state.revoke_if_live()), // final ROOT cover/PIN
+                1 => assert!(state.configure_at(changed, fr, now)),
+                2 => assert!(state.configure_at(ReaderSettings { volume: 0, ..changed }, en, now)),
+                _ => assert!(state.resume_boundary(ResumeBoundary::Suspend)),
+            }
+            assert!(state.pending.is_none());
+            assert!(!matches!(state.next_work(now + FOCUS_SETTLE, lang), Work::Speech(_)));
+            if boundary == 0 {
+                let return_at = now + FOCUS_SETTLE;
+                assert_eq!(state.admit("New retained public label", return_at, en), SpeechAdmission::Claimed);
+                assert_eq!(ready(&mut state, return_at, en).text, "New retained public label");
+            }
+        }
+    }
+
+    #[test]
+    fn m26d_reader_scalar_settle_survives_one_clipped_frame_without_renewal() {
+        let start = Instant::now();
+        let en = i18n::Lang::English;
+        let mut state = Mailbox::default();
+        state.configure_at(on(), en, start);
+        accept_probe(&mut state, start, en);
+        let edit_at = start + Duration::from_millis(10);
+        let changed = ReaderSettings { rate: 41, ..on() };
+        assert!(state.configure_at(changed, en, edit_at));
+        accept_probe(&mut state, edit_at, en);
+        let offer_at = edit_at + Duration::from_millis(3);
+        assert_eq!(state.admit("Public rate 41%", offer_at, en), SpeechAdmission::Claimed);
+        let ready_at = edit_at + FOCUS_SETTLE;
+        let expires_at = offer_at + MAX_HANDOFF_AGE;
+        assert!(state.cancel_clipped(offer_at + Duration::from_millis(4)));
+        let recovered = offer_at + Duration::from_millis(10);
+        assert_eq!(state.recover_clipped("Public rate 41% retained", recovered, en), SpeechAdmission::Claimed);
+        assert!(matches!(state.next_work(recovered,en), Work::WaitUntil(until) if until == ready_at));
+        assert_eq!(state.pending.as_ref().unwrap().expires_at, expires_at);
+        let job = ready(&mut state, ready_at, en);
+        assert_eq!(job.text, "Public rate 41% retained");
+        assert_eq!(job.settings, changed);
+        state.mark_handoff(job.generation);
+        assert!(state.cancel_clipped(ready_at + Duration::from_millis(1)));
+        assert_eq!(state.recover_clipped("No replay", ready_at + Duration::from_millis(2), en),
+            SpeechAdmission::Unchanged);
+        state.finish_drained(job.generation,en,None,true);
+        assert!(state.pending.is_none());
     }
 
     #[test]

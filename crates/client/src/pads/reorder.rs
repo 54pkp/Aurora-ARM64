@@ -463,6 +463,22 @@ impl ControllerSlotManager {
         }
     }
 
+    /// Seed a fresh manager with the saved identity order, including devices
+    /// which are not plugged in when this view first observes the roster.
+    /// The saved keys are ranks, not reservations for vacant seats.
+    pub fn with_saved_order(order: Vec<PhysicalDeviceKey>) -> Self {
+        let mut mgr = Self::default();
+        for key in order {
+            if mgr.preferred_order.len() == 2 * mgr.max_slots {
+                break;
+            }
+            if !mgr.preferred_order.contains(&key) {
+                mgr.preferred_order.push(key);
+            }
+        }
+        mgr
+    }
+
     pub fn slots(&self) -> &[SlotAssignment] {
         &self.slots
     }
@@ -1580,6 +1596,38 @@ mod tests {
             dev(20, 42, 2, Some("sdl-20-1#hw=61"), "Twin", TransportKind::Usb, InputSourceKind::Sdl3),
             dev(30, 42, 2, Some("sdl-30-1#hw=62"), "Twin", TransportKind::Usb, InputSourceKind::Sdl3),
         ]
+    }
+
+    #[test]
+    fn saved_order_survives_start_without_the_preferred_twin() {
+        let [built_in, first_twin, preferred_twin] = w52_reorder_fixture();
+        let preferred = vec![
+            preferred_twin.physical_key.clone(),
+            built_in.physical_key.clone(),
+            first_twin.physical_key.clone(),
+        ];
+        let mut manager = ControllerSlotManager::with_saved_order(preferred.clone());
+        let streams = |result: ReconcileResult| {
+            result.slots.into_iter().map(|slot| slot.stream_id).collect::<Vec<_>>()
+        };
+
+        // The absent preferred pad neither reserves a seat nor gets discarded
+        // merely because the two visible entries are already in their order.
+        assert_eq!(streams(manager.reconcile(&[])), []);
+        assert_eq!(streams(manager.reconcile(&[first_twin.clone(), built_in.clone()])), [10, 20]);
+        assert_eq!(manager.preferred_order(), preferred);
+        let stale = manager.capture_reorder(1, 0).unwrap();
+
+        // Replug the identically named pad on a fresh reader stream.
+        let mut returned = preferred_twin;
+        returned.stream_id = 31;
+        assert_eq!(streams(manager.reconcile(&[first_twin.clone(), returned.clone(), built_in.clone()])), [31, 10, 20]);
+        assert!(!manager.confirm_reorder(stale));
+        let pressed = manager.capture_reorder(2, 1).unwrap();
+        let repeated = manager.capture_reorder(2, 1).unwrap();
+        assert!(manager.confirm_reorder(pressed));
+        assert!(!manager.confirm_reorder(repeated));
+        assert_eq!(streams(manager.reconcile(&[returned, built_in, first_twin])), [31, 20, 10]);
     }
 
     #[test]

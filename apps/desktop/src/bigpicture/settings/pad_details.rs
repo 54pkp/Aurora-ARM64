@@ -119,7 +119,6 @@ fn persist_ergonomics_change(
 
 struct SlotState {
     mgr: ControllerSlotManager,
-    seeded: bool,
     order_view: Option<OrderView>,
 }
 
@@ -127,8 +126,7 @@ fn slot_manager() -> &'static Mutex<SlotState> {
     static MGR: OnceLock<Mutex<SlotState>> = OnceLock::new();
     MGR.get_or_init(|| {
         Mutex::new(SlotState {
-            mgr: ControllerSlotManager::default(),
-            seeded: false,
+            mgr: ControllerSlotManager::with_saved_order(client::pads::slot_order()),
             order_view: None,
         })
     })
@@ -169,22 +167,9 @@ pub(super) fn reconcile_controller_slots(pads: &[DetectedController]) -> Vec<Slo
     let discovered = detected_to_discovered(pads);
     let mut st = slot_manager().lock().unwrap_or_else(|e| e.into_inner());
     let prior = st.mgr.slots().to_vec();
-    let mut slots = st.mgr.reconcile(&discovered).slots;
+    let slots = st.mgr.reconcile(&discovered).slots;
     if prior != slots {
         if let Some(view) = st.order_view.as_mut() { view.retired = true; }
-    }
-    if !st.seeded && !slots.is_empty() {
-        let persisted = client::pads::slot_order();
-        if !persisted.is_empty() {
-            let mut target = 0usize;
-            for key in &persisted {
-                if st.mgr.move_to_slot(key, target) {
-                    target += 1;
-                }
-            }
-            slots = st.mgr.slots().to_vec();
-        }
-        st.seeded = true;
     }
     slots
 }
@@ -1604,7 +1589,7 @@ mod tests {
             viewport: egui::ViewportId::ROOT, context: 22 }
     }
     fn order_fixture_state() -> SlotState {
-        SlotState { mgr: ControllerSlotManager::default(), seeded: true, order_view: None }
+        SlotState { mgr: ControllerSlotManager::default(), order_view: None }
     }
     fn order_fixture_roster(st: &mut SlotState, pads: &[DetectedController], generation: u32) -> Option<OrderRoster> {
         let slots = st.mgr.reconcile(&detected_to_discovered(pads)).slots;

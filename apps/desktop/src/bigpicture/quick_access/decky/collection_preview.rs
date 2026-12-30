@@ -605,9 +605,13 @@ impl ManualPreview {
             .map(normalize_collection_name)
             .filter(|s| !s.is_empty());
 
-        // The Installed category is available directly in the native picker;
-        // the optional query prefix combines installation with another category.
-        let by_category = category_filter.as_deref() == Some(normalize_collection_name(i18n::t!("Installed")).as_str());
+        // Only a native installed snapshot with games reserves this label.
+        // A source-supplied category with the same name remains an ordinary
+        // category when there is no such suggestion. The explicit query prefix
+        // still requires installed-app evidence in every view.
+        let by_category = self.installed.as_ref().is_some_and(|ids| !ids.is_empty())
+            && category_filter.as_deref()
+                == Some(normalize_collection_name(i18n::t!("Installed")).as_str());
         let stripped = query.strip_prefix("installed:");
         let only_installed = by_category || stripped.is_some();
         let query = stripped.unwrap_or(&query).trim();
@@ -1261,6 +1265,47 @@ mod tests {
         assert_eq!(view.selected_count(),0);
         view.installed = None;
         assert!(view.filtered_candidates().is_empty());
+    }
+
+    #[test]
+    fn installed_category_without_native_suggestion_shows_catalog_cards() {
+        let label = i18n::t!("Installed");
+        let inputs = [
+            CandidateInput {
+                name: "Catalog card".into(),
+                category: Some(label.into()),
+                appids: vec![11],
+            },
+            CandidateInput {
+                name: "Other card".into(),
+                category: Some("Graphics API".into()),
+                appids: vec![22],
+            },
+        ];
+        let visible = BTreeSet::from([11, 22]);
+        let mut view =
+            ManualPreview::new(718, Some(718), "Tech", &visible, &[], &inputs).unwrap();
+        assert!(view.categories().contains(&label));
+        view.set_filter(PreviewFilter {
+            category: Some(label.into()),
+            ..Default::default()
+        });
+
+        for installed in [None, Some(BTreeSet::new())] {
+            view.installed = installed;
+            let rows = view.filtered_candidates();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].name, "Catalog card");
+            assert_eq!(view.selected_count(), 0);
+            let mut explicit = view.filter().clone();
+            explicit.query = "installed:".into();
+            assert!(view.filtered_candidates_for(&explicit).is_empty());
+        }
+
+        view.installed = Some(BTreeSet::from([22]));
+        let rows = view.filtered_candidates();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Other card");
     }
 
     #[test]

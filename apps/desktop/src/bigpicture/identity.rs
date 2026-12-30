@@ -1178,6 +1178,59 @@ mod tests {
     }
 
     #[test]
+    fn m26c_cold_detail_waits_for_exact_catalogue_or_running_evidence() {
+        let mut s = current_personal_fixture(vec![7]);
+        let mut memory = FamilyRecheck::default();
+        // The library already has the title; an in-flight permit publication
+        // is not its current licence, and does not imply a free family copy.
+        s.apply(&license_publication(7, 41, 2, None));
+        let cold = family_detail(&s, 10, &mut memory).unwrap();
+        assert_eq!(cold.source, t!("Steam Family"));
+        assert_eq!(cold.occupancy, t!("Copy availability unknown"));
+        assert_eq!(cold.remedy, Some(FamilyRemedy::NoAction));
+        let offer = family::FamilyRecheckOffer::current_availability(&s, 10).unwrap();
+        // A stale catalogue receipt, other title, or empty notification is
+        // not the requested app's authoritative readiness readback.
+        s.apply(&license_publication(7, 41, 1, Some(&[10])));
+        s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 1, apps: vec![
+            FamilyRunningApp { app_id: 11, playing_members: vec![] },
+        ] });
+        s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 1, apps: vec![] });
+        assert_eq!(family_detail(&s, 10, &mut memory).unwrap(), cold);
+        assert!(offer.matches(&s));
+        // A current explicit row, not the request itself or display cache,
+        // permits recovery in this very same visit without a launch.
+        report(&mut s, vec![]);
+        assert!(matches!(family::inspect(&s, 10).availability, Availability::Available { .. }));
+        assert_eq!(family_detail(&s, 10, &mut memory), None);
+        assert!(!offer.matches(&s));
+        assert!(s.launch_outcome.is_none());
+    }
+
+    #[test]
+    fn m26c_exact_fresh_copy_report_retires_unknown_after_failed_launch() {
+        let mut s = current_personal_fixture(vec![7]);
+        let mut memory = FamilyRecheck::default();
+        let scope = client::LaunchScope { owner: 7, login_epoch: 41, app_id: 10,
+            turn: 1, phase: client::LaunchPhase::Prepare };
+        s.apply(&Event::LaunchScoped { scope, outcome: client::LaunchOutcome::Begun });
+        s.apply(&Event::LaunchScoped { scope, outcome: client::LaunchOutcome::Failed("synthetic refusal".into()) });
+        let denied = family_detail(&s, 10, &mut memory).unwrap();
+        assert_eq!(denied.occupancy, t!("Copy availability unknown"));
+        assert_eq!(denied.remedy, Some(FamilyRemedy::NoAction));
+        report(&mut s, vec![FamilyPlayingMember { member: 8, owner: 7 }]);
+        assert!(family_detail(&s, 10, &mut memory).unwrap().remedy.is_some());
+        report(&mut s, vec![]);
+        assert_eq!(family_detail(&s, 10, &mut memory), None,
+            "new exact availability must not remain masked by the historical failure");
+        // A subsequent invalid occupancy must withdraw the recovered route;
+        // the old success must not silently become a current grant.
+        report(&mut s, vec![FamilyPlayingMember { member: 99, owner: 7 }]);
+        let unknown = family_detail(&s, 10, &mut memory).unwrap();
+        assert_eq!(unknown.occupancy, t!("Copy availability unknown"));
+        assert!(unknown.remedy.is_some());
+    }
+    #[test]
     fn w14_family_review_requires_live_multiple_copy_scope_and_current_report() {
         let mut s = view(|_| {});
         s.apply(&Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });

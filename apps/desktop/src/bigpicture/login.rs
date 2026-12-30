@@ -334,7 +334,11 @@ fn recovery_paint_key(ctx:&egui::Context)->Id {
 // taking the data lock, including on ordinary no-input sign-in frames.
 fn clear_recovery_paint(ctx: &egui::Context) {
     let marker = recovery_paint_key(ctx);
-    ctx.data_mut(|d| d.remove::<RecoveryPaint>(marker));
+    let layout = recovery_layout_key(ctx);
+    ctx.data_mut(|d| {
+        d.remove::<RecoveryPaint>(marker);
+        d.remove::<RecoveryLayoutPaint>(layout);
+    });
 }
 
 fn read_recovery_paint(ctx: &egui::Context) -> Option<RecoveryPaint> {
@@ -372,6 +376,91 @@ fn recovery_actions_armed(ui: &Ui, bp: &BigPicture, scope: RecoveryScope) -> boo
         && ctx.current_pass_index() == 0 && !ctx.will_discard()
         && super::handoff::focused(ctx) && ui.is_enabled() && ui.is_visible()
         && bp.focus.last_dir.is_none() && !bp.focus.moved
+}
+
+// The action's physical footprint may change while its account/visit and
+// logical focus ids stay the same. Keep action admission separate from focus,
+// and drain a pointer contact that crossed a replacement through its release.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RecoveryLayoutStamp {
+    screen: LoginScreen,
+    scope: RecoveryScope,
+    scale: u32,
+    dpr: u32,
+    clip: Rect,
+    rows: [Option<Rect>; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RecoveryLayoutPaint {
+    stamp: RecoveryLayoutStamp,
+    first: u64,
+    last: u64,
+    drain_contact: bool,
+}
+
+impl RecoveryLayoutPaint {
+    fn observe(
+        prior: Option<Self>,
+        stamp: RecoveryLayoutStamp,
+        frame: u64,
+        pointer_down: bool,
+        pointer_edge: bool,
+    ) -> (Self, bool) {
+        let continuous = prior.filter(|p| {
+            p.stamp == stamp && frame >= p.last && frame - p.last <= 1
+        });
+        let retiring = continuous.is_none() || continuous.is_some_and(|p| p.drain_contact);
+        let first = continuous.map_or(frame, |p| p.first);
+        let next = Self { stamp, first, last: frame, drain_contact: retiring && pointer_down };
+        let armed = frame > first && !(retiring && (pointer_down || pointer_edge));
+        (next, armed)
+    }
+}
+
+fn recovery_layout_key(ctx: &egui::Context) -> Id {
+    Id::new(("bp-login-recovery-layout", ctx.viewport_id()))
+}
+
+fn recovery_layer_can_act(ui: &Ui) -> bool {
+    let layer = ui.layer_id();
+    ui.is_visible() && ui.is_enabled()
+        && ui.memory(|m| m.top_modal_layer().is_none_or(|top| top == layer))
+}
+
+fn recovery_layout_armed(
+    ui: &Ui,
+    screen: LoginScreen,
+    scope: RecoveryScope,
+    scale: f32,
+    clip: Rect,
+    rows: [Option<Rect>; 4],
+) -> bool {
+    let ctx = ui.ctx();
+    let key = recovery_layout_key(ctx);
+    if !recovery_layer_can_act(ui) || !super::handoff::focused(ctx) {
+        ctx.data_mut(|d| d.remove::<RecoveryLayoutPaint>(key));
+        return false;
+    }
+    if ctx.current_pass_index() != 0 || ctx.will_discard() {
+        return false;
+    }
+    let stamp = RecoveryLayoutStamp {
+        screen, scope, scale: scale.to_bits(), dpr: ctx.pixels_per_point().to_bits(), clip, rows,
+    };
+    let frame = ctx.cumulative_frame_nr();
+    let (down, edge) = ui.input(|i| {
+        (i.pointer.any_down(), i.pointer.any_pressed() || i.pointer.any_released())
+    });
+    let armed = ctx.data_mut(|d| {
+        let (next, armed) = RecoveryLayoutPaint::observe(d.get_temp(key), stamp, frame, down, edge);
+        d.insert_temp(key, next);
+        armed
+    });
+    if !armed && !down {
+        ctx.request_repaint();
+    }
+    armed
 }
 
 fn recovery_button_id(scope: RecoveryScope, base: Id, back: bool) -> Option<Id> {
@@ -714,7 +803,9 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     let input_key = Id::new(("bp-login-input-visit", ctx.viewport_id()));
     let frame = ctx.cumulative_frame_nr();
     let visit = app.login.ui_input_visit();
-    let focused = super::handoff::focused(&ctx);
+    let focused = super::handoff::focused(&ctx)
+        && (!matches!(screen_kind, LoginScreen::ConnectionError | LoginScreen::Splash)
+            || recovery_layer_can_act(ui));
     let input_armed = ctx.data_mut(|d| {
         if !focused {
             d.remove::<LoginInputPaint>(input_key);
@@ -2072,10 +2163,16 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
         .zip([ink.text,ink.dim,ink.faint,ink.text]) {
         paint::line_galley(&p,pos2(cx,layout.top+top),Align2::CENTER_TOP,label,galley,color);
     }
-    let armed = recovery_actions_armed(ui, bp, scope);
+    let clip = ui.clip_rect().intersect(f.view);
+    let mut rows = [None; 4];
+    for (slot, rect) in rows[..3].iter_mut().zip(layout.buttons.iter().copied()) {
+        *slot = Some(rect);
+    }
+    rows[3] = err.offline_ready.then_some(layout.notice);
+    let layout_armed = recovery_layout_armed(ui, LoginScreen::ConnectionError, scope, s, clip, rows);
+    let armed = layout_armed && recovery_actions_armed(ui, bp, scope);
 
     let mut actions = crate::offline_ui::ConnectionActions::default();
-    let clip = ui.clip_rect().intersect(f.view);
     for ((id, icon, label, kind, action), rect) in buttons.into_iter().zip(layout.buttons) {
         let Some(action_id) = recovery_button_id(scope, id, action == Choice::Back) else {
             // Keep the disabled reference shape without registering a dead
@@ -2507,7 +2604,9 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, scope: RecoveryS
     let scoped_offline = splash_offline_id().with(scope);
     let scoped_cancel = splash_cancel_id().with(scope);
     let clip = ui.clip_rect().intersect(f.view);
-    let armed = recovery_actions_armed(ui, bp, scope);
+    let layout_armed = recovery_layout_armed(ui, LoginScreen::Splash, scope, s, clip,
+        [offline_r, Some(cancel_r), None, None]);
+    let armed = layout_armed && recovery_actions_armed(ui, bp, scope);
     let offline_clicked = offline_r.is_some_and(|r| {
         pill_btn(bp, ui, f, scoped_offline, r, Some(icons::PLUGS), t!("Start in offline mode"), Kind::Primary)
             && armed && r.is_positive() && clip.contains_rect(r)
@@ -2653,6 +2752,48 @@ fn w52_splash_recovery_requires_the_current_paint_and_reports_offline_loading() 
     assert_eq!(splash_heading(Some("Fixture"), true, true), format!("{} · Fixture", t!("Offline mode")));
     assert_eq!(splash_heading(None, true, true), t!("Offline mode"));
     assert_eq!(splash_heading(None, false, true), t!("Connecting to Steam…"));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_relogin_reflow_retires_old_contacts_and_accepts_new_input() {
+    let first = RecoveryLayoutStamp {
+        screen: LoginScreen::ConnectionError,
+        scope: (42, Some(7), true),
+        scale: 1.0_f32.to_bits(),
+        dpr: 1.0_f32.to_bits(),
+        clip: Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0)),
+        rows: [Some(Rect::from_min_size(pos2(40.0, 200.0), vec2(200.0, 56.0))), None, None, None],
+    };
+    let mut moved = first;
+    moved.rows[0] = first.rows[0].map(|r| r.translate(vec2(100.0, 0.0)));
+    for next in [
+        moved,
+        RecoveryLayoutStamp { scale: 1.42_f32.to_bits(), ..first },
+        RecoveryLayoutStamp { dpr: 1.5_f32.to_bits(), ..first },
+        RecoveryLayoutStamp { clip: first.clip.shrink(10.0), ..first },
+        RecoveryLayoutStamp { scope: (42, Some(8), true), ..first },
+        RecoveryLayoutStamp { screen: LoginScreen::Splash, ..first },
+    ] {
+        let (painted, armed) = RecoveryLayoutPaint::observe(None, first, 10, false, false);
+        assert!(!armed);
+        let (held, armed) = RecoveryLayoutPaint::observe(Some(painted), first, 11, true, true);
+        assert!(armed);
+        let (reflow, armed) = RecoveryLayoutPaint::observe(Some(held), next, 12, true, false);
+        assert!(!armed);
+        let (more_held, armed) = RecoveryLayoutPaint::observe(Some(reflow), next, 13, true, false);
+        assert!(!armed);
+        let (released, armed) = RecoveryLayoutPaint::observe(Some(more_held), next, 14, false, true);
+        assert!(!armed);
+        let (fresh, armed) = RecoveryLayoutPaint::observe(Some(released), next, 15, true, true);
+        assert!(armed);
+        assert!(RecoveryLayoutPaint::observe(Some(fresh), next, 16, false, true).1);
+    }
+    let (old, _) = RecoveryLayoutPaint::observe(None, first, 20, false, false);
+    assert!(!RecoveryLayoutPaint::observe(Some(old), first, 22, false, true).1,
+        "an unpainted/covered frame cannot lend its action witness");
+    assert!(!RecoveryLayoutPaint::observe(Some(old), first, 20, false, true).1,
+        "a same-frame repaint cannot re-arm the entry gesture");
 }
 
 #[cfg(test)]

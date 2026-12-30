@@ -1729,11 +1729,43 @@ pub(super) enum AdmittedRankId {
 
 pub(super) type AdmittedRankInput<'a> = (&'a str, Vec<&'a str>, bool);
 
+/// Compile a destination-to-source ranking to swaps once. Reapplying a hot
+/// order to fresh live cards needs no second full-length vector.
+pub(super) struct AdmittedRankOrder {
+    len: usize,
+    swaps: Vec<(usize, usize)>,
+}
+
+impl AdmittedRankOrder {
+    fn new(mut order: Vec<usize>) -> Self {
+        let len = order.len();
+        let mut swaps = Vec::new();
+        for i in 0..len {
+            let mut current = i;
+            while order[current] != i {
+                let next = order[current];
+                order[current] = current;
+                swaps.push((current, next));
+                current = next;
+            }
+            order[current] = current;
+        }
+        Self { len, swaps }
+    }
+
+    pub(super) fn apply<T>(&self, rows: &mut [T]) {
+        debug_assert_eq!(self.len, rows.len());
+        for &(a, b) in &self.swaps {
+            rows.swap(a, b);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AdmittedRankMemo {
     query: String,
     rows: Vec<(AdmittedRankId, String, Vec<String>, bool)>,
-    order: std::sync::Arc<[usize]>,
+    order: std::sync::Arc<AdmittedRankOrder>,
 }
 
 #[derive(Clone, Default)]
@@ -1753,7 +1785,7 @@ impl AdmittedRankCache {
         ids: &[AdmittedRankId],
         rows: &[AdmittedRankInput<'_>],
         rank: impl FnOnce() -> Vec<usize>,
-    ) -> std::sync::Arc<[usize]> {
+    ) -> std::sync::Arc<AdmittedRankOrder> {
         debug_assert_eq!(ids.len(), rows.len());
         if let Some(old) = &self.0
             && old.query == query
@@ -1767,7 +1799,7 @@ impl AdmittedRankCache {
             return std::sync::Arc::clone(&old.order);
         }
 
-        let order: std::sync::Arc<[usize]> = rank().into();
+        let order = std::sync::Arc::new(AdmittedRankOrder::new(rank()));
         // A one-projection memo with a finite lifetime and size; never keep
         // an unbounded catalog or accumulate queries, titles or alias rows.
         let mut bytes = query.len();
@@ -1842,6 +1874,27 @@ mod admitted_rank_cache_tests {
     }
 
     #[test]
+    fn cached_rank_swaps_reorder_fresh_cards_and_refresh_when_query_or_rows_change() {
+        use AdmittedRankId::*;
+        let mut memo = AdmittedRankCache::default();
+        let ids = [Library(1), Store(1), Friend(1), Library(2), Store(2)];
+        let rows = [("Blue", vec![], false), ("Blue", vec![], false),
+            ("Blue", vec![], false), ("Blue", vec![], false), ("Blue", vec![], false)];
+        let first = memo.order("Blue", &ids, &rows, || vec![2, 4, 1, 3, 0]);
+        let same = memo.order("Blue", &ids, &rows, || panic!("identical reply must not rank again"));
+        assert!(std::sync::Arc::ptr_eq(&first, &same));
+        let mut post_reply = [10, 20, 30, 40, 50];
+        same.apply(&mut post_reply);
+        assert_eq!(post_reply, [30, 50, 20, 40, 10]);
+        let shortened = memo.order("B", &ids, &rows, || vec![4, 3, 2, 1, 0]);
+        let mut new_titles = [10, 20, 30, 40, 50];
+        shortened.apply(&mut new_titles);
+        assert_eq!(new_titles, [50, 40, 30, 20, 10]);
+        memo.clear();
+        assert!(!std::sync::Arc::ptr_eq(&shortened, &memo.order("B", &ids, &rows, || (0..5).collect())));
+    }
+
+    #[test]
     fn rank_cache_refuses_over_budget_without_hiding_live_rows() {
         let large = "x".repeat(AdmittedRankCache::MAX_TEXT + 1);
         let mut memo = AdmittedRankCache::default();
@@ -1851,7 +1904,9 @@ mod admitted_rank_cache_tests {
                 passes.set(passes.get() + 1);
                 vec![0]
             });
-            assert_eq!(order.as_ref(), &[0]);
+            let mut fresh = [0];
+            order.apply(&mut fresh);
+            assert_eq!(fresh, [0]);
         }
         assert_eq!(passes.get(), 2);
         assert!(memo.0.is_none());

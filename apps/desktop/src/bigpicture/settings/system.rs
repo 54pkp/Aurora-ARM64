@@ -1975,7 +1975,7 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
         // First capture the unchanged legacy [build version, source]
         // prefix plus batteries/network; insert policy after it.
         out.insert(0, Row::Info { label: t!("Wi-Fi").into(), value: bp.sys_status.wifi_detail().into() });
-        out.insert(0, Row::Info { label: t!("Battery").into(), value: bp.sys_status.battery_detail() });
+        out.insert(0, Row::Info { label: t!("Battery").into(), value: super::super::system::power::frame_battery_snapshot(ctx, &bp.sys_status).detail });
         let rehearsal = update_rehearsal_rows(ctx, crate::updater::update_rehearsal_enabled(), bp.in_game(), f.app.demo,
             crate::updater::run_isolated_update_recovery_rehearsal);
         out = update_summary_with_rehearsal(out, 4, updates, manual, steam_skin && !bp.in_game(), _gap2_system, rehearsal);

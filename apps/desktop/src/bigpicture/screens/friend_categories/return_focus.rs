@@ -1,6 +1,6 @@
 //! Logical category return address. It stores no display name, ordinal or
 //! rectangle; only the current roster may give the address a live geometry.
-use super::{Partition, Revision, header_id, row_id, same_session};
+use super::{Partition, Revision, header_id, row_id, same_session, valid_revision};
 use egui::Id;
 
 #[derive(Clone, Copy)]
@@ -29,7 +29,8 @@ impl Origin {
     /// collapsed status header), not a similarly named category/member.
     pub(in super::super) fn destination_projected(self,current:Option<Revision>,
         exact:Option<Id>,header:Option<Id>,collapsed:bool,ordinary:Option<Id>,neutral:Id)->Id {
-        if !current.is_some_and(|r|same_session(self.revision,r)) {return neutral;}
+        if !valid_revision(self.revision)
+            || !current.is_some_and(|r|valid_revision(r)&&same_session(self.revision,r)) {return neutral;}
         if let Some(row)=exact.filter(|_| !collapsed) {return row;}
         if collapsed && let Some(header)=header {return header;}
         ordinary.or(header).unwrap_or(neutral)
@@ -69,8 +70,52 @@ mod tests {
         assert_eq!(category.destination_projected(Some(live),None,None,false,Some(moved),neutral),moved);
         assert_eq!(category.destination_projected(Some(live),None,Some(group),true,Some(moved),neutral),group);
         assert_eq!(ordinary.destination_projected(Some(live),None,None,false,Some(moved),neutral),moved);
-        for invalid in [None,Some((7,8,10,11)),Some((99,8,9,11))] {
+        for invalid in [None,Some((7,8,10,11)),Some((99,8,9,11)),Some((7,8,9,0))] {
             assert_eq!(ordinary.destination_projected(invalid,Some(exact),Some(group),false,Some(moved),neutral),neutral);
+        }
+    }
+
+    #[test]
+    fn m26b_friend_return_uses_visible_projection_after_reorder_and_offline_filter() {
+        use super::super::{Group, Member, project, valid_revision};
+        use crate::app::FriendCategoryPrefs;
+
+        let cold = (1, 2, 0, 1);
+        let updated = (1, 2, 0, 2);
+        let group = Group { id: 258, name: "same".into(), members: vec![29, 17] };
+        let other = Group { id: 2, name: "same".into(), members: vec![17] };
+        let member = |sid, offline| Member { sid, offline: Some(offline), game_block: false };
+        let prefs = FriendCategoryPrefs {
+            hide_offline_in_categories: true,
+            hide_categorized_in_main: true,
+        };
+        let origin = Origin::new(cold, 258, 17);
+        let neutral = Id::new("synthetic-friends-tab");
+        for (revision, offline, expected) in [
+            (Some(cold), false, row_id(cold, Partition::Category(258), 17)),
+            (Some(updated), true, row_id(updated, Partition::Ordinary(Some(2)), 17)),
+            (Some((1, 3, 2, 1)), false, neutral),
+            (Some((9, 4, 0, 1)), false, neutral),
+            (Some((1, 2, 0, 0)), false, neutral),
+            (None, false, neutral),
+        ] {
+            let plan = project(revision, &[other.clone(), group.clone()],
+                &[member(29, false), member(17, offline)], prefs, true, false);
+            let Partition::Category(category) = origin.partition else { unreachable!() };
+            let section = plan.groups.iter().find(|section| section.id == category);
+            let visible = section.is_some_and(|section| section.members.contains(&origin.member));
+            let exact = revision.filter(|_| visible).map(|r| row_id(r,origin.partition,origin.member));
+            let header = revision.filter(|_| section.is_some()).map(|r| header_id(r,category));
+            let ordinary = revision.filter(|r| valid_revision(*r) && plan.ordinary.contains(&origin.member))
+                .map(|r| row_id(r,Partition::Ordinary(Some(if offline {2} else {1})),origin.member));
+            assert_eq!(origin.destination_projected(revision,exact,header,false,ordinary,neutral), expected);
+            if revision == Some(updated) {
+                assert!(plan.ordinary.contains(&17)); // Hidden from categories is not removed from Friends.
+                assert_eq!(origin.destination_projected(revision,exact,header,true,ordinary,neutral),
+                    header_id(updated,258)); // A collapsed original category still owns its header.
+                assert_eq!(origin.destination(revision,section.is_some(),visible,false,neutral),
+                    header_id(updated,258)); // Same header fallback if ordinary row is unavailable.
+            }
         }
     }
 

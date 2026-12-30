@@ -270,6 +270,57 @@ impl Battery {
     }
 }
 
+impl Battery {
+    pub(crate) fn ui_detail(self, phase: Option<Charge>, low: Option<bool>) -> String {
+        match self {
+            Battery::Unknown => t!("Battery unavailable").into(),
+            Battery::Absent => t!("No system battery").into(),
+            Battery::Present { percent, charge: original_charge, details } => {
+                let charge = phase.unwrap_or(original_charge);
+                let percent = percent.filter(|&p| p <= 100);
+                let state = match charge {
+                    Charge::Charging => t!("Charging"),
+                    Charge::Full => t!("Fully charged"),
+                    Charge::Stopped => t!("Not charging"),
+                    Charge::Discharging => t!("Discharging"),
+                    Charge::Unknown => t!("Charge status unknown"),
+                };
+                let level = percent.map_or_else(|| t!("Level unknown").to_string(), |p| format!("{p}%"));
+                let mut text = format!("{level} · {state}");
+                if details.fault {
+                    text.push_str(" · ");
+                    text.push_str(t!("Battery fault"));
+                } else {
+                    if low.unwrap_or_else(|| self.alert()) {
+                        text.push_str(" · ");
+                        text.push_str(t!("Low battery"));
+                    }
+                    if let Some(seconds) = details.seconds.filter(|_| phase.is_none() || (charge == original_charge && matches!(charge, Charge::Charging | Charge::Discharging))) {
+                        let estimate = match (charge, seconds < 60) {
+                            (Charge::Charging, true) => t!("Full in under a minute").to_string(),
+                            (_, true) => t!("Under a minute left").to_string(),
+                            (Charge::Charging, false) => t!("Full in about {time}", time = t!("{n} min", n = (seconds + 30) / 60)),
+                            (_, false) => t!("About {time} left", time = t!("{n} min", n = (seconds + 30) / 60)),
+                        };
+                        text.push_str(" · ");
+                        text.push_str(&estimate);
+                    }
+                }
+                if !details.fault
+                    && let Some(mw) = details.display_mw(charge)
+                {
+                    text.push_str(&format!(" · {:.1} W", mw as f32 / 1000.0));
+                }
+                if let Some(temp) = details.tenths {
+                    text.push_str(&format!(" · {:.1} °C", f32::from(temp) / 10.0));
+                }
+                text
+            }
+        }
+    }
+
+}
+
 impl SystemStatus {
     pub(crate) fn battery_alert(&self) -> bool {
         self.health.battery.alert()
@@ -339,49 +390,7 @@ impl SystemStatus {
     }
 
     pub(crate) fn battery_detail(&self) -> String {
-        match self.health.battery {
-            Battery::Unknown => t!("Battery unavailable").into(),
-            Battery::Absent => t!("No system battery").into(),
-            Battery::Present { percent, charge, details } => {
-                let state = match charge {
-                    Charge::Charging => t!("Charging"),
-                    Charge::Full => t!("Fully charged"),
-                    Charge::Stopped => t!("Not charging"),
-                    Charge::Discharging => t!("Discharging"),
-                    Charge::Unknown => t!("Charge status unknown"),
-                };
-                let level = percent.map_or_else(|| t!("Level unknown").to_string(), |p| format!("{p}%"));
-                let mut text = format!("{level} · {state}");
-                if details.fault {
-                    text.push_str(" · ");
-                    text.push_str(t!("Battery fault"));
-                } else {
-                    if self.battery_alert() {
-                        text.push_str(" · ");
-                        text.push_str(t!("Low battery"));
-                    }
-                    if let Some(seconds) = details.seconds {
-                        let estimate = match (charge, seconds < 60) {
-                            (Charge::Charging, true) => t!("Full in under a minute").to_string(),
-                            (_, true) => t!("Under a minute left").to_string(),
-                            (Charge::Charging, false) => t!("Full in about {time}", time = t!("{n} min", n = (seconds + 30) / 60)),
-                            (_, false) => t!("About {time} left", time = t!("{n} min", n = (seconds + 30) / 60)),
-                        };
-                        text.push_str(" · ");
-                        text.push_str(&estimate);
-                    }
-                }
-                if !details.fault
-                    && let Some(mw) = details.display_mw(charge)
-                {
-                    text.push_str(&format!(" · {:.1} W", mw as f32 / 1000.0));
-                }
-                if let Some(temp) = details.tenths {
-                    text.push_str(&format!(" · {:.1} °C", f32::from(temp) / 10.0));
-                }
-                text
-            }
-        }
+        self.health.battery.ui_detail(None, None)
     }
 
     pub(crate) fn header_wifi_readback(&self)->(Option<u8>,bool) {
@@ -1644,14 +1653,21 @@ pub(crate) struct QamBatteryReadback {
 }
 
 impl BatteryReadback {
-    fn qam_at(self, now: Instant, wake_epoch: u64) -> Option<QamBatteryReadback> {
-        if self.stamp.wake_epoch != wake_epoch {
-            return None;
-        }
+    fn remaining_at(self, now: Instant, wake_epoch: u64) -> Option<Duration> {
+        if self.stamp.wake_epoch != wake_epoch { return None; }
         let age = now.checked_duration_since(self.stamp.started)?;
-        if age >= HUD_PACK_TICKET_AGE {
-            return None;
-        }
+        HUD_PACK_TICKET_AGE.checked_sub(age).filter(|d| !d.is_zero())
+    }
+
+    /// One accepted sample, including explicit absence or unknown. Keep the
+    /// original expiry; the UI never borrows a second read or restamps it.
+    fn ui_at(self, now: Instant, wake_epoch: u64) -> Option<(Battery, Option<QamBatteryReadback>, Duration)> {
+        let remaining = self.remaining_at(now, wake_epoch)?;
+        Some((self.battery, self.qam_at(now, wake_epoch), remaining))
+    }
+
+    fn qam_at(self, now: Instant, wake_epoch: u64) -> Option<QamBatteryReadback> {
+        self.remaining_at(now, wake_epoch)?;
         let Battery::Present { percent, charge, details } = self.battery else {
             return None;
         };
@@ -1686,6 +1702,18 @@ impl BatteryReadback {
 static PACK_CACHE: Mutex<Option<BatteryReadback>> = Mutex::new(None);
 
 impl SystemStatus {
+    /// Read-only copy from the same accepted worker ticket as QAM. Absence is
+    /// not inferred from an expired, contended or missing cache.
+    pub(crate) fn latest_ui_battery_readback() -> Option<(Battery, Option<QamBatteryReadback>, Duration)> {
+        #[cfg(not(test))]
+        {
+            let sample = (*PACK_CACHE.try_lock().ok()?)?;
+            sample.ui_at(Instant::now(), crate::odin_resume::recovery::global_wake_epoch())
+        }
+        #[cfg(test)]
+        { None }
+    }
+
     /// Copy the original worker sample, never start a probe or consult the
     /// directionless legacy ETA helper. Its age and resume epoch cannot renew.
     pub(crate) fn latest_qam_battery_readback() -> Option<QamBatteryReadback> {
@@ -2661,6 +2689,57 @@ mod pack_power_tests {
         assert!(sample(2,2).qam_at(now,3).is_none());
         assert_eq!(sample(3,2).qam_at(now,3).unwrap().active_charge, None);
         assert!(sample(2,2).qam_at(now + std::time::Duration::from_secs(15), 2).is_none());
+    }
+
+    #[test]
+    fn w52_m26a_internal_battery_ui_snapshot_rejects_mixed_pack_phase_and_stale_ticket() {
+        use super::{Battery, BatteryReadback, Charge, Details, HostReadStamp, sysfs_supplies};
+        use super::super::{armada_power::ActiveChargeReadback, hardware_info::BatteryStatus as Phase,
+            power::{BatteryUiSnapshot, HeaderBatteryKind as Kind}};
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let stamp = HostReadStamp { started: now, wake_epoch: 3 };
+        let internal = "POWER_SUPPLY_NAME=battery\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_SCOPE=System\nPOWER_SUPPLY_CAPACITY=18\nPOWER_SUPPLY_STATUS=Discharging";
+        let peripheral = "POWER_SUPPLY_NAME=controller\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_SCOPE=Device\nPOWER_SUPPLY_CAPACITY=99\nPOWER_SUPPLY_STATUS=Charging";
+        let absent = |battery| BatteryReadback { stamp, battery };
+        let project = |readback: BatteryReadback| {
+            let (battery, pack, remaining) = readback.ui_at(now, 3).unwrap();
+            assert_eq!(remaining, Duration::from_secs(15));
+            BatteryUiSnapshot::from_worker(battery, pack)
+        };
+        for rows in [[Some(internal), Some(peripheral)], [Some(peripheral), Some(internal)]] {
+            let v = project(absent(sysfs_supplies(rows)));
+            assert_eq!((v.display.percent, v.display.kind, v.phase), (Some(18), Kind::Low, Phase::Discharging));
+            assert!(v.display.low_level() && v.detail.contains("18%"));
+            assert!(!v.detail.contains("99%"));
+        }
+        let charging = |charge, ac, receipt, percent| absent(Battery::Present {
+            percent, charge, details: Details { vpower_ac: ac, active_charge: receipt,
+                ..Default::default() },
+        });
+        // Same percent does not make independent phase or threshold receipts identical.
+        let wrong = Some((3, ActiveChargeReadback { threshold_pct: 80, status: Phase::Charging, ac: Some(true) }));
+        let drained = project(charging(Charge::Discharging, Some(false), wrong, Some(18)));
+        assert_eq!((drained.display.kind, drained.phase, drained.display.charge_limit), (Kind::Low, Phase::Discharging, None));
+        assert!(!drained.display.green());
+        let charged = project(charging(Charge::Charging, Some(true), wrong, Some(18)));
+        assert_eq!((charged.display.kind, charged.phase, charged.display.charge_limit), (Kind::Charging, Phase::Charging, Some(80)));
+        assert!(charged.display.green() && !charged.display.low_level());
+        let ambiguous = project(charging(Charge::Charging, Some(false), wrong, Some(18)));
+        assert_eq!((ambiguous.phase, ambiguous.display.charge_limit), (Phase::Unknown, None));
+        assert!(!ambiguous.display.green());
+        let no_ac = project(charging(Charge::Charging, None, None, Some(18)));
+        assert_eq!((no_ac.display.kind, no_ac.phase), (Kind::Charging, Phase::Charging));
+        assert!(!no_ac.display.green());
+        let no_level = project(charging(Charge::Stopped, Some(true), None, None));
+        assert_eq!((no_level.display.percent, no_level.display.kind), (None, Kind::Stopped));
+        assert_eq!(project(absent(Battery::Absent)).display.kind, Kind::Absent);
+        assert_eq!(project(absent(Battery::Unknown)).display.kind, Kind::Unknown);
+        for value in [Battery::Absent, Battery::Unknown, sysfs_supplies([Some(internal)])] {
+            assert!(absent(value).ui_at(now, 4).is_none());
+            assert!(absent(value).ui_at(now + Duration::from_secs(15), 3).is_none());
+            assert!(absent(value).ui_at(now - Duration::from_nanos(1), 3).is_none());
+        }
     }
 
     #[test]

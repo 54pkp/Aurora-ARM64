@@ -28,7 +28,7 @@ use client::download::{TransferActivity, TransferPause, TransferReadback};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) use super::download_rate::qualify_transfer_rates;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-use super::download_rate::{observed_rate_label, observed_wire_rate};
+use super::download_rate::{measured_transfer_progress, observed_rate_label, observed_wire_rate};
 #[cfg(test)]
 use super::qualify_top_rates;
 
@@ -609,15 +609,17 @@ fn reviewed_transfer_metrics_with_units(
     } else {
         (t!("Disk"), sample.disk)
     };
-    let total = amount.total.filter(|&total| total > 0 && amount.done <= total);
-    let fraction = total.map_or(0.0, |total| (amount.done as f64 / total as f64) as f32);
-    let bytes_line = match total {
-        Some(total) => {
+    let measured = amount.total.and_then(|total| {
+        measured_transfer_progress(amount.done, total)
+            .map(|(fraction, percent)| (total, fraction, percent))
+    });
+    let fraction = measured.map_or(0.0, |(_, fraction, _)| fraction);
+    let bytes_line = match measured {
+        Some((total, _, percent)) => {
             let done_text = ui::bytes(amount.done);
             let total_text = ui::bytes(total);
             if amount.done == total { format!("{axis} {done_text} / {total_text}") }
             else {
-                let percent = u128::from(amount.done) * 100 / u128::from(total);
                 if done_text == total_text {
                     format!("{axis} {percent}%  ·  {} / {total} {}", amount.done, t!("B"))
                 } else { format!("{axis} {percent}%  ·  {done_text} / {total_text}") }
@@ -633,7 +635,7 @@ fn reviewed_transfer_metrics_with_units(
     { sample.disk_bps } else { 0 };
     // The badge already states Paused. No second pause label, stale rate or ETA.
     let rate_eta_line = transfer_rate_eta_line(net, disk, sample.eta_seconds, network_rate, disk_rate);
-    TransferMetrics { fraction, known_total: total.is_some(), bytes_line, rate_eta_line }
+    TransferMetrics { fraction, known_total: measured.is_some(), bytes_line, rate_eta_line }
 }
 
 fn render_transfer_metrics(
@@ -2459,6 +2461,39 @@ mod tests {
         let resumed = render(&d, QueueVisualState::Active, None);
         assert_eq!(resumed.bytes_line, held.bytes_line);
         assert!(resumed.rate_eta_line.is_empty());
+    }
+
+    #[test]
+    fn w52_review_near_full_download_switches_axes_without_stale_speed() {
+        let mut raw = DownloadStatus { app_id: 42, phase: Phase::Downloading,
+            downloaded: u64::MAX - 1, download_total: u64::MAX, speed: 1,
+            disk_done: 13, disk_total: 100, ..Default::default() };
+        let readback = client::download::transfer_readback;
+        let live = qualify_transfer_rates(readback(&raw, true, None), Some((1, 0)));
+        let shown = reviewed_transfer_metrics(live, QueueVisualState::Active, Some("wire-live"));
+        assert!(shown.known_total && shown.fraction < 1.0 && shown.bytes_line.contains("99%"));
+        assert!(shown.rate_eta_line.contains("wire-live"));
+
+        let paused = qualify_transfer_rates(readback(&raw, true, Some(TransferPause::Storage)), Some((1, 0)));
+        let shown = reviewed_transfer_metrics(paused, QueueVisualState::Paused, Some("wire-old"));
+        assert!(shown.fraction < 1.0 && shown.rate_eta_line.is_empty());
+
+        let reconnected = qualify_transfer_rates(readback(&raw, true, None), None);
+        let shown = reviewed_transfer_metrics(reconnected, QueueVisualState::Active, Some("wire-old"));
+        assert!(shown.fraction < 1.0 && shown.rate_eta_line.is_empty());
+
+        raw.downloaded = 9;
+        raw.download_total = 0;
+        let unknown = qualify_transfer_rates(readback(&raw, true, None), Some((1, 0)));
+        let shown = reviewed_transfer_metrics(unknown, QueueVisualState::Active, None);
+        assert!(!shown.known_total && shown.fraction == 0.0 && unknown.eta_seconds.is_none());
+
+        raw.phase = Phase::Verifying;
+        let validating = qualify_transfer_rates(readback(&raw, true, None), Some((0, 0)));
+        let shown = reviewed_transfer_metrics(validating, QueueVisualState::Active, Some("wire-old"));
+        assert!(shown.bytes_line.starts_with(t!("Disk")) && shown.bytes_line.contains("13%"));
+        assert_eq!(shown.fraction, 0.13);
+        assert!(shown.rate_eta_line.is_empty());
     }
 
     #[test]

@@ -39,7 +39,7 @@ pub(in crate::bigpicture) fn valid_reply(text: &str) -> bool {
 
 // The local keyboard's Done is review-only. A composition, physical
 // edit, or mixed overlay batch must not promote a draft in that same frame.
-fn detail_reply_review_allowed(
+fn reply_review_allowed(
     submitted: bool, single: bool, composing_before: bool, composing_after: bool,
     unchanged: bool, physical_edit: bool,
 ) -> bool {
@@ -48,8 +48,10 @@ fn detail_reply_review_allowed(
 
 #[cfg(test)]
 #[test]
-fn w52_detail_reply_candidate_review_requires_its_own_later_edge() {
-    assert!(detail_reply_review_allowed(true, true, false, false, true, false));
+fn w52_thread_reply_candidate_review_requires_its_own_later_edge() {
+    assert!(reply_review_allowed(true, true, false, false, true, false));
+    // A same-text physical edit can preserve bytes but still owns this frame.
+    assert!(!reply_review_allowed(true, true, false, false, true, true));
     for (submitted, single, composing_before, composing_after, unchanged, physical_edit) in [
         (false,true,false,false,true,false),
         (true,false,false,false,true,false),
@@ -58,7 +60,7 @@ fn w52_detail_reply_candidate_review_requires_its_own_later_edge() {
         (true,true,false,false,false,false),
         (true,true,false,false,true,true),
     ] {
-        assert!(!detail_reply_review_allowed(submitted,single,composing_before,composing_after,unchanged,physical_edit));
+        assert!(!reply_review_allowed(submitted,single,composing_before,composing_after,unchanged,physical_edit));
     }
 }
 
@@ -204,12 +206,9 @@ impl Actions {
             for op in ops {
                 let out=osk::apply_overlay_action(&mut ed.keyboard,&mut self.draft,op,Some(LIMIT),false);
                 if out.hide { close=true; break; }
-                let review = if detail {
-                    detail_field.is_some() && detail_reply_review_allowed(out.submitted, single, composing,
-                        ed.keyboard.composing(), before==self.draft, ed.keyboard.physical_draft_frame(ctx))
-                } else {
-                    out.submitted && single && !composing && !ed.keyboard.composing() && before==self.draft
-                };
+                let review = (!detail || detail_field.is_some())
+                    && reply_review_allowed(out.submitted, single, composing,
+                        ed.keyboard.composing(), before == self.draft, ed.keyboard.physical_draft_frame(ctx));
                 if review { apply=true; break; }
                 // Never use out.request_paste/copy/cut: no current provider receipt.
             }

@@ -7,6 +7,13 @@ mod deferred_time;
 
 fn valid(time: LocalClockTime) -> bool { time.hour < 24 && time.minute < 60 }
 
+/// Poll a resident admitted queue only when its actual actor is idle and current.
+/// Neither a deferred offer nor a held/manual/sleep-paused worker counts as a row.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn idle_admitted_wake(online_owner: bool, idle: bool, queue_ready: bool, queued: bool) -> bool {
+    online_owner && idle && queue_ready && queued
+}
+
 /// The settings adapter uses None for an inactive window. Malformed or
 /// equal active endpoints and unavailable wall time cannot grant admission.
 pub(crate) fn allows(policy: &ThrottlePolicy, now: impl FnOnce() -> Option<LocalClockTime>) -> bool {
@@ -326,6 +333,42 @@ mod tests {
         for trigger in [DownloadTriggerKind::Manual, DownloadTriggerKind::AdmittedBackground] {
             assert!(evaluate_throttle(&p, &ThrottleContext { trigger, ..Default::default() }).is_allowed());
         }
+    }
+
+    #[test]
+    fn m26a_overnight_sleep_reconnect_and_explicit_queue_priority_stay_separate() {
+        use std::collections::VecDeque;
+        let scope = sample_scope();
+        let next = release(77);
+        let mut book = AutomaticUpdateBook::default();
+        let policy = ThrottlePolicy { allowed_window: Some(ScheduleWindow::from_hours(22, 6)), ..Default::default() };
+        let old = book.publish(scope.owner, scope.login_epoch, 42, Some(next.clone())).unwrap();
+        let mut plan = DeferredAutomatic::new(scope, old.clone(), native_request(), next.clone());
+        let utc = |_| Some(0);
+        assert!(plan.arm((&policy, 1), 21 * 3600 + 59 * 60, utc));
+        assert_eq!(plan.deadline().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 22 * 3600);
+        assert!(!idle_admitted_wake(true, true, true, false)); // an offer is not a resident row
+        assert!(!plan.arm((&policy, 1), 25 * 3600, utc)); // wake after midnight; don't replay the old deadline
+        assert!(plan.deadline().is_none());
+
+        book.retain_pending(|_, _, _| false); // original transport retired
+        let fresh_scope = AdmissionScope { login_epoch: scope.login_epoch + 1, generation: scope.generation + 1, ..scope };
+        let fresh = book.publish(fresh_scope.owner, fresh_scope.login_epoch, 42, Some(next.clone())).unwrap();
+        let queue = std::cell::RefCell::new(VecDeque::from([7]));
+        assert!(!old.admit(fresh_scope, 42, Some(&next), || panic!("retired offer cannot write")));
+        assert!(fresh.admit(fresh_scope, 42, Some(&next), || {
+            admit(&policy, || clock(1, 0), || queue.borrow_mut().push_back(42)).is_some()
+        }));
+        queue.borrow_mut().swap(0, 1); // checked Download now acts on a resident row only
+        assert!(!idle_admitted_wake(false, true, true, true)); // offline
+        assert!(!idle_admitted_wake(true, false, true, true)); // manually paused worker is still active
+        assert!(!idle_admitted_wake(true, true, false, true)); // waiting for catalog or valid queue
+        assert!(idle_admitted_wake(true, true, true, true));
+        assert_eq!(queue.borrow().front(), Some(&42)); // transient busy check doesn't consume it
+        assert_eq!(queue.borrow_mut().pop_front(), Some(42)); // same resident row when the copy becomes available
+        assert!(!fresh.admit(fresh_scope, 42, Some(&next), || panic!("admitted once")));
+        assert_eq!(queue.borrow_mut().pop_front(), Some(7));
+        assert!(!idle_admitted_wake(true, true, true, !queue.borrow().is_empty()));
     }
 
     fn sample_scope() -> AdmissionScope { AdmissionScope { owner: 12, login_epoch: 4, generation: 9 } }
