@@ -2111,4 +2111,40 @@ mod tests {
         assert!(refresh.received(flap3));
         assert!(refresh.can_publish(true));
     }
+
+    #[test]
+    fn w52_m27v_offline_startup_reasons_stay_exact_across_account_switch_and_ephemeral() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("account.json");
+        let alice = (7u64 << 32) + 701;
+        let bob = (7u64 << 32) + 702;
+
+        // Uncached account yields an exact non-retryable startup reason requiring online sign-in.
+        let uncached = inspect_account_at(&path, alice, "alice").unwrap_err();
+        assert_eq!(uncached, OfflineUnavailable::NoCachedAccount);
+        assert!(OfflineUnavailable::is_startup_reason(uncached.reason()));
+        assert!(!uncached.is_retryable());
+
+        // Switching to another account against Alice's cache yields AccountMismatch,
+        // never Alice's snapshot or a retryable error.
+        let snapshot = serde_json::json!({
+            "steam_id": alice,
+            "account": "alice",
+            "saved": 1_700_000_000,
+            "apps": []
+        });
+        std::fs::write(&path, snapshot.to_string()).unwrap();
+        assert!(inspect_account_at(&path, alice, "ALICE").is_ok());
+        let switched = inspect_account_at(&path, bob, "bob").unwrap_err();
+        assert_eq!(switched, OfflineUnavailable::AccountMismatch);
+        assert!(OfflineUnavailable::is_startup_reason(switched.reason()));
+        assert!(!switched.is_retryable());
+
+        // Ephemeral account ("Remember me" refused) cannot enter offline mode even if inspected.
+        mark_ephemeral(bob);
+        let ephemeral = inspect_account_for(bob, "bob").unwrap_err();
+        assert_eq!(ephemeral, OfflineUnavailable::NoCachedAccount);
+        assert!(OfflineUnavailable::is_startup_reason(ephemeral.reason()));
+        clear_ephemeral(bob);
+    }
 }
