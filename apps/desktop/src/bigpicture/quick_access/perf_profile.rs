@@ -5258,7 +5258,17 @@ impl Panel {
             } else {
                 super::steam_perf_unavailable_reason()
             };
-            qa_steam_perf_preset(rows, step, t!("Performance profile"), reason, false)
+            // A stored value is not a hardware receipt. Show only this
+            // scope's explicit preset here, never the presentation fallback.
+            if let Some(saved) = profile.armada_power_profile.map(armada_from_preset) {
+                let passive = qa_steam_perf_preset(
+                    rows, step, t!("Performance profile"), saved.label(i18n::language()), false,
+                );
+                rows.note(reason);
+                passive
+            } else {
+                qa_steam_perf_preset(rows, step, t!("Performance profile"), reason, false)
+            }
         } else {
             armada_power_choice(rows, step, displayed_armada.label(i18n::language()))
         };
@@ -10602,13 +10612,15 @@ mod tests {
                     if id == power && !readback_ready {
                         assert!(focus.focused().is_none() && !focus.exists(power) && !focus.was_steppable(power),
                             "a revoked provider may not leave any power focus/step target");
-                        // The actual advancing row cursor still reserves the
-                        // same two-line field as the preceding registered draw.
+                        // The 86 CSS field remains on the first screen;
+                        // a distinct note now follows its fixed field lane.
                         let rect = Rect::from_min_max(pos2(previous_rect.left(), previous_bottom),
-                            pos2(previous_rect.right(), header_bottom));
-                        assert!((rect.height() - 86.0 * s).abs() < 0.01);
+                            pos2(previous_rect.right(), previous_bottom + 86.0 * s));
+                        let reason = Rect::from_min_max(rect.left_bottom(),
+                            pos2(rect.right(), header_bottom));
+                        assert!(reason.is_positive(), "passive reason must advance layout");
                         assert!(rect.intersect(viewport).is_positive(), "disabled first-screen field vanished");
-                        passive_row = Some(rect);
+                        passive_row = Some((rect, reason));
                         continue;
                     }
                     let (r, place) = focus.focused().expect("real registered row, not its clipped response");
@@ -10627,10 +10639,14 @@ mod tests {
                 focus.current = saved;
             });
             textures.finish(&mut out);
-            if let Some(rect) = passive_row {
-                // Inspect real clipped paint output, not a fake registered
-                // focus rectangle or a synthetic replacement readout.
-                for caption in [t!("Performance profile"), qa::steam_perf_unavailable_reason()] {
+            if let Some((field, note)) = passive_row {
+                // Inspect actual clipped paint, not a fake focus rectangle
+                // or a synthetic replacement readout.
+                for (rect, caption) in [
+                    (field, t!("Performance profile")),
+                    (field, ArmadaPowerProfile::Eco.label(i18n::language())),
+                    (note, qa::steam_perf_unavailable_reason()),
+                ] {
                     assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
                         egui::Shape::Text(text) if text.galley.text() == caption
                         && Rect::from_min_size(text.pos, text.galley.size())
@@ -10692,6 +10708,149 @@ mod tests {
                 assert_eq!(panel.store.global.armada_power_profile, Some(PowerProfilePreset::Performance));
                 assert_eq!(panel.store.per_game[&42].profile.armada_power_profile, Some(PowerProfilePreset::Eco));
             }
+        }
+    }
+
+    #[test]
+    fn w53_basic_advanced_preserve_saved_preset_when_readback_is_pending_or_unavailable() {
+        use crate::bigpicture::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        use egui::{Event, Id, Modifiers, PointerButton, Rangef};
+
+        let game = Some(42);
+        let mut state = client::State::default();
+        state.playing = game;
+        let power = qa_id("perf-armada-profile");
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 700.0));
+        let viewport = Rect::from_min_max(pos2(260.0, 24.0), pos2(620.0, 650.0));
+        let theme = ui::Theme::daylight();
+        let reading = || ArmadaPowerTelemetry {
+            profile: Some(ArmadaPowerProfile::Balanced), ..Default::default()
+        };
+
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English, i18n::Lang::French] {
+            crate::builtin::with_language(lang, || {
+                for s in [1.0, 1.5] {
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    ui::install_fonts(&ctx);
+                    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+                    let mut panel = Panel::default();
+                    panel.store.global.armada_power_profile = Some(PowerProfilePreset::Performance);
+                    assert!(edit_scope(&mut panel.store, game, game, ScopeEdit::PerGame(true)).0);
+                    assert!(store_armada_choice(&mut panel.store, game, ArmadaPowerProfile::Eco));
+
+                    for (per_game, saved) in [
+                        (false, ArmadaPowerProfile::Performance),
+                        (true, ArmadaPowerProfile::Eco),
+                    ] {
+                        assert!(edit_scope(&mut panel.store, game, game, ScopeEdit::PerGame(per_game)).0);
+                        let owner = panel.armada_owner(&state, game);
+                        let global = panel.store.global.clone();
+                        let mut focus = Focus::default();
+                        let mut pointer = None;
+
+                        for frame in 0..7 {
+                            let ready = matches!(frame, 0 | 6);
+                            panel.steam_basic_view = matches!(frame, 4 | 5);
+                            panel.armada.apply_busy.store(matches!(frame, 2..=5), Ordering::Release);
+                            if matches!(frame, 0 | 2 | 6) {
+                                armada_fixture_panel_sample(&mut panel, owner, reading());
+                            }
+                            if frame == 1 {
+                                let at = Instant::now().checked_sub(ARMADA_VALID + Duration::from_secs(1)).unwrap();
+                                let expired = panel.armada.sample.as_mut().unwrap();
+                                expired.ticket.issued = at;
+                                expired.read_at = at;
+                                expired.finished_at = at;
+                                assert!(panel.armada.current_for(owner, Instant::now()).is_none());
+                            }
+                            let events = if matches!(frame, 2 | 3) {
+                                let pos = pointer.expect("fresh face supplies the tap location");
+                                vec![Event::PointerMoved(pos), Event::PointerButton {
+                                    pos, button: PointerButton::Primary, pressed: frame == 2,
+                                    modifiers: Modifiers::NONE,
+                                }]
+                            } else { vec![] };
+                            let mut out = ctx.run_ui(egui::RawInput {
+                                focused: true, screen_rect: Some(screen), events, ..Default::default()
+                            }, |ui| {
+                                focus.current = Some(power);
+                                focus.begin(ui, None, frame == 2);
+                                let mut body = ui.new_child(egui::UiBuilder::new().max_rect(viewport));
+                                body.set_clip_rect(viewport);
+                                let mut rows = DrawerRows { ui: &body, theme: &theme, focus: &mut focus,
+                                    clip: viewport, span: Rangef::new(284.0, 596.0),
+                                    y: if frame == 4 { -400.0 } else { 42.0 }, s,
+                                    active: true, place: Place::Page, open_style: true };
+                                let step = Step { item: (frame == 1).then_some(power),
+                                    delta: if frame == 1 { 1 } else { 0 } };
+                                let edit = panel.profile_header(&mut rows, step, game, &state, true, false);
+                                assert_eq!(edit.displayed_armada, saved);
+                                assert!(!edit.changed && !edit.scope_changed && !edit.live_edit);
+                                assert!(edit.apply.is_none() && edit.refresh_sync.is_none());
+                                assert_eq!(rows.focus.exists(power), ready);
+                                assert_eq!(rows.focus.was_steppable(power), ready);
+                                if frame == 0 {
+                                    let rect = rows.focus.focused().expect("fresh field is focusable").0;
+                                    pointer = Some(pos2(rect.center().x, rect.top() + 56.0 * s));
+                                }
+                            });
+                            textures.finish(&mut out);
+                            let text_box = |caption: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
+                                egui::Shape::Text(text) if text.galley.text() == caption
+                                    && !text.galley.elided && !text.galley.rows.is_empty() => {
+                                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                                    (rect.is_positive() && shape.clip_rect.intersect(viewport)
+                                        .expand(1.0).contains_rect(rect)).then_some(rect)
+                                }
+                                _ => None,
+                            });
+                            let unavailable = super::super::steam_perf_unavailable_reason();
+                            let applying = t!("Applying\u{2026}");
+                            if frame != 4 {
+                                assert!(text_box(t!("Performance profile")).is_some());
+                                let name = text_box(saved.label(lang)).expect("saved name remains readable");
+                                if ready {
+                                    assert!(text_box(unavailable).is_none() && text_box(applying).is_none());
+                                } else {
+                                    let reason = text_box(if frame == 1 { unavailable } else { applying })
+                                        .expect("separate readback reason remains readable");
+                                    assert!(name.bottom() <= reason.top(), "status below the saved name");
+                                }
+                            }
+                            assert!(!panel.preset_preview.is_open());
+                            assert_eq!(panel.store.global, global);
+                            assert_eq!(panel.store.per_game[&42].profile.armada_power_profile,
+                                Some(PowerProfilePreset::Eco));
+                            assert_eq!(panel.armada.observed_power_policy_at(
+                                owner, Instant::now(), super::super::current_wake_epoch()),
+                                ready.then_some(ArmadaPowerProfile::Balanced));
+                        }
+                    }
+
+                    // An unset scope with no evidence must still be unknown.
+                    let mut panel = Panel::default();
+                    let mut focus = Focus::default();
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), ..Default::default()
+                    }, |ui| {
+                        focus.begin(ui, None, false);
+                        let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: viewport,
+                            span: Rangef::new(284.0, 596.0), y: 42.0, s, active: true,
+                            place: Place::Page, open_style: true };
+                        let edit = panel.profile_header(&mut rows, Step { item: Some(power), delta: 1 },
+                            None, &client::State::default(), true, false);
+                        assert!(!edit.changed && !edit.live_edit && edit.apply.is_none());
+                        assert!(!rows.focus.exists(power) && !rows.focus.was_steppable(power));
+                    });
+                    textures.finish(&mut out);
+                    let painted = |caption: &str| out.shapes.iter().any(|shape| matches!(&shape.shape,
+                        egui::Shape::Text(text) if text.galley.text() == caption));
+                    assert!(painted(super::super::steam_perf_unavailable_reason()));
+                    assert!(!painted(ArmadaPowerProfile::Balanced.label(lang)));
+                    assert!(panel.store.global.armada_power_profile.is_none());
+                }
+            });
         }
     }
 
