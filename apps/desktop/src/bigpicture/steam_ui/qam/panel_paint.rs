@@ -189,6 +189,12 @@ pub struct QamShellGeometry {
     pub content_span_x: Rangef,
 }
 
+impl QamShellGeometry {
+    fn visible_panel(self, ancestor: Rect) -> Rect {
+        self.panel_rect.intersect(self.bounds).intersect(ancestor)
+    }
+}
+
 /// Outcome of a full QAM paint pass for caller scroll/focus/layout verification.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QamPaintResult {
@@ -955,19 +961,26 @@ pub fn paint_qam_backdrop_veil(p: &Painter, exposed: Rect, extent: f32) {
 
 /// Paint the continuous dark QAM panel (`#0e141b`) and crisp 1px vertical rail divider.
 pub fn paint_qam_shell(p: &Painter, geom: &QamShellGeometry, scale: f32) {
-    let clip = geom.bounds.intersect(p.clip_rect());
+    let clip = geom.visible_panel(p.clip_rect());
     if !clip.is_positive() {
         return;
     }
     let sp = p.with_clip_rect(clip);
     sp.rect_filled(geom.panel_rect, 0.0, QamPalette::PANEL_BG);
     let _ = scale;
-    let ppp = p.ctx().pixels_per_point().max(1.0);
-    let div_x = ((geom.divider_x * ppp).floor() + 0.5) / ppp;
-    sp.line_segment(
-        [pos2(div_x, geom.panel_rect.top()), pos2(div_x, geom.panel_rect.bottom())],
-        Stroke::new(1.0 / ppp, QamPalette::HAIRLINE),
-    );
+    let ppp = p.ctx().pixels_per_point();
+    if ppp.is_finite() && ppp > 0.0 {
+        let div_x = ((geom.divider_x * ppp).floor() + 0.5) / ppp;
+        // The divider does not own a physical pixel until its snapped
+        // center has entered the visible aperture. Do not leak its fringe
+        // at the right edge of a rail-only opening/closing frame.
+        if div_x >= clip.left() && div_x < clip.right() {
+            sp.line_segment(
+                [pos2(div_x, geom.panel_rect.top()), pos2(div_x, geom.panel_rect.bottom())],
+                Stroke::new(1.0 / ppp, QamPalette::HAIRLINE),
+            );
+        }
+    }
 }
 
 /// Paint a single icon rail slot (`48 x 64 CSS px`).
@@ -1099,14 +1112,20 @@ pub(crate) fn paint_qam_rail_tab_scaled(
 
 /// Paint the non-scrolling QAM heading (`22 CSS px` Bold `#ffffff`, no divider hairline).
 pub fn paint_qam_header(p: &Painter, geom: &QamShellGeometry, title: &str, scale: f32) {
-    let clip = geom.header_rect.intersect(p.clip_rect());
+    let s = sanitize_scale(scale);
+    let left = geom.content_span_x.min + 0.6 * s;
+    let title_bounds = Rect::from_min_max(
+        pos2(left, geom.header_rect.top()),
+        pos2(geom.content_span_x.max, geom.header_rect.bottom()),
+    );
+    let clip = title_bounds.intersect(geom.visible_panel(p.clip_rect()));
     if !clip.is_positive() {
         return;
     }
-    let s = sanitize_scale(scale);
     let sp = p.with_clip_rect(clip);
-    let left = geom.content_span_x.min;
-    let max_w = geom.content_span_x.span().max(1.0);
+    // Elide at the settled title width. The moving aperture only clips
+    // the existing galley; it does not cause frame-by-frame reflow.
+    let max_w = title_bounds.width();
     let mut job = egui::text::LayoutJob::simple(
         title.to_owned(),
         font_bold(22.0 * s),
@@ -1119,7 +1138,7 @@ pub fn paint_qam_header(p: &Painter, geom: &QamShellGeometry, title: &str, scale
     let galley = sp.layout_job(job);
     // Official DOM node 20: header line-box aligns glyph top at y=89px (`top + 18.1 CSS` center, +0.6 CSS X).
     let cy = geom.header_rect.top() + 18.1 * s;
-    sp.galley(pos2(left + 0.6 * s, cy - galley.size().y * 0.5), galley, QamPalette::WHITE);
+    sp.galley(pos2(left, cy - galley.size().y * 0.5), galley, QamPalette::WHITE);
 }
 
 /// Paint a QAM section heading (`16 CSS px` SemiBold `rgba(255,255,255,0.70)`, NO underline).
@@ -2674,13 +2693,17 @@ pub fn paint_qam_overlay(
     state: &QamOverlayState<'_>,
 ) -> QamPaintResult {
     let s = sanitize_scale(scale);
-    let geom = compute_steam_qam_layout(
+    // The standalone render is also used as a geometry reference. A
+    // known physical game output must match the live shell; do not infer
+    // the native profile from logical width, text zoom, or host alone.
+    let geom = compute_steam_qam_layout_for_output(
         screen,
         state.header_h,
         state.footer_h,
         s,
         state.extent,
         state.is_ingame,
+        p.ctx().pixels_per_point(),
     );
 
     if state.paint_backdrop_veil && !state.is_ingame {
@@ -2697,7 +2720,7 @@ pub fn paint_qam_overlay(
 
     // Rail tabs
     let slots = compute_rail_slots(geom.rail_rect, state.rail_tabs.len(), s);
-    let rail_clip = geom.rail_rect.intersect(geom.bounds).intersect(p.clip_rect());
+    let rail_clip = geom.rail_rect.intersect(geom.visible_panel(p.clip_rect()));
     if rail_clip.is_positive() {
         let rp = p.with_clip_rect(rail_clip);
         for (&tab, slot) in state.rail_tabs.iter().zip(slots) {
@@ -2741,7 +2764,7 @@ pub fn paint_qam_overlay(
     } else {
         geom.viewport
     };
-    let body_clip = effective_viewport.intersect(geom.bounds).intersect(p.clip_rect());
+    let body_clip = effective_viewport.intersect(geom.visible_panel(p.clip_rect()));
     let scroll_px = if state.scroll_offset_css.is_finite() {
         state.scroll_offset_css.max(0.0) * s
     } else {
@@ -4288,6 +4311,87 @@ mod tests {
         assert!(!g.bounds.is_positive());
         assert!(!g.panel_rect.is_positive());
         assert!(!g.exposed_backdrop.is_positive());
+    }
+
+    #[test]
+    fn w52_qam_overlay_uses_live_output_profile_without_double_scaling() {
+        for ppp in [1.0_f32, 1.42, 2.0] {
+            for (physical, game, native) in [
+                ([1920.0, 1080.0], true, true),
+                ([1920.0, 1080.0], false, false),
+                ([1918.0, 1080.0], true, false),
+            ] {
+                let ctx = egui::Context::default();
+                ctx.set_pixels_per_point(ppp);
+                let screen = Rect::from_min_size(pos2(7.0, 11.0), vec2(physical[0] / ppp, physical[1] / ppp));
+                for zoom in [1.0_f32, 1.25, 1.5] {
+                    for extent in [0.0_f32, 0.095, 0.6, 1.0, 0.6, 0.095, 0.0] {
+                        let mut state = golden_quick_settings(&[]);
+                        state.is_ingame = game;
+                        state.extent = extent;
+                        let s = REFERENCE_DPR * zoom / ppp;
+                        let _ = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), ..Default::default()
+                        }, |ui| {
+                            assert!((ui.ctx().pixels_per_point() - ppp).abs() < 0.001);
+                            let g = paint_qam_overlay(ui.painter(), screen, s, &state).geometry;
+                            let width = if native { 660.0 } else { PANEL_DRAWER_WIDTH_CSS * REFERENCE_DPR * zoom };
+                            let rail = if native { 90.0 } else { RAIL_DRAWER_WIDTH_CSS * REFERENCE_DPR * zoom };
+                            assert!((g.panel_rect.width() * ppp - width).abs() < 0.02);
+                            assert!((g.rail_rect.width() * ppp - rail).abs() < 0.02);
+                            assert!(((screen.right() - g.panel_rect.left()) * ppp - width * extent).abs() < 0.02);
+                            assert_eq!(g.content_pane.left(), g.rail_rect.right());
+                            assert_eq!(g.exposed_backdrop.right(), g.panel_rect.left());
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_qam_shell_waits_for_visible_divider_pixel_and_bounds_header() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        for (extent, has_panel, has_divider, has_header) in [
+            (0.0, false, false, false),
+            (0.1, true, false, false),
+            (89.75 / 660.0, true, false, false),
+            (91.0 / 660.0, true, true, false),
+            (0.35, true, true, true),
+            (1.0, true, true, true),
+            (0.35, true, true, true),
+            (0.1, true, false, false),
+            (0.0, false, false, false),
+        ] {
+            let g = compute_steam_qam_layout_for_output(screen, 0.0, 42.0, 2.13, extent, true, 1.0);
+            // Use a painter deliberately wider than the physical output.
+            let ancestor = screen.expand(200.0);
+            let out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(ancestor), ..Default::default()
+            }, |ui| {
+                let p = ui.painter().with_clip_rect(ancestor);
+                paint_qam_shell(&p, &g, 2.13);
+                paint_qam_header(&p, &g, "Quick Settings", 2.13);
+            });
+            let mut panel = false;
+            let mut divider = false;
+            let mut header = false;
+            for item in out.shapes {
+                match item.shape {
+                    egui::Shape::Rect(r) if r.fill == QamPalette::PANEL_BG => panel = true,
+                    egui::Shape::LineSegment { stroke, .. } if stroke.color == QamPalette::HAIRLINE => divider = true,
+                    egui::Shape::Text(_) => {
+                        header = true;
+                        assert!(item.clip_rect.left() >= g.content_span_x.min);
+                        assert!(item.clip_rect.right() <= g.content_span_x.max);
+                    }
+                    _ => continue,
+                }
+                assert!(g.visible_panel(ancestor).contains_rect(item.clip_rect));
+            }
+            assert_eq!((panel, divider, header), (has_panel, has_divider, has_header));
+        }
     }
 
     #[test]
