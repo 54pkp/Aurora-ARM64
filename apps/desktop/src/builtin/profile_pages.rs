@@ -218,8 +218,15 @@ impl Profile {
     /// the badge so far, then every card, the missing ones dimmed.
     fn card_set(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId) {
         let (app, foil) = self.cards;
-        let req_key = app.saturating_mul(2).saturating_add(u32::from(foil));
-        if self.lists_requested.insert((id, Section::Cards, req_key)) {
+        let Some(owner) = crate::offline_ui::session_owner(ctx.state) else { return; };
+        let epoch = ctx.state.launch_epoch;
+        if !super::profile_session_live(ctx.state) || epoch == 0 || id == 0 || app == 0 {
+            ui.label(w::text(t!("This page needs a connection to Steam."), 13.5, t.text_dim));
+            return;
+        }
+        // Full-width IDs and the foil bit remain independent, even when the
+        // previous view was invalidated by a late transport transition.
+        if self.cards_requested.insert((owner, epoch, id, app, foil)) {
             ctx.send(Command::LoadCardSet { steam_id: id, app_id: app, foil });
         }
         let set = match ctx.state.card_sets.get(&(id, app, foil)).cloned() {

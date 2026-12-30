@@ -110,6 +110,7 @@ struct ProfileSurface {
     epoch: u64,
     subject: SteamId,
     access: ProfileContentAccess,
+    remote_ready: bool,
     steam_layout: bool,
 }
 
@@ -147,6 +148,7 @@ pub struct Profile {
     lists_requested: HashSet<(SteamId, Section, u32)>,
     /// The card collection shown: game and foil set.
     cards: (model::AppId, bool),
+    cards_requested: HashSet<(SteamId, u64, SteamId, model::AppId, bool)>,
     games_search: String,
     games_sort: GameSort,
     showcase_requested: HashSet<SteamId>,
@@ -173,6 +175,17 @@ pub struct Profile {
 impl Profile {
     pub fn new(flags: super::settings::SharedFlags) -> Self {
         Self { flags, ..Self::default() }
+    }
+
+    fn access_for_section(&self, access: ProfileContentAccess, online: bool, profile_ready: bool) -> ProfileContentAccess {
+        use ProfileContentAccess::*;
+        match self.section {
+            Section::Profile | Section::Games | Section::Edit => access,
+            _ if access != Open => access,
+            _ if !online => Offline,
+            _ if !profile_ready => Unconfirmed,
+            _ => Open,
+        }
     }
 
     fn bind_surface(&mut self, surface: ProfileSurface) -> bool {
@@ -209,10 +222,14 @@ impl Profile {
         w::centered(ui, PAGE_W, 0.0, |ui| {
             panel(ui, t, |ui| {
                 if self.section != Section::Profile {
-                    let back = w::button(ui, t, Some(icons::ARROW_LEFT),
-                        t!("Back to profile"), w::Kind::Ghost, w::Size::Sm);
+                    let (label, destination) = if self.section == Section::Cards {
+                        (t!("Back to badges"), format!("{id}/{}", Section::Badges.slug()))
+                    } else {
+                        (t!("Back to profile"), id.to_string())
+                    };
+                    let back = w::button(ui, t, Some(icons::ARROW_LEFT), label, w::Kind::Ghost, w::Size::Sm);
                     if back.clicked() && !changed {
-                        ctx.navigate("profile", Some(id.to_string()));
+                        ctx.navigate("profile", Some(destination));
                     }
                     if changed && back.enabled() { back.request_focus(); }
                     ui.add_space(8.0);
@@ -298,6 +315,8 @@ impl Extension for Profile {
             self.requested.clear();
             self.games_requested.clear();
             self.showcase_requested.clear();
+            self.classic_inventory_requested.clear();
+            self.cards_requested.clear();
             self.lists_requested.retain(|(_, section, _)| *section != Section::Groups);
         }
         if self.page_reads.bind(ctx.state) {
@@ -306,6 +325,9 @@ impl Extension for Profile {
             }
         }
         match event {
+            client::Event::LaunchEpoch { owner, epoch } if *owner == ctx.state.steam_id && *epoch == ctx.state.launch_epoch => {
+                self.cards_requested.retain(|(viewer, login, ..)| viewer == owner && login == epoch);
+            }
             client::Event::Profile(p) => { self.requested.remove(&p.steam_id); }
             client::Event::PlayerGames { steam_id, .. } => { self.games_requested.remove(steam_id); }
             client::Event::Reviews { steam_id, page, .. } => { self.lists_requested.remove(&(*steam_id, Section::Reviews, *page)); }
@@ -429,21 +451,24 @@ impl Extension for Profile {
             ctx.send(Command::LoadProfile { steam_id: id });
         }
         let access = profile_subject_access(ctx.state, viewer, id, online);
+        let remote_ready = online && current_profile_info(ctx.state, id).is_some();
         let changed = self.bind_surface(ProfileSurface {
-            viewer, epoch: ctx.state.launch_epoch, subject: id, access, steam_layout: steam_profile_ui,
+            viewer, epoch: ctx.state.launch_epoch, subject: id, access, remote_ready, steam_layout: steam_profile_ui,
         });
-        // Gate both presentations before direct subpage routing, decoration or sidebar reads.
-        if access != ProfileContentAccess::Open {
+        // Keep opener identity across subroutes, but never register an
+        // online-only subpage from an offline or unconfirmed profile.
+        let section_access = self.access_for_section(access, online, remote_ready);
+        if section_access != ProfileContentAccess::Open {
             let new_restricted_route = changed || self.restricted_section != Some(self.section);
             self.restricted_section = Some(self.section);
             ui.push_id(("profile-restricted", self.surface_generation, self.section), |ui| {
-                self.restricted_page(ui, &t, ctx, id, access, new_restricted_route);
+                self.restricted_page(ui, &t, ctx, id, section_access, new_restricted_route);
             });
             return;
         }
         self.restricted_section = None;
         let open = true;
-        if online && id != 0 && open && !ctx.state.player_games.contains_key(&id) && self.games_requested.insert(id) {
+        if remote_ready && !ctx.state.player_games.contains_key(&id) && self.games_requested.insert(id) {
             ctx.send(Command::LoadPlayerGames { steam_id: id, language: i18n::language().steam_name().into() });
         }
         // Right-click on empty space: "Copy page URL" (this profile on Steam).
@@ -461,7 +486,7 @@ impl Extension for Profile {
 
         if !steam_profile_ui {
             ui.push_id(("profile-classic", self.surface_generation, self.section), |ui| {
-                self.classic_page(ui, &t, ctx, id, open);
+                self.classic_page(ui, &t, ctx, id, remote_ready);
             });
             if self.returning_to_profile {
                 self.list_return = None;
@@ -475,7 +500,9 @@ impl Extension for Profile {
 
         // The profile's own Steam theme or game profile colors its panels,
         // like on Steam. Profiles without one keep Aurora's look.
-        let steam_theme = match self.cached_profile_page(ctx.state, id).and_then(|r| r.as_ref().ok()) {
+        let steam_theme = match remote_ready.then(|| self.cached_profile_page(ctx.state, id))
+            .flatten().and_then(|r| r.as_ref().ok()) {
+
             Some(p) if p.theme == "GameProfile" => themes::from_vars(&p.theme_vars),
             Some(p) if !p.theme.is_empty() => themes::get(&p.theme),
             _ => info.as_ref().map(|i| i.theme.as_str()).filter(|t| !t.is_empty() && *t != "Default").and_then(themes::get),
@@ -682,7 +709,7 @@ impl Extension for Profile {
                     .layout(Layout::top_down(Align::Min)));
                 side_ui.set_width(lanes.action_width);
                 let since = info.as_ref().and_then(|i| i.member_since);
-                self.header_side(&mut side_ui, &t, ctx, id, mine, since);
+                self.header_side(&mut side_ui, &t, ctx, id, mine, since, remote_ready);
                 // Steam's header is at least 230 px tall; taller when its text runs longer.
                 let header_bottom = (header_top + HEADER_H).max(name_ui.min_rect().bottom() + 24.0).max(side_ui.min_rect().bottom() + 24.0);
                 ui.allocate_rect(Rect::from_min_max(col.min, pos2(col.right(), header_bottom)), Sense::hover());
@@ -693,17 +720,26 @@ impl Extension for Profile {
                 left_ui.set_width(left_w);
                 {
                     let ui = &mut left_ui;
-                    // Access was proved before any of the companion views are drawn.
-                    self.showcases(ui, &t, ctx, id);
-                    self.recent_activity(ui, &t, ctx, id);
-                    self.comments(ui, &t, ctx, id, mine);
+                    if remote_ready {
+                        self.showcases(ui, &t, ctx, id);
+                        self.recent_activity(ui, &t, ctx, id);
+                        self.comments(ui, &t, ctx, id, mine);
+                    } else {
+                        // The own profile keeps ownership-checked local play
+                        // history, not companion views from the retired link.
+                        self.recent_games_readout(ui, &t, ctx, id, false);
+                    }
                 }
                 // Steam's right column is its own box with its content 10 px
                 // in, 12 px away from the left column.
                 let right_inner = right_w - PANEL_PAD * 2.0;
                 let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(right_x + PANEL_PAD, content_top + GUTTER), vec2(right_inner, col_h))).layout(Layout::top_down(Align::Min)));
                 right_ui.set_width(right_inner);
-                self.right_column(&mut right_ui, &t, ctx, id, mine, open, &persona);
+                if remote_ready {
+                    self.right_column(&mut right_ui, &t, ctx, id, mine, open, &persona);
+                } else if mine {
+                    self.local_games_link(&mut right_ui, &t, ctx, id);
+                }
                 let content_bottom = left_ui.min_rect().bottom().max(right_ui.min_rect().bottom()) + GUTTER;
                 ui.allocate_rect(Rect::from_min_max(pos2(col.left(), content_top), pos2(col.right(), content_bottom)), Sense::hover());
 
@@ -755,6 +791,14 @@ enum Link {
 }
 
 impl Profile {
+    fn local_games_link(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId) {
+        if crate::offline_ui::session_owner(ctx.state) != Some(id) { return; }
+        let response = w::button(ui, t, Some(icons::BOOKS), t!("Games"), w::Kind::Secondary, w::Size::Sm);
+        if self.press_profile_list_link(&response, Section::Games) {
+            ctx.navigate("profile", Some(format!("{id}/games")));
+        }
+    }
+
     /// Right column: level, links with counts, and friends.
     fn sidebar(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, mine: bool, open: bool) {
         if !open {
@@ -1032,7 +1076,8 @@ impl Profile {
     }
 
     fn recent_games_readout(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, allow_loading: bool) {
-        let cached = ctx.state.player_games.get(&id).cloned();
+        let cached = current_profile_info(ctx.state, id)
+            .and_then(|_| ctx.state.player_games.get(&id)).cloned();
         let offline = !ctx.state.online();
         // Only the active account can fall back to personal_games' ownership-checked history.
         let own_local = id != 0 && crate::offline_ui::session_owner(ctx.state) == Some(id);
@@ -1059,10 +1104,7 @@ impl Profile {
         let Ok(mut games) = result else { return };
         // Your own profile: fall back to this PC's play history.
         if games.is_empty() && id == ctx.state.steam_id {
-            games = crate::offline_ui::personal_games(ctx.state, ctx.local)
-                .iter()
-                .map(|g| model::PlayerGame { app_id: g.app_id, name: g.name.clone(), playtime_minutes: g.playtime_minutes.unwrap_or(0), playtime_2weeks: 0, last_played: g.last_played, icon: None })
-                .collect();
+            games = local_profile_games(ctx);
         }
         let total_hours: u64 = games.iter().map(|g| g.playtime_minutes).sum::<u64>() / 60;
         let recent_minutes: u64 = games.iter().map(|g| g.playtime_2weeks).sum();
@@ -1100,7 +1142,10 @@ impl Profile {
         panel(ui, t, |ui| {
             let title = if mine { t!("Your games").to_string() } else { t!("{name}'s games", name = name) };
             ui.label(w::text_bold(title, 24.0, t.text));
-            let games = match ctx.state.player_games.get(&id).cloned() {
+            let games = match ctx.state.player_games.get(&id).cloned()
+                .filter(|_| current_profile_info(ctx.state, id).is_some())
+            {
+                None if mine => local_profile_games(ctx),
                 None if !ctx.state.online() => {
                     ui.label(w::text(t!("This page needs a connection to Steam."), 13.5, t.text_dim));
                     return;
@@ -1151,6 +1196,13 @@ impl Profile {
             });
         });
     }
+}
+
+fn local_profile_games(ctx: &Ctx) -> Vec<model::PlayerGame> {
+    crate::offline_ui::personal_games(ctx.state, ctx.local).iter().map(|game| model::PlayerGame {
+        app_id: game.app_id, name: game.name.clone(), playtime_minutes: game.playtime_minutes.unwrap_or(0),
+        playtime_2weeks: 0, last_played: game.last_played, icon: None,
+    }).collect()
 }
 
 /// One game with playtime; opens it in your library if you own it, else the store.
@@ -1498,7 +1550,7 @@ mod tests {
         use super::{Profile, ProfileContentAccess, ProfileListReturn, ProfileSurface, Section};
         let mut profile = Profile::default();
         let scope = ProfileSurface { viewer: Some(7), epoch: 1, subject: 9,
-            access: ProfileContentAccess::Open, steam_layout: true };
+            access: ProfileContentAccess::Open, remote_ready: true, steam_layout: true };
         assert!(profile.bind_surface(scope));
         let row = egui::Id::new("games");
         let saved = ProfileListReturn { generation: profile.surface_generation,
@@ -1514,6 +1566,23 @@ mod tests {
         assert!(profile.bind_surface(ProfileSurface { subject: 10, ..scope }));
         assert!(profile.bind_surface(ProfileSurface { subject: 10, epoch: 2, ..scope }));
         assert!(profile.bind_surface(ProfileSurface { viewer: Some(8), subject: 10, epoch: 2, ..scope }));
+    }
+
+    #[test]
+    fn w53_m28v_profile_subroutes_keep_offline_games_but_gate_remote_cards() {
+        use ProfileContentAccess::*;
+        let mut profile = Profile::default();
+        profile.on_navigate("profile", Some("10/badges"));
+        assert_eq!(profile.section, Section::Badges);
+        assert_eq!(profile.access_for_section(Open, false, false), Offline);
+        profile.on_navigate("profile", Some("10/cards/42/foil"));
+        assert_eq!(profile.section, Section::Cards);
+        assert_eq!(profile.access_for_section(Open, true, false), Unconfirmed);
+        assert_eq!(profile.access_for_section(Open, true, true), Open);
+        assert_eq!(profile.access_for_section(Private, true, true), Private);
+        profile.on_navigate("profile", Some("10/games"));
+        assert_eq!(profile.access_for_section(Open, false, false), Open);
+        assert_eq!(profile.access_for_section(Offline, false, false), Offline);
     }
 
     #[test]

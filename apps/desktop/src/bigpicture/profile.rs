@@ -1019,8 +1019,13 @@ fn resolve_profile_games(state: &client::State, local: &local::LocalState, id: S
         ProfileContentAccess::Private | ProfileContentAccess::FriendsOnly =>
             return ProfileGamesData::Error("private".into()),
     }
-    if mine && !can_fetch(state) {
-        return ProfileGamesData::Loaded(local_player_games(state, local));
+    if mine && current_profile_info(state, id).is_none() {
+        let local_games = local_player_games(state, local);
+        return if !can_fetch(state) || !local_games.is_empty() {
+            ProfileGamesData::Loaded(local_games)
+        } else {
+            ProfileGamesData::Loading
+        };
     }
     match state.player_games.get(&id) {
         Some(Ok(g)) if mine && g.is_empty() => ProfileGamesData::Loaded(local_player_games(state, local)),
@@ -1293,7 +1298,7 @@ fn ensure_profile_loaded(bp: &mut BigPicture, f: &Frame, id: SteamId) -> (bool, 
     {
         f.app.client.send(Command::LoadProfile { steam_id: id });
     }
-    if online && access == ProfileContentAccess::Open
+    if online && access == ProfileContentAccess::Open && current_profile_info(&f.app.state, id).is_some()
         && !f.app.state.player_games.contains_key(&id) && bp.profile.games_requested.insert(id)
     {
         f.app.client.send(Command::LoadPlayerGames { steam_id: id, language: lang() });
@@ -1478,9 +1483,9 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
     let persona = profile_identity_persona(&f.app.state, id);
     let info = open.then(|| current_profile_info(&f.app.state, id)).flatten().cloned();
     let name = profile_display_name(&f.app.state, id);
-    let level = if mine {
-        f.app.state.level.or_else(|| f.app.state.badges.get(&id).and_then(|r| r.as_ref().ok()).map(|b| b.level))
-    } else if open {
+    let level = if f.app.demo && mine {
+        f.app.state.level
+    } else if open && info.is_some() {
         f.app.state.badges.get(&id).and_then(|r| r.as_ref().ok()).map(|b| b.level)
     } else {
         None
@@ -1714,7 +1719,7 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
         profile_access_back(bp, ui, f, y, id, access);
         return y - top + 340.0 * s;
     }
-    if !online {
+    if !online || info.is_none() {
         // This is the authenticated owner's local-only readout; no remote
         // card, counters or actionable cloud links survive the link drop.
         y = profile_links_grid(bp, ui, f, left, y, width, id, true, false);
