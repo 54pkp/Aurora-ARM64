@@ -3368,6 +3368,19 @@ impl TrimSourceStamp {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_metadata(meta: &fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+            return None;
+        }
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            unix: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
     fn same_file(self, other: Self) -> bool {
         #[cfg(unix)]
         { (self.unix.0, self.unix.1) == (other.unix.0, other.unix.1) }
@@ -7307,6 +7320,195 @@ pub(crate) fn storage_owned_recording_assets(
     if !current() || !allowed(&dir){return Err(());}
     for path in ambiguous{assets.remove(&path);}
     Ok(assets)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_published_asset_manifest(
+    file: fs::File,
+    root: &Path,
+    owner: u64,
+    job_id: u64,
+) -> Option<(RecordingAssetReceipt, (u64, u64, u64, i64, i64))> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let m = file.metadata().ok()?;
+    // SAFETY: geteuid takes no arguments and returns only the current process UID.
+    if !m.is_file()
+        || m.uid() != unsafe { libc::geteuid() }
+        || m.mode() & 0o077 != 0
+        || m.len() > 16 * 1024
+    {
+        return None;
+    }
+    let witness = (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec());
+    let mut bytes = Vec::new();
+    file.take(16 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 16 * 1024 {
+        return None;
+    }
+    let r: RecordingAssetReceipt = serde_json::from_slice(&bytes).ok()?;
+    (r.scope.account == owner
+        && r.scope.valid()
+        && r.job_id == job_id
+        && r.path.parent() == Some(root)
+        && actual_container(&r.path) == Some(r.container)
+        && r.duration_ms > 0
+        && r.sha256.len() == 64
+        && r.sha256.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some((r, witness))
+}
+
+/// Retire matching `{owner}-{job}.json` receipts after the exact recording file
+/// has been removed. Never creates `.assets-v1`, never opens another owner's
+/// receipt, and never removes a receipt whose target file is still live with
+/// `deleted_stamp`.
+#[cfg(target_os = "linux")]
+pub(crate) fn retire_published_asset(
+    root: &Path,
+    owner: u64,
+    path: &Path,
+    deleted_stamp: TrimSourceStamp,
+) -> io::Result<usize> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    if owner == 0 {
+        return Ok(0);
+    }
+    if !root.is_absolute()
+        || root
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    if path.parent() != Some(root)
+        || path.file_name().is_none()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        || actual_container(path).is_none()
+    {
+        return Ok(0);
+    }
+    // Never retire while the exact recording file is still live on disk.
+    if TrimSourceStamp::read(path).ok() == Some(deleted_stamp) {
+        return Ok(0);
+    }
+    let dir = match published_asset_dir(root, false) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let named_dir = fs::symlink_metadata(&dir)?;
+    let dir_fd = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&dir)?;
+    let opened_dir = dir_fd.metadata()?;
+    // SAFETY: geteuid takes no arguments and returns only the current process UID.
+    let euid = unsafe { libc::geteuid() };
+    if !opened_dir.is_dir()
+        || opened_dir.uid() != euid
+        || opened_dir.mode() & 0o077 != 0
+        || (opened_dir.dev(), opened_dir.ino()) != (named_dir.dev(), named_dir.ino())
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+
+    let dir_still_bound = || {
+        published_asset_dir(root, false).ok().is_some_and(|cur| {
+            cur == dir
+                && fs::symlink_metadata(&cur).ok().is_some_and(|m| {
+                    m.is_dir()
+                        && !m.file_type().is_symlink()
+                        && m.uid() == euid
+                        && m.mode() & 0o077 == 0
+                        && (m.dev(), m.ino()) == (opened_dir.dev(), opened_dir.ino())
+                })
+        })
+    };
+
+    let prefix = format!("{owner}-");
+    let proc_dir = PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_raw_fd()));
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(&proc_dir)? {
+        if !dir_still_bound() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let Ok(entry) = entry else { continue; };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue; };
+        let Some(job) = name
+            .strip_prefix(&prefix)
+            .and_then(|n| n.strip_suffix(".json"))
+            .and_then(|n| n.parse::<u64>().ok())
+            .filter(|&job| job > 0)
+        else {
+            continue;
+        };
+        if name != format!("{owner}-{job}.json") {
+            continue;
+        }
+        candidates.push((name.to_owned(), job));
+    }
+
+    let mut retired = 0usize;
+    for (name, job) in candidates {
+        if !dir_still_bound() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let Ok(c_name) = CString::new(name.as_str()) else { continue; };
+        // SAFETY: `dir_fd` is our validated `.assets-v1` directory fd and `c_name`
+        // is a single NUL-terminated ASCII filename component.
+        let fd_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd_raw < 0 {
+            continue;
+        }
+        // SAFETY: `openat` returned a newly opened unique file descriptor.
+        let file = unsafe { fs::File::from_raw_fd(fd_raw) };
+        let Some((receipt, witness)) = parse_published_asset_manifest(file, root, owner, job) else {
+            continue;
+        };
+        if receipt.path != path || receipt.stamp != deleted_stamp {
+            continue;
+        }
+        if TrimSourceStamp::read(path).ok() == Some(deleted_stamp) || !dir_still_bound() {
+            continue;
+        }
+        let anchored = proc_dir.join(&name);
+        let Ok(now_meta) = fs::symlink_metadata(&anchored) else { continue; };
+        if now_meta.file_type().is_symlink()
+            || !now_meta.is_file()
+            || now_meta.uid() != euid
+            || now_meta.mode() & 0o077 != 0
+            || (
+                now_meta.dev(),
+                now_meta.ino(),
+                now_meta.len(),
+                now_meta.ctime(),
+                now_meta.ctime_nsec(),
+            ) != witness
+        {
+            continue;
+        }
+        // SAFETY: `dir_fd` is our validated `.assets-v1` directory fd and `c_name`
+        // is a single regular-file component just verified to match `witness`.
+        if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) } == 0 {
+            retired += 1;
+        }
+    }
+    if retired > 0 {
+        let _ = dir_fd.sync_all();
+    }
+    Ok(retired)
 }
 
 #[cfg(target_os="linux")]
@@ -13272,6 +13474,138 @@ mod ui_w12_publication_tests{
         assert!(persist_published_asset(dir.path(),&scope,job,&actual,5000).is_err());
         fs::write(&actual,b"different synthetic bytes").unwrap();
         assert!(read_published_asset(dir.path(),7,job).is_none());
+    }
+
+    #[test]
+    fn m29s_retire_published_asset_removes_only_deleted_owner_stamp_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let scope_7 = RecordingScope { account: 7, app_id: 42, session: 3, output: "DSI-1".to_owned() };
+        let scope_8 = RecordingScope { account: 8, app_id: 42, session: 4, output: "DSI-1".to_owned() };
+
+        let clip_deleted = root.join("aurora_clip_42_100.mp4");
+        let clip_active = root.join("aurora_clip_42_200.mp4");
+        let clip_other = root.join("aurora_clip_42_300.mkv");
+        fs::write(&clip_deleted, b"synthetic deleted clip bytes").unwrap();
+        fs::write(&clip_active, b"synthetic active clip bytes!").unwrap();
+        fs::write(&clip_other, b"synthetic other owner clip").unwrap();
+
+        let job_deleted = next_recording_save_job();
+        let job_active = next_recording_save_job();
+        let job_other = next_recording_save_job();
+
+        let receipt_deleted = persist_published_asset(&root, &scope_7, job_deleted, &clip_deleted, 2000).unwrap();
+        let receipt_active = persist_published_asset(&root, &scope_7, job_active, &clip_active, 3000).unwrap();
+        let receipt_other = persist_published_asset(&root, &scope_8, job_other, &clip_other, 4000).unwrap();
+
+        let deleted_stamp = TrimSourceStamp::read(&clip_deleted).unwrap();
+        let active_stamp = TrimSourceStamp::read(&clip_active).unwrap();
+        assert_eq!(
+            TrimSourceStamp::from_metadata(&fs::symlink_metadata(&clip_deleted).unwrap()),
+            Some(deleted_stamp)
+        );
+        assert_eq!(receipt_deleted.publication_stamp(), deleted_stamp);
+
+        let index_dir = root.join(".assets-v1");
+        let json_deleted = index_dir.join(format!("7-{job_deleted}.json"));
+        let json_active = index_dir.join(format!("7-{job_active}.json"));
+        let json_other = index_dir.join(format!("8-{job_other}.json"));
+        assert!(json_deleted.exists() && json_active.exists() && json_other.exists());
+
+        // Active recording on disk must never have its receipt retired.
+        assert_eq!(retire_published_asset(&root, 7, &clip_deleted, deleted_stamp).unwrap(), 0);
+        assert!(json_deleted.exists());
+        assert_eq!(read_published_asset(&root, 7, job_deleted), Some(receipt_deleted));
+
+        // Remove the deleted clip file, then verify wrong owners and mismatched stamps fail closed.
+        fs::remove_file(&clip_deleted).unwrap();
+        assert_eq!(retire_published_asset(&root, 0, &clip_deleted, deleted_stamp).unwrap(), 0);
+        assert_eq!(retire_published_asset(&root, 8, &clip_deleted, deleted_stamp).unwrap(), 0);
+        assert_eq!(retire_published_asset(&root, 7, &clip_deleted, active_stamp).unwrap(), 0);
+        assert!(json_deleted.exists());
+
+        // Exact owner/path/stamp retires only the deleted clip's receipt.
+        assert_eq!(retire_published_asset(&root, 7, &clip_deleted, deleted_stamp).unwrap(), 1);
+        assert!(!json_deleted.exists());
+        assert!(json_active.exists());
+        assert!(json_other.exists());
+
+        let owned_7 = owned_recording_assets(&root, 7);
+        assert_eq!(owned_7.len(), 1);
+        assert_eq!(owned_7.get(&clip_active), Some(&receipt_active));
+        let storage_7 = storage_owned_recording_assets(&root, 7, || true, |_| true).unwrap();
+        assert_eq!(storage_7.len(), 1);
+        assert_eq!(storage_7.get(&clip_active), Some(&receipt_active));
+        let owned_8 = owned_recording_assets(&root, 8);
+        assert_eq!(owned_8.len(), 1);
+        assert_eq!(owned_8.get(&clip_other), Some(&receipt_other));
+
+        // Repeat retirement is an idempotent no-op.
+        assert_eq!(retire_published_asset(&root, 7, &clip_deleted, deleted_stamp).unwrap(), 0);
+        assert!(json_active.exists() && json_other.exists());
+    }
+
+    #[test]
+    fn m29s_retire_published_asset_handles_replaced_path_missing_index_and_symlinks() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let scope = RecordingScope { account: 7, app_id: 42, session: 5, output: "DSI-1".to_owned() };
+
+        // Same path replaced by a newer recording: retire only the old stamp's receipt.
+        let clip = root.join("aurora_clip_42_500.mp4");
+        fs::write(&clip, b"old recording bytes").unwrap();
+        let job_old = next_recording_save_job();
+        let _old_receipt = persist_published_asset(&root, &scope, job_old, &clip, 1500).unwrap();
+        let old_stamp = TrimSourceStamp::read(&clip).unwrap();
+
+        let index_dir = root.join(".assets-v1");
+        let recovery_note = index_dir.join(format!("recovery-7-{job_old}.json"));
+        fs::write(&recovery_note, b"{}").unwrap();
+        fs::set_permissions(&recovery_note, fs::Permissions::from_mode(0o600)).unwrap();
+
+        fs::remove_file(&clip).unwrap();
+        fs::write(&clip, b"brand new replacement recording bytes").unwrap();
+        let job_new = next_recording_save_job();
+        let new_receipt = persist_published_asset(&root, &scope, job_new, &clip, 2500).unwrap();
+
+        assert_eq!(retire_published_asset(&root, 7, &clip, old_stamp).unwrap(), 1);
+        assert!(!index_dir.join(format!("7-{job_old}.json")).exists());
+        assert!(index_dir.join(format!("7-{job_new}.json")).exists());
+        assert!(recovery_note.exists());
+        assert_eq!(read_published_asset(&root, 7, job_new), Some(new_receipt));
+
+        // Missing `.assets-v1` directory is never created.
+        let empty_root = root.join("empty-root");
+        fs::create_dir(&empty_root).unwrap();
+        assert_eq!(
+            retire_published_asset(&empty_root, 7, &empty_root.join("aurora_clip_42_1.mp4"), old_stamp)
+                .unwrap(),
+            0
+        );
+        assert!(!empty_root.join(".assets-v1").exists());
+
+        // Symlinked `.assets-v1` directory is rejected without touching its target.
+        let sym_root = root.join("sym-root");
+        let outside = root.join("outside-assets");
+        fs::create_dir(&sym_root).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&outside).unwrap();
+        let outside_file = outside.join("7-99.json");
+        fs::write(&outside_file, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&outside, sym_root.join(".assets-v1")).unwrap();
+        assert!(
+            retire_published_asset(&sym_root, 7, &sym_root.join("aurora_clip_42_1.mp4"), old_stamp)
+                .is_err()
+        );
+        assert!(outside_file.exists());
+
+        // Symlinked receipt entry inside a real `.assets-v1` is never followed or unlinked.
+        let link_receipt = index_dir.join("7-888888.json");
+        std::os::unix::fs::symlink(&outside_file, &link_receipt).unwrap();
+        assert_eq!(retire_published_asset(&root, 7, &clip, old_stamp).unwrap(), 0);
+        assert!(fs::symlink_metadata(&link_receipt).is_ok());
+        assert!(outside_file.exists());
     }
 }
 
