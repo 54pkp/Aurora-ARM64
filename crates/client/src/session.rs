@@ -12971,7 +12971,7 @@ async fn online(
                     }
                     });
                 }
-                Some(Command::LoadBadges { steam_id }) => st.with_web(sink, move |web, sink| async move {
+                Some(Command::LoadBadges { steam_id }) => st.with_web(chat_sink, move |web, sink| async move {
                     let result = crate::social::badges(web.as_deref().ok(), steam_id).await;
                     sink(Event::Badges { steam_id, result });
                 }),
