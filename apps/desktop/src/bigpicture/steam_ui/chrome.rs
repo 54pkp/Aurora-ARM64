@@ -9639,6 +9639,83 @@ mod tests {
     }
 
     #[test]
+    fn m29rq_narrow_scaled_left_reserve_yields_to_bell_avatar_and_keeps_search_ink() {
+        let flags = Re5Indicators {
+            controller: true, download: true, settings: true, support: true,
+            bell: true, chat: true, recording: true, party: true, bluetooth: true,
+            battery: true, avatar: true,
+        };
+        for left in [Re5Left::Expanded, Re5Left::Title, Re5Left::Browser] {
+            for width in [560.0_f32, 600.0] {
+                let screen = Rect::from_min_size(pos2(9.0, 5.0), vec2(width, 720.0));
+                for factor in [1.0_f32, 1.25, 1.5] {
+                    let scale = 1.5_f32;
+                    let height = header_height_with_text(screen, scale, factor);
+                    let nominal = re5_header_nominal_unit(scale, height);
+                    let layout = re5_header_layout_with_text(
+                        screen, scale, left, flags, true, Some(240.0 * nominal * factor),
+                        Re5Activity {
+                            cloud_sync: true,
+                            recording_save: true,
+                            clock_ink_width: Some(160.0 * nominal * factor),
+                        },
+                        Re5TextSizing {
+                            factor,
+                            battery_ink_width: Some(55.0 * nominal * factor),
+                            download_ink_width: Some(45.0 * nominal * factor),
+                        },
+                    );
+                    let live = layout.live.unwrap();
+                    let cells = [
+                        Some(layout.search_rect), live.reason, live.controller, layout.download_rect,
+                        live.cloud_sync, live.settings, live.support, Some(layout.bell_rect), live.chat,
+                        live.recording_save, layout.recording_rect, live.party, layout.bt_rect,
+                        Some(layout.wifi_rect), layout.battery_rect, Some(layout.clock_rect), live.avatar_hit,
+                    ].map(Option::unwrap);
+                    for (i, cell) in cells.iter().enumerate() {
+                        assert!(cell.is_positive() && layout.bar_rect.contains_rect(*cell));
+                        assert!(cells.iter().skip(i + 1).all(|other| !cell.intersect(*other).is_positive()));
+                    }
+                    let bell = visible_header_target(layout.bell_rect, layout.bar_rect, screen)
+                        .expect("bell entry stays visible at narrow scaled width");
+                    let _avatar = visible_header_target(live.avatar_hit.unwrap(), layout.bar_rect, screen)
+                        .expect("account entry stays visible at narrow scaled width");
+                    assert!(bell.width() >= (RE5_BELL_ENTRY_MIN * nominal).min(layout.bar_rect.width()) - 0.05);
+                    assert!((layout.avatar_rect.width() - RE5_AVATAR_SIDE * nominal).abs() < 0.05);
+                    assert!(layout.avatar_rect.left() - layout.clock_rect.right() >= RE5_AVATAR_LEADING_GAP * nominal - 0.05);
+                    assert!(layout.search_rect.width() > 50.0 * layout.status_unit);
+                }
+            }
+        }
+        // Extreme 500px widths across scales must keep search ink (> 50 * status_unit)
+        // and disjoint positive cells for both dense w36 and w44 activity layouts.
+        let narrow = Rect::from_min_size(pos2(13.0, 7.0), vec2(500.0, 720.0));
+        for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+            for activity in [
+                Re5Activity::default(),
+                Re5Activity { cloud_sync: true, recording_save: true, clock_ink_width: Some(135.0 * scale) },
+            ] {
+                for reason in [None, Some(320.0 * scale)] {
+                    let layout = re5_header_layout_with_text(
+                        narrow, scale, Re5Left::Expanded, flags, true, reason,
+                        activity, Re5TextSizing::default(),
+                    );
+                    let live = layout.live.unwrap();
+                    assert!(layout.search_rect.width() > 50.0 * layout.status_unit);
+                    let cells: Vec<_> = [
+                        Some(layout.search_rect), live.reason, live.controller, layout.download_rect,
+                        live.cloud_sync, live.settings, live.support, Some(layout.bell_rect), live.chat,
+                        live.recording_save, layout.recording_rect, live.party, layout.bt_rect,
+                        Some(layout.wifi_rect), layout.battery_rect, Some(layout.clock_rect), live.avatar_hit,
+                    ].into_iter().flatten().collect();
+                    assert!(cells.iter().all(|r| r.is_positive() && layout.bar_rect.contains_rect(*r)));
+                    assert!(cells.windows(2).all(|r| r[0].right() <= r[1].left()));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn m28j_low_battery_measured_mark_and_non_home_passive_disclosures() {
         use HeaderBatteryKind::*;
         let ctx = egui::Context::default();
