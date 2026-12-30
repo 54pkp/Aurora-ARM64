@@ -588,9 +588,8 @@ impl VoiceRequests {
         }
     }
 
-    fn friend_leaving(&self, scope: VoiceCallScope) -> bool {
-        matches!(scope.target, CallTarget::Friend(_))
-            && self.leaving.is_some_and(|(leaving, _)| leaving == scope)
+    fn call_leaving(&self, scope: VoiceCallScope) -> bool {
+        self.leaving.is_some_and(|(leaving, _)| leaving == scope)
     }
 
     fn leave_status_label(&self, scope: VoiceCallScope, now: f64, since: f64) -> &'static str {
@@ -2060,9 +2059,24 @@ impl Panel {
         self.y += text.height + 5.0 * self.scale;
         let fits = rect.width() >= paint::MIN_HIT_TARGET_PX;
         if !enabled || !ui.is_enabled() || self.input_blocked || !fits {
-            let focused = retain_current && fits
-                && keep_voice_readout_focus(&mut bp.focus, ui, id, action_hit_rect(rect), self.clip);
+            // A passive Leave can be read, but never creates the activation witness
+            // below. A disabled child cannot be used for this one row: the final
+            // reader deliberately rejects disabled or clipped registrations.
+            let read_leave = retain_current && fits && !self.input_blocked && ui.is_enabled()
+                && ui.is_visible() && bp.focus.current == Some(id)
+                && matches!(reader, Some((scope, VoiceReaderControl::Leave))
+                    if matches!(scope.target, CallTarget::Room { .. }));
+            let focused = if read_leave {
+                bp.focus.take_press();
+                bp.focus.item(ui, id, action_hit_rect(rect), self.clip, Place::Page).focused
+            } else {
+                retain_current && fits
+                    && keep_voice_readout_focus(&mut bp.focus, ui, id, action_hit_rect(rect), self.clip)
+            };
             text.paint(ui, rect, self.clip, false, focused, danger);
+            if read_leave && focused && let Some((scope, control)) = reader {
+                self.reader_offer = Some((id, scope, control));
+            }
             return false;
         }
 
@@ -3159,12 +3173,12 @@ fn scoped_phase_label(state: &State, scope: VoiceCallScope, phase: CallPhase) ->
 // They are still subject to the same full-visibility and UI input gates.
 fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, state: &State, now: f64,
     panel: &mut Panel, controls: &mut Controls, call: &Call, scope: VoiceCallScope) {
-    let friend_leaving = controls.requests.friend_leaving(scope);
+    let call_leaving = controls.requests.call_leaving(scope);
     let live_target = call_target_live(state, scope, panel.gate.next.surface.room_lease);
     let name = if matches!(scope.target, CallTarget::Room { .. }) && !live_target {
         t!("Voice chat").to_owned()
     } else { target_name(state, call.target) };
-    let current = !friend_leaving && call.phase == CallPhase::InCall && live_target;
+    let current = !call_leaving && call.phase == CallPhase::InCall && live_target;
     let mic_problem = current && !call_device_change_pending(state, scope, true)
         && call.mic_problem.is_some();
     let output_problem = current && call_playback_readout(state, scope) == Some(CallPlaybackReadout::Unavailable);
@@ -3173,7 +3187,7 @@ fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, state: &State, now: f64,
     let leave_label = leaving.map(|(_, since)| controls.requests.leave_status_label(scope, now, since));
     // A late InCall snapshot can still carry this same generation before
     // the private Leave settles. Keep its identity, not a live claim.
-    let phase = if friend_leaving {
+    let phase = if call_leaving {
         leave_label.unwrap_or_else(|| t!("Not confirmed"))
     } else if call.phase == CallPhase::InCall && !live_target {
         t!("Not confirmed")
@@ -3241,7 +3255,7 @@ fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, state: &State, now: f64,
         panel.text(ui, t!("Voice request rejected. Check the current session and retry."), false);
     }
     if let Some(label) = leave_label {
-        if !friend_leaving { panel.text(ui, label, false); }
+        if !call_leaving { panel.text(ui, label, false); }
         if label == t!("Not confirmed") {
             panel.text(ui, t!("Voice session is not ready. Please reconnect."), false);
         }
@@ -3260,7 +3274,7 @@ fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, state: &State, now: f64,
         controls.choose(Intent::Scoped(scope, VoiceOp::SetMuted(true)));
     }
     panel.scale = normal_scale;
-    if !current && !friend_leaving {
+    if !current && !call_leaving {
         // Like QAM, show both friend and room's explicit local safety bits;
         // an absent route does not prove unmuted, audible or speaking.
         if call.muted { panel.stage_text(ui, t!("Muted"), false); }
@@ -3665,9 +3679,9 @@ fn group_member_origin(scope: VoiceCallScope, visit: u64, who: SteamId) -> Id {
 fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel,
     controls: &mut Controls, call: &Call, scope: VoiceCallScope) {
     let state = &f.app.state;
-    // A queued Friend Leave is not a connected or muted readback. The exact
+    // A queued Leave is not a connected or muted readback. The exact
     // remaining safety rows are above; stale positive media must not reappear.
-    if controls.requests.friend_leaving(scope) { return; }
+    if controls.requests.call_leaving(scope) { return; }
     // Keep the scoped leave/revoke above, but do not present old participant
     // activity or allow ordinary controls after the roster authority is lost.
     if !call_target_live(state, scope, panel.gate.next.surface.room_lease) {
@@ -5104,7 +5118,7 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
             }
         }
     }
-    if call_in_view(&f.app.state, view).is_some_and(|(_, scope)| controls.requests.friend_leaving(scope)) {
+    if call_in_view(&f.app.state, view).is_some_and(|(_, scope)| controls.requests.call_leaving(scope)) {
         // Endpoint/duplex readbacks can lag the raw state independently.
         client::voice::local_monitor::revoke_all();
     } else {
@@ -5125,12 +5139,18 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         && View::from_voice_page(bp.page(), scope.session) == Some(view)
         && bp.focus.reader_visible_focus(ui.ctx()) == Some(id)
     {
-        let label = if controls.requests.friend_leaving(scope) {
-            // Keep the explicit revoke readable without resurrecting old
-            // microphone permission or Connection in the spoken readout.
-            controls.requests.leaving.filter(|(call, _)| *call == scope)
-                .map(|(_, since)| format!("{}. {}.", t!("Mute and revoke microphone permission"),
-                    controls.requests.leave_status_label(scope, f.now, since)))
+        let label = if controls.requests.call_leaving(scope) {
+            controls.requests.leaving.filter(|(call, _)| *call == scope).and_then(|(_, since)| {
+                let action = match control {
+                    VoiceReaderControl::Leave => if matches!(scope.target, CallTarget::Friend(_))
+                        && f.app.state.voice.call.as_ref().is_some_and(|c| friend_setup_pending(c.phase)) {
+                        t!("Cancel")
+                    } else { t!("Leave voice chat") },
+                    VoiceReaderControl::Revoke => t!("Mute and revoke microphone permission"),
+                    _ => return None,
+                };
+                Some(format!("{action}. {}.", controls.requests.leave_status_label(scope, f.now, since)))
+            })
         } else {
             voice_reader_label_live(&f.app.state, view, scope, control,
                 current_call_room_ticket(&f.app.state, &f.app.client))
@@ -8172,7 +8192,7 @@ mod tests {
         state.voice.call.as_mut().unwrap().muted = false;
         state.voice_settings.readback.capture = Some((scope, 7));
         assert!(!requests.reconcile(&state));
-        assert!(requests.friend_leaving(scope), "late positive raw + capture is not a Leave receipt");
+        assert!(requests.call_leaving(scope), "late positive raw + capture is not a Leave receipt");
         assert!(!requests.allows_confirm(Confirm::Microphone(scope, 7)));
         assert!(requests.allows_intent(&Intent::Scoped(scope, VoiceOp::SetMuted(true))));
         assert!(!requests.allows_intent(&Intent::Scoped(scope, VoiceOp::Leave)));
@@ -8183,10 +8203,10 @@ mod tests {
             t!("Not confirmed"));
 
         let fresh = VoiceCallScope { generation: scope.generation + 1, ..scope };
-        assert!(!requests.friend_leaving(fresh));
+        assert!(!requests.call_leaving(fresh));
         state.voice_call_scope = Some(fresh);
         assert!(requests.reconcile(&state));
-        assert!(!requests.friend_leaving(scope));
+        assert!(!requests.call_leaving(scope));
         assert!(requests.ordinary_ready());
         assert!(route_visible(&state, View::Friend(Some(9)), session,
             Intent::Scoped(scope, VoiceOp::SetMuted(true)), |_| false).is_none());
@@ -8228,6 +8248,196 @@ mod tests {
         let mut settled = VoiceGate::new(Some(receipt.next), surface, 22, true, false);
         let proof = settled.observe(leave, w26_paint(), &[], false);
         assert!(settled.permit(&proof, false, false));
+    }
+
+    #[test]
+    fn m30a_group_page_pending_leave_hides_late_live_media() {
+        use crate::app::SteamApp;
+        use crate::bigpicture::{PictureSurface, focus::reader, steam_skin_switch::ActiveSkin};
+        // Use the same isolated preview subprocess as the other actual SteamApp
+        // frame tests. No ordinary store, profile, OS voice devices or network.
+        const CHILD: &str = "AURORA_M30A_GROUP_LEAVE_REPLAY";
+        const DONE: &str = "M30A_GROUP_LEAVE_REPLAY_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let name = format!("{module}::m30a_group_page_pending_leave_hides_late_live_media");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &name, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] { child.env(key, home.path()); }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+
+        fn text(shape: &egui::Shape, into: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(run) => into.push(run.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => { for child in shapes { text(child, into); } }
+                _ => {}
+            }
+        }
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            for (s, size) in [(1.0_f32, vec2(1353.0, 761.0)), (1.5, vec2(1040.0, 761.0))] {
+                for qam in [false, true] {
+                    let ctx = egui::Context::default();
+                    let mut textures = FrameTextures::default();
+                    let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+                    assert!(app.demo && app.local.games.is_empty());
+                    app.demo = false; // grant the synthetic client UI, not a transport or device
+                    app.registry = extensions::Registry::default();
+                    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                    i18n::set_language(lang);
+                    let mut bp = BigPicture { active: true, ..Default::default() };
+                    bp.surface = PictureSurface::Launcher;
+                    bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                    let rect = Rect::from_min_size(pos2(0.0, 0.0), size);
+                    let mut old_leave = None;
+                    let mut clock = 2.0;
+                    client::voice::replay_group_page_leave(|step, client, scope| {
+                        let CallTarget::Room { group, room } = scope.target else { panic!("group fixture"); };
+                        let (mut state, _, _, view) = w52_member_direction_fixture(scope.target);
+                        state.steam_id = scope.session.account;
+                        state.voice_session_scope = Some(scope.session);
+                        state.voice_call_scope = Some(scope);
+                        state.voice_settings.readback.session = Some(scope.session);
+                        state.voice_settings.readback.capture = Some((scope, 9));
+                        state.voice_settings.readback.output_device.verified_route = Some((scope, "a".into()));
+                        state.voice_settings.readback.input_device.verified_route = Some((scope, "a".into()));
+                        state.voice_settings.push_to_talk = false;
+                        let call = state.voice.call.as_mut().unwrap();
+                        call.muted = false;
+                        call.people[0].talking = true;
+                        assert_eq!(participant_activity(&state, scope, state.voice.call.as_ref().unwrap(),
+                            &state.voice.call.as_ref().unwrap().people[0]), ParticipantActivity::Talking);
+                        assert!(microphone_permission_current(&state, scope));
+                        let live_name = format!("M30A-room-{group}");
+                        state.chat_groups.get_mut(&group).unwrap().rooms[0].name = live_name.clone();
+                        app.state = state;
+                        app.client = client.clone();
+                        if step == "submit" || step == "replacement" {
+                            bp.stack = vec![Page::Voice(scope.session, VoiceRoute::Group(group))];
+                            bp.page_focus_epoch += 1;
+                        }
+                        let leave = leave_row_id(scope, bp.page_focus_epoch);
+                        let label = t!("Leave voice chat");
+                        let leave_witness = leave.with((label, Option::<&str>::None));
+                        let mut speech = Vec::new();
+                        let mut frame = |bp: &mut BigPicture, press: bool, transfer_from_qam: bool| {
+                            let mut spoken = None;
+                            let mut hit = false;
+                            let mut focused = None;
+                            let mut member_row = false;
+                            clock += 0.025;
+                            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect),
+                                time: Some(clock), focused: true, ..Default::default() }, |ui| {
+                                if transfer_from_qam {
+                                    // The QAM's shared, typed ticket boundary, not a guessed status.
+                                    let receipt = client.try_leave_voice_call(scope).expect("real queued receipt");
+                                    ui.ctx().data_mut(|d| d.insert_temp(shared_leave_attempt_id(),
+                                        (scope, Some(receipt), clock)));
+                                }
+                                let owner = Some(reader::Scope { owner: scope.session.account,
+                                    login: scope.session.epoch, visit: bp.page_focus_epoch, layer: reader::Layer::Page });
+                                reader::begin(ui.ctx(), true);
+                                reader::begin_layer(ui.ctx(), owner);
+                                bp.focus.begin(ui, None, press);
+                                let mut actions = Vec::new();
+                                let mut f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
+                                    s, view: rect, pad: 20.0, now: clock, x: false, y: false, lt: false,
+                                    rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                                show_voice(bp, ui, &mut f, 0.0, view);
+                                assert!(actions.is_empty());
+                                focused = bp.focus.reader_visible_focus(ui.ctx());
+                                member_row = bp.focus.exists(group_member_origin(scope, bp.page_focus_epoch, 9));
+                                reader::select_public(ui.ctx(), owner, bp.focus.current, focused);
+                                if let reader::Effect::Speak(v) | reader::Effect::RecoverClipped(v) =
+                                    reader::end(ui.ctx(), true) { spoken = Some(v); }
+                                let paint = ui.ctx().data(|d|
+                                    d.get_temp::<VoicePaintFrame>(voice_id("visible-actions"))).unwrap();
+                                hit = paint.rows.contains_key(&leave_witness)
+                                    || [t!("Waiting for confirmation"), t!("Not confirmed"),
+                                        t!("Leave request processed locally. Remote departure not confirmed.")]
+                                        .into_iter().any(|status| paint.rows.contains_key(&leave.with((label, Some(status)))));
+                                bp.focus.end(&[leave], leave);
+                            });
+                            if let Some(v) = spoken { speech.push(v); }
+                            let mut labels = Vec::new();
+                            for shape in &out.shapes { text(&shape.shape, &mut labels); }
+                            textures.finish(&mut out);
+                            (labels, hit, focused, member_row)
+                        };
+                        let has = |labels: &[String], value: &str| labels.iter().any(|v| v.contains(value));
+                        match step {
+                            "submit" | "retry" => {
+                                bp.focus.current = Some(leave); bp.focus.by_pointer = false;
+                                frame(&mut bp, false, false);
+                                let (labels, hit, _, member) = frame(&mut bp, false, false);
+                                assert!(hit && member && has(&labels, &live_name) && has(&labels, t!("In voice chat")));
+                                assert!(has(&labels, t!("Microphone allowed for this call")));
+                                let shared = step == "submit" && qam;
+                                frame(&mut bp, !shared, shared);
+                                old_leave = Some(leave);
+                            }
+                            "queued" | "processed" | "revoked" => {
+                                // First transition can fence input. A repeated A edge on the settled
+                                // readout must be inert, even while the same old InCall is still present.
+                                frame(&mut bp, false, false);
+                                let (labels, hit, focused, member) = frame(&mut bp, true, false);
+                                assert!(!hit && !member && focused == Some(leave));
+                                let status = if step == "queued" { t!("Waiting for confirmation") }
+                                    else { t!("Leave request processed locally. Remote departure not confirmed.") };
+                                assert!(has(&labels, status) && has(&labels, label));
+                                assert_eq!(has(&labels, &live_name), step != "revoked");
+                                for stale in [t!("In voice chat"), t!("People in voice chat"), t!("Talking"),
+                                    t!("Microphone allowed for this call")] { assert!(!has(&labels, stale), "{step}: {stale}"); }
+                                if step == "revoked" {
+                                    // Back and a fresh visit cannot inherit the previous page's
+                                    // focus/witness, even with the identical stale raw target.
+                                    let last = ctx.input(|i| i.time);
+                                    bp.back_with_odin_motion_reader(last, || (None, 0));
+                                    bp.open(Page::Voice(scope.session, VoiceRoute::Group(group)), last + 0.001);
+                                    assert_ne!(leave, leave_row_id(scope, bp.page_focus_epoch));
+                                    let (fresh, old_hit, selected, member) = frame(&mut bp, true, false);
+                                    assert!(!old_hit && !member && selected != Some(leave));
+                                    assert!(!has(&fresh, &live_name) && !has(&fresh, t!("In voice chat")));
+                                } else {
+                                    assert!(has(&speech, status), "{lang:?}/{s}/{qam}/{step}: {speech:?}");
+                                }
+                            }
+                            "rejected" => {
+                                frame(&mut bp, false, false);
+                                let (labels, hit, _, member) = frame(&mut bp, false, false);
+                                assert!(hit && member && has(&labels, t!("Voice request rejected. Check the current session and retry.")));
+                                assert!(has(&labels, t!("In voice chat")) && has(&labels, &live_name));
+                            }
+                            "replacement" => {
+                                assert_eq!(room, 8);
+                                assert_ne!(Some(leave), old_leave);
+                                let (labels, _, _, _) = frame(&mut bp, false, false);
+                                assert!(has(&labels, &live_name) && has(&labels, t!("In voice chat")));
+                                assert!(!has(&labels, "M30A-room-22"));
+                                assert!(!has(&labels, t!("Leave request processed locally. Remote departure not confirmed.")));
+                                let last = ctx.input(|i| i.time);
+                                bp.back_with_odin_motion_reader(last, || (None, 0));
+                                bp.open(Page::Voice(scope.session, VoiceRoute::Group(group)), last + 0.001);
+                                assert_ne!(leave, leave_row_id(scope, bp.page_focus_epoch));
+                                let (labels, _, _, _) = frame(&mut bp, false, false);
+                                assert!(has(&labels, &live_name) && !has(&labels, t!("Waiting for confirmation")));
+                            }
+                            _ => panic!("unexpected replay stage {step}"),
+                        }
+                    });
+                }
+            }
+        }
+        println!("{DONE}");
     }
 
     #[test]

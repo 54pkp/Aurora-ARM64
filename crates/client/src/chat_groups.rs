@@ -353,7 +353,7 @@ impl ActiveGroups {
         ticket.identifies(session) && self.voice_room_lease(ticket.group, ticket.room) == Some(ticket.lease)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desktop-chat-roster-test"))]
     pub(crate) fn test_replace_voice_room(&self, group: u64, room: u64) {
         let revision = self.snapshot_revision();
         assert!(replace_active(self, revision, &[ChatGroup { id: group,
@@ -445,15 +445,39 @@ impl ActiveGroups {
         }
     }
 
-    fn clear_voice_rooms(&self) {
+    fn apply_disconnect(&self, packet: &net::Packet, authenticated_owner: Option<SteamId>) {
+        // Narrow the fence only for the known push on this authenticated
+        // session. A transport loss or an unknown future schema is not scoped.
+        let known = authenticated_owner.is_some_and(|me| me != 0
+            && packet.header.steamid.is_none_or(|id| id == 0 || id == me))
+            && packet.emsg == emsg::SERVICE_METHOD
+            && matches!(packet.header.target_job_name(),
+                "ChatRoomClient.NotifyChatRoomDisconnect" | "ChatRoomClient.NotifyChatRoomDisconnect#1");
+        let notice = if known { packet.body::<ChatRoomClientNotifyChatRoomDisconnectNotification>().ok() } else { None };
+        self.disconnect_rooms(notice.as_ref().map_or(&[], |n| n.chat_group_ids.as_slice()));
+    }
+
+    fn disconnect_rooms(&self, group_ids: &[GroupChatId]) {
         let mut state = self.state.lock().unwrap();
+        // A delayed full roster must not publish across even one scoped disconnect.
         state.revision += 1;
-        state.invite_generation += 1;
-        state.invite_disconnect = state.invite_generation;
-        state.invite_barriers.clear();
-        state.history.clear();
-        state.voice_rooms.clear();
-        state.members.clear();
+        if !group_ids.is_empty() && !group_ids.contains(&0) {
+            // Disconnect is not a membership leave. Keep subscriptions for the
+            // normal roster refresh, but retire the named groups' authority now.
+            for group in group_ids.iter().copied().collect::<BTreeSet<_>>() {
+                state.record_invite_change(group);
+                state.history.remove(&group);
+                state.voice_rooms.remove(&group);
+                state.members.remove(&group);
+            }
+        } else {
+            state.invite_generation += 1;
+            state.invite_disconnect = state.invite_generation;
+            state.invite_barriers.clear();
+            state.history.clear();
+            state.voice_rooms.clear();
+            state.members.clear();
+        }
         state.changed(&self.changed);
     }
 }
@@ -497,7 +521,7 @@ fn active_snapshot(active: &ActiveGroups, extra: Option<GroupChatId>) -> Option<
     Some((guard.revision, guard.interested.iter().copied().collect()))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "desktop-chat-roster-test"))]
 fn replace_active(active: &ActiveGroups, revision: u64, groups: &[ChatGroup]) -> bool {
     install_roster(active, revision, groups, &groups.iter().map(|g| g.id).collect())
 }
@@ -1827,7 +1851,7 @@ mod w32_group_scope_tests {
         assert!(active.invite_current(99, since));
 
         let since = active.invite_generation();
-        active.clear_voice_rooms();
+        active.disconnect_rooms(&[]);
         assert!(!active.invite_current(12, since));
         assert!(!active.invite_current(99, since));
         let fresh = active.invite_generation();
@@ -2275,7 +2299,7 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
             load_my_groups(conn.clone(), me, active.clone(), sink.clone());
         }
     } else if name.starts_with("ChatRoomClient.NotifyChatRoomDisconnect") {
-        active.clear_voice_rooms();
+        active.apply_disconnect(p, group_transport_current(conn, me).then_some(me));
         load_my_groups(conn.clone(), me, active.clone(), sink.clone());
     } else if name.starts_with("ChatRoomClient.NotifyMemberListViewUpdated") {
         let n: CChatRoomClientMemberListViewUpdatedNotification = p.body()?;
@@ -2475,6 +2499,64 @@ mod tests {
             assert_eq!(persona.game_app_id, Some(440));
             assert_eq!(persona.rich_status.as_deref(), expected);
         }
+    }
+
+    #[test]
+    fn m30a_group_disconnect_keeps_only_unlisted_live_room() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const ME: u64 = 7;
+        const METHOD: &str = "ChatRoomClient.NotifyChatRoomDisconnect#1";
+        let packet = |ids: &[u64]| {
+            let wire = net::Packet::encode(emsg::SERVICE_METHOD,
+                &CMsgProtoBufHeader { target_job_name: Some(METHOD.into()), steamid: Some(ME), ..Default::default() },
+                &ChatRoomClientNotifyChatRoomDisconnectNotification { chat_group_ids: ids.to_vec() });
+            net::Packet::decode(&wire).unwrap().unwrap()
+        };
+        let roster: Vec<_> = [31, 32].into_iter().map(|id| ChatGroup { id, time_joined: 1, my_rank: 50,
+            rooms: vec![ChatRoomChannel { id: 8, voice_allowed: true, ..Default::default() },
+                ChatRoomChannel { id: 9, ..Default::default() }], ..Default::default() }).collect();
+        let active = ActiveGroups::default();
+        assert!(replace_active(&active, active.snapshot_revision(), &roster));
+        let a = active.voice_room_lease(31, 8).unwrap();
+        let b = active.voice_room_lease(32, 8).unwrap();
+        let history_b = active.state.lock().unwrap().history_generation(32, 9).unwrap();
+        let since = active.invite_generation();
+        let cuts = Arc::new(AtomicUsize::new(0));
+        let count = cuts.clone();
+        assert!(active.arm_voice_capture_stop(32, 8, b, move || { count.fetch_add(1, Ordering::SeqCst); }));
+        let stale = active.snapshot_revision();
+        active.apply_disconnect(&packet(&[31, 31]), Some(ME));
+        assert!(active.voice_room_lease(31, 8).is_none());
+        assert_eq!(active.voice_room_lease(32, 8), Some(b));
+        assert_eq!(cuts.load(Ordering::SeqCst), 0);
+        assert_eq!(active.state.lock().unwrap().history_generation(32, 9), Some(history_b));
+        assert!(active.state.lock().unwrap().history_generation(31, 9).is_none());
+        assert!(!active.invite_current(31, since) && active.invite_current(32, since));
+        assert!(!replace_active(&active, stale, &roster));
+        assert!(!active.arm_voice_capture_stop(31, 8, a, || panic!("old A lease rearmed")));
+        assert!(replace_active(&active, active.snapshot_revision(), &roster));
+        assert_ne!(active.voice_room_lease(31, 8), Some(a));
+        assert_eq!(active.voice_room_lease(32, 8), Some(b));
+        active.apply_disconnect(&packet(&[31, 32]), Some(ME));
+        assert_eq!(cuts.load(Ordering::SeqCst), 1);
+        assert!(!active.arm_voice_capture_stop(32, 8, b, || panic!("old B lease rearmed")));
+
+        // Indeterminate payload, owner, method version, and real transport
+        // loss all keep the conservative policy, never a guessed subset.
+        let mut malformed = packet(&[31]); malformed.body = vec![0x80];
+        let mut future = packet(&[31]); future.header.target_job_name = Some(format!("{METHOD}0"));
+        for (notice, owner) in [(packet(&[]), Some(ME)), (packet(&[31, 0]), Some(ME)),
+            (malformed, Some(ME)), (future, Some(ME)), (packet(&[31]), Some(ME + 1))] {
+            assert!(replace_active(&active, active.snapshot_revision(), &roster));
+            active.apply_disconnect(&notice, owner);
+            assert!(!active.allows_voice(31, 8) && !active.allows_voice(32, 8));
+        }
+        assert!(replace_active(&active, active.snapshot_revision(), &roster));
+        let conn = Connection::closed();
+        conn.set_session(ME, 1);
+        let sink: Sink = Arc::new(|_| panic!("closed transport must not publish a refresh"));
+        handle_notification(&conn, ME, &active, METHOD, &packet(&[31]), &sink).unwrap();
+        assert!(!active.allows_voice(31, 8) && !active.allows_voice(32, 8));
     }
 
     #[test]
