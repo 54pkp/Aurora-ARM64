@@ -52,6 +52,7 @@ pub(super) enum RefreshScroll {
 
 #[derive(Default)]
 pub(crate) struct Browser {
+    remote: Option<RemoteBrowse>,
     scope: Option<(u64, u32, PathBuf)>,
     phase: Phase,
     bound_epoch:Option<u64>,
@@ -70,6 +71,20 @@ pub(crate) struct Browser {
     readback: Option<(String, Readback)>,
     frame: Option<u64>,
     focused: bool,
+}
+
+/// Display-only metadata. Neither the payload nor its ticket is a comparison stamp.
+struct RemoteBrowse {
+    visit: client::cloud::BrowseVisit,
+    until: Option<Instant>,
+    rows: Option<std::sync::Arc<Vec<model::CloudFile>>>,
+    expanded: bool,
+    comparison: Option<(client::CloudReportSource, u64, Instant)>,
+    compare_failed: bool,
+    anchor: Option<RefreshAnchor>,
+    reviewed: Option<ListedFile>,
+    scroll_to: Option<usize>,
+    readback: Option<(String, Readback)>,
 }
 
 #[derive(Default)]
@@ -117,10 +132,12 @@ impl RefreshAnchor {
     }
 
     fn unique_index(&self, report: &model::CloudReport) -> Option<usize> {
-        if self.raw.is_empty() {
-            return None;
-        }
-        let mut matches = report.files.iter().enumerate()
+        self.unique_file_index(&report.files)
+    }
+
+    fn unique_file_index(&self, files: &[model::CloudFile]) -> Option<usize> {
+        if self.raw.is_empty() { return None; }
+        let mut matches = files.iter().enumerate()
             .filter_map(|(idx, file)| (file.raw == self.raw).then_some(idx));
         let idx = matches.next()?;
         matches.next().is_none().then_some(idx)
@@ -148,10 +165,16 @@ impl Readback {
         if !report.conflicts.is_empty() || !report.errors.is_empty() {
             return Self::Unverified;
         }
-        match report.files.iter().find(|file| file.raw == row.raw) {
-            Some(file) if row.matches(file) && single_selectable(report, &row.raw) => Self::Present,
+        Self::from_files(row, &report.files)
+    }
+
+    fn from_files(row: &ListedFile, files: &[model::CloudFile]) -> Self {
+        match files.iter().find(|file| file.raw == row.raw) {
+            Some(file) if row.matches(file) && !row.raw.is_empty() && !row.name.is_empty()
+                && files.iter().filter(|file| file.raw == row.raw).count() == 1
+                && files.iter().filter(|file| file.name == row.name).count() == 1 => Self::Present,
             Some(_) => Self::Unverified, // same key, but a different or ambiguous version
-            None if report.files.iter().any(|file| file.name == row.name) => Self::Unverified,
+            None if files.iter().any(|file| file.name == row.name) => Self::Unverified,
             None => Self::Missing,
         }
     }
@@ -244,6 +267,141 @@ fn same_turn(a: client::state::CloudReadoutStamp, b: client::state::CloudReadout
 }
 
 impl Browser {
+    pub(super) fn browse(&mut self, now: Instant) -> Option<client::Command> {
+        let (owner, app, _) = self.scope.as_ref()?;
+        if !self.focused { return None; }
+        let visit = client::cloud::BrowseVisit::new(*owner, self.bound_epoch?, *app)?;
+        let command = client::Command::BrowsePropertiesFiles(visit.ticket());
+        let previous = self.remote.take();
+        let expanded = self.open || previous.as_ref().is_some_and(|r| r.expanded);
+        let anchor = self.visible_row.take().or_else(|| previous.as_ref().and_then(|r| r.anchor.clone()));
+        let reviewed = self.reviewed_row.take();
+
+        self.clear_view();
+        self.selection = None;
+        self.selection_origin = None;
+        self.return_focus = None;
+        self.checking_stamp = None;
+        self.listed_stamp = None;
+        self.phase = Phase::Idle;
+        self.open = false;
+        self.submitted = false;
+        self.remote = Some(RemoteBrowse { visit, until: Some(now + Duration::from_secs(12)),
+            rows: None, expanded, comparison: None, compare_failed: false, anchor, reviewed, scroll_to: None, readback: None });
+        Some(command)
+    }
+
+    pub(super) fn receive_remote(&mut self, state: &client::State, receipt: &client::cloud::BrowseReceipt, now: Instant) {
+        let Some((_, app, _)) = self.scope.as_ref() else { return };
+        let Some((ticket, files)) = self.remote.as_ref().and_then(|r|
+            r.visit.read(receipt, state.steam_id, state.launch_epoch, *app)) else { return };
+        self.remote_receipt(state, &ticket, &files, now);
+    }
+
+    fn remote_receipt(&mut self, state: &client::State, ticket: &client::cloud::BrowseTicket,
+        files: &Option<std::sync::Arc<Vec<model::CloudFile>>>, now: Instant) {
+        if !self.focused || !crate::offline_ui::cloud_live(state) { return; }
+        let Some((owner, app, _)) = self.scope.as_ref() else { return };
+        let Some(r) = self.remote.as_mut() else { return };
+        if *owner == state.steam_id && self.bound_epoch == Some(state.launch_epoch)
+            && r.until.is_some_and(|deadline| now < deadline)
+            && r.visit.accepts(ticket, *owner, state.launch_epoch, *app) {
+            r.until = None;
+            r.rows = files.clone();
+            if let Some(files) = &r.rows {
+                r.scroll_to = r.reviewed.as_ref().and_then(|row| files.iter().position(|file| row.matches(file)))
+                    .or_else(|| r.anchor.as_ref().and_then(|anchor| anchor.unique_file_index(files)));
+                r.readback = r.reviewed.take().map(|row| {
+                    let result = Readback::from_files(&row, files);
+                    (row.name, result)
+                });
+            }
+        }
+    }
+
+    pub(super) fn remote_wait(&mut self, now: Instant) -> Option<Duration> {
+        let r = self.remote.as_mut()?;
+        let until = r.until?;
+        if let Some(wait) = until.checked_duration_since(now).filter(|w| !w.is_zero()) { return Some(wait); }
+        r.until = None;
+        r.visit.retire();
+        None
+    }
+    pub(super) fn remote_rows(&self) -> Option<(u64, bool, std::sync::Arc<Vec<model::CloudFile>>)> {
+        let r = self.remote.as_ref()?;
+        Some((r.visit.ticket().number(), r.expanded, r.rows.clone()?))
+    }
+    pub(super) fn remote_readback(&self) -> Option<(&str, Readback)> {
+        self.remote.as_ref()?.readback.as_ref().map(|(name, result)| (name.as_str(), *result))
+    }
+    pub(super) fn take_remote_scroll(&mut self) -> Option<usize> {
+        self.remote.as_mut()?.scroll_to.take()
+    }
+    pub(super) fn remember_remote_row(&mut self, file: &model::CloudFile) {
+        if let Some(r) = self.remote.as_mut() { r.anchor = RefreshAnchor::from_file(file); }
+    }
+    pub(super) fn toggle_remote(&mut self) {
+        if let Some(r) = &mut self.remote { r.expanded = !r.expanded; }
+    }
+    pub(super) fn remote_failed(&self) -> bool {
+        self.remote.as_ref().is_some_and(|r| r.until.is_none() && r.rows.is_none())
+    }
+
+    /// New user intent; remote rows never supply a key for a write or a choice.
+    pub(super) fn begin_management(&mut self, state: &client::State, dir: &Path, now: Instant) -> Option<client::Command> {
+        let (owner, app, at) = self.scope.as_ref()?;
+        let r = self.remote.as_mut()?;
+        r.compare_failed = true;
+        if !self.focused || *owner != state.steam_id || self.bound_epoch != Some(state.launch_epoch)
+            || at != dir || !crate::offline_ui::cloud_live(state) || r.rows.is_none() { return None; }
+        let source = client::CloudReportSource::capture(*owner, state.launch_epoch, *app, dir)?;
+        let (command, request) = client::cloud::properties_compare_command(source.clone())?;
+        r.comparison = Some((source, request, now + Duration::from_secs(12)));
+        r.compare_failed = false;
+        self.refresh_view = Some(RefreshView { owner: *owner, epoch: state.launch_epoch, after_turn: self.last_turn,
+            anchor: r.anchor.clone(), reviewed: None });
+        Some(command)
+    }
+
+    pub(super) fn management_waiting(&self) -> bool {
+        self.remote.as_ref().is_some_and(|r| r.comparison.is_some() && !r.compare_failed)
+            && self.listed_stamp.is_none()
+    }
+    pub(super) fn comparison_failed(&self) -> bool {
+        self.remote.as_ref().is_some_and(|r| r.compare_failed)
+    }
+
+    /// Only an independently requested, current, applied local comparison can
+    /// expose the existing management controls. Foreign generic begins/ends cannot.
+    pub(super) fn management_current(&mut self, state: &client::State, now: Instant) -> bool {
+        let Some(r) = self.remote.as_mut() else { return false };
+        let Some((source, request, until)) = &r.comparison else { return false };
+        if r.compare_failed || !self.focused { return false; }
+        let read = state.cloud_read_for_request(source, *request);
+        let report = read.and_then(|read| state.cloud_report_for(source, read));
+        let stamp = state.cloud_readout_stamp(source.app_id());
+        if let (Some(read), Some(report), Some(stamp)) = (read, report, stamp)
+            && stamp.quota_read == read && stamp.issue.is_none() && !report.review_changed
+            && report.errors.is_empty() && source.still_current()
+            && state.cloud.get(&source.app_id()).is_some_and(|r| same_report(r, report)) {
+            if self.listed_stamp != Some(stamp) {
+                if now >= *until { r.compare_failed = true; return false; }
+                self.last_turn = stamp.turn;
+                self.phase = Phase::Checking;
+                self.checking_stamp = Some(stamp);
+                self.finish_with_stamp(stamp, report);
+                self.open = self.listed_stamp.is_some();
+            }
+            return self.listed_current(state, report);
+        }
+        if self.listed_stamp.is_some() || read.is_some() || state.cloud_check_rejected(source, *request)
+            || state.cloud_check_busy(source, *request) || now >= *until {
+            r.compare_failed = true;
+            self.selection = None;
+            self.listed_stamp = None;
+        }
+        false
+    }
     pub fn bind(&mut self, owner: u64, app: u32, dir: &Path, frame: u64, focused: bool) {
         if owner == 0 || app == 0 || dir.as_os_str().is_empty() {
             *self = Self::default();
@@ -254,6 +412,7 @@ impl Browser {
         }
         let interrupted = !focused || self.frame.is_none_or(|last| frame < last || frame - last > 1);
         if interrupted {
+            self.remote = None;
             self.clear_view();
         }
         if interrupted || !self.open {
@@ -765,6 +924,43 @@ mod tests {
                 if limit.is_some() { CloudCapacitySource::Measured } else { CloudCapacitySource::Unknown },
             );
         }
+    }
+
+    #[test]
+    fn w53_cloud_browse_separates_remote_list_from_local_scan_and_foreign_read() {
+        use client::{Event, Link, State, state::Phase as Login};
+        let mut state = State::default();
+        state.phase = Login::LoggedIn; state.link = Link::Online; state.steam_id = 1;
+        state.account = "fixture".into(); state.launch_epoch = 2;
+        let (mut b, now) = (Browser::default(), Instant::now());
+        // No directory is opened by Browse; only the separate Manage can capture a copy.
+        let gone = Path::new("/synthetic/nonexistent/save-subdir");
+        b.bind_current(&state, 10, gone, 1, true);
+        let client::Command::BrowsePropertiesFiles(old) = b.browse(now).unwrap() else { panic!("not a remote read") };
+        let client::Command::BrowsePropertiesFiles(current) = b.browse(now).unwrap() else { panic!("not a remote read") };
+        let report = sample();
+        let items = Some(std::sync::Arc::new(report.files.clone()));
+        state.apply(&Event::CloudSyncing { app_id: 10 });
+        b.started_scoped(&state, 10, now);
+        state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        b.finished_scoped(&state, &report);
+        b.remote_receipt(&state, &old, &items, now);
+        assert!(b.remote_rows().is_none() && !b.listed_current(&state, &report));
+        b.remote_receipt(&state, &current, &items, now);
+        assert_eq!(b.remote_rows().unwrap().2.len(), report.files.len());
+        assert!(!b.management_current(&state, now) && b.list_identity().is_none() && b.selection.is_none());
+        b.bind_current(&state, 20, Path::new("/synthetic/other"), 2, true);
+        b.bind_current(&state, 10, gone, 3, true);
+        b.remote_receipt(&state, &current, &items, now);
+        assert!(b.remote_rows().is_none());
+        let client::Command::BrowsePropertiesFiles(lost) = b.browse(now).unwrap() else { unreachable!() };
+        b.bind_current(&state, 10, gone, 4, false);
+        b.remote_receipt(&state, &lost, &items, now);
+        assert!(b.remote_rows().is_none());
+        b.bind_current(&state, 10, gone, 5, true);
+        let client::Command::BrowsePropertiesFiles(expired) = b.browse(now).unwrap() else { unreachable!() };
+        b.remote_receipt(&state, &expired, &items, now + Duration::from_secs(15));
+        assert!(b.remote_wait(now + Duration::from_secs(15)).is_none() && b.remote_failed());
     }
 
     #[test]

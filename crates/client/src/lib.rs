@@ -1798,6 +1798,8 @@ pub enum Command {
     CheckCloudCopy { source: CloudReportSource, request: u64 },
     /// Account/app quota, without enumerating any cloud or local files.
     ReadPropertiesQuota(cloud::PropertiesQuotaTicket),
+    /// Read only the remote metadata for this visible Properties visit.
+    BrowsePropertiesFiles(cloud::BrowseTicket),
     /// Refresh a still-held launch review without consuming its offer or permitting launch.
     CheckHeldCloudCopy { source: CloudReportSource, scope: LaunchScope, review: Arc<()>, request: u64 },
     LoadAppUserNews { app_id: AppId, language: String, read: DetailNewsRead },
@@ -2032,6 +2034,7 @@ impl std::fmt::Debug for Command {
             Command::SkipShaderCompileScoped { ticket } => f.debug_struct("SkipShaderCompileScoped").field("ticket", ticket).finish(),
             Command::CloudPreferences { enabled, disabled, .. } => f.debug_struct("CloudPreferences").field("enabled", enabled).field("excluded", &disabled.len()).finish(),
             Command::CloudSettings { steam_root, disabled } => f.debug_struct("CloudSettings").field("steam_root", steam_root).field("disabled", disabled).finish(),
+            Command::BrowsePropertiesFiles(_) => f.write_str("BrowsePropertiesFiles"),
             Command::ReadPropertiesQuota(_) => f.write_str("ReadPropertiesQuota"),
             Command::CheckCloudCopy { source, request } => f.debug_struct("CheckCloudCopy").field("source", source).field("request", request).finish(),
             Command::CheckHeldCloudCopy { source, request, .. } => f.debug_struct("CheckHeldCloudCopy").field("source", source).field("request", request).finish_non_exhaustive(),
@@ -2928,6 +2931,8 @@ pub enum Event {
     /// dispatch a generic CloudReport or release its old choice.
     HeldCloudCheckReceipt { source: CloudReportSource, scope: LaunchScope,
         review: Arc<()>, request: u64, outcome: HeldCloudCheckOutcome },
+    /// Presentation only: never applied as a sync report, review or selection.
+    PropertiesFilesResult(cloud::BrowseReceipt),
     /// Compatibility observation for older quota producers.
     PropertiesQuotaResult { ticket: cloud::PropertiesQuotaTicket, result: Option<cloud::PropertiesQuota> },
     /// Actual single Properties Cloud quota readback, scoped to the same read ticket.

@@ -48,6 +48,7 @@ struct CloudOrderCache {
     list_scope: egui::Id,
     finished: u64,
     files_len: usize,
+    ambiguous_names: std::collections::HashSet<String>,
     max_known_time: Option<u64>,
     min_future_time: Option<u64>,
     order: Vec<usize>,
@@ -55,30 +56,31 @@ struct CloudOrderCache {
 }
 
 impl CloudOrderCache {
-    fn build(list_scope: egui::Id, report: &model::CloudReport, now_unix: u64) -> Self {
-        let order = super::cloud_browser::date_order(&report.files, now_unix);
-        let mut report_to_sorted = vec![0usize; report.files.len()];
+    fn build(list_scope: egui::Id, files: &[model::CloudFile], version: u64, now_unix: u64) -> Self {
+        let order = super::cloud_browser::date_order(files, now_unix);
+        let mut report_to_sorted = vec![0usize; files.len()];
         for (sorted_pos, &report_idx) in order.iter().enumerate() {
             if let Some(slot) = report_to_sorted.get_mut(report_idx) {
                 *slot = sorted_pos;
             }
         }
-        let max_known_time = report
-            .files
+        let max_known_time = files
             .iter()
             .map(|f| f.time)
             .filter(|&t| t != 0 && t <= now_unix)
             .max();
-        let min_future_time = report
-            .files
+        let min_future_time = files
             .iter()
             .map(|f| f.time)
             .filter(|&t| t > now_unix)
             .min();
+        let mut seen = std::collections::HashSet::new();
+        let ambiguous_names = files.iter().filter(|f| !seen.insert(f.name.as_str())).map(|f| f.name.clone()).collect();
         Self {
+            ambiguous_names,
             list_scope,
-            finished: report.finished,
-            files_len: report.files.len(),
+            finished: version,
+            files_len: files.len(),
             max_known_time,
             min_future_time,
             order,
@@ -86,10 +88,10 @@ impl CloudOrderCache {
         }
     }
 
-    fn matches(&self, list_scope: egui::Id, report: &model::CloudReport, now_unix: u64) -> bool {
+    fn matches(&self, list_scope: egui::Id, files: &[model::CloudFile], version: u64, now_unix: u64) -> bool {
         self.list_scope == list_scope
-            && self.finished == report.finished
-            && self.files_len == report.files.len()
+            && self.finished == version
+            && self.files_len == files.len()
             && self.max_known_time.is_none_or(|t| now_unix >= t)
             && self.min_future_time.is_none_or(|t| now_unix < t)
     }
@@ -191,18 +193,18 @@ impl CloudListView {
         self.detail.is_some()
     }
 
-    fn ensure_order(&mut self, list_scope: egui::Id, report: &model::CloudReport, now_unix: u64) {
+    fn ensure_order(&mut self, list_scope: egui::Id, files: &[model::CloudFile], version: u64, now_unix: u64) {
         let rebuild = self
             .cache
             .as_ref()
-            .is_none_or(|cache| !cache.matches(list_scope, report, now_unix));
+            .is_none_or(|cache| !cache.matches(list_scope, files, version, now_unix));
         if rebuild {
             if self.cache.as_ref().is_some_and(|c| c.list_scope != list_scope) {
                 self.page = 0;
                 self.scroll_reset = true;
                 self.clear_detail();
             }
-            self.cache = Some(CloudOrderCache::build(list_scope, report, now_unix));
+            self.cache = Some(CloudOrderCache::build(list_scope, files, version, now_unix));
             #[cfg(test)]
             {
                 self.sort_builds += 1;
@@ -1309,7 +1311,7 @@ impl Library {
             .map_or_else(|| t!("Unknown", @lang lang).to_string(), ui::bytes)
     }
 
-    /// File management uses the native check, never a browser or a sync.
+    /// Browse remote metadata without scanning saves. Management requires a separate copy check.
     fn cloud_file_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, dir: &std::path::Path) {
         self.cloud_file_list_at(ui, t, ctx, app, dir, now_unix_secs());
     }
@@ -1329,7 +1331,8 @@ impl Library {
         let live = crate::offline_ui::cloud_live(state);
         let busy = self.is_app_busy(ctx, app) || state.launching == Some(app) || state.restoring.is_some()
             || self.cloud_hold.as_ref().is_some_and(|h| h.app == app);
-        let auto = self.cloud_enabled(app) && report.is_none() && !self.cloud_checked.contains(&app);
+        let enabled = self.cloud_enabled(app);
+        let auto = enabled && !self.cloud_checked.contains(&app);
         let Some(props) = self.props.as_mut() else { return };
         if app == 0 || props.app != app {
             props.browser = Default::default();
@@ -1347,6 +1350,12 @@ impl Library {
             cloud_view.last_pager_next = None;
             cloud_view.last_detail_close_rect = None;
         }
+        if !enabled && live {
+            *browser = Default::default();
+            cloud_view.reset();
+            ui.label(w::text(t!("Not verified"), 12.5, t.text_dim));
+            return;
+        }
         if !live {
             *browser = Default::default();
             cloud_view.reset();
@@ -1358,7 +1367,7 @@ impl Library {
             && i.viewport().minimized != Some(true));
         browser.bind_current(state, app, dir, frame, focused);
         let now = std::time::Instant::now();
-        if let Some(wait) = browser.waiting(now) {
+        if let Some(wait) = browser.remote_wait(now) {
             cloud_view.clear_detail();
             ui.ctx().request_repaint_after(wait);
             ui.label(w::text(t!("Checking cloud files…"), 12.5, t.text_dim));
@@ -1376,13 +1385,14 @@ impl Library {
         let refresh = ui.add_enabled_ui(focused, |ui| {
             w::button(ui, t, Some(icons::REFRESH), t!("Refresh cloud files"), w::Kind::Ghost, w::Size::Sm).clicked()
         }).inner;
-        if auto || refresh {
-            self.cloud_checked.insert(app);
-            if refresh { browser.refresh(now); } else { browser.request(now); }
-            cloud_view.clear_detail();
-            ui.ctx().request_repaint();
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs(12));
-            ctx.send(Command::CloudSync { app_id: app, install_dir: dir.to_path_buf(), mode: client::cloud::Mode::Check, keep_local: vec![], keep_cloud: vec![], then_launch: None });
+        if focused && (auto || refresh) {
+            if let Some(command) = browser.browse(now) {
+                self.cloud_checked.insert(app);
+                cloud_view.clear_detail();
+                ctx.send(command);
+                ui.ctx().request_repaint();
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(12));
+            }
             return;
         }
         if browser.submitted {
@@ -1390,24 +1400,35 @@ impl Library {
             ui.label(w::text(t!("Refresh the list to check the deletion result."), 12.5, t.text_dim));
             return;
         }
-        if browser.failed() || report.is_some_and(|r| !r.errors.is_empty()) {
-            cloud_view.reset();
-            ui.label(w::text(t!("Could not check cloud files. Refresh to try again."), 12.5, t.away));
-            return;
-        }
-        let Some(r) = report.filter(|r| browser.listed_current(state, r)) else {
+        // Remote metadata never authorizes a local comparison or file operation.
+        // Only the matching, independently requested copy proof enters the managed path.
+        let managed = browser.management_current(state, now);
+        let verified = if managed {
+            report.filter(|r| browser.listed_current(state, r))
+        } else { None };
+        let remote = if managed { None } else { browser.remote_rows() };
+        let (files, version, list_scope, scroll_scope, open) = if let Some(r) = verified {
+            let (Some(list), Some(scroll)) = (browser.list_identity(), browser.scroll_identity()) else {
+                browser.selection = None;
+                cloud_view.reset();
+                return;
+            };
+            (r.files.as_slice(), r.finished, list, scroll, browser.open)
+        } else if let Some((request, expanded, rows)) = &remote {
+            browser.selection = None;
+            let list = ui.id().with(("properties-remote-list", *request));
+            (rows.as_slice(), *request, list, list.with("read-only"), *expanded)
+        } else {
             browser.selection = None;
             cloud_view.reset();
-            ui.label(w::text(t!("Not verified"), 12.5, t.text_dim));
+            let label = if browser.remote_failed() || browser.comparison_failed() {
+                t!("Could not check cloud files. Refresh to try again.")
+            } else { t!("Not verified") };
+            ui.label(w::text(label, 12.5, t.text_dim));
             return;
         };
-        let (Some(scroll_scope), Some(list_scope)) = (browser.scroll_identity(), browser.list_identity()) else {
-            browser.selection = None;
-            cloud_view.reset();
-            ui.label(w::text(t!("Not verified"), 12.5, t.text_dim));
-            return;
-        };
-        if let Some((path, result)) = browser.readback() {
+        let readback = if verified.is_some() { browser.readback() } else { browser.remote_readback() };
+        if let Some((path, result)) = readback {
             // A count for this exact reviewed path, not a claim that a
             // deletion was acknowledged. Conflicts and replacements stay unknown.
             let result = match result {
@@ -1420,23 +1441,22 @@ impl Library {
                 ui.label(w::text_medium(result, 12.5, t.text_dim));
             });
         }
-        if r.files.is_empty() {
+        if files.is_empty() {
             cloud_view.reset();
             ui.label(w::text(t!("No files in Steam Cloud."), 12.5, t.text_dim));
             return;
         }
-        let can_delete = focused && r.conflicts.is_empty();
+        let can_delete = focused && verified.is_some_and(|r| r.conflicts.is_empty());
         if !can_delete { browser.selection = None; }
-        let open = browser.open;
         ui.horizontal(|ui| {
-            let label = t!("Files in the cloud ({n})", n = r.files.len());
+            let label = t!("Files in the cloud ({n})", n = files.len());
             if w::button(ui, t, Some(if open { icons::CARET_DOWN } else { icons::CARET_RIGHT }), &label, w::Kind::Ghost, w::Size::Sm).clicked() {
-                browser.set_open(!open);
-                if !browser.open {
+                if verified.is_some() { browser.set_open(!open); } else { browser.toggle_remote(); }
+                if open {
                     cloud_view.clear_detail();
                 }
             }
-            if browser.open {
+            if open && let Some(r) = verified {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.push_id(list_scope.with("all-files"), |ui| {
                         ui.add_enabled_ui(can_delete, |ui| {
@@ -1454,20 +1474,35 @@ impl Library {
                 });
             }
         });
-        if !browser.open {
+        if verified.is_none() && open {
+            if browser.comparison_failed() {
+                ui.label(w::text(t!("Could not check cloud files. Refresh to try again."), 12.5, t.away));
+            }
+            let waiting = browser.management_waiting();
+            let manage = ui.add_enabled_ui(focused && !waiting, |ui|
+                w::button(ui, t, Some(icons::GEAR), t!("Manage"), w::Kind::Ghost, w::Size::Sm).clicked()).inner;
+            if manage && let Some(command) = browser.begin_management(state, dir, now) {
+                ctx.send(command);
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(12));
+            }
+        }
+        if !open {
             cloud_view.clear_detail();
             return;
         }
         if !focused || browser.selection.is_some() {
             cloud_view.clear_detail();
         } else if cloud_view.detail.as_ref().is_some_and(|detail| {
-            detail.list_scope != list_scope || !r.files.iter().any(|f| detail.matches_file(f))
+            detail.list_scope != list_scope || !files.iter().any(|f| detail.matches_file(f))
         }) {
             cloud_view.clear_detail();
         }
-        ui.label(w::text(t!("Individual file downloads are unavailable. Deleting a cloud file keeps the local copy."), 12.5, t.text_dim));
-        cloud_view.ensure_order(list_scope, r, now_unix);
-        let restore = browser.take_refresh_scroll();
+        if verified.is_some() {
+            ui.label(w::text(t!("Individual file downloads are unavailable. Deleting a cloud file keeps the local copy."), 12.5, t.text_dim));
+        }
+        cloud_view.ensure_order(list_scope, files, version, now_unix);
+        let restore = if verified.is_some() { browser.take_refresh_scroll() }
+            else { browser.take_remote_scroll().map(RefreshScroll::ReportRow) };
         match restore {
             Some(RefreshScroll::Start) => {
                 cloud_view.page = 0;
@@ -1536,9 +1571,11 @@ impl Library {
                     cloud_view.last_rendered_rows = page_indices.len();
                 }
                 for index in page_indices {
-                    let f = &r.files[index];
+                    let f = &files[index];
                     let row = with_file_row(ui, list_scope, f, |ui| {
-                        let unambiguous = browser.displayed_row_selectable(f);
+                        let unambiguous = if verified.is_some() { browser.displayed_row_selectable(f) }
+                            else { !f.raw.is_empty() && !f.name.is_empty() &&
+                                cloud_view.cache.as_ref().is_some_and(|c| !c.ambiguous_names.contains(&f.name)) };
                         let inspected = cloud_view
                             .detail
                             .as_ref()
@@ -1547,7 +1584,8 @@ impl Library {
                             ui.label(w::text(icons::NOTE, 13.0, t.text_faint));
                             let when = if Self::cloud_time_is_known(f.time, now_unix) { ui::ago(f.time) } else { "—".into() };
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_enabled_ui(can_delete && unambiguous, |ui| {
+                                if let Some(r) = verified {
+                                    ui.add_enabled_ui(can_delete && unambiguous, |ui| {
                                     let response = w::icon_button_sized(ui, t, icons::TRASH, &t!("Delete from Steam Cloud"), false, 0, 22.0);
                                     #[cfg(test)]
                                     cloud_view.last_trash_enabled.push((f.raw.clone(), response.enabled()));
@@ -1562,7 +1600,8 @@ impl Library {
                                         browser.choose(r, Selection { names: vec![f.raw.clone()], label: f.name.clone(), frame }, response.id);
                                     }
                                     if !unambiguous { let _ = response.on_disabled_hover_text(t!("Ambiguous cloud path")); }
-                                });
+                                    });
+                                }
                                 let detail_btn = ui.push_id("row-details", |ui| {
                                     ui.add_enabled_ui(focused, |ui| {
                                         w::icon_button_sized(ui, t, icons::INFO, t!("Details"), inspected, 0, 22.0)
@@ -1613,7 +1652,8 @@ impl Library {
                     }
                 }
                 if restore.is_none() && let Some(file) = first_visible {
-                    browser.remember_visible_row(file);
+                    if verified.is_some() { browser.remember_visible_row(file); }
+                    else { browser.remember_remote_row(file); }
                 }
             });
         });
@@ -1666,6 +1706,7 @@ impl Library {
             }
             return;
         }
+        let Some(r) = verified else { return };
         let Some(pick) = &browser.selection else { return };
         let mut cancel = false;
         let mut confirm = false;
