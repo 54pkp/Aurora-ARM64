@@ -221,6 +221,7 @@ fn paint_download_warning_banner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     #[test]
     fn w27_modal_shell_clips_without_moving_card_or_restyling_aurora() {
@@ -230,6 +231,7 @@ mod tests {
         assert_eq!(base, original);
         for s in [1.0_f32, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let host = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
             let screen = host.shrink(20.0);
             let card = Rect::from_min_size(screen.min - egui::vec2(30.0, 0.0), egui::vec2(400.0, 220.0));
@@ -237,7 +239,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(host), ..Default::default() }, |ui| {
                 paint_modal_shell(ui.painter(), screen, card, s, 1.0, &pal);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let fills: Vec<_> = out.shapes.iter().filter(|c| matches!(&c.shape,
                 egui::Shape::Rect(r) if r.rect == card && r.fill == pal.card_surface)).collect();
             assert_eq!(fills.len(), 1);
@@ -266,6 +268,7 @@ mod tests {
     #[test]
     fn modal_shell_and_warning_banner_paint_and_guard_non_finite_inputs() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
         let card = Rect::from_center_size(screen.center(), egui::vec2(460.0, 320.0));
         let banner = Rect::from_min_size(pos2(card.left() + 24.0, card.top() + 80.0), egui::vec2(412.0, 48.0));
@@ -280,7 +283,7 @@ mod tests {
             paint_modal_shell(painter, Rect::from_min_size(pos2(f32::NAN, 0.0), egui::vec2(100.0, 100.0)), card, f32::NAN, f32::NAN, &palette);
             let _ = paint_download_warning_banner(painter, Rect::ZERO, "ignored", f32::NAN, &palette);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(!out.shapes.is_empty());
     }
 
