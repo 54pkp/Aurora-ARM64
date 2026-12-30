@@ -2887,12 +2887,31 @@ mod tests {
             assert!(after_in > before_in);
 
             // An explicit WindowFocused(false) event pauses the visible surface.
+            // egui 0.37 can arm an inherent zero-delay settle pass on the event
+            // frame itself; Hero must not arm a finite animation timer, and
+            // steady unfocused frames must stay frozen and settle to MAX.
             let (blurred, blur_delay) =
                 step(131.25, 0, true, vec![egui::Event::WindowFocused(false)]);
             assert_eq!(blurred.len(), 2);
             assert_eq!(blurred[0].vertices, advancing[0].vertices);
             assert_eq!(blurred[1].vertices, advancing[1].vertices);
-            assert_eq!(blur_delay, Duration::MAX);
+            assert!(
+                blur_delay.is_zero() || blur_delay == Duration::MAX,
+                "blur event must not arm a Hero animation timer: {blur_delay:?}"
+            );
+            let mut idle_delay = blur_delay;
+            for dt in [0.05, 0.10] {
+                let (held, delay) = step(131.25 + dt, 0, false, vec![]);
+                assert_eq!(held.len(), 2);
+                assert_eq!(held[0].vertices, advancing[0].vertices);
+                assert_eq!(held[1].vertices, advancing[1].vertices);
+                assert!(
+                    delay.is_zero() || delay == Duration::MAX,
+                    "blurred Hero must not arm a finite timer: {delay:?}"
+                );
+                idle_delay = delay;
+            }
+            assert_eq!(idle_delay, Duration::MAX);
         }
     }
 
@@ -2969,7 +2988,16 @@ mod tests {
 
         let (_, resumed, resumed_delay) = draw(29.01, Some(1), true, true);
         assert_eq!(resumed, vec![(aid, 255)]);
-        assert_eq!(resumed_delay, Duration::MAX, "pending B does not spin pan repaints");
+        // ctx.request_repaint() on the snap pass leaves egui 0.37's inherent
+        // follow-up settle pass; pending B must not arm pan/fade timers and
+        // must settle to Duration::MAX once that pass drains.
+        assert!(
+            resumed_delay.is_zero() || resumed_delay == Duration::MAX,
+            "pending B must not arm a pan/fade timer: {resumed_delay:?}"
+        );
+        let (_, settled, settled_delay) = draw(29.02, Some(1), true, true);
+        assert_eq!(settled, vec![(aid, 255)]);
+        assert_eq!(settled_delay, Duration::MAX, "pending B does not spin pan repaints");
         fixture.set(&b, true);
         let (_, start_fade, fade_delay) = draw(29.05, Some(1), true, true);
         assert_eq!(start_fade, vec![(aid, 255)]);
