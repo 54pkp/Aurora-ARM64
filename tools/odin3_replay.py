@@ -550,7 +550,7 @@ def failure_details(lines, names):
             + (" at " + where if where else "") for n, (where, why) in details.items()]
 
 
-def audit(lines, names, rc, state):
+def audit(lines, names, rc, state, review_ignored=None):
     """Keep partial outcomes on crashes/timeouts, never turn them into green."""
 
     expected = set(names)
@@ -597,7 +597,21 @@ def audit(lines, names, rc, state):
         basis = "last observed start" if first == last_started else "selection order"
         issues.append(f"no outcome ({len(lost)}); first uncompleted: {display_name(first)} ({basis})")
     if ignored:
-        issues.append("ignored: " + sample_names([n for n, s in statuses.items() if s == "ignored"]))
+        # Reconcile the actual libtest output before distinguishing tests that
+        # have always required a separately provisioned machine or fixture.
+        # Keep every selected name, every failure and the original ignored count.
+        observed = [n for n, s in statuses.items() if s == "ignored"]
+        known = set()
+        if review_ignored:
+            try:
+                known = review_ignored(names, statuses)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                issues.append(f"cannot verify isolation prerequisites: {type(exc).__name__}")
+        unverified = [n for n in observed if n not in known]
+        if unverified:
+            issues.append("ignored: " + sample_names(unverified))
+        if not passed:
+            issues.append("no selected case passed in this group")
     if summary is None:
         issues.append("missing libtest summary")
     else:
@@ -615,10 +629,10 @@ def audit(lines, names, rc, state):
     return outcome, passed, failed, ignored, len(lost), issues
 
 
-def run_group(suite, names, run_dir, label, timeout, libraries):
+def run_group(suite, names, run_dir, label, timeout, libraries, review_ignored=None):
     args = [*names, *EXACT_ARGS]
     rc, state, problem, seconds, out, err = invoke(suite, args, run_dir, label, timeout, libraries)
-    outcome, passed, failed, ignored, lost, issues = audit(text_log(out), names, rc, state)
+    outcome, passed, failed, ignored, lost, issues = audit(text_log(out), names, rc, state, review_ignored)
     if problem:
         issues.insert(0, problem)
     return Result(label, suite.name, len(names), rc, round(seconds, 3), passed, failed,
@@ -633,18 +647,18 @@ def emit(event, **fields):
         print(json.dumps({"event": event, **fields}, ensure_ascii=True, sort_keys=True), flush=True)
 
 
-def load_selector():
+def load_impact():
     # Python -I removes the script folder; add *only* this control folder,
     # never --root or cwd where the code under test lives.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
-        return importlib.import_module("odin3_impact").select
+        return importlib.import_module("odin3_impact")
     finally:
         sys.path.pop(0)
 
 
 def replay(root, base, head, build, run_dir, selector,
-           *, jobs=2, list_timeout=30, isolate_timeout=75, group_timeout=600):
+           *, jobs=2, list_timeout=30, isolate_timeout=75, group_timeout=600, classify_ignored=None):
     begin = time.monotonic()
     results = []
     problems = []
@@ -655,10 +669,18 @@ def replay(root, base, head, build, run_dir, selector,
         emit("group_result", **asdict(result))
 
     def execute(name, names, label, timeout):
+        def verify_cases(selected, observed):
+            review = classify_ignored(root, head, name, selected, observed)
+            for case, requirement in review.known_unexecuted.items():
+                emit("requires_isolation", group=label, suite=name, case=case,
+                     source=requirement.source, prerequisite=requirement.prerequisite)
+            return set(review.known_unexecuted)
+
         emit("group_started", group=label, suite=name, selected=len(names))
         start = time.monotonic()
         try:
-            return run_group(build.suites[name], names, run_dir, label, timeout, build.library_dirs)
+            return run_group(build.suites[name], names, run_dir, label, timeout, build.library_dirs,
+                             verify_cases if classify_ignored else None)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             # Never claim evidence from a pre-existing/partly created folder.
             # This applies to the isolated sentinel as well as normal shards.
@@ -802,11 +824,12 @@ def main(argv=None):
         build = read_build(root, args.head, artifacts, receipt, args.target)
         log_root = safe_path(args.log_root.absolute() if args.log_root else artifacts.parent,
                              directory=True)
-        selector = load_selector()
+        impact = load_impact()
         run_dir = Path(tempfile.mkdtemp(prefix="odin3-replay-", dir=log_root))
         emit("build_validated", target=args.target, git_head=args.head,
              suites=sorted(build.suites), run_dir=str(run_dir))
-        summary = replay(root, args.base, args.head, build, run_dir, selector, jobs=args.jobs,
+        summary = replay(root, args.base, args.head, build, run_dir, impact.select, jobs=args.jobs,
+                         classify_ignored=impact.classify_ignored,
                          list_timeout=args.list_timeout, isolate_timeout=args.isolate_timeout,
                          group_timeout=args.group_timeout)
         return 0 if summary["success"] else 1

@@ -83,14 +83,27 @@ class Fixtures(unittest.TestCase):
         # physical-line issue; the child's actual case strings remain Unicode.
         script.write_text(FAKE.replace("DATA", ascii(dict(suite=name, cases=cases, **options)), 1),
                           encoding="utf-8")
-        return replay.Suite(name, folder, (sys.executable, "-I", "-B", "-X", "utf8", str(script)))
+        # The Windows venv launcher re-quotes and replaces argv[0] with a
+        # longer path. Run the interpreter directly, like the native Rust
+        # executables whose exact CreateProcess command line we are testing.
+        exe = getattr(sys, "_base_executable", None) if os.name == "nt" else None
+        return replay.Suite(name, folder, (exe or sys.executable, "-I", "-B", "-X", "utf8", str(script)))
 
-    def execute(self, suites, selected, *, group_timeout=12):
+    def execute(self, suites, selected, *, group_timeout=12, classify_ignored=None):
         text = io.StringIO()
-        with redirect_stdout(text), patch.dict(os.environ, {"M28LT_SYNTHETIC_SECRET": "fake"}):
+        # patch.dict restores the *whole* native environment. On Windows that
+        # silently deletes empty GIT_CONFIG_VALUE_n entries needed by later tests.
+        key = "M28LT_SYNTHETIC_SECRET"
+        if key in os.environ:
+            self.addCleanup(os.environ.__setitem__, key, os.environ[key])
+        else:
+            self.addCleanup(os.environ.pop, key, None)
+        os.environ[key] = "fake"
+        with redirect_stdout(text):
             result = replay.replay(
                 self.root, "1" * 40, "2" * 40, replay.Build(suites, ()), self.log,
                 selected if callable(selected) else lambda *args: selected,
+                classify_ignored=classify_ignored,
                 jobs=2, list_timeout=12, isolate_timeout=1, group_timeout=group_timeout,
             )
         self.events = [json.loads(line) for line in text.getvalue().splitlines()]
@@ -128,6 +141,43 @@ class Fixtures(unittest.TestCase):
         self.assertIn("assertion at synthetic_fixture.rs:12",
                       Path(groups["tests-aurora"]["stdout"]).read_text())
         self.assertEqual(groups["isolated-aurora"]["state"], "timeout")
+
+    def test_prerequisite_report_preserves_real_counts_and_selection(self):
+        impact = replay.load_impact()
+        suites = {"client": self.suite("client", {"cold": "ignored", "ordinary": "ok"})}
+
+        def classify(root, head, name, selected, observed):
+            self.assertEqual((root, head, name), (self.root, "2" * 40, "client"))
+            self.assertEqual(set(selected), {"cold", "ordinary"})
+            self.assertEqual(observed, {"cold": "ignored", "ordinary": "ok"})
+            fixture = impact.IsolatedTest("src/fixture.rs", "isolated mount", "dedicated")
+            return impact.IgnoredReview({"cold": fixture}, [], [], [])
+
+        result = self.execute(suites, {"client": ["cold", "ordinary"]}, classify_ignored=classify)
+        self.assertTrue(result["success"], result)
+        self.assertEqual((result["selected"], result["passed"], result["ignored"]), (2, 1, 1))
+        routed = [e["case"] for e in self.events if e["event"] == "requires_isolation"]
+        self.assertEqual(routed, ["cold"])
+
+    def test_known_prerequisite_cannot_hide_another_failure_or_empty_run(self):
+        def classify(names, observed):
+            return {"cold"}
+
+        def inspect(status, rc, state="exited"):
+            passed = int(status == "ok")
+            failed = int(status == "FAILED")
+            ignored = 1 + int(status == "ignored")
+            lines = ["running 2 tests", "test cold ... ignored", "test sibling ... " + status,
+                     f"test result: {'FAILED' if failed else 'ok'}. {passed} passed; {failed} failed; "
+                     f"{ignored} ignored; 0 measured; 0 filtered out; finished in 0.01s"]
+            return replay.audit(lines, ["cold", "sibling"], rc, state, classify)
+
+        for status, rc in [("FAILED", 101), ("ignored", 0), ("ok", 1)]:
+            self.assertEqual(inspect(status, rc)[0], "failed")
+        self.assertEqual(inspect("ok", 0, "timeout")[0], "timeout")
+        alone = ["running 1 test", "test cold ... ignored",
+                 "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s"]
+        self.assertEqual(replay.audit(alone, ["cold"], 0, "exited", classify)[0], "failed")
 
     def test_missing_duplicate_ignored_not_green(self):
         suites = {"client": self.suite("client", {"one": "ignored", "other": "ok"})}
@@ -312,7 +362,7 @@ class ArgvLimits(unittest.TestCase):
         names = [f"case {i}:" + "\U0001f680" * 24 for i in range(400)]
         native = replay.argv_budget
         conf = {"SC_ARG_MAX": 16384, "SC_PAGE_SIZE": 4096}
-        with patch.dict(os.environ, {"PATH": "x" * 6900}, clear=True), \
+        with patch.object(os, "environ", {"PATH": "x" * 6900}), \
                 patch.object(replay.os, "sysconf", create=True, side_effect=conf.__getitem__), \
                 patch.object(replay, "argv_budget",
                              side_effect=lambda exe, env: native(exe, env, windows=False)):
