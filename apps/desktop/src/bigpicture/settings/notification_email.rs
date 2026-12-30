@@ -53,6 +53,10 @@ pub(in crate::bigpicture::settings) fn matrix_option(key: &str) -> Option<EmailO
     OPTIONS.iter().find(|row| row.key == key && !matches!(row.option,
         EmailOption::AllMarketing | EmailOption::PartnerMessages)).map(|row| row.option)
 }
+pub(in crate::bigpicture::settings) fn known_option(key: &str) -> bool {
+    OPTIONS.iter().any(|row| row.key == key)
+}
+
 pub(in crate::bigpicture::settings) fn matrix_anchor(key: &str) -> bool { key == OPEN }
 pub(in crate::bigpicture::settings) fn matrix_review_button(key: &str) -> bool { key == CANCEL || key == CONFIRM }
 
@@ -164,6 +168,27 @@ pub(in crate::bigpicture::settings) fn matrix_value(ctx: &egui::Context, key: &s
 }
 pub(in crate::bigpicture::settings) fn unknown(ctx: &egui::Context, key: &str) -> bool {
     matrix_value(ctx, key).is_none()
+}
+
+// Pointer-down authority, separate from the two-frame paint and provider
+// checks. Releasing against a newer review or readback cannot adopt its Act.
+fn pointer_face(stamp: Stamp, key: &str, face: Face) -> Option<Id> {
+    let body = stamp.scope;
+    let identity = (body.owner, body.login, body.connection, body.visit, body.viewport);
+    let payload = match face {
+        Face::Open => (0, None, None, 0),
+        Face::Close => (1, None, None, 0),
+        Face::Toggle { value, enabled } => (2 + u8::from(enabled), None, value, 0),
+        Face::Cancel { option, target, opened } => (4, option_key(option), Some(target), opened),
+        Face::Confirm { option, target, opened } => (5, option_key(option), Some(target), opened),
+    };
+    Some(Id::unique(("w52-notif-email-contact", identity, key, payload)))
+}
+
+pub(in crate::bigpicture::settings) fn pointer_scope(
+    bp: &BigPicture, f: &Frame, ctx: &egui::Context, key: &str,
+) -> Option<Id> {
+    pointer_face(scope_for(bp, f, ctx)?, key, face(ctx, key)?)
 }
 
 /// Only called after this email row was actually drawn in the real settings body.
@@ -280,6 +305,15 @@ pub(in crate::bigpicture::settings) fn restore_matrix_focus(bp:&mut BigPicture,f
         ctx.data_mut(|d|d.remove::<FocusReturn>(id));return;
     };
     if ctx.will_discard() || ctx.current_pass_index()!=0 {return;}
+    let deliberate = bp.focus.last_dir.is_some()
+        || bp.focus.controller_press_on(Id::unique(("bp-set-row",NOTIFICATIONS,OPEN)))
+        || f.stick_scroll != 0.0 || f.lt || f.rt
+        || ctx.input(|i| i.pointer.primary_pressed() || i.pointer.primary_down()
+            || i.pointer.primary_released() || i.smooth_scroll_delta != egui::Vec2::ZERO);
+    if deliberate {
+        ctx.data_mut(|d|d.remove::<FocusReturn>(id));
+        return;
+    }
     let Some(handle)=current_handle(ctx) else{ctx.data_mut(|d|d.remove::<FocusReturn>(id));return;};
     let Ok(slot)=handle.try_lock() else{return;};
     let Some(view)=slot.as_ref().filter(|view|view.seen.continues(stamp)) else{
@@ -469,7 +503,7 @@ fn review_effect(stamp: Stamp, expected: Face, confirm: bool) -> Act {
     })
 }
 
-pub(super) fn append(rows:&mut Vec<Row>,bp:&BigPicture,f:&Frame,ctx:&egui::Context) {
+pub(super) fn append(rows:&mut Vec<Row>,bp:&mut BigPicture,f:&Frame,ctx:&egui::Context) {
     let Some(stamp)=scope_for(bp,f,ctx) else {
         retire(ctx); clear_proof(ctx);
         let reason=if f.app.state.phase!=client::state::Phase::LoggedIn || !f.app.state.online() {
@@ -492,11 +526,22 @@ pub(super) fn append(rows:&mut Vec<Row>,bp:&BigPicture,f:&Frame,ctx:&egui::Conte
                 view.poll(&f.app.state);
                 let state=&f.app.state;
                 let read=view.read(state);
-                if view.review.as_ref().is_some_and(|r| !r.before.is_current(state) ||
-                    !matches!(read,State::Ready(ref now) if same_snapshot(&r.before,now,state))
-                    || ![r.row.key,CANCEL,CONFIRM].into_iter().any(|key|
-                        bp.focus.current==Some(Id::unique(("bp-set-row",NOTIFICATIONS,key))))) {
-                    view.review=None;
+                if let Some(review) = view.review.as_ref() {
+                    let owns_focus = [review.row.key, CANCEL, CONFIRM].into_iter().any(|key|
+                        bp.focus.current == Some(Id::unique(("bp-set-row", NOTIFICATIONS, key))));
+                    let still_current = review.before.is_current(state)
+                        && matches!(read, State::Ready(ref now) if same_snapshot(&review.before, now, state));
+                    if !still_current || !owns_focus {
+                        let row = review.row;
+                        view.review = None;
+                        bp.settings.email_review_back = None;
+                        if owns_focus {
+                            // Clear the old review before any of its input can
+                            // reach the replacement row. The original key is
+                            // still drawn even if its permission became read-only.
+                            focus_row(bp, row.key);
+                        }
+                    }
                 }
                 for row in OPTIONS {
                     let (value, mut note, snapshot)=match &read {
@@ -555,6 +600,20 @@ mod tests {
         assert_eq!(shown_value(row,None,Some(false),None),None);
     }
     fn stamp() -> Stamp { Stamp{scope:Scope{owner:7,login:3,connection:9,visit:11,viewport:egui::ViewportId::ROOT},frame:20,pass:21} }
+    #[test]
+    fn w52_email_contact_cannot_move_to_new_readback_or_review() {
+        let s = stamp();
+        let input = |f| pointer_face(s, CONFIRM, f);
+        let original = Face::Confirm { option: EmailOption::WishlistSales, target: true, opened: 9 };
+        assert_eq!(input(original), input(original));
+        assert_ne!(input(original), input(Face::Confirm { option: EmailOption::WishlistSales, target: false, opened: 9 }));
+        assert_ne!(input(original), input(Face::Confirm { option: EmailOption::SeasonalPromo, target: true, opened: 10 }));
+        assert_ne!(input(original), pointer_face(Stamp { scope: Scope { connection: s.scope.connection + 1,
+            ..s.scope }, ..s }, CONFIRM, original));
+        assert_ne!(input(Face::Toggle { value: Some(false), enabled: true }),
+            input(Face::Toggle { value: Some(true), enabled: true }));
+    }
+
     #[test]
     fn w52_email_matrix_focus_return_is_same_visit_and_waiting_target_only() {
         let s=stamp();

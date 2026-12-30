@@ -881,7 +881,91 @@ fn event_matrix_title(index: usize) -> &'static str {
     }
 }
 
-// Pick from the painter's ordered, enabled IDs rather than walking the static
+#[cfg(test)]
+#[test]
+fn w52_notification_matrix_rejects_old_touch_after_readback_at_three_scales() {
+    use crate::bigpicture::steam_ui::settings_paint::{
+        account_email_matrix_geometry, paint_account_notification_checkbox,
+    };
+    use crate::bigpicture::focus::Hit;
+    use egui::{Color32, Event, FontId, Modifiers, PointerButton, Pos2, Rect, Sense, Vec2};
+
+    for scale in [1.0, 1.42, 1.5] {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(590.0, 464.0));
+        let sticky = Rect::from_min_max(egui::pos2(28.0, 41.0), egui::pos2(554.0, 110.0));
+        let body_clip = Rect::from_min_max(egui::pos2(28.0, sticky.bottom()), egui::pos2(554.0, 443.0));
+        // Synthetic long label on the final visible row, below a sticky header.
+        let row = Rect::from_min_size(egui::pos2(28.0, 201.0), Vec2::new(526.0, 216.0));
+        let layout = account_email_matrix_geometry(row, scale).unwrap();
+        let (mail, feed) = (layout.cells[0], layout.cells[3]);
+        let id = Id::unique(("notifications-fixture", 8, 3)); // same event + Feed across refresh
+        let scope = (7, 9, 4, egui::ViewportId::ROOT);
+        let mut time = 0.0;
+        let mut frame = |events: Vec<Event>, value: bool, enabled: bool| {
+            time += 1.0/60.0;
+            let mut accepted = false;
+            let mut out = ctx.run_ui(egui::RawInput { focused:true, screen_rect: Some(screen),
+                time: Some(time), events, ..Default::default() }, |ui| {
+                let painter = ui.painter();
+                let label = painter.layout(
+                    "Benachrichtigungen zu Antworten auf abonnierte Diskussionen und Beiträgen".into(),
+                    FontId::proportional(15.0*scale), Color32::WHITE, layout.label.width());
+                assert!(label.size().y <= row.height());
+                painter.with_clip_rect(layout.label).galley(layout.label.min,label,Color32::WHITE);
+                let fixed = paint_account_notification_checkbox(painter, mail, true, false, scale);
+                let actual = paint_account_notification_checkbox(painter, feed, value, enabled, scale);
+                assert!(mail.contains_rect(fixed) && feed.contains_rect(actual));
+                assert!(body_clip.contains_rect(feed) && !feed.intersects(sticky));
+                let body = dropdowns::W21BodyInput { native:true, active:true, scrolling:false,
+                    direction:None, clip:body_clip, reveal: std::cell::Cell::new(None) };
+                if enabled {
+                    let response=ui.interact(feed,id,Sense::click());
+                    let hit=Hit { focused:true, activated:response.clicked(), glow:0.0,
+                        response: Some(response) };
+                    let contact = account_matrix_contact(Some(scope),value);
+                    accepted |= body.activate_scoped(ui,id,&hit,feed,Some(actual),body_clip,contact)
+                        == dropdowns::W21BodyActivation::Pointer;
+                } else {
+                    assert!(hold_locked_matrix_focus(id, Some(id), Some(id), true));
+                    // The original fixed Email cell never becomes a navigation source.
+                    assert!(!hold_locked_matrix_focus(id.with("fixed-mail"), Some(id), Some(id), true));
+                }
+            });
+            out.textures_delta.clear();
+            accepted
+        };
+        let at = |pos, pressed| Event::PointerButton { pos, button:PointerButton::Primary,
+            pressed, modifiers:Modifiers::NONE };
+        let c=feed.center();
+        assert!(!frame(vec![Event::PointerMoved(c)], false, true));
+        assert!(!frame(vec![at(c,true)], false, true));
+        assert!(!frame(vec![], true, true)); // same placement and control ID, changed readback
+        assert!(!frame(vec![], true, true)); // enough time for newer paint proof to stabilize
+        assert!(!frame(vec![at(c,false)], true, true));
+        assert!(!frame(vec![at(c,true)], true, true));
+        assert!(frame(vec![at(c,false)], true, true)); // independent new contact
+        assert!(!frame(vec![at(c,true)], true, true));
+        assert!(!frame(vec![], true, false)); // linked or waiting
+        assert!(!frame(vec![at(c,false)], true, true));
+    }
+}
+
+pub(super) fn account_matrix_contact(
+    scope: Option<(model::SteamId, u64, u64, egui::ViewportId)>, readback: bool,
+) -> Option<Id> {
+    scope.map(|scope| Id::unique(("w52-notif-account-contact", scope, readback)))
+}
+
+// Only retain an already-focused, previously witnessed control. This is a
+// navigation source, not a new stop, touch region, or submission target.
+pub(super) fn hold_locked_matrix_focus<T: Copy + Eq>(
+    cell: T, current: Option<T>, witnessed: Option<T>, current_body: bool,
+) -> bool {
+    current_body && current == Some(cell) && witnessed == Some(cell)
+}
+
+// Pick from the painter's ordered IDs rather than walking the static
 // provider catalogue. Catalogue coordinates identify a channel and category;
 // they are not display indices after a subsection is inserted or reordered.
 pub(super) fn four_column_neighbour<T: Copy + Eq>(
@@ -944,6 +1028,16 @@ mod w52_email_nav_tests {
         assert_eq!(go((2,2), Dir::Left), Some((2,0)));
         assert_eq!(go((9,0), Dir::Right), None);
         assert_eq!(go((6,2), Dir::Right), None); // not registered
+    }
+
+    #[test]
+    fn w52_locked_matrix_focus_is_only_the_witnessed_current_navigation_source() {
+        use super::hold_locked_matrix_focus;
+        assert!(hold_locked_matrix_focus(7, Some(7), Some(7), true));
+        assert!(!hold_locked_matrix_focus(7, Some(7), Some(7), false));
+        assert!(!hold_locked_matrix_focus(7, Some(7), Some(8), true));
+        assert!(!hold_locked_matrix_focus(7, Some(8), Some(7), true));
+        assert!(!hold_locked_matrix_focus(7, Some(7), None, true));
     }
 
     #[test]

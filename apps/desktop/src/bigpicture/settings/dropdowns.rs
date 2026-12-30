@@ -3950,7 +3950,7 @@ impl W21BodyInput {
         self.activate_scoped(ui, id, hit, row, control, self.clip, None)
     }
 
-    fn activate_scoped(&self, ui: &Ui, id: Id, hit: &Hit, row: Rect, control: Option<Rect>,
+    pub(super) fn activate_scoped(&self, ui: &Ui, id: Id, hit: &Hit, row: Rect, control: Option<Rect>,
         clip: Rect, scope: Option<Id>) -> W21BodyActivation
     {
         let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
