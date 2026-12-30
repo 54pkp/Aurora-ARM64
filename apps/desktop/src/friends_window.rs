@@ -331,7 +331,9 @@ fn list(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     };
     // The shared list pushes OpenChat when nothing is selected; capture clicks here instead.
     let mut local_actions = Vec::new();
-    if let Some(id) = crate::shell::friend_list(app, ui, &t, &mut local_actions, &friends, Some(sel_friend)) {
+    if let Some(id) = crate::shell::desktop_friend_list(app, ui, &t, &mut local_actions, &friends, sel_friend)
+        && sel_friend != id
+    {
         app.friends_window.chat = Some(ChatTarget::Friend(id));
         app.client.send(client::Command::LoadHistory { friend: id });
         actions.push(Action::MarkRead(id));
