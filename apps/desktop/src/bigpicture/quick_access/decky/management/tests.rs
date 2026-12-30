@@ -11,6 +11,114 @@ fn w47_store_entry(name: &str, version: &str, artifact: &str) -> staging::StoreP
     }
 }
 
+fn m25f_parsed_store_fixture(count: usize) -> Vec<staging::StorePluginEntry> {
+    let plugins: Vec<_> = (0..count).map(|index| serde_json::json!({
+        "name": format!("Offline fixture plugin {index:04}"),
+        "author": "Synthetic",
+        "description": "Synthetic catalog row",
+        "versions": [{"name": "1.0.0", "hash": format!("{index:08x}")}]
+    })).collect();
+    staging::parse_store_catalog_json(&serde_json::to_vec(&plugins).unwrap()).unwrap()
+}
+
+#[test]
+fn w52_store_plugin_257_is_searchable_and_only_a_real_bounded_window_is_shown() {
+    let cap = staging::MAX_STORE_ENTRIES;
+    assert_eq!(cap, 256);
+    let all = controls::PluginSearch::fixture("").filter();
+    for count in [0, cap, cap + 1] {
+        let mut entries = m25f_parsed_store_fixture(count);
+        assert_eq!(entries.len(), count);
+        if count > cap { entries[cap].name = "Unique synthetic tail needle".into(); }
+        let first = StoreWindow::project(&entries, &all, false, &[], 0);
+        assert_eq!(first.matched, count);
+        assert_eq!(first.rows.len(), count.min(cap));
+        assert!(first.rows.iter().all(|row| row.unique));
+        assert_eq!(first.pages(), count.div_ceil(cap).max(1));
+        let last = StoreWindow::project(&entries, &all, false, &[], usize::MAX);
+        assert_eq!(last.page, first.pages()-1);
+        assert!(last.rows.len() <= cap);
+        if count > cap {
+            let selected = &entries[cap];
+            assert_eq!(last.rows, [StoreWindowRow { index: cap, unique: true }]);
+            assert!(first.rows.iter().all(|row| StoreIdentity::row_id(&entries[row.index]) != StoreIdentity::row_id(selected)));
+            let mut store = StoreBrowser { entries: Some(entries.clone()), window_page: 1, ..Default::default() };
+            let filtered = controls::PluginSearch::fixture("tail needle").filter();
+            let projected = store.window_for(&filtered, false, &[]).unwrap();
+            assert_eq!(projected.page, 0);
+            assert_eq!(projected.matched, 1);
+            assert_eq!(projected.rows, [StoreWindowRow { index: cap, unique: true }]);
+            assert_eq!(StoreIdentity::row_id(&entries[projected.rows[0].index]), StoreIdentity::row_id(selected));
+            assert_eq!(store.window_for(&filtered, false, &[]), Some(projected.clone())); // actual cached paint
+            let absent = controls::PluginSearch::fixture("no such synthetic plugin").filter();
+            let miss = store.window_for(&absent, false, &[]).unwrap();
+            assert_eq!(miss.matched, 0);
+            assert!(miss.rows.is_empty()); // no match anywhere in finite fetched source
+            // Return from actual selected tail artifact after fresh source: exact
+            // current filtered rank, not former page or array ordinal.
+            store.last_row = Some(StoreIdentity::from_entry(selected));
+            assert_eq!(store.focus_after_fetch(&[]), StoreIdentity::row_id(selected));
+            assert_eq!(store.window_page, 1);
+            assert_ne!(store_page_id(0, true), store_page_id(1, true));
+            assert_ne!(store_page_id(0, true), store_page_id(1, false));
+        }
+    }
+}
+
+#[test]
+fn w52_store_tail_duplicate_identity_and_name_cannot_authorize_first_page_action_or_update() {
+    let cap = staging::MAX_STORE_ENTRIES;
+    let mut entries = m25f_parsed_store_fixture(cap + 1);
+    let exact = w47_store_entry("Synthetic Twin", "2.0", "one.zip");
+    entries[0] = exact.clone();
+    entries[cap] = exact.clone();
+    let all = controls::PluginSearch::fixture("").filter();
+    let first = StoreWindow::project(&entries, &all, false, &[], 0);
+    let last = StoreWindow::project(&entries, &all, false, &[], 1);
+    assert!(!first.rows[0].unique && !last.rows[0].unique);
+    let filtered = controls::PluginSearch::fixture("synthetic twin").filter();
+    let both = StoreWindow::project(&entries, &filtered, false, &[], 0);
+    assert_eq!(both.matched, 2);
+    assert!(both.rows.iter().all(|r| !r.unique));
+    let mut store = StoreBrowser { entries: Some(entries.clone()), last_row: Some(StoreIdentity::from_entry(&exact)),
+        ..Default::default() };
+    assert_eq!(store.focus_after_fetch(&[]), store_refresh_id());
+    assert!(store.last_row.is_none());
+
+    // Same name, distinct signed artifact remains a distinct Store row but
+    // cannot be selected by name as a supposedly unique installed update.
+    entries[cap] = w47_store_entry("Synthetic Twin", "3.0", "two.zip");
+    let first = StoreWindow::project(&entries, &all, false, &[], 0);
+    let last = StoreWindow::project(&entries, &all, false, &[], 1);
+    assert!(first.rows[0].unique && last.rows[0].unique);
+    assert_ne!(StoreIdentity::row_id(&entries[0]), StoreIdentity::row_id(&entries[cap]));
+    let installed = [("Synthetic Twin".to_owned(), "1.0".to_owned())];
+    assert_eq!(store_update_candidates(&installed, &entries[..cap]).len(), 1);
+    assert!(store_update_candidates(&installed, &entries).is_empty());
+
+    // A validated tail-only update is discoverable and binds exact artifact.
+    entries[0].name = "Different synthetic head".into();
+    let updates = store_update_candidates(&installed, &entries);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].available, entries[cap]);
+    let selected = StoreWindow::project(&entries, &all, true, &updates, 0);
+    assert_eq!(selected.rows, [StoreWindowRow { index: cap, unique: true }]);
+}
+
+#[test]
+fn w52_store_search_window_transition_fences_only_the_results_until_first_active_paint() {
+    let mut store = StoreBrowser::default();
+    store.result_fence_pending = true;
+    assert!(store.result_input_blocked(10, false, true)); // discarded pass
+    assert!(store.result_fence_pending);
+    assert!(store.result_input_blocked(10, true, false)); // covered/new edit
+    assert!(store.result_fence_pending);
+    assert!(store.result_input_blocked(11, true, true));
+    assert!(!store.result_fence_pending);
+    assert!(store.result_input_blocked(11, true, true));
+    assert!(!store.result_input_blocked(12, true, true));
+}
+
 #[test]
 fn w47_store_filter_targets_are_distinct_at_supported_scales() {
     assert_ne!(store_filter_id(false), store_filter_id(true));

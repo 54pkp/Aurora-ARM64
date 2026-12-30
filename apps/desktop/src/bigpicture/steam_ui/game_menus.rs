@@ -52,6 +52,8 @@ use super::primitives::{self, SpButtonKind, SpDropdownOutcome};
 mod game_menu_row_paint;
 #[cfg(test)]
 mod row_integration_tests;
+mod dlc_filter;
+mod dlc_view;
 use game_menu_row_paint::{GearRowTone, paint_gear_context_chevron, paint_gear_row_face};
 
 #[path = "general_fold.rs"]
@@ -4636,11 +4638,15 @@ fn private_beta_binding(bp: &BigPicture, owner: Option<model::SteamId>, epoch: u
 /// opener is part of the binding; beta's original tuple remains unchanged.
 fn private_editor_binding(bp: &BigPicture, owner: Option<model::SteamId>, epoch: u64,
     receipt: &PrivateBetaBackReceipt) -> Option<(model::SteamId, u64, AppId, u64, u64)> {
+    if let Some(scope)=dlc_view::binding(bp,owner,epoch) {
+        return (receipt.opener==dlc_view::field_id(scope)).then_some(scope);
+    }
     if let Some(scope) = properties_customization::binding(bp,owner,epoch) {
         return (receipt.opener == properties_customization::field_id(scope)).then_some(scope);
     }
     let scope=private_beta_binding(bp,owner,epoch)?;
-    (receipt.opener != properties_customization::field_id(scope)).then_some(scope)
+    (receipt.opener != properties_customization::field_id(scope)
+        && receipt.opener != dlc_view::field_id(scope)).then_some(scope)
 }
 
 pub(crate) fn private_beta_editor_active(
@@ -4691,6 +4697,8 @@ pub(crate) fn prepare_private_beta_input(
     if uncovered && private_beta_editor_active(bp, ctx, owner, epoch) {
         if bp.manage.property_tab == GamePropertiesTab::Customization {
             properties_customization::reserve_enter(ctx);
+        } else if bp.manage.property_tab==GamePropertiesTab::Dlc {
+            dlc_view::reserve_enter(ctx);
         }
         fence_private_beta_input(ctx);
         return true;
@@ -9629,7 +9637,8 @@ fn draw_properties_inner(
         apps.values().any(|app| app.is_dlc() && app.parent == Some(id))
     });
     let show_dlc = has_owned_dlc || bp.manage.dlc_plan.is_some()
-        || !snap.enabled_dlc.is_empty() || !snap.disabled_dlc.is_empty();
+        || !snap.enabled_dlc.is_empty() || !snap.disabled_dlc.is_empty()
+        || (!fresh_visit && bp.manage.property_tab==GamePropertiesTab::Dlc);
     let show_workshop = owned.as_ref().is_some_and(|app| app.categories.contains(&30));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let show_workshop = show_workshop || bp.workshop.has(id);
@@ -11326,20 +11335,18 @@ fn draw_properties_inner(
             let scan_complete = true;
             let edit_copy = dlc_edit_copy(id, installed.as_ref(), copies, scan_complete,
                 bp.manage.installed_build.0, &bp.manage.installed_depots);
-            if edit_copy == DlcEditCopy::Verified {
+            let catalog=dlc_view::catalog(&f.app.state,id);
+            let catalog_loaded=catalog.is_some();
+            if edit_copy == DlcEditCopy::Verified && catalog_loaded {
                 manage::sync_dlc_draft(bp,f,id,installed.as_ref(),&snap,true,frame);
             } else {
                 bp.manage.clear_dlc_draft();
             }
             let copy_reset = previous_scope.is_some()
                 && bp.manage.dlc_draft.as_ref().map(|d| &d.scope) != previous_scope.as_ref();
-            let dlcs = f
-                .app
-                .state
-                .apps
-                .as_ref()
-                .map(|apps| manage::dlc_rows(apps.values(), id))
-                .unwrap_or_default();
+            // This complete corpus remains the only input to draft/review.
+            // The search/sort projection below only chooses presentation rows.
+            let dlcs=catalog.unwrap_or_default();
             // The visible rows can survive a draft reset, media change or a
             // refreshed catalog. Do not transfer an old press to the new copy.
             let content = dlc_content_identity(&bp.manage, &dlcs, owned.as_ref());
@@ -11386,23 +11393,40 @@ fn draw_properties_inner(
             let dlc_busy = snap.dlc_pending || op_busy || defer_copy;
             let online = f.app.state.online();
             let owner = identity::viewer(&f.app.state).filter(|_| has_manage_snapshot && !f.app.demo);
-            let rows_read_only = dlc_busy || owner.is_none() || edit_copy != DlcEditCopy::Verified;
+            let rows_read_only = dlc_busy || owner.is_none() || edit_copy != DlcEditCopy::Verified || !catalog_loaded;
             let apply_locked = rows_read_only || !online;
-            let presentation = content.with((bp.page_focus_epoch, ui.ctx().viewport_id(),
-                i18n::language().code(), online, dlc_busy, edit_copy as u8));
+            let title=if catalog_loaded {t!("DLC ({n})",n=dlcs.len()).to_owned()} else {t!("DLC").to_owned()};
             if odin_body {
-                y = paint_properties_subheading(ui, clip, left, y, width, &t!("DLC ({n})", n = dlcs.len()), card_sub_h, s);
+                y=paint_properties_subheading(ui,clip,left,y,width,&title,card_sub_h,s);
             } else {
-                let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
-                primitives::sp_section_header(ui.painter(), hdr, &t!("DLC ({n})", n = dlcs.len()), s);
-                y = hdr.bottom() + 4.0 * s;
+                let hdr=Rect::from_min_size(pos2(left,y),vec2(width,26.0*s));
+                primitives::sp_section_header(ui.painter(),hdr,&title,s);
+                y=hdr.bottom()+4.0*s;
             }
+            let sizes:Vec<_>=dlcs.iter().map(|(child,_)|{
+                let has_content=owned.as_ref().is_some_and(|o|o.depots.iter().any(|x|x.dlc_app==Some(*child)));
+                dlc_payload_readout(*child,edit_copy==DlcEditCopy::Verified,has_content,
+                    &bp.manage.installed_depots,&snap).disk_bytes
+            }).collect();
+            let view_clear=property_view_clear(bp,ui,id,false)&&!detail_dlc_handoff&&!copy_reset
+                && !bp.pin_modal_open()&&!bp.is_lock_screen_active()&&!bp.cloud_conflict.is_open()
+                && !bp.activate_product.is_open()&&!f.app.exiting&&bp.active;
+            let review=bp.manage.dlc_plan.is_some();
+            let projection=dlc_view::draw(bp,ui,f,id,owner,catalog_loaded,&dlcs,&sizes,
+                review,view_clear,!rows_read_only,clip,left,&mut y,width,s);
+            let presentation=content.with((bp.page_focus_epoch,ui.ctx().viewport_id(),
+                i18n::language().code(),online,dlc_busy,edit_copy as u8,projection.identity));
 
             if dlcs.is_empty() {
+                let empty_label=match projection.status {
+                    dlc_filter::Status::Unloaded if online => t!("Loading\u{2026}"),
+                    dlc_filter::Status::Unloaded=>t!("Unavailable"),
+                    _=>t!("None"),
+                };
                 if odin_body {
                     paint_properties_card_info(
                         ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
-                        clip, t!("DLC"), t!("None"), s,
+                        clip, t!("DLC"), empty_label, s,
                     );
                     y += card_single_h + card_gap;
                 } else {
@@ -11410,13 +11434,27 @@ fn draw_properties_inner(
                         ui.painter(),
                         Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
                         t!("DLC"),
-                        t!("None"),
+                        empty_label,
                         s,
                     );
                     y += row_h;
                 }
             } else {
-                for (dlc_id, dlc_name) in &dlcs {
+                if projection.status==dlc_filter::Status::NoMatch {
+                    let label=match i18n::language() {
+                        i18n::Lang::English=>"No matching DLC",
+                        i18n::Lang::SimplifiedChinese=>"\u{65e0}\u{5339}\u{914d}\u{7684} DLC",
+                        i18n::Lang::Russian=>"\u{041d}\u{0435}\u{0442} \u{043f}\u{043e}\u{0434}\u{0445}\u{043e}\u{0434}\u{044f}\u{0449}\u{0438}\u{0445} DLC",
+                        i18n::Lang::French=>"Aucun DLC correspondant",
+                        i18n::Lang::Spanish=>"No hay DLC coincidentes",
+                    };
+                    let rect=Rect::from_min_size(pos2(left,y),vec2(width,if odin_body{card_single_h}else{row_h}));
+                    if odin_body{paint_properties_card_info(ui,rect,clip,t!("DLC"),label,s);}
+                    else{primitives::sp_row_info(&ui.painter().with_clip_rect(clip),rect,t!("DLC"),label,s);}
+                    y=rect.bottom()+if odin_body{card_gap}else{0.0};
+                }
+                for &index in &projection.indices {
+                    let (dlc_id,dlc_name)=&dlcs[index];
                     let dlc_id = *dlc_id;
                     let target = dlc_payload_row_id(id, dlc_id);
                     let item_h = if odin_body { card_detail_h } else { row_h };
@@ -11478,7 +11516,7 @@ fn draw_properties_inner(
                     let on = bp.manage.dlc_draft.as_ref().map_or(readout.saved_enabled,
                         |d| d.desired(dlc_id, readout.installed, has_content, installed.is_some()));
                     let row_scope = owner.filter(|_| !detail_dlc_handoff && !copy_reset
-                        && property_view_clear(bp, ui, id, false))
+                        && !projection.blocked && property_view_clear(bp, ui, id, false))
                         .map(|owner| presentation.with((owner, f.app.state.launch_epoch, id,
                             bp.page_since.to_bits(), dlc_id, on)));
                     let toggled = guarded_complete_property_row(ui,&mut bp.focus,target,rect,clip,row_scope,|ui,focus| if odin_body {
@@ -11585,7 +11623,7 @@ fn draw_properties_inner(
                         );
                         let confirm_id=Id::unique(("bp-manage-dlc-confirm",id));
                         let review_scope=bp.manage.frozen_dlc.as_ref().filter(|_|!apply_locked
-                            && !detail_dlc_handoff && !copy_reset
+                            && !detail_dlc_handoff && !copy_reset && !projection.blocked
                             &&property_view_clear(bp,ui,id,false)).map(|frozen|presentation.with((frozen.draft.scope.owner,frozen.draft.scope.epoch,
                             frozen.draft.scope.visit,id,&frozen.target_depots,&frozen.installed_depots,&frozen.choices,
                             &frozen.request.branch,&frozen.request.language,&frozen.request.platform,frozen.release)));
@@ -11631,7 +11669,7 @@ fn draw_properties_inner(
                             vec2(width.min(280.0 * s), paint::row_height(48.0, s)),
                         );
                         let apply_scope = owner.filter(|_| !apply_locked && !detail_dlc_handoff
-                            && !copy_reset && property_view_clear(bp, ui, id, false))
+                            && !copy_reset && !projection.blocked && property_view_clear(bp, ui, id, false))
                             .map(|owner| presentation.with((owner, id, bp.page_since.to_bits(), f.app.state.launch_epoch)));
                         if apply_locked {
                             retire_dlc_payload_input(ui.ctx(), dlc_apply_id);
@@ -12809,7 +12847,21 @@ mod tests {
             assert!(apps.insert(child, model::OwnedApp { app_id: child, parent: Some(id), kind: "dlc".into(),
                 name: format!("fixture DLC {child}"), ..Default::default() }).is_none());
         }
+        // Existing isolated renderer now requires accepted current-catalog
+        // provenance rather than interpreting raw display rows as ownership.
+        let old_catalog=(app.state.catalog_license_epoch,app.state.catalog_license_retired_turn,
+            app.state.current_catalog_license.clone());
+        app.state.catalog_license_epoch=app.state.launch_epoch;
+        app.state.catalog_license_retired_turn=0;
+        app.state.current_catalog_license=None;
+        let epoch=app.state.launch_epoch;
+        let read=|apps|client::Event::CurrentCatalogLicense(client::CurrentCatalogLicense{
+            owner,epoch,turn:1,apps});
+        app.state.apply(&read(None));
+        app.state.apply(&read(Some(std::sync::Arc::new(std::iter::once(id).chain(fixture_dlc.iter().copied()).collect()))));
+        assert!(app.state.has_current_catalog_license(id));
         w52_dlc_payload_busy_fixture(app, id, fixture_dlc[0], fixture_dlc[1]);
+        dlc_view::exercise_fixture(app,id,fixture_dlc[0],fixture_dlc[1]);
         for skin in ActiveSkin::ALL {
             for ((w, h), dpi) in [((1280.0, 720.0), 1.0), ((1920.0, 1080.0), 1.0),
                 ((1280.0, 720.0), 1.5), ((1920.0, 1080.0), 1.5)] {
@@ -12996,6 +13048,7 @@ mod tests {
             }
         }
         for child in fixture_dlc { app.state.apps.as_mut().unwrap().remove(&child); }
+        (app.state.catalog_license_epoch,app.state.catalog_license_retired_turn,app.state.current_catalog_license)=old_catalog;
     }
 
     struct PropertiesFrames<'a> {

@@ -50,7 +50,7 @@ pub(super) const QUICK_EMOJIS: &[&str] = &[
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum PickerItem {
     Emoticon { name: String },
-    Emoji { glyph: &'static str, file: String },
+    Emoji { glyph: &'static str, file: Option<String> },
 }
 
 // Only the three modifier bases in the shipped quick strip have a family.
@@ -65,9 +65,18 @@ fn emoji_family(base: &str) -> &'static [&'static str] {
     }
 }
 
-fn exact_emoji(glyph: &'static str) -> Option<PickerItem> {
-    let (len, file) = steam_text::emoji_at(glyph)?;
-    (len == glyph.len()).then_some(PickerItem::Emoji { glyph, file })
+// The quick strip and modifier families supply only our curated Unicode.
+// Keep the cell even when an asset index is incomplete; a shorter match
+// (e.g. base glyph instead of the selected skin tone) cannot lend its image.
+fn picker_emoji_with(
+    glyph: &'static str, lookup: impl FnOnce(&str) -> Option<(usize, String)>,
+) -> PickerItem {
+    let file = lookup(glyph).filter(|(len, _)| *len == glyph.len()).map(|(_, file)| file);
+    PickerItem::Emoji { glyph, file }
+}
+
+fn picker_emoji(glyph: &'static str) -> PickerItem {
+    picker_emoji_with(glyph, steam_text::emoji_at)
 }
 
 impl PickerItem {
@@ -271,7 +280,7 @@ pub(super) fn collect_items_from_inventory(inv: Option<&model::Inventory>) -> Ve
         }
     }
 
-    items.extend(QUICK_EMOJIS.iter().copied().filter_map(exact_emoji));
+    items.extend(QUICK_EMOJIS.iter().copied().map(picker_emoji));
 
     items
 }
@@ -333,7 +342,8 @@ fn matching_items(
             let name = name.to_ascii_lowercase();
             name.contains(&query) || alias_matches.contains(&name)
         }
-        PickerItem::Emoji { glyph, file } => glyph.contains(&query) || file.contains(&query),
+        PickerItem::Emoji { glyph, file } => glyph.contains(&query)
+            || file.as_ref().is_some_and(|file| file.contains(&query)),
     });
     items
 }
@@ -553,6 +563,43 @@ fn tray_next(index: usize, count: usize, cols: usize, dir: Dir) -> Option<usize>
         Dir::Up => ((row + rows_in_col - 1) % rows_in_col) * cols + col,
         Dir::Down => ((row + 1) % rows_in_col) * cols + col,
     })
+}
+
+// Consume at most one physical wheel page in a frame. Trackpad momentum,
+// modified/zoom wheels, and horizontal deltas cannot change the selection.
+fn tray_wheel_direction(events: &[egui::Event]) -> Option<bool> {
+    use egui::{Event, MouseWheelSource, TouchPhase};
+    let mut y = 0.0;
+    for event in events {
+        if let Event::MouseWheel { delta, phase: TouchPhase::Move, source, modifiers, .. } = event
+            && matches!(source, MouseWheelSource::Wheel | MouseWheelSource::Unknown)
+            && modifiers.is_none() && delta.y.is_finite() && delta.y.abs() > delta.x.abs()
+            && (y + delta.y).is_finite()
+        {
+            y += delta.y;
+        }
+    }
+    (y != 0.0).then_some(y < 0.0)
+}
+
+fn tray_wheel_on_grid(ui: &Ui, grid: Rect) -> Option<bool> {
+    if !grid.is_positive() || !ui.rect_contains_pointer(grid) { return None; }
+    ui.input(|input| tray_wheel_direction(&input.raw.events))
+}
+
+fn tray_wheel_index(index: usize, count: usize, capacity: usize, next: bool) -> Option<usize> {
+    if index >= count || capacity == 0 { return None; }
+    let page = index / capacity;
+    let last = (count - 1) / capacity;
+    let dest = if next { page.saturating_add(1).min(last) } else { page.saturating_sub(1) };
+    (page != dest).then(|| (dest * capacity).saturating_add(index % capacity).min(count - 1))
+}
+
+fn tray_grid_height(count: usize, capacity: usize, cols: usize, cell_h: f32, gap: f32) -> f32 {
+    // A partial last page keeps the same wheel aperture and transcript
+    // space as the preceding page, without adding any targets to empty cells.
+    let rows = count.min(capacity).div_ceil(cols).max(1);
+    rows as f32 * cell_h + rows.saturating_sub(1) as f32 * gap
 }
 
 pub(super) fn popup_fully_visible(rect: Rect, clip: Rect) -> bool {
@@ -837,7 +884,7 @@ impl TrayHistory {
         // the current catalog/filter. No variants are added to the All strip.
         available.iter().filter_map(PickerItem::variant_base)
             .flat_map(|base| emoji_family(base).iter().copied().skip(1))
-            .filter_map(exact_emoji).filter(|item| self.recent.contains(item)).collect()
+            .map(picker_emoji).filter(|item| self.recent.contains(item)).collect()
     }
 
     fn remember(&mut self, item: &PickerItem) {
@@ -1300,7 +1347,7 @@ pub(super) fn draw_tray(
         &query, editing, &available, layout.search);
     let mut tab = prior.as_ref().map_or(TrayTab::All, |c| c.tab);
     let project = |history: &TrayHistory, tab| match variants {
-        Some(layer) => emoji_family(layer.base).iter().copied().filter_map(exact_emoji).collect(),
+        Some(layer) => emoji_family(layer.base).iter().copied().map(picker_emoji).collect(),
         None => history.items(tab, for_tab(tab)),
     };
     let pad_x = (14.0 * s).min((right - left).max(0.0) * 0.1);
@@ -1329,7 +1376,7 @@ pub(super) fn draw_tray(
         bp.focus.redirect_direction(tab_id(scope, tab));
     }
     let mut items = project(&history, tab);
-    let returned_item = returning.and_then(|layer| exact_emoji(layer.base))
+    let returned_item = returning.map(|layer| picker_emoji(layer.base))
         .filter(|item| items.contains(item));
     let mut selected = returned_item.clone().or_else(|| prior.as_ref().and_then(|c| c.item.as_ref())
         .filter(|item| items.contains(item)).cloned()).or_else(|| items.first().cloned());
@@ -1353,7 +1400,33 @@ pub(super) fn draw_tray(
     // Global focus has already taken one geometric step on the old paint.
     // Replace it only for an exact prior tray origin, even if the new filter
     // is empty or the viewport can no longer fit the old search/grid row.
-    let direction = if neutral_pass && !shoulder && !bp.focus.by_pointer {
+    // The wheel belongs to the same painted collection, not to the
+    // transcript or a replacement reached while the pointer stayed still.
+    let grid_h = tray_grid_height(items.len(), capacity, cols, cell_h, gap);
+    let grid_bottom = bottom - pad_y;
+    let grid = Rect::from_min_max(pos2(left + pad_x, grid_bottom - grid_h),
+        pos2(right - pad_x, grid_bottom));
+    let wheel = if neutral_pass && !shoulder && fresh && bp.focus.last_dir.is_none()
+        && items.len() > capacity
+    {
+        tray_wheel_on_grid(ui, grid).filter(|_| {
+            prior.as_ref().is_some_and(|old| old.layout == (layout, s) && old.tab == tab
+                && selected.as_ref().is_some_and(|item| {
+                    let id = cell_id(cell_scope, tab, item);
+                    old.painted.iter().any(|(key, _)| *key == id)
+                }))
+        })
+    } else { None };
+    let wheel_target = wheel.and_then(|next| tray_wheel_index(index, items.len(), capacity, next))
+        .and_then(|next| {
+            index = next;
+            selected = items.get(next).cloned();
+            selected.as_ref().map(|item| cell_id(cell_scope, tab, item))
+        });
+    if wheel.is_some() {
+        let _ = bp.focus.take_press();
+    }
+    let direction = if neutral_pass && !shoulder && wheel.is_none() && !bp.focus.by_pointer {
         tray_direction_origin(prior.as_ref(), frame, bp.focus.direction_source())
             .zip(bp.focus.last_dir)
     } else { None };
@@ -1439,9 +1512,7 @@ pub(super) fn draw_tray(
     }
     let start = index / capacity * capacity;
     let visible_count = items.len().saturating_sub(start).min(capacity);
-    let rows = visible_count.div_ceil(cols).max(1);
-    let grid_h = rows as f32 * cell_h + rows.saturating_sub(1) as f32 * gap;
-    let tray_h = fixed_h + grid_h;
+    let tray_h = fixed_h + tray_grid_height(items.len(), capacity, cols, cell_h, gap);
     let tray = Rect::from_min_max(pos2(left, bottom - tray_h), pos2(right, bottom));
     let clip = layout.bounds.intersect(tray);
     let p = ui.painter().with_clip_rect(clip);
@@ -1461,7 +1532,7 @@ pub(super) fn draw_tray(
     paint::line(&p, pos2(left + pad_x, header_y), Align2::LEFT_CENTER, title,
         w::font_semibold(17.0 * s), title_col, (grid_w * 0.42).max(1.0));
 
-    let activation_ok = neutral_pass && !shoulder && bp.focus.last_dir.is_none();
+    let activation_ok = neutral_pass && !shoulder && wheel.is_none() && bp.focus.last_dir.is_none();
     let header_action = Rect::from_min_size(pos2(right - pad_x - grid_w * 0.48, tray.top() + pad_y),
         vec2(grid_w * 0.48, header_h));
     let variant_back_rect = variants.is_some().then_some(header_action);
@@ -1515,11 +1586,13 @@ pub(super) fn draw_tray(
             .filter(|(_, rect)| popup_fully_visible(*rect, clip)));
     }
     let selected_cell = selected.as_ref().map(|item| cell_id(cell_scope, tab, item));
-    let directed = direction.zip(destination).and_then(|((origin, _), intended)|
-        tray_direction_target(&controls, scope, origin, intended, selected_cell, tab));
+    let directed = wheel_target.filter(|id| controls.iter().any(|(key, _)| key == id))
+        .or_else(|| direction.zip(destination).and_then(|((origin, _), intended)|
+            tray_direction_target(&controls, scope, origin, intended, selected_cell, tab)));
     if let Some(id) = directed {
         let _ = bp.focus.take_press();
         bp.focus.redirect_direction(id);
+        if wheel_target == Some(id) { bp.preferred = Some(id); }
     }
     let stable = prior.as_ref().filter(|p| p.frame.checked_add(1) == Some(frame)
         && p.layout == (layout, s) && p.tab == tab && p.draft == draft && p.painted == controls);
@@ -1646,8 +1719,9 @@ pub(super) fn draw_tray(
                 }
             }
             PickerItem::Emoji { glyph, file } => {
-                let url = steam_text::emoji_url(file);
-                if !popup_fully_visible(icon_rect, clip) || !w::paint_contain(ui, icon_rect, &url, Align2::CENTER_CENTER) {
+                let painted = popup_fully_visible(icon_rect, clip) && file.as_ref().is_some_and(|file|
+                    w::paint_contain(ui, icon_rect, &steam_text::emoji_url(file), Align2::CENTER_CENTER));
+                if !painted {
                     paint::line(&p, cell.center(), Align2::CENTER_CENTER, glyph,
                         w::font(24.0 * s), fg, cell.width().max(1.0));
                 }
@@ -1698,13 +1772,11 @@ pub(super) fn draw_tray(
             bp.drafts.emoticon_variants = Some(super::super::chat_drafts::EmoticonVariants {
                 target, visit: bp.page_focus_epoch, scope, composition, frame, base, returning: false,
             });
-            if let Some(base_item) = exact_emoji(base) {
-                let id = cell_id(scope.with(("variants", base)), tab, &base_item);
-                let _ = bp.focus.take_press();
-                bp.focus.retire_drawer_pointer_for_repaint();
-                bp.focus.redirect_direction(id);
-                bp.preferred = Some(id);
-            }
+            let id = cell_id(scope.with(("variants", base)), tab, &picker_emoji(base));
+            let _ = bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+            bp.focus.redirect_direction(id);
+            bp.preferred = Some(id);
             ui.ctx().request_repaint();
         } else if edit.apply(bp, &f.app.state, frame, f.app.demo, &item.token()) {
             history.remember(item);
@@ -1803,18 +1875,18 @@ mod tests {
         for base in ["👍", "👎", "🙏"] {
             let family = emoji_family(base);
             assert_eq!(family.len(), 6);
-            assert!(family.iter().all(|&glyph| exact_emoji(glyph).is_some()));
+            assert!(family.iter().all(|&glyph| matches!(picker_emoji(glyph), PickerItem::Emoji { file: Some(_), .. })));
             assert!(family[1..].iter().all(|glyph| emoji_family(glyph).is_empty()));
         }
         assert!(emoji_family("👨‍👩‍👧").is_empty());
-        let tone = exact_emoji("🙏🏽").unwrap();
+        let tone = picker_emoji("🙏🏽");
         let all = history.items(TrayTab::All, &bases);
         assert!(!all.contains(&tone));
         assert!(history.variant_extras(&bases).is_empty());
         history.remember(&tone);
         assert_eq!(history.variant_extras(&bases), vec![tone.clone()]);
         assert_eq!(history.items(TrayTab::Recent, &history.variant_extras(&bases)), vec![tone.clone()]);
-        assert!(history.variant_extras(&[exact_emoji("👍").unwrap()]).is_empty());
+        assert!(history.variant_extras(&[picker_emoji("👍")]).is_empty());
         history.bind(Some(Id::new(2)));
         assert!(history.variant_extras(&bases).is_empty());
     }
@@ -2687,7 +2759,7 @@ mod tests {
         let scope = Id::new("synthetic-friend-visit");
         let other_scope = Id::new("synthetic-other-visit");
         let steam = PickerItem::Emoticon { name: "synthetic_long_steam_name".into() };
-        let emoji = PickerItem::Emoji { glyph: "❤️", file: "fixture".into() };
+        let emoji = PickerItem::Emoji { glyph: "❤️", file: Some("fixture".into()) };
         let a = cell_id(scope, TrayTab::All, &steam);
         let b = cell_id(scope, TrayTab::All, &emoji);
         let other = cell_id(other_scope, TrayTab::All, &emoji);
@@ -2753,6 +2825,77 @@ mod tests {
                 assert_eq!(tray_next(end, count, layout.cols, Dir::Right), Some(0));
             }
         }
+    }
+
+    #[test]
+    fn w52_picker_wheel_visits_long_collection_by_finite_pages() {
+        use egui::{Event, Modifiers, MouseWheelSource as Source, MouseWheelUnit, TouchPhase};
+        let ctx = egui::Context::default();
+        let wheel = |y, x, source, phase, modifiers| Event::MouseWheel {
+            unit: MouseWheelUnit::Line, delta: vec2(x, y), source, phase, modifiers,
+        };
+        let plain = |y| wheel(y, 0.0, Source::Wheel, TouchPhase::Move, Modifiers::NONE);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(540.0, 360.0));
+        let grid = Rect::from_min_size(pos2(20.0, 180.0), vec2(500.0, 160.0));
+        // egui itself does not accept NaN input; exercise our parser directly.
+        assert_eq!(tray_wheel_direction(&[plain(f32::NAN)]), None);
+        let count = 55;
+        let capacity = 6;
+        let mut index = 4;
+        let mut steps = vec![
+            (vec![wheel(-4.0, 0.0, Source::Momentum, TouchPhase::Move, Modifiers::NONE)], 4),
+            (vec![wheel(-4.0, 0.0, Source::Wheel, TouchPhase::Move, Modifiers::CTRL)], 4),
+            (vec![wheel(-4.0, 0.0, Source::Wheel, TouchPhase::End, Modifiers::NONE)], 4),
+            (vec![wheel(-1.0, 3.0, Source::Wheel, TouchPhase::Move, Modifiers::NONE)], 4),
+            (vec![Event::PointerMoved(pos2(20.0, 20.0)), plain(-1.0)], 4),
+            (vec![plain(-1.0), plain(1.0)], 4),
+            (vec![plain(-1.0), plain(-1.0)], 10),
+        ];
+        for next in [16, 22, 28, 34, 40, 46, 52, 54, 54] {
+            steps.push((vec![plain(-1.0)], next));
+        }
+        steps.push((vec![plain(1.0)], 48));
+        for (mut events, expected) in steps {
+            if !matches!(events.first(), Some(Event::PointerMoved(_))) {
+                events.insert(0, Event::PointerMoved(grid.center()));
+            }
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                if let Some(next) = tray_wheel_on_grid(ui, grid)
+                    && let Some(dest) = tray_wheel_index(index, count, capacity, next)
+                { index = dest; }
+                assert_eq!(index, expected);
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(tray_wheel_index(0, 0, 6, true), None);
+        assert_eq!(tray_wheel_index(0, 2, 0, true), None);
+        for s in [1.0, 1.42, 1.5] {
+            let (h, gap) = (52.0 * s, 6.0 * s);
+            assert_eq!(tray_grid_height(19, 18, 6, h, gap), 3.0 * h + 2.0 * gap);
+            assert_eq!(tray_grid_height(1, 18, 6, h, gap), h);
+        }
+    }
+
+    #[test]
+    fn w52_picker_missing_emoji_mapping_retains_the_atomic_multiline_edit() {
+        let glyph = "\u{1f44d}\u{1f3fd}";
+        let missing = picker_emoji_with(glyph, |_| None);
+        let prefix_only = picker_emoji_with(glyph, |_| Some((4, "wrong-base-picture".to_owned())));
+        assert_eq!(missing, prefix_only);
+        assert!(matches!(&missing, PickerItem::Emoji { file: None, .. }));
+        assert!(matches!(picker_emoji_with(glyph, |_| Some((glyph.len(), "exact".into()))),
+            PickerItem::Emoji { file: Some(_), .. }));
+        assert_eq!(missing.token(), glyph);
+        let original = "\u{4e0a}\u{884c}\n\u{4e2d}\u{2764}\u{fe0f}\u{6587}\n\u{672b}";
+        let mut text = original.to_owned();
+        let mut osk = OskState::default();
+        osk.caret = 5; // inside the existing heart + VS16; retain that cluster
+        assert!(insert_token(&mut osk, &mut text, &missing.token()));
+        assert_eq!(text, "\u{4e0a}\u{884c}\n\u{4e2d}\u{2764}\u{fe0f}\u{1f44d}\u{1f3fd}\u{6587}\n\u{672b}");
+        assert_eq!(osk.caret, 8);
+        assert!(osk::delete_before_caret(&mut osk, &mut text, false));
+        assert_eq!(text, original);
+        assert_eq!(osk.caret, 6);
     }
 
     #[test]

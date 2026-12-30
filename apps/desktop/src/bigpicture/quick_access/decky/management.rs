@@ -957,6 +957,76 @@ fn store_row_visible(
         )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoreWindowRow {
+    index: usize,
+    unique: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct StoreWindow {
+    page: usize,
+    matched: usize,
+    rows: Vec<StoreWindowRow>,
+}
+
+impl StoreWindow {
+    fn pages(&self) -> usize {
+        self.matched.div_ceil(staging::MAX_STORE_ENTRIES).max(1)
+    }
+
+    fn project(entries: &[staging::StorePluginEntry], filter: &controls::SearchTerms,
+        updates_only: bool, updates: &[staging::StoreUpdateCandidate], requested_page: usize) -> Self
+    {
+        // Only the fetched finite source is searched. Keep at most one window
+        // of actual row indices, never a second full list of display strings.
+        let update_keys: std::collections::HashSet<_> = updates.iter().map(|update| {
+            let entry = &update.available;
+            (entry.name.as_str(), entry.version.as_str(), entry.download_url.as_str())
+        }).collect();
+        let visible = |entry: &&staging::StorePluginEntry| {
+            store_row_visible(entry, filter, updates_only,
+                updates_only && update_keys.contains(&(entry.name.as_str(), entry.version.as_str(), entry.download_url.as_str())))
+        };
+        let matched = entries.iter().filter(|entry| visible(entry)).count();
+        let pages = matched.div_ceil(staging::MAX_STORE_ENTRIES).max(1);
+        let page = requested_page.min(pages - 1);
+        let indices: Vec<_> = entries.iter().enumerate().filter(|(_, entry)| visible(entry))
+            .skip(page * staging::MAX_STORE_ENTRIES).take(staging::MAX_STORE_ENTRIES)
+            .map(|(index, _)| index).collect();
+        // Count the actual UI action identities against the *entire* source,
+        // not only the page or current query. A hidden exact duplicate can
+        // never acquire a second action from another page.
+        let mut counts: std::collections::HashMap<_, usize> = indices.iter()
+            .map(|&i| (StoreIdentity::row_id(&entries[i]), 0)).collect();
+        for entry in entries {
+            if let Some(count) = counts.get_mut(&StoreIdentity::row_id(entry)) {
+                *count += 1;
+            }
+        }
+        let rows = indices.into_iter().map(|index| StoreWindowRow {
+            index, unique: counts.get(&StoreIdentity::row_id(&entries[index])) == Some(&1),
+        }).collect();
+        Self { page, matched, rows }
+    }
+}
+
+struct StoreWindowCache {
+    filter: controls::SearchTerms,
+    updates_only: bool,
+    updates: Vec<staging::StoreUpdateCandidate>,
+    window: StoreWindow,
+}
+
+struct StoreUpdatesCache {
+    installed: Vec<(String, String)>,
+    updates: Vec<staging::StoreUpdateCandidate>,
+}
+
+fn store_page_id(page: usize, forward: bool) -> Id {
+    qa_id(if forward { "decky-store-next-page" } else { "decky-store-prev-page" }).with(page)
+}
+
 // Navigation-only receipt. No fetched package, permission, plan, or write
 // confirmation survives leaving the Store. Back requires a fresh catalog.
 struct StoreReturn {
@@ -979,16 +1049,76 @@ struct StoreBrowser {
     last_row: Option<StoreIdentity>,
     last_checked_update: Option<(StoreIdentity, String)>,
     entries: Option<Vec<staging::StorePluginEntry>>,
+    window_page: usize,
+    window_cache: Option<StoreWindowCache>,
+    updates_cache: Option<StoreUpdatesCache>,
+    result_fence_pending: bool,
+    result_fenced_frame: Option<u64>,
     failed: bool,
     pending: Option<StorePending>,
 }
 
 impl StoreBrowser {
+    fn invalidate_projection(&mut self) {
+        self.window_cache = None;
+        self.updates_cache = None;
+    }
+
+    fn reset_window(&mut self) {
+        self.window_page = 0;
+        self.window_cache = None;
+        self.last_row = None;
+    }
+
+    // A search edit retires the old result input, not the text editor. Spend
+    // this one real settled-paint fence only when the results can accept input,
+    // so a covered/discarded pass or the next IME edit cannot consume it.
+    fn result_input_blocked(&mut self, frame: u64, first_pass: bool, active: bool) -> bool {
+        if active && first_pass && std::mem::take(&mut self.result_fence_pending) {
+            self.result_fenced_frame = Some(frame);
+        }
+        !active || !first_pass || self.result_fenced_frame == Some(frame)
+    }
+
+    fn current_updates(&mut self, installed: &[(String, String)]) -> Option<Vec<staging::StoreUpdateCandidate>> {
+        let entries = self.entries.as_deref()?;
+        if self.updates_cache.as_ref().is_none_or(|cache| cache.installed.as_slice() != installed) {
+            self.updates_cache = Some(StoreUpdatesCache {
+                installed: installed.to_vec(), updates: store_update_candidates(installed, entries),
+            });
+        }
+        self.updates_cache.as_ref().map(|cache| cache.updates.clone())
+    }
+
+    fn window_for(&mut self, filter: &controls::SearchTerms, updates_only: bool,
+        updates: &[staging::StoreUpdateCandidate]) -> Option<StoreWindow>
+    {
+        let entries = self.entries.as_deref()?;
+        if let Some(cache) = &self.window_cache
+            && cache.filter == *filter && cache.updates_only == updates_only
+            && (!updates_only || cache.updates.as_slice() == updates)
+            && cache.window.page == self.window_page
+        {
+            return Some(cache.window.clone());
+        }
+        let window = StoreWindow::project(entries, filter, updates_only, updates, self.window_page);
+        self.window_page = window.page;
+        self.window_cache = Some(StoreWindowCache {
+            filter: filter.clone(), updates_only, updates: if updates_only { updates.to_vec() } else { Vec::new() },
+            window: window.clone(),
+        });
+        Some(window)
+    }
+
     fn open_fresh(&mut self) {
         self.abort();
         self.open = true;
         self.updates_checked = false;
         self.entries = None;
+        self.invalidate_projection();
+        self.reset_window();
+        self.result_fence_pending = false;
+        self.result_fenced_frame = None;
         self.updates_only_filter = false;
         self.search.clear();
         self.last_row = None;
@@ -1004,6 +1134,10 @@ impl StoreBrowser {
         self.last_row = None;
         self.last_checked_update = None;
         self.entries = None;
+        self.invalidate_projection();
+        self.reset_window();
+        self.result_fence_pending = false;
+        self.result_fenced_frame = None;
         self.failed = false;
         self.abort();
     }
@@ -1060,6 +1194,7 @@ impl StoreBrowser {
         self.pending = None;
         let dot_scope=self.dot_in_flight.take();
         self.dot_checked=None;
+        self.invalidate_projection();
         match result {
             Ok(entries) => {
                 self.dot_checked=dot_scope.filter(|_|self.updates_checked&&!self.open)
@@ -1081,26 +1216,31 @@ impl StoreBrowser {
         if self.entries.is_none() {
             return store_refresh_id();
         }
+        self.window_cache = None;
         let target = (|| {
             let identity = self.last_row.as_ref()?;
-            let mut matching = self.entries.as_ref()?.iter().filter(|entry| identity.matches(entry));
+            let entries = self.entries.as_ref()?;
+            let mut matching = entries.iter().filter(|entry| identity.matches(entry));
             let entry = matching.next()?;
+            let id = StoreIdentity::row_id(entry);
             if matching.next().is_some()
-                || !store_row_visible(
-                    entry,
-                    &self.search.filter(),
-                    self.updates_only_filter,
-                    store_update(updates, entry).is_some(),
-                )
+                || entries.iter().filter(|e| StoreIdentity::row_id(e) == id).count() != 1
             {
                 return None;
             }
-            Some(StoreIdentity::row_id(entry))
+            let filter = self.search.filter();
+            // Resolve the exact artifact against all matching rows. A former
+            // page/ordinal is only navigation geometry, never identity.
+            let rank = entries.iter().filter(|entry| store_row_visible(
+                entry, &filter, self.updates_only_filter, store_update(updates, entry).is_some(),
+            )).position(|entry| identity.matches(entry))?;
+            Some((id, rank / staging::MAX_STORE_ENTRIES))
         })();
-        if let Some(id) = target {
+        if let Some((id, page)) = target {
+            self.window_page = page;
             id
         } else {
-            self.last_row = None;
+            if self.last_row.is_some() { self.reset_window(); }
             store_refresh_id()
         }
     }
@@ -1118,7 +1258,12 @@ fn store_update_candidates(
     }
     let mut store_counts = std::collections::HashMap::new();
     for entry in entries {
-        *store_counts.entry(entry.name.to_ascii_lowercase()).or_insert(0usize) += 1;
+        let name = entry.name.to_ascii_lowercase();
+        // Only installed-name counts are needed for update admission, but
+        // they must include matching names anywhere in the complete source.
+        if installed_counts.contains_key(&name) {
+            *store_counts.entry(name).or_insert(0usize) += 1;
+        }
     }
     staging::compute_available_updates(installed, entries)
         .into_iter()
@@ -4163,7 +4308,8 @@ impl Management {
         if self.grants.sync_owner(owner) {
             self.catalog_search.clear();
             self.store.search.clear();
-            self.store.last_row = None;
+            self.store.invalidate_projection();
+            self.store.reset_window();
             self.store.last_checked_update = None;
             self.store_return = None;
             // A staged plan is deliberately reviewed before the write and grant
@@ -4844,6 +4990,7 @@ impl Management {
                 Refresh,
                 Filter(bool),
                 SearchChanged,
+                Page { page: usize, pages: usize, forward: bool },
                 Choose(staging::StorePluginEntry),
                 None,
             }
@@ -4891,35 +5038,43 @@ impl Management {
                         return if refresh { StoreOutcome::Refresh } else { StoreOutcome::None };
                     }
                     let installed_versions = installed_plugin_versions(self.catalog.as_ref());
-                    let available_updates = self
-                        .store
-                        .entries
-                        .as_deref()
-                        .map(|entries| store_update_candidates(&installed_versions, entries))
-                        .unwrap_or_default();
+                    let available_updates = self.store.current_updates(&installed_versions).unwrap_or_default();
                     let body_active = body.active;
                     body.active &= !store_loading && !refresh;
                     let edited = self.store.search.show(body, qa_id("decky-store-search"));
-                    body.active &= !edited;
+                    let result_blocked = self.store.result_input_blocked(
+                        ctx.cumulative_frame_nr(), ctx.current_pass_index() == 0, body.active && !edited);
+                    body.active &= !result_blocked;
                     let filter_change = mgmt_store_filter_bar(body, self.store.updates_only_filter);
                     body.active &= filter_change.is_none();
                     let updates_only = filter_change.unwrap_or(self.store.updates_only_filter);
                     let search = self.store.search.filter();
-                    if let Some(entries) = &self.store.entries {
+                    if edited || filter_change.is_some() { self.store.reset_window(); }
+                    let window = self.store.window_for(&search, updates_only, &available_updates);
+                    if let (Some(entries), Some(window)) = (&self.store.entries, window) {
                         if entries.is_empty() {
                             mgmt_note(body, t!("No plugins available in Decky Store."));
                         } else {
-                            let mut counts = std::collections::HashMap::new();
-                            for entry in entries {
-                                *counts.entry(StoreIdentity::row_id(entry)).or_insert(0usize) += 1;
+                            let pages = window.pages();
+                            if pages > 1 || !search.is_empty() || updates_only {
+                                mgmt_note(body, &t!("Searched {count} fetched plugins", count = entries.len()));
+                                mgmt_note(body, &t!("Page {page} of {pages}", page = window.page + 1, pages = pages));
                             }
-                            let mut shown = false;
-                            for entry in entries {
+                            if window.page > 0 && mgmt_button(body, store_page_id(window.page, false),
+                                icons::ARROW_LEFT, t!("Previous page"), "", false) && body.active
+                            {
+                                return StoreOutcome::Page { page: window.page - 1, pages, forward: false };
+                            }
+                            if window.page + 1 < pages && mgmt_button(body, store_page_id(window.page, true),
+                                icons::ARROW_RIGHT, t!("Next page"), "", false) && body.active
+                            {
+                                return StoreOutcome::Page { page: window.page + 1, pages, forward: true };
+                            }
+                            // The finite search scans the entire source, but
+                            // only this bounded page registers action rows.
+                            for selected in &window.rows {
+                                let Some(entry) = entries.get(selected.index) else { continue; };
                                 let update = store_update(&available_updates, entry);
-                                if !store_row_visible(entry, &search, updates_only, update.is_some()) {
-                                    continue;
-                                }
-                                shown = true;
                                 let detail = if let Some(u) = update {
                                     format!("{} -> {}", u.installed_version, entry.version)
                                 } else if installed_versions
@@ -4931,7 +5086,7 @@ impl Management {
                                     format!("{} · {}", entry.version, entry.author)
                                 };
                                 let row = StoreIdentity::row_id(entry);
-                                if counts.get(&row) == Some(&1) {
+                                if selected.unique {
                                     if mgmt_button(body, row, icons::DOWNLOAD, &entry.name, &detail, false)
                                         && body.active
                                     {
@@ -4949,8 +5104,8 @@ impl Management {
                                     mgmt_store_description(body, &entry.description);
                                 }
                             }
-                            if !shown {
-                                mgmt_note(body, if updates_only && search.is_empty()
+                            if window.matched == 0 {
+                                mgmt_note(body, if updates_only
                                     && !self.catalog.as_ref().is_some_and(|catalog| catalog.complete())
                                 {
                                     t!("Unknown")
@@ -4987,13 +5142,27 @@ impl Management {
                 }
                 StoreOutcome::Filter(value) => {
                     self.store.updates_only_filter = value;
+                    self.store.reset_window();
                     self.suppress = true;
                     rows.ui.ctx().request_repaint();
                     None
                 }
                 StoreOutcome::SearchChanged => {
+                    self.store.reset_window();
+                    self.store.result_fence_pending = true;
                     rows.ui.ctx().request_repaint();
                     None
+                }
+                StoreOutcome::Page { page, pages, forward } => {
+                    self.store.window_page = page;
+                    self.store.window_cache = None;
+                    self.store.last_row = None;
+                    self.suppress = true;
+                    rows.ui.ctx().request_repaint();
+                    // The next paint owns a new page-specific navigation ID;
+                    // no old A/touch can activate an artifact on that page.
+                    let next = if forward { page + 1 < pages } else { page == 0 };
+                    Some(Navigation::Focus(store_page_id(page, next)))
                 }
                 StoreOutcome::Choose(entry) => {
                     self.launch_stage_store_entry(f, ctx, entry, None);
@@ -5127,10 +5296,7 @@ impl Management {
                 }
                 let installed_versions = installed_plugin_versions(self.catalog.as_ref());
                 let computed_updates = if self.store.updates_checked {
-                    self.store
-                        .entries
-                        .as_deref()
-                        .map(|entries| store_update_candidates(&installed_versions, entries))
+                    self.store.current_updates(&installed_versions)
                 } else {
                     None
                 };
