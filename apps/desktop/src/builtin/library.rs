@@ -4898,6 +4898,8 @@ impl Extension for Library {
         }
         if let Some(p) = &mut self.props {
             match event {
+                client::Event::PropertiesFilesResult(receipt) =>
+                    p.browser.receive_remote(ctx.state, receipt, std::time::Instant::now()),
                 client::Event::CloudSyncing { app_id } => p.browser.started_scoped(ctx.state,*app_id,std::time::Instant::now()),
                 client::Event::CloudReport { report, .. } => p.browser.finished_scoped(ctx.state,report),
                 client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. } | client::Event::LoginFailed(_)

@@ -176,7 +176,7 @@ impl Profile {
             Some(Ok(p)) => Some(p.clone()),
             _ => None,
         };
-        let (mut nth_completionist, mut nth_workshop, mut nth_awards, mut nth_collector, mut nth_guide) = (0, 0, 0, 0, 0);
+        let (mut nth_completionist, mut nth_workshop, mut nth_awards, mut nth_collector) = (0, 0, 0, 0);
         for (list_idx, s) in list.iter().enumerate() {
             let from_page = match s.kind {
                 kind::COMPLETIONIST => {
@@ -186,10 +186,6 @@ impl Profile {
                 kind::MY_WORKSHOP => {
                     nth_workshop += 1;
                     page.as_ref().and_then(|p| p.workshop.get(nth_workshop - 1)).map(PageShowcase::Workshop)
-                }
-                kind::GUIDES => {
-                    nth_guide += 1;
-                    page.as_ref().and_then(|p| p.guides.get(nth_guide - 1)).map(PageShowcase::Guide)
                 }
                 kind::GAME_COLLECTOR => {
                     nth_collector += 1;
@@ -208,7 +204,7 @@ impl Profile {
                 panel(ui, t, |ui| {
                     // Steam shows artwork on its own, without a title bar.
                     if !matches!(s.kind, kind::ARTWORK | kind::SINGLE_ARTWORK) {
-                        super::section_title(ui, t, &title_of(s));
+                        super::showcase_section_title(ui, t, &title_of(s));
                         ui.add_space(8.0);
                     }
                     match from_page {
@@ -216,7 +212,10 @@ impl Profile {
                         Some(PageShowcase::Workshop(w)) => my_workshop(ui, t, ctx, w),
                         Some(PageShowcase::Awards(a)) => awards(ui, t, ctx, a),
                         Some(PageShowcase::Collector(c)) => collector(ui, t, ctx, c),
-                        Some(PageShowcase::Guide(g)) => guide(ui, t, ctx, g),
+                        None if s.kind == kind::GUIDES => {
+                            let guides = page.as_ref().map_or(&[][..], |p| p.guides.as_slice());
+                            guide_cards(ui, t, ctx, s, guides);
+                        }
                         None => self.showcase_body(ui, t, ctx, id, s),
                     }
                 });
@@ -228,6 +227,7 @@ impl Profile {
     /// Whether there's anything to draw (empty showcases are skipped, like Steam).
     fn has_content(&self, ctx: &Ctx, id: SteamId, s: &Showcase) -> bool {
         match s.kind {
+            kind::GUIDES => guide_files(s).next().is_some(),
             kind::FAVORITE_GROUP => s.group.is_some(),
             kind::CUSTOM_TEXT => s.slots.iter().any(|x| !x.notes.trim().is_empty() || !x.title.trim().is_empty()),
             kind::BADGES => matches!(ctx.state.badges.get(&id), Some(Ok(b)) if !b.items.is_empty()),
@@ -258,7 +258,6 @@ impl Profile {
                 }
             }
             kind::SCREENSHOTS | kind::ARTWORK | kind::SINGLE_ARTWORK | kind::WORKSHOP => files(ui, t, ctx, s),
-            kind::GUIDES => guide_cards(ui, t, ctx, s),
             kind::ITEMS | kind::TRADE => self.items(ui, t, ctx, id, s),
             kind::BADGES => badge_collector(ui, t, ctx, id, s),
             kind::GAME_COLLECTOR => game_collector(ui, t, ctx, id, s),
@@ -366,11 +365,10 @@ enum PageShowcase<'a> {
     Workshop(&'a model::PageWorkshop),
     Awards(&'a model::PageAwards),
     Collector(&'a model::PageCollector),
-    Guide(&'a model::PageGuide),
 }
 
-fn guide(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, g: &model::PageGuide) {
-    let row = ui.horizontal_top(|ui| {
+fn enriched_guide(ui: &mut Ui, t: &Theme, g: &model::PageGuide) -> egui::Response {
+    ui.horizontal_top(|ui| {
         if !g.image.is_empty() {
             let sized = format!("{}#sir-fit=contain,256x256", g.image);
             w::picture_fit_width(ui, t, &sized, 160.0, 160.0, 240.0);
@@ -396,8 +394,7 @@ fn guide(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, g: &model::PageGuide) {
             });
             if !g.description.is_empty() { ui.label(w::text(&g.description, 13.0, t.text_dim)); }
         });
-    }).response.interact(Sense::click());
-    if row.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { ctx.navigate("workshop_item", Some(g.id.to_string())); }
+    }).response.interact(Sense::click())
 }
 
 fn collector(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, collector: &model::PageCollector) {
@@ -719,18 +716,36 @@ fn favorite_group(ui: &mut Ui, t: &Theme, g: &model::ShowcaseGroup) {
     });
 }
 
-/// A guide is a compact card, rather than a full-width artwork image.
-fn guide_cards(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, s: &Showcase) {
-    for f in s.slots.iter().filter_map(|slot| slot.file.as_ref()) {
-        let row = ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(vec2(120.0, 90.0), Sense::hover());
-            if let Some(url) = &f.image { w::image_or_skeleton(ui, t, rect, url, CornerRadius::ZERO); }
-            ui.vertical(|ui| {
-                ui.label(w::text_semibold(&f.title, 14.0, t.text));
-                if let Some(name) = ctx.state.app_name(f.app_id) { ui.label(w::text(name, 13.0, t.text_dim)); }
-            });
-        }).response.interact(Sense::click());
+fn guide_files(s: &Showcase) -> impl Iterator<Item = &model::ShowcaseFile> {
+    s.slots.iter().filter_map(|slot| slot.file.as_ref()).filter(|f| f.id != 0)
+}
+
+fn exact_guide_enrichment(guides: &[model::PageGuide], file_id: u64) -> Option<&model::PageGuide> {
+    if file_id == 0 {
+        return None;
+    }
+    let mut matches = guides.iter().filter(|g| g.id == file_id);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+/// A guide is a compact card without an exact, unique HTML decoration.
+fn guide_cards(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, s: &Showcase, guides: &[model::PageGuide]) {
+    for f in guide_files(s) {
+        let row = if let Some(g) = exact_guide_enrichment(guides, f.id) {
+            enriched_guide(ui, t, g)
+        } else {
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(120.0, 90.0), Sense::hover());
+                if let Some(url) = &f.image { w::image_or_skeleton(ui, t, rect, url, CornerRadius::ZERO); }
+                ui.vertical(|ui| {
+                    ui.label(w::text_semibold(&f.title, 14.0, t.text));
+                    if let Some(name) = ctx.state.app_name(f.app_id) { ui.label(w::text(name, 13.0, t.text_dim)); }
+                });
+            }).response.interact(Sense::click())
+        };
         if row.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            // Even enriched rows navigate to the selected server slot.
             ctx.navigate("workshop_item", Some(f.id.to_string()));
         }
     }
@@ -1010,6 +1025,124 @@ mod tests {
         frame(&mut profile, &state, Some(&ready), true);
         assert_eq!(read(&profile, &state), "ready");
         assert!(rx.try_recv().is_err(), "empty success is not another failure");
+    }
+
+    #[test]
+    fn w53_profile_guide_html_requires_exact_current_slot_file() {
+        let slot = |id, title: &str| model::ShowcaseSlot {
+            file: Some(model::ShowcaseFile { id, title: title.into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let guide = |id, title: &str| model::PageGuide { id, title: title.into(), ..Default::default() };
+        let showcase = Showcase {
+            kind: kind::GUIDES,
+            slots: vec![model::ShowcaseSlot::default(), slot(10, "Server ten")],
+            ..Default::default()
+        };
+        let empty = Showcase { kind: kind::GUIDES, slots: vec![slot(0, "Zero file")], ..Default::default() };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let state = client::State::default();
+        let local = local::LocalState::default();
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+
+        for (s, guides, painted, target) in [
+            (&showcase, vec![guide(20, "Stale twenty")], Some("Server ten"), true),
+            (&showcase, vec![guide(20, "Stale twenty"), guide(10, "Exact ten")], Some("Exact ten"), true),
+            (&showcase, vec![guide(10, "Exact ten"), guide(10, "Duplicate ten")], Some("Server ten"), true),
+            (&empty, vec![guide(10, "Exact ten"), guide(0, "Zero HTML")], None, false),
+        ] {
+            let egui = egui::Context::default();
+            ui::install_fonts(&egui);
+            let mut draw = |events: Vec<egui::Event>| {
+                let mut actions = Vec::new();
+                let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+                let mut hit = pos2(0.0, 0.0);
+                let mut output = egui.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 320.0))),
+                    events,
+                    ..Default::default()
+                }, |ui| {
+                    hit = ui.next_widget_position() + vec2(12.0, 12.0);
+                    guide_cards(ui, &theme, &mut ctx, s, &guides);
+                });
+                crate::test_textures::finish_frame(&egui, &mut output);
+                let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                }).filter(|s| !s.is_empty()).collect();
+                (hit, labels, actions)
+            };
+            let (hit, labels, actions) = draw(vec![]);
+            assert_eq!(labels.iter().map(String::as_str).collect::<Vec<_>>(), painted.into_iter().collect::<Vec<_>>());
+            assert!(actions.is_empty());
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos: hit, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            draw(vec![egui::Event::PointerMoved(hit)]);
+            assert!(draw(vec![pointer(true)]).2.is_empty());
+            let actions = draw(vec![pointer(false)]).2;
+            if target {
+                assert!(matches!(&actions[..], [extensions::Action::Navigate { page, arg: Some(file) }]
+                    if page == "workshop_item" && file == "10"));
+            } else {
+                assert!(actions.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn w53_themed_showcase_title_respects_panel_width() {
+        let theme = Theme::default();
+        let steam_theme = super::super::themes::get("Default").expect("built-in default theme");
+        let long = "标题、École-WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
+        for zoom in [1.0, 1.5] {
+            let egui = egui::Context::default();
+            ui::install_fonts(&egui);
+            egui.set_zoom_factor(zoom);
+            egui.data_mut(|data| data.insert_temp(super::super::profile_style_id(),
+                super::super::ProfileStyle::Steam(Some(steam_theme))));
+            for width in [1.0, 72.0, 210.0] {
+                let mut baseline = None;
+                for title in ["A", long] {
+                    let mut geometry = None;
+                    let mut output = egui.run_ui(egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0))),
+                        ..Default::default()
+                    }, |ui| {
+                        let rect = Rect::from_min_size(pos2(30.0, 28.0), vec2(width, 145.0));
+                        let mut header = ui.new_child(egui::UiBuilder::new().id_salt("bounded-title").max_rect(rect)
+                            .layout(Layout::top_down(Align::Min)));
+                        super::super::showcase_section_title(&mut header, &theme, title);
+                        let next = header.next_widget_position();
+                        let mut adjacent = ui.new_child(egui::UiBuilder::new().id_salt("next-panel")
+                            .max_rect(rect.translate(vec2(width + 42.0, 0.0))).layout(Layout::top_down(Align::Min)));
+                        let response = adjacent.button("Adjacent");
+                        geometry = Some((rect, next, response.rect, response.id));
+                    });
+                    crate::test_textures::finish_frame(&egui, &mut output);
+                    let actual = geometry.expect("drawn");
+                    if let Some(baseline) = baseline {
+                        assert_eq!(actual, baseline, "title must not change body or adjacent control");
+                    } else {
+                        baseline = Some(actual);
+                    }
+                    let title_shapes: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == title => Some((shape, text)),
+                        _ => None,
+                    }).collect();
+                    if width >= 72.0 {
+                        assert_eq!(title_shapes.len(), 1, "paint title at {width}pt");
+                    }
+                    for (shape, text) in title_shapes {
+                        assert!(shape.clip_rect.left() >= actual.0.left() && shape.clip_rect.right() <= actual.0.right());
+                        if width >= 72.0 { assert_eq!(text.galley.elided, title == long); }
+                        assert!(text.galley.rows.len() <= 1);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

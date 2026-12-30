@@ -192,6 +192,16 @@ pub(crate) fn set_guide_sheet(
     }
 }
 
+pub(crate) fn clear_guide_visit(visible: &mut bool, origin: &mut Option<u64>) {
+    *visible = false;
+    *origin = None;
+}
+pub(crate) fn retire_covered_guide(
+    ctx: &Context, visible: &mut bool, origin: &mut Option<u64>, visit: u64, covered: bool,
+) {
+    set_guide_sheet(ctx, visible, origin, visit, if covered { Some(false) } else { None });
+}
+
 pub(crate) fn guide_owns_frame(ctx: &Context, shown: bool) -> bool {
     ctx.viewport_id() == ViewportId::ROOT && (shown || {
         let frame = ctx.cumulative_frame_nr();
@@ -403,7 +413,7 @@ pub(crate) struct Draft {
     pub(crate) conflict: bool,
     pub(crate) reserved: Option<FixedAction>,
     pub(crate) invalid: bool,
-    pad: Option<(u64,DraftEdge)>,
+    pad: Option<(u64,DraftEdge,Option<u64>)>,
 }
 
 impl Draft {
@@ -412,6 +422,12 @@ impl Draft {
         let reserved = value.as_ref().and_then(Chord::fixed_conflict);
         let conflict = initial.replaced(which, value.clone()).is_none();
         Self { scope, which, initial, value, frame, conflict, reserved, invalid: false, pad: None }
+    }
+    pub(crate) fn retire_pad(&mut self) { self.pad = None; }
+    pub(crate) fn fresh_inventory_pad(&self, ctx: &Context) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        self.pad.is_some_and(|(at, _, mark)| at == frame && mark.is_some()
+            && mark == super::capture_pad_mark(ctx) && mark.is_some_and(|m| m & 1 != 0))
     }
     pub(crate) fn update(&mut self, value: Option<Chord>) {
         self.reserved = value.as_ref().and_then(Chord::fixed_conflict);
@@ -529,7 +545,9 @@ pub(crate) fn queue_draft_pad(ctx: &Context, edge: DraftEdge) {
     let frame = ctx.cumulative_frame_nr();
     if ctx.will_discard() || ctx.current_pass_index()!=0 { return; }
     if let Some(mut current)=draft(ctx) && frame>current.frame {
-        current.pad = Some((frame,edge));
+        let mark = super::captured_drain_mark(ctx, &current);
+        if super::capture_pad_mark(ctx).is_some() && mark.is_none() { return; }
+        current.pad = Some((frame,edge,mark));
         store_draft(ctx,Some(current));
     }
 }
@@ -548,7 +566,9 @@ pub(crate) fn take_draft_edge(ctx: &Context, draft: &mut Draft) -> DraftEdge {
         Event::Text(_) | Event::Ime(_) | Event::Paste(_) | Event::Copy | Event::Cut => false,
         _ => true,
     }));
-    let pad = draft.pad.take().filter(|(at,_)|*at==frame).map(|(_,e)|e);
+    let mark = super::capture_pad_mark(ctx);
+    let pad = draft.pad.take().filter(|(at,_, proof)| *at == frame && *proof == mark
+        && proof.is_none_or(|m| m & 1 != 0)).map(|(_,e,_)|e);
     // Cancel is safe even when another input owner in this batch would
     // make confirmation ambiguous. Treat fresh bare Escape like pad Back.
     if pad == Some(DraftEdge::Cancel)
@@ -909,6 +929,40 @@ mod tests {
             assert_eq!(take_press(ui.ctx(),&pair,true),None);
         });
         textures.finish(&mut out);
+    }
+
+    #[test]
+    fn m29v_guide_sheet_direct_clear_and_modal_cover_retire_visit_and_frame_ownership() {
+        let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let pair = MenuChords::default().replaced(Which::Guide, Chord::new(Key::M, true, true, false)).unwrap();
+        let mut shown = false;
+        let mut visit = None;
+        for step in 0..5 {
+            let mut out = ctx.run_ui(egui::RawInput { events: vec![edge(Key::M, true, true, false)], ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                if ctx.current_pass_index() != 0 { return; }
+                match step {
+                    0 => { set_guide_sheet(ctx, &mut shown, &mut visit, 7, Some(true)); assert!(shown); }
+                    1 => { clear_guide_visit(&mut shown, &mut visit); assert!(!shown && visit.is_none()); }
+                    2 => { set_guide_sheet(ctx, &mut shown, &mut visit, 8, Some(true)); assert!(shown); }
+                    3 => {
+                        retire_covered_guide(ctx, &mut shown, &mut visit, 8, true);
+                        assert!(!shown && visit.is_none());
+                        assert!(guide_owns_frame(ctx, shown));
+                        retire_covered_guide(ctx, &mut shown, &mut visit, 8, false);
+                        assert!(guide_owns_frame(ctx, shown));
+                    }
+                    _ => { assert!(!guide_owns_frame(ctx, shown)); }
+                }
+                if guide_owns_frame(ctx, shown) {
+                    super::super::super::retire_root_return_events(ctx);
+                    assert_eq!(take_press(ctx, &pair, true), None);
+                }
+            });
+            textures.finish(&mut out);
+        }
+        assert!(visit.is_none());
     }
 
     #[test]

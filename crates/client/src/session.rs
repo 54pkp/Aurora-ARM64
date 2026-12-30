@@ -3279,7 +3279,7 @@ impl Queued {
             Command::CloudSettings { disabled, steam_root } => inbox.issue_at(None, true, disabled, steam_root.as_deref()),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::LaunchSelected { .. } => inbox.revision(),
-            Command::ReadPropertiesQuota(_) | Command::CloudSync { .. } | Command::CheckCloudCopy { .. } | Command::CheckHeldCloudCopy { .. } | Command::CloudDelete { .. } | Command::ReviewCloudChoice { .. } | Command::PlayWithoutCloudChoice { .. }
+            Command::BrowsePropertiesFiles(_) | Command::ReadPropertiesQuota(_) | Command::CloudSync { .. } | Command::CheckCloudCopy { .. } | Command::CheckHeldCloudCopy { .. } | Command::CloudDelete { .. } | Command::ReviewCloudChoice { .. } | Command::PlayWithoutCloudChoice { .. }
             | Command::Launch { .. } | Command::LaunchWithoutCloud { .. } | Command::ContinueFailedCloudLaunch(_) => inbox.revision(),
             _ => 0,
         };
@@ -10518,6 +10518,53 @@ fn finish_scoped_reconnect(pending: &mut Option<ScopedReconnect>, owner: SteamId
     }
 }
 
+fn observe_cloud_source(
+    standalone: bool, requested: Option<&crate::CloudReportSource>, initial: bool,
+    chosen: Option<&crate::CloudReportSource>, capture: impl FnOnce() -> Option<crate::CloudReportSource>,
+) -> (Option<crate::CloudReportSource>, bool) {
+    let source = (standalone || requested.is_some() || initial || chosen.is_some())
+        .then(capture).flatten().filter(crate::CloudReportSource::still_current);
+    let admitted = requested.is_none_or(|r| source.as_ref() == Some(r))
+        && chosen.is_none_or(|r| source.as_ref() == Some(r));
+    (source, admitted)
+}
+
+fn choice_source_matches(source: Option<&crate::CloudReportSource>, dir: &std::path::Path) -> bool {
+    source.is_none_or(|source| source.install_dir() == dir && source.still_current())
+}
+
+fn retire_held_cloud_source(sources: &mut HashMap<AppId, crate::CloudReportSource>, app: AppId) {
+    sources.remove(&app);
+}
+
+#[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+#[test]
+fn w53_held_and_requested_choices_recapture_source_and_cancel_retires_it() {
+    let fixture = tempfile::tempdir().unwrap();
+    let dir = fixture.path().join("game");
+    std::fs::create_dir(&dir).unwrap();
+    let capture = || crate::CloudReportSource::capture(7, 12, 77, &dir);
+    let original = capture().unwrap();
+    let mut sources = HashMap::from([(77, original.clone())]);
+    for (requested, initial) in [(Some(&original), false), (None, true)] {
+        let (first, admitted) = observe_cloud_source(false, requested, initial, None, capture);
+        assert!(admitted && first.as_ref() == Some(&original));
+        let (chosen, admitted) = observe_cloud_source(false, None, false, first.as_ref(), capture);
+        assert!(admitted && chosen.as_ref() == Some(&original));
+    }
+    assert!(choice_source_matches(sources.get(&77), &dir));
+    assert!(!choice_source_matches(sources.get(&77), fixture.path()));
+    std::fs::rename(&dir, fixture.path().join("swapped")).unwrap();
+    assert!(!choice_source_matches(sources.get(&77), &dir));
+    assert!(!observe_cloud_source(false, None, false, sources.get(&77), capture).1);
+    retire_held_cloud_source(&mut sources, 77);
+    assert!(sources.is_empty());
+    assert_eq!(observe_cloud_source(false, None, false, sources.get(&77), || panic!("cancelled source")), (None, true));
+    std::fs::create_dir(&dir).unwrap();
+    let next = capture().unwrap();
+    assert!(choice_source_matches(Some(&next), &dir));
+}
+
 /// Publish only metadata already fetched with the original live permit.
 fn properties_quota_readout_event(
     ticket: crate::cloud::PropertiesQuotaTicket,
@@ -10677,6 +10724,9 @@ async fn online(
     let (player_games_tx, mut player_games_rx) = mpsc::channel::<PlayerGamesReceipt>(16);
     let (quota_tx, mut quota_rx) = mpsc::unbounded_channel::<(
         crate::cloud::PropertiesQuotaTicket, cloud_policy::Permit, crate::cloud::PropertiesQuotaOutcome
+    )>();
+    let (browse_tx, mut browse_rx) = mpsc::unbounded_channel::<(
+        u64, crate::cloud::BrowseTicket, cloud_policy::Permit, Option<Vec<model::CloudFile>>
     )>();
     let mut last_quota: Option<crate::cloud::PropertiesQuotaTicket> = None;
     let (manual_app_tx,mut manual_app_rx)=mpsc::unbounded_channel::<ManualAppReceipt>();
@@ -11521,6 +11571,13 @@ async fn online(
                 st.wishlist_category_notifications.complete(result,scope,&st.conn);
             }
             (origin, result) = st.inbox.next() => st.inbox.finish(origin, result, st.me, st.launch_epoch, sink),
+            Some((generation, ticket, permit, files)) = browse_rx.recv() => {
+                if generation == st.generation && ticket.scope.current(st.me, st.launch_epoch) {
+                    let files = files.filter(|_| st.properties_quota_scope(&ticket.scope).is_ok()
+                        && st.auto_cloud.enabled(ticket.scope.app) && permit.valid());
+                    sink(Event::PropertiesFilesResult(crate::cloud::BrowseReceipt::new(ticket, files)));
+                }
+            }
             Some((ticket, permit, result)) = quota_rx.recv() => {
                 if last_quota.as_ref().is_some_and(|latest| latest.same(&ticket))
                     && ticket.current(st.me, st.launch_epoch)
@@ -12344,6 +12401,7 @@ async fn online(
                     let active = st.cloud_active.get(&scope.app_id).is_some_and(|(_, turn)| *turn == Some(scope.turn))
                         && !st.cloud_choices.contains_key(&scope.app_id); // Typed receipts have their own revocation path.
                     if current && (idle_holder || active) {
+                        retire_held_cloud_source(&mut st.cloud_review_sources, scope.app_id);
                         st.cloud_review_origins.remove(&scope.app_id);
                         st.cloud_reviews.remove(&scope.app_id);
                         st.cloud_retry_blocked.remove(&scope.app_id);
@@ -12617,6 +12675,21 @@ async fn online(
                         st.steam_root = steam_root;
                         st.flush_cloud(sink);
                     }
+                }
+                Some(Command::BrowsePropertiesFiles(ticket)) => {
+                    if !ticket.scope.current(st.me, st.launch_epoch) { continue; }
+                    let app = ticket.scope.app;
+                    let permit = st.properties_quota_scope(&ticket.scope).is_ok()
+                        && st.auto_cloud.current(cloud_revision, app);
+                    let Some(permit) = permit.then(|| st.auto_cloud.preflight(app)).flatten().filter(|p| p.valid()) else {
+                        sink(Event::PropertiesFilesResult(crate::cloud::BrowseReceipt::new(ticket, None)));
+                        continue;
+                    };
+                    let (conn, tx, generation) = (st.conn.clone(), browse_tx.clone(), st.generation);
+                    tokio::spawn(async move {
+                        let files = crate::cloud::browse_files(&conn, &ticket, || permit.valid()).await;
+                        let _ = tx.send((generation, ticket, permit, files));
+                    });
                 }
                 Some(Command::ReadPropertiesQuota(ticket)) => {
                     if !ticket.current(st.me, st.launch_epoch)
@@ -20638,8 +20711,7 @@ impl Online {
             && !self.cloud_retry_blocked.get(&app_id).is_some_and(|key| ticket.exact_report(key))
             && self.cloud_reviews.contains_key(&app_id)
             && then_launch == ticket.origin().is_some()
-            && (then_launch || self.cloud_review_sources.get(&app_id)
-                .is_none_or(|source| source.install_dir() == dir && source.still_current()))
+            && choice_source_matches(self.cloud_review_sources.get(&app_id), dir)
             && self.cloud_review_origins.get(&app_id).is_some_and(|(key, holder, installed, held_args)|
                 installed.as_path() == dir && then_launch == held_args.is_some()
                     && ticket.exact_report(key) && *holder == ticket.origin()
@@ -20762,11 +20834,10 @@ impl Online {
                 if files.as_ref().is_some_and(|copy| !copy.matches(&target.install_dir)) { return false; }
                 permit.valid()
             };
-            let observed = (crate::STANDALONE_ARM || request.is_some() || initial_launch)
-                .then(|| crate::CloudReportSource::capture(target.steam_id, login_epoch, app_id, &target.install_dir))
-                .flatten().filter(crate::CloudReportSource::still_current);
-            let source_admitted = request.as_ref().is_none_or(|(source, _)| observed.as_ref() == Some(source))
-                && choice_source.as_ref().is_none_or(|source| observed.as_ref() == Some(source));
+            let (observed, source_admitted) = observe_cloud_source(
+                crate::STANDALONE_ARM, request.as_ref().map(|(source, _)| source),
+                initial_launch, choice_source.as_ref(),
+                || crate::CloudReportSource::capture(target.steam_id, login_epoch, app_id, &target.install_dir));
             let started = source_admitted && valid() && choice.as_ref().is_none_or(|ticket| ticket.begin_io());
             if started && let Some(ticket) = &choice && ticket.origin().is_none() {
                 // Manual cloud writes cannot be cancelled after entering this boundary.

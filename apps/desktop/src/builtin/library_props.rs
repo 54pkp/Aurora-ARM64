@@ -48,6 +48,7 @@ struct CloudOrderCache {
     list_scope: egui::Id,
     finished: u64,
     files_len: usize,
+    ambiguous_names: std::collections::HashSet<String>,
     max_known_time: Option<u64>,
     min_future_time: Option<u64>,
     order: Vec<usize>,
@@ -55,30 +56,31 @@ struct CloudOrderCache {
 }
 
 impl CloudOrderCache {
-    fn build(list_scope: egui::Id, report: &model::CloudReport, now_unix: u64) -> Self {
-        let order = super::cloud_browser::date_order(&report.files, now_unix);
-        let mut report_to_sorted = vec![0usize; report.files.len()];
+    fn build(list_scope: egui::Id, files: &[model::CloudFile], version: u64, now_unix: u64) -> Self {
+        let order = super::cloud_browser::date_order(files, now_unix);
+        let mut report_to_sorted = vec![0usize; files.len()];
         for (sorted_pos, &report_idx) in order.iter().enumerate() {
             if let Some(slot) = report_to_sorted.get_mut(report_idx) {
                 *slot = sorted_pos;
             }
         }
-        let max_known_time = report
-            .files
+        let max_known_time = files
             .iter()
             .map(|f| f.time)
             .filter(|&t| t != 0 && t <= now_unix)
             .max();
-        let min_future_time = report
-            .files
+        let min_future_time = files
             .iter()
             .map(|f| f.time)
             .filter(|&t| t > now_unix)
             .min();
+        let mut seen = std::collections::HashSet::new();
+        let ambiguous_names = files.iter().filter(|f| !seen.insert(f.name.as_str())).map(|f| f.name.clone()).collect();
         Self {
+            ambiguous_names,
             list_scope,
-            finished: report.finished,
-            files_len: report.files.len(),
+            finished: version,
+            files_len: files.len(),
             max_known_time,
             min_future_time,
             order,
@@ -86,10 +88,10 @@ impl CloudOrderCache {
         }
     }
 
-    fn matches(&self, list_scope: egui::Id, report: &model::CloudReport, now_unix: u64) -> bool {
+    fn matches(&self, list_scope: egui::Id, files: &[model::CloudFile], version: u64, now_unix: u64) -> bool {
         self.list_scope == list_scope
-            && self.finished == report.finished
-            && self.files_len == report.files.len()
+            && self.finished == version
+            && self.files_len == files.len()
             && self.max_known_time.is_none_or(|t| now_unix >= t)
             && self.min_future_time.is_none_or(|t| now_unix < t)
     }
@@ -178,6 +180,16 @@ pub(super) struct CloudListView {
 }
 
 impl CloudListView {
+    #[cfg(test)]
+    fn begin_test_frame(&mut self) {
+        self.last_rendered_rows = 0;
+        self.last_detail_buttons.clear();
+        self.last_trash_enabled.clear();
+        self.last_pager_prev = None;
+        self.last_pager_next = None;
+        self.last_detail_close_rect = None;
+    }
+
     fn reset(&mut self) {
         *self = Self::default();
     }
@@ -191,18 +203,18 @@ impl CloudListView {
         self.detail.is_some()
     }
 
-    fn ensure_order(&mut self, list_scope: egui::Id, report: &model::CloudReport, now_unix: u64) {
+    fn ensure_order(&mut self, list_scope: egui::Id, files: &[model::CloudFile], version: u64, now_unix: u64) {
         let rebuild = self
             .cache
             .as_ref()
-            .is_none_or(|cache| !cache.matches(list_scope, report, now_unix));
+            .is_none_or(|cache| !cache.matches(list_scope, files, version, now_unix));
         if rebuild {
             if self.cache.as_ref().is_some_and(|c| c.list_scope != list_scope) {
                 self.page = 0;
                 self.scroll_reset = true;
                 self.clear_detail();
             }
-            self.cache = Some(CloudOrderCache::build(list_scope, report, now_unix));
+            self.cache = Some(CloudOrderCache::build(list_scope, files, version, now_unix));
             #[cfg(test)]
             {
                 self.sort_builds += 1;
@@ -1309,7 +1321,7 @@ impl Library {
             .map_or_else(|| t!("Unknown", @lang lang).to_string(), ui::bytes)
     }
 
-    /// File management uses the native check, never a browser or a sync.
+    /// Browse remote metadata without scanning saves. Management requires a separate copy check.
     fn cloud_file_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, dir: &std::path::Path) {
         self.cloud_file_list_at(ui, t, ctx, app, dir, now_unix_secs());
     }
@@ -1323,13 +1335,13 @@ impl Library {
         dir: &std::path::Path,
         now_unix: u64,
     ) {
-        use super::cloud_browser::{Readback, RefreshScroll, Selection, file_size_label, with_file_row};
         let state = ctx.state;
         let report = Self::current_cloud_property_report(state, app, state.cloud.get(&app));
         let live = crate::offline_ui::cloud_live(state);
         let busy = self.is_app_busy(ctx, app) || state.launching == Some(app) || state.restoring.is_some()
             || self.cloud_hold.as_ref().is_some_and(|h| h.app == app);
-        let auto = self.cloud_enabled(app) && report.is_none() && !self.cloud_checked.contains(&app);
+        let enabled = self.cloud_enabled(app);
+        let auto = enabled && !self.cloud_checked.contains(&app);
         let Some(props) = self.props.as_mut() else { return };
         if app == 0 || props.app != app {
             props.browser = Default::default();
@@ -1339,13 +1351,12 @@ impl Library {
         let browser = &mut props.browser;
         let cloud_view = &mut props.cloud_view;
         #[cfg(test)]
-        {
-            cloud_view.last_rendered_rows = 0;
-            cloud_view.last_detail_buttons.clear();
-            cloud_view.last_trash_enabled.clear();
-            cloud_view.last_pager_prev = None;
-            cloud_view.last_pager_next = None;
-            cloud_view.last_detail_close_rect = None;
+        cloud_view.begin_test_frame();
+        if !enabled && live {
+            *browser = Default::default();
+            cloud_view.reset();
+            ui.label(w::text(t!("Not verified"), 12.5, t.text_dim));
+            return;
         }
         if !live {
             *browser = Default::default();
@@ -1358,7 +1369,7 @@ impl Library {
             && i.viewport().minimized != Some(true));
         browser.bind_current(state, app, dir, frame, focused);
         let now = std::time::Instant::now();
-        if let Some(wait) = browser.waiting(now) {
+        if let Some(wait) = browser.remote_wait(now) {
             cloud_view.clear_detail();
             ui.ctx().request_repaint_after(wait);
             ui.label(w::text(t!("Checking cloud files…"), 12.5, t.text_dim));
@@ -1376,13 +1387,14 @@ impl Library {
         let refresh = ui.add_enabled_ui(focused, |ui| {
             w::button(ui, t, Some(icons::REFRESH), t!("Refresh cloud files"), w::Kind::Ghost, w::Size::Sm).clicked()
         }).inner;
-        if auto || refresh {
-            self.cloud_checked.insert(app);
-            if refresh { browser.refresh(now); } else { browser.request(now); }
-            cloud_view.clear_detail();
-            ui.ctx().request_repaint();
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs(12));
-            ctx.send(Command::CloudSync { app_id: app, install_dir: dir.to_path_buf(), mode: client::cloud::Mode::Check, keep_local: vec![], keep_cloud: vec![], then_launch: None });
+        if focused && (auto || refresh) {
+            if let Some(command) = browser.browse(now) {
+                self.cloud_checked.insert(app);
+                cloud_view.clear_detail();
+                ctx.send(command);
+                ui.ctx().request_repaint();
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(12));
+            }
             return;
         }
         if browser.submitted {
@@ -1390,24 +1402,51 @@ impl Library {
             ui.label(w::text(t!("Refresh the list to check the deletion result."), 12.5, t.text_dim));
             return;
         }
-        if browser.failed() || report.is_some_and(|r| !r.errors.is_empty()) {
-            cloud_view.reset();
-            ui.label(w::text(t!("Could not check cloud files. Refresh to try again."), 12.5, t.away));
-            return;
-        }
-        let Some(r) = report.filter(|r| browser.listed_current(state, r)) else {
+        // Remote metadata never authorizes a local comparison or file operation.
+        // Only the matching, independently requested copy proof enters the managed path.
+        let managed = browser.management_current(state, now);
+        let verified = if managed {
+            report.filter(|r| browser.listed_current(state, r))
+        } else { None };
+        let remote = if managed { None } else { browser.remote_rows() };
+        Self::paint_cloud_rows(ui, t, ctx, app, dir, now_unix, now, frame, focused,
+            browser, cloud_view, verified, remote);
+    }
+
+    // Paint either a read-only remote snapshot or an independently admitted local
+    // comparison. The production caller obtains the latter only via management_current.
+    // View data alone cannot dispatch a file operation: the browser rechecks its
+    // exact visit, listed metadata and selected row when choosing and confirming.
+    fn paint_cloud_rows(
+        ui: &mut Ui, t: &Theme, ctx: &Ctx, app: AppId, dir: &std::path::Path,
+        now_unix: u64, now: std::time::Instant, frame: u64, focused: bool,
+        browser: &mut super::cloud_browser::Browser, cloud_view: &mut CloudListView,
+        verified: Option<&model::CloudReport>, remote: Option<(u64, bool, Arc<Vec<model::CloudFile>>)>,
+    ) {
+        use super::cloud_browser::{Readback, RefreshScroll, Selection, file_size_label, with_file_row};
+        let state = ctx.state;
+        let (files, version, list_scope, scroll_scope, open) = if let Some(r) = verified {
+            let (Some(list), Some(scroll)) = (browser.list_identity(), browser.scroll_identity()) else {
+                browser.selection = None;
+                cloud_view.reset();
+                return;
+            };
+            (r.files.as_slice(), r.finished, list, scroll, browser.open)
+        } else if let Some((request, expanded, rows)) = &remote {
+            browser.selection = None;
+            let list = ui.id().with(("properties-remote-list", *request));
+            (rows.as_slice(), *request, list, list.with("read-only"), *expanded)
+        } else {
             browser.selection = None;
             cloud_view.reset();
-            ui.label(w::text(t!("Not verified"), 12.5, t.text_dim));
+            let label = if browser.remote_failed() || browser.comparison_failed() {
+                t!("Could not check cloud files. Refresh to try again.")
+            } else { t!("Not verified") };
+            ui.label(w::text(label, 12.5, t.text_dim));
             return;
         };
-        let (Some(scroll_scope), Some(list_scope)) = (browser.scroll_identity(), browser.list_identity()) else {
-            browser.selection = None;
-            cloud_view.reset();
-            ui.label(w::text(t!("Not verified"), 12.5, t.text_dim));
-            return;
-        };
-        if let Some((path, result)) = browser.readback() {
+        let readback = if verified.is_some() { browser.readback() } else { browser.remote_readback() };
+        if let Some((path, result)) = readback {
             // A count for this exact reviewed path, not a claim that a
             // deletion was acknowledged. Conflicts and replacements stay unknown.
             let result = match result {
@@ -1420,23 +1459,22 @@ impl Library {
                 ui.label(w::text_medium(result, 12.5, t.text_dim));
             });
         }
-        if r.files.is_empty() {
+        if files.is_empty() {
             cloud_view.reset();
             ui.label(w::text(t!("No files in Steam Cloud."), 12.5, t.text_dim));
             return;
         }
-        let can_delete = focused && r.conflicts.is_empty();
+        let can_delete = focused && verified.is_some_and(|r| r.conflicts.is_empty());
         if !can_delete { browser.selection = None; }
-        let open = browser.open;
         ui.horizontal(|ui| {
-            let label = t!("Files in the cloud ({n})", n = r.files.len());
+            let label = t!("Files in the cloud ({n})", n = files.len());
             if w::button(ui, t, Some(if open { icons::CARET_DOWN } else { icons::CARET_RIGHT }), &label, w::Kind::Ghost, w::Size::Sm).clicked() {
-                browser.set_open(!open);
-                if !browser.open {
+                if verified.is_some() { browser.set_open(!open); } else { browser.toggle_remote(); }
+                if open {
                     cloud_view.clear_detail();
                 }
             }
-            if browser.open {
+            if open && let Some(r) = verified {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.push_id(list_scope.with("all-files"), |ui| {
                         ui.add_enabled_ui(can_delete, |ui| {
@@ -1454,20 +1492,35 @@ impl Library {
                 });
             }
         });
-        if !browser.open {
+        if verified.is_none() && open {
+            if browser.comparison_failed() {
+                ui.label(w::text(t!("Could not check cloud files. Refresh to try again."), 12.5, t.away));
+            }
+            let waiting = browser.management_waiting();
+            let manage = ui.add_enabled_ui(focused && !waiting, |ui|
+                w::button(ui, t, Some(icons::GEAR), t!("Manage"), w::Kind::Ghost, w::Size::Sm).clicked()).inner;
+            if manage && let Some(command) = browser.begin_management(state, dir, now) {
+                ctx.send(command);
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(12));
+            }
+        }
+        if !open {
             cloud_view.clear_detail();
             return;
         }
         if !focused || browser.selection.is_some() {
             cloud_view.clear_detail();
         } else if cloud_view.detail.as_ref().is_some_and(|detail| {
-            detail.list_scope != list_scope || !r.files.iter().any(|f| detail.matches_file(f))
+            detail.list_scope != list_scope || !files.iter().any(|f| detail.matches_file(f))
         }) {
             cloud_view.clear_detail();
         }
-        ui.label(w::text(t!("Individual file downloads are unavailable. Deleting a cloud file keeps the local copy."), 12.5, t.text_dim));
-        cloud_view.ensure_order(list_scope, r, now_unix);
-        let restore = browser.take_refresh_scroll();
+        if verified.is_some() {
+            ui.label(w::text(t!("Individual file downloads are unavailable. Deleting a cloud file keeps the local copy."), 12.5, t.text_dim));
+        }
+        cloud_view.ensure_order(list_scope, files, version, now_unix);
+        let restore = if verified.is_some() { browser.take_refresh_scroll() }
+            else { browser.take_remote_scroll().map(RefreshScroll::ReportRow) };
         match restore {
             Some(RefreshScroll::Start) => {
                 cloud_view.page = 0;
@@ -1536,9 +1589,11 @@ impl Library {
                     cloud_view.last_rendered_rows = page_indices.len();
                 }
                 for index in page_indices {
-                    let f = &r.files[index];
+                    let f = &files[index];
                     let row = with_file_row(ui, list_scope, f, |ui| {
-                        let unambiguous = browser.displayed_row_selectable(f);
+                        let unambiguous = if verified.is_some() { browser.displayed_row_selectable(f) }
+                            else { !f.raw.is_empty() && !f.name.is_empty() &&
+                                cloud_view.cache.as_ref().is_some_and(|c| !c.ambiguous_names.contains(&f.name)) };
                         let inspected = cloud_view
                             .detail
                             .as_ref()
@@ -1547,7 +1602,8 @@ impl Library {
                             ui.label(w::text(icons::NOTE, 13.0, t.text_faint));
                             let when = if Self::cloud_time_is_known(f.time, now_unix) { ui::ago(f.time) } else { "—".into() };
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_enabled_ui(can_delete && unambiguous, |ui| {
+                                if let Some(r) = verified {
+                                    ui.add_enabled_ui(can_delete && unambiguous, |ui| {
                                     let response = w::icon_button_sized(ui, t, icons::TRASH, &t!("Delete from Steam Cloud"), false, 0, 22.0);
                                     #[cfg(test)]
                                     cloud_view.last_trash_enabled.push((f.raw.clone(), response.enabled()));
@@ -1562,7 +1618,8 @@ impl Library {
                                         browser.choose(r, Selection { names: vec![f.raw.clone()], label: f.name.clone(), frame }, response.id);
                                     }
                                     if !unambiguous { let _ = response.on_disabled_hover_text(t!("Ambiguous cloud path")); }
-                                });
+                                    });
+                                }
                                 let detail_btn = ui.push_id("row-details", |ui| {
                                     ui.add_enabled_ui(focused, |ui| {
                                         w::icon_button_sized(ui, t, icons::INFO, t!("Details"), inspected, 0, 22.0)
@@ -1613,7 +1670,8 @@ impl Library {
                     }
                 }
                 if restore.is_none() && let Some(file) = first_visible {
-                    browser.remember_visible_row(file);
+                    if verified.is_some() { browser.remember_visible_row(file); }
+                    else { browser.remember_remote_row(file); }
                 }
             });
         });
@@ -1666,6 +1724,7 @@ impl Library {
             }
             return;
         }
+        let Some(r) = verified else { return };
         let Some(pick) = &browser.selection else { return };
         let mut cancel = false;
         let mut confirm = false;
@@ -3569,10 +3628,103 @@ mod cloud_quota_tests {
         (lib, rx, client)
     }
 
+    // Run the complete copy-bound Properties route on the desktop harness with
+    // an empty isolated temp directory. No command goes to a live actor.
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    fn admit_requested_fixture(lib: &mut super::Library, state: &mut State, report: &CloudReport,
+        dir: &std::path::Path, now: std::time::Instant) {
+        let browser = &mut lib.props.as_mut().unwrap().browser;
+        let client::Command::BrowsePropertiesFiles(ticket) = browser.browse(now).unwrap() else { panic!("not browse") };
+        browser.receive_test_remote(state, &ticket, &report.files, now);
+        assert!(!browser.management_current(state, now), "browsing is not a comparison");
+        let client::Command::CheckCloudCopy { source, request } = browser.begin_management(state, dir, now).unwrap()
+            else { panic!("missing explicit copy comparison"); };
+        assert!(!browser.management_current(state, now), "asking is not an applied receipt");
+        let (owner, epoch) = (state.steam_id, state.launch_epoch);
+        let read = state.cloud_readout_stamp(APP).map_or(1, |stamp| stamp.quota_read.saturating_add(1).max(1));
+        state.apply(&Event::CloudSyncing { app_id: APP });
+        state.apply(&Event::CloudQuotaReadStarted { owner, epoch, app_id: APP, read });
+        state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        state.apply(&Event::CloudSourceRead { source, request: Some(request), read, report: report.clone() });
+        assert!(browser.management_current(state, now));
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    fn paint_admitted_comparison(ui: &mut egui::Ui, theme: &ui::Theme, ctx: &mut extensions::Ctx,
+        lib: &mut super::Library, dir: &std::path::Path, now_unix: u64) {
+        lib.cloud_file_list_at(ui, theme, ctx, APP, dir, now_unix);
+    }
+
+    // On Odin do not probe or register any real mount for a widget test. Exercise
+    // the same production comparison renderer; the full remote/foreign-route
+    // regression below runs independently on every platform.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn paint_admitted_comparison(ui: &mut egui::Ui, theme: &ui::Theme, ctx: &mut extensions::Ctx,
+        lib: &mut super::Library, dir: &std::path::Path, now_unix: u64) {
+        let props = lib.props.as_mut().unwrap();
+        let frame = ui.ctx().cumulative_frame_nr();
+        let focused = ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused)
+            && i.viewport().minimized != Some(true));
+        props.browser.bind_current(ctx.state, APP, dir, frame, focused);
+        let report = ctx.state.cloud.get(&APP).expect("applied synthetic comparison");
+        assert!(props.browser.listed_current(ctx.state, report));
+        props.cloud_view.begin_test_frame();
+        super::Library::paint_cloud_rows(ui, theme, ctx, APP, dir, now_unix,
+            std::time::Instant::now(), frame, focused, &mut props.browser,
+            &mut props.cloud_view, Some(report), None);
+    }
+
+    #[test]
+    fn w53_properties_remote_rows_ignore_generic_comparison_and_keep_delete_hidden() {
+        let gui = egui::Context::default();
+        ui::install_fonts(&gui);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(490., 280.));
+        let dir = std::path::Path::new("/synthetic/cloud-properties-no-filesystem");
+        let now_unix = super::now_unix_secs();
+        let report = CloudReport { app_id: APP, finished: 1, cloud_files: 1,
+            files: vec![model::CloudFile { raw: "fixture/row".into(), name: "fixture-row.txt".into(),
+                size: 7, size_reported: true, time: 1 }], ..Default::default() };
+        let mut state = fixture(500_000);
+        let (mut lib, mut rx, client) = setup_cloud_browser_visit(&gui, &mut textures,
+            screen, 1.0, &mut state, &report, dir, now_unix);
+        let theme = ui::Theme::daylight();
+        let local = local::LocalState::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let mut frame = |lib: &mut super::Library| {
+            let mut out = gui.run_ui(cloud_raw_input(screen, 1.0, vec![]), |ui| {
+                let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1., &client, &mut registry, &mut actions);
+                lib.cloud_file_list_at(ui, &theme, &mut ctx, APP, dir, now_unix);
+            });
+            textures.finish(&mut out);
+        };
+        frame(&mut lib);
+        assert_eq!(lib.props.as_ref().unwrap().cloud_view.last_rendered_rows, 0,
+            "an already applied generic report must not show rows or confer management");
+        let now = std::time::Instant::now();
+        let browser = &mut lib.props.as_mut().unwrap().browser;
+        let client::Command::BrowsePropertiesFiles(ticket) = browser.browse(now).unwrap() else { panic!("not remote browse") };
+        browser.receive_test_remote(&state, &ticket, &report.files, now);
+        assert_eq!(browser.remote_rows().unwrap().2.len(), 1);
+        assert!(!browser.management_current(&state, now));
+        frame(&mut lib);
+        let view = &lib.props.as_ref().unwrap().cloud_view;
+        assert_eq!(view.last_rendered_rows, 1);
+        assert_eq!(view.last_detail_buttons[0].0, "fixture/row");
+        assert!(view.last_trash_enabled.is_empty(), "read-only rows must not paint file actions");
+        assert!(rx.try_recv().is_err(), "rendering cannot send a sync, comparison or delete");
+    }
+
     #[test]
     fn w53_cloud_browse_long_paths_are_readable_without_delete() {
         use i18n::{Lang, t};
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(490.0, 280.0));
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let cloud_fixture = tempfile::tempdir().expect("isolated empty comparison root");
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let dir = cloud_fixture.path().to_owned();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let dir = std::path::PathBuf::from("/fixture/steamapps/common/Game");
         let now_unix = super::now_unix_secs().max(1_735_689_600);
         // Two timestamps in the exact same "3 days ago" relative bucket, differing only in seconds.
@@ -3656,11 +3808,13 @@ mod cloud_quota_tests {
                         &dir,
                         now_unix,
                     );
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    admit_requested_fixture(&mut lib, &mut state, &report, &dir, std::time::Instant::now());
 
-                    let mut step = |events: Vec<egui::Event>| -> egui::FullOutput {
+                    let mut step = |lib: &mut super::Library, state: &State, events: Vec<egui::Event>| -> egui::FullOutput {
                         let mut out = gui.run_ui(cloud_raw_input(screen, scale, events), |ui| {
                             let mut ctx = extensions::Ctx::new(
-                                &state,
+                                state,
                                 &local,
                                 &theme,
                                 scale,
@@ -3668,14 +3822,14 @@ mod cloud_quota_tests {
                                 &mut registry,
                                 &mut actions,
                             );
-                            lib.cloud_file_list_at(ui, &theme, &mut ctx, APP, &dir, now_unix);
+                            paint_admitted_comparison(ui, &theme, &mut ctx, lib, &dir, now_unix);
                         });
                         textures.finish(&mut out);
                         out
                     };
 
                     // Initial list render: verify duplicate names remain non-actionable for Delete.
-                    let _ = step(vec![]);
+                    let _ = step(&mut lib, &state, vec![]);
                     let view = &lib.props.as_ref().unwrap().cloud_view;
                     assert_eq!(view.last_rendered_rows, 6);
                     assert!(view.last_trash_enabled.iter().any(|(raw, en)| raw == "a//slot_alpha" && *en));
@@ -3713,9 +3867,9 @@ mod cloud_quota_tests {
                         .unwrap();
 
                     // Touch/pointer tap on row A's Details button opens read-only detail with full name + exact UTC seconds.
-                    let _ = step(tap_events(detail_a_rect.center(), true));
-                    let _ = step(tap_events(detail_a_rect.center(), false));
-                    let out_a = step(vec![]);
+                    let _ = step(&mut lib, &state, tap_events(detail_a_rect.center(), true));
+                    let _ = step(&mut lib, &state, tap_events(detail_a_rect.center(), false));
+                    let out_a = step(&mut lib, &state, vec![]);
                     let text_a = all_painted_text(&out_a);
                     let utc_a = ui::utc_timestamp(time_a, lang, true);
                     let utc_b = ui::utc_timestamp(time_b, lang, true);
@@ -3726,60 +3880,60 @@ mod cloud_quota_tests {
                     assert!(screen.contains_rect(close_rect), "Close button must stay inside 490x280 at {scale}x");
 
                     // Touch/pointer tap on Close returns focus to row A's Details button without deleting.
-                    let _ = step(tap_events(close_rect.center(), true));
-                    let _ = step(tap_events(close_rect.center(), false));
-                    let _ = step(vec![]);
+                    let _ = step(&mut lib, &state, tap_events(close_rect.center(), true));
+                    let _ = step(&mut lib, &state, tap_events(close_rect.center(), false));
+                    let _ = step(&mut lib, &state, vec![]);
                     assert!(!lib.props.as_ref().unwrap().cloud_view.has_detail());
                     assert_eq!(gui.memory(|m| m.focused()), Some(detail_a_id));
 
                     // Gamepad/keyboard focus + Enter on row B shows distinct suffix & distinct UTC seconds, Escape returns focus.
                     gui.memory_mut(|m| m.request_focus(detail_b_id));
-                    let _ = step(vec![]);
-                    let _ = step(vec![key_press(egui::Key::Enter)]);
-                    let out_b = step(vec![]);
+                    let _ = step(&mut lib, &state, vec![]);
+                    let _ = step(&mut lib, &state, vec![key_press(egui::Key::Enter)]);
+                    let out_b = step(&mut lib, &state, vec![]);
                     let text_b = all_painted_text(&out_b);
                     assert!(text_b.contains(&name_b), "full wrappable path of row B must be readable");
                     assert!(text_b.contains(&utc_b), "row B detail must show distinct UTC timestamp: {utc_b}");
                     assert!(!text_b.contains(&utc_a));
-                    let _ = step(vec![key_press(egui::Key::Escape)]);
-                    let _ = step(vec![]);
+                    let _ = step(&mut lib, &state, vec![key_press(egui::Key::Escape)]);
+                    let _ = step(&mut lib, &state, vec![]);
                     assert!(!lib.props.as_ref().unwrap().cloud_view.has_detail());
                     assert_eq!(gui.memory(|m| m.focused()), Some(detail_b_id));
 
                     // Zero timestamp & unreported size remain Unknown in details.
                     gui.memory_mut(|m| m.request_focus(detail_c_id));
-                    let _ = step(vec![]);
-                    let _ = step(vec![key_press(egui::Key::Enter)]);
-                    let out_c = step(vec![]);
+                    let _ = step(&mut lib, &state, vec![]);
+                    let _ = step(&mut lib, &state, vec![key_press(egui::Key::Enter)]);
+                    let out_c = step(&mut lib, &state, vec![]);
                     let text_c = all_painted_text(&out_c);
                     assert!(text_c.contains("unknown_meta.sav"));
                     assert!(text_c.contains(t!("Unknown")));
                     assert!(!text_c.contains("1970"));
-                    let _ = step(vec![key_press(egui::Key::Escape)]);
-                    let _ = step(vec![]);
+                    let _ = step(&mut lib, &state, vec![key_press(egui::Key::Escape)]);
+                    let _ = step(&mut lib, &state, vec![]);
 
                     // Future timestamp remains Unknown in details.
                     gui.memory_mut(|m| m.request_focus(detail_d_id));
-                    let _ = step(vec![]);
-                    let _ = step(vec![key_press(egui::Key::Enter)]);
-                    let out_d = step(vec![]);
+                    let _ = step(&mut lib, &state, vec![]);
+                    let _ = step(&mut lib, &state, vec![key_press(egui::Key::Enter)]);
+                    let out_d = step(&mut lib, &state, vec![]);
                     let text_d = all_painted_text(&out_d);
                     assert!(text_d.contains("future_clock.sav"));
                     assert!(text_d.contains(t!("Unknown")));
                     assert!(!text_d.contains(&ui::utc_timestamp(time_future, lang, true)));
-                    let _ = step(vec![key_press(egui::Key::Escape)]);
-                    let _ = step(vec![]);
+                    let _ = step(&mut lib, &state, vec![key_press(egui::Key::Escape)]);
+                    let _ = step(&mut lib, &state, vec![]);
 
                     // Ambiguous duplicate row stays readable via details and reports ambiguity, Trash stays disabled.
                     gui.memory_mut(|m| m.request_focus(detail_e_id));
-                    let _ = step(vec![]);
-                    let _ = step(vec![key_press(egui::Key::Enter)]);
-                    let out_e = step(vec![]);
+                    let _ = step(&mut lib, &state, vec![]);
+                    let _ = step(&mut lib, &state, vec![key_press(egui::Key::Enter)]);
+                    let out_e = step(&mut lib, &state, vec![]);
                     let text_e = all_painted_text(&out_e);
                     assert!(text_e.contains("ambiguous_dup.sav"));
                     assert!(text_e.contains(t!("Ambiguous cloud path")));
-                    let _ = step(vec![key_press(egui::Key::Escape)]);
-                    let _ = step(vec![]);
+                    let _ = step(&mut lib, &state, vec![key_press(egui::Key::Escape)]);
+                    let _ = step(&mut lib, &state, vec![]);
 
                     assert!(
                         rx.try_recv().is_err(),
@@ -3794,6 +3948,11 @@ mod cloud_quota_tests {
     fn w53_cloud_browse_render_count_is_bounded_and_preserves_tail() {
         use i18n::{Lang, t};
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(490.0, 280.0));
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let cloud_fixture = tempfile::tempdir().expect("isolated empty comparison root");
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let dir = cloud_fixture.path().to_owned();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let dir = std::path::PathBuf::from("/fixture/steamapps/common/BigCloud");
         let base_now = super::now_unix_secs().max(1_735_689_600);
         let future_time = base_now + 120;
@@ -3858,11 +4017,13 @@ mod cloud_quota_tests {
                     &dir,
                     base_now,
                 );
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                admit_requested_fixture(&mut lib, &mut state, &report, &dir, std::time::Instant::now());
 
-                let mut step = |now_unix: u64, events: Vec<egui::Event>| -> egui::FullOutput {
+                let mut step = |lib: &mut super::Library, state: &State, now_unix: u64, events: Vec<egui::Event>| -> egui::FullOutput {
                     let mut out = gui.run_ui(cloud_raw_input(screen, scale, events), |ui| {
                         let mut ctx = extensions::Ctx::new(
-                            &state,
+                            state,
                             &local,
                             &theme,
                             scale,
@@ -3870,14 +4031,14 @@ mod cloud_quota_tests {
                             &mut registry,
                             &mut actions,
                         );
-                        lib.cloud_file_list_at(ui, &theme, &mut ctx, APP, &dir, now_unix);
+                        paint_admitted_comparison(ui, &theme, &mut ctx, lib, &dir, now_unix);
                     });
                     textures.finish(&mut out);
                     out
                 };
 
                 // Frame 1 & Frame 2: bounded row construction + sort cache hit on steady frames.
-                let out1 = step(base_now, vec![]);
+                let out1 = step(&mut lib, &state, base_now, vec![]);
                 let text1 = all_painted_text(&out1);
                 assert!(text1.contains(&t!("Files in the cloud ({n})", n = total_rows)));
                 {
@@ -3886,15 +4047,15 @@ mod cloud_quota_tests {
                     assert_eq!(view.sort_builds, 1);
                     assert_eq!(view.last_detail_buttons[0].0, "slot//00000.sav");
                 }
-                let _ = step(base_now, vec![]);
+                let _ = step(&mut lib, &state, base_now, vec![]);
                 assert_eq!(lib.props.as_ref().unwrap().cloud_view.sort_builds, 1, "steady frame must reuse sort cache");
                 assert_eq!(lib.props.as_ref().unwrap().cloud_view.last_rendered_rows, super::CLOUD_LIST_PAGE_SIZE);
 
                 // Pager Next -> Page 2, Previous -> Page 1, always bounded.
                 let next_rect = lib.props.as_ref().unwrap().cloud_view.last_pager_next.unwrap();
-                let _ = step(base_now, tap_events(next_rect.center(), true));
-                let _ = step(base_now, tap_events(next_rect.center(), false));
-                let _ = step(base_now, vec![]);
+                let _ = step(&mut lib, &state, base_now, tap_events(next_rect.center(), true));
+                let _ = step(&mut lib, &state, base_now, tap_events(next_rect.center(), false));
+                let _ = step(&mut lib, &state, base_now, vec![]);
                 assert_eq!(lib.props.as_ref().unwrap().cloud_view.page, 1);
                 assert_eq!(lib.props.as_ref().unwrap().cloud_view.last_rendered_rows, super::CLOUD_LIST_PAGE_SIZE);
                 assert_eq!(
@@ -3902,13 +4063,13 @@ mod cloud_quota_tests {
                     format!("slot//{:05}.sav", super::CLOUD_LIST_PAGE_SIZE)
                 );
                 let prev_rect = lib.props.as_ref().unwrap().cloud_view.last_pager_prev.unwrap();
-                let _ = step(base_now, tap_events(prev_rect.center(), true));
-                let _ = step(base_now, tap_events(prev_rect.center(), false));
-                let _ = step(base_now, vec![]);
+                let _ = step(&mut lib, &state, base_now, tap_events(prev_rect.center(), true));
+                let _ = step(&mut lib, &state, base_now, tap_events(prev_rect.center(), false));
+                let _ = step(&mut lib, &state, base_now, vec![]);
                 assert_eq!(lib.props.as_ref().unwrap().cloud_view.page, 0);
 
                 // Crossing the future-time boundary invalidates the sort cache and promotes the entry to row 0.
-                let _ = step(future_time, vec![]);
+                let _ = step(&mut lib, &state, future_time, vec![]);
                 {
                     let view = &lib.props.as_ref().unwrap().cloud_view;
                     assert_eq!(view.sort_builds, 2, "crossing future timestamp boundary must rebuild sort order");
@@ -3924,16 +4085,18 @@ mod cloud_quota_tests {
                 {
                     let browser = &mut lib.props.as_mut().unwrap().browser;
                     browser.remember_visible_row(&tail_file);
-                    browser.refresh(now_inst);
-                    state.apply(&Event::CloudSyncing { app_id: APP });
-                    browser.started_scoped(&state, APP, now_inst);
-                    state.apply(&Event::CloudReport {
-                        report: refreshed.clone(),
-                        held_launch: None,
-                    });
-                    browser.finished_scoped(&state, &refreshed);
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        browser.refresh(now_inst);
+                        state.apply(&Event::CloudSyncing { app_id: APP });
+                        browser.started_scoped(&state, APP, now_inst);
+                        state.apply(&Event::CloudReport { report: refreshed.clone(), held_launch: None });
+                        browser.finished_scoped(&state, &refreshed);
+                    }
                 }
-                let _ = step(future_time, vec![]);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                admit_requested_fixture(&mut lib, &mut state, &refreshed, &dir, now_inst);
+                let _ = step(&mut lib, &state, future_time, vec![]);
                 let expected_last_page = total_rows.div_ceil(super::CLOUD_LIST_PAGE_SIZE) - 1;
                 let tail_detail_id = {
                     let view = &lib.props.as_ref().unwrap().cloud_view;
@@ -3946,14 +4109,14 @@ mod cloud_quota_tests {
 
                 // Gamepad/keyboard open & close detail on the tail row without deleting or syncing.
                 gui.memory_mut(|m| m.request_focus(tail_detail_id));
-                let _ = step(future_time, vec![]);
-                let _ = step(future_time, vec![key_press(egui::Key::Enter)]);
-                let out_tail = step(future_time, vec![]);
+                let _ = step(&mut lib, &state, future_time, vec![]);
+                let _ = step(&mut lib, &state, future_time, vec![key_press(egui::Key::Enter)]);
+                let out_tail = step(&mut lib, &state, future_time, vec![]);
                 let tail_text = all_painted_text(&out_tail);
                 assert!(tail_text.contains("zzz_tail_zero_time.sav"));
                 assert!(tail_text.contains(t!("Unknown")));
-                let _ = step(future_time, vec![key_press(egui::Key::Escape)]);
-                let _ = step(future_time, vec![]);
+                let _ = step(&mut lib, &state, future_time, vec![key_press(egui::Key::Escape)]);
+                let _ = step(&mut lib, &state, future_time, vec![]);
                 assert!(!lib.props.as_ref().unwrap().cloud_view.has_detail());
                 assert_eq!(gui.memory(|m| m.focused()), Some(tail_detail_id));
 

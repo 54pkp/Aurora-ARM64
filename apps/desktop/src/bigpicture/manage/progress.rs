@@ -489,12 +489,15 @@ pub(super) fn move_stop_current(ctx: &egui::Context, snapshot: &client::odin_sto
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn move_inspection_needed(phase: local::manage::MovePhase, in_flight: bool, mounts: bool) -> bool {
+fn move_inspection_needed(
+    phase: local::manage::MovePhase, in_flight: bool, original_source: bool, original_target: bool,
+) -> bool {
     use local::manage::MovePhase::*;
-    match move_receipt_stage(phase, in_flight) {
-        MoveReceiptStage::Active => !mounts,
+    original_source && match move_receipt_stage(phase, in_flight) {
+        MoveReceiptStage::Active => !original_target,
         MoveReceiptStage::AwaitingTerminal => true,
-        MoveReceiptStage::Terminal => matches!(phase, Failed | CancelledSourceRetained),
+        MoveReceiptStage::Terminal => matches!(phase, Failed | CancelledSourceRetained)
+            || (phase == Cancelled && !original_target),
     }
 }
 
@@ -903,12 +906,11 @@ pub(super) fn move_inspection_target(bp: &super::BigPicture, f: &super::Frame, i
     }
     let state = &f.app.state;
     let snapshot = accepted_move(state, id).filter(|snapshot| snapshot.ticket == *ticket)?;
-    if !move_selected_source(ticket, bp.installation(f.app, id), &f.app.local.installations) {
-        return None;
-    }
+    let mounts = ticket.observed_mounts(&f.app.local.libraries, &f.app.local.incomplete_scans);
+    let original_source = mounts.source
+        && move_selected_source(ticket, bp.installation(f.app, id), &f.app.local.installations);
     move_inspection_needed(snapshot.phase, state.moving.contains_key(&id),
-        super::move_ui::move_mounts_observed(f, ticket))
-        .then(|| manage_storage_recovery_id(state.steam_id, id))
+        original_source, mounts.destination).then(|| manage_storage_recovery_id(state.steam_id, id))
 }
 
 // The worker's busy bit is app-wide, but its presentation belongs only to
@@ -955,15 +957,36 @@ fn move_active_text(
 enum MoveTerminalScope { Hidden, Current, CheckOriginal }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn terminal_move_scope(phase: local::manage::MovePhase, source: bool, destination: bool,
-    mounts: bool) -> MoveTerminalScope {
+fn terminal_move_scope(
+    phase: local::manage::MovePhase, in_flight: bool, source_copy: bool, destination_copy: bool,
+    source_mount: bool, destination_mount: bool,
+) -> MoveTerminalScope {
     use local::manage::MovePhase::*;
+    if move_receipt_stage(phase, in_flight) != MoveReceiptStage::Terminal {
+        return MoveTerminalScope::Hidden;
+    }
     match phase {
-        Completed if destination && mounts => MoveTerminalScope::Current,
-        Failed | Cancelled | CancelledSourceRetained if source && mounts => MoveTerminalScope::Current,
-        Failed | CancelledSourceRetained if source => MoveTerminalScope::CheckOriginal,
+        Completed if destination_copy && source_mount && destination_mount => MoveTerminalScope::Current,
+        Failed | Cancelled | CancelledSourceRetained if source_copy && source_mount => {
+            if destination_mount { MoveTerminalScope::Current } else { MoveTerminalScope::CheckOriginal }
+        }
         _ => MoveTerminalScope::Hidden,
     }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn move_terminal_text(
+    scope: MoveTerminalScope, phase: &str, detail: String,
+    source: &std::path::Path, destination: &std::path::Path,
+) -> Option<String> {
+    if scope == MoveTerminalScope::Hidden { return None; }
+    let label = if detail == phase { detail } else { format!("{phase}\n{detail}") };
+    Some(match scope {
+        MoveTerminalScope::Current => move_status_for_copy(label, source, destination),
+        // Historical, actor-confirmed outcome. No location, implied current
+        // target or "pending" status; the separate Storage row is navigation only.
+        _ => label,
+    })
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1036,14 +1059,46 @@ fn w52_m26s_move_phase_and_paths_require_the_original_copy_and_live_mounts() {
 fn w52_move_terminal_only_current_target_can_show_success_or_prior_failure() {
     use local::manage::MovePhase::*;
     use MoveTerminalScope::*;
-    assert_eq!(terminal_move_scope(Completed, false, true, true), Current);
-    assert_eq!(terminal_move_scope(Completed, true, false, true), Hidden);
-    assert_eq!(terminal_move_scope(Completed, false, true, false), Hidden);
-    assert_eq!(terminal_move_scope(Failed, true, false, true), Current);
-    assert_eq!(terminal_move_scope(Failed, true, false, false), CheckOriginal);
-    assert_eq!(terminal_move_scope(Failed, false, true, true), Hidden);
-    assert_eq!(terminal_move_scope(CancelledSourceRetained, true, false, false), CheckOriginal);
-    assert_eq!(terminal_move_scope(Copying, true, true, true), Hidden);
+    assert_eq!(terminal_move_scope(Completed, false, false, true, true, true), Current);
+    assert_eq!(terminal_move_scope(Completed, false, true, false, true, true), Hidden);
+    assert_eq!(terminal_move_scope(Completed, false, false, true, false, true), Hidden);
+    assert_eq!(terminal_move_scope(Completed, false, false, true, true, false), Hidden);
+    assert_eq!(terminal_move_scope(Failed, false, true, false, true, true), Current);
+    assert_eq!(terminal_move_scope(Failed, false, true, false, true, false), CheckOriginal);
+    assert_eq!(terminal_move_scope(Failed, false, false, true, true, true), Hidden);
+    assert_eq!(terminal_move_scope(Failed, false, true, false, false, true), Hidden);
+    assert_eq!(terminal_move_scope(CancelledSourceRetained, false, true, false, true, false), CheckOriginal);
+    assert_eq!(terminal_move_scope(Copying, true, true, true, true, true), Hidden);
+}
+
+#[cfg(test)]
+#[test]
+fn w53_move_terminal_reentry_distinguishes_missing_target_from_replaced_source() {
+    use local::manage::MovePhase::*;
+    use std::path::Path;
+    use MoveTerminalScope::*;
+
+    let source = Path::new("/fixture/original/steamapps/common/SameGame");
+    let destination = Path::new("/fixture/target");
+    let cancelled = move_phase_label(Cancelled);
+    for (in_flight, source_mount, target_mount, expected, inspect) in [
+        (true, true, false, Hidden, true), // A periodic sample is not a terminal receipt.
+        (false, true, true, Current, false),
+        (false, true, false, CheckOriginal, true), // Same original, target unplugged/replaced.
+        (false, false, false, Hidden, false), // New source disk, identical path and copy metadata.
+        (false, false, true, Hidden, false),
+    ] {
+        let shown = terminal_move_scope(Cancelled, in_flight, true, false, source_mount, target_mount);
+        assert_eq!(shown, expected);
+        let text = move_terminal_text(shown, cancelled, cancelled.into(), source, destination);
+        if shown == CheckOriginal {
+            assert_eq!(text.as_deref(), Some(cancelled)); // No target path, bytes or pending label.
+        } else {
+            assert_eq!(text.is_some(), shown == Current);
+        }
+        assert_eq!(move_inspection_needed(Cancelled, in_flight, source_mount, target_mount), inspect);
+        assert!(!move_stop_phase_current(Cancelled, in_flight, None));
+    }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1232,18 +1287,21 @@ pub(super) fn show(
             state.held.worker(), native.as_ref(), state.online(), pause)).flatten();
     let selected_copy = bp.installation(f.app, id);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let move_mounts = scoped_move.map(|snapshot| snapshot.ticket.observed_mounts(
+        &f.app.local.libraries, &f.app.local.incomplete_scans,
+    )).unwrap_or_default();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let selected_move_source = scoped_move.is_some_and(|snapshot|
         move_selected_source(&snapshot.ticket, selected_copy, &f.app.local.installations));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let terminal_scope = scoped_move.filter(|snapshot|
-        move_receipt_stage(snapshot.phase, state.moving.contains_key(&id)) == MoveReceiptStage::Terminal)
-        .map_or(MoveTerminalScope::Hidden, |snapshot| {
-            let ticket = &snapshot.ticket;
-            terminal_move_scope(snapshot.phase,
-                selected_move_source,
-                move_selected_destination(ticket, selected_copy, &f.app.local.installations),
-                super::move_ui::move_mounts_observed(f, ticket))
-        });
+    let original_move_source = selected_move_source && move_mounts.source;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let terminal_scope = scoped_move.map_or(MoveTerminalScope::Hidden, |snapshot| {
+        terminal_move_scope(snapshot.phase, state.moving.contains_key(&id), selected_move_source,
+            snapshot.phase == local::manage::MovePhase::Completed
+                && move_selected_destination(&snapshot.ticket, selected_copy, &f.app.local.installations),
+            move_mounts.source, move_mounts.destination)
+    });
     let summary = Summary::read(
         storage,
         download,
@@ -1266,12 +1324,11 @@ pub(super) fn show(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let move_mounts_verified = matches!(summary,
         Summary::Moving(_) | Summary::MoveAwaitingStorage | Summary::MoveAwaitingReceipt)
-        && scoped_move.is_some_and(|snapshot|
-            super::move_ui::move_mounts_observed(f, &snapshot.ticket));
+        && move_mounts.source && move_mounts.destination;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let summary = summary.with_move_storage(move_mounts_verified);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let active_move_scope = move_active_scope(selected_move_source, move_mounts_verified);
+    let active_move_scope = move_active_scope(original_move_source, move_mounts_verified);
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let missing_choice = bp.slot.active(id) && selected_copy.is_none();
@@ -1378,17 +1435,11 @@ pub(super) fn show(
         });
         text = move_active_text(active_move_scope, text, paths);
     } else if let Some(snapshot) = scoped_move.filter(|_| matches!(summary, Summary::MoveTerminal(..))) {
-        let phase = move_phase_label(snapshot.phase);
-        let detail = move_terminal_label(snapshot.phase, snapshot.storage_failure());
-        text = if terminal_scope == MoveTerminalScope::CheckOriginal {
-            // This is a historical outcome on the original copy. A missing
-            // destination is not a currently verified path.
-            format!("{}\n{detail}", t!("Move status pending. Check both libraries."))
-        } else {
-            let label = if detail == phase { detail } else { format!("{phase}\n{detail}") };
-            let ticket = &snapshot.ticket;
-            move_status_for_copy(label, ticket.source_path(), ticket.selection().destination_requested())
-        };
+        let ticket = &snapshot.ticket;
+        text = move_terminal_text(
+            terminal_scope, move_phase_label(snapshot.phase), text,
+            ticket.source_path(), ticket.selection().destination_requested(),
+        ).unwrap_or_default();
     }
     // A new download/verify failure owns its own summary, never old move details.
     let s = f.s;
@@ -1449,10 +1500,10 @@ pub(super) fn show(
         }
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if matches!(summary, Summary::MoveTerminal(local::manage::MovePhase::Failed
-        | local::manage::MovePhase::CancelledSourceRetained, _))
-        || (matches!(summary, Summary::MoveAwaitingStorage | Summary::MoveAwaitingReceipt)
-            && selected_move_source)
+    if matches!(summary, Summary::MoveTerminal(..) | Summary::MoveAwaitingStorage | Summary::MoveAwaitingReceipt)
+        && scoped_move.is_some_and(|snapshot| move_inspection_needed(
+            snapshot.phase, state.moving.contains_key(&id), original_move_source, move_mounts.destination,
+        ))
     {
         // Missing storage or an unresolved terminal publication can remove
         // Stop without ending the worker. Offer inspection only for its
@@ -1823,14 +1874,14 @@ mod tests {
         assert!(!move_stop_phase_current(Copying, true, Some(6)));
         assert!(move_stop_phase_current(CopiedSourceRetained, true, Some(2)));
         assert!(!move_stop_phase_current(CopiedSourceRetained, true, Some(5)));
-        assert!(!move_inspection_needed(Copying, true, true));
-        assert!(move_inspection_needed(Copying, true, false)); // target lost, worker still busy
-        assert!(move_inspection_needed(Copying, false, true)); // split publication only
-        assert!(move_inspection_needed(Completed, true, true)); // terminal ahead of retirement
-        assert!(!move_inspection_needed(Completed, false, true));
-        assert!(!move_inspection_needed(Cancelled, false, true));
-        assert!(move_inspection_needed(Failed, false, false));
-        assert!(move_inspection_needed(CancelledSourceRetained, false, true));
+        assert!(!move_inspection_needed(Copying, true, true, true));
+        assert!(move_inspection_needed(Copying, true, true, false)); // target lost, worker still busy
+        assert!(move_inspection_needed(Copying, false, true, true)); // split publication only
+        assert!(move_inspection_needed(Completed, true, true, true)); // terminal ahead of retirement
+        assert!(!move_inspection_needed(Completed, false, true, true));
+        assert!(!move_inspection_needed(Cancelled, false, true, true));
+        assert!(move_inspection_needed(Failed, false, true, false));
+        assert!(move_inspection_needed(CancelledSourceRetained, false, true, true));
     }
 
     #[test]
@@ -2464,6 +2515,41 @@ mod w52_receipt_tests {
         assert_eq!(Summary::storage(&state,42),None);
         assert_eq!(accepted_move(&state,42).unwrap().phase,Failed);
         assert!(move_sample(Failed,MoveReceiptStage::Terminal,(32,32)).is_none());
+
+        // Feed the same exact ticket through the real actor-event reducer.
+        // A periodic terminal sample has no terminal publication authority.
+        let snapshot = |ticket, phase| {
+            let mut s = MoveSnapshot::read(ticket, &local::manage::Progress::default());
+            s.phase = phase;
+            s
+        };
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.account = "fixture".into();
+        state.steam_id = 10;
+        state.launch_epoch = 3;
+        state.apply(&client::Event::MoveAccepted(snapshot(ticket.clone(), Preparing)));
+        state.apply(&client::Event::MoveProgressScoped(snapshot(ticket.clone(), Cancelled)));
+        let projection = |state: &client::State, source_mount, destination_mount| {
+            let s = accepted_move(state, 42).unwrap();
+            terminal_move_scope(s.phase, state.moving.contains_key(&42),
+                move_selected_source(&s.ticket, Some(&source), &rows), false, source_mount, destination_mount)
+        };
+        assert_eq!(projection(&state, true, false), MoveTerminalScope::Hidden);
+        state.apply(&client::Event::MoveTerminal {
+            snapshot: snapshot(ticket.clone(), Cancelled),
+            result: Err("fixture: stopped".into()),
+        });
+        assert_eq!(projection(&state, true, false), MoveTerminalScope::CheckOriginal);
+        assert_eq!(projection(&state, false, true), MoveTerminalScope::Hidden);
+        let newer = MoveTicket::new(10, 3, 42, 10, ticket.selection().clone(), &source);
+        state.apply(&client::Event::MoveAccepted(snapshot(newer.clone(), Preparing)));
+        state.apply(&client::Event::MoveTerminal {
+            snapshot: snapshot(ticket, Failed),
+            result: Err("fixture: late".into()),
+        });
+        assert_eq!(accepted_move(&state, 42).unwrap().ticket, newer);
+        assert_eq!(projection(&state, true, false), MoveTerminalScope::Hidden);
     }
 
     #[test]

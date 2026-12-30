@@ -123,6 +123,20 @@ impl ProfileListReturn {
     }
 }
 
+/// An in-app badge link owns a single return, not a row number or label.
+/// Badge has no separate persistent ID; its exact current card URL supplements
+/// the AppID/foil pair, which must be unique in the current badge readback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BadgeReturnPhase { Opening, Viewing, Returning { scroll_frames: u8 } }
+
+struct ProfileBadgeReturn {
+    generation: u64,
+    scope: ProfileBadgeRead,
+    cards: (model::AppId, bool),
+    url: String,
+    phase: BadgeReturnPhase,
+}
+
 type ProfileBadgeRead = (SteamId, u64, SteamId);
 type ProfileCardRead = (SteamId, u64, SteamId, model::AppId, bool);
 
@@ -153,6 +167,8 @@ pub struct Profile {
     surface_generation: u64,
     list_return: Option<ProfileListReturn>,
     returning_to_profile: bool,
+    badge_return: Option<ProfileBadgeReturn>,
+    badge_return_fallback: bool,
     restricted_section: Option<Section>,
     owner: Option<SteamId>,
     edit_epoch: u64,
@@ -215,6 +231,7 @@ impl Profile {
 
     fn bind_surface(&mut self, surface: ProfileSurface) -> bool {
         if self.surface == Some(surface) { return false; }
+        self.retire_badge_return();
         self.surface = Some(surface);
         self.surface_generation = self.surface_generation.wrapping_add(1);
         self.list_return = None;
@@ -238,6 +255,43 @@ impl Profile {
         true
     }
 
+    fn retire_badge_return(&mut self) {
+        if self.badge_return.take().is_some_and(|saved|
+            matches!(saved.phase, BadgeReturnPhase::Returning { .. }))
+            && self.section == Section::Badges
+        {
+            self.badge_return_fallback = true;
+        }
+    }
+
+    fn navigate_badge_return(
+        &mut self, previous: Section, previous_subject: Option<SteamId>, previous_cards: (model::AppId, bool),
+    ) {
+        let subject = if self.vanity.is_none() {
+            self.viewing.or_else(|| self.surface.and_then(|surface| surface.viewer))
+        } else {
+            None
+        };
+        let returned = previous == Section::Cards && self.section == Section::Badges
+            && subject.is_some() && subject == previous_subject;
+        self.badge_return_fallback = returned;
+        let Some(saved) = self.badge_return.as_mut() else { return };
+        let subject_matches = subject == Some(saved.scope.2)
+            && self.surface_generation == saved.generation;
+        match saved.phase {
+            BadgeReturnPhase::Opening if subject_matches && previous == Section::Badges
+                && self.section == Section::Cards && self.cards == saved.cards =>
+            {
+                saved.phase = BadgeReturnPhase::Viewing;
+            }
+            BadgeReturnPhase::Viewing if subject_matches && returned && previous_cards == saved.cards => {
+                saved.phase = BadgeReturnPhase::Returning { scroll_frames: 0 };
+                self.badge_return_fallback = false;
+            }
+            _ => self.badge_return = None,
+        }
+    }
+
     fn restricted_page(
         &mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId,
         access: ProfileContentAccess, changed: bool,
@@ -256,7 +310,7 @@ impl Profile {
                     if back.clicked() && !changed {
                         ctx.navigate("profile", Some(destination));
                     }
-                    if changed && back.enabled() { back.request_focus(); }
+                    if (std::mem::take(&mut self.badge_return_fallback) || changed) && back.enabled() { back.request_focus(); }
                     ui.add_space(8.0);
                 }
                 let name = profile_persona(ctx.state, id).name;
@@ -336,6 +390,7 @@ impl Extension for Profile {
             | client::Event::LoginCancelled | client::Event::ConnectionError { .. }
             | client::Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }))
         {
+            self.retire_badge_return();
             self.page_reads.retire();
             self.requested.clear();
             self.games_requested.clear();
@@ -403,6 +458,7 @@ impl Extension for Profile {
         self.retire_alias_menu();
         let previous_subject = self.viewing;
         let previous_section = self.section;
+        let previous_cards = self.cards;
         self.returning_to_profile = false;
         // "edit" or "edit/<section>": your profile's settings.
         if let Some(rest) = arg.and_then(|a| a.strip_prefix("edit")) {
@@ -411,6 +467,8 @@ impl Extension for Profile {
                 self.vanity = None;
                 self.section = Section::Edit;
                 self.list_return = None;
+                self.badge_return = None;
+                self.badge_return_fallback = false;
                 self.edit.section = edit::Section::from_arg(rest.trim_start_matches('/'));
                 return;
             }
@@ -437,6 +495,7 @@ impl Extension for Profile {
         if self.section == Section::Cards {
             self.cards = (parts.next().and_then(|a| a.parse().ok()).unwrap_or(0), parts.next() == Some("foil"));
         }
+        self.navigate_badge_return(previous_section, previous_subject, previous_cards);
         self.games_search.clear();
     }
 
@@ -502,6 +561,7 @@ impl Extension for Profile {
         // online-only subpage from an offline or unconfirmed profile.
         let section_access = self.access_for_section(access, online, remote_ready);
         if section_access != ProfileContentAccess::Open {
+            self.retire_badge_return();
             let new_restricted_route = changed || self.restricted_section != Some(self.section);
             self.restricted_section = Some(self.section);
             ui.push_id(("profile-restricted", self.surface_generation, self.section), |ui| {
@@ -1492,6 +1552,15 @@ pub(super) fn profile_theme(ui: &Ui) -> Option<themes::SteamTheme> {
 
 /// A section title: on a themed profile, on Steam's showcase header bar.
 pub(super) fn section_title(ui: &mut Ui, t: &Theme, title: &str) {
+    section_title_impl(ui, t, title, false);
+}
+
+/// Showcase titles can be user-provided; only their header text is bounded.
+fn showcase_section_title(ui: &mut Ui, t: &Theme, title: &str) {
+    section_title_impl(ui, t, title, true);
+}
+
+fn section_title_impl(ui: &mut Ui, t: &Theme, title: &str, bounded: bool) {
     match profile_theme(ui) {
         Some(theme) => {
             // Steam's bar runs edge to edge across the panel's top, over its
@@ -1499,13 +1568,33 @@ pub(super) fn section_title(ui: &mut Ui, t: &Theme, title: &str) {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
             let bar = Rect::from_min_max(pos2(r.left() - PANEL_PAD, r.top() - PANEL_PAD), pos2(r.right() + PANEL_PAD, r.bottom()));
             w::gradient(ui.painter(), bar, theme.showcase_header_left, theme.showcase_header, true);
-            ui.painter().text(pos2(bar.left() + 10.0, bar.center().y), Align2::LEFT_CENTER, title, w::font(16.0), Color32::WHITE);
+            if bounded {
+                paint_bounded_showcase_title(ui.painter(), bar, title);
+            } else {
+                ui.painter().text(pos2(bar.left() + 10.0, bar.center().y), Align2::LEFT_CENTER, title, w::font(16.0), Color32::WHITE);
+            }
             ui.add_space(PANEL_PAD);
         }
         None => {
             ui.label(w::text_bold(title, 17.0, t.text));
         }
     }
+}
+
+fn paint_bounded_showcase_title(painter: &egui::Painter, bar: Rect, title: &str) {
+    let text_rect = bar.shrink2(vec2(10.0, 0.0));
+    if text_rect.width() <= 0.0 {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(title.to_owned(), w::font(16.0), Color32::WHITE);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(text_rect.width());
+    let painter = painter.with_clip_rect(text_rect);
+    let galley = painter.layout_job(job);
+    painter.galley(
+        pos2(text_rect.left(), bar.center().y - galley.size().y * 0.5),
+        galley,
+        Color32::WHITE,
+    );
 }
 
 /// Translucent panel so the profile background shows through.

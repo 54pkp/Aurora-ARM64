@@ -459,6 +459,8 @@ impl super::BigPicture {
         } else if let Some(rx) = &self.pad {
             rx.try_iter().for_each(drop);
         }
+        menu_chords::set_guide_sheet(ctx, &mut self.guide_chord_sheet, &mut self.guide_chord_visit,
+            self.page_focus_epoch, Some(false));
         self.discard_root_input(Some(ctx));
         self.invalidate_pad_test();
         self.odin.invalidate_input(preparing);
@@ -522,7 +524,7 @@ impl super::BigPicture {
         reset_voice_ptt();
         drop(self.quick_access.take());
         self.menu = None;
-        self.guide_chord_sheet = false;
+        menu_chords::clear_guide_visit(&mut self.guide_chord_sheet, &mut self.guide_chord_visit);
         self.cloud_conflict.close();
         self.queued.clear();
         self.drafts.cancel_confirmation();
@@ -845,6 +847,8 @@ pub enum PadEvent {
     // Actual producer batch generation, not a new action. A tester exit
     // retires events already in transit even if the old sender races ROOT.
     QuickTestStamped(u64, Box<PadEvent>),
+    /// Modal-only pad receipt tied to the exact capture visit and raw inventory epoch.
+    CaptureStamped(menu_chords::EditScope, u64, u64, Box<PadEvent>),
     Press(Press),
     /// Independent physical Guide+View on the previously presented public ROOT Accessibility page.
     ReaderViewChord(ReaderViewTicket),
@@ -1007,6 +1011,152 @@ fn reader_pad_analog_neutral(p:&client::LauncherPadSample)->bool{
         &&p.touchpads.iter().all(|t|!t.down&&!t.click)
 }
 fn reader_pad_neutral(p:&client::LauncherPadSample)->bool{p.buttons==0&&reader_pad_analog_neutral(p)}
+
+// Monotonic inventory generation; low bit means the new raw inventory has
+// actually been observed neutral. It is independent of Settings' take flag.
+type CapturePadMark = std::sync::Arc<std::sync::atomic::AtomicU64>;
+fn capture_pad_key() -> egui::Id { egui::Id::new("w53-capture-pad-inventory") }
+pub(crate) fn capture_pad_mark(ctx: &egui::Context) -> Option<u64> {
+    ctx.data(|d| d.get_temp::<CapturePadMark>(capture_pad_key()))
+        .map(|mark| mark.load(Ordering::Acquire))
+}
+#[derive(Default)]
+struct CaptureInventory {
+    sources: Option<(usize, Vec<ReaderPadSource>)>,
+}
+impl CaptureInventory {
+    fn observe(&mut self, frame: &LauncherPadFrame, mark: &std::sync::atomic::AtomicU64) {
+        let unchanged = self.sources.as_ref().is_some_and(|(count, sources)|
+            *count == frame.connected && sources.len() == frame.pads.len()
+                && frame.pads.iter().all(|pad| sources.iter().any(|old| old.matches(pad))));
+        let old = mark.load(Ordering::Relaxed);
+        let mut next = if unchanged { old } else { (old & !1).wrapping_add(2) };
+        if frame.connected == frame.pads.len() && frame.pads.iter().all(reader_pad_neutral) {
+            next |= 1;
+        }
+        self.sources = Some((frame.connected, frame.pads.iter().map(ReaderPadSource::of).collect()));
+        mark.store(next, Ordering::Release);
+    }
+}
+#[cfg(test)]
+#[test]
+fn w53_capture_modal_same_count_swap_retires_held_pad() {
+    use menu_chords::{Draft, DraftEdge, EditScope, MenuChords, Which};
+    use egui::{Context, RawInput, ViewportId};
+    let pad = |id, buttons| client::LauncherPadSample { id, buttons, ..Default::default() };
+    let raw = |sample| LauncherPadFrame { connected: 1, pads: vec![sample] };
+    for (press, edge, buttons) in [
+        (Press::Y, DraftEdge::Reset, BTN_Y),
+        (Press::Move(Dir::Left), DraftEdge::Previous, BTN_DPAD_LEFT),
+        (Press::Move(Dir::Right), DraftEdge::Next, BTN_DPAD_RIGHT),
+        (Press::B, DraftEdge::Cancel, BTN_B),
+        (Press::A, DraftEdge::Confirm, BTN_A),
+    ] {
+        let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mark = CapturePadMark::default();
+        ctx.data_mut(|d| d.insert_temp(capture_pad_key(), mark.clone()));
+        let mut inventory = CaptureInventory::default();
+        inventory.observe(&raw(pad(10, 0)), &mark);
+        let mut output = ctx.run_ui(RawInput::default(), |ui| {
+            let mut draft = Draft::new(EditScope {
+                owner: crate::app::ScreenshotUiScope::synthetic(11, 12, Some(13)),
+                visit: 14, opened: 15, viewport: ViewportId::ROOT,
+            }, Which::Manual, MenuChords::default(), ui.ctx().cumulative_frame_nr());
+            draft.update(Some(serde_json::from_value(serde_json::json!({
+                "key":"R","shift":true,"ctrl":true,"alt":false
+            })).unwrap()));
+            menu_chords::store_draft(ui.ctx(), Some(draft));
+        });
+        textures.finish(&mut output);
+        let before = menu_chords::draft(&ctx).unwrap();
+        let old = stamp_capture_pad(&ctx, PadEvent::Press(press));
+        inventory.observe(&raw(pad(11, buttons)), &mark);
+        let held = stamp_capture_pad(&ctx, PadEvent::Press(press));
+        // 1->1 raw source replacement (including Back/confirm) retires the
+        // actual queued envelope before a new modal root frame can consume it.
+        assert!(capture_current_event(&ctx, old).is_none());
+        assert!(capture_current_event(&ctx, held).is_none());
+        let old_confirm = stamp_capture_pad(&ctx, PadEvent::ConfirmDown(false, Some(Instant::now()), Instant::now()));
+        inventory.observe(&raw(pad(11, 0)), &mark);
+        assert!(capture_current_event(&ctx, old_confirm).is_none());
+        assert_eq!(menu_chords::draft(&ctx).unwrap().value, before.value);
+        // Same source now physically neutral then fresh. Only its fresh
+        // receipt can enter the production DraftEdge reducer.
+        inventory.observe(&raw(pad(11, buttons)), &mark);
+        let fresh = stamp_capture_pad(&ctx, PadEvent::Press(press));
+        assert!(matches!(capture_current_event(&ctx, fresh), Some(PadEvent::Press(p)) if p == press));
+        let mut output = ctx.run_ui(RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() != 0 { return; }
+            begin_capture_pad_drain(ctx);
+            menu_chords::queue_draft_pad(ctx, edge);
+            let mut draft = menu_chords::draft(ctx).unwrap();
+            let taken = menu_chords::take_draft_edge(ctx, &mut draft);
+            match edge {
+                DraftEdge::Cancel | DraftEdge::Confirm => {
+                    assert_eq!(taken, edge);
+                    assert_eq!(draft.value, before.value);
+                }
+                DraftEdge::Reset => assert_eq!(draft.value, draft.initial.get(draft.which).cloned()),
+                _ => assert_ne!(draft.value, before.value),
+            }
+            let once = draft.value.clone();
+            assert_eq!(menu_chords::take_draft_edge(ctx, &mut draft), DraftEdge::None);
+            assert_eq!(draft.value, once);
+            menu_chords::store_draft(ctx, Some(draft));
+        });
+        textures.finish(&mut output);
+        let retired = stamp_capture_pad(&ctx, PadEvent::Press(press));
+        inventory.observe(&LauncherPadFrame::default(), &mark);
+        assert!(capture_current_event(&ctx, retired).is_none());
+    }
+}
+
+fn capture_pad_event(event: &PadEvent) -> bool {
+    matches!(event, PadEvent::Press(Press::A | Press::B | Press::Y | Press::Move(Dir::Left | Dir::Right))
+        | PadEvent::NavigationMove { dir: Dir::Left | Dir::Right, .. }
+        | PadEvent::ConfirmDown(..))
+}
+fn stamp_capture_pad(ctx: &egui::Context, event: PadEvent) -> PadEvent {
+    if capture_pad_event(&event)
+        && let Some(draft) = menu_chords::draft(ctx)
+        && let Some(mark) = capture_pad_mark(ctx)
+    {
+        PadEvent::CaptureStamped(draft.scope, draft.frame, mark, Box::new(event))
+    } else { event }
+}
+// The queue can outlive multiple poll calls before one ROOT draw. A new
+// raw generation retires the old queued pad actions before new admission.
+fn capture_drain_key() -> egui::Id { egui::Id::new("w53-capture-pad-drain") }
+pub(super) fn begin_capture_pad_drain(ctx: &egui::Context) -> bool {
+    let next = menu_chords::draft(ctx).zip(capture_pad_mark(ctx))
+        .map(|(draft, mark)| (draft.scope, draft.frame, mark));
+    ctx.data_mut(|d| {
+        let key = capture_drain_key();
+        let old = d.get_temp::<(menu_chords::EditScope, u64, u64)>(key);
+        if let Some(next) = next { d.insert_temp(key, next); }
+        else { d.remove::<(menu_chords::EditScope, u64, u64)>(key); }
+        old != next && next.is_some()
+    })
+}
+pub(super) fn captured_drain_mark(ctx: &egui::Context, draft: &menu_chords::Draft) -> Option<u64> {
+    let current = capture_pad_mark(ctx)?;
+    let proof = ctx.data(|d| d.get_temp::<(menu_chords::EditScope, u64, u64)>(capture_drain_key()));
+    (proof == Some((draft.scope, draft.frame, current)) && current & 1 != 0).then_some(current)
+}
+pub(super) fn capture_current_event(ctx: &egui::Context, event: PadEvent) -> Option<PadEvent> {
+    match event {
+        PadEvent::CaptureStamped(scope, opened, mark, inner) =>
+            (capture_pad_event(&inner) && mark & 1 != 0 && capture_pad_mark(ctx) == Some(mark)
+                && menu_chords::draft(ctx).is_some_and(|d| d.scope == scope && d.frame == opened))
+                .then_some(*inner),
+        // A press already queued before an editor opened has no visit receipt.
+        other if capture_pad_event(&other) && menu_chords::draft(ctx).is_some()
+            && capture_pad_mark(ctx).is_some() => None,
+        other => Some(other),
+    }
+}
 #[derive(Clone,Copy)]
 struct ReaderReserved {source:ReaderPadSource, ticket:Option<ReaderViewTicket>, spent:bool}
 #[derive(Clone,Copy)]
@@ -1278,7 +1428,8 @@ pub(super) fn clear_quicktest_frame_input(bp: &mut super::BigPicture, ctx: &egui
     bp.flash = None;
     bp.modal_keys.clear();
     bp.handoff_tap = None;
-    bp.guide_chord_sheet = false;
+    menu_chords::set_guide_sheet(ctx, &mut bp.guide_chord_sheet, &mut bp.guide_chord_visit,
+        bp.page_focus_epoch, Some(false));
     bp.focus.take_press();
     bp.focus.retire_drawer_pointer_for_repaint();
     bp.osk.cancel_confirm();
@@ -1411,6 +1562,7 @@ pub fn spawn(ctx: egui::Context) -> mpsc::Receiver<PadEvent> {
     ctx.data_mut(|data| {
         data.insert_temp(qam_fps_pad_key(), QamFpsPadInput::default());
         data.insert_temp(quicktest_release_key(), QuickTestRelease::default());
+        data.insert_temp(capture_pad_key(), CapturePadMark::default());
     });
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let frames = {
@@ -2985,6 +3137,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
     let mut force_quit = ForceQuitProof::default();
     let mut force_quit_raw = client::LauncherPadFrame::default();
     let mut reader_view=ReaderViewChord::default();
+    let mut capture_inventory = CaptureInventory::default();
+    let capture_mark = ctx.data(|d| d.get_temp::<CapturePadMark>(capture_pad_key()));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut fallback_fences = HashMap::new();
     #[allow(unused_mut)]
@@ -3145,6 +3299,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                         .map(|input| input.lock().packet(fps_tick));
                     PadEvent::NavigationMove { dir: *dir, source, repeated, fps }
                 } else { e };
+                let e = stamp_capture_pad(&ctx, e);
                 let e = if let Some((epoch, _, _)) = &quicktest_batch
                     && !matches!(e, PadEvent::Connected(_))
                 {
@@ -3200,6 +3355,13 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 loop {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     let initial = connected.is_none() && stamp == InputStamp::default();
+                    if let Some(mark) = &capture_mark {
+                        let before = mark.load(Ordering::Acquire);
+                        capture_inventory.observe(&frame, mark);
+                        if before != mark.load(Ordering::Acquire) && menu_chords::draft(&ctx).is_some() {
+                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        }
+                    }
                     // A replacement can leave the count unchanged, or a
                     // disconnect and reconnect can queue before a single draw.
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3424,6 +3586,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(mark) = &capture_mark { capture_inventory.observe(&LauncherPadFrame::default(), mark); }
                 #[cfg(all(target_os="linux",target_arch="aarch64"))]
                 pad_voice::arm(None);
                 paint_qam_fps_pad(&ctx, None);
