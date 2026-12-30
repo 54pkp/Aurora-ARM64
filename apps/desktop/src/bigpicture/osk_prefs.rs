@@ -1247,17 +1247,32 @@ fn w52_nordic_layout_opt_in_exact_isolated_readback_and_globe_preserve_legacy() 
     assert_eq!(&next.enabled_languages[2..], &nordic);
     assert!(next.select_layout(DaDkQwerty));
     OskPreferences::save_layout_set_confirmed_at(&path, &before, &next).unwrap();
+    // This writer is a narrow exact JSON delta, not the full canonical
+    // save_confirmed_to_path serializer. Compute the expected object from
+    // the original legacy bytes independently of the production delta.
+    let mut expected: serde_json::Value = serde_json::from_str(raw).unwrap();
+    expected["enabled_languages"] = serde_json::to_value(&next.enabled_languages).unwrap();
+    expected["current_layout"] = serde_json::to_value(DaDkQwerty).unwrap();
+    let opted_in = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&opted_in).unwrap(), expected);
+    assert_eq!(OskPreferences::try_from_json(&opted_in).unwrap(), next);
     for lang in [NbNoQwerty, SvSeQwerty, FiFiQwerty, DaDkQwerty] {
         let old = next.clone();
         next = OskPreferences::save_globe_layout_confirmed_at(&path, &old, lang).unwrap();
         let disk = std::fs::read_to_string(&path).unwrap();
-        assert!(next.confirms_exact_readback(&disk));
+        expected["current_layout"] = serde_json::to_value(lang).unwrap();
+        // All JSON members must match the exact intended result, including
+        // unknown future fields and omitted legacy defaults. Re-serialization
+        // to the full canonical schema would drop the very fields this tests.
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&disk).unwrap(), expected);
+        assert_eq!(OskPreferences::try_from_json(&disk).unwrap(), next);
         assert_eq!(next.current_layout, Some(lang));
         assert_eq!(next.selected_layout_for_field(false), Some(lang));
         assert_eq!(next.enabled_languages, old.enabled_languages);
         assert_eq!(serde_json::from_str::<serde_json::Value>(&disk).unwrap()["future"], serde_json::json!({"retain":true}));
         assert_eq!(next.opacity_pct, 88);
         assert!(OskPreferences::save_globe_layout_confirmed_at(&path, &old, lang).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), disk, "stale receipt cannot write");
     }
 }
 

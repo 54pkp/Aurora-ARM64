@@ -3067,6 +3067,7 @@ mod w52_pad_device_glyph_tests {
                     let expanded=host::gap3::gap18_add_inventory_field(long_row,scale,None,required).unwrap();
                     assert!(expanded.title.right()<expanded.button.left()&&long_row.contains_rect(expanded.button));
                     assert_eq!(expanded.button.left(),provisional.button.left());
+                    assert_eq!(expanded.button.right(),provisional.button.right());
                     assert!(expanded.button.height()+0.01>=caption.size().y);
                     assert!(expanded.title.height()+0.01>=long_title.size().y);
                     SettingsPageLayout::paint_add_controller_field(ui.painter(),expanded,&long_title,Color32::WHITE,
@@ -7073,9 +7074,18 @@ mod row_renderer {
                                     );
                                 }
                             }
-                            // The right button is paint only; the existing row owns
-                            // the one semantic focus, click and activation path.
-                            dispatch_body(&child, &mut picked, f.actions, id, &hit, r, primary, true, None, act);
+                            // One semantic row focus. Only Add Controller has
+                            // non-action description text and a dedicated CTA hit.
+                            if add_controller_field {
+                                let activation = gap3::gap18_add_inventory_activation(
+                                    body_input, &child, id, &hit, r, primary);
+                                if activation != Activation::None {
+                                    route_settings_action(&mut picked, f.actions, true, None, act);
+                                    body_input.confirm(child.ctx(), activation);
+                                }
+                            } else {
+                                dispatch_body(&child, &mut picked, f.actions, id, &hit, r, primary, true, None, act);
+                            }
                             continue;
                         }
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

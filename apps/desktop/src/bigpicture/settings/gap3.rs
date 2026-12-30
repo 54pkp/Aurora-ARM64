@@ -1252,16 +1252,17 @@ pub(super) mod inventory {
                     let mut bp = root();
                     bp.focus.current = Some(id);
                     let scope = synthetic_scope(&bp);
-                    let mut frame = |confirm, events| {
+                    let mut frame = |confirm, events, active| {
                         let mut accepted = false;
                         let mut out = ctx.run_ui(
                             egui::RawInput { focused: true, screen_rect: Some(screen), events, ..Default::default() },
                             |ui| {
                                 bp.focus.begin(ui, None, confirm);
-                                let input = W21BodyInput { native: true, active: true, scrolling: false,
+                                let input = W21BodyInput { native: true, active, scrolling: false,
                                     direction: None, clip: screen, reveal: std::cell::Cell::new(None) };
                                 let hit = input.focus_item(&mut bp.focus, ui, id, row, screen);
-                                let activation = input.activate(ui, id, &hit, row, Some(field.button));
+                                let activation = gap18_add_inventory_activation(
+                                    &input, ui, id, &hit, row, Some(field.button));
                                 accepted |= activation != W21BodyActivation::None;
                                 bp.focus.end(&[], id);
                             });
@@ -1274,18 +1275,32 @@ pub(super) mod inventory {
                         egui::Event::PointerButton { pos: field.button.center(), button: egui::PointerButton::Primary,
                             pressed, modifiers: egui::Modifiers::NONE },
                     ];
-                    assert!(!frame(false, vec![]));
+                    assert!(!frame(false, vec![], true));
                     // A click on the restored title is not a second button.
                     let title_pointer=|pressed|vec![
                         egui::Event::PointerMoved(field.title.center()),
                         egui::Event::PointerButton {pos:field.title.center(),button:egui::PointerButton::Primary,
                             pressed,modifiers:egui::Modifiers::NONE},
                     ];
-                    assert!(!frame(false,title_pointer(true)));
-                    assert!(!frame(false,title_pointer(false)));
-                    assert!(!frame(false,vec![]));
-                    if touch { assert!(!frame(false, pointer(true))); }
-                    assert!(frame(!touch, if touch { pointer(false) } else { vec![] }));
+                    assert!(!frame(false,title_pointer(true),true));
+                    assert!(!frame(false,title_pointer(false),true));
+                    assert!(!frame(false,vec![],true));
+                    // A contact begun on the title cannot become an action by
+                    // releasing on the CTA (nor may a CTA release on the title).
+                    assert!(!frame(false,title_pointer(true),true));
+                    assert!(!frame(false,pointer(false),true));
+                    assert!(!frame(false,vec![],true));
+                    assert!(!frame(false,pointer(true),true));
+                    assert!(!frame(false,title_pointer(false),true));
+                    assert!(!frame(false,vec![],true));
+                    // A covered middle frame retires a held CTA. A new
+                    // independent A or pointer action must still work.
+                    assert!(!frame(false,pointer(true),true));
+                    assert!(!frame(false,vec![],false));
+                    assert!(!frame(false,pointer(false),true));
+                    assert!(!frame(false,vec![],true));
+                    if touch { assert!(!frame(false, pointer(true),true)); }
+                    assert!(frame(!touch, if touch { pointer(false) } else { vec![] },true));
                     assert_eq!(bp.settings.section, BLUETOOTH);
                     assert!(bp.settings.bt_scan.is_none() && bp.settings.bt_rx.is_none());
                     assert!(bp.settings.bt_pair_session.is_none());
@@ -1424,9 +1439,37 @@ pub(super) fn gap18_add_inventory_field(
     if !field.title.is_positive() { return None; }
     if button_min_height.is_finite() && button_min_height>field.button.height() {
         let height=button_min_height.min(row.height());
-        field.button=Rect::from_center_size(field.button.center(),vec2(field.button.width(),height));
+        // Only the height is changing. Reconstructing X from center and width
+        // can round the existing hit edges differently at fractional scales.
+        let center_y = field.button.center().y;
+        field.button.min.y = (center_y - height * 0.5).max(row.top());
+        field.button.max.y = (center_y + height * 0.5).min(row.bottom());
     }
     Some(field)
+}
+
+/// The descriptive title is not a pointer action. Keep the one row focus and
+/// its A/reveal behavior, but let the existing native pointer lease admit only
+/// the actual painted CTA on press, hold and release.
+pub(super) fn gap18_add_inventory_activation(
+    body: &dropdowns::W21BodyInput, ui: &Ui, id: Id, hit: &Hit,
+    row: Rect, button: Option<Rect>,
+) -> dropdowns::W21BodyActivation {
+    if !body.native {
+        return body.activate(ui, id, hit, row, button);
+    }
+    let target = button.filter(|rect| rect.is_positive() && row.contains_rect(*rect))
+        .unwrap_or(Rect::NOTHING);
+    let pointer = ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_down()
+        || i.pointer.primary_released());
+    if pointer || !target.is_positive() {
+        // W21 normally prioritizes the entire row over the optional control
+        // whenever the row fits. Submit the CTA as the pointer target itself,
+        // including when no target was painted (retire the contact).
+        body.activate(ui, id, hit, target, None)
+    } else {
+        body.activate(ui, id, hit, row, Some(target))
+    }
 }
 
 /// Reserve the observed transport to the left of the existing Details button.

@@ -955,6 +955,13 @@ fn overview_device_gear(ui:&Ui,focus:&mut Focus,clip:Rect,app:AppId,rect:Rect,pr
     let ink=if hit.focused {SpPalette::FOCUS_INK} else if proof.is_some(){overview_paint::QUICK_CARD_INK}
         else {SpPalette::GREYNEUTRAL_11};
     overview_paint::paint_overview_icon(&p,rect,s,overview_paint::OverviewIcon::Gear,ink,SpPalette::ICON_BTN_BG);
+    // The real visible top gear is independently protected even when its
+    // current device observation is unavailable. Geometry only: no change
+    // to focus, touch, review or action admission.
+    if ui.is_visible() && ui.opacity() > 0.0 && s.is_finite() && s > 0.0 {
+        crate::shell::protect_visible_controller_top(ui.ctx(), crate::shell::ControllerNoticeTop::DeviceGear,
+            rect.intersect(p.clip_rect()).intersect(ui.clip_rect()));
+    }
     let clicked=hit.response.as_ref().is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
     if let Some(response)=hit.response {response.on_hover_text(if proof.is_some(){t!("Controller settings")}else{t!("Input unavailable")});}
     let bound=proof.unwrap_or_else(||Id::unique(("unavailable-controller-gear",app)));
@@ -1833,7 +1840,10 @@ fn draw_overview_quick(
                 // No edit/enable action here. Distinguish this exact CTA
                 // from all ordinary global Settings navigation.
                 let witness=GyroOverviewWitness{frame:ui.ctx().cumulative_frame_nr(),choice:row,proof};
-                ui.ctx().data_mut(|d|d.insert_temp(id.with(ui.ctx().viewport_id()),witness));
+                // Context::data_mut already holds the Context write lock.
+                // Snapshot the viewport key before taking it, as with the test CTA.
+                let key=id.with(ui.ctx().viewport_id());
+                ui.ctx().data_mut(|d|d.insert_temp(key,witness));
                 intent.get_or_insert(Action::OpenOdinGameSettings(proof));
             }
         }
@@ -2733,6 +2743,12 @@ mod tests {
                     let hit=ui.ctx().read_response(target).unwrap();
                     assert!(view.contains_rect(hit.rect));
                     pos=Some(hit.rect.center());
+                    if actual==Some(A::OpenOdinGameSettings(fresh)) {
+                        // The real current touch release must publish the
+                        // same viewport/frame/rect witness exactly once.
+                        assert!(take_odin_game_settings_witness(ui,id,hit.rect,fresh));
+                        assert!(!take_odin_game_settings_witness(ui,id,hit.rect,fresh));
+                    }
                 }
             });
             out.textures_delta.clear();
@@ -4098,6 +4114,43 @@ fn narrow_controller_overview_keeps_real_gear_height() {
 
 #[cfg(test)]
 #[test]
+fn w52_overview_device_gear_actual_paint_clips_and_retires_notice_footprint() {
+    for scale in [1.0, 1.42, 1.5] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
+        let rect = Rect::from_min_size(pos2(100.0, 80.0), vec2(40.0 * scale, 40.0 * scale));
+        let partial = Rect::from_min_max(pos2(rect.left(), rect.top()), pos2(rect.center().x, rect.bottom()));
+        let mut focus = Focus::default();
+        for (draw, clip, expected) in [(true, view, Some(rect)), (true, partial, Some(partial)),
+            (true, Rect::from_min_max(pos2(400.0, 280.0), view.max), None), (false, view, None)] {
+            let mut seen = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+                assert_eq!(crate::shell::painted_controller_notice_top(ui.ctx()), [None; 5]);
+                if draw {
+                    focus.begin(ui, None, false);
+                    // Unavailable observation is still a genuinely painted gear.
+                    assert!(!overview_device_gear(ui, &mut focus, clip, 42, rect, None, scale));
+                    focus.end(&[settings_id(42)], settings_id(42));
+                }
+                let receipts = crate::shell::painted_controller_notice_top(ui.ctx());
+                assert_eq!(&receipts[..4], &[None; 4]);
+                seen = receipts[4];
+            });
+            out.textures_delta.clear();
+            assert_eq!(seen, expected);
+            let mesh_clip = out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) if mesh.vertices.len() == 64 && mesh.indices.len() == 192
+                    && shape.clip_rect.intersect(rect).is_positive() => Some(shape.clip_rect.intersect(rect)),
+                _ => None,
+            });
+            assert_eq!(mesh_clip, expected, "only the actually visible clipped vector gear has a receipt");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn w52_overview_device_gear_requires_same_painted_endpoint_through_touch_release() {
     for scale in [1.0,1.42,1.5] {
         let ctx=egui::Context::default();
@@ -4117,6 +4170,7 @@ fn w52_overview_device_gear_requires_same_painted_endpoint_through_touch_release
                 focus.current=Some(id);
                 focus.begin(ui,None,false);
                 assert_eq!(overview_device_gear(ui,&mut focus,view,42,rect,Some(Id::new(proof)),scale),expected);
+                assert_eq!(crate::shell::painted_controller_notice_top(ui.ctx()), [None,None,None,None,Some(rect)]);
                 focus.end(&[id],id);
             });
             out.textures_delta.clear();

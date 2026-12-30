@@ -2597,18 +2597,19 @@ fn controller_notice_key(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::unique(("w50-protected-controller-row", viewport))
 }
 
-/// The actual help button, either painted shoulder hint and Browse arrow
-/// are independent. Their intervening gaps and the rest of the card are free.
+/// The actual help button, either painted shoulder hint, Browse arrow and
+/// overview device gear are independent. Their intervening gaps are free.
 #[derive(Clone, Copy, Debug, Hash)]
 pub(crate) enum ControllerNoticeTop {
     Help,
     LeftShoulder,
     RightShoulder,
     BrowseArrow,
+    DeviceGear,
 }
 
 impl ControllerNoticeTop {
-    const ALL: [Self; 4] = [Self::Help, Self::LeftShoulder, Self::RightShoulder, Self::BrowseArrow];
+    const ALL: [Self; 5] = [Self::Help, Self::LeftShoulder, Self::RightShoulder, Self::BrowseArrow, Self::DeviceGear];
 }
 
 fn controller_top_notice_key(viewport: egui::ViewportId, control: ControllerNoticeTop) -> egui::Id {
@@ -2746,7 +2747,7 @@ pub(crate) fn protect_visible_controller_top(ctx: &egui::Context, control: Contr
     reserve_toast_paint_rect(ctx, controller_top_notice_key(ctx.viewport_id(), control), clipped);
 }
 
-pub(crate) fn painted_controller_notice_top(ctx: &egui::Context) -> [Option<Rect>; 4] {
+pub(crate) fn painted_controller_notice_top(ctx: &egui::Context) -> [Option<Rect>; 5] {
     let viewport = ctx.viewport_id();
     ControllerNoticeTop::ALL.map(|control| current_toast_paint_rect(ctx, controller_top_notice_key(viewport, control)))
 }
@@ -3009,7 +3010,7 @@ fn render_toasts(
         .filter(|rect| rect.is_finite() && rect.is_positive());
     let qam = steam_skin.then(|| painted_qam_panel_rect(ctx)).flatten();
     let controller = steam_skin.then(|| painted_controller_notice_row(ctx)).flatten();
-    let controller_top = if steam_skin { painted_controller_notice_top(ctx) } else { [None; 4] };
+    let controller_top = if steam_skin { painted_controller_notice_top(ctx) } else { [None; 5] };
     let clock = steam_skin.then(|| painted_clock_toggle(ctx)).flatten();
     let storage = if steam_skin { painted_storage_capacity_rects(ctx) } else { Vec::new() };
     let form = steam_skin.then(|| painted_notice_form(ctx)).flatten();
@@ -3356,7 +3357,7 @@ fn w52_notice_header_form_footprints_follow_current_viewport_pass() {
         let mut out = ctx.run_ui(raw, |ui| {
             assert!(painted_launcher_notice_header(ui.ctx()).is_none());
             assert!(painted_notice_form(ui.ctx()).is_none());
-            assert_eq!(painted_controller_notice_top(ui.ctx()), [None; 4]);
+            assert_eq!(painted_controller_notice_top(ui.ctx()), [None; 5]);
             if paint {
                 set_launcher_notice_header(ui.ctx(), header);
                 protect_visible_form_field(ui.ctx(), Some(row), Some(row));
@@ -3365,7 +3366,7 @@ fn w52_notice_header_form_footprints_follow_current_viewport_pass() {
                 protect_visible_controller_top(ui.ctx(), ControllerNoticeTop::LeftShoulder, left);
                 protect_visible_controller_top(ui.ctx(), ControllerNoticeTop::RightShoulder, right);
                 protect_visible_controller_top(ui.ctx(), ControllerNoticeTop::Help, Rect::NOTHING);
-                assert_eq!(painted_controller_notice_top(ui.ctx()), [None, Some(left), Some(right), None]);
+                assert_eq!(painted_controller_notice_top(ui.ctx()), [None, Some(left), Some(right), None, None]);
                 protect_visible_form_field(ui.ctx(), Some(Rect::NOTHING), Some(Rect::NOTHING));
                 assert_eq!(painted_launcher_notice_header(ui.ctx()), Some(header));
                 let f = painted_notice_form(ui.ctx()).unwrap();
@@ -3598,49 +3599,153 @@ fn w50_controller_protected_painted_row_avoids_toast_without_focus_or_deadline_c
 }
 
 #[cfg(test)]
-#[test]
-fn w52_controller_actual_browse_arrow_alone_moves_toast_and_retires_off_page() {
+fn w52_controller_top_single_painted_control_avoids_toast(control: ControllerNoticeTop, gear: Option<Rect>) {
     use crate::app::Toast;
     use crate::bigpicture::system::notif_rules::ToastCorner;
-    let ctx=egui::Context::default();
+    #[derive(Clone, Copy, Debug)]
+    struct Painted {
+        card: Rect, card_clip: Rect, title_clip: Rect, body_clip: Rect,
+        title_ink: Rect, body_ink: Rect,
+    }
+    // An egui Area starts with the viewport clip, not its actual card rect.
+    // Read the actual framed background (possibly nested with its shadow)
+    // that contains both real text meshes, not the unrelated broad clip.
+    fn painted_card(shape: &egui::Shape, ink: Rect) -> Option<Rect> {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| painted_card(s, ink)),
+            egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.fill.a() > 0
+                && r.rect.expand(0.01).contains_rect(ink) && r.rect.width() < 900.0 => Some(r.rect),
+            _ => None,
+        }
+    }
+    let ctx = egui::Context::default();
     ui::install_fonts(&ctx);
-    let theme=Theme::default();
-    let screen=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1920.0,1080.0));
-    let title="Synthetic arrow collision";
-    let mut cards=vec![Toast::feedback_for_test(title,"Same lifetime",5.0)];
-    let mut frame=|now,arrow:Option<Rect>| {
-        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),..Default::default()},|ui|{
-            assert_eq!(painted_controller_notice_top(ui.ctx()),[None;4]);
-            set_launcher_notice_header(ui.ctx(),Rect::from_min_max(egui::pos2(0.0,0.0),egui::pos2(1920.0,60.0)));
-            set_steam_chrome_footprint(ui.ctx(),Rect::from_min_max(egui::pos2(0.0,1010.0),egui::pos2(1920.0,1080.0)),1.0,None,false);
-            if let Some(arrow)=arrow {
-                protect_visible_controller_top(ui.ctx(),ControllerNoticeTop::BrowseArrow,arrow);
-                assert_eq!(painted_controller_notice_top(ui.ctx()),[None,None,None,Some(arrow)]);
+    let theme = Theme::default();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+    let title = "Synthetic arrow collision";
+    let body = "Same lifetime";
+    let color = egui::Color32::from_rgb(211, 53, 137);
+    let mut cards = vec![Toast::feedback_for_test(title, body, 5.0)];
+    let focus_id = egui::Id::unique("w52-controller-top-existing-editor");
+    let mut value = String::new();
+    let mut frame = |cards: &mut Vec<Toast>, now, protected: Option<Rect>, reduced| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+            assert_eq!(painted_controller_notice_top(ui.ctx()), [None; 5]);
+            // UIW75's device gear is below the real taller launcher header;
+            // use its observed public control region in the gear-only case.
+            let header_bottom = if gear.is_some() { 183.0 } else { 60.0 };
+            set_launcher_notice_header(ui.ctx(), Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1920.0, header_bottom)));
+            set_steam_chrome_footprint(ui.ctx(), Rect::from_min_max(egui::pos2(0.0, 1010.0), screen.max), 1.0, None, false);
+            let focus = ui.add(egui::TextEdit::singleline(&mut value).id(focus_id));
+            focus.request_focus();
+            if let Some(r) = protected {
+                if gear.is_some() {
+                    ui.painter().rect_filled(r, egui::CornerRadius::same(4), color);
+                } else {
+                    let a = egui::pos2(r.left() + 1.0, r.top() + 1.0);
+                    let b = egui::pos2(r.right() - 1.0, r.center().y);
+                    let c = egui::pos2(r.left() + 1.0, r.bottom() - 1.0);
+                    let stroke = egui::Stroke::new(2.0, color);
+                    ui.painter().line_segment([a, b], stroke);
+                    ui.painter().line_segment([b, c], stroke);
+                }
+                protect_visible_controller_top(ui.ctx(), control, r);
+                let mut expected = [None; 5];
+                expected[if gear.is_some() { 4 } else { 3 }] = Some(r);
+                assert_eq!(painted_controller_notice_top(ui.ctx()), expected);
             }
-            let focused=ui.ctx().memory(|mem|mem.focused());
-            render_toasts(&mut cards,ui.ctx(),&theme,48.0,1.42,true,true,true,ToastCorner::TopRight,now,None);
-            assert_eq!(ui.ctx().memory(|mem|mem.focused()),focused);
+            let focused = ui.ctx().memory(|mem| mem.focused());
+            render_toasts(cards, ui.ctx(), &theme, 48.0, 1.42, true, reduced, true, ToastCorner::TopRight, now, None);
+            assert_eq!(ui.ctx().memory(|mem| mem.focused()), focused);
+            assert_eq!(focused, Some(focus_id));
         });
-        let found=out.shapes.iter().find_map(|shape|{
-            if let egui::Shape::Text(text)=&shape.shape && text.galley.job.text==title {
-                assert!(!text.galley.elided);
-                Some(shape.clip_rect)
-            }else{None}
-        });
+        // No backend consumes this returned frame; retire the atlas receipt
+        // before strict shape assertions so a real failure is diagnosable.
         out.textures_delta.clear();
+        // A real synthetic control shape is on screen; not merely an
+        // arbitrary reservation with no actual paint receipt.
+        if let Some(r) = protected {
+            let mut count = 0;
+            for shape in &out.shapes {
+                let ink = match &shape.shape {
+                    egui::Shape::Rect(rect) if gear.is_some() && rect.fill == color => Some(rect.rect),
+                    egui::Shape::LineSegment { points, stroke } if gear.is_none() && stroke.color == color =>
+                        Some(Rect::from_two_pos(points[0], points[1]).expand(stroke.width * 0.5)),
+                    _ => None,
+                };
+                if let Some(ink) = ink {
+                    assert!(r.expand(0.01).contains_rect(ink));
+                    assert!(shape.clip_rect.expand(0.01).contains_rect(ink));
+                    count += 1;
+                }
+            }
+            assert_eq!(count, if gear.is_some() { 1 } else { 2 });
+        }
+        let text = |wanted: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == wanted => {
+                assert!(!text.galley.elided);
+                let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                assert!(shape.clip_rect.expand(0.01).contains_rect(ink));
+                Some((ink, shape.clip_rect))
+            }
+            _ => None,
+        });
+        let title_paint = text(title);
+        let body_paint = text(body);
+        let found = match (title_paint, body_paint) {
+            (Some((title_ink, title_clip)), Some((body_ink, body_clip))) => {
+                let ink = title_ink.union(body_ink);
+                let (card, card_clip) = out.shapes.iter().find_map(|shape|
+                    painted_card(&shape.shape, ink).map(|r| (r, shape.clip_rect)))
+                    .expect("actual framed card containing both real text meshes");
+                assert!(card_clip.expand(0.01).contains_rect(card));
+                Some(Painted { card, card_clip, title_clip, body_clip, title_ink, body_ink })
+            }
+            (None, None) => None,
+            _ => panic!("a toast must not paint only a partial title/body"),
+        };
         found
     };
-    let _=frame(0.5,None);
-    let initial=frame(1.0,None).expect("actual baseline toast");
-    let arrow=Rect::from_center_size(initial.center(),egui::vec2(16.0,24.0));
-    let moved=frame(2.0,Some(arrow)).expect("actual toast outside the arrow");
-    assert!(!moved.shrink(0.01).intersects(arrow));
-    assert_ne!(initial,moved);
-    let _=frame(3.0,None);
-    assert_eq!(frame(4.0,None).unwrap(),initial);
-    assert!(frame(5.0,None).is_none());
-    drop(frame);
+    let _ = frame(&mut cards, 0.5, None, true);
+    let initial = frame(&mut cards, 1.0, None, true).expect("actual baseline toast");
+    assert_eq!(initial.title_clip, screen, "unscoped Area clipping is the viewport, not the toast card");
+    assert!(!initial.card.contains(initial.title_clip.center()));
+    let obstacle = gear.unwrap_or_else(|| Rect::from_center_size(initial.card.center(), egui::vec2(16.0, 24.0)));
+    assert!(initial.card.shrink(0.01).intersects(obstacle), "actual initial card must collide with the painted control");
+    if gear.is_none() { assert!(initial.card.contains_rect(obstacle)); }
+    let clear = |moved: Painted| {
+        assert!(!moved.card.shrink(0.01).intersects(obstacle));
+        // Preserve the original strict clip assertion, now only after
+        // a genuine collision forces a clipped, displaced stack.
+        assert!(!moved.title_clip.shrink(0.01).intersects(obstacle));
+        assert!(!moved.body_clip.shrink(0.01).intersects(obstacle));
+        assert!(!moved.card_clip.shrink(0.01).intersects(obstacle));
+        assert!(!moved.title_ink.intersects(obstacle) && !moved.body_ink.intersects(obstacle));
+        assert_ne!(initial.card, moved.card);
+    };
+    let moved = frame(&mut cards, 2.0, Some(obstacle), true).expect("actual toast outside the control");
+    clear(moved);
+    clear(frame(&mut cards, 2.1, Some(obstacle), false).expect("ordinary motion keeps the control clear"));
+    let _ = frame(&mut cards, 3.0, None, true);
+    let restored = frame(&mut cards, 4.0, None, true).expect("off page restores original placement");
+    assert_eq!(restored.card, initial.card);
+    assert_eq!(restored.title_clip, initial.title_clip);
+    clear(frame(&mut cards, 4.75, Some(obstacle), false).expect("exit fade still protects the control"));
+    assert!(frame(&mut cards, 5.0, None, true).is_none());
     assert!(cards.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_controller_actual_browse_arrow_alone_moves_toast_and_retires_off_page() {
+    w52_controller_top_single_painted_control_avoids_toast(ControllerNoticeTop::BrowseArrow, None);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_controller_actual_device_gear_alone_moves_toast_and_retires_off_page() {
+    let gear = Rect::from_min_max(egui::pos2(1471.0, 258.0), egui::pos2(1528.0, 315.0));
+    w52_controller_top_single_painted_control_avoids_toast(ControllerNoticeTop::DeviceGear, Some(gear));
 }
 
 #[cfg(test)]
@@ -3668,7 +3773,7 @@ fn w52_controller_top_notice_avoids_help_and_both_hints_without_union_or_new_foc
             screen_rect: Some(screen), time: Some(now), ..Default::default()
         }, |ui| {
             let ctx = ui.ctx();
-            assert_eq!(painted_controller_notice_top(ctx), [None; 4]);
+            assert_eq!(painted_controller_notice_top(ctx), [None; 5]);
             assert_eq!(painted_controller_notice_row(ctx), None);
             set_launcher_notice_header(ctx, header);
             set_steam_chrome_footprint(ctx, footer, 1.0, None, false);
@@ -3678,7 +3783,7 @@ fn w52_controller_top_notice_avoids_help_and_both_hints_without_union_or_new_foc
                 protect_visible_controller_top(ctx, ControllerNoticeTop::RightShoulder, right);
                 protect_visible_controller_top(ctx, ControllerNoticeTop::BrowseArrow, arrow);
                 protect_visible_controller_row(ctx, lower);
-                assert_eq!(painted_controller_notice_top(ctx), [Some(help), Some(left), Some(right), Some(arrow)]);
+                assert_eq!(painted_controller_notice_top(ctx), [Some(help), Some(left), Some(right), Some(arrow), None]);
                 assert_eq!(painted_controller_notice_row(ctx), Some(lower));
             }
             let before = ctx.memory(|mem| mem.focused());
