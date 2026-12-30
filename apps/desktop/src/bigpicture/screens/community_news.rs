@@ -48,15 +48,20 @@ impl View {
     fn article(app: AppId, gid: u64, news: &News, login: u64, news_scope: u64, language: &str) -> Self {
         let (hidden_title, shown_title) = article_title_versions(&news.title, true);
         let title: Arc<str> = hidden_title.into();
-        let doc = rich::parse(bounded(&news.contents, 32 * 1024));
+        let (source, truncated) = article_body_source(&news.contents);
+        let doc = rich::parse(source);
         let (hidden_text, body_spoilers) = body(&doc.blocks, &doc.links, false);
-        let text: Arc<str> = hidden_text.into();
+        let text: Arc<str> = mark_article_end(hidden_text, truncated).into();
         // The existing alternate.is_some() footer and A action cover spoilers
         // in either section. Share the unchanged section rather than reparse
         // the source on toggle; both sections always switch together.
         let alternate = (shown_title.is_some() || body_spoilers).then(|| (
             shown_title.map(Arc::from).unwrap_or_else(|| title.clone()),
-            if body_spoilers { body(&doc.blocks, &doc.links, true).0.into() } else { text.clone() },
+            if body_spoilers {
+                mark_article_end(body(&doc.blocks, &doc.links, true).0, truncated).into()
+            } else {
+                text.clone()
+            },
         ));
         Self::Article { app, gid, title, text, alternate, revealed: false,
             login, news_scope, time: news.time, language: language.into() }
@@ -236,6 +241,24 @@ impl NewsSession {
         Some(target)
     }
 
+    fn take_visible_return(
+        &mut self,
+        owner: SteamId,
+        app: AppId,
+        visit: u64,
+        gids: &[u64],
+        refreshing: bool,
+        viewport: Rect,
+    ) -> Option<(Id, Option<f32>)> {
+        // A resize or transition may leave the page active but its clipped
+        // viewport empty. Geometry will be available on a later draw.
+        if !viewport.is_finite() || !viewport.is_positive() {
+            return None;
+        }
+        let target = self.resolve_return(owner, app, visit, gids, refreshing)?;
+        Some((target, self.take_return_position(owner, app, target)))
+    }
+
     fn headline_window(&self, app: AppId) -> HeadlineWindow {
         self.headline_window.filter(|(current, _)| *current == app)
             .map_or(HeadlineWindow::All, |(_, window)| window)
@@ -377,6 +400,39 @@ fn bounded(raw: &str, max_bytes: usize) -> &str {
     let mut end = raw.len().min(max_bytes);
     while !raw.is_char_boundary(end) { end -= 1; }
     &raw[..end]
+}
+
+fn article_body_source(raw: &str) -> (&str, bool) {
+    let prefix = bounded(raw, 32 * 1024);
+    if prefix.len() == raw.len() {
+        return (prefix, false);
+    }
+    // The rich parser would render an unfinished tag as literal text. Drop
+    // the partial token before interpreting the bounded prefix. Never search
+    // the unbounded remainder for its terminator or expose a sliced URL.
+    let mut end = prefix.len();
+    for (open, close) in [('[', ']'), ('<', '>')] {
+        let tail = prefix.rfind(close).map_or(0, |i| i + 1);
+        if let Some((i, _)) = prefix[tail..].match_indices(open).find(|(i, _)| {
+            raw.as_bytes().get(tail + *i + 1).is_some_and(|b| {
+                b.is_ascii_alphanumeric() || matches!(*b, b'/' | b'!' | b'*')
+            })
+        }) {
+            end = end.min(tail + i);
+        }
+    }
+    (&prefix[..end], true)
+}
+
+fn mark_article_end(mut text: String, truncated: bool) -> String {
+    if truncated {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        // A separate continuation mark, independent of markup and locale.
+        text.push('…');
+    }
+    text
 }
 
 fn regional_error(error: &str) -> bool {
@@ -943,6 +999,13 @@ fn reader_galley(p:&egui::Painter,text:&str,font:egui::FontId,ink:Color32,width:
     job.wrap.max_rows=usize::MAX;
     job.wrap.overflow_character=None;
     p.layout_job(job)
+}
+
+fn article_paragraph_layout(origin: Pos2, size: egui::Vec2, clip: Rect) -> (f32, bool) {
+    let bounds = Rect::from_min_size(origin, size);
+    // Height and the ArticleFlow record do not depend on the transient clip.
+    let paint = bounds.is_finite() && clip.is_finite() && bounds.intersect(clip).is_positive();
+    (bounds.bottom(), paint)
 }
 
 // Layout width is tied to the actual reserved page viewport, not the
@@ -1711,7 +1774,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         }
         let text = if text.is_empty() { t!("Article unavailable") } else { text.as_ref() };
         // Full measured Unicode rows, including long unbroken links and
-        // CJK/Latin words, with no overflow ellipsis. Only the painter clips.
+        // CJK/Latin words, with no per-line overflow ellipsis. The paragraph
+        // cull only limits paint, not measurement or the reading anchors.
         let font = w::font(22.0 * s);
         let line = reader_galley(&painter, " ", font.clone(), c_dim, width).size().y;
         let mut occurrences = std::collections::HashMap::new();
@@ -1722,9 +1786,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let id = scope.with(("body-paragraph", paragraph, *occurrence));
             *occurrence += 1;
             let g = reader_galley(&painter, paragraph, font.clone(), c_dim, width);
+            let origin = pos2(left, y);
+            let (next_y, visible) = article_paragraph_layout(origin, g.size(), painter.clip_rect());
             flow.parallel_text(id, scope.with(("body-paragraph-slot", i)), y - top, g.clone());
-            painter.galley(pos2(left, y), g.clone(), c_dim);
-            y += g.size().y;
+            if visible {
+                painter.galley(origin, g, c_dim);
+            }
+            y = next_y;
         }
         let content_height = y - top + 36.0 * s;
         // Use the same measured content and reserved viewport as the host
@@ -2005,8 +2073,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                     });
                     // A covered/sizing pass cannot consume the remembered
                     // return before the exact row is actually registered.
-                    let returning=active.then(||session.resolve_return(owner,app,visit,&gids,wait.is_some())).flatten();
-                    let return_gap=returning.and_then(|target|session.take_return_position(owner,app,target));
+                    let receipt = active.then(|| session.take_visible_return(owner, app, visit,
+                        &gids, wait.is_some(), f.view.intersect(ui.clip_rect()))).flatten();
+                    let returning = receipt.map(|(target, _)| target);
+                    let return_gap = receipt.and_then(|(_, gap)| gap);
                     if let Some(target)=returning.or_else(||{
                         (active && !abandon && session.post_return.is_none() && (reveal_return || focused_vanished))
                             .then(||resolve_post_focus(owner,app,&gids,session.post_anchor)).flatten()
@@ -2131,6 +2201,79 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_community_news_empty_clip_preserves_both_return_receipts() {
+        let (owner, app, gid, visit) = (7, 570, 31, 11);
+        let id = post_row_id(owner, app, gid);
+        let mut session = NewsSession { post_anchor: Some((owner, app, gid, Some(32))),
+            ..Default::default() };
+        session.remember_post_position(owner, app, gid, 82.0);
+        session.retain_post_return(owner, app, visit, Some(id), false, true);
+        let view = Rect::from_min_size(pos2(0.0, 100.0), vec2(600.0, 360.0));
+        let gids = [32, 34, gid];
+        let saved = (session.post_return, session.post_position);
+        assert!(saved.0.is_some() && saved.1.is_some());
+        for clip in [Rect::NOTHING, Rect::from_min_size(view.min, vec2(0.0, 10.0))] {
+            assert_eq!(session.take_visible_return(owner, app, visit, &gids, false,
+                view.intersect(clip)), None);
+            assert_eq!((session.post_return, session.post_position), saved);
+        }
+        let receipt = session.take_visible_return(owner, app, visit, &gids, false, view);
+        assert_eq!(receipt, Some((id, Some(82.0))));
+        let row = Rect::from_min_size(pos2(10.0, 332.0), vec2(580.0, 62.0));
+        assert_eq!(return_scroll(receipt.unwrap().1.unwrap(), row, view, 200.0), Some(350.0));
+        assert_eq!((session.post_return, session.post_position), (None, None));
+    }
+
+    #[test]
+    fn w53_community_news_paragraph_clip_preserves_measured_extent() {
+        let view = Rect::from_min_max(pos2(10.0, 50.0), pos2(200.0, 100.0));
+        let heights = [40.0, 35.0, 45.0, 48.0];
+        let mut y = 0.0;
+        let mut painted = Vec::new();
+        for (n, h) in heights.into_iter().enumerate() {
+            let origin = pos2(10.0, y);
+            let size = vec2(190.0, h);
+            let (end, visible) = article_paragraph_layout(origin, size, view);
+            let (empty_end, empty_visible) = article_paragraph_layout(origin, size, Rect::NOTHING);
+            assert_eq!(end, empty_end);
+            assert!(!empty_visible);
+            if visible { painted.push(n); }
+            y = end;
+        }
+        assert_eq!(painted, [1, 2]);
+        assert_eq!(y, heights.into_iter().sum::<f32>());
+        // Edge-only contact emits no text.
+        assert!(!article_paragraph_layout(pos2(10.0, 100.0), vec2(190.0, 10.0), view).1);
+    }
+
+    #[test]
+    fn w53_community_news_bounded_body_marks_both_spoiler_versions() {
+        const LIMIT: usize = 32 * 1024;
+        let exact = "a".repeat(LIMIT);
+        assert_eq!(article_body_source(&exact), (exact.as_str(), false));
+        let multibyte = format!("{}界 trailing", "a".repeat(LIMIT - 1));
+        let (prefix, truncated) = article_body_source(&multibyte);
+        assert!(truncated);
+        assert_eq!(prefix.len(), LIMIT - 1);
+        for tag in ["[url=https://example.invalid/]", "<a href=\"https://example.invalid/\">"] {
+            let spoiler = "[spoiler]secret[/spoiler]";
+            let content = format!("{spoiler}{}{tag}unread", "a".repeat(LIMIT - 4 - spoiler.len()));
+            let (prefix, truncated) = article_body_source(&content);
+            assert!(truncated);
+            assert_eq!(prefix.len(), LIMIT - 4);
+            let news = News { contents: content, ..Default::default() };
+            let mut view = View::article(570, 31, &news, 1, 1, "english");
+            let View::Article { text, .. } = &view else { panic!() };
+            assert!(text.ends_with("\n\n…") && !text.contains("secret"));
+            assert!(!text.contains("unread") && !text.contains("example.invalid"));
+            view.toggle();
+            let View::Article { text, .. } = &view else { panic!() };
+            assert!(text.ends_with("\n\n…") && text.contains("secret"));
+            assert!(!text.contains("unread") && !text.contains("example.invalid"));
+        }
+    }
 
     #[test]
     fn m29e_article_locale_retry_needs_fresh_control_and_exact_scoped_failure() {
