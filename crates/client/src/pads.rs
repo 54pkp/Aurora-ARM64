@@ -8556,6 +8556,12 @@ mod platform {
                         super::record_pulse(Some(stamp), false);
                     }
                 }
+                // Bracket a potentially scoped digital trigger sample on the
+                // existing eligible SDL handle. Proof appearing only after a
+                // missing-axis zero is not a physical release.
+                let digital_trigger_caps_before=if native_candidates.iter().any(|e|e.generation()==o.launcher_id){
+                    sdl_dyn::native_trigger_capabilities(sdl,o.gp)
+                }else{[false;2]};
                 // The proof-required Deck route never consumes polled acceleration/gyro.
                 let (buttons, misc, touchpad, paddles, sticks, triggers, sensors) =
                     sdl_dyn::read_raw_with_sensor_poll(sdl, o.gp, !o.deck_proof_required);
@@ -8935,7 +8941,13 @@ mod platform {
                                     trigger_configs[side],curve,options));
                         physical_base.lt=analog[0];physical_base.rt=analog[1];
                         let required=o.native_axis_gate.triggers.required_sources();
-                        let present=std::array::from_fn(|i| !required[i] || native_trigger_caps[i]);
+                        // Only explicit V2 stages require this independent
+                        // capability proof; leave inherited legacy semantics
+                        // unchanged when there is no scoped digital source.
+                        let digital_required=v2.as_ref().filter(|_|native_route.is_some())
+                            .map_or([false;2],|r|super::trigger_stages::digital_required(&r.entries,&r.commands));
+                        let present=super::trigger_stages::physical_presence(required,digital_required,
+                            digital_trigger_caps_before,native_trigger_caps);
                         let (raw,trigger_blocked)=o.native_source_gate.sample_native_sources(program_route,
                             physical_buttons,triggers,[ergo.left_trigger,ergo.right_trigger],
                             pad_cal.trigger_threshold,native_pads,[None,None],present,source_now);
@@ -9023,7 +9035,11 @@ mod platform {
                         // route cannot leak already projected synthetic input.
                         let revoked=native_route.into_iter().chain(tune_route).chain(dpad_route).chain(trigger_route).any(|r|!r.still_current()
                             || !unsafe{(sdl.connected)(o.gp)} || super::inspection::active())
-                            || (trigger_route.is_some() && sdl_dyn::native_trigger_capabilities(sdl,o.gp)!=native_trigger_caps);
+                            || ((trigger_route.is_some() || digital_required.into_iter().any(|required|required)) && {
+                                let current=sdl_dyn::native_trigger_capabilities(sdl,o.gp);
+                                (trigger_route.is_some() && current!=native_trigger_caps)
+                                    || super::trigger_stages::digital_capabilities_changed(digital_required,native_trigger_caps,current)
+                            });
                         if revoked{
                             let tuned=tune_route.is_some();
                             let neutral_dpad=o.native_dpad_gate.has_boundary();

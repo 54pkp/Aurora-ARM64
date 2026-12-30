@@ -4,6 +4,33 @@ use super::haptics::{
     DualStageTriggerConfig, DualStageTriggerState, TriggerOutput, TRIGGER_STAGE_RELEASE_BAND,
 };
 
+// Explicit scoped digital entries/programs require proof of the physical
+// axis even when the independent analog route has its default options.
+pub(super) fn digital_required(
+    entries: &std::collections::BTreeMap<super::NativeSource, super::NativeTarget>,
+    commands: &super::NativeCommandBank,
+) -> [bool; 2] {
+    use super::NativeSource as S;
+    [[S::LtSoft, S::LtFull], [S::RtSoft, S::RtFull]].map(|sources| {
+        sources.into_iter().any(|source| entries.contains_key(&source) || commands.contains_key(&source))
+    })
+}
+
+pub(super) fn physical_presence(
+    analog: [bool; 2], digital: [bool; 2], before: [bool; 2], after: [bool; 2],
+) -> [bool; 2] {
+    // Keep the existing analog requirement; a scoped digital release must
+    // also have capability before the raw sample (not a late reappearance).
+    std::array::from_fn(|side| (!analog[side] || after[side])
+        && (!digital[side] || (before[side] && after[side])))
+}
+
+pub(super) fn digital_capabilities_changed(
+    required: [bool; 2], sampled: [bool; 2], current: [bool; 2],
+) -> bool {
+    (0..2).any(|side| required[side] && sampled[side] != current[side])
+}
+
 #[derive(Default)]
 struct Axis {
     config: Option<DualStageTriggerConfig>,
@@ -19,7 +46,16 @@ impl Axis {
     fn sample(&mut self, raw: i16, config: DualStageTriggerConfig, floor: f32,
         boundary: bool, present:bool) -> (TriggerOutput, bool) {
         if !floor.is_finite() {
-            *self = Self::default();
+            // A bad calibration sample is retirement, not a physical lift.
+            // Keep the lower release bound across recovery; without any
+            // prior floor only real raw neutral can re-arm.
+            self.release_floor = if self.waiting {
+                self.release_floor.min(self.floor)
+            } else {
+                self.floor
+            };
+            self.waiting = true;
+            self.state.reset();
             return (TriggerOutput::default(), true);
         }
         let config = config.clamped();
@@ -29,10 +65,12 @@ impl Axis {
             // Raising the calibration floor while a finger is still down
             // cannot manufacture its release. Preserve the lower observed
             // bound throughout any sequence of config changes while held.
-            let release_floor = self.config.map_or(floor, |_| {
-                let prior = self.floor.min(floor);
-                if self.waiting { prior.min(self.release_floor) } else { prior }
-            });
+            let prior = self.config.map_or(floor, |_| self.floor.min(floor));
+            let release_floor = if self.waiting {
+                prior.min(self.release_floor)
+            } else {
+                prior
+            };
             self.config = Some(config);
             self.floor = floor;
             self.release_floor = release_floor;
@@ -314,6 +352,79 @@ mod tests {
             [output(false, false), output(true, false)]);
         assert_eq!(stages.sample([raw(0.56), raw(0.49)], [low; 2], 0.50, false).outputs,
             [output(true, true), output(false, false)]);
+    }
+
+    #[test]
+    fn m28u_scoped_digital_trigger_requires_bracketed_capability_without_analog_tuning() {
+        use super::super::{NativeSource as S, NativeTarget as T, NativeCommandBank,
+            NativeActivator, NativeCommand, NativeCommandProgram};
+        let entries = std::collections::BTreeMap::from([(S::RtFull, T::B), (S::LeftStickClick, T::Y)]);
+        let commands = NativeCommandBank::from([(S::LtSoft, NativeCommandProgram {
+            commands: vec![NativeCommand { id: 1, target: T::A,
+                activator: NativeActivator::Press, subcommands: vec![] }],
+        })]);
+        let analog = [false; 2];
+        let required = digital_required(&entries, &commands);
+        assert_eq!(required, [true; 2]);
+        let present = |before, after| physical_presence(analog, required, before, after);
+        let cfg = [config(Mode::SimpleThreshold); 2];
+        let mut gate = TriggerStages::default();
+        gate.sample_with_presence([0; 2], cfg, 0.1, true, present([true; 2], [true; 2]));
+        assert_eq!(gate.sample_with_presence([raw(0.95); 2], cfg, 0.1, false,
+            present([true; 2], [true; 2])).outputs, [output(true, true); 2]);
+        // The missing axis zero and a zero sampled before proof returned
+        // cannot acknowledge release; the opposite trigger stays live.
+        for before in [[true; 2], [false, true]] {
+            let after = if before[0] { [false, true] } else { [true; 2] };
+            let retired = gate.sample_with_presence([0, raw(0.95)], cfg, 0.1, false,
+                present(before, after));
+            assert_eq!(retired.blocked, [true, false]);
+            assert_eq!(retired.outputs, [output(false, false), output(true, true)]);
+        }
+        assert_eq!(gate.sample_with_presence([raw(0.95); 2], cfg, 0.1, false,
+            present([true; 2], [true; 2])).outputs, [output(false, false), output(true, true)]);
+        assert_eq!(gate.sample_with_presence([0, raw(0.95)], cfg, 0.1, false,
+            present([true; 2], [true; 2])).blocked, [true, false]);
+        assert_eq!(gate.sample_with_presence([raw(0.95); 2], cfg, 0.1, false,
+            present([true; 2], [true; 2])).outputs, [output(true, true); 2]);
+        assert!(digital_capabilities_changed(required, [true; 2], [false, true]));
+        assert!(digital_capabilities_changed(required, [false, true], [true; 2]));
+
+        let none = digital_required(&Default::default(), &Default::default());
+        assert_eq!(none, [false; 2]);
+        assert_eq!(physical_presence(analog, none, [false; 2], [false; 2]), [true; 2]);
+        assert!(!digital_capabilities_changed([true, false], [true; 2], [true, false]));
+        assert_eq!(physical_presence([true, false], none, [false; 2], [false, true]), [false, true]);
+    }
+
+    #[test]
+    fn m28u_invalid_floor_retires_without_forgetting_physical_release_bound() {
+        let cfg = [config(Mode::SimpleThreshold); 2];
+        let mut stages = TriggerStages::default();
+        stages.sample([0; 2], cfg, 0.1, true);
+        assert_eq!(stages.sample([raw(0.95); 2], cfg, 0.1, false).outputs,
+            [output(true, true); 2]);
+        let invalid = stages.sample([0; 2], cfg, f32::NAN, false);
+        assert_eq!(invalid.blocked, [true; 2]);
+        assert_eq!(invalid.outputs, [output(false, false); 2]);
+
+        // Raising the floor after an invalid sample cannot turn a partial
+        // pull into release. The other side may independently prove a lift.
+        assert_eq!(stages.sample([raw(0.3), 0], cfg, 0.5, false).blocked, [true; 2]);
+        let held = stages.sample([raw(0.95); 2], cfg, 0.5, false);
+        assert_eq!(held.blocked, [true, false]);
+        assert_eq!(held.outputs, [output(false, false), output(true, true)]);
+        assert_eq!(stages.sample([raw(0.3), raw(0.95)], cfg, f32::INFINITY, false).blocked,
+            [true; 2]);
+        assert_eq!(stages.sample([raw(0.07), 0], cfg, 0.5, false).blocked, [true; 2]);
+        assert_eq!(stages.sample([raw(0.95); 2], cfg, 0.5, false).outputs,
+            [output(true, true); 2]);
+
+        let mut fresh = TriggerStages::default();
+        fresh.sample([0; 2], cfg, f32::NAN, true);
+        fresh.sample([raw(0.3), 0], cfg, 0.5, false);
+        assert_eq!(fresh.sample([raw(0.95); 2], cfg, 0.5, false).outputs,
+            [output(false, false), output(true, true)]);
     }
 
     #[test]
