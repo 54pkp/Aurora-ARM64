@@ -35050,7 +35050,7 @@ mod m29l_library_facets_tests {
 
         let favorites = BTreeSet::from([50_001_u32]);
         let collection = BTreeSet::from([20_000_u32, 40_001_u32]);
-        let hidden = BTreeSet::new();
+        let hidden = BTreeSet::<AppId>::new();
 
         let compute = |tab: LibraryTab,
                        installed_set: Option<&BTreeSet<AppId>>,
@@ -35149,8 +35149,8 @@ mod m29l_library_facets_tests {
                 .map(|app_id| model::PlayerGame {
                     app_id,
                     name: format!("Synthetic Game {app_id}"),
-                    playtime_minutes: app_id * 5,
-                    playtime_2weeks: Some(10),
+                    playtime_minutes: u64::from(app_id) * 5,
+                    playtime_2weeks: 10,
                     last_played: Some(1_700_000_000 + u64::from(app_id)),
                     ..Default::default()
                 })
