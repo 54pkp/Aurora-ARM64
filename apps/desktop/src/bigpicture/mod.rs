@@ -1631,6 +1631,7 @@ pub struct BigPicture {
     submitted: String,
     pub(crate) search_osk_open: bool,
     pub(crate) detail_status: Option<steam_ui::detail::DetailStatusDraft>,
+    friend_nickname: Option<screens::friend_nickname::Editor>,
     launcher_achievement_edit: Option<LauncherAchievementEdit>,
     status_parked: HashMap<steam_ui::detail::StatusDraftKey, steam_ui::detail::ParkedStatusDraft>,
     pub(crate) status_intent: Option<steam_ui::detail::StatusIntent>,
@@ -3431,6 +3432,7 @@ impl BigPicture {
         let page = self.page();
         matches!(page, Page::GameManage(id) if self.manage.launch.as_ref().is_some_and(|edit| edit.app == id))
             || self.status_editing_for(&page)
+            || self.friend_nickname.as_ref().is_some_and(|e|e.keyboard(self))
             || self.launcher_achievement_edit.as_ref().is_some_and(|e|e.scope.page_current(self))
             || (page == Page::Search && self.search_osk_open)
             || (matches!(page, Page::Chat(_)) && self.chat_keys)
@@ -3552,6 +3554,8 @@ impl BigPicture {
             } else if self.launcher_achievement_edit.as_ref().is_some_and(|e|e.scope.page_current(self)) {
                 self.launcher_achievement_edit=None;
                 true
+            } else if self.friend_nickname.as_ref().is_some_and(|e|e.keyboard(self)) {
+                screens::friend_nickname::close_keyboard(self)
             } else if self.status_editing_for(&page) {
                 let app_id = self.detail_status.as_ref().expect("status editor").scope.app_id;
                 self.detail_status.as_mut().expect("status editor").hide_keyboard();
@@ -4450,6 +4454,7 @@ impl BigPicture {
         if settings::consume_active_settings_back(self) {
             return;
         }
+        if screens::friend_nickname::back(self) { return; }
         if self.retire_denied_store_visit(now) {
             return;
         }
@@ -11170,6 +11175,9 @@ impl BigPicture {
             }
         }
         self.status_intent = None;
+        screens::friend_nickname::retire(self,app,&ctx);
+        let nickname_input_origin=self.friend_nickname.as_ref().and_then(|e|e.target(self));
+        let nickname_typing=nickname_input_origin.is_some();
         let status_typing = self.status_editing_for(&page) && app.state.online();
         let status_input_origin = if status_typing && !self.activate_product.is_open() {
             self.status_osk_target(&page)
@@ -11250,7 +11258,7 @@ impl BigPicture {
             activate_typing && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog
         } else {
             (page == Page::Search || chat || lib_typing || prof_typing || self.manage.launch.is_some()
-                || status_typing || achievement_typing)
+                || status_typing || achievement_typing || nickname_typing)
                 && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog
         };
         let detail_editor_owned = steam_ui::detail::status_reader_editor_open(&ctx);
@@ -11263,7 +11271,7 @@ impl BigPicture {
         } else {
             self.osk.configure_launcher_pinyin(
                 launcher_pinyin_search_field(&page, self.library_search_open, status_typing, typing)
-                    || (typing && achievement_typing) || ordinary_chat_pinyin,
+                    || (typing && (achievement_typing || nickname_typing)) || ordinary_chat_pinyin,
                 activate_open || pin_open || private_beta_fenced, chinese_ui,
             );
         }
@@ -11343,7 +11351,7 @@ impl BigPicture {
         // Consume at most once before the physical Tab loop binds another
         // field. Invalid/closed visits drop only their own response ticket.
         let mut launcher_paste = self.osk.take_launcher_paste(&ctx, launcher_paste_scope);
-        while typing && (!(owns_launch_edit || status_typing || achievement_typing) || handoff::focused(&ctx))
+        while typing && (!(owns_launch_edit || status_typing || achievement_typing || nickname_typing) || handoff::focused(&ctx))
             && (activate_open || !matches!(page, Page::Chat(target)
                 if !self.drafts.accepts_editor_input_for(&app.state, target)))
             && let Some(id) = typing_target_id(self, &page)
@@ -11360,7 +11368,7 @@ impl BigPicture {
                 ),
             };
             if edited {
-                if owns_launch_edit || status_typing || achievement_typing {
+                if owns_launch_edit || status_typing || achievement_typing || nickname_typing {
                     // The signed OSK helper fences the same-frame RT/Enter and
                     // stale overlay clicks; B can still cancel the editor.
                     osk.reserve_physical_draft_frame(&ctx);
@@ -11944,7 +11952,7 @@ impl BigPicture {
                             self.open_quick_access(&ctx, quick_access::Section::System, now);
                         }
                     }
-                    Press::Rt if (owns_launch_edit || status_typing || achievement_typing) && self.osk.physical_draft_frame(&ctx) => {}
+                    Press::Rt if (owns_launch_edit || status_typing || achievement_typing || nickname_typing) && self.osk.physical_draft_frame(&ctx) => {}
                     _ => osk_input.handle_press(p, from_keys),
                 }
             }
@@ -12626,7 +12634,7 @@ impl BigPicture {
             screen.top() + (top_h - 28.0 * s).max(0.0) * (1.0 - self.bar_hide)
         };
         let mut page_view = view.translate(vec2(dx, 0.0));
-        if osk_active && (status_typing || page.library_field() || matches!(page, Page::GameManage(_) | Page::Profile(_) | Page::ProfileGames(_) | Page::ProfileEdit)) {
+        if osk_active && (nickname_typing || status_typing || page.library_field() || matches!(page, Page::GameManage(_) | Page::Profile(_) | Page::ProfileGames(_) | Page::ProfileEdit)) {
             let visible_bottom = screen.bottom() - osk::overlay_height_for_ctx(&ctx, screen, s, &self.osk);
             page_view.max.y = page_view.bottom().min(visible_bottom).max(page_view.top());
         }
@@ -13294,6 +13302,7 @@ impl BigPicture {
                     chinese_ui,
                 );
             }
+            let nickname_keyboard=!self.activate_product.is_open() && self.friend_nickname.as_ref().is_some_and(|e|e.keyboard(self));
             let go_label = if self.activate_product.is_open() {
                 t!("Done")
             } else if self.launcher_achievement_edit.is_some() {
@@ -13310,6 +13319,7 @@ impl BigPicture {
                     _ => t!("Done"),
                 }
             };
+            if nickname_keyboard {screens::friend_nickname::paint_keyboard_field(self,ui,screen,&t,s,now);}
             if status_keyboard && let Some(draft) = self.detail_status.as_ref() {
                 // A real, scale-aware editor immediately above the OSK even
                 // when the Activity entry is below today's page scroll.
@@ -13404,6 +13414,11 @@ impl BigPicture {
                     || !launch_draft_overlay_action_allowed(action,true,self.osk.physical_draft_frame(&ctx))){
                     continue;
                 }
+                if nickname_keyboard && (nickname_input_origin.is_none()
+                    || self.friend_nickname.as_ref().and_then(|e|e.target(self))!=nickname_input_origin
+                    || self.page()!=page || self.page_focus_epoch!=input_page_epoch
+                    || !handoff::focused(&ctx) || ctx.will_discard() || ctx.current_pass_index()!=0
+                    || !launch_draft_overlay_action_allowed(action,true,self.osk.physical_draft_frame(&ctx))) {continue;}
                 self.osk.queue_function_key(action);
                 if let Some(outcome) = apply_field_overlay_action(self, &page, action, &ctx, f.app.state.steam_id, &f.app.client, visible_h) {
                     if outcome.request_paste {
@@ -15374,6 +15389,7 @@ fn typing_target_id(bp: &BigPicture, page: &Page) -> Option<Id> {
     if let Some(edit)=bp.launcher_achievement_edit.as_ref().filter(|e|e.scope.page_current(bp)){
         return Some(screens::private_ui_id(("launcher-achievement-osk",edit.scope)));
     }
+    if let Some(target)=bp.friend_nickname.as_ref().and_then(|e|e.target(bp)) {return Some(target);}
     if let Some(target) = bp.status_osk_target(page) {
         return Some(target);
     }
@@ -15404,6 +15420,9 @@ fn split_osk_field<'a>(bp: &'a mut BigPicture, page: &Page) -> Option<(&'a mut o
     if bp.launcher_achievement_edit.as_ref().is_some_and(|e|e.scope.page_current(bp)){
         let edit=bp.launcher_achievement_edit.as_mut()?;
         return Some((&mut bp.osk,&mut edit.text));
+    }
+    if bp.friend_nickname.as_ref().is_some_and(|e|e.keyboard(bp)) {
+        return Some((&mut bp.osk,&mut bp.friend_nickname.as_mut()?.text));
     }
     if bp.status_editing_for(page) {
         let draft = bp.detail_status.as_mut()?;
@@ -15496,6 +15515,10 @@ fn apply_field_overlay_action(
             bp.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
             ctx.request_repaint();
         } else if outcome.hide {bp.close_osk();}
+        return Some(outcome);
+    }
+    if bp.friend_nickname.as_ref().is_some_and(|e|e.keyboard(bp)) {
+        if outcome.submitted || outcome.hide {bp.close_osk();}
         return Some(outcome);
     }
     if bp.status_editing_for(page) {

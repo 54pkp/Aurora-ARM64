@@ -2663,6 +2663,7 @@ fn community_target(command: &Command) -> Option<CommunityTarget> {
             Some(CommunityTarget::Profile(*steam_id)),
         Command::LoadGroupHistory { group_id, chat_id, .. } =>
             Some(CommunityTarget::Room(*group_id, *chat_id)),
+        Command::SetNicknameScoped(request) => Some(CommunityTarget::Profile(request.friend)),
         Command::ClearAliases | Command::ResolveProfileUrl { .. }
         | Command::LoadFriendsGameplayInfo { .. } | Command::LoadAppUserNews { .. }
         | Command::PostStatusScoped(_)
@@ -7314,6 +7315,54 @@ async fn next_home_thread_action(job: &mut Option<HomeThreadAction>)
     match job { Some(job) => job.task.as_mut().await, None => std::future::pending().await }
 }
 
+struct NicknamePending {
+    owner: SteamId,
+    login: u64,
+    generation: u64,
+    friend: SteamId,
+    desired: Option<String>,
+    until: std::time::Instant,
+    reply: tokio::sync::oneshot::Sender<crate::NicknameOutcome>,
+}
+
+impl NicknamePending {
+    fn current(&self, owner: SteamId, login: u64, generation: u64,
+        relationship: Option<&Relationship>, now: std::time::Instant) -> bool {
+        self.owner == owner && self.login == login && self.generation == generation
+            && relationship == Some(&Relationship::Friend) && now < self.until
+    }
+
+    fn observes(&self, full: bool, touched: &std::collections::BTreeSet<SteamId>,
+        nicknames: &HashMap<SteamId, String>) -> bool {
+        (full || touched.contains(&self.friend))
+            && nicknames.get(&self.friend) == self.desired.as_ref()
+    }
+}
+#[test]
+fn w52_nickname_list_observation_requires_current_friend_scope_value_and_deadline() {
+    let now=std::time::Instant::now();
+    let (reply,_recv)=tokio::sync::oneshot::channel();
+    let mut pending=NicknamePending { owner:7,login:9,generation:11,friend:13,
+        desired:Some("synthetic".into()),until:now+std::time::Duration::from_secs(2),reply };
+    let map=HashMap::from([(13,"synthetic".to_owned())]);
+    let other=std::collections::BTreeSet::from([17]);
+    let target=std::collections::BTreeSet::from([13]);
+    assert!(!pending.observes(false,&other,&map));
+    assert!(pending.observes(false,&target,&map));
+    assert!(pending.observes(true,&other,&map));
+    assert!(!pending.observes(false,&target,&HashMap::new()));
+    assert!(pending.current(7,9,11,Some(&Relationship::Friend),now));
+    assert!(!pending.current(8,9,11,Some(&Relationship::Friend),now));
+    assert!(!pending.current(7,10,11,Some(&Relationship::Friend),now));
+    assert!(!pending.current(7,9,12,Some(&Relationship::Friend),now));
+    assert!(!pending.current(7,9,11,Some(&Relationship::Blocked),now));
+    assert!(!pending.current(7,9,11,Some(&Relationship::Friend),pending.until));
+    pending.desired=None;
+    assert!(!pending.observes(false,&other,&HashMap::new()));
+    assert!(!pending.observes(false,&target,&map));
+    assert!(pending.observes(false,&target,&HashMap::new()));
+    assert!(pending.observes(true,&other,&HashMap::new()));
+}
 struct Online {
     osk_read: OskListRead,
     home_thread_family: HomeThreadFamily,
@@ -7358,6 +7407,8 @@ struct Online {
     names_asked: std::collections::HashSet<AppId>,
     /// Your nicknames for people.
     nicknames: HashMap<SteamId, String>,
+    nickname_ready: bool,
+    nickname_pending: Option<NicknamePending>,
     /// Download region the player picked (overrides the login's region).
     download_cell: Option<u32>,
     /// Steam Cloud: where `userdata` is, and games the player turned it off for.
@@ -9936,6 +9987,8 @@ async fn online(
         download_cell: None,
         names_asked: Default::default(),
         nicknames: Default::default(),
+        nickname_ready:false,
+        nickname_pending:None,
         download_host: None,
         steam_root: None,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -12332,15 +12385,38 @@ async fn online(
                     });
                 }
                 Some(Command::SetNickname { steam_id, nickname }) => {
-                    let nick = nickname.clone().unwrap_or_default();
-                    let _ = st.conn.send(emsg::AM_CLIENT_SET_PLAYER_NICKNAME, &CMsgClientSetPlayerNickname { steamid: Some(steam_id), nickname: Some(nick) });
-                    match nickname.filter(|n| !n.is_empty()) {
-                        Some(n) => st.nicknames.insert(steam_id, n),
-                        None => st.nicknames.remove(&steam_id),
-                    };
-                    let entry = st.personas.entry(steam_id).or_insert_with(|| Persona { steam_id, ..Default::default() });
-                    entry.nickname = st.nicknames.get(&steam_id).cloned();
-                    sink(Event::Personas(vec![entry.clone()]));
+                    // Legacy desktop sender remains, but only provider lists
+                    // may publish the nickname. Do not overwrite the live
+                    // native ticket while it awaits an observation.
+                    st.expire_nickname();
+                    if st.live_social() && st.friends.get(&steam_id) == Some(&Relationship::Friend)
+                        && st.nickname_pending.is_none() {
+                        let _ = st.conn.send(emsg::AM_CLIENT_SET_PLAYER_NICKNAME,
+                            &CMsgClientSetPlayerNickname { steamid: Some(steam_id), nickname: Some(nickname.unwrap_or_default()) });
+                    }
+                }
+                Some(Command::SetNicknameScoped(request)) => {
+                    st.expire_nickname();
+                    if let Some(reply) = request.claim() {
+                        let allowed = st.live_social() && st.account!="demo" && st.nickname_ready
+                            && st.voice.friends_ready && request.owner==st.me && request.login==st.launch_epoch
+                            && st.friends.get(&request.friend)==Some(&Relationship::Friend)
+                            && st.nicknames.get(&request.friend)==request.expected.as_ref()
+                            && st.nickname_pending.is_none();
+                        if !allowed {
+                            let _=reply.send(crate::NicknameOutcome::Rejected);
+                        } else {
+                            let body=CMsgClientSetPlayerNickname { steamid:Some(request.friend),
+                                nickname:Some(request.desired.clone().unwrap_or_default()) };
+                            if st.conn.send(emsg::AM_CLIENT_SET_PLAYER_NICKNAME,&body).is_err() {
+                                let _=reply.send(crate::NicknameOutcome::Rejected);
+                            } else {
+                                st.nickname_pending=Some(NicknamePending { owner: st.me, login:st.launch_epoch,
+                                    generation:st.generation,friend:request.friend,desired:request.desired,
+                                    until:std::time::Instant::now()+std::time::Duration::from_secs(15),reply });
+                            }
+                        }
+                    }
                 }
                 Some(Command::BlockFriend { steam_id, block }) => st.with_web(chat_sink, move |web, sink| async move {
                     let result = match web {
@@ -14636,6 +14712,7 @@ impl Online {
                     category_valid,&friend_request_touched,&self.friends) {
                     sink(Event::FriendGroupsRead(receipt));
                 }
+                self.expire_nickname();
                 let scope = self.friend_request_scope().filter(|_| friend_request_roster_valid);
                 if let Some(roster) = self.friend_requests.observe(scope, !list.bincremental(),
                     &friend_request_touched, &self.friends, std::time::Instant::now())
@@ -14656,6 +14733,10 @@ impl Online {
             emsg::CLIENT_PLAYER_NICKNAME_LIST => {
                 let list: CMsgClientPlayerNicknameList = p.body()?;
                 let removal = list.removal();
+                let full = !list.incremental() && !removal;
+                let mut seen=std::collections::BTreeSet::new();
+                let valid=list.nicknames.iter().all(|n| n.steamid()!=0 && seen.insert(n.steamid()));
+                if !valid || full {self.nickname_ready=valid && self.live_social();}
                 // A replacement list also clears nicknames omitted by Steam.
                 let mut touched: std::collections::BTreeSet<SteamId> = if !list.incremental() && !removal {
                     std::mem::take(&mut self.nicknames).into_keys().collect()
@@ -14672,7 +14753,7 @@ impl Online {
                     }
                 }
                 let mut changed = Vec::new();
-                for id in touched {
+                for &id in &touched {
                     let nick = self.nicknames.get(&id);
                     if self.personas.get(&id).and_then(|p| p.nickname.as_ref()) != nick {
                         let entry = self.personas.entry(id).or_insert_with(|| Persona { steam_id: id, ..Default::default() });
@@ -14681,6 +14762,13 @@ impl Online {
                     }
                 }
                 publish_visible_personas(changed, sink);
+                self.expire_nickname();
+                if valid && self.nickname_ready && self.live_social() && self.nickname_pending.as_ref().is_some_and(|pending|
+                    pending.observes(full,&touched,&self.nicknames)) {
+                    if let Some(pending)=self.nickname_pending.take() {
+                        let _=pending.reply.send(crate::NicknameOutcome::Observed);
+                    }
+                }
             }
             emsg::CLIENT_PERSONA_STATE => {
                 let msg: CMsgClientPersonaState = p.body()?;
@@ -15058,6 +15146,17 @@ impl Online {
             self.web.clone(),self.refresh_token.clone());
     }
 
+    fn expire_nickname(&mut self) {
+        if self.nickname_pending.as_ref().is_some_and(|p| !self.live_social() || !self.voice.friends_ready ||
+            !p.current(self.me,self.launch_epoch,self.generation,self.friends.get(&p.friend),std::time::Instant::now())) {
+            if let Some(p)=self.nickname_pending.take() { let _=p.reply.send(crate::NicknameOutcome::Unknown); }
+        }
+    }
+
+    fn retire_nickname(&mut self) {
+        self.nickname_ready=false;
+        if let Some(p)=self.nickname_pending.take() {let _=p.reply.send(crate::NicknameOutcome::Unknown);}
+    }
     fn live_social(&self) -> bool {
         social_transport(self.link, self.me, self.conn.steam_id(), self.conn.is_logged_on() && !self.conn.is_closed())
     }
@@ -18748,6 +18847,7 @@ impl Online {
             self.publish_held(sink);
         }
         crate::state::retire_presence(self.me, self.personas.values_mut());
+        self.retire_nickname();
         self.conn = Connection::closed();
         let _ = self.conn_tx.send(self.conn.clone());
         self.wishlist_category_notifications.retire_transport();
@@ -18779,6 +18879,7 @@ impl Online {
     fn reconnected(&mut self, conn: Connection, info: Logon, sink: &Sink) {
         tracing::info!("reconnected to Steam");
         self.inspection_epoch.retire();
+        self.retire_nickname();
         self.conn = conn;
         let _ = self.conn_tx.send(self.conn.clone());
         self.wishlist_category_notifications.retire_transport();

@@ -216,6 +216,55 @@ pub struct VerifyQaEpoch {
     pub(crate) login: std::num::NonZeroU64,
     pub(crate) ui: std::num::NonZeroU64,
 }
+/// A scoped nickname edit is not successful until the Steam nickname list
+/// reports the requested value. No nickname text belongs in Debug/receipts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NicknameOutcome { Observed, Rejected, Unknown }
+
+#[derive(Clone)]
+pub struct NicknameEditRequest {
+    owner: SteamId,
+    login: u64,
+    friend: SteamId,
+    expected: Option<String>,
+    desired: Option<String>,
+    reply: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<NicknameOutcome>>>>,
+}
+
+impl NicknameEditRequest {
+    fn claim(&self) -> Option<tokio::sync::oneshot::Sender<NicknameOutcome>> {
+        self.reply.lock().ok()?.take().filter(|sender| !sender.is_closed())
+    }
+}
+
+pub struct NicknameEditPending(tokio::sync::oneshot::Receiver<NicknameOutcome>);
+impl NicknameEditPending {
+    pub fn poll(&mut self) -> Option<NicknameOutcome> {
+        match self.0.try_recv() {
+            Ok(result) => Some(result),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => Some(NicknameOutcome::Unknown),
+        }
+    }
+}
+#[test]
+fn w52_nickname_request_claim_is_once_and_debug_does_not_reveal_draft() {
+    let (reply,received)=tokio::sync::oneshot::channel();
+    let request=NicknameEditRequest { owner:7,login:8,friend:9,expected:Some("previous-fixture".into()),
+        desired:Some("private-fixture".into()),reply:Arc::new(std::sync::Mutex::new(Some(reply))) };
+    assert_eq!(format!("{:?}",Command::SetNicknameScoped(request.clone())),"SetNicknameScoped");
+    assert_eq!(format!("{:?}",Command::SetNickname{steam_id:9,nickname:Some("private-fixture".into())}),"SetNickname");
+    let sender=request.claim().unwrap();
+    assert!(request.clone().claim().is_none());
+    let mut pending=NicknameEditPending(received);
+    assert_eq!(pending.poll(),None);
+    assert!(sender.send(NicknameOutcome::Observed).is_ok());
+    assert_eq!(pending.poll(),Some(NicknameOutcome::Observed));
+    let (reply,received)=tokio::sync::oneshot::channel();
+    drop(received);
+    let revoked=NicknameEditRequest{reply:Arc::new(std::sync::Mutex::new(Some(reply))),..request};
+    assert!(revoked.claim().is_none());
+}
 /// Anonymous observation identity, not an authorization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VerifyQaRequest {
@@ -1345,6 +1394,7 @@ pub enum Command {
     DecideFriendRequest(FriendRequestAction),
     /// Set (or clear, with `None`) your nickname for someone.
     SetNickname { steam_id: SteamId, nickname: Option<String> },
+    SetNicknameScoped(NicknameEditRequest),
     /// Block (or unblock) all communication with someone.
     BlockFriend { steam_id: SteamId, block: bool },
     /// Ask a game server about itself ("ip:port").
@@ -1910,7 +1960,8 @@ impl std::fmt::Debug for Command {
             Command::AddFriend { steam_id } => f.debug_struct("AddFriend").field("steam_id", steam_id).finish(),
             Command::RemoveFriend { steam_id } => f.debug_struct("RemoveFriend").field("steam_id", steam_id).finish(),
             Command::DecideFriendRequest(_) => f.debug_struct("DecideFriendRequest").finish_non_exhaustive(),
-            Command::SetNickname { steam_id, nickname } => f.debug_struct("SetNickname").field("steam_id", steam_id).field("nickname", nickname).finish(),
+            Command::SetNickname { .. } => f.write_str("SetNickname"),
+            Command::SetNicknameScoped(_) => f.write_str("SetNicknameScoped"),
             Command::BlockFriend { steam_id, block } => f.debug_struct("BlockFriend").field("steam_id", steam_id).field("block", block).finish(),
             Command::QueryServer { addr } => f.debug_struct("QueryServer").field("addr", addr).finish(),
             Command::BrowseGameServers { request_id, filter, max } => f.debug_struct("BrowseGameServers").field("request_id", request_id).field("filter", filter).field("max", max).finish(),
@@ -4914,6 +4965,21 @@ impl Client {
             && self.send_with_review(Command::SyncWorkshopScoped(ticket), None)
     }
 
+    /// Explicit edit only. The actor independently compares the current
+    /// authoritative nickname and relationship on this login/transport.
+    pub fn try_set_nickname(&self, owner: SteamId, login: u64, friend: SteamId,
+        expected: Option<String>, desired: Option<String>) -> Option<NicknameEditPending> {
+        if owner == 0 || login == 0 || friend == 0 || friend == owner || expected == desired
+            || desired.as_ref().is_some_and(|s| s.is_empty() || s.len()>512 || s.chars().any(char::is_control)) {
+            return None;
+        }
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None; };
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let request = NicknameEditRequest { owner, login, friend, expected, desired,
+            reply: Arc::new(std::sync::Mutex::new(Some(sender))) };
+        tx.send(session::Queued::new(Command::SetNicknameScoped(request), inbox)).ok()?;
+        Some(NicknameEditPending(receiver))
+    }
     pub fn send(&self, cmd: Command) {
         let cmd = match cmd {
             Command::LoadStoreRecommendations { ticket } => {
@@ -4928,7 +4994,7 @@ impl Client {
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(&cmd, Command::ManualDownloadScoped(_)) { return; } // engine-owned manual API
-        if matches!(&cmd, Command::DecideFriendRequest(_)) { return; }
+        if matches!(&cmd, Command::DecideFriendRequest(_) | Command::SetNicknameScoped(_)) { return; }
         if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_) | Command::NotificationPreferences(_) | Command::WishlistCategoryNotifications(_) | Command::PrivateApps(_) | Command::ReadChatPolicy(_) | Command::ReadBigPictureGroup(_)) { return; } // use deliberate scoped APIs above
         if matches!(&cmd, Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
             | Command::LoginPassword { .. } | Command::StartOffline { .. })
