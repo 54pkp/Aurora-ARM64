@@ -416,6 +416,7 @@ pub(crate) enum RearBindingOrigin {
     Initial,
     ReadUnavailable,
     ScopeUnavailable,
+    SourcePreview,
     SavedUnverified,
     EndpointProven,
 }
@@ -425,6 +426,7 @@ impl RearBindingOrigin {
             Self::Initial=>t!("Not saved"),
             Self::ReadUnavailable=>t!("Readback unavailable"),
             Self::ScopeUnavailable=>t!("Source layout unavailable"),
+            Self::SourcePreview=>t!("Preview only. No settings will be written."),
             Self::SavedUnverified | Self::EndpointProven=>t!("Saved layout. Runtime bindings not verified."),
         }
     }
@@ -446,7 +448,8 @@ pub(crate) struct ControllerQuickSummary {
     pub r5_subcommand: Option<String>,
     pub r5_sub_proof: Option<Id>,
     pub action_set_reason: Option<&'static str>,
-    pub gyro_mode: &'static str,
+    pub gyro_mode: String,
+    pub gyro_note: Option<&'static str>,
     /// Current same-frame scoped edit/explicit selection qualification, not a
     /// live sample or calibration receipt.
     pub gyro_proof: Option<Id>,
@@ -457,6 +460,19 @@ pub(crate) struct ControllerQuickSummary {
     pub active_action_set: Option<usize>,
     pub saved_layout: Option<ControllerSavedLayout>,
     pub axes: Option<ControllerQuickAxes>,
+}
+
+impl ControllerQuickSummary {
+    // A truthfully shown source is not permission to author its values.
+    pub(crate) fn rear_bindings_editable(&self) -> bool {
+        self.extended_buttons_enabled && self.rear_scope_proof.is_some()
+            && matches!(self.rear_origin, RearBindingOrigin::Initial
+                | RearBindingOrigin::SavedUnverified | RearBindingOrigin::EndpointProven)
+    }
+
+    fn extended_toggle_available(&self) -> bool {
+        !matches!(self.rear_origin, RearBindingOrigin::ReadUnavailable | RearBindingOrigin::SourcePreview)
+    }
 }
 
 pub(crate) const OVERVIEW_PADDLES: [&str; 4] = ["L4", "R4", "L5", "R5"];
@@ -1246,40 +1262,31 @@ fn r5_sub_geometry(p: &egui::Painter, left:f32, y:f32, card_w:f32, card_h:f32,
     R5SubGeometry {card,sub,gear,arrow,badge,height:gear.bottom().max(card.bottom())-y}
 }
 
-fn rear_binding_available(quick: &ControllerQuickSummary, editable: bool) -> bool {
-    editable && quick.extended_buttons_enabled
-        && !matches!(quick.rear_origin, RearBindingOrigin::ScopeUnavailable | RearBindingOrigin::ReadUnavailable)
+fn rear_binding_labels(quick: &ControllerQuickSummary) -> [&str; 4] {
+    std::array::from_fn(|slot| quick.rear_bindings[slot].as_str())
 }
 
-fn rear_binding_labels(quick: &ControllerQuickSummary, editable: bool) -> [&str; 4] {
-    if quick.rear_origin == RearBindingOrigin::Initial {
-        // The switch owns "Not saved". An initial row offers a real editor,
-        // not a displayed binding or a claim that the default was saved.
-        [if rear_binding_available(quick, editable) { t!("Edit binding") } else { t!("Unavailable") }; 4]
-    } else {
-        std::array::from_fn(|slot| quick.rear_bindings[slot].as_str())
-    }
-}
-
-fn r5_sub_label(quick:&ControllerQuickSummary)->&str {
-    quick.r5_subcommand.as_deref()
-        .filter(|_| rear_binding_available(quick, true) && quick.r5_sub_proof.is_some())
-        .unwrap_or_else(|| match quick.rear_origin {
-            RearBindingOrigin::ReadUnavailable=>t!("Readback unavailable"),
-            _=>t!("Unavailable"),
-        })
-}
-
-fn extended_overview_caption(quick:&ControllerQuickSummary)->String{
-    let title=t!("Enable Extended Buttons");
+fn extended_overview_note(quick: &ControllerQuickSummary, editable: bool) -> String {
+    let status = quick.rear_origin.label();
     match quick.rear_origin {
-        RearBindingOrigin::Initial=>format!("{title} · {} · {}",t!("Default"),quick.rear_origin.label()),
-        RearBindingOrigin::EndpointProven=>format!("{title} · {} · {}",t!("Controller connected"),quick.rear_origin.label()),
-        _=>format!("{title} · {}",quick.rear_origin.label()),
+        RearBindingOrigin::SavedUnverified | RearBindingOrigin::EndpointProven => {
+            let enabled = if quick.extended_buttons_enabled { t!("On") } else { t!("Off") };
+            if editable && quick.rear_scope_proof.is_some() {
+                format!("{enabled} \u{00b7} {status}")
+            } else {
+                format!("{enabled} \u{00b7} {status} \u{00b7} {}", t!("Read only"))
+            }
+        }
+        RearBindingOrigin::Initial if !editable || quick.rear_scope_proof.is_none() =>
+            format!("{status} \u{00b7} {}", t!("Read only")),
+        RearBindingOrigin::Initial | RearBindingOrigin::ReadUnavailable
+            | RearBindingOrigin::ScopeUnavailable | RearBindingOrigin::SourcePreview => status.to_owned(),
     }
 }
-fn rear_grid_visible(quick:&ControllerQuickSummary)->bool {
-    quick.extended_buttons_enabled || quick.rear_origin==RearBindingOrigin::ReadUnavailable
+
+fn rear_grid_visible(quick: &ControllerQuickSummary) -> bool {
+    quick.extended_buttons_enabled
+        || matches!(quick.rear_origin, RearBindingOrigin::ReadUnavailable | RearBindingOrigin::SourcePreview)
 }
 
 /// A regular rear cell keeps its stable focus ID for directional navigation
@@ -1362,7 +1369,7 @@ pub(crate) fn take_overview_paddle_witness(
         seen
     });
     axis_review_input_live(ui) && ui.clip_rect().contains_rect(rect)
-        && rear_binding_available(quick, true) && quick.rear_scope_proof.is_some()
+        && quick.rear_bindings_editable()
         && seen == Some(OverviewPaddleWitness {
             frame: ui.ctx().cumulative_frame_nr(), opener, rect,
             projection: overview_rear_grid_proof(ui, app, Some(observed), quick),
@@ -1856,22 +1863,22 @@ fn w34_axis_review_witness_rejects_stale_or_discarded_draw(){
 }
 
 struct OdinOverviewLayout {
-    status: std::sync::Arc<egui::Galley>,
+    status: Option<std::sync::Arc<egui::Galley>>,
     reason: std::sync::Arc<egui::Galley>,
     button_h: f32,
     height: f32,
 }
 
 fn odin_overview_layout(p: &egui::Painter, width: f32, s: f32, card_h: f32,
-    motion: OdinMotionOverview) -> OdinOverviewLayout {
-    let status = p.layout(motion.status.into(), w::font(16.0*s),
-        SpPalette::HIGH_EMPHASIS, width.max(1.0));
+    motion: OdinMotionOverview, status_in_gyro_card: bool) -> OdinOverviewLayout {
+    let status = (!status_in_gyro_card).then(|| p.layout(motion.status.into(), w::font(16.0*s),
+        SpPalette::HIGH_EMPHASIS, width.max(1.0)));
     let reason = p.layout(motion.reason.into(), w::font(14.0*s),
         SpPalette::GREYNEUTRAL_11, width.max(1.0));
     let label = p.layout(t!("Controller settings").into(), w::font(16.0*s),
         SpPalette::HIGH_EMPHASIS, (width-12.0*s).max(1.0));
     let button_h = card_h.max(label.size().y+12.0*s);
-    let height = status.size().y+reason.size().y+12.0*s
+    let height = status.as_ref().map_or(0.0, |g| g.size().y+3.0*s)+reason.size().y+9.0*s
         + if motion.settings.is_some() { button_h+6.0*s } else { 0.0 };
     OdinOverviewLayout { status, reason, button_h, height }
 }
@@ -1921,20 +1928,24 @@ fn draw_overview_quick(
     y += sets.height + reason.map_or(0.0, |reason| reason.extra_height) + 12.0 * s;
 
     // The switch is the persisted per-game preference, not a hardware status.
-    let label=extended_overview_caption(quick);
-    let toggle_layout=overview_paint::extended_card_layout(&p,left,y,width,s,&label);
+    let label=t!("Enable Extended Buttons");
+    let editable=model.can_edit&&ui.is_enabled();
+    let note=extended_overview_note(quick,editable);
+    let toggle_layout=overview_paint::extended_card_layout(&p,left,y,width,s,label,Some(&note));
     let toggle=toggle_layout.card;
     let visible = toggle.intersect(clip);
     let toggle_id = overview_extended_buttons_id(model.app_id);
-    let rear_editable = rear_binding_available(quick, model.can_edit && ui.is_enabled());
+    let actionable=editable&&quick.extended_toggle_available();
+    let rear_editable=editable&&quick.rear_bindings_editable();
     let sub_editable = rear_editable && quick.r5_sub_proof.is_some() && quick.r5_subcommand.is_some();
     if ui.is_enabled() && focus.current.is_some_and(|current|
-        (!sub_editable && (current == overview_r5_commands_id(model.app_id)
+        (!actionable && current == toggle_id)
+        || (!sub_editable && (current == overview_r5_commands_id(model.app_id)
             || current == overview_r5_subcommand_id(model.app_id)))
         || (!rear_editable && (0..4).any(|slot| [false, true].into_iter()
             .any(|gear| current == overview_paddle_id(model.app_id, slot, gear)))))
     {
-        focus.current = if model.can_edit && quick.rear_origin != RearBindingOrigin::ReadUnavailable {
+        focus.current = if actionable {
             Some(toggle_id)
         } else {
             Some(overview_entry_focus(model.app_id, model.can_edit, model.can_view))
@@ -1944,8 +1955,7 @@ fn draw_overview_quick(
     // Keep the original focus ID and exact card admission; the production
     // ToggleMotion state still follows the confirmed preference, not an
     // optimistic click. Only the surface differs from flat properties rows.
-    let actionable=model.can_edit&&ui.is_enabled()&&quick.rear_origin!=RearBindingOrigin::ReadUnavailable;
-    let display_enabled=quick.extended_buttons_enabled && quick.rear_origin!=RearBindingOrigin::ReadUnavailable;
+    let display_enabled=quick.extended_buttons_enabled && quick.extended_toggle_available();
     let toggle_stable=rear_sub_witness(ui,toggle_id,toggle,clip,projection,actionable,false);
     // Retain immediate directional confirmation, but never reinterpret a
     // release of a contact held over another controller/bank/expanded state.
@@ -1970,11 +1980,11 @@ fn draw_overview_quick(
     // A missing/failed read has no committed switch endpoint. Draw its
     // neutral center, not an invented blue On or settled Off. Explicit
     // first edit still receives the original default seed through its gate.
-    let (thumb,rail)=if matches!(quick.rear_origin,RearBindingOrigin::Initial|RearBindingOrigin::ReadUnavailable) {
+    let (thumb,rail)=if !quick.extended_toggle_available() || quick.rear_origin==RearBindingOrigin::Initial {
         (0.5,0.0)
     } else {(thumb,rail)};
     let high_contrast=ui.ctx().data(|d|d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
-    overview_paint::paint_extended_card(&p,&toggle_layout,&label,display_enabled,
+    overview_paint::paint_extended_card(&p,&toggle_layout,label,Some(&note),display_enabled,
         actionable,focused,glow,high_contrast,thumb,rail,s);
     if actionable && visible.contains_rect(toggle) && ui.clip_rect().contains_rect(toggle)
         && activated && !focus.moved && (!positional_release || toggle_stable) {
@@ -1986,7 +1996,7 @@ fn draw_overview_quick(
         let rear_proof = projection;
         let opener_projection = overview_rear_grid_proof(ui, model.app_id, model.observed, quick);
         let card_w = (width - gap * (cols - 1) as f32) / cols as f32;
-        let binding_labels = rear_binding_labels(quick, model.can_edit && ui.is_enabled());
+        let binding_labels = rear_binding_labels(quick);
         let (rear_card_h,key_h,rear_h,inline_gear)=measured_rear_grid(&p,card_w,card_h,gap,s,&binding_labels);
         let (inset,tag_size,key_l,key_r,show_tag)=rear_binding_span(card_w,s,inline_gear);
         for (slot, &label) in OVERVIEW_PADDLES.iter().enumerate() {
@@ -2030,37 +2040,40 @@ fn draw_overview_quick(
             }
         }
         y += (4 / cols) as f32 * (rear_h + gap);
-        let label=r5_sub_label(quick);
-        let sub=r5_sub_geometry(&p,left,y,card_w,card_h,gap,s,label);
-        p.rect_filled(sub.card.union(sub.gear),paint::radius(2.0*s),bg);
-        if let Some(arrow)=sub.arrow {
-            let tip=pos2(arrow.right(),arrow.center().y+4.0*s);
-            let stroke=egui::Stroke::new(2.0*s,SpPalette::GREYNEUTRAL_11);
-            p.add(egui::Shape::line(vec![arrow.left_top()+vec2(1.0*s,2.0*s),
-                pos2(arrow.left()+1.0*s,tip.y),tip],stroke));
-            p.line_segment([tip-vec2(7.0*s,6.0*s),tip],stroke);
-            p.line_segment([tip-vec2(7.0*s,-6.0*s),tip],stroke);
+        if let Some(label)=quick.r5_subcommand.as_deref() {
+            let sub=r5_sub_geometry(&p,left,y,card_w,card_h,gap,s,label);
+            p.rect_filled(sub.card.union(sub.gear),paint::radius(2.0*s),bg);
+            if let Some(arrow)=sub.arrow {
+                let tip=pos2(arrow.right(),arrow.center().y+4.0*s);
+                let stroke=egui::Stroke::new(2.0*s,SpPalette::GREYNEUTRAL_11);
+                p.add(egui::Shape::line(vec![arrow.left_top()+vec2(1.0*s,2.0*s),
+                    pos2(arrow.left()+1.0*s,tip.y),tip],stroke));
+                p.line_segment([tip-vec2(7.0*s,6.0*s),tip],stroke);
+                p.line_segment([tip-vec2(7.0*s,-6.0*s),tip],stroke);
+            }
+            if let Some(badge)=sub.badge {
+                p.rect_filled(badge,paint::radius(2.0*s),egui::Color32::WHITE);
+                paint::line(&p,badge.center(),Align2::CENTER_CENTER,"R5",w::font_bold(13.0*s),SpPalette::FOCUS_INK,badge.width());
+            }
+            let prefixed=sub.badge.is_none().then(||format!("R5 · {label}"));
+            let proof=projection.with((quick.r5_sub_proof,quick.r5_subcommand.as_deref()));
+            if quick_control_guarded(ui,focus,clip,overview_r5_subcommand_id(model.app_id),sub.sub,
+                prefixed.as_deref().unwrap_or(label),Some(label),if sub_editable { field } else { bg },false,
+                sub_editable&&sub.sub.width()>=paint::MIN_HIT_TARGET_PX,s,Some(proof)) {
+                offer_overview_paddle(ui, intent, model.app_id, 3, PaddleSource::Subcommand, sub.sub, opener_projection);
+            }
+            if sub_editable && sub.gear.width()>=paint::MIN_HIT_TARGET_PX
+                && quick_control_visual(ui,focus,clip,overview_r5_commands_id(model.app_id),sub.gear,
+                t!("Edit binding"),Some(t!("Edit binding")),field,false,true,s,Some(proof),
+                Some(overview_paint::OverviewIcon::Gear)) {
+                offer_overview_paddle(ui, intent, model.app_id, 3, PaddleSource::Commands, sub.gear, opener_projection);
+            }
+            y += sub.height + gap;
         }
-        if let Some(badge)=sub.badge {
-            p.rect_filled(badge,paint::radius(2.0*s),egui::Color32::WHITE);
-            paint::line(&p,badge.center(),Align2::CENTER_CENTER,"R5",w::font_bold(13.0*s),SpPalette::FOCUS_INK,badge.width());
-        }
-        let prefixed=sub.badge.is_none().then(||format!("R5 · {label}"));
-        let proof=projection.with((quick.r5_sub_proof,quick.r5_subcommand.as_deref()));
-        if quick_control_guarded(ui,focus,clip,overview_r5_subcommand_id(model.app_id),sub.sub,
-            prefixed.as_deref().unwrap_or(label),Some(label),if sub_editable { field } else { bg },false,
-            sub_editable&&sub.sub.width()>=paint::MIN_HIT_TARGET_PX,s,Some(proof)) {
-            offer_overview_paddle(ui, intent, model.app_id, 3, PaddleSource::Subcommand, sub.sub, opener_projection);
-        }
-        if sub_editable && sub.gear.width()>=paint::MIN_HIT_TARGET_PX
-            && quick_control_visual(ui,focus,clip,overview_r5_commands_id(model.app_id),sub.gear,
-            t!("Edit binding"),Some(t!("Edit binding")),field,false,true,s,Some(proof),
-            Some(overview_paint::OverviewIcon::Gear)) {
-            offer_overview_paddle(ui, intent, model.app_id, 3, PaddleSource::Commands, sub.gear, opener_projection);
-        }
-        y += sub.height + gap;
     }
-    let gyro=overview_paint::overview_gyro_layout(&p,left,y,width,s,card_h,t!("Gyro behavior"),quick.gyro_mode);
+    let gyro_editable=editable && quick.gyro_proof.is_some();
+    let gyro=overview_paint::overview_gyro_layout(&p,left,y,width,s,card_h,
+        t!("Gyro behavior"),quick.gyro_note,&quick.gyro_mode,gyro_editable);
     let gyro_row=gyro.card;
     p.rect_filled(gyro_row, paint::radius(2.0 * s), bg);
     let painted_gyro=gyro_row.intersect(clip).intersect(ui.clip_rect()).intersect(p.clip_rect());
@@ -2068,16 +2081,23 @@ fn draw_overview_quick(
         crate::shell::protect_visible_controller_row(ui.ctx(),painted_gyro);
     }
     let choice=gyro.choice;
-    let gyro_available = model.can_edit && ui.is_enabled() && quick.gyro_proof.is_some()
-        && choice.width() >= paint::MIN_HIT_TARGET_PX;
+    let gyro_available = gyro_editable && choice.width() >= paint::MIN_HIT_TARGET_PX;
+    if ui.is_enabled() && !gyro_available && focus.current == Some(overview_gyro_id(model.app_id)) {
+        focus.current=Some(overview_entry_focus(model.app_id,model.can_edit,model.can_view));
+        focus.moved=true;
+    }
     overview_paint::paint_controller_label(&p,gyro.label,t!("Gyro behavior"),w::font(16.0*s),
         SpPalette::HIGH_EMPHASIS,Align2::LEFT_CENTER);
+    if let Some((rect,note))=gyro.note.zip(quick.gyro_note){
+        overview_paint::paint_controller_label(&p,rect,note,w::font(13.0*s),
+            SpPalette::GREYNEUTRAL_11,Align2::LEFT_CENTER);
+    }
     // The whole choice remains the hit target, but value and caret have distinct
     // paint bounds. The card can expand without changing the proof or action.
     let gyro_target=quick_control_guarded(ui,focus,clip,overview_gyro_id(model.app_id),choice,"",
-        Some(t!("Gyro behavior")),field,false,gyro_available,s,
+        Some(&quick.gyro_mode),if gyro_available {field} else {bg},false,gyro_available,s,
         Some(projection.with(quick.gyro_proof)));
-    overview_paint::paint_controller_label(&p,gyro.value,quick.gyro_mode,w::font(16.0*s),
+    overview_paint::paint_controller_label(&p,gyro.value,&quick.gyro_mode,w::font(16.0*s),
         if gyro_available {overview_paint::QUICK_CARD_INK}else{SpPalette::GREYNEUTRAL_11},Align2::LEFT_CENTER);
     if gyro_target {
         if let Some(proof)=quick.gyro_proof.filter(|_|axis_review_input_live(ui)){
@@ -2110,9 +2130,11 @@ fn draw_overview_quick(
         y += card_h + gap;
     }
     if let Some(motion) = quick.odin_overview {
-        let layout=odin_overview_layout(&p,width,s,card_h,motion);
-        p.galley(pos2(left,y),layout.status.clone(),SpPalette::HIGH_EMPHASIS);
-        let reason_y=y+layout.status.size().y+3.0*s;
+        let layout=odin_overview_layout(&p,width,s,card_h,motion,quick.gyro_mode==motion.status);
+        let reason_y=y+layout.status.as_ref().map_or(0.0, |g| g.size().y+3.0*s);
+        if let Some(status)=layout.status {
+            p.galley(pos2(left,y),status,SpPalette::HIGH_EMPHASIS);
+        }
         p.galley(pos2(left,reason_y),layout.reason.clone(),SpPalette::GREYNEUTRAL_11);
         if let Some(proof)=motion.settings {
             let row=Rect::from_min_size(pos2(left,reason_y+layout.reason.size().y+3.0*s),vec2(width,layout.button_h));
@@ -2234,21 +2256,25 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode_with_device_gear(
     });
     let actual_quick_h = if let Some((quick, sets, reason)) = &quick_flow {
         let (cols, gap, _, _, card_h) = quick_geometry(quick_width, s);
+        let editable=model.can_edit&&ui.is_enabled();
+        let note=extended_overview_note(quick,editable);
         let toggle_h=overview_paint::extended_card_layout(&p,quick_left,0.0,quick_width,s,
-            &extended_overview_caption(quick)).card.height();
+            t!("Enable Extended Buttons"),Some(&note)).card.height();
         let card_w = (quick_width - gap * (cols - 1) as f32) / cols as f32;
-        let binding_labels = rear_binding_labels(quick, model.can_edit && ui.is_enabled());
+        let binding_labels = rear_binding_labels(quick);
         let (_,_,rear_card_h,_)=measured_rear_grid(&p,card_w,card_h,gap,s,&binding_labels);
         let rear_h = if rear_grid_visible(quick) {
             (4 / cols) as f32 * (rear_card_h + gap)
-                + r5_sub_geometry(&p,quick_left,0.0,card_w,card_h,gap,s,r5_sub_label(quick)).height + gap
+                + quick.r5_subcommand.as_deref().map_or(0.0, |label|
+                    r5_sub_geometry(&p,quick_left,0.0,card_w,card_h,gap,s,label).height + gap)
         } else { 0.0 };
         let gyro_h=overview_paint::overview_gyro_layout(&p,quick_left,0.0,quick_width,s,card_h,
-            t!("Gyro behavior"),quick.gyro_mode).card.height();
+            t!("Gyro behavior"),quick.gyro_note,&quick.gyro_mode,editable&&quick.gyro_proof.is_some()).card.height();
         sets.height + reason.as_ref().map_or(0.0, |reason| reason.extra_height)
             + 12.0 * s + toggle_h + gap + rear_h + gyro_h + 16.0 * s
             + if quick.odin_test.is_some() { card_h + gap } else { 0.0 }
-            + quick.odin_overview.map_or(0.0,|motion|odin_overview_layout(&p,quick_width,s,card_h,motion).height)
+            + quick.odin_overview.map_or(0.0,|motion|odin_overview_layout(
+                 &p,quick_width,s,card_h,motion,quick.gyro_mode==motion.status).height)
             + quick.axes.map_or(0.0,|_|overview_paint::overview_axes_height(s)
                 + overview_axis_note(&p,quick_width,s).size().y+8.0*s)
     } else { 0.0 };
@@ -2666,7 +2692,7 @@ mod tests {
             can_open_calibration:false,rumble_enabled:false,
             quick:Some(ControllerQuickSummary{extended_buttons_enabled:false, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:None,
                 rear_bindings:["A","B","X","Y"].map(str::to_owned),r5_subcommand:None,r5_sub_proof:None,
-                action_set_reason:Some(t!("Read only")),gyro_mode:t!("Input unavailable"),gyro_proof:None, odin_test:None, odin_overview: None,
+                action_set_reason:Some(t!("Read only")),gyro_mode:t!("Input unavailable").to_owned(), gyro_note:None, gyro_proof:None, odin_test:None, odin_overview: None,
                 action_sets:vec![ActionSetPill{proof:None,label:"Verified source set".into()}],
                 active_action_set:None,saved_layout:None,axes:None}),
         };
@@ -2716,7 +2742,7 @@ mod tests {
                 can_open_calibration:false,rumble_enabled:false,
                 quick:Some(ControllerQuickSummary{extended_buttons_enabled:false, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:None,
                     rear_bindings:["A","B","X","Y"].map(str::to_owned),r5_subcommand:None,r5_sub_proof:None,
-                    action_set_reason:Some(t!("No source layout")),gyro_mode:t!("Checking…"),gyro_proof:None, odin_test:None, odin_overview: None,
+                    action_set_reason:Some(t!("No source layout")),gyro_mode:t!("Checking…").to_owned(), gyro_note:None, gyro_proof:None, odin_test:None, odin_overview: None,
                     action_sets:vec![],active_action_set:None,saved_layout:None,axes:None}),
             };
             let id=overview_action_set_id(fixture.app_id,None);
@@ -2790,8 +2816,7 @@ mod tests {
                     r5_subcommand: None,
                     r5_sub_proof: None,
                     action_set_reason: reason,
-                    gyro_mode: t!("Input unavailable"),
-                    gyro_proof: None,
+                    gyro_mode: t!("Input unavailable").to_owned(), gyro_note:None, gyro_proof: None,
                     odin_test: None, odin_overview: None,
                     action_sets: if readable {
                         vec![ActionSetPill { proof: None, label: "Real source set".into() }]
@@ -2852,7 +2877,7 @@ mod tests {
                 extended_buttons_enabled: true, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:None,
                 rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
                 r5_subcommand: Some(t!("Add command").into()), r5_sub_proof: Some(Id::new("synthetic-r5-scope")), action_set_reason: None,
-                gyro_mode: "Off", gyro_proof: None, odin_test: None, odin_overview: None, action_sets: test_action_sets(), active_action_set: Some(1), saved_layout: None, axes: None,
+                gyro_mode: "Off".to_owned(), gyro_note:None, gyro_proof: None, odin_test: None, odin_overview: None, action_sets: test_action_sets(), active_action_set: Some(1), saved_layout: None, axes: None,
             }),
         };
         for (point, expected) in [
@@ -2957,7 +2982,7 @@ mod tests {
                 can_open_calibration:false,rumble_enabled:false,quick:Some(ControllerQuickSummary{
                     extended_buttons_enabled:false,rear_origin:RearBindingOrigin::Initial,rear_scope_proof:None,
                     rear_bindings:["A","B","X","Y"].map(str::to_owned),r5_subcommand:None,r5_sub_proof:None,
-                    action_set_reason:None,gyro_mode:t!("Gyroscope inspection only"),gyro_proof:None,
+                    action_set_reason:None,gyro_mode:t!("Gyroscope inspection only").to_owned(), gyro_note:None, gyro_proof:None,
                     odin_test:None,odin_overview:None,action_sets:test_action_sets(),active_action_set:None,
                     saved_layout:None,axes:None,
                 }),
@@ -3025,7 +3050,7 @@ mod tests {
             quick:Some(ControllerQuickSummary{
                 extended_buttons_enabled:false,rear_origin:RearBindingOrigin::Initial,rear_scope_proof:None,
                 rear_bindings:["A","B","X","Y"].map(str::to_owned),r5_subcommand:None,r5_sub_proof:None,
-                action_set_reason:None,gyro_mode:t!("Gyroscope inspection only"),gyro_proof:None,odin_test:None,
+                action_set_reason:None,gyro_mode:t!("Gyroscope inspection only").to_owned(), gyro_note:None, gyro_proof:None,odin_test:None,
                 odin_overview:Some(OdinMotionOverview{status:"Synthetic motion",reason:"Exact game",settings:Some(old)}),
                 action_sets:test_action_sets(),active_action_set:None,saved_layout:None,axes:None,
             }),
@@ -3122,7 +3147,7 @@ mod tests {
             observed:None,layout_name:"Fixture",can_edit:true,can_view:true,can_open_input:false,can_open_calibration:false,
             rumble_enabled:false,quick:Some(ControllerQuickSummary{
                 extended_buttons_enabled:false, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:None,rear_bindings:["A","B","X","Y"].map(str::to_owned),
-                r5_subcommand:None,r5_sub_proof:None,action_set_reason:None,gyro_mode:"Off",gyro_proof:None, odin_test:None, odin_overview: None,
+                r5_subcommand:None,r5_sub_proof:None,action_set_reason:None,gyro_mode:"Off".to_owned(), gyro_note:None, gyro_proof:None, odin_test:None, odin_overview: None,
                 action_sets:test_action_sets(),active_action_set:Some(0),saved_layout:None,axes:None,
             }),
         };
@@ -3130,8 +3155,10 @@ mod tests {
             (None,true,None),(Some(old),false,None),(Some(current),true,None),
             (Some(current),false,None),(Some(current),true,Some(A::OpenOverviewGyro(current))),
         ] {
-            fixture.quick.as_mut().unwrap().gyro_proof=proof;
-            fixture.quick.as_mut().unwrap().gyro_mode=if proof.is_some(){"Off"}else{"Input unavailable"};
+            let quick=fixture.quick.as_mut().unwrap();
+            quick.gyro_proof=proof;
+            quick.gyro_mode=(if proof.is_some(){"Off"}else{"Fixture motion detected"}).to_owned();
+            quick.gyro_note=proof.is_none().then_some(t!("Gyroscope inspection only"));
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),focused:true,..Default::default()},|ui|{
                 focus.current=Some(opener);
                 focus.begin(ui,None,pressed);
@@ -3147,6 +3174,12 @@ mod tests {
                 }
             });
             out.textures_delta.clear();
+            if proof.is_none() {
+                let painted=|label:&str|out.shapes.iter().any(|shape|
+                    matches!(&shape.shape,egui::Shape::Text(text) if text.galley.text()==label));
+                assert!(painted("Fixture motion detected"));
+                assert!(painted(t!("Gyroscope inspection only")));
+            }
         }
     }
 
@@ -3209,7 +3242,7 @@ mod tests {
             app_id:42,game_title:"Synthetic game",steam_input_preference:ControllerInputPreference::Enabled,
             virtual_target_label:None,virtual_face_label:None,virtual_target_hint:None,device_preset_label:None,observed:None,
             layout_name:&long,can_edit:true,can_view:true,can_open_input:false,can_open_calibration:false,rumble_enabled:false,
-            quick:Some(ControllerQuickSummary{extended_buttons_enabled:true, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:None,rear_bindings:chords.clone(),gyro_mode:"Off",gyro_proof:None, odin_test:None, odin_overview: None,
+            quick:Some(ControllerQuickSummary{extended_buttons_enabled:true, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:Some(Id::new("rear-fixture-source")),rear_bindings:chords.clone(),gyro_mode:"Off".to_owned(), gyro_note:None, gyro_proof:None, odin_test:None, odin_overview: None,
                  r5_subcommand:Some(chords[3].clone()),r5_sub_proof:Some(Id::new("long-sub-proof")),action_set_reason:None,
                  action_sets:names.iter().zip(proofs).map(|(label,proof)|ActionSetPill{proof:Some(proof),label:label.clone()}).collect(),
                 active_action_set:Some(1),saved_layout:None,axes:None}),
@@ -3269,9 +3302,9 @@ mod tests {
             virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None,
             device_preset_label: None, observed: None, layout_name: "Fixture layout",
             can_edit: true, can_view: true, can_open_input: false, can_open_calibration: false, rumble_enabled: false,
-            quick: Some(ControllerQuickSummary { extended_buttons_enabled: true, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:None, rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
+            quick: Some(ControllerQuickSummary { extended_buttons_enabled: true, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:Some(Id::new("rear-fixture-source")), rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
                 r5_subcommand: Some(t!("Add command").into()), r5_sub_proof: Some(Id::new("synthetic-r5-scope")), action_set_reason: None,
-                gyro_mode: "Off", gyro_proof: None, odin_test: None, odin_overview: None, action_sets: test_action_sets(), active_action_set: Some(0), saved_layout: None, axes: None, }),
+                gyro_mode: "Off".to_owned(), gyro_note:None, gyro_proof: None, odin_test: None, odin_overview: None, action_sets: test_action_sets(), active_action_set: Some(0), saved_layout: None, axes: None, }),
         };
         for (target, expected) in [
             (overview_paddle_id(42, 2, false), Some(Action::OpenPaddle(2, PaddleSource::Binding))),
@@ -3330,7 +3363,7 @@ mod tests {
                         extended_buttons_enabled:true,rear_origin:RearBindingOrigin::EndpointProven,
                         rear_scope_proof:None,rear_bindings:["A","B","X","Y"].map(str::to_owned),
                         r5_subcommand:None,r5_sub_proof:None,action_set_reason:None,
-                        gyro_mode:"Off",gyro_proof:None,odin_test:None,odin_overview:None,
+                        gyro_mode:"Off".to_owned(), gyro_note:None, gyro_proof:None,odin_test:None,odin_overview:None,
                         action_sets:sets,active_action_set:Some(0),saved_layout:None,axes:None,
                     }),
                 };
@@ -3372,7 +3405,11 @@ mod tests {
                 let ctx=egui::Context::default();
                 let mut output=ctx.run_ui(egui::RawInput::default(),|ui|{
                     let p=ui.painter();
-                    let l=overview_paint::overview_gyro_layout(p,0.0,0.0,width,s,64.0*s,title,&value);
+                    let l=overview_paint::overview_gyro_layout(p,0.0,0.0,width,s,64.0*s,title,Some(t!("Read only")),&value,true);
+                    let note=l.note.expect("separate permission note");
+                    assert!(l.card.contains_rect(note));
+                    assert!(!note.intersect(l.label).is_positive());
+                    assert!(!note.intersect(l.choice).is_positive());
                     assert!(l.card.contains_rect(l.label));
                     assert!(l.card.contains_rect(l.choice));
                     assert!(l.choice.contains_rect(l.value));
@@ -3412,7 +3449,7 @@ mod tests {
                 rumble_enabled: false, quick: Some(ControllerQuickSummary {
                     extended_buttons_enabled: true, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:Some(Id::new("owner-visit")), rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
                     r5_subcommand: None, r5_sub_proof: None, action_set_reason: None,
-                    gyro_mode: "Off", gyro_proof: None, odin_test: None, odin_overview: None, action_sets: test_action_sets(),
+                    gyro_mode: "Off".to_owned(), gyro_note:None, gyro_proof: None, odin_test: None, odin_overview: None, action_sets: test_action_sets(),
                     active_action_set: Some(0), saved_layout: None, axes: None,
                 }),
             };
@@ -3496,24 +3533,32 @@ mod tests {
     }
 
     #[test]
-    fn w52_rear_overview_initial_and_failed_cards_have_distinct_labels_and_actions() {
+    fn m27i_rear_overview_initial_saved_and_preview_use_values_with_only_qualified_actions() {
         use ControllerOverviewAction as Action;
         let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0,2000.0));
-        for origin in [RearBindingOrigin::Initial, RearBindingOrigin::ScopeUnavailable, RearBindingOrigin::ReadUnavailable] {
+        use RearBindingOrigin as O;
+        for (origin, source, can_edit, value, show_toggle) in [
+            (O::Initial, false, true, t!("Not set"), true),
+            (O::Initial, true, true, t!("Not set"), true),
+            (O::SavedUnverified, true, false, "Key F12", false),
+            (O::EndpointProven, true, true, "Key F12", true),
+            (O::SourcePreview, false, true, "Key F12", false),
+            (O::ScopeUnavailable, false, true, t!("Unavailable"), true),
+            (O::ReadUnavailable, false, true, t!("Readback unavailable"), false),
+        ] {
             for scale in [1.0,1.25,1.42,1.5] {
                 let ctx=egui::Context::default();
-                let initial=origin==RearBindingOrigin::Initial;
-                let toggle_available=origin!=RearBindingOrigin::ReadUnavailable;
+                let rear_enabled=source && can_edit;
                 let fixture=ControllerOverviewModel{
                     app_id:42,game_title:"Fixture",steam_input_preference:ControllerInputPreference::Enabled,
                     virtual_target_label:None,virtual_face_label:None,virtual_target_hint:None,
-                    device_preset_label:None,observed:None,layout_name:"Auto",can_edit:true,can_view:true,
+                    device_preset_label:None,observed:None,layout_name:"Auto",can_edit,can_view:true,
                     can_open_input:false,can_open_calibration:false,rumble_enabled:false,
                     quick:Some(ControllerQuickSummary{
-                        extended_buttons_enabled:true,rear_origin:origin,rear_scope_proof:Some(Id::new(origin)),
-                        rear_bindings:std::array::from_fn(|_|origin.label().to_owned()),
+                        extended_buttons_enabled:true,rear_origin:origin,rear_scope_proof:source.then(||Id::new(origin)),
+                        rear_bindings:std::array::from_fn(|_|value.to_owned()),
                         r5_subcommand:None,r5_sub_proof:None,action_set_reason:Some(t!("No source layout")),
-                        gyro_mode:"Off",gyro_proof:None,odin_test:None, odin_overview: None,action_sets:vec![],active_action_set:None,
+                        gyro_mode:"Off".to_owned(), gyro_note:None, gyro_proof:None,odin_test:None, odin_overview: None,action_sets:vec![],active_action_set:None,
                         saved_layout:None,axes:None,
                     }),
                 };
@@ -3523,21 +3568,21 @@ mod tests {
                     focus.current=Some(toggle);
                     focus.begin(ui,None,true);
                     let action=draw_controller_overview(ui,&mut focus,view,0.0,scale,&fixture).1;
-                    assert_eq!(action,if toggle_available{Some(Action::ToggleExtendedButtons(true))}else{None});
-                    assert_eq!(ui.ctx().read_response(toggle).is_some(),toggle_available);
+                    assert_eq!(action,if show_toggle{Some(Action::ToggleExtendedButtons(true))}else{None});
+                    assert_eq!(ui.ctx().read_response(toggle).is_some(),show_toggle);
                     for slot in 0..4 {for gear in [false,true] {
-                        assert_eq!(ui.ctx().read_response(overview_paddle_id(42,slot,gear)).is_some(),initial);
+                        assert_eq!(ui.ctx().read_response(overview_paddle_id(42,slot,gear)).is_some(),rear_enabled);
                     }}
                 });
                 out.textures_delta.clear();
-                let caption=extended_overview_caption(fixture.quick.as_ref().unwrap());
-                assert!(caption.contains(origin.label()));
-                assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(text)
-                    if text.galley.text()==caption && !text.galley.elided)),"{origin:?} {scale}");
+                let note=extended_overview_note(fixture.quick.as_ref().unwrap(),can_edit);
+                assert!(note.contains(origin.label()));
                 let painted_label = |label: &str| out.shapes.iter().filter(|s|
-                    matches!(&s.shape, egui::Shape::Text(text) if text.galley.text() == label)).count();
-                assert_eq!(painted_label(t!("Edit binding")), if initial { 4 } else { 0 });
-                assert_eq!(painted_label(t!("Not saved")), 0, "only the switch caption carries the first-save state");
+                    matches!(&s.shape, egui::Shape::Text(text) if text.galley.text() == label && !text.galley.elided)).count();
+                assert_eq!(painted_label(t!("Enable Extended Buttons")),1,"{origin:?} {scale}");
+                assert!(painted_label(&note)>=1,"{origin:?} {scale}");
+                assert_eq!(painted_label(t!("Edit binding")),0,"the value is never an editor verb");
+                assert_eq!(painted_label(value),if note==value {5}else{4},"{origin:?} {scale}");
             }
         }
     }
@@ -3553,9 +3598,9 @@ mod tests {
                 device_preset_label: None, observed: None, layout_name: "Fixture",
                 can_edit: true, can_view: true, can_open_input: false, can_open_calibration: false,
                 rumble_enabled: false, quick: Some(ControllerQuickSummary {
-                    extended_buttons_enabled: enabled, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:None, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
+                    extended_buttons_enabled: enabled, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:Some(Id::new("rear-fixture-source")), rear_bindings: ["A","B","X","Y"].map(str::to_owned),
                     r5_subcommand: Some(t!("Add command").into()), r5_sub_proof: Some(Id::new("synthetic-r5-scope")), action_set_reason: None,
-                gyro_mode: "Off", gyro_proof: None, odin_test: None, odin_overview: None, action_sets: test_action_sets(), active_action_set: Some(0), saved_layout: None, axes: None,
+                gyro_mode: "Off".to_owned(), gyro_note:None, gyro_proof: None, odin_test: None, odin_overview: None, action_sets: test_action_sets(), active_action_set: Some(0), saved_layout: None, axes: None,
                 }),
             };
             let ctx = egui::Context::default();
@@ -4081,7 +4126,7 @@ mod tests {
                     extended_buttons_enabled: true, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:None,
                     rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
                     r5_subcommand: None, r5_sub_proof: None, action_set_reason: Some(reason),
-                    gyro_mode: "Unavailable", gyro_proof: None, odin_test: None, odin_overview: None,
+                    gyro_mode: "Unavailable".to_owned(), gyro_note:None, gyro_proof: None, odin_test: None, odin_overview: None,
                     action_sets: vec![], active_action_set: None, saved_layout: None, axes: None,
                 }),
             };

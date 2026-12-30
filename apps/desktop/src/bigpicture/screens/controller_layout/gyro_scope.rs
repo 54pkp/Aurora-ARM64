@@ -48,6 +48,23 @@ pub(super) fn saved_label(mode:GyroBehaviorMode,scope:&serde_json::Value,cfg:&Ga
     let gate=NativeAxisGroup::desired(id,&cfg.native_axes,scope).map(|v|v.gyro_gate).unwrap_or(None);
     format!("{} · {}: {}",mode.label(),t!("Activation"),activation_label(gate))
 }
+// The quick row shows the saved output mode, and only a valid activation
+// setting for the same active-capable mode. Off/Inherit cannot promise an
+// active gate, and replacement-source review must still show Unavailable.
+pub(super) fn overview_saved_label(mode: GyroBehaviorMode, scope: &serde_json::Value,
+    cfg: &GameControllerConfig, id: AppId) -> String {
+    if client::pads::gyro_source_review_pending(&cfg.native_axes, scope) {
+        return t!("Unavailable").to_owned();
+    }
+    if !is_set(scope) || matches!(mode, GyroBehaviorMode::Off | GyroBehaviorMode::Inherit) {
+        return mode.label().to_owned();
+    }
+    let gate = NativeAxisGroup::desired(id, &cfg.native_axes, scope)
+        .and_then(|tuning| tuning.gyro_gate).filter(|gate| gate.valid());
+    gate.map_or_else(|| mode.label().to_owned(), |gate|
+        format!("{} \u{00b7} {} \u{00b7} {}: {}", mode.label(), t!("Saved"), t!("Activation"), activation_label(Some(gate))))
+}
+
 /// The dropdown stays in the existing review workflow. Unavailable entries
 /// retain their label and reason but map to no action; never shift indices at
 /// apply. The displayed gate is persisted independently from the behavior.
@@ -348,6 +365,21 @@ mod tests {
         let mut different_layout = base.clone();
         different_layout["layout_sha256"] = "c".repeat(64).into();
         assert_eq!(NativeAxisGroup::desired(app, &loaded, &different_layout), Some(inherit));
+
+        let cfg = GameControllerConfig { native_axes: loaded, ..Default::default() };
+        let caption = |scope| {
+            let mode=scoped_gyro_saved(&cfg,app,Some(scope)).unwrap();
+            overview_saved_label(mode,scope,&cfg,app)
+        };
+        assert_eq!(caption(&base),GyroBehaviorMode::Off.label());
+        let activation=format!("{}: {}",t!("Activation"),activation_label(vehicle.gyro_gate));
+        assert!(caption(&drive).ends_with(&activation));
+        assert_eq!(caption(&scout),GyroBehaviorMode::Inherit.label());
+        assert_eq!(caption(&different_layout),GyroBehaviorMode::Inherit.label());
+        let mut new_source=drive.clone();
+        new_source["device"]["gyro_source"]="replacement-fixture-source".into();
+        assert!(client::pads::gyro_source_review_pending(&cfg.native_axes,&new_source));
+        assert_eq!(overview_saved_label(GyroBehaviorMode::Inherit,&new_source,&cfg,app),t!("Unavailable"));
     }
 
     #[test]
