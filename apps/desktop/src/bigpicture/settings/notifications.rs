@@ -596,7 +596,7 @@ impl DownloadPlayingPopupReason {
             Self::Quiet => format!("{}: {}", t!("Do Not Disturb"), t!("On")),
             Self::SteamOff => format!("{}: {}", t!("Steam notifications"), t!("Off")),
             Self::PopupOff => format!("{}: {}", t!("Download complete pop-ups"), t!("Off")),
-            Self::WhilePlayingOff => t!("The pop-up and quiet-mode settings still apply.").into(),
+            Self::WhilePlayingOff => format!("{}: {}", t!("While playing"), t!("Off")),
             Self::ScanoutUnreachable => format!("{} / {}: {}", t!("Direct scanout"),
                 t!("In-game overlay"), t!("Notifications unavailable")),
         }
@@ -604,7 +604,9 @@ impl DownloadPlayingPopupReason {
 }
 
 fn save_while_playing_note(category: EventCategory) -> &'static str {
-    if matches!(category, EventCategory::ScreenshotSaved | EventCategory::RecordingSaved) {
+    if matches!(category, EventCategory::ScreenshotSaved | EventCategory::RecordingSaved
+        | EventCategory::AchievementUnlocked | EventCategory::DownloadComplete)
+    {
         // The real show_in_game bit applies to both independently selected
         // delivery channels, not only the visual card.
         t!("Allow the selected pop-up and sound during games.")
@@ -747,8 +749,9 @@ fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPoli
             t!("Achievement unlocked sound"), EventCategory::AchievementUnlocked, Channel::Sound,
             t!("Play a sound for a new confirmed unlock in the current game.")),
         local_notification_cell(policy, observation, readable, "notif-achievements-ingame",
-            t!("Achievement pop-ups while playing"), EventCategory::AchievementUnlocked, Channel::WhilePlaying,
-            t!("The pop-up and quiet-mode settings still apply.")),
+            &format!("{} · {}", event_matrix_title(0), t!("While playing")),
+            EventCategory::AchievementUnlocked, Channel::WhilePlaying,
+            save_while_playing_note(EventCategory::AchievementUnlocked)),
     ]);
     // The launcher shares the connection preferences, not the dispatcher
     // categories. Reuse the connect-side focus IDs; legacy layouts stay split.
@@ -781,8 +784,9 @@ fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPoli
             t!("Download complete sound"), EventCategory::DownloadComplete, Channel::Sound,
             t!("Play a sound for a completed download, even when its pop-up is off.")),
         local_notification_cell(policy, observation, readable, "notif-downloads-ingame",
-            t!("Download complete pop-ups while playing"), EventCategory::DownloadComplete, Channel::WhilePlaying,
-            &download_playing_reason.note()),
+            &format!("{} · {}", event_matrix_title(4), t!("While playing")),
+            EventCategory::DownloadComplete, Channel::WhilePlaying,
+            &format!("{} {}", save_while_playing_note(EventCategory::DownloadComplete), download_playing_reason.note())),
         local_notification_cell(policy, observation, readable, "notif-screenshot",
             t!("Screenshot saved pop-ups"), EventCategory::ScreenshotSaved, Channel::Popup,
             t!("Screenshot confirmation can remain visible during Do Not Disturb.")),
@@ -4066,6 +4070,35 @@ mod notif_persist_tests {
             Row::Toggle { enabled: false, .. }));
         assert!(matches!(local_chat_preview_privacy_row(&policy, None, true),
             Row::Toggle { enabled: false, .. }));
+    }
+
+    #[test]
+    fn w52_m25n_playing_rows_project_independent_popup_and_sound_gates() {
+        use EventCategory::{AchievementUnlocked, DownloadComplete, FriendOnline, FriendInGame};
+        let flags = AppFlags { toast_notifications: true, ..Default::default() };
+        for event in [AchievementUnlocked, DownloadComplete, FriendOnline, FriendInGame] {
+            let mut policy = notif_rules::NotificationPolicy::default();
+            policy.play_popup_sounds = true;
+            for (channel, value) in [(Channel::Popup, false), (Channel::Sound, true)] {
+                if policy.cell_value(event, channel) != Some(value) {
+                    assert!(policy.toggle_cell(event, channel));
+                }
+            }
+            assert_eq!(notification_preview_channels(&policy, event, flags, true), (false, true));
+            assert!(policy.toggle_cell(event, Channel::WhilePlaying));
+            assert_eq!(notification_preview_channels(&policy, event, flags, true), (false, false));
+            assert!(policy.toggle_cell(event, Channel::WhilePlaying));
+            policy.set_popup_schedule(PopupSchedule::OutsideGames);
+            assert_eq!(notification_preview_channels(&policy, event, flags, true), (false, false));
+            assert_eq!(notification_preview_channels(&policy, event, flags, false),
+                (false, event != AchievementUnlocked));
+            policy.set_popup_schedule(PopupSchedule::Always);
+            assert_eq!(notification_preview_channels(&policy, event, flags, true), (false, true));
+            assert_eq!(notification_preview_channels(&policy, event,
+                AppFlags { do_not_disturb: true, ..flags }, true), (false, false));
+        }
+        assert_ne!(DownloadPlayingPopupReason::WhilePlayingOff.note(),
+            DownloadPlayingPopupReason::PolicyApplies.note());
     }
 
     #[test]
