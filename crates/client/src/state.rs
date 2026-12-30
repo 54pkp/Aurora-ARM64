@@ -1905,6 +1905,11 @@ impl State {
             Event::PropertiesQuotaTypedResult { ticket, outcome } => {
                 self.finish_properties_quota_readout(ticket, *outcome);
             }
+            Event::PropertiesFilesResult(_) => {
+                // The desktop Properties browser receives the same event after
+                // projection and admits it against its active BrowseVisit, even
+                // for a failed read. It is not a shared quota or comparison result.
+            }
             Event::CloudSourceReadRejected { source, request, busy } => {
                 if *request != 0 && source.is_owner(self.steam_id, self.launch_epoch)
                     && self.online() && self.phase == Phase::LoggedIn
@@ -7908,6 +7913,48 @@ mod w44_properties_quota_tests {
         s.apply(&Event::LaunchEpoch { owner: 7, epoch: 20 });
         s
     }
+    #[test]
+    fn w53_properties_files_receipts_stay_with_the_browse_visit() {
+        use crate::cloud::{BrowseReceipt, BrowseVisit};
+
+        let mut s = fixture();
+        let app = 10;
+        let quota_visit = (1, 5);
+        s.begin_properties_quota(app, quota_visit, false).unwrap();
+        s.apply(&Event::CloudSyncing { app_id: app });
+        let comparison = s.cloud_pending_readout_stamp(app).unwrap();
+
+        let old = BrowseVisit::new(7, 20, app).unwrap();
+        let active = BrowseVisit::new(7, 20, app).unwrap();
+        let row = model::CloudFile { raw: "synthetic.sav".into(), ..Default::default() };
+        let late = BrowseReceipt::new(old.ticket(), Some(vec![row.clone()]));
+        old.retire();
+        let failed = BrowseReceipt::new(active.ticket(), None);
+        let success = BrowseReceipt::new(active.ticket(), Some(vec![row]));
+
+        for receipt in [&late, &failed, &success] {
+            let event = Event::PropertiesFilesResult(receipt.clone());
+            assert!(matches!(s.project_login_event(&event),
+                Some(std::borrow::Cow::Borrowed(received)) if std::ptr::eq(received, &event)));
+            s.apply(&event);
+            assert_eq!(s.cloud_pending_readout_stamp(app), Some(comparison));
+            assert!(!s.cloud.contains_key(&app));
+            assert_eq!(s.properties_quota_status(app, quota_visit), Some(Pending));
+        }
+        assert!(active.read(&late, s.steam_id, s.launch_epoch, app).is_none());
+        assert!(active.read(&failed, s.steam_id, s.launch_epoch, app).unwrap().1.is_none());
+        assert_eq!(active.read(&success, s.steam_id, s.launch_epoch, app).unwrap().1.unwrap()[0].raw,
+            "synthetic.sav");
+
+        s.apply(&Event::LoggedIn { steam_id: 8, account: "other fixture".into() });
+        s.apply(&Event::LaunchEpoch { owner: 8, epoch: 21 });
+        s.apply(&Event::PropertiesFilesResult(success.clone()));
+        assert!(active.read(&success, s.steam_id, s.launch_epoch, app).is_none());
+        assert!(!s.cloud.contains_key(&app));
+        assert!(s.cloud_pending_readout_stamp(app).is_none());
+        assert!(s.properties_quota_status(app, quota_visit).is_none());
+    }
+
     #[test]
     fn w44_properties_quota_same_visit_exact_reply_and_explicit_zero() {
         let mut s = fixture(); let v = (1, 5);
