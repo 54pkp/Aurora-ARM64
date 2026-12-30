@@ -4186,7 +4186,7 @@ mod w40_library_filter_tests {
                         result = draw_centered_live(drawer, ui, screen, scale, m);
                     },
                 );
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 result
             };
 
