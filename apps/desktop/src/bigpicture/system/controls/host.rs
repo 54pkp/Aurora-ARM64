@@ -2964,15 +2964,59 @@ fn probe_adaptive_panel()->Option<super::adaptive::Panel> {
         native:Some(std::sync::Arc::new(pinned))})
 }
 
-/// Read only the standard *processed* IIO channel, already expressed in lux
-/// per Linux Documentation/ABI/testing/sysfs-bus-iio. No units are inferred
-/// from IIO counts, a device name, or the panel's backlight.
+/// Read only IIO illuminance (processed lux or explicitly calibrated raw
+/// illuminance) per Linux Documentation/ABI/testing/sysfs-bus-iio. No units
+/// are inferred from intensity counts, device names, or panel backlight.
 struct NativeIio;
 
 struct IioDevice {
-    // Pin both inodes until observe() has rechecked the live bus inventory.
+    // Pin the complete chosen channel and calibration files until observe()
+    // has rechecked the live bus inventory and calibration values.
     _dir: std::fs::File,
     input: std::fs::File,
+    _scale: Option<std::fs::File>,
+    _offset: Option<std::fs::File>,
+}
+
+fn iio_attribute_present(anchor: &Path, name: &str) -> Result<bool, super::AmbientIssue> {
+    use std::io::ErrorKind;
+    match std::fs::symlink_metadata(anchor.join(name)) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(super::AmbientIssue::ReadFailed),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(super::super::display_ergonomics::ambient_io_issue(e)),
+    }
+}
+
+fn open_iio_attribute(anchor: &Path, name: &str, dir_dev: u64)
+    -> Result<(std::fs::File, (u64, u64)), super::AmbientIssue>
+{
+    use super::AmbientIssue;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let path = anchor.join(name);
+    let before = std::fs::symlink_metadata(&path)
+        .map_err(super::super::display_ergonomics::ambient_io_issue)?;
+    if !before.is_file() { return Err(AmbientIssue::ReadFailed); }
+    let file = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
+        .map_err(super::super::display_ergonomics::ambient_io_issue)?;
+    let current = file.metadata().map_err(super::super::display_ergonomics::ambient_io_issue)?;
+    let key = (before.dev(), before.ino());
+    if !current.is_file() || current.dev() != dir_dev || (current.dev(), current.ino()) != key {
+        return Err(AmbientIssue::ReadFailed);
+    }
+    Ok((file, key))
+}
+
+fn read_iio_text(input: &std::fs::File) -> Result<String, super::AmbientIssue> {
+    use super::AmbientIssue;
+    use super::ambient_light::INPUT_LIMIT;
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(INPUT_LIMIT + 1);
+    input.take((INPUT_LIMIT + 1) as u64).read_to_end(&mut bytes)
+        .map_err(super::super::display_ergonomics::ambient_io_issue)?;
+    if bytes.len() > INPUT_LIMIT { return Err(AmbientIssue::ReadFailed); }
+    String::from_utf8(bytes).map_err(|_| AmbientIssue::ReadFailed)
 }
 
 impl super::ambient_light::Iio for NativeIio {
@@ -2983,7 +3027,7 @@ impl super::ambient_light::Iio for NativeIio {
         valid: &dyn Fn() -> bool,
     ) -> Result<Vec<(super::ambient_light::Source, IioDevice)>, super::AmbientIssue> {
         use super::AmbientIssue;
-        use super::ambient_light::{INPUT, Source, is_iio_device};
+        use super::ambient_light::{Calibration, Channel, Source, is_iio_device, select_channel};
         use std::fs::{self, OpenOptions};
         use std::io::ErrorKind;
         use std::os::{fd::AsRawFd, unix::fs::{MetadataExt, OpenOptionsExt}};
@@ -3021,29 +3065,39 @@ impl super::ambient_light::Iio for NativeIio {
                 .map_err(super::super::display_ergonomics::ambient_io_issue)?;
             let dir_meta = dir.metadata().map_err(super::super::display_ergonomics::ambient_io_issue)?;
             let anchor = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-            let attr = anchor.join(INPUT);
-            let attr_meta = match fs::symlink_metadata(&attr) {
-                Ok(meta) if meta.is_file() => meta,
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Ok(_) => return Err(AmbientIssue::ReadFailed),
-                Err(error) => return Err(super::super::display_ergonomics::ambient_io_issue(error)),
+            let Some(channel) = select_channel(|name| {
+                if !valid() { return Err(AmbientIssue::Stale); }
+                iio_attribute_present(&anchor, name)
+            })? else { continue; };
+            if !valid() { return Err(AmbientIssue::Stale); }
+            let (name, scale, offset) = match channel {
+                Channel::Processed(name) => (name, None, None),
+                Channel::Calibrated { raw, scale, offset } => (raw, Some(scale), offset),
             };
-            let input = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(attr)
-                .map_err(super::super::display_ergonomics::ambient_io_issue)?;
-            let current = input.metadata().map_err(super::super::display_ergonomics::ambient_io_issue)?;
-            let key = (attr_meta.dev(), attr_meta.ino());
-            if !current.is_file() || current.dev() != dir_meta.dev()
-                || (current.dev(), current.ino()) != key
-            {
-                return Err(AmbientIssue::ReadFailed);
-            }
+            let (input, key) = open_iio_attribute(&anchor, name, dir_meta.dev())?;
+            let mut scale_file = None;
+            let mut offset_file = None;
+            let calibration = if let Some(scale) = scale {
+                if !valid() { return Err(AmbientIssue::Stale); }
+                let (file, inode) = open_iio_attribute(&anchor, scale, dir_meta.dev())?;
+                let scale_text = read_iio_text(&file)?;
+                scale_file = Some(file);
+                if !valid() { return Err(AmbientIssue::Stale); }
+                let offset_value = if let Some(offset) = offset {
+                    let (file, inode) = open_iio_attribute(&anchor, offset, dir_meta.dev())?;
+                    let text = read_iio_text(&file)?;
+                    offset_file = Some(file);
+                    Some((inode, text))
+                } else { None };
+                Some(Calibration::new((inode, &scale_text),
+                    offset_value.as_ref().map(|(inode, text)| (*inode, text.as_str())))?)
+            } else { None };
+            if !valid() { return Err(AmbientIssue::Stale); }
             found.push((Source {
                 directory: (dir_meta.dev(), dir_meta.ino()),
                 attribute: key,
-            }, IioDevice { _dir: dir, input }));
+                calibration,
+            }, IioDevice { _dir: dir, input, _scale: scale_file, _offset: offset_file }));
             if found.len() > 1 {
                 break; // Ambiguity is definitive; do not read either value.
             }
@@ -3052,16 +3106,7 @@ impl super::ambient_light::Iio for NativeIio {
     }
 
     fn input(&mut self, device: &mut IioDevice) -> Result<String, super::AmbientIssue> {
-        use super::AmbientIssue;
-        use super::ambient_light::INPUT_LIMIT;
-        use std::io::Read;
-        let mut bytes = Vec::with_capacity(INPUT_LIMIT + 1);
-        (&mut device.input).take((INPUT_LIMIT + 1) as u64).read_to_end(&mut bytes)
-            .map_err(super::super::display_ergonomics::ambient_io_issue)?;
-        if bytes.len() > INPUT_LIMIT {
-            return Err(AmbientIssue::ReadFailed);
-        }
-        String::from_utf8(bytes).map_err(|_| AmbientIssue::ReadFailed)
+        read_iio_text(&device.input)
     }
 }
 
