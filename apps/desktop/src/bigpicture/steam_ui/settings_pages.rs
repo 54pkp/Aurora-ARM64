@@ -4805,18 +4805,21 @@ mod row_renderer {
             let (list_rows, matrix_paired) = notifications::notification_matrix_layout(list_rows, can_pair);
             let account_scope=notification_provider::matrix_scope(bp,f,child.ctx());
             let can_account=steam_skin && section==NOTIFICATIONS && account_scope.is_some()
-                && settings_paint::account_notification_geometry(column.row(0.0,1.0),control_scale).is_some();
+                && settings_paint::account_email_matrix_geometry(column.row(0.0,1.0),control_scale).is_some();
             let list_rows=notifications::account_notification_layout(list_rows,can_account);
+            if steam_skin&&steam_launcher&&section==NOTIFICATIONS&&body_input.active&&!skin_overlay {
+                notification_provider::notification_email::restore_matrix_focus(bp,f,child.ctx());
+            }
             let account_key=account_matrix_receipt_key(child.ctx().viewport_id());
             let bookmark_key=account_matrix_bookmark_key(child.ctx().viewport_id());
             let account_frame=child.ctx().cumulative_frame_nr();
             let previous_account=child.ctx().data(|d|d.get_temp::<AccountMatrixReceipt>(account_key));
             let mut account_rows=Vec::new();
             let mut account_visible=Vec::new();
-            let mut account_header:Option<(Rect,[std::sync::Arc<egui::Galley>;3])>=None;
-            let mut sticky_header:Option<(Rect,[std::sync::Arc<egui::Galley>;3])>=None;
-            let draw_account_header=|rect:Rect, headings:&[std::sync::Arc<egui::Galley>;3], sticky:bool|{
-                let Some(geometry)=settings_paint::account_notification_geometry(rect,control_scale) else{return;};
+            let mut account_header:Option<(Rect,[std::sync::Arc<egui::Galley>;4])>=None;
+            let mut sticky_header:Option<(Rect,[std::sync::Arc<egui::Galley>;4])>=None;
+            let draw_account_header=|rect:Rect, headings:&[std::sync::Arc<egui::Galley>;4], sticky:bool|{
+                let Some(geometry)=settings_paint::account_email_matrix_geometry(rect,control_scale) else{return;};
                 let painter=q.with_clip_rect(row_clip.intersect(rect));
                 if sticky {painter.rect_filled(rect,0.0,SpPalette::GREYNEUTRAL_5);}
                 for (cell,galley) in geometry.cells.into_iter().zip(headings) {
@@ -4860,9 +4863,9 @@ mod row_renderer {
                     }
                     NoticeLayout::AccountHeading { label } => {
                         // The official groups are static, with a separate
-                        // column-heading band. No fabricated email checkbox.
+                        // column-heading band. Email has its own left lane.
                         y+=18.0*control_scale;
-                        let Some(geometry)=settings_paint::account_notification_geometry(
+                        let Some(geometry)=settings_paint::account_email_matrix_geometry(
                             column.row(0.0,1.0),control_scale) else {continue;};
                         let ink=steam_skin_settings::COLOR_SETTING_LABEL;
                         let title=layout_wrapped(&q,&label,field_label_font.clone(),ink,width,usize::MAX);
@@ -4878,8 +4881,14 @@ mod row_renderer {
                         account_header=Some((rect,headings));
                         continue;
                     }
-                    NoticeLayout::Account { label, cells } => {
-                        let Some(geometry)=settings_paint::account_notification_geometry(
+                    account @ (NoticeLayout::Account { .. } | NoticeLayout::AccountMailOnly { .. }) => {
+                        use notifications::AccountEmailCell;
+                        let (label,cells,email)=match account {
+                            NoticeLayout::Account{label,cells,email}=>(label,cells.map(Some),email),
+                            NoticeLayout::AccountMailOnly{label,email}=>(label,[None,None,None],email),
+                            _=>unreachable!(),
+                        };
+                        let Some(geometry)=settings_paint::account_email_matrix_geometry(
                             column.row(0.0,1.0),control_scale) else{continue;};
                         let ink=steam_skin_settings::COLOR_SETTING_LABEL;
                         let label_g=layout_wrapped(&q,label,field_label_font.clone(),ink,geometry.label.width(),usize::MAX);
@@ -4888,7 +4897,7 @@ mod row_renderer {
                         // change row height and move the control mid-contact.
                         let h=field_height(label_g.size().y,0.0,false).max((44.0*control_scale).max(44.0));
                         let row=column.next(&mut y,h,row_gap);
-                        let Some(geometry)=settings_paint::account_notification_geometry(row,control_scale)
+                        let Some(geometry)=settings_paint::account_email_matrix_geometry(row,control_scale)
                             else{continue;};
                         let mut cell_clip=row_clip;
                         let mut reserve=0.0;
@@ -4915,7 +4924,68 @@ mod row_renderer {
                             clip:cell_clip,
                             reveal:std::cell::Cell::new(None),
                         };
-                        for (cell,rect) in cells.into_iter().zip(geometry.cells) {
+                        let email_rect=geometry.cells[0];
+                        match email {
+                            AccountEmailCell::Blank => {}
+                            AccountEmailCell::Fixed => {
+                                settings_paint::paint_account_notification_checkbox(&q,email_rect,true,false,control_scale);
+                            }
+                            AccountEmailCell::Optional(None) => {
+                                settings_paint::paint_account_notification_checkbox(&q,email_rect,false,false,control_scale);
+                            }
+                            AccountEmailCell::Optional(Some(cell)) => {
+                                let value=notification_provider::notification_email::matrix_value(child.ctx(),&cell.key);
+                                let enabled=cell.enabled&&value.is_some();
+                                let id=Id::unique(("bp-set-row",section,cell.key.as_str()));
+                                let control=Rect::from_center_size(email_rect.center(),vec2(email_rect.width(),
+                                    email_rect.height().min((44.0*control_scale).max(44.0))));
+                                // The existing email provider validates the exact painted
+                                // Face from its own current account/visit/connection watch.
+                                // Paint even read-only cells so the visit cannot be kept alive
+                                // by an invisible or stale token.
+                                let stable=notification_provider::notification_email::painted(bp,f,child.ctx(),&cell.key,
+                                    control,cell_clip.intersect(q.clip_rect()),
+                                    account_body.active&&child.is_enabled()&&child.is_visible()&&!skin_overlay,
+                                    !account_body.scrolling&&account_body.visible(email_rect,Some(control)));
+                                settings_paint::paint_account_notification_checkbox(&q,email_rect,value.unwrap_or(false),enabled,control_scale);
+                                if enabled {
+                                    let bounds=(id,row.top()-row_top-reserve,row.bottom()-row_top);
+                                    let index=rendered_rows.len();
+                                    rendered_rows.push(bounds);
+                                    account_rows.push(id);
+                                    first_row.get_or_insert(bounds);
+                                    paint::qa_record_control(&q,control.intersect(cell_clip),&cell.label);
+                                    let hit=account_body.focus_item(&mut bp.focus,&child,id,email_rect,cell_clip);
+                                    if hit.focused {
+                                        bp.settings.last_row_index=Some(index);
+                                        reveal=Some(bounds);
+                                        steam_skin_settings::paint_settings_field_card(&q,email_rect,true,row_scale);
+                                        settings_paint::paint_account_notification_checkbox(&q,email_rect,value.unwrap_or(false),true,control_scale);
+                                        if let Some(scope)=account_scope && account_body.active && !child.ctx().will_discard(){
+                                            let bookmark=AccountNoticeBookmark{owner:scope.0,login:scope.1,viewport:scope.3,cell:id};
+                                            child.ctx().data_mut(|d|d.insert_temp(bookmark_key,bookmark));
+                                        }
+                                    }
+                                    if !cell.note.is_empty() && let Some(response)=hit.response.as_ref(){
+                                        response.clone().on_hover_text(&cell.note);
+                                    }
+                                    let visible=account_body.active&&!account_body.scrolling&&child.is_enabled()
+                                        && !child.ctx().will_discard()&&child.ctx().current_pass_index()==0
+                                        && account_body.visible(email_rect,Some(control));
+                                    if visible {account_visible.push((id,email_rect,value.unwrap_or(false),true));}
+                                    let activation=account_body.activate(&child,id,&hit,email_rect,Some(control));
+                                    if stable&&activation!=Activation::None {
+                                        route_settings_action(&mut picked,f.actions,true,None,cell.act);
+                                    } else if hit.focused&&!stable {child.ctx().request_repaint();}
+                                }
+                            }
+                        }
+                        for (cell,rect) in cells.into_iter().zip(geometry.cells.into_iter().skip(1)) {
+                            let Some(cell)=cell else{continue;};
+                            // Disabled/linked observations are real checks but never
+                            // tab stops or hit targets.
+                            settings_paint::paint_account_notification_checkbox(&q,rect,cell.on,cell.enabled,control_scale);
+                            if !cell.enabled {continue;}
                             let id=Id::unique(("bp-set-row",section,cell.key.as_str()));
                             let bounds=(id,row.top()-row_top-reserve,row.bottom()-row_top);
                             let index=rendered_rows.len();
@@ -4928,17 +4998,15 @@ mod row_renderer {
                                 bp.settings.last_row_index=Some(index);
                                 reveal=Some(bounds);
                                 steam_skin_settings::paint_settings_field_card(&q,rect,true,row_scale);
+                                settings_paint::paint_account_notification_checkbox(&q,rect,cell.on,true,control_scale);
                                 if let Some(scope)=account_scope && account_body.active && !child.ctx().will_discard(){
                                     let bookmark=AccountNoticeBookmark{owner:scope.0,login:scope.1,viewport:scope.3,cell:id};
                                     child.ctx().data_mut(|d|d.insert_temp(bookmark_key,bookmark));
                                 }
                             }
-                            settings_paint::paint_account_notification_checkbox(&q,rect,cell.on,cell.enabled,control_scale);
                             if !cell.note.is_empty() && let Some(response)=hit.response.as_ref(){
                                 response.clone().on_hover_text(&cell.note);
                             }
-                            // A long label can exceed a viewport; keep an
-                            // independent >=44px control-height hit lane.
                             let control=Rect::from_center_size(rect.center(),vec2(rect.width(),
                                 rect.height().min((44.0*control_scale).max(44.0))));
                             let visible=account_body.active && !account_body.scrolling && child.is_enabled()
@@ -4950,11 +5018,8 @@ mod row_renderer {
                             if visible {account_visible.push(witness);}
                             let activation=account_body.activate(&child,id,&hit,rect,Some(control));
                             if stable && activation!=Activation::None {
-                                // No optimistic success cue. The original CM
-                                // Act revalidates identity/readback and only
-                                // its actual receipt announces verified save.
-                                route_settings_action(&mut picked,f.actions,true,
-                                    (!cell.enabled).then_some(cell.note.as_str()),cell.act);
+                                // The original CM action retains final authority.
+                                route_settings_action(&mut picked,f.actions,true,None,cell.act);
                             } else if visible && hit.focused && !stable {
                                 child.ctx().request_repaint();
                             }
@@ -5917,8 +5982,10 @@ mod row_renderer {
                     Row::Toggle { key, label, note, on, enabled, act } => {
                         let email_row=steam_skin && steam_launcher && section==NOTIFICATIONS
                             && notification_provider::notification_email::owns(&key);
+                        let fixed_mail_fallback=steam_skin && section==NOTIFICATIONS
+                            && notification_provider::fixed_email_fallback(&key);
                         let account_fallback=steam_skin && section==NOTIFICATIONS
-                            && notification_provider::matrix_position(&key).is_some();
+                            && (notification_provider::matrix_position(&key).is_some() || fixed_mail_fallback);
                         let toggle_id = Id::unique(("bp-set-row", section, key.as_str()));
                         let pre_focused = steam_skin && bp.focus.current == Some(toggle_id);
                         // Specialized notification fallbacks keep their own
@@ -5976,7 +6043,12 @@ mod row_renderer {
                         let action_rect=if reader_hint.is_some(){
                             Rect::from_min_max(r.min,pos2(r.right(),r.top()+base_h))
                         }else{r};
-                        let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, action_rect, &label);
+                        let (id, hit, shown) = if (email_row || account_fallback) && !enabled {
+                            steam_skin_settings::paint_settings_field_card(&q,action_rect,false,row_scale);
+                            (toggle_id,Hit{focused:false,activated:false,glow:0.0,response:None},action_rect)
+                        } else {
+                            register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, action_rect, &label)
+                        };
                         let toggle_row = if nickname_preview {
                             Rect::from_min_max(shown.min, pos2(shown.right(), (shown.top()+base_h).min(shown.bottom())))
                         } else { shown };
@@ -6000,6 +6072,9 @@ mod row_renderer {
                             );
                             if account_fallback {
                                 settings_paint::paint_account_notification_checkbox(&q,geom.track,on,enabled,control_scale);
+                            } else if email_row && notification_provider::notification_email::matrix_option(&key).is_some() {
+                                let value=notification_provider::notification_email::matrix_value(child.ctx(),&key);
+                                settings_paint::paint_account_notification_checkbox(&q,geom.track,value.unwrap_or(false),enabled&&value.is_some(),control_scale);
                             } else if enabled {
                                 primitives::sp_toggle(&q, geom.track, on, hit.focused, anim_t, control_scale);
                             } else if email_row && notification_provider::notification_email::unknown(child.ctx(),&key) {
@@ -6102,11 +6177,13 @@ mod row_renderer {
                                 !body_input.scrolling&&body_input.visible(r,primary));
                             dispatch_body(&child,&mut picked,f.actions,id,&hit,r,primary,stable&&enabled,None,act);
                             if hit.focused&&!stable {child.ctx().request_repaint();}
+                        } else if fixed_mail_fallback {
+                            // A known fixed email check is paint-only, never a delivery receipt.
                         } else if account_fallback {
                             // Tiny panes retain all labeled controls and the
                             // same exact-state gate, without pretending they
                             // have three navigable visual columns.
-                            let visible=account_scope.is_some() && body_input.active && !body_input.scrolling
+                            let visible=enabled && account_scope.is_some() && body_input.active && !body_input.scrolling
                                 && child.is_enabled() && !child.ctx().will_discard()
                                 && child.ctx().current_pass_index()==0 && body_input.visible(r,primary);
                             let witness=(id,r,on,enabled);
