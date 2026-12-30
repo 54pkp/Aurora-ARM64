@@ -355,6 +355,121 @@ class TextureLintTests(unittest.TestCase):
           renderer.apply_parts(sets, frees);
         }"""), [])
 
+    def test_mem_forget_discards_output_and_delta(self):
+        self.assertEqual(codes("""fn fixture() {
+          std::mem::forget(ctx.run_ui(Default::default(), |_| {}));
+          core::mem::forget(ctx.end_pass().textures_delta);
+          let out = ctx.end_pass();
+          mem::forget(out);
+          let out2 = ctx.end_pass();
+          std::mem::forget(out2.textures_delta);
+          let out3 = ctx.end_pass();
+          let alias = out3;
+          ::std::mem::forget::<egui::FullOutput>(alias);
+          let mut out4 = ctx.end_pass();
+          std::mem::forget(std::mem::take(&mut out4.textures_delta));
+          let mut out5 = ctx.end_pass();
+          let delta = std::mem::take(&mut out5.textures_delta);
+          core::mem::forget(delta);
+          let out6 = ctx.end_pass();
+          let delta = out6.textures_delta;
+          std::mem::forget(delta);
+          let mut out7 = ctx.end_pass();
+          let sets = std::mem::take(&mut out7.textures_delta.set);
+          let frees = std::mem::take(&mut out7.textures_delta.free);
+          mem::forget(sets);
+          mem::forget(frees);
+        }"""), ["explicit-discard"] * 9)
+
+    def test_explicitly_typed_forget_without_local_producer(self):
+        body = """fn helper(out: egui::FullOutput, delta: egui::TexturesDelta, shared: Shared) {
+          std::mem::forget(out);
+          core::mem::forget(delta);
+          std::mem::forget(shared);
+          mem::forget(other.textures_delta);
+          std::mem::forget(egui::TexturesDelta::default());
+          mem::forget::<egui::FullOutput>(frame);
+          let delta: egui::TexturesDelta = make_delta();
+          mem::forget(delta);
+          let out = Shared::default(); // shadows typed parameter
+          mem::forget(out);
+          let delta_ref: &egui::TexturesDelta = &existing;
+          mem::forget(delta_ref);
+          mem::forget::<Option<egui::TexturesDelta>>(maybe);
+        }"""
+        found, frames = lint.scan_text(FILE, body)
+        self.assertEqual(([f.code for f in found], frames), (["explicit-discard"] * 6, 0))
+        self.assertEqual(codes("""fn no_duplicate() {
+          let out: egui::FullOutput = ctx.end_pass();
+          mem::forget(out);
+          let out = ctx.end_pass();
+          mem::forget(out.textures_delta);
+          mem::forget::<egui::FullOutput>(ctx.end_pass());
+          let mut other = ctx.end_pass();
+          let delta: egui::TexturesDelta = std::mem::take(&mut other.textures_delta);
+          mem::forget(delta);
+          let mut tail = ctx.end_pass();
+          mem::forget::<egui::TexturesDelta>(std::mem::take(&mut tail.textures_delta));
+        }"""), ["explicit-discard"] * 5)
+
+    def test_temporary_frame_cache_finish_with_frame_and_hints(self):
+        body = """fn temporary() {
+          crate::test_textures::FrameTextures::default().finish(&mut out);
+          FrameTextures :: default ( ) . with_frame(&mut output, |frame, output| {
+            assert!(frame.image(id).is_some());
+            assert!(!output.shapes.is_empty());
+          });
+          let mut next = ctx.end_pass();
+          FrameTextures::default().finish(&mut next);
+        }"""
+        self.assertEqual(codes(body), ["temporary-frame-cache"] * 3)
+        found, frames = lint.scan_text(FILE, "fn alone() { FrameTextures::default().finish(&mut out); }")
+        self.assertEqual(([f.code for f in found], frames), (["temporary-frame-cache"], 0))
+
+    def test_real_upload_free_persistent_context_and_unrelated_forget(self):
+        self.assertEqual(codes("""fn genuine() {
+          let mut textures = FrameTextures::default();
+          let mut warm = ctx.run_ui(Default::default(), |_| {});
+          textures.finish(&mut warm);
+          for n in 0..3 {
+            let mut out = ctx.run_ui(Default::default(), |_| {});
+            textures.with_frame(&mut out, |frame, output| {
+              assert!(frame.image(id).is_some());
+              assert!(!output.shapes.is_empty());
+            });
+          }
+          let mut ctx_owned = ctx.end_pass();
+          finish_frame(&ctx, &mut ctx_owned);
+          let mut real = ctx.end_pass();
+          let sets = std::mem::take(&mut real.textures_delta.set);
+          let frees = std::mem::take(&mut real.textures_delta.free);
+          for (id, image) in sets { sampler.upload(id, image); }
+          for id in frees { sampler.remove(&id); }
+          let output = ctx.end_pass();
+          let delta = output.textures_delta;
+          renderer.upload(delta);
+          std::mem::forget(shared);
+          std::mem::forget(gtk);
+          let consumer = ctx.end_pass();
+          renderer.forget(consumer); // unknown custom callee, not mem::forget
+          Unrelated::default().finish(&mut value);
+          // FrameTextures::default().finish(&mut out);
+          let text = r#"std::mem::forget(ctx.end_pass());"#;
+        }"""), [])
+
+    def test_new_guard_fingerprints_count_duplicate_and_keep_existing_clear(self):
+        old = """fn guard() {
+          std::mem::forget(ctx.end_pass());
+          FrameTextures::default().finish(&mut out);
+          out.textures_delta.clear();
+          return true;
+        }"""
+        current = old.replace("std::mem::forget(ctx.end_pass());", "// shifted\n std::mem::forget(ctx.end_pass()); std::mem::forget(ctx.end_pass());")
+        a, b = findings(old), findings(current)
+        self.assertEqual([f.code for f in a], ["explicit-discard", "temporary-frame-cache", "bare-clear"])
+        self.assertEqual([f.key() for f in a], [b[0].key(), b[2].key(), b[3].key()])
+        self.assertEqual(b[0].key(), b[1].key())
+
     def test_cli_changed_only_dedup_crlf_rename_hidden_untracked_and_same_fn(self):
         with tempfile.TemporaryDirectory(prefix="lint-changed-") as tmp:
             root = Path(tmp)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Conservative left-shift check for abandoned egui FullOutput texture deltas.
+"""Conservative left-shift check for abandoned egui FullOutput texture deltas and temporary caches.
 
 No Rust build, dependencies or network. Scan project Rust sources/tests (not
 vendor/target); --base compares exact commit to working tree, allowing existing
@@ -21,7 +21,9 @@ import subprocess
 import sys
 
 PRODUCERS = {"run_ui", "end_pass"}
-HINT = re.compile(r"\b(?:run_ui|end_pass|textures_delta|drop_without_applying_deltas)\b")
+HINT = re.compile(r"\b(?:run_ui|end_pass|textures_delta|drop_without_applying_deltas|FrameTextures|forget)\b")
+DISCARD_CALLS = {"drop", "mem::forget"}
+FRAME_TYPES = {"FullOutput", "TexturesDelta"}
 TOKEN = re.compile(r"(?:[^\W\d]\w*|\d[\w.]*)|::|=>|->|==|!=|<=|>=|&&|\|\||[^\s]", re.UNICODE)
 RAW = re.compile(r"(?:br|cr|r)(?P<hash>#{0,255})\"")
 IDENT = re.compile(r"[^\W\d]\w*", re.UNICODE)
@@ -34,7 +36,8 @@ SOURCE_DIRS = {"src", "tests", "examples", "benches"}
 REASONS = {
     "bare-clear": "textures_delta.clear() discards texture updates/releases; finish the frame or retain the real sampler",
     "discarded-call": "FullOutput returned by run_ui/end_pass is discarded",
-    "explicit-discard": "FullOutput/TexturesDelta is explicitly discarded (drop or wildcard)",
+    "explicit-discard": "FullOutput/TexturesDelta is explicitly discarded (drop, mem::forget or wildcard)",
+    "temporary-frame-cache": "temporary FrameTextures::default() loses resident textures; retain a cache for the Context",
     "direct-field": "only a field of a fresh FullOutput is taken; texture delta is lost",
     "unconsumed-output": "bound FullOutput reaches overwrite/scope end without an evident texture consumer or transfer",
     "shapes-only": "shapes are used but no texture consumer or whole-output transfer is evident",
@@ -203,19 +206,121 @@ class Syntax:
         for op in self.ancestors(i):
             if self.at(op) == "(":
                 name = self.at(op - 2) + "!" if self.at(op - 1) == "!" else self.at(op - 1)
+                if self.mem_forget(op):
+                    name = "mem::forget"
                 return name, op, self.pair[op]
             if self.at(op) == "{":
                 break
         return None
 
+    def mem_forget(self, op: int) -> bool:
+        """Exact qualified mem::forget(...), including an optional turbofish.
+
+        Do not classify an unrelated function or method named forget as a
+        discard. This is lexical, not import/alias or Rust type resolution.
+        """
+        if self.at(op) != "(":
+            return False
+        end = op - 1
+        if self.at(end) == ">":
+            depth = 1
+            end -= 1
+            while end >= 0 and depth:
+                depth += int(self.at(end) == ">") - int(self.at(end) == "<")
+                if depth:
+                    end -= 1
+            if depth or not self.seq(end - 2, "forget", "::", "<"):
+                return False
+            end -= 2
+        return self.seq(end - 2, "mem", "::", "forget")
+
+    def simple_path(self, words: list[str]) -> bool:
+        if words[:1] == ["::"]:
+            words = words[1:]
+        return bool(words) and all(
+            bool(IDENT.fullmatch(word)) if i % 2 == 0 else word == "::"
+            for i, word in enumerate(words)
+        ) and len(words) % 2 == 1
+
+    def typed_frame(self, name: str, op: int) -> bool:
+        # Only a directly annotated owned local or function parameter with an
+        # exact type path counts. Unknown aliases, references, generics, and
+        # shadowed locals are not guessed to be frame owners.
+        scopes = set(self.ancestors(op))
+        for j in range(op - 1, -1, -1):
+            if self.at(j) != name or self.parent[j] not in scopes or not self.declaration(j):
+                continue
+            if self.at(j + 1) != ":":
+                return False  # nearest local shadows an older typed binding
+            end = j + 2
+            while self.at(end) not in {"", "=", ";", ",", "<"}:
+                end += 1
+            words = self.t[j + 2:end]
+            return self.simple_path(words) and words[-1] in FRAME_TYPES and self.at(end) != "<"
+        # Simple named function parameter; resolve the containing function's
+        # signature, not a name in an unrelated function or enclosing call.
+        fn = self.function[op]
+        if fn:
+            for j in range(op - 1, -1, -1):
+                if not self.seq(j, "fn", fn):
+                    continue
+                arg = next((k for k in range(j + 2, op) if self.at(k) in {"(", "{"}), -1)
+                if arg < 0 or self.at(arg) != "(":
+                    continue
+                end = self.pair[arg]
+                body = next((k for k in range(end + 1, op) if self.at(k) == "{"), -1)
+                if body not in scopes:
+                    continue
+                for k in range(arg + 1, end):
+                    if self.parent[k] == arg and self.seq(k, name, ":"):
+                        stop = k + 2
+                        while stop < end and self.at(stop) not in {",", "<"}:
+                            stop += 1
+                        words = self.t[k + 2:stop]
+                        return self.simple_path(words) and words[-1] in FRAME_TYPES and self.at(stop) != "<"
+                break
+        return False
+
+    def obvious_forget(self, op: int) -> bool:
+        """Additional exact owning frame clues where no producer is in scope."""
+        close = self.pair[op]
+        words = self.t[op + 1:close]
+        if words[-1:] == [","]:
+            words = words[:-1]
+        if not words:
+            return False
+        # Exact owned type turbofish is an explicit type witness.
+        if self.at(op - 1) == ">":
+            lt = op - 2
+            while lt >= 0 and (IDENT.fullmatch(self.at(lt)) or self.at(lt) == "::"):
+                lt -= 1
+            if self.at(lt) == "<" and self.simple_path(self.t[lt + 1:op - 1]) and self.at(op - 2) in FRAME_TYPES:
+                return True
+        if len(words) == 1 and IDENT.fullmatch(words[0]):
+            return self.typed_frame(words[0], op)
+        if words[-2:] == [".", "textures_delta"] and all(
+            bool(IDENT.fullmatch(word)) if i % 2 == 0 else word == "."
+            for i, word in enumerate(words)
+        ):
+            return True
+        # Direct explicitly named struct values or associated constructors.
+        for i, word in enumerate(words):
+            if word in FRAME_TYPES and self.simple_path(words[:i + 1]):
+                tail = words[i + 1:]
+                return tail[:1] == ["{"] or (
+                    len(tail) >= 4 and tail[0] == "::" and bool(IDENT.fullmatch(tail[1])) and tail[2] == "("
+                    and self.pair.get(op + 1 + i + 3) == op + len(words)
+                )
+        return False
+
     def call_name(self, i: int) -> str:
         parens = self.call_parens(i)
         return parens[0] if parens is not None else ""
 
-    def taken_value_consumed(self, alias: str, start: int, end: int) -> tuple[bool, bool]:
+    def taken_value_consumed(self, alias: str, start: int, end: int) -> tuple[bool, int | None]:
         scope = self.parent[start]
         limit = self.scope_end(start)
-        dropped = False
+        dropped = None
         shadow_end = -1
         for j in range(end, limit):
             if j < shadow_end or self.at(j) != alias or self.at(j - 1) in {".", "::"}:
@@ -227,43 +332,43 @@ class Syntax:
                 continue
             if self.at(j + 1) == "=" and self.parent[j] == scope:
                 break
-            if self.wildcard(j) or self.call_name(j) == "drop":
-                dropped = True
+            if self.wildcard(j) or self.call_name(j) in DISCARD_CALLS:
+                dropped = j
                 continue
             if (self.seq(j + 1, ".", "clear", "(")
                 or self.seq(j + 1, ".", "drop_without_applying_deltas", "(")
                 or (self.at(j + 1) == "." and self.at(j + 2) in {"set", "free"}
                     and self.seq(j + 3, ".", "clear", "("))):
-                dropped = True
+                dropped = j
                 continue
             if (self.at(j + 1) == "." and self.at(j + 2) in {"is_empty", "len"}
                 or (self.at(j + 1) == "." and self.at(j + 2) in {"set", "free"}
                     and self.at(j + 3) == "." and self.at(j + 4) in {"is_empty", "len"})):
                 continue
-            return True, False
+            return True, None
         return False, dropped
 
-    def take_result_consumed(self, op: int, close: int) -> tuple[bool, bool]:
-        """Return (consumed, explicitly_dropped) for a mem::take/replace call."""
-        if self.call_name(op) == "drop":
-            return False, True
+    def take_result_consumed(self, op: int, close: int) -> tuple[bool, int | None]:
+        """Return (consumed, discard position) for a mem::take/replace call."""
+        if self.call_name(op) in DISCARD_CALLS:
+            return False, op
         if (self.seq(close + 1, ".", "clear", "(")
             or self.seq(close + 1, ".", "drop_without_applying_deltas", "(")
             or (self.at(close + 1) == "." and self.at(close + 2) in {"set", "free"}
                 and self.seq(close + 3, ".", "clear", "("))):
-            return False, True
+            return False, op
         if self.at(close + 1) != ";":
-            return True, False
+            return True, None
         lhs = self.binding(op)
         if lhs:
             alias, _ = lhs
             if alias == "_":
-                return False, True
+                return False, op
             return self.taken_value_consumed(alias, op, close + 2)
         stmt_start = self.statement_start(op)
         if not any(x in {"let", "=", "return", "break", "yield"} for x in self.t[stmt_start:op]):
-            return False, True
-        return True, False
+            return False, op
+        return True, None
 
     def declaration(self, pos: int) -> bool:
         return self.at(pos - 1) == "let" or self.seq(pos - 2, "let", "mut")
@@ -333,7 +438,7 @@ class Syntax:
             if self.at(i + 1) == "=" and self.parent[i] == scope:
                 break
             call = self.call_name(i)
-            if self.wildcard(i) or call == "drop":
+            if self.wildcard(i) or call in DISCARD_CALLS:
                 if not handled:
                     dropped = i
                 continue
@@ -358,8 +463,8 @@ class Syntax:
                                     parts.add(part)
                                     if parts == {"set", "free"}:
                                         handled = True
-                                elif was_dropped and not handled:
-                                    dropped = i
+                                elif was_dropped is not None and not handled:
+                                    dropped = was_dropped
                         elif (self.seq(i - 2, "&", "mut") and call in {"swap", "append"}) or (
                             self.at(i + 5) == "." and method in {"drain", "into_iter"}
                         ):
@@ -374,11 +479,20 @@ class Syntax:
                             used, was_dropped = self.take_result_consumed(parens[1], parens[2])
                             if used:
                                 handled = True
-                            elif was_dropped and not handled:
-                                dropped = i
+                            elif was_dropped is not None and not handled:
+                                dropped = was_dropped
                     else:
                         handled = True  # real mutable delta consumer (atlas, upload, append)
                 elif self.at(i - 1) != "&":
+                    # A local move of the whole delta can be followed by an
+                    # explicit discard. Preserve real by-value submission.
+                    if (self.at(i - 1) == "=" and self.at(i + 3) == ";"
+                        and self.declaration(i - 2) and IDENT.fullmatch(self.at(i - 2))):
+                        _, was_dropped = self.taken_value_consumed(self.at(i - 2), i, i + 4)
+                        if was_dropped is not None:
+                            if not handled:
+                                dropped = was_dropped
+                            continue
                     handled = True  # by-value delta transfer, e.g. renderer submission
                 continue
             if self.seq(i + 1, ".", "shapes"):
@@ -410,7 +524,20 @@ class Syntax:
 
     def scan(self, path: str) -> list[Finding]:
         findings = []
+        reported_forgets = set()
+
+        def record_forget(pos: int) -> None:
+            call = self.call_parens(pos)
+            if call is not None and call[0] == "mem::forget":
+                reported_forgets.add(call[1])
+
         for i, word in enumerate(self.t):
+            if (word == "FrameTextures" and self.seq(i + 1, "::", "default", "(", ")", ".")
+                and self.at(i + 6) in {"finish", "with_frame"} and self.at(i + 7) == "("):
+                # A freshly constructed cache cannot carry managed texture
+                # state from prior passes. Named persistent caches and the
+                # Context-owned finish_frame helper are not this pattern.
+                findings.append(self.evidence(i, self.pair[i + 7] + 1, "temporary-frame-cache", path))
             if word == "textures_delta":
                 op = i + 3 if self.seq(i + 1, ".", "clear", "(") else (
                     i + 5 if self.at(i + 1) == "." and self.at(i + 2) in {"set", "free"}
@@ -438,11 +565,13 @@ class Syntax:
                     continue
                 if field in {"shapes", "platform_output", "pixels_per_point", "viewport_output"}:
                     findings.append(self.evidence(start, close + 3, "direct-field", path, i))
-                elif field == "textures_delta" and (self.call_name(i) == "drop" or (lhs and lhs[0] == "_")):
+                elif field == "textures_delta" and (self.call_name(i) in DISCARD_CALLS or (lhs and lhs[0] == "_")):
                     findings.append(self.evidence(start, close + 3, "explicit-discard", path, i))
+                    record_forget(i)
                 continue
-            if self.call_name(i) == "drop":
+            if self.call_name(i) in DISCARD_CALLS:
                 findings.append(self.evidence(start, close + 1, "explicit-discard", path, i))
+                record_forget(i)
                 continue
             if self.at(close + 1) != ";":
                 # Tail expressions and explicit transfer to an outer call.
@@ -457,8 +586,19 @@ class Syntax:
                     continue  # explicit bare-clear already emitted, or valid transfer
                 code = "explicit-discard" if dropped is not None else ("shapes-only" if shapes else "unconsumed-output")
                 findings.append(self.evidence(beginning, close + 1, code, path, i))
+                if dropped is not None:
+                    record_forget(dropped)
             elif not any(x in {"let", "=", "return", "break", "yield"} for x in self.t[start:i]):
                 findings.append(self.evidence(start, close + 1, "discarded-call", path, i))
+        # Even without a run_ui/end_pass producer in this function, an exact
+        # typed owning forget or direct texture field remains diagnostic.
+        # Do not duplicate a producer-associated finding already emitted.
+        if "forget" in self.t:
+            for op, word in enumerate(self.t):
+                if word == "(" and op not in reported_forgets and self.mem_forget(op) and self.obvious_forget(op):
+                    start = self.statement_start(op)
+                    findings.append(self.evidence(start, self.pair[op] + 1, "explicit-discard", path, op))
+            findings.sort(key=lambda finding: finding.line)
         return findings
 
 
