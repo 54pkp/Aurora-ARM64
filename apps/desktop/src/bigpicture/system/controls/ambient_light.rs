@@ -665,4 +665,78 @@ mod tests {
             assert!(matches!(invalid.adaptive_sample(rec2_at), Some((A, snap, true)) if snap.suggested_percent == Some(30)));
         }
     }
+
+    #[test]
+    fn m28y_ambient_filters_rapid_jitter_across_disconnect_sleep_gap_and_recovery() {
+        let mut c = Cache::default();
+        let t0 = Instant::now();
+        let push = |c: &mut Cache, at: Instant, completed: Instant, sample: Result<Sample, AmbientIssue>| {
+            let id = c.request(at).unwrap();
+            c.complete(id, at, completed, sample);
+        };
+
+        // Establish a steady baseline (120 lx -> 44%).
+        push(&mut c, t0, t0, Ok(Sample { source: A, lux: 120.0 }));
+        assert!(matches!(c.adaptive_sample(t0), Some((A, s, false))
+            if s.source_generation == 1 && s.suggested_percent.is_none()));
+        let t1 = t0 + PERIOD;
+        push(&mut c, t1, t1, Ok(Sample { source: A, lux: 120.0 }));
+        assert!(matches!(c.adaptive_sample(t1), Some((A, s, true))
+            if s.source_generation == 1 && s.suggested_percent == Some(44)));
+
+        // Rapid alternating swings stay unstable and never shift the suggestion.
+        let t2 = t1 + PERIOD;
+        push(&mut c, t2, t2, Ok(Sample { source: A, lux: 10_000.0 }));
+        assert!(matches!(c.adaptive_sample(t2), Some((A, s, false)) if s.suggested_percent == Some(44)));
+        let t3 = t2 + PERIOD;
+        push(&mut c, t3, t3, Ok(Sample { source: A, lux: 0.0 }));
+        assert!(matches!(c.adaptive_sample(t3), Some((A, s, false)) if s.suggested_percent == Some(44)));
+        let t4 = t3 + PERIOD;
+        push(&mut c, t4, t4, Ok(Sample { source: A, lux: 10_000.0 }));
+        assert!(matches!(c.adaptive_sample(t4), Some((A, s, false)) if s.suggested_percent == Some(44)));
+        let t5 = t4 + PERIOD;
+        push(&mut c, t5, t5, Ok(Sample { source: A, lux: 120.0 }));
+        assert!(matches!(c.adaptive_sample(t5), Some((A, s, true)) if s.suggested_percent == Some(44)));
+
+        // A sleep/suspend gap (>= VALID) resets debounce and bumps generation.
+        let wake = t5 + VALID;
+        push(&mut c, wake, wake, Ok(Sample { source: A, lux: 10_000.0 }));
+        assert!(matches!(c.adaptive_sample(wake), Some((A, s, false))
+            if s.source_generation == 2 && s.suggested_percent.is_none()));
+        // Sub-debounce repeat (< DEBOUNCE) still withholds stability.
+        let short_req = wake + PERIOD;
+        let short_id = c.request(short_req).unwrap();
+        let short_at = wake + DEBOUNCE - Duration::from_millis(1);
+        c.complete(short_id, short_at, short_at + Duration::from_millis(1), Ok(Sample { source: A, lux: 10_000.0 }));
+        assert!(matches!(c.adaptive_sample(short_at + Duration::from_millis(1)), Some((A, s, false))
+            if s.source_generation == 2 && s.suggested_percent.is_none()));
+        let settled = short_at + PERIOD;
+        push(&mut c, settled, settled, Ok(Sample { source: A, lux: 10_000.0 }));
+        assert!(matches!(c.adaptive_sample(settled), Some((A, s, true))
+            if s.source_generation == 2 && s.suggested_percent == Some(100)));
+
+        // Sensor disconnect clears suggestion, enters backoff, and rejects stale
+        // in-flight samples across invalidate/recovery.
+        let drop_at = settled + PERIOD;
+        push(&mut c, drop_at, drop_at, Err(AmbientIssue::NoSensor));
+        assert_eq!(c.view(drop_at), AmbientLightView::Unavailable(AmbientIssue::NoSensor));
+        assert!(c.adaptive_sample(drop_at).is_none());
+        assert!(c.request(drop_at + PERIOD).is_none());
+
+        let rec = drop_at + BACKOFF;
+        let stale_id = c.request(rec).unwrap();
+        c.invalidate();
+        let fresh_id = c.request(rec).unwrap();
+        c.complete(stale_id, rec, rec, Ok(Sample { source: A, lux: 0.0 }));
+        assert_eq!(c.view(rec), AmbientLightView::Pending);
+        assert!(c.adaptive_sample(rec).is_none());
+        c.complete(fresh_id, rec, rec, Ok(Sample { source: A, lux: 120.0 }));
+        assert!(matches!(c.adaptive_sample(rec), Some((A, s, false))
+            if s.source_generation == 3 && s.suggested_percent.is_none()));
+        let rec2 = rec + PERIOD;
+        let fresh2 = c.request(rec2).unwrap();
+        c.complete(fresh2, rec2, rec2, Ok(Sample { source: A, lux: 120.0 }));
+        assert!(matches!(c.adaptive_sample(rec2), Some((A, s, true))
+            if s.source_generation == 3 && s.suggested_percent == Some(44)));
+    }
 }
