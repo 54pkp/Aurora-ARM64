@@ -70,6 +70,17 @@ pub(super) enum ActivePath {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PadStamp(Ticket);
 
+/// Non-authorizing snapshot of the live ROOT publication captured when the
+/// native controller guard enters `TAKING`. Never creates a pending request
+/// or extends `ROOT_TTL`, and any route change, revocation, or missed
+/// heartbeat (including `A -> None -> A`) invalidates it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(test, all(target_os = "linux", target_arch = "aarch64"))), allow(dead_code))]
+pub(crate) struct GuardHold {
+    identity: Identity,
+    generation: u64,
+}
+
 #[derive(Default)]
 struct Route {
     generation: u64,
@@ -106,6 +117,20 @@ impl Route {
         let identity = self.current_at(now)?;
         self.serial = self.serial.checked_add(1)?;
         Some(PadStamp(Ticket { identity, generation: self.generation, serial: self.serial, requested: now }))
+    }
+
+    #[cfg_attr(not(any(test, all(target_os = "linux", target_arch = "aarch64"))), allow(dead_code))]
+    fn guard_hold(&self, now: Instant) -> Option<GuardHold> {
+        let identity = self.current_at(now)?;
+        Some(GuardHold { identity, generation: self.generation })
+    }
+
+    #[cfg_attr(not(any(test, all(target_os = "linux", target_arch = "aarch64"))), allow(dead_code))]
+    fn stamp_guard_hold(&mut self, hold: GuardHold, now: Instant) -> Option<PadStamp> {
+        if hold.generation != self.generation || self.current_at(now) != Some(hold.identity) {
+            return None;
+        }
+        self.stamp(now)
     }
 
     fn admit(&mut self, stamp: PadStamp, now: Instant) -> bool {
@@ -296,6 +321,16 @@ pub(crate) fn capture_pad_stamp() -> Option<PadStamp> {
     try_route()?.stamp(Instant::now())
 }
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn guard_hold_publication() -> Option<GuardHold> {
+    if !client::ingame::parent_screenshot_allowed() { return None; }
+    try_route()?.guard_hold(Instant::now())
+}
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn capture_guard_pad_stamp(hold: GuardHold) -> Option<PadStamp> {
+    if !client::ingame::parent_screenshot_allowed() { return None; }
+    try_route()?.stamp_guard_hold(hold, Instant::now())
+}
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn admit_pad_stamp(stamp: PadStamp, now: Instant) -> bool {
     try_route().is_some_and(|mut r|r.admit(stamp,now))
 }
@@ -424,6 +459,25 @@ pub(crate) fn synthetic_pad_stamp(now: Instant) -> PadStamp {
         login_generation: 15, game_instance: 16, include_ui: false,
     }), now);
     route.stamp(now).unwrap()
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+pub(crate) struct TestRoute(Route);
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+impl TestRoute {
+    pub(crate) const ROOT_TTL: Duration = ROOT_TTL;
+    pub(crate) fn new() -> Self { Self(Route::default()) }
+    pub(crate) fn publish(&mut self, next: Option<Identity>, now: Instant) { self.0.publish(next, now); }
+    pub(crate) fn guard_hold(&self, now: Instant) -> Option<GuardHold> { self.0.guard_hold(now) }
+    pub(crate) fn stamp_guard_hold(&mut self, hold: GuardHold, now: Instant) -> Option<PadStamp> {
+        self.0.stamp_guard_hold(hold, now)
+    }
+    pub(crate) fn admit(&mut self, stamp: PadStamp, now: Instant) -> bool { self.0.admit(stamp, now) }
+    pub(crate) fn pending(&self, now: Instant) -> Option<Identity> { self.0.pending(now).map(|t| t.identity) }
+    pub(crate) fn finish_pending(&mut self, now: Instant) {
+        if let Some(ticket) = self.0.pending(now) { self.0.finish(ticket); }
+    }
 }
 
 #[cfg(test)]
@@ -729,5 +783,53 @@ mod tests {
         assert!(!route.allowed(ticket, &scope(), t + ROOT_TTL));
         route.publish(Some(identity()), t + ROOT_TTL);
         assert!(!route.allowed(ticket, &scope(), t + ROOT_TTL));
+    }
+
+    #[test]
+    fn w53_shot_route_guard_hold_never_retargets_or_extends_ttl() {
+        let t = Instant::now();
+        let game_a = identity();
+        let game_b = Identity { app: game_a.app + 1, revision: game_a.revision + 1, game_instance: game_a.game_instance + 1, ..game_a };
+        let mut route = Route::default();
+
+        // No initial route at TAKING.
+        assert!(route.guard_hold(t).is_none());
+
+        // A -> A succeeds once; replay cannot re-admit.
+        route.publish(Some(game_a), t);
+        let hold_a = route.guard_hold(t).unwrap();
+        assert!(route.pending(t).is_none(), "TAKING snapshot is non-authorizing");
+        let stamp_a = route.stamp_guard_hold(hold_a, t + Duration::from_millis(50)).unwrap();
+        assert!(route.admit(stamp_a, t + Duration::from_millis(50)));
+        assert_eq!(route.pending(t + Duration::from_millis(50)).map(|tk| tk.identity), Some(game_a));
+        let tk = route.pending(t + Duration::from_millis(50)).unwrap();
+        route.finish(tk);
+        assert!(!route.admit(stamp_a, t + Duration::from_millis(50)));
+
+        // A -> B and A -> None -> A and A -> B -> A reject the old hold.
+        let hold_switch = route.guard_hold(t + Duration::from_millis(60)).unwrap();
+        route.publish(Some(game_b), t + Duration::from_millis(70));
+        assert!(route.stamp_guard_hold(hold_switch, t + Duration::from_millis(80)).is_none());
+        route.publish(Some(game_a), t + Duration::from_millis(90));
+        assert!(route.stamp_guard_hold(hold_switch, t + Duration::from_millis(95)).is_none());
+
+        let hold_gap = route.guard_hold(t + Duration::from_millis(100)).unwrap();
+        route.publish(None, t + Duration::from_millis(105));
+        route.publish(Some(game_a), t + Duration::from_millis(110));
+        assert!(route.stamp_guard_hold(hold_gap, t + Duration::from_millis(115)).is_none());
+
+        // TAKING snapshot never extends ROOT_TTL.
+        let t_ttl = t + Duration::from_millis(200);
+        route.publish(Some(game_a), t_ttl);
+        let hold_ttl = route.guard_hold(t_ttl + Duration::from_millis(300)).unwrap();
+        assert!(route.stamp_guard_hold(hold_ttl, t_ttl + ROOT_TTL).is_none());
+
+        // Fresh complete gesture on B succeeds once.
+        let t_b = t_ttl + ROOT_TTL + Duration::from_millis(10);
+        route.publish(Some(game_b), t_b);
+        let hold_b = route.guard_hold(t_b).unwrap();
+        let stamp_b = route.stamp_guard_hold(hold_b, t_b + Duration::from_millis(10)).unwrap();
+        assert!(route.admit(stamp_b, t_b + Duration::from_millis(10)));
+        assert_eq!(route.pending(t_b + Duration::from_millis(10)).map(|tk| tk.identity), Some(game_b));
     }
 }

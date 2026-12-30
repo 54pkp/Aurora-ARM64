@@ -58,6 +58,50 @@ fn observe_capture(capture: &mut Option<CaptureEpoch>, code: u8) {
     }
 }
 
+/// One native guard capture owns at most one screenshot pad stamp, bound to
+/// the ROOT publication already live when `TAKING` arrived. Missing route,
+/// revocation, or route change spends/clears the hold without stamping B.
+#[derive(Default)]
+struct ShotGuardHold(Option<crate::overlay::shot_route::GuardHold>);
+
+impl ShotGuardHold {
+    fn taking(&mut self, hold: Option<crate::overlay::shot_route::GuardHold>) {
+        self.0 = hold;
+    }
+
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    fn take(&mut self, capture_live: bool) -> Option<crate::overlay::shot_route::GuardHold> {
+        self.0.take().filter(|_| capture_live)
+    }
+}
+
+fn step_guard_screenshot_byte(
+    capture: &mut Option<CaptureEpoch>,
+    shot_hold: &mut ShotGuardHold,
+    code: u8,
+    observe_hold: impl FnOnce() -> Option<crate::overlay::shot_route::GuardHold>,
+    stamp_hold: impl FnOnce(crate::overlay::shot_route::GuardHold) -> Option<crate::overlay::shot_route::PadStamp>,
+) -> Option<Event> {
+    if matches!(code, plumber::TAKING | plumber::RELEASED | plumber::INVALIDATED) {
+        observe_capture(capture, code);
+        if code == plumber::TAKING {
+            shot_hold.taking(observe_hold());
+        } else {
+            shot_hold.clear();
+        }
+        return (code == plumber::INVALIDATED).then_some(Event::Invalidated);
+    }
+    if code == Key::Screenshot as u8 {
+        let live = capture.as_ref().is_some_and(CaptureEpoch::is_live);
+        let queued = shot_hold.take(live).and_then(stamp_hold);
+        return Some(Event::Screenshot(queued, capture.clone()));
+    }
+    None
+}
+
 enum Event {
     Ready,
     Captured(CaptureEpoch),
@@ -363,10 +407,17 @@ impl Bridge {
                     // The exact capture owns one packet for its original
                     // publication, not for whatever game or mode is active later.
                     let mut replay_hold = ReplayGuardHold::default();
+                    let mut shot_hold = ShotGuardHold::default();
                     while receiver.read_exact(&mut buf).is_ok() {
                         let code = buf[0];
                         if receipt.as_mut().is_some_and(|r| r.update(code)) {
-                            observe_capture(&mut capture, code);
+                            let _ = step_guard_screenshot_byte(
+                                &mut capture,
+                                &mut shot_hold,
+                                code,
+                                crate::overlay::shot_route::guard_hold_publication,
+                                crate::overlay::shot_route::capture_guard_pad_stamp,
+                            );
                             if code == plumber::TAKING {
                                 replay_hold.taking(super::super::guard_replay_publication());
                             }
@@ -383,7 +434,13 @@ impl Bridge {
                             let Some(epoch) = capture.as_ref().filter(|e| e.is_live()) else { continue };
                             Event::Captured(epoch.clone())
                         } else if code == plumber::INVALIDATED {
-                            observe_capture(&mut capture, code);
+                            let _ = step_guard_screenshot_byte(
+                                &mut capture,
+                                &mut shot_hold,
+                                code,
+                                crate::overlay::shot_route::guard_hold_publication,
+                                crate::overlay::shot_route::capture_guard_pad_stamp,
+                            );
                             Event::Invalidated
                         } else if code == Key::Keyboard as u8
                             && !capture.as_ref().is_some_and(CaptureEpoch::is_live)
@@ -397,7 +454,13 @@ impl Bridge {
                                 .and_then(super::super::capture_guard_replay_queue_stamp);
                             Event::Replay(queued, capture.clone())
                         } else if code == Key::Screenshot as u8 {
-                            Event::Screenshot(crate::overlay::shot_route::capture_pad_stamp(), capture.clone())
+                            step_guard_screenshot_byte(
+                                &mut capture,
+                                &mut shot_hold,
+                                code,
+                                crate::overlay::shot_route::guard_hold_publication,
+                                crate::overlay::shot_route::capture_guard_pad_stamp,
+                            ).expect("screenshot byte yields Event::Screenshot")
                         } else if decode(code, false).is_some() {
                             // A Press follows successful capture on the ordered guard socket.
                             Event::Press(code, capture.clone())
@@ -409,6 +472,7 @@ impl Bridge {
                             // Keep draining ownership notifications, even if
                             // the UI has gone away during an in-flight write.
                             observe_capture(&mut capture, plumber::RELEASED);
+                            shot_hold.clear();
                             reader_lost.store(true, Ordering::Release);
                             reader_pause_sync.notify_ended();
                             sending = false;
@@ -423,6 +487,7 @@ impl Bridge {
                         wake.request();
                     }
                     observe_capture(&mut capture, plumber::RELEASED);
+                    shot_hold.clear();
                     reader_lost.store(true, Ordering::Release);
                     reader_pause_sync.notify_ended();
                     wake.request(); // close any live route before waiting for recovery
@@ -1229,5 +1294,170 @@ mod tests {
         tx.send(Event::Invalidated).unwrap();
         assert_eq!(bridge.next_press(false), Ok(None));
         assert!(guard.read_exact(&mut cmd).is_err());
+    }
+
+    #[test]
+    fn w53_guard_screenshot_binds_route_at_taking_and_never_retargets() {
+        use crate::overlay::shot_route::{Identity, TestRoute};
+        let game_a = Identity {
+            owner: 11, login: 12, app: 101, revision: 14,
+            login_generation: 15, game_instance: 16, include_ui: false,
+        };
+        let game_b = Identity {
+            app: 202, revision: 24, game_instance: 26, ..game_a
+        };
+        let (socket, _guard) = UnixStream::pair().unwrap();
+        let (tx, events) = mpsc::channel();
+        let mut bridge = Bridge {
+            socket, events, reset: Reset::default(), lost: Arc::default(), pause_sync: None,
+        };
+        tx.send(Event::Ready).unwrap();
+        assert_eq!(bridge.next_press(false), Ok(None));
+
+        let mut route = TestRoute::new();
+        let mut capture = None;
+        let mut hold = ShotGuardHold::default();
+        let mut now = Instant::now();
+        let mut admitted_a = 0usize;
+        let mut admitted_b = 0usize;
+        let mut total_admitted = 0usize;
+
+        // Drive synthetic bridge bytes through the real byte-step logic and
+        // Bridge::next_scoped_press, counting admissions with a fake consumer.
+        let feed = |code: u8,
+                    now: Instant,
+                    route: &mut TestRoute,
+                    capture: &mut Option<CaptureEpoch>,
+                    hold: &mut ShotGuardHold,
+                    bridge: &mut Bridge,
+                    tx: &mpsc::Sender<Event>,
+                    admitted_a: &mut usize,
+                    admitted_b: &mut usize,
+                    total_admitted: &mut usize| {
+            let taking_hold = (code == plumber::TAKING).then(|| route.guard_hold(now)).flatten();
+            let event = step_guard_screenshot_byte(
+                capture,
+                hold,
+                code,
+                || taking_hold,
+                |h| route.stamp_guard_hold(h, now),
+            );
+            if let Some(event) = event {
+                tx.send(event).unwrap();
+                if let Some((press, epoch, _, stamp)) = bridge.next_scoped_press(false).unwrap() {
+                    assert_eq!(press, Press::Screenshot);
+                    let epoch_live = epoch.as_ref().is_some_and(|e| bridge.accepts_capture(e));
+                    if epoch_live && let Some(stamp) = stamp && route.admit(stamp, now) {
+                        *total_admitted += 1;
+                        if route.pending(now) == Some(game_a) {
+                            *admitted_a += 1;
+                        } else if route.pending(now) == Some(game_b) {
+                            *admitted_b += 1;
+                        }
+                        route.finish_pending(now);
+                    }
+                }
+            }
+        };
+
+        // 1. No initial ticket at TAKING: even if ROOT later publishes A, RB admits 0.
+        feed(plumber::TAKING, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+            &mut admitted_a, &mut admitted_b, &mut total_admitted);
+        now += Duration::from_millis(10);
+        route.publish(Some(game_a), now);
+        feed(Key::Screenshot as u8, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+            &mut admitted_a, &mut admitted_b, &mut total_admitted);
+        assert_eq!((admitted_a, admitted_b, total_admitted), (0, 0, 0));
+        feed(plumber::RELEASED, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+            &mut admitted_a, &mut admitted_b, &mut total_admitted);
+
+        // 2. A -> A admits A once; late duplicate RB in the same capture admits 0.
+        now += Duration::from_millis(10);
+        route.publish(Some(game_a), now);
+        feed(plumber::TAKING, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+            &mut admitted_a, &mut admitted_b, &mut total_admitted);
+        now += Duration::from_millis(20);
+        feed(Key::Screenshot as u8, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+            &mut admitted_a, &mut admitted_b, &mut total_admitted);
+        assert_eq!((admitted_a, admitted_b, total_admitted), (1, 0, 1));
+        now += Duration::from_millis(10);
+        feed(Key::Screenshot as u8, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+            &mut admitted_a, &mut admitted_b, &mut total_admitted);
+        assert_eq!((admitted_a, admitted_b, total_admitted), (1, 0, 1));
+        feed(plumber::RELEASED, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+            &mut admitted_a, &mut admitted_b, &mut total_admitted);
+
+        // 3. A -> B during one still-live capture: never retargets to B (0 admissions).
+        now += Duration::from_millis(10);
+        route.publish(Some(game_a), now);
+        feed(plumber::TAKING, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+            &mut admitted_a, &mut admitted_b, &mut total_admitted);
+        now += Duration::from_millis(10);
+        route.publish(Some(game_b), now);
+        now += Duration::from_millis(10);
+        feed(Key::Screenshot as u8, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+            &mut admitted_a, &mut admitted_b, &mut total_admitted);
+        assert_eq!((admitted_a, admitted_b, total_admitted), (1, 0, 1));
+        feed(plumber::RELEASED, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+            &mut admitted_a, &mut admitted_b, &mut total_admitted);
+
+        // 4. A -> B -> A and A -> None -> A: route generation changed, 0 admissions.
+        for intermediate in [Some(game_b), None] {
+            now += Duration::from_millis(10);
+            route.publish(Some(game_a), now);
+            feed(plumber::TAKING, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+                &mut admitted_a, &mut admitted_b, &mut total_admitted);
+            now += Duration::from_millis(5);
+            route.publish(intermediate, now);
+            now += Duration::from_millis(5);
+            route.publish(Some(game_a), now);
+            feed(Key::Screenshot as u8, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+                &mut admitted_a, &mut admitted_b, &mut total_admitted);
+            assert_eq!((admitted_a, admitted_b, total_admitted), (1, 0, 1));
+            feed(plumber::RELEASED, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+                &mut admitted_a, &mut admitted_b, &mut total_admitted);
+        }
+
+        // 5. TAKING never extends ROOT_TTL.
+        now += Duration::from_millis(10);
+        route.publish(Some(game_a), now);
+        feed(plumber::TAKING, now + Duration::from_millis(200), &mut route, &mut capture, &mut hold,
+            &mut bridge, &tx, &mut admitted_a, &mut admitted_b, &mut total_admitted);
+        now += TestRoute::ROOT_TTL;
+        feed(Key::Screenshot as u8, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+            &mut admitted_a, &mut admitted_b, &mut total_admitted);
+        assert_eq!((admitted_a, admitted_b, total_admitted), (1, 0, 1));
+        feed(plumber::RELEASED, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+            &mut admitted_a, &mut admitted_b, &mut total_admitted);
+
+        // 6. After RELEASED or INVALIDATED: late RB admits 0.
+        for end_byte in [plumber::RELEASED, plumber::INVALIDATED] {
+            now += Duration::from_millis(10);
+            route.publish(Some(game_a), now);
+            feed(plumber::TAKING, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+                &mut admitted_a, &mut admitted_b, &mut total_admitted);
+            if end_byte == plumber::INVALIDATED {
+                bridge.reset.sent = true;
+            }
+            feed(end_byte, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+                &mut admitted_a, &mut admitted_b, &mut total_admitted);
+            now += Duration::from_millis(5);
+            feed(Key::Screenshot as u8, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+                &mut admitted_a, &mut admitted_b, &mut total_admitted);
+            assert_eq!((admitted_a, admitted_b, total_admitted), (1, 0, 1));
+        }
+
+        // 7. New complete gesture for B succeeds once; duplicate still admits 0.
+        now += Duration::from_millis(10);
+        route.publish(Some(game_b), now);
+        feed(plumber::TAKING, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+            &mut admitted_a, &mut admitted_b, &mut total_admitted);
+        now += Duration::from_millis(15);
+        feed(Key::Screenshot as u8, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+            &mut admitted_a, &mut admitted_b, &mut total_admitted);
+        assert_eq!((admitted_a, admitted_b, total_admitted), (1, 1, 2));
+        feed(Key::Screenshot as u8, now, &mut route, &mut capture, &mut hold, &mut bridge, &tx,
+            &mut admitted_a, &mut admitted_b, &mut total_admitted);
+        assert_eq!((admitted_a, admitted_b, total_admitted), (1, 1, 2));
     }
 }
