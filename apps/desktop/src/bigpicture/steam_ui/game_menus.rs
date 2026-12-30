@@ -9025,6 +9025,9 @@ fn draw_properties_inner(
     let language_catalog_current = f.app.state.has_current_catalog_license(id);
     let language_catalog = language_catalog_current.then(|| owned.as_ref().map(client::game_language::choices)).flatten();
     let language_single_choice = property_language_single_choice(&snap.language, language_catalog.as_deref());
+    let active_language_hold = game_language::active_language_hold(
+        f, id, &snap.language, owned.as_ref().filter(|_| language_catalog_current), installed.as_ref(),
+    );
     let language_available = if language_catalog_current && !snap.language.is_empty()
         && let Some(app) = owned.as_ref()
         && client::game_language::canonical_token(&snap.language)
@@ -9493,7 +9496,7 @@ fn draw_properties_inner(
         || !sheet.preference_current(preference_key)
         || !sheet.auto_review_current(auto_update_review)
         || !sheet.update_raw_current(update_policy_review)
-        || (sheet.kind == PropertiesDropdownKind::Language && !language_catalog_current)
+        || (sheet.kind == PropertiesDropdownKind::Language && (!language_catalog_current || active_language_hold.is_some()))
         || (sheet.kind.requires_idle() && (!language_write_ready || !has_manage_snapshot)))
     {
         retire_properties_dropdown(ui.ctx());
@@ -9590,6 +9593,7 @@ fn draw_properties_inner(
         // Fail closed rather than applying an index from the previous catalog.
         let (language_codes, language_selected) = if dd_kind == PropertiesDropdownKind::Language {
             if language_write_ready && language_catalog_current && !language_single_choice
+                && active_language_hold.is_none()
                 && let Some(app) = owned.as_ref().filter(|_| dropdown_owner.is_some())
                 && property_language_access(Some(app), has_manage_snapshot, &snap.language,
                     installed_language.is_some() || observed_language.is_some()) == PropertyLanguageAccess::Select
@@ -9597,6 +9601,10 @@ fn draw_properties_inner(
                 property_language_tokens(app, &snap.language)
             } else {
                 retire_properties_dropdown(ui.ctx());
+                bp.focus.clear_page_geometry();
+                bp.focus.set_first_page_entry(false);
+                bp.focus.retire_drawer_pointer_for_repaint();
+                bp.focus.hide_ring();
                 bp.focus.current = Some(GamePropertiesTab::General.id());
                 bp.focus.take_press();
                 ui.ctx().request_repaint();
@@ -9610,6 +9618,10 @@ fn draw_properties_inner(
                 &language_codes, &language_options, index, language_selected).is_some())
         {
             retire_properties_dropdown(ui.ctx());
+            bp.focus.clear_page_geometry();
+            bp.focus.set_first_page_entry(false);
+            bp.focus.retire_drawer_pointer_for_repaint();
+            bp.focus.hide_ring();
             bp.focus.current = Some(GamePropertiesTab::General.id());
             bp.focus.take_press();
             ui.ctx().request_repaint();
@@ -9929,10 +9941,11 @@ fn draw_properties_inner(
     let mut language_access = live_property_language_access(
         language_base,
         language_scope_current,
-        language_write_ready && language_catalog_current && property_preference_key(
-            bp, ui, id, properties_owner, &f.app.state, has_inline_confirm,
-        ).is_some(),
-        game_language::language_hold(&f.app.state, id, op_busy, launch_pending),
+        language_write_ready && active_language_hold.is_none() && language_catalog_current
+            && property_preference_key(
+                bp, ui, id, properties_owner, &f.app.state, has_inline_confirm,
+            ).is_some(),
+        game_language::language_hold(&f.app.state, id, op_busy, launch_pending).or(active_language_hold),
     );
     let language_has_change = language_access != PropertyLanguageAccess::Select
         || (!language_single_choice && language_app.is_some_and(|app| {
@@ -10340,7 +10353,7 @@ fn draw_properties_inner(
                     active_dropdown = Some(PropertiesDropdownKind::Language);
                     ui.ctx().request_repaint();
                 }
-                y += rect.height() + if odin_body { card_gap } else { 0.0 };
+                y += rect.height() + if odin_body { card_gap } else { 6.0 * s };
             }
             // Below the optional row, keep every cloud/launch child, OSK target
             // and scroll extent in the same translated coordinate space.
@@ -12336,7 +12349,9 @@ fn draw_properties_inner(
 
     let live_scope = live_properties_dropdown_scope(bp, ui, id, dropdown_owner, has_inline_confirm);
     let new_sheet = active_dropdown.and_then(|kind| {
-        if kind.requires_idle() && (!language_write_ready || !has_manage_snapshot) {
+        if (kind.requires_idle() && (!language_write_ready || !has_manage_snapshot))
+            || (kind == PropertiesDropdownKind::Language && active_language_hold.is_some())
+        {
             return None;
         }
         let scope = live_scope?;
