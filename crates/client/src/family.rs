@@ -47,6 +47,13 @@ impl LaunchFamilyEvidence {
                     }
                 }
             }
+            crate::Event::PreferredCopyChanged { steam_id, family_id, app_id, .. }
+                if *steam_id == self.state.steam_id && *family_id == index.scope.family_id =>
+            {
+                if index.missing_fenced.contains(app_id) {
+                    self.affected.insert(*app_id);
+                }
+            }
             _ => {}
         }
     }
@@ -996,12 +1003,16 @@ impl FamilyRecheckKey {
             }
             RecheckKind::Availability => {
                 // Static verified ownership is not occupancy. Only an actual
-                // present catalogue row whose availability is unresolved (or
-                // whose display report expired) may request a read. No absent
-                // licence, excluded app, offline or unknown family is admitted.
+                // present catalogue row whose availability is unresolved, whose
+                // display report expired, or whose fresh report leaves any
+                // copy's use unknown (e.g. anonymous owner==0 in a multi-copy
+                // pool) may request a read. Explicit owner busy stays
+                // BorrowedBusy only; no absent licence, excluded app, offline
+                // or unknown family is admitted.
+                let unresolved_copy_use = copy_occupancy_with_lifetime(state, app)
+                    .is_none_or(|(pool, _)| row.owners.iter().any(|&owner| pool.copy_use(owner) == CopyUse::Unknown));
                 if !(status.is_owned_by_viewer() || status.is_borrowed())
-                    || (!matches!(&status.availability, Availability::Unknown)
-                        && copy_occupancy_with_lifetime(state, app).is_some()) {
+                    || (!matches!(&status.availability, Availability::Unknown) && !unresolved_copy_use) {
                     return None;
                 }
             }
@@ -1095,9 +1106,10 @@ impl FamilyRecheckOffer {
     /// An independently delivered, exact matching live row arrived since
     /// this offer. It is NOT an identified response to our request.
     pub fn observed_again(&self, state: &State) -> bool {
-        Self::current(state, self.key.app).is_some_and(|now| now == *self
-            && now.received.monotonic > self.received.monotonic
-            && now.received.wall >= self.received.wall)
+        self.key.holders.is_some()
+            && Self::for_kind(state, self.key.app, self.key.kind).is_some_and(|now| now == *self
+                && now.received.monotonic > self.received.monotonic
+                && now.received.wall >= self.received.wall)
     }
 }
 
@@ -2951,5 +2963,143 @@ mod tests {
         assert_eq!(inspect(&s, app_a).copy_counts(), None);
         assert!(copy_occupancy(&s, app_a).is_none());
         assert!(!offer_a.matches(&s));
+    }
+
+    #[test]
+    fn w53_m29p_availability_observed_again_anonymous_multicopy_and_preferred_fence() {
+        let multi_borrowed = 930;
+        let own_fenced = 931;
+        let sole_borrowed = 932;
+        let own_unfenced = 933;
+        let status = make_family(
+            44,
+            &[7, 8, 9],
+            vec![
+                SharedApp { app_id: multi_borrowed, owners: vec![8, 9], ..Default::default() },
+                SharedApp { app_id: own_fenced, owners: vec![7, 8], ..Default::default() },
+                SharedApp { app_id: sole_borrowed, owners: vec![8], ..Default::default() },
+                SharedApp { app_id: own_unfenced, owners: vec![7, 8], ..Default::default() },
+            ],
+            vec![],
+        );
+        let mut ui = logged_in_state(7, status.clone());
+        ui.launch_epoch = 19;
+        ui.link = Link::Online;
+        let actor = FamilyLaunchSnapshot::connected(7, 19);
+        actor.observe(&Event::Family { steam_id: 7, result: Ok(status.clone()) });
+
+        // Unreported Availability offer (holders == None) must never falsely report observed_again.
+        let missing_offer = FamilyRecheckOffer::current_availability(&ui, multi_borrowed)
+            .expect("missing occupancy admits Availability offer");
+        assert!(missing_offer.key.holders.is_none());
+        assert!(!missing_offer.observed_again(&ui));
+        ui.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 44, apps: vec![] });
+        assert!(!missing_offer.observed_again(&ui));
+
+        // Fresh anonymous owner==0 session in a CopySource::Multiple pool yields Available{1,2}
+        // while every owner has CopyUse::Unknown; Availability admits it and observed_again tracks repeats.
+        let start = RunningReportStamp::now();
+        let at = |secs: u64| RunningReportStamp {
+            monotonic: start.monotonic - Duration::from_secs(10 - secs),
+            wall: start.wall - Duration::from_secs(10 - secs),
+        };
+        let anon_row = FamilyRunningApp {
+            app_id: multi_borrowed,
+            playing_members: vec![FamilyPlayingMember { member: 8, owner: 0 }],
+        };
+        apply_running_report_at(&mut ui, 7, 44, std::slice::from_ref(&anon_row), at(0));
+        actor.observe(&Event::FamilyRunningApps {
+            steam_id: 7, family_id: 44, apps: vec![anon_row.clone()],
+        });
+        assert_eq!(inspect(&ui, multi_borrowed).source, CopySource::Multiple);
+        assert_eq!(inspect(&ui, multi_borrowed).availability, Availability::Available { free_copies: 1, total_copies: 2 });
+        let anon_occ = copy_occupancy(&ui, multi_borrowed).unwrap();
+        assert_eq!(anon_occ.copy_use(8), CopyUse::Unknown);
+        assert_eq!(anon_occ.copy_use(9), CopyUse::Unknown);
+        assert!(FamilyRecheckOffer::current(&ui, multi_borrowed).is_none());
+        let anon_offer = FamilyRecheckOffer::current_availability(&ui, multi_borrowed)
+            .expect("fresh anonymous multi-copy session admits Availability recheck");
+        assert!(!anon_offer.observed_again(&ui));
+        assert!(!missing_offer.matches(&ui));
+
+        let (req, lease, mut rx) = FamilyRecheckRequest::new(anon_offer.clone());
+        assert!(req.belongs_to(7, 19) && actor.authorizes_recheck(&req));
+        assert!(req.confirms_members(&[7, 8, 9]) && !req.confirms_members(&[7, 9]));
+        assert!(req.take_reply().unwrap().send(FamilyRecheckResult::Requested).is_ok());
+        assert_eq!(rx.try_recv(), Ok(FamilyRecheckResult::Requested));
+        assert!(!anon_offer.observed_again(&ui), "RPC ACK is not a live running-app report");
+
+        apply_running_report_at(&mut ui, 7, 44, std::slice::from_ref(&anon_row), at(1));
+        assert!(anon_offer.matches(&ui));
+        assert!(anon_offer.observed_again(&ui), "identical fresh Availability row must satisfy observed_again");
+
+        // Resolving the anonymous session to an explicit owner retires Availability recheck.
+        let explicit_partial = FamilyRunningApp {
+            app_id: multi_borrowed,
+            playing_members: vec![FamilyPlayingMember { member: 8, owner: 8 }],
+        };
+        apply_running_report_at(&mut ui, 7, 44, std::slice::from_ref(&explicit_partial), at(2));
+        assert!(!anon_offer.matches(&ui) && !anon_offer.observed_again(&ui));
+        assert!(FamilyRecheckOffer::current_availability(&ui, multi_borrowed).is_none());
+        assert!(FamilyRecheckOffer::current(&ui, multi_borrowed).is_none());
+        drop(lease);
+        assert!(!req.live());
+
+        // Explicit owner busy stays BorrowedBusy only (preserving w52_family_availability contract).
+        let explicit_busy = FamilyRunningApp {
+            app_id: sole_borrowed,
+            playing_members: vec![FamilyPlayingMember { member: 8, owner: 8 }],
+        };
+        apply_running_report_at(&mut ui, 7, 44, std::slice::from_ref(&explicit_busy), at(3));
+        assert!(FamilyRecheckOffer::current_availability(&ui, sole_borrowed).is_none());
+        let busy_offer = FamilyRecheckOffer::current(&ui, sole_borrowed)
+            .expect("explicit borrowed busy remains BorrowedBusy");
+        assert!(!busy_offer.observed_again(&ui));
+        apply_running_report_at(&mut ui, 7, 44, std::slice::from_ref(&explicit_busy), at(4));
+        assert!(busy_offer.observed_again(&ui));
+
+        // Offline transition preserves Offline vs Unknown distinction and withdraws offers.
+        let mut offline_ui = ui.clone();
+        offline_ui.apply(&Event::Link(Link::Offline));
+        assert_eq!(inspect(&offline_ui, multi_borrowed).availability, Availability::Offline);
+        assert!(FamilyRecheckOffer::current_availability(&offline_ui, multi_borrowed).is_none());
+        assert!(FamilyRecheckOffer::current(&offline_ui, sole_borrowed).is_none());
+
+        // LaunchFamilyEvidence::remember records PreferredCopyChanged missing_fenced owned apps across Family Err.
+        assert_eq!(actor.worker_block_reason(7, 19, own_fenced), None);
+        assert_eq!(actor.worker_block_reason(7, 19, own_unfenced), None);
+        assert_eq!(actor.worker_block_reason(7, 19, 999), None);
+        // Foreign viewer/family failures and successful personal metadata switch do not fence unfenced owned apps.
+        actor.observe(&Event::PreferredCopyChanged {
+            request_id: 1, steam_id: 8, family_id: 44, app_id: own_unfenced, lender: 8, result: Err("foreign".into()),
+        });
+        actor.observe(&Event::PreferredCopyChanged {
+            request_id: 2, steam_id: 7, family_id: 99, app_id: own_unfenced, lender: 8, result: Err("other group".into()),
+        });
+        actor.observe(&Event::PreferredCopyChanged {
+            request_id: 3, steam_id: 7, family_id: 44, app_id: own_unfenced, lender: 8, result: Ok(()),
+        });
+        assert_eq!(actor.worker_block_reason(7, 19, own_unfenced), None);
+
+        actor.observe(&Event::PreferredCopyChanged {
+            request_id: 4, steam_id: 7, family_id: 44, app_id: own_fenced, lender: 8, result: Err("synthetic refusal".into()),
+        });
+        assert_eq!(actor.worker_block_reason(7, 19, own_fenced), Some("Game is unavailable"));
+        assert_eq!(actor.block_reason(7, 19, own_fenced), Some("Game is unavailable"));
+
+        // A subsequent Family Err retires current_index; own_fenced must stay fenced via affected.
+        actor.observe(&Event::Family { steam_id: 7, result: Err("synthetic refresh error".into()) });
+        assert_eq!(actor.worker_block_reason(7, 19, own_fenced), Some("Game is unavailable"));
+        assert_eq!(actor.block_reason(7, 19, own_fenced), Some("Game is unavailable"));
+        assert_eq!(actor.worker_block_reason(7, 19, own_unfenced), None);
+        assert_eq!(actor.worker_block_reason(7, 19, 999), None);
+
+        // Reloading the family keeps the fence until an explicit running row proves personal copy 7 is free.
+        actor.observe(&Event::Family { steam_id: 7, result: Ok(status) });
+        assert_eq!(actor.worker_block_reason(7, 19, own_fenced), Some("Game is unavailable"));
+        actor.observe(&Event::FamilyRunningApps {
+            steam_id: 7, family_id: 44, apps: vec![FamilyRunningApp { app_id: own_fenced, playing_members: vec![] }],
+        });
+        assert_eq!(actor.worker_block_reason(7, 19, own_fenced), None);
     }
 }
