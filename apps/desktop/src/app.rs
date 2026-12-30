@@ -7808,12 +7808,16 @@ impl SteamApp {
                     self.download_queue_restore_pending = false;
                     self.anti_cheat_notices.clear();
                     self.cancel_steam_handoffs();
-                    if !self.bigpicture.system.is_steam_deck() {
-                        // Identity revocation is not a voluntary draft close.
-                        self.bigpicture.leave_for_account_change(ctx);
+                    // Retire a departing session, but a terminal notice while
+                    // already on the picker must not close that picker or
+                    // restart its window; there is no old UI session to keep.
+                    if prior_login || reason == "Logged out" {
+                        if !self.bigpicture.system.is_steam_deck() {
+                            self.bigpicture.leave_for_account_change(ctx);
+                        }
+                        self.window_mode = None;
+                        self.monitor_clamped = false;
                     }
-                    self.window_mode = None;
-                    self.monitor_clamped = false;
                     if reason == "Logged out" && !once.protected() {
                         self.prefs.auto_login = None;
                         self.prefs.wants_offline = false;
