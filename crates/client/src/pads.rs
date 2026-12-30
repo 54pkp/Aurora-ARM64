@@ -4565,11 +4565,20 @@ pub fn subscribe_launcher_pads() -> std::sync::mpsc::Receiver<LauncherPadFrame> 
 pub fn subscribe_launcher_pads_stamped<T: Copy + Default + Send + Sync + 'static>(
     generation: Option<tokio::sync::watch::Receiver<T>>,
 ) -> std::sync::mpsc::Receiver<(T, LauncherPadFrame)> {
+    subscribe_launcher_pads_with_stamp(move || generation.as_ref().map(|rx| *rx.borrow()).unwrap_or_default())
+}
+
+/// Same existing pre-sample callback, allowing a caller to bind additional
+/// input-only evidence at capture, rather than when queued data is consumed.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn subscribe_launcher_pads_with_stamp<T: Copy + Default + Send + Sync + 'static>(
+    mut capture: impl FnMut() -> T + Send + 'static,
+) -> std::sync::mpsc::Receiver<(T, LauncherPadFrame)> {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut stamp = T::default();
     let forward = move |frame| match frame {
         None => {
-            stamp = generation.as_ref().map(|rx| *rx.borrow()).unwrap_or_default();
+            stamp = capture();
             true
         }
         Some(frame) => tx.send((stamp, frame)).is_ok(),
