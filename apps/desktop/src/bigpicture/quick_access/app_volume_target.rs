@@ -7004,7 +7004,7 @@ use crate::test_textures::FrameTextures;
                         let t0 = Instant::now();
                         let mut terminal: Option<MixerTerminalNote> = None;
 
-                        let mut run_frame = |latest: Option<Publication<'_>>, press: bool, now: Instant, note: &mut Option<MixerTerminalNote>, latest_id: Option<u64>| {
+                        let mut run_frame = |mixer: &mut Mixer, latest: Option<Publication<'_>>, press: bool, now: Instant, note: &mut Option<MixerTerminalNote>, latest_id: Option<u64>| {
                             let mut intent = None;
                             let mut out = ctx.run_ui(
                                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
@@ -7037,8 +7037,8 @@ use crate::test_textures::FrameTextures;
                         };
 
                         // Settle then submit one fresh mute intent on drawn row A.
-                        assert!(run_frame(Some(pub_a), false, t0, &mut terminal, None).0.is_none());
-                        let submitted = run_frame(Some(pub_a), true, t0, &mut terminal, None)
+                        assert!(run_frame(&mut mixer, Some(pub_a), false, t0, &mut terminal, None).0.is_none());
+                        let submitted = run_frame(&mut mixer, Some(pub_a), true, t0, &mut terminal, None)
                             .0.expect("fresh mute gesture on exact drawn row");
                         assert!(mixer.owns_receipt(&submitted));
 
@@ -7052,7 +7052,7 @@ use crate::test_textures::FrameTextures;
 
                         // Frame with cleared sample (`publication == None`): write authority is gone,
                         // but the scoped terminal notice remains visible alongside read-loss copy.
-                        let (cleared_intent, cleared_texts) = run_frame(None, true, t0 + Duration::from_secs(1), &mut terminal, Some(7));
+                        let (cleared_intent, cleared_texts) = run_frame(&mut mixer, None, true, t0 + Duration::from_secs(1), &mut terminal, Some(7));
                         assert!(cleared_intent.is_none());
                         assert!(!mixer.owns_receipt(&submitted) && !submitted.active());
                         assert!(terminal.is_some());
@@ -7062,7 +7062,7 @@ use crate::test_textures::FrameTextures;
 
                         // Independent re-read returns the exact same row A: old held press cannot fire,
                         // while the scoped terminal notice stays visible for this exact row.
-                        let (reread_intent, reread_texts) = run_frame(Some(pub_a), true, t0 + Duration::from_secs(2), &mut terminal, Some(7));
+                        let (reread_intent, reread_texts) = run_frame(&mut mixer, Some(pub_a), true, t0 + Duration::from_secs(2), &mut terminal, Some(7));
                         assert!(reread_intent.is_none(), "reappearing row must never inherit held press");
                         assert!(terminal.is_some());
                         assert!(reread_texts.iter().any(|s| s == kind.label()));
@@ -7084,7 +7084,7 @@ use crate::test_textures::FrameTextures;
                         assert!(!latched.valid(Some(owner), Some(&visit), global_rev, Some(7), Some(pub_a), t0 + Duration::from_secs(2)));
 
                         // Fresh gesture after settle on the re-read row A creates a brand-new lease.
-                        let (fresh, _) = run_frame(Some(pub_a), true, t0 + Duration::from_secs(3), &mut terminal, Some(7));
+                        let (fresh, _) = run_frame(&mut mixer, Some(pub_a), true, t0 + Duration::from_secs(3), &mut terminal, Some(7));
                         let fresh = fresh.expect("fresh gesture after settled re-read");
                         assert!(terminal.is_none(), "revoked visit cleared old terminal note");
                         assert!(!Arc::ptr_eq(&submitted.visit, &fresh.visit));
@@ -7129,7 +7129,7 @@ use crate::test_textures::FrameTextures;
                     focus.current = Some(a_id);
                     let mut mixer = Mixer::default();
 
-                    let mut draw_step = |latest: Publication<'_>, delta: i32| {
+                    let mut draw_step = |mixer: &mut Mixer, latest: Publication<'_>, delta: i32| {
                         let mut intent = None;
                         let mut out = ctx.run_ui(
                             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
@@ -7155,8 +7155,8 @@ use crate::test_textures::FrameTextures;
                     };
 
                     // Paint [A, B], submit fresh gesture on A.
-                    assert!(draw_step(pub_ab, 0).is_none());
-                    let keep = draw_step(pub_ab, 1).expect("fresh step on A");
+                    assert!(draw_step(&mut mixer, pub_ab, 0).is_none());
+                    let keep = draw_step(&mut mixer, pub_ab, 1).expect("fresh step on A");
                     assert_eq!(keep.authorize(pub_ab), Some(("41", TrackChange::Volume(43))));
                     assert!(mixer.owns_receipt(&keep));
 
@@ -7166,7 +7166,7 @@ use crate::test_textures::FrameTextures;
                     }
                     assert!(mixer.owns_receipt(&keep) && keep.active(),
                         "unrelated tail exit must not wipe untouched A's receipt");
-                    let next = draw_step(pub_a, 1)
+                    let next = draw_step(&mut mixer, pub_a, 1)
                         .expect("untouched A keeps exact position and accepts step after tail B exits");
                     assert_eq!(next.authorize(pub_a), Some(("41", TrackChange::Volume(43))));
                     assert!(mixer.owns_receipt(&keep));
@@ -7174,19 +7174,19 @@ use crate::test_textures::FrameTextures;
                     // Real global Mono / Sink cutover retires ALL rows and receipts.
                     mixer.retire_route_gestures();
                     assert!(!mixer.owns_receipt(&keep) && !keep.active());
-                    assert!(draw_step(pub_a, 1).is_none(), "post-cutover first paint cannot inherit input");
+                    assert!(draw_step(&mut mixer, pub_a, 1).is_none(), "post-cutover first paint cannot inherit input");
 
                     // Head row ABOVE A disappearing moves A upward: moved row must NOT inherit input.
                     mixer.reset();
-                    assert!(draw_step(pub_head_a, 0).is_none());
-                    let moved_old = draw_step(pub_head_a, 1).expect("settled A below Head");
+                    assert!(draw_step(&mut mixer, pub_head_a, 0).is_none());
+                    let moved_old = draw_step(&mut mixer, pub_head_a, 1).expect("settled A below Head");
                     for lost_id in &head_loss.lost_ids {
                         mixer.retire_track_route(*lost_id);
                     }
-                    assert!(draw_step(pub_a, 1).is_none(),
+                    assert!(draw_step(&mut mixer, pub_a, 1).is_none(),
                         "moved row A (after Head above exited) must never inherit input on the shift frame");
                     assert!(!moved_old.active());
-                    let after_shift = draw_step(pub_a, 1).expect("fresh step after A settles at new position");
+                    let after_shift = draw_step(&mut mixer, pub_a, 1).expect("fresh step after A settles at new position");
                     assert_eq!(after_shift.authorize(pub_a), Some(("41", TrackChange::Volume(43))));
 
                     // Back/reopen and account switch retire everything immediately.
@@ -7377,7 +7377,7 @@ use crate::test_textures::FrameTextures;
                     let mut open = false;
                     let mut time = 1.0_f64;
 
-                    let mut run = |clip: Rect, y: f32, cur_scale: f32, press: bool, events: Vec<Event>, is_open: bool| {
+                    let mut run = |gate: &mut MixerOpenerGate, section: &mut super::super::SectionState, clip: Rect, y: f32, cur_scale: f32, press: bool, events: Vec<Event>, is_open: bool| {
                         time += 0.05;
                         let mut toggled = false;
                         let mut moved = false;
@@ -7398,7 +7398,7 @@ use crate::test_textures::FrameTextures;
                                     span: Rangef::new(pane.left() + 16.0, pane.right() - 16.0),
                                     y, s: cur_scale, active: true, place: Place::Page, open_style: true,
                                 };
-                                toggled = draw_mixer_opener(&mut gate, &mut rows, opener_id, is_open, true, true);
+                                toggled = draw_mixer_opener(gate, &mut rows, opener_id, is_open, true, true);
                                 moved = rows.focus.moved;
                                 row_rect = rows.focus.focused().map(|(r, _)| r).unwrap_or(Rect::NOTHING);
                                 let next = rows.next_rect(48.0);
@@ -7415,41 +7415,41 @@ use crate::test_textures::FrameTextures;
                     };
 
                     // 1. Fully offscreen (below clip): A only reveals (`moved == true`), never toggles.
-                    let (toggled, moved, _, _) = run(full_clip_pane, pane.top() + 260.0, scale, true, vec![], open);
+                    let (toggled, moved, _, _) = run(&mut gate, &mut section, full_clip_pane, pane.top() + 260.0, scale, true, vec![], open);
                     assert!(!toggled && moved, "offscreen confirm must reveal only ({lang:?}, {scale})");
 
                     // 2. Half-clipped at bottom edge: A only reveals (`moved == true`), never toggles.
-                    let (toggled, moved, half_rect, _) = run(half_bottom_clip, pane.top() + 145.0, scale, true, vec![], open);
+                    let (toggled, moved, half_rect, _) = run(&mut gate, &mut section, half_bottom_clip, pane.top() + 145.0, scale, true, vec![], open);
                     assert!(!toggled && moved, "half-clipped bottom confirm must reveal only ({lang:?}, {scale})");
                     assert!(half_bottom_clip.intersects(half_rect) && !half_bottom_clip.contains_rect(half_rect));
 
                     // 3. Narrow side-clipped row: A only reveals, touch cannot activate.
-                    let (toggled, moved, _, _) = run(side_clip, pane.top() + 40.0, scale, true, vec![], open);
+                    let (toggled, moved, _, _) = run(&mut gate, &mut section, side_clip, pane.top() + 40.0, scale, true, vec![], open);
                     assert!(!toggled && moved, "side-clipped confirm must reveal only");
 
                     // 4. First fully visible frame after scroll: stale A must NOT toggle yet.
-                    let (toggled, _, rect, texts) = run(pane, pane.top() + 40.0, scale, true, vec![], open);
+                    let (toggled, _, rect, texts) = run(&mut gate, &mut section, pane, pane.top() + 40.0, scale, true, vec![], open);
                     assert!(!toggled, "first fully visible frame must settle before confirming");
                     assert!(texts.iter().any(|s| s == super::super::t!("Per-app volume")));
 
                     // 5. Next frame at identical view: fresh A toggles open ONCE.
-                    let (toggled, _, _, _) = run(pane, pane.top() + 40.0, scale, true, vec![], open);
+                    let (toggled, _, _, _) = run(&mut gate, &mut section, pane, pane.top() + 40.0, scale, true, vec![], open);
                     assert!(toggled, "fresh A on settled complete row toggles once");
                     open = !open;
 
                     // 6. Held A on immediate post-toggle frame does NOT double-toggle.
-                    let (toggled, _, _, _) = run(pane, pane.top() + 40.0, scale, true, vec![], open);
+                    let (toggled, _, _, _) = run(&mut gate, &mut section, pane, pane.top() + 40.0, scale, true, vec![], open);
                     assert!(!toggled, "held A immediately after toggle must not re-toggle");
 
                     // 7. Return from mixer/details (`retire` + `restore_mixer_parent`): stale A does not trigger.
                     open = false;
                     gate.retire();
                     restore_mixer_parent(&mut section, opener_id);
-                    let (toggled, _, _, _) = run(pane, pane.top() + 40.0, scale, true, vec![], open);
+                    let (toggled, _, _, _) = run(&mut gate, &mut section, pane, pane.top() + 40.0, scale, true, vec![], open);
                     assert!(!toggled, "return frame stale A must not reopen mixer");
                     // Idle frame settles Focus's return fence so step 8 exercises
                     // MixerOpenerGate's own touch arming and rescale revocation.
-                    let (toggled, _, _, _) = run(pane, pane.top() + 40.0, scale, false, vec![], open);
+                    let (toggled, _, _, _) = run(&mut gate, &mut section, pane, pane.top() + 40.0, scale, false, vec![], open);
                     assert!(!toggled);
 
                     // 8. Touch press at `scale`, then rescale (142% <-> 150%) before release -> does not trigger.
@@ -7464,15 +7464,15 @@ use crate::test_textures::FrameTextures;
                         Event::PointerMoved(pos),
                         Event::PointerButton { pos, button: PointerButton::Primary, pressed: down, modifiers: Modifiers::NONE },
                     ];
-                    let (toggled, _, _, _) = run(pane, pane.top() + 40.0, scale, false, touch(true), open);
+                    let (toggled, _, _, _) = run(&mut gate, &mut section, pane, pane.top() + 40.0, scale, false, touch(true), open);
                     assert!(!toggled);
                     assert!(gate.pointer_armed.is_some(), "settled touch down must arm opener");
-                    let (toggled, _, _, _) = run(pane, pane.top() + 40.0, other_scale, false, touch(false), open);
+                    let (toggled, _, _, _) = run(&mut gate, &mut section, pane, pane.top() + 40.0, other_scale, false, touch(false), open);
                     assert!(!toggled, "touch release after scale change must not trigger");
                     assert!(gate.pointer_armed.is_none(), "scale change must revoke armed touch");
 
                     // 9. Fresh settled touch press + release at `other_scale` triggers ONCE.
-                    let (toggled, _, rect2, _) = run(pane, pane.top() + 40.0, other_scale, false, vec![], open);
+                    let (toggled, _, rect2, _) = run(&mut gate, &mut section, pane, pane.top() + 40.0, other_scale, false, vec![], open);
                     assert!(!toggled);
                     let pos2 = rect2.center();
                     let touch2 = |down: bool| vec![
@@ -7484,9 +7484,9 @@ use crate::test_textures::FrameTextures;
                         Event::PointerMoved(pos2),
                         Event::PointerButton { pos: pos2, button: PointerButton::Primary, pressed: down, modifiers: Modifiers::NONE },
                     ];
-                    let (toggled, _, _, _) = run(pane, pane.top() + 40.0, other_scale, false, touch2(true), open);
+                    let (toggled, _, _, _) = run(&mut gate, &mut section, pane, pane.top() + 40.0, other_scale, false, touch2(true), open);
                     assert!(!toggled);
-                    let (toggled, _, _, _) = run(pane, pane.top() + 40.0, other_scale, false, touch2(false), open);
+                    let (toggled, _, _, _) = run(&mut gate, &mut section, pane, pane.top() + 40.0, other_scale, false, touch2(false), open);
                     assert!(toggled, "fresh settled touch press+release toggles once");
                 }
             });
@@ -7555,7 +7555,7 @@ use crate::test_textures::FrameTextures;
                     let scroll_down_y = pane.top() - 1800.0 * scale;
                     let ro_probe_id = qa_id(&format!("app-volume-probe:{:?}:150:1500:9:150", scope));
 
-                    let mut draw_at = |latest: Publication<'_>, y: f32, target_focus: Option<Id>, press: bool, delta: i32| {
+                    let mut draw_at = |mixer: &mut Mixer, latest: Publication<'_>, y: f32, target_focus: Option<Id>, press: bool, delta: i32| {
                         focus.current = target_focus;
                         let mut intent = None;
                         let mut out = ctx.run_ui(
@@ -7582,10 +7582,10 @@ use crate::test_textures::FrameTextures;
                     // Both explicit scrolled viewport visibility (without focus) and direct
                     // focus collect the bounded read-only probe target, never writing.
                     let expected_target = MixerProbeTarget { index: 150, serial: 1500, sink: 9, pid: 150 };
-                    assert!(draw_at(pub_initial, scroll_down_y, None, true, 1).is_none());
+                    assert!(draw_at(&mut mixer, pub_initial, scroll_down_y, None, true, 1).is_none());
                     assert!(mixer.probe_targets().contains(&expected_target),
                         "scrolled-into-view late unproven row must enter read-only probe targets");
-                    assert!(draw_at(pub_initial, scroll_down_y, Some(ro_probe_id), true, 1).is_none());
+                    assert!(draw_at(&mut mixer, pub_initial, scroll_down_y, Some(ro_probe_id), true, 1).is_none());
                     assert_eq!(mixer.probe_targets().first().copied(), Some(expected_target));
 
                     // Refresh with MixerVisible priority: strictly <=16 PIDs, game PID 19 STILL
@@ -7628,7 +7628,7 @@ use crate::test_textures::FrameTextures;
                     tall_focus.current = Some(ro_probe_id);
                     let mut tall_mixer = Mixer::default();
                     let tall = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 5000.0));
-                    let mut draw_tall = |latest: Publication<'_>, press: bool, delta: i32| {
+                    let mut draw_tall = |tall_mixer: &mut Mixer, tall_focus: &mut Focus, latest: Publication<'_>, press: bool, delta: i32| {
                         let mut intent = None;
                         let mut out = ctx.run_ui(
                             egui::RawInput { screen_rect: Some(tall), ..Default::default() },
@@ -7636,7 +7636,7 @@ use crate::test_textures::FrameTextures;
                                 let prev = tall_focus.current;
                                 tall_focus.begin_drawer(ui, None, press, |_| false, false);
                                 let mut rows = DrawerRows {
-                                    ui, theme: &theme, focus: &mut tall_focus, clip: tall,
+                                    ui, theme: &theme, focus: tall_focus, clip: tall,
                                     span: Rangef::new(120.0, 620.0), y: 20.0, s: scale,
                                     active: true, place: Place::Page, open_style: true,
                                 };
@@ -7648,14 +7648,14 @@ use crate::test_textures::FrameTextures;
                         });
                         intent
                     };
-                    assert!(draw_tall(pub_initial, false, 0).is_none());
+                    assert!(draw_tall(&mut tall_mixer, &mut tall_focus, pub_initial, false, 0).is_none());
                     assert_eq!(tall_mixer.probe_targets().first().copied(), Some(expected_target));
                     // Transition read-only -> actionable with held delta=1: must NOT write!
-                    assert!(draw_tall(pub_refreshed, false, 1).is_none(),
+                    assert!(draw_tall(&mut tall_mixer, &mut tall_focus, pub_refreshed, false, 1).is_none(),
                         "first frame becoming actionable must not consume an old gesture");
                     assert_eq!(tall_focus.current, Some(browser_id));
                     // Next settled frame with fresh delta=1: succeeds!
-                    let fresh = draw_tall(pub_refreshed, false, 1).expect("fresh step on newly proved late row");
+                    let fresh = draw_tall(&mut tall_mixer, &mut tall_focus, pub_refreshed, false, 1).expect("fresh step on newly proved late row");
                     assert_eq!(fresh.authorize(pub_refreshed), Some(("150", TrackChange::Volume(69))));
 
                     // Reused PID (same daemon_cookie + serial 1500, different birth 9999) has zero write.
@@ -7668,8 +7668,8 @@ use crate::test_textures::FrameTextures;
                         backend: StreamBackend::ObservedPulseSinkInput,
                         streams: &recycled,
                     };
-                    assert!(draw_tall(pub_recycled, false, 0).is_none());
-                    assert!(draw_tall(pub_recycled, false, 1).is_none(),
+                    assert!(draw_tall(&mut tall_mixer, &mut tall_focus, pub_recycled, false, 0).is_none());
+                    assert!(draw_tall(&mut tall_mixer, &mut tall_focus, pub_recycled, false, 1).is_none(),
                         "recycled PID on same Pulse node serial must never grant write authority");
                 }
             });
