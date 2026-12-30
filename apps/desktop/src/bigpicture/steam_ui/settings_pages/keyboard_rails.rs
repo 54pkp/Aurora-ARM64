@@ -9,6 +9,8 @@ use crate::bigpicture::steam_ui::{primitives, settings_paint::SettingsPaintPass}
 use egui::{Align2, Color32, Context, FontId, Id, Painter, Rect, Stroke, pos2, vec2};
 #[cfg(test)]
 use ui::widgets as w;
+#[cfg(test)]
+use crate::test_textures::FrameTextures;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::bigpicture::settings) enum Kind { Scale, Opacity, Sensitivity }
@@ -258,6 +260,7 @@ fn w52_keyboard_rails_exact_steps_labels_geometry_and_adjustment() {
     assert_eq!(Opacity.target(92,ChoiceChange::Step(-1)),Some(90));
     assert_eq!(Opacity.target(92,ChoiceChange::Step(1)),Some(95));
     let ctx=Context::default();ui::install_fonts(&ctx);
+    let mut textures = FrameTextures::default();
     ctx.options_mut(|options|options.max_passes=1.try_into().unwrap());
     for scale in [1.0,1.42,1.5] {
         let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1800.0,1100.0));
@@ -284,13 +287,15 @@ fn w52_keyboard_rails_exact_steps_labels_geometry_and_adjustment() {
                     assert_eq!(directions(true,kind,slider,Some(frac),(false,false),g.control,g.field),(false,false));
                 }
             }
-        });out.textures_delta.clear();
-        assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
-            if text.galley.job.text=="Very long keyboard control label for a translated and larger layout"
-                && !text.galley.elided)));
-        assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
-            if text.galley.job.text=="Long descriptive keyboard-only setting text wraps into its measured row rather than crossing the numeric value or rail."
-                && !text.galley.elided)));
+        });
+        textures.with_frame(&mut out, |_, out| {
+            assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
+                if text.galley.job.text=="Very long keyboard control label for a translated and larger layout"
+                    && !text.galley.elided)));
+            assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
+                if text.galley.job.text=="Long descriptive keyboard-only setting text wraps into its measured row rather than crossing the numeric value or rail."
+                    && !text.galley.elided)));
+        });
     }
 }
 
@@ -309,6 +314,7 @@ fn w52_keyboard_rails_actual_pointer_click_drag_and_return_reject_old_scope() {
         let id=Id::unique(("bp-set-row",KEYBOARD,kind.key()));
         for case in 0..6 {
             let ctx=Context::default();
+            let mut textures = FrameTextures::default();
             ctx.options_mut(|options|options.max_passes=1.try_into().unwrap());
             let start=if case==0 {end}else{rail.handle_center};
             let button=|pos,pressed|Event::PointerButton{pos,pressed,button:PointerButton::Primary,modifiers:Modifiers::NONE};
@@ -326,7 +332,8 @@ fn w52_keyboard_rails_actual_pointer_click_drag_and_return_reject_old_scope() {
                         scrolling:false,direction:None,clip,reveal:std::cell::Cell::new(None)};
                     let range=pointer_id(id,kind,visit,1,3,4,5,value);
                     picks.push(pick_pointer(&body,ui,range,row,row,g.field,clip,slider,value,scale));
-                });out.textures_delta.clear();
+                });
+                textures.finish(&mut out);
             }
             assert_eq!(picks,[None,None,None,(case<2).then_some(kind.steps().len()-1)],
                 "stable actual click/drag once; old visit/value/clip/owner never acts, case {case}");
@@ -337,6 +344,7 @@ fn w52_keyboard_rails_actual_pointer_click_drag_and_return_reject_old_scope() {
 #[test]
 fn w52_keyboard_rail_footer_and_pointer_retire_exact_visit_value_and_frame() {
     let ctx=Context::default();
+    let mut textures = FrameTextures::default();
     ctx.options_mut(|options|options.max_passes=1.try_into().unwrap());
     let row=Id::unique(("bp-set-row",KEYBOARD,Kind::Sensitivity.key()));
     let other=Id::unique(("bp-set-row",KEYBOARD,Kind::Opacity.key()));
@@ -361,7 +369,8 @@ fn w52_keyboard_rail_footer_and_pointer_retire_exact_visit_value_and_frame() {
                 clear(ui.ctx());
                 assert_eq!(read(ui.ctx(),row,7,1),Some((false,false)));
             }
-        });out.textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 }
 
@@ -382,6 +391,7 @@ pub(in crate::bigpicture::settings) fn assert_settled_field(
     for scale in [1.0, 1.25, 1.42, 1.5] {
         for (width, reduced) in [(840.0, false), (310.0, false), (310.0, true)] {
             let ctx = Context::default();
+            let mut textures = FrameTextures::default();
             ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
             paint::set_reduced_motion_ctx(&ctx, reduced);
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1650.0, 1000.0));
@@ -461,24 +471,24 @@ pub(in crate::bigpicture::settings) fn assert_settled_field(
                             assert_eq!(painted, sc.target, "the frame at the destination was never painted");
                         }
                     });
-                    out.textures_delta.clear();
-                    if !settle { break; }
-                    if !wake {
-                        assert!(whole_row, "focus must fit after settling in either direction");
-                        if slot == 11 {
-                            assert_eq!(arrows, (true, true), "settled interior value");
-                            let (_, g) = last.unwrap();
-                            let track = primitives::compute_sp_slider_geometry(g.field, fraction.unwrap(), scale).track;
-                            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
-                                if r.rect == track && s.clip_rect.contains_rect(track))), "whole painted track");
-                            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
-                                if t.galley.job.text == "1x" && !t.galley.elided
-                                    && clip.contains_rect(t.galley.rect.translate(t.pos.to_vec2()))
-                                    && s.clip_rect.contains_rect(t.galley.rect.translate(t.pos.to_vec2())))),
-                                "complete, unelided value in real paint output");
+                    textures.with_frame(&mut out, |_, out| {
+                        if settle && !wake {
+                            assert!(whole_row, "focus must fit after settling in either direction");
+                            if slot == 11 {
+                                assert_eq!(arrows, (true, true), "settled interior value");
+                                let (_, g) = last.unwrap();
+                                let track = primitives::compute_sp_slider_geometry(g.field, fraction.unwrap(), scale).track;
+                                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                                    if r.rect == track && s.clip_rect.contains_rect(track))), "whole painted track");
+                                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                                    if t.galley.job.text == "1x" && !t.galley.elided
+                                        && clip.contains_rect(t.galley.rect.translate(t.pos.to_vec2()))
+                                        && s.clip_rect.contains_rect(t.galley.rect.translate(t.pos.to_vec2())))),
+                                    "complete, unelided value in real paint output");
+                            }
                         }
-                        break;
-                    }
+                    });
+                    if !settle || !wake { break; }
                     assert!(frame < 99, "no perpetual repaint");
                 }
             }
@@ -501,7 +511,7 @@ pub(in crate::bigpicture::settings) fn assert_settled_field(
                             direction: None, clip, reveal: std::cell::Cell::new(None) };
                         picks.push(pick_pointer(&body, ui, range, row, row, g.field, clip, slider, fraction, scale));
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                 }
                 assert_eq!(picks, [None, None, Some(expect)], "fresh settled rail click, exactly once");
             }

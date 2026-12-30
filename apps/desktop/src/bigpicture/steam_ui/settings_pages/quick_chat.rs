@@ -312,6 +312,7 @@ pub(super) fn paint_field(p:&Painter,geometry:FieldGeometry,clip:Rect,label:&str
 
 #[cfg(test)]
 mod tests {
+    use crate::test_textures::FrameTextures;
     use super::*;
     #[test]
     fn w50_quick_chat_fields_use_real_reference_width_and_fit_all_scales() {
@@ -331,6 +332,7 @@ mod tests {
     #[test]
     fn w51_quick_chat_long_closed_fields_elide_without_mutating_option_identity() {
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(960.0,540.0));
         for factor in [1.0,1.25,1.5] {
@@ -345,20 +347,22 @@ mod tests {
                 let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
                     paint_field(ui.painter(),g,screen,"Option 8",Some(&text),true,s,FontId::proportional(16.0*s));
                 });
-                let real=output.shapes.iter().find_map(|item|match &item.shape {
-                    egui::Shape::Text(t) if t.galley.job.text==text => Some((item.clip_rect,t)),
-                    _=>None,
-                }).expect("the original synthetic phrase belongs only to the clipped field paint");
-                assert!(g.field.contains_rect(real.0));
-                assert!(real.1.galley.elided && real.1.galley.rows.len()==1);
-                output.textures_delta.clear();
+                textures.with_frame(&mut output, |_, output| {
+                    let real=output.shapes.iter().find_map(|item|match &item.shape {
+                        egui::Shape::Text(t) if t.galley.job.text==text => Some((item.clip_rect,t)),
+                        _=>None,
+                    }).expect("the original synthetic phrase belongs only to the clipped field paint");
+                    assert!(g.field.contains_rect(real.0));
+                    assert!(real.1.galley.elided && real.1.galley.rows.len()==1);
+                });
             }
             let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
                 paint_field(ui.painter(),g,screen,"Option 1",Some(""),true,s,FontId::proportional(16.0*s));
             });
-            assert!(!output.shapes.iter().any(|item|matches!(&item.shape,
-                egui::Shape::Text(t) if t.galley.job.text==t!("Unavailable"))));
-            output.textures_delta.clear();
+            textures.with_frame(&mut output, |_, output| {
+                assert!(!output.shapes.iter().any(|item|matches!(&item.shape,
+                    egui::Shape::Text(t) if t.galley.job.text==t!("Unavailable"))));
+            });
         }
     }
 
@@ -406,6 +410,7 @@ mod tests {
     #[test]
     fn w52_quick_chat_unfocused_empty_input_cannot_release_retired_editor() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut guard = RootFence::default();
         guard.observe(1, true);
         assert!(!guard.accept_local(1, true));
@@ -415,25 +420,28 @@ mod tests {
         // focus. Empty input during that loss is not a fresh release.
         for frame in 3..=4 {
             guard.observe(frame, false);
-            ctx.run_ui(egui::RawInput { focused: false, ..Default::default() }, |ui| {
+            let mut output = ctx.run_ui(egui::RawInput { focused: false, ..Default::default() }, |ui| {
                 assert!(!neutral(ui.ctx(), &[]));
                 assert!(!guard.accept_local(frame, neutral(ui.ctx(), &[])));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut output);
             assert!(guard.draining && guard.blocked(frame));
         }
 
         // The first foreground batch still belongs to the retired editor.
         guard.observe(5, false);
-        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             assert!(!guard.accept_local(5, neutral(ui.ctx(), &[(Press::A, false)])));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut output);
         assert!(guard.draining && guard.blocked(5));
 
         guard.observe(6, false);
-        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             assert!(neutral(ui.ctx(), &[]));
             assert!(!guard.accept_local(6, neutral(ui.ctx(), &[])));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut output);
         assert!(!guard.draining && guard.blocked(6));
         guard.observe(7, false);
         assert!(!guard.blocked(7));

@@ -974,10 +974,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
 mod tests {
     use super::*;
     use crate::bigpicture::input::Press;
+    use crate::test_textures::FrameTextures;
 
     #[test]
     fn w51_support_requires_full_row_before_open_or_copy() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut focus = super::super::super::focus::Focus::default();
         let id = support_key((7, Some(42)), "open");
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 300.0));
@@ -991,7 +993,7 @@ mod tests {
                 assert_eq!(hit.activated, expected);
                 assert_eq!(focus.focused(), Some((rect, Place::Page)));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -1000,6 +1002,7 @@ mod tests {
         use super::super::super::focus::Scroller;
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 420.0));
         let clip = Rect::from_min_size(pos2(40.0, 70.0), vec2(220.0, 66.0));
@@ -1008,7 +1011,7 @@ mod tests {
         focus.current = Some(id);
         let scale = 2.25;
         assert!(paint::row_height(62.0, scale) > clip.height());
-        let mut draw_back = |top| {
+        let mut draw_back = |textures: &mut FrameTextures, top| {
             let mut pressed = false;
             let mut rect = Rect::NOTHING;
             let mut output = ctx.run_ui(
@@ -1036,11 +1039,11 @@ mod tests {
                     focus.end(&[id], id);
                 },
             );
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             (rect, pressed)
         };
         let hidden_top = clip.top() + 100.0;
-        let (hidden, pressed) = draw_back(hidden_top);
+        let (hidden, pressed) = draw_back(&mut textures, hidden_top);
         assert!(!pressed);
         let mut scroll = Scroller::default();
         scroll.reveal(
@@ -1049,7 +1052,7 @@ mod tests {
             clip.height(),
             0.0,
         );
-        let (visible, pressed) = draw_back(hidden_top - scroll.target);
+        let (visible, pressed) = draw_back(&mut textures, hidden_top - scroll.target);
         assert!(clip.contains_rect(visible));
         assert!(pressed);
         assert_eq!(visible.height(), hidden.height());
@@ -1074,7 +1077,7 @@ mod tests {
                 assert!(layout.content_height() <= layout.height && layout.height <= 140.0);
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -1149,6 +1152,7 @@ mod tests {
             bp.open(Page::Game(42), 1.0);
             bp.open(Page::Support(scope.0, scope.1), 2.0);
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 640.0));
             let bounds = Rect::from_min_size(pos2(40.0, 180.0), vec2(500.0, 62.0));
             let opener = support_key(scope, topic.row());
@@ -1164,7 +1168,7 @@ mod tests {
                 assert!(!bp.focus.item(ui, opener, bounds, clip, Place::Page).activated);
                 armed = Some(ui.ctx().cumulative_frame_nr());
             });
-            source.textures_delta.clear();
+            textures.finish(&mut source);
             let armed = armed.unwrap();
             bp.support_pending = Some((scope, armed));
             let mut review = None;
@@ -1182,7 +1186,7 @@ mod tests {
                 assert!(bounds.intersect(clip).is_positive());
                 assert!(!bp.focus.item(ui, consent, bounds, clip, Place::Page).activated);
             });
-            visible.textures_delta.clear();
+            textures.finish(&mut visible);
             let review = review.unwrap();
             let mut close_input = input.clone();
             close_input.events.push(egui::Event::Key { key: egui::Key::Enter, physical_key: None,
@@ -1216,7 +1220,7 @@ mod tests {
                 assert!((bp.scroller("page").target - 160.0).abs() < 0.01);
                 assert_eq!(bp.scroller("page").pos, from_review);
             });
-            closed.textures_delta.clear();
+            textures.finish(&mut closed);
             let mut back_input = input;
             back_input.events.extend([
                 egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: false, repeat: false,
@@ -1229,7 +1233,7 @@ mod tests {
                 bp.back(4.0);
                 assert_eq!(bp.page(), Page::Game(42));
             });
-            back.textures_delta.clear();
+            textures.finish(&mut back);
         }
     }
 
@@ -1273,6 +1277,7 @@ mod tests {
         bp.focus.current = Some(stale);
         bp.scroller("page").target = 55.0;
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(750.0, 560.0));
         let bounds = Rect::from_min_size(pos2(40.0, 180.0), vec2(500.0, 62.0));
         let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
@@ -1280,7 +1285,7 @@ mod tests {
             bp.focus.begin(ui, None, false);
             assert!(!bp.focus.item(ui, stale, bounds, ui.clip_rect(), Place::Page).activated);
         });
-        initial.textures_delta.clear();
+        textures.finish(&mut initial);
         let mut next = ctx.run_ui(input, |ui| {
             // Same app/page/owner and contiguous capture, but fresh epoch.
             bp.focus.begin(ui, None, true);
@@ -1293,7 +1298,7 @@ mod tests {
             assert!(!bp.focus.item(ui, back, bounds, ui.clip_rect(), Place::Page).activated);
             assert!(!restore_unlatched_review(&mut bp, review, scope, 10, 13, true, true));
         });
-        next.textures_delta.clear();
+        textures.finish(&mut next);
     }
 
     #[test]
@@ -1312,6 +1317,7 @@ mod tests {
         assert_eq!(bp.focus.current, Some(review_row)); // Covered: never steal focus.
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 640.0));
         let bounds = Rect::from_min_size(pos2(40.0, 180.0), vec2(500.0, 62.0));
         let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
@@ -1323,7 +1329,7 @@ mod tests {
             assert!(ui.clip_rect().contains_rect(bounds));
             assert!(!bp.focus.item(ui, review_row, bounds, ui.clip_rect(), Place::Page).activated);
         });
-        revealed.textures_delta.clear();
+        textures.finish(&mut revealed);
         input.events.push(egui::Event::Key { key: egui::Key::Enter, physical_key: None,
             pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
         let mut out = ctx.run_ui(input, |ui| {
@@ -1338,7 +1344,7 @@ mod tests {
             assert!(!restore_unlatched_review(&mut bp, review, scope, 9, 13, true, false));
             assert!(!bp.focus.item(ui, back, bounds, ui.clip_rect(), Place::Page).activated);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -1439,6 +1445,7 @@ mod tests {
 
         let count_ring_shapes = |steam_skin: bool, focused_target: bool| -> usize {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             if steam_skin {
                 ctx.data_mut(|d| {
                     d.insert_temp(
@@ -1458,7 +1465,7 @@ mod tests {
                 suppress_outer_ring_if_steam(&mut bp, steam_skin, hit.focused && focused_target);
                 bp.focus.paint_ring(ui, &ui::Theme::default(), 1.0, 8.0, screen);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             output
                 .shapes
                 .iter()

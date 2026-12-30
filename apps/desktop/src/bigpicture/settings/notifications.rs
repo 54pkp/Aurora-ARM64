@@ -893,10 +893,12 @@ fn w52_notification_matrix_rejects_old_touch_after_readback_at_three_scales() {
         account_email_matrix_geometry, paint_account_notification_checkbox,
     };
     use crate::bigpicture::focus::Hit;
+    use crate::test_textures::FrameTextures;
     use egui::{Color32, Event, FontId, Modifiers, PointerButton, Pos2, Rect, Sense, Vec2};
 
     for scale in [1.0, 1.42, 1.5] {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(590.0, 464.0));
         let sticky = Rect::from_min_max(egui::pos2(28.0, 41.0), egui::pos2(554.0, 110.0));
         let body_clip = Rect::from_min_max(egui::pos2(28.0, sticky.bottom()), egui::pos2(554.0, 443.0));
@@ -937,7 +939,7 @@ fn w52_notification_matrix_rejects_old_touch_after_readback_at_three_scales() {
                     assert!(!hold_locked_matrix_focus(id.with("fixed-mail"), Some(id), Some(id), true));
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             accepted
         };
         let at = |pos, pressed| Event::PointerButton { pos, button:PointerButton::Primary,
@@ -3053,6 +3055,7 @@ fn append_theme_points_rows(out: &mut Vec<Row>, kind: ThemePointsKind, bp: &BigP
 #[cfg(test)]
 mod theme_points_tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     fn fixture(kind: ThemePointsKind) -> (BigPicture, client::State) {
         let mut bp = BigPicture::default();
@@ -3124,6 +3127,7 @@ mod theme_points_tests {
     #[test]
     fn w52_theme_points_held_contact_requires_new_neutral_scope_and_consumes_once() {
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let (bp,state)=fixture(ThemePointsKind::Keyboard);
         let a=ThemePointsOrigin::capture_state(ThemePointsKind::Keyboard,&bp,&state,false,false,2.0).unwrap();
         let b=ThemePointsOrigin{connection_floor:10,..a};
@@ -3146,13 +3150,15 @@ mod theme_points_tests {
             assert!(!consume_theme_points_witness(a,ctx));
             assert!(consume_theme_points_witness(b,ctx));
             assert!(!consume_theme_points_witness(b,ctx));
-        });out.textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w52_native_theme_open_and_back_preserve_origin_and_family_denial() {
         use crate::builtin::store::Store;
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         for kind in [ThemePointsKind::Keyboard,ThemePointsKind::StartupMovie] {
             let (mut bp,state)=fixture(kind);
             let origin=ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0).unwrap();
@@ -3170,7 +3176,8 @@ mod theme_points_tests {
                 assert_eq!(bp.focus.current,Some(opener));
                 assert_eq!(bp.settings.section,kind.section());
                 assert!(!open_theme_points(origin,&mut bp,ctx,2.0),"old visit cannot re-open");
-            });out.textures_delta.clear();
+            });
+            textures.finish(&mut out);
             // Anonymous in-memory lock fixture, never written to disk.
             let code=family_pin::PinCode::from_digits("1357").unwrap();
             let record=family_pin::PinLockRecord::with_salt(&code,"abcdef0123456789",
@@ -3184,7 +3191,8 @@ mod theme_points_tests {
                 assert_eq!(bp.page(),Page::Settings);
                 assert_eq!(bp.stack.len(),depth);
                 assert!(!Store::native_points_present(ui.ctx()),"no destination ticket on PIN denial");
-            });out.textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 }
@@ -3281,6 +3289,7 @@ fn w52_keyboard_rails_commit_only_one_confirmed_field_and_explain_automatic_layo
 #[cfg(test)]
 mod notif_persist_tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     #[test]
     fn keyboard_haptic_choice_publishes_only_the_confirmed_level() {
@@ -3722,8 +3731,10 @@ mod notif_persist_tests {
     #[test]
     fn w52_notification_policy_rechecks_on_return_but_not_during_a_continuous_paint() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let path = std::path::PathBuf::from("fixture-policy.json");
-        let frame = |visit, owner, login_epoch, online, source: Option<&std::path::Path>| {
+        let frame = |textures: &mut FrameTextures, visit, owner, login_epoch, online,
+                     source: Option<&std::path::Path>| {
             let mut fresh = None;
             let scope = NotifUiScope {
                 owner, login_epoch, logged_in: owner != 0, online, visit,
@@ -3740,26 +3751,28 @@ mod notif_persist_tests {
                     }
                 }
             });
-            output.textures_delta.clear();
-            assert!(!output.shapes.is_empty());
+            textures.with_frame(&mut output, |_, output| {
+                assert!(!output.shapes.is_empty());
+            });
             fresh
         };
-        assert_eq!(frame(7, 10, 4, true, Some(&path)), Some(true));
-        assert_eq!(frame(7, 10, 4, true, Some(&path)), Some(false));
-        assert_eq!(frame(7, 10, 4, true, None), None); // another section; same parent page
-        assert_eq!(frame(7, 10, 4, true, Some(&path)), Some(true));
-        assert_eq!(frame(8, 10, 4, true, Some(&path)), Some(true)); // B out and back
-        assert_eq!(frame(8, 10, 4, true, Some(&path)), Some(false));
-        assert_eq!(frame(8, 20, 4, true, Some(&path)), Some(true)); // same file, replacement owner
-        assert_eq!(frame(8, 20, 4, false, Some(&path)), Some(true)); // disconnect
-        assert_eq!(frame(8, 20, 4, true, Some(&path)), Some(true)); // same login reconnect
-        assert_eq!(frame(8, 20, 5, true, Some(&path)), Some(true)); // same owner, new login
-        assert_eq!(frame(8, 20, 5, true, Some(std::path::Path::new("other-fixture.json"))), Some(true));
+        assert_eq!(frame(&mut textures, 7, 10, 4, true, Some(&path)), Some(true));
+        assert_eq!(frame(&mut textures, 7, 10, 4, true, Some(&path)), Some(false));
+        assert_eq!(frame(&mut textures, 7, 10, 4, true, None), None); // another section; same parent page
+        assert_eq!(frame(&mut textures, 7, 10, 4, true, Some(&path)), Some(true));
+        assert_eq!(frame(&mut textures, 8, 10, 4, true, Some(&path)), Some(true)); // B out and back
+        assert_eq!(frame(&mut textures, 8, 10, 4, true, Some(&path)), Some(false));
+        assert_eq!(frame(&mut textures, 8, 20, 4, true, Some(&path)), Some(true)); // same file, replacement owner
+        assert_eq!(frame(&mut textures, 8, 20, 4, false, Some(&path)), Some(true)); // disconnect
+        assert_eq!(frame(&mut textures, 8, 20, 4, true, Some(&path)), Some(true)); // same login reconnect
+        assert_eq!(frame(&mut textures, 8, 20, 5, true, Some(&path)), Some(true)); // same owner, new login
+        assert_eq!(frame(&mut textures, 8, 20, 5, true, Some(std::path::Path::new("other-fixture.json"))), Some(true));
     }
 
     #[test]
     fn w52_notification_policy_retires_only_its_picker_and_cannot_reopen_same_frame() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut picker = ListedDropdown::default();
         let origin = |section| ListedChoiceOrigin {
             section, row: Id::new(("synthetic-notification-option", section)),
@@ -3781,8 +3794,9 @@ mod notif_persist_tests {
             picker.route_row(ui.ctx(), origin(NOTIFICATIONS), step(), true);
             assert!(!picker.is_open(), "old A/touch must not reopen this frame");
         });
-        output.textures_delta.clear();
-        assert!(!output.shapes.is_empty());
+        textures.with_frame(&mut output, |_, output| {
+            assert!(!output.shapes.is_empty());
+        });
         let mut output = ctx.run_ui(Default::default(), |ui| {
             ui.label("Unrelated fixture");
             picker.route_row(ui.ctx(), origin(DISPLAY), step(), true);
@@ -3790,8 +3804,9 @@ mod notif_persist_tests {
             assert!(!retire_notif_picker(&mut picker, ui.ctx()));
             assert!(picker.is_open() && picker.fresh.is_some());
         });
-        output.textures_delta.clear();
-        assert!(!output.shapes.is_empty());
+        textures.with_frame(&mut output, |_, output| {
+            assert!(!output.shapes.is_empty());
+        });
     }
 
     #[test]

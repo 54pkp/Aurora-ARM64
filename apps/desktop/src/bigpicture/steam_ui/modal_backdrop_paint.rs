@@ -491,11 +491,13 @@ pub(crate) use software::{blur_rgba8, blur_rgba8_pair};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
     #[test]
     fn m27a_nested_root_dialog_uses_one_current_veil_and_marker_across_layers_and_resize() {
         use egui::{Id, LayerId, Order, RawInput, Shape, pos2};
         for has_glow in [false, true] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             for root in [Rect::from_min_max(pos2(0.0, 0.0), pos2(120.0, 90.0)),
                 Rect::from_min_max(pos2(0.0, 0.0), pos2(160.0, 100.0))]
             {
@@ -513,6 +515,7 @@ mod tests {
                     paint_dialog_backdrop(&second, root, 1.25, 1.0, make);
                     second.rect_filled(root.shrink(32.0), 0.0, Color32::BLUE);
                 });
+                textures.finish(&mut out);
                 let dim = Color32::from_black_alpha((255.0 * D01_DIM).round() as u8);
                 assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
                     Shape::Rect(r) if r.rect == root && r.fill == dim)).count(), 1);
@@ -521,7 +524,6 @@ mod tests {
                 for color in [Color32::GREEN, Color32::BLUE] {
                     assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == color)));
                 }
-                out.textures_delta.clear();
             }
         }
     }
@@ -530,6 +532,7 @@ mod tests {
     fn m27a_nested_faded_parent_keeps_dim_only_without_resampling() {
         use egui::{RawInput, Shape, pos2};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let root = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 60.0));
         let mut out = ctx.run_ui(RawInput { screen_rect: Some(root), ..Default::default() }, |ui| {
             let p = ui.painter().with_clip_rect(root);
@@ -542,17 +545,18 @@ mod tests {
                 panic!("a later modal must not sample a dimmed root")
             });
         });
+        textures.finish(&mut out);
         assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, Shape::Rect(r)
             if r.rect == root && r.fill.r() == 0 && r.fill.g() == 0
                 && r.fill.b() == 0 && r.fill.a() > 0)).count(), 1);
         assert!(!out.shapes.iter().any(|s| matches!(&s.shape, Shape::Callback(_))));
-        out.textures_delta.clear();
     }
 
     #[test]
     fn m27a_retired_root_veil_replaces_its_own_marker_without_hiding_new_dialog() {
         use egui::{RawInput, Shape, pos2};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let root = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 60.0));
         let make = |_: BackdropBlur| -> Option<Arc<DrawCallback>> { Some(Arc::new(())) };
         let mut out = ctx.run_ui(RawInput { screen_rect: Some(root), ..Default::default() }, |ui| {
@@ -564,17 +568,18 @@ mod tests {
             p.set(prior.shapes.veil, Shape::Noop);
             paint_dialog_backdrop(&p, root, 1.0, 1.0, make);
         });
+        textures.finish(&mut out);
         let dim = Color32::from_black_alpha((255.0 * D01_DIM).round() as u8);
         assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
             Shape::Rect(r) if r.rect == root && r.fill == dim)).count(), 1);
         assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
             Shape::Callback(m) if m.rect == root)).count(), 1);
-        out.textures_delta.clear();
     }
 
     #[test]
     fn w41_d01_dialog_alpha_policy_matches_its_kernel_without_changing_blur_or_dim() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(60.0, 40.0));
         let mut kernels = Vec::new();
         let dim = Color32::from_black_alpha((255.0 * D01_DIM).round() as u8);
@@ -586,10 +591,10 @@ mod tests {
                 if dialog { paint_dialog_backdrop(&p, rect, 1.0, 1.0, save); }
                 else { paint_power_backdrop(&p, rect, 1.0, 1.0, save); }
             });
+            textures.finish(&mut out);
             assert_eq!(out.shapes.iter().filter(|shape| matches!(&shape.shape,
                 egui::Shape::Rect(r) if r.rect == rect && r.fill == dim)).count(), 1);
             kernels.push(kernel.unwrap());
-            out.textures_delta.clear();
         }
         assert_eq!(kernels[0].radius, kernels[1].radius);
         assert_eq!(kernels[0].weights, kernels[1].weights);
@@ -612,6 +617,7 @@ mod tests {
     #[test]
     fn w41_faded_d01_does_not_emit_unattenuated_callback() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(60.0, 40.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
             let mut p = ui.painter().with_clip_rect(rect);
@@ -620,6 +626,7 @@ mod tests {
                 panic!("callback cannot inherit painter opacity");
             });
         });
+        textures.finish(&mut out);
         assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Callback(_))));
         let dims: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Rect(r) if r.rect == rect && r.fill.r() == 0 && r.fill.g() == 0
@@ -628,12 +635,12 @@ mod tests {
         }).collect();
         assert_eq!(dims.len(), 1);
         assert!(dims[0] < (255.0 * D01_DIM).round() as u8);
-        out.textures_delta.clear();
     }
 
     #[test]
     fn unavailable_transport_keeps_a_single_clipped_dim_without_fake_blur() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let bounds = Rect::from_min_max(egui::pos2(35.0, 25.0), egui::pos2(155.0, 135.0));
         let clip = Rect::from_min_max(egui::pos2(40.0, 40.0), egui::pos2(100.0, 100.0));
         for (extent, scale, expected, callback_attempted) in [
@@ -650,7 +657,7 @@ mod tests {
                     None // no native framebuffer / inactive / experiment disabled
                 });
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let dims = out.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Rect(rect) if rect.rect == clip => {
                     assert_eq!(shape.clip_rect, clip);
@@ -667,6 +674,7 @@ mod tests {
     #[test]
     fn background_glass_qam_and_main_menu_share_high_dpi_kernel_and_single_dim() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let bounds = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 80.0));
         let exposed = Rect::from_min_max(bounds.min, egui::pos2(60.0, 80.0));
         for (supported, extent, alpha, sigma) in [
@@ -681,7 +689,7 @@ mod tests {
                     supported.then(|| Arc::new(blur) as Arc<dyn Any + Send + Sync>)
                 });
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let dims: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Rect(r) if r.rect == exposed => Some(r.fill),
                 _ => None,
@@ -731,7 +739,7 @@ mod tests {
                 },
             );
         });
-        menu_out.textures_delta.clear();
+        textures.finish(&mut menu_out);
         assert_eq!(
             menu_out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Callback(c) if c.rect == right_exposed)).count(),
             1
@@ -741,6 +749,7 @@ mod tests {
     #[test]
     fn qam_samples_exposed_launcher_before_foreground() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let bounds = Rect::from_min_max(egui::pos2(0.0, 10.0), egui::pos2(80.0, 50.0));
         let clip = bounds.shrink(2.0);
         let control = Rect::from_min_size(egui::pos2(60.0, 20.0), egui::vec2(9.0, 9.0));
@@ -760,7 +769,7 @@ mod tests {
                 });
                 p.rect_filled(control, 0.0, Color32::MAGENTA);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let foreground = out.shapes.iter().position(|s| matches!(&s.shape,
                 egui::Shape::Rect(r) if r.rect == control && r.fill == Color32::MAGENTA)).unwrap();
             let markers = out.shapes.iter().enumerate().filter_map(|(i, s)| match &s.shape {
@@ -999,6 +1008,7 @@ fn qam_qa109_scale_reduces_softening_without_reverting_to_sharp() {
 #[test]
 fn qam_backdrop_helper_preserves_qa113_sigma_and_emits_blur_before_dim_veil() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let bounds = Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(1352.0, 720.0));
     let panel_left = 1004.0;
     let exposed = Rect::from_min_max(bounds.min, egui::pos2(panel_left, bounds.bottom()));
@@ -1013,7 +1023,7 @@ fn qam_backdrop_helper_preserves_qa113_sigma_and_emits_blur_before_dim_veil() {
             Some(Arc::new(blur))
         });
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     let cb_idx = out.shapes.iter().position(|s| matches!(&s.shape, egui::Shape::Callback(c) if c.rect == exposed)).unwrap();
     let dim_idx = out.shapes.iter().position(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == exposed && r.fill == Color32::from_black_alpha(179))).unwrap();
     assert!(cb_idx < dim_idx, "Gaussian blur must precede 0.70 dim veil");
@@ -1042,11 +1052,12 @@ fn w94_b6_background_glass_footer_band_is_disjoint_and_never_double_darkens() {
     assert_eq!(background_glass_footer_band(Rect::NOTHING, full), Rect::NOTHING);
 
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     for (extent, expected) in [(0.0, None), (0.5, Some(89)), (1.0, Some(179)), (f32::NAN, None)] {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
             paint_background_glass_footer_dim(ui.painter(), band, QAM_BACKDROP_DIM, extent);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let fills: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Rect(r) if r.rect == band => Some(r.fill),
             _ => None,

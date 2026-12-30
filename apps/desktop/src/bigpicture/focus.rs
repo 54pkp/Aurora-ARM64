@@ -1585,6 +1585,7 @@ mod root_drawer_wheel_tests {
     #[test]
     fn root_drawer_egui_frame_ignores_unowned_smooth_tail_after_direction() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let l = layout();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(430.0, 300.0));
         let mut scroll = Scroller { pos: 40.0, target: 40.0, ..Default::default() };
@@ -1599,7 +1600,7 @@ mod root_drawer_wheel_tests {
             let mut events = vec![Event::PointerMoved(l.clip.center())];
             if let Some(source) = source { events.push(wheel(source, Phase::Move, -30.0)); }
             focus.last_dir = direction;
-            ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), events, time: Some(1.0 + idx as f64 / 120.0), ..Default::default()
             }, |ui| {
                 ui.ctx().input_mut(|i| i.smooth_scroll_delta.y = -113.0);
@@ -1609,7 +1610,8 @@ mod root_drawer_wheel_tests {
                 assert_eq!(wheel, expected);
                 if idx == 2 { assert_eq!(scroll.target, scroll.pos); }
                 scroll.target -= wheel;
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
         assert_eq!(scroll.target, 70.0);
     }
@@ -1888,6 +1890,7 @@ pub fn since(ui: &Ui, start: f64, secs: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     #[test]
     fn retirement_row_horizontal_edges_do_not_select_global_chrome() {
@@ -1896,6 +1899,7 @@ mod tests {
         let items = [(super::super::top_bell_id(), 1497., 8., 57., 56., Place::Bar), (super::super::top_avatar_id(), 1842., 8., 64., 56., Place::Bar),
             (super::super::top_logo_id(), 12., 8., 54., 56., Place::Bar), (cancel, 85., 315., 1750., 95., Place::Page), (confirm, 85., 421., 1750., 95., Place::Page)];
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut focus = Focus { current: Some(cancel), ..Default::default() };
         for (dir, target) in [(None,cancel),(Some(Dir::Right),cancel),(Some(Dir::Left),cancel),(Some(Dir::Down),confirm),
             (Some(Dir::Right),confirm),(Some(Dir::Left),confirm),(Some(Dir::Up),cancel),(Some(Dir::Up),super::super::top_bell_id()),(Some(Dir::Right),super::super::top_avatar_id())] {
@@ -1906,7 +1910,7 @@ mod tests {
                     assert_eq!(hit.focused, id == target, "{dir:?}"); assert!(!hit.activated);
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -1942,13 +1946,14 @@ mod tests {
         for skin in ActiveSkin::ALL {
             for scale in [1.0, 1.5] {
                 let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
                 ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
                 let a = Id::unique("wave3-a");
                 let b = Id::unique("wave3-b");
                 let mut focus = Focus { current: Some(a), ..Default::default() };
                 let view = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 340.0));
                 let card = |y| Rect::from_min_size(egui::pos2(20.0, y), egui::vec2(120.0, 32.0)*scale);
-                let frame = |focus: &mut Focus, tick, dir| {
+                let mut frame = |focus: &mut Focus, tick, dir| {
                     let mut out = ctx.run_ui(egui::RawInput {
                         screen_rect: Some(view), time: Some(tick), ..Default::default()
                     }, |ui| {
@@ -1958,7 +1963,7 @@ mod tests {
                         focus.end(&[a], b);
                         focus.paint_ring(ui, &Theme::default(), scale, 4.0, view);
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     out
                 };
                 let _ = frame(&mut focus, 1.0, None);
@@ -2045,6 +2050,7 @@ mod tests {
 
     fn page_ring_tracks_the_drawn_bounds_and_respects_the_footer_for_skin(skin: Option<ActiveSkin>) {
         let ctx = ring_fixture_context(skin);
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(300.0, 240.0));
         let content = Rect::from_min_max(screen.min, egui::pos2(300.0, 180.0));
         let id = Id::unique("scrolling-card");
@@ -2057,7 +2063,7 @@ mod tests {
                 focus.ring_around(bounds, 12.0);
                 focus.paint_ring(ui, &Theme::default(), 1.0, 12.0, content);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             let rectangles: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => Some((shape.clip_rect, rect.rect)),
                 _ => None,
@@ -2084,6 +2090,7 @@ mod tests {
 
     fn ring_around_clipped_respects_custom_container_clip_for_skin(skin: Option<ActiveSkin>) {
         let ctx = ring_fixture_context(skin);
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
         let drawer = Rect::from_min_max(egui::pos2(200.0, 20.0), egui::pos2(390.0, 220.0));
         let id = Id::unique("drawer-row");
@@ -2095,7 +2102,7 @@ mod tests {
             focus.ring_around_clipped(bounds, 10.0, drawer);
             focus.paint_ring(ui, &Theme::default(), 1.0, 10.0, screen);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         let clips: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => Some(shape.clip_rect),
             _ => None,
@@ -2111,6 +2118,7 @@ mod tests {
     #[test]
     fn focused_a_press_succeeds_while_offscreen_mid_scroll() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(300.0, 200.0));
         let clip = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(300.0, 100.0));
         let id = Id::unique("offscreen-item");
@@ -2121,7 +2129,7 @@ mod tests {
             focus.begin(ui, None, true);
             activated = focus.item(ui, id, offscreen, clip, Place::Page).activated;
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert!(activated, "Q-P1-4: focused A press must succeed while scrolling into view");
         assert!(focus.moved, "Q-P1-4: offscreen activation must mark moved to scroll into view");
     }
@@ -2129,7 +2137,9 @@ mod tests {
     #[test]
     fn w45_surface_return_waits_for_visible_opener_before_admitting_a() {
         let previous = egui::Context::default();
+        let mut previous_textures = FrameTextures::default();
         let next = egui::Context::default();
+        let mut next_textures = FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
         let clip = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 100.0));
         let visible = Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(100.0, 40.0));
@@ -2137,13 +2147,18 @@ mod tests {
         let opener = Id::new("w45-surface-return-opener");
         let mut focus = Focus { current: Some(opener), ..Default::default() };
 
-        for (ctx, rect, press, accepted) in [
-            (&previous, visible, false, false),
-            (&next, hidden, true, false),
-            (&next, hidden, true, false),
-            (&next, visible, true, false),
-            (&next, visible, true, true),
+        for (use_previous, rect, press, accepted) in [
+            (true, visible, false, false),
+            (false, hidden, true, false),
+            (false, hidden, true, false),
+            (false, visible, true, false),
+            (false, visible, true, true),
         ] {
+            let (ctx, textures) = if use_previous {
+                (&previous, &mut previous_textures)
+            } else {
+                (&next, &mut next_textures)
+            };
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), ..Default::default()
             }, |ui| {
@@ -2152,7 +2167,7 @@ mod tests {
                 focus.end(&[opener], opener);
                 assert_eq!(focus.current, Some(opener));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -2160,6 +2175,7 @@ mod tests {
     fn w47_returned_opener_rejects_held_direction_until_visible_and_neutral() {
         use egui::{Event, Key, Modifiers, pos2, vec2};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0));
         let clip = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 104.0));
         let opener = Id::new("w47-return-opener");
@@ -2170,11 +2186,12 @@ mod tests {
             key: Key::ArrowDown, physical_key: None, pressed, repeat, modifiers: Modifiers::NONE,
         };
         let mut focus = Focus { current: Some(opener), ..Default::default() };
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
             focus.item(ui, opener, first, clip, Place::Page);
             focus.item(ui, next, second, clip, Place::Page);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         focus.pause_frame();
         for (events, hidden, expected) in [
             (vec![keyboard_edge(true, false)], true, opener),
@@ -2186,7 +2203,7 @@ mod tests {
             (vec![keyboard_edge(true, false)], false, next),
         ] {
             let offset = if hidden { vec2(0.0, 120.0) } else { vec2(0.0, 0.0) };
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                 let dir = crate::bigpicture::input::keyboard(ui.ctx(), false).into_iter().find_map(|p|
                     if let crate::bigpicture::Press::Move(dir) = p { Some(dir) } else { None });
                 focus.begin(ui, dir, false);
@@ -2195,7 +2212,8 @@ mod tests {
                 focus.end(&[opener], next);
                 assert_eq!(focus.current, Some(expected));
                 if hidden { assert!(focus.moved, "hidden opener still asks the host to reveal it"); }
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -2218,10 +2236,11 @@ mod tests {
             system_muted: false, volume_percent: Some(60) };
         for order in [0, 1, 2] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut focus = Focus { current: Some(id), ..Default::default() };
             let (_, cues) = nav_sound::record_test_cues(|| {
                 let mut frame = |events: Vec<Event>, activated: bool| {
-                    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                         let _owner = nav_sound::input_frame(ui.ctx());
                         nav_sound::set_input_policy(ui.ctx(), policy);
                         focus.begin(ui, None, false);
@@ -2230,7 +2249,8 @@ mod tests {
                         if focus.drawer_pointer_blocked {
                             assert!(hit.response.is_none(), "retired pointer cannot expose a Response");
                         }
-                    }).textures_delta.clear();
+                    });
+                    textures.finish(&mut out);
                 };
                 frame(vec![], false);
                 frame(vec![touch(TouchPhase::Start), Event::PointerMoved(point), edge(true)], false);
@@ -2264,6 +2284,7 @@ mod tests {
         };
         for boundary in [Event::PointerGone, Event::WindowFocused(false)] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut focus = Focus { current: Some(old), ..Default::default() };
             let mut run = |focus: &mut Focus, id, events: Vec<Event>, press, expected| {
                 let mut actual = Vec::new();
@@ -2276,7 +2297,7 @@ mod tests {
                         hit.response.is_some(), hit.response.as_ref().is_some_and(|r|
                             r.is_pointer_button_down_on())));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert!(!actual.is_empty());
                 assert_eq!(actual.iter().filter(|hit| hit.0).count(), usize::from(expected));
                 assert!(actual.iter().all(|hit| !hit.1 || !hit.2));
@@ -2305,6 +2326,7 @@ mod tests {
     fn w52_new_popup_owner_cannot_inherit_same_frame_release_or_confirm() {
         use egui::{Event, Modifiers, PointerButton, pos2, vec2};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0));
         let row = Rect::from_min_size(pos2(30.0, 40.0), vec2(180.0, 45.0));
         // Both layers deliberately reuse the logical control ID and location.
@@ -2314,14 +2336,15 @@ mod tests {
         };
         let mut old = Focus { current: Some(id), ..Default::default() };
         for events in [vec![], vec![Event::PointerMoved(row.center()), edge(true)]] {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                 old.begin(ui, None, false);
                 assert!(!old.item(ui, id, row, screen, Place::Page).activated);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
         old.pause_frame();
         let mut popup = Focus { current: Some(id), ..Default::default() };
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events: vec![edge(false)], ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events: vec![edge(false)], ..Default::default() }, |ui| {
             // Opening owner sees an orphaned up and competing flattened A.
             // Repeat painting this exact frame is still not an authorization.
             for _ in 0..2 {
@@ -2330,13 +2353,15 @@ mod tests {
                 assert!(!hit.activated && hit.response.is_none());
                 assert!(popup.drawer_pointer_blocked);
             }
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         for (events, expected) in [(vec![edge(true)], false), (vec![edge(false)], true)] {
             let mut activated = 0;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                 popup.begin(ui, None, false);
                 activated += usize::from(popup.item(ui, id, row, screen, Place::Page).activated);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             assert_eq!(activated, usize::from(expected), "fresh independent gesture");
         }
     }
@@ -2345,6 +2370,7 @@ mod tests {
     fn w52_drawer_first_touch_after_momentum_holds_visible_scroll_and_single_action() {
         use egui::{Event, Modifiers, PointerButton, TouchPhase, MouseWheelSource, pos2, vec2};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0));
         let row = Rect::from_min_size(pos2(30.0, 35.0), vec2(160.0, 45.0));
         let point = row.center();
@@ -2376,7 +2402,7 @@ mod tests {
                     assert!(!focus.item(ui, id, row, screen, Place::Page).activated);
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         };
         run(vec![], false, false, false);
         run(vec![momentum, Event::PointerMoved(point), edge(true)], true, false, true);
@@ -2389,6 +2415,7 @@ mod tests {
         for (hz,scale) in [(60.0,0.85),(120.0,1.0),(60.0,1.25),(120.0,1.5)] {
             for reduced in [false,true] {
                 let ctx=egui::Context::default();
+                let mut textures=FrameTextures::default();
                 super::super::paint::set_reduced_motion_ctx(&ctx,reduced);
                 let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(430.0*scale,310.0*scale));
                 let a=Id::new("gdm-a");
@@ -2427,7 +2454,7 @@ mod tests {
                             assert_eq!(scroll.target,painted);
                         }
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                 };
                 let dt=1.0/hz;
                 run(vec![],None,false,a,None,false,false,0.0,dt);
@@ -2454,6 +2481,7 @@ mod tests {
     fn w52_drawer_replacement_same_position_and_changed_geometry_cannot_inherit_contact() {
         use egui::{Event,Modifiers,PointerButton,pos2,vec2};
         let ctx=egui::Context::default();
+        let mut textures=FrameTextures::default();
         let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(420.0,320.0));
         let row=Rect::from_min_size(pos2(22.0,35.0),vec2(180.0,54.0));
         let other=row.translate(vec2(0.0,90.0));
@@ -2474,7 +2502,7 @@ mod tests {
                 assert!(!fixed.activated);
                 assert_eq!(focus.current,Some(expected.unwrap_or(anchor)));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         };
         run(vec![],original,row,None);
         run(vec![Event::PointerMoved(p),edge(true)],original,row,None);
@@ -2492,6 +2520,7 @@ mod tests {
     fn w52_drawer_owner_replacement_drains_old_drag_then_first_fresh_tap() {
         use egui::{Event,Modifiers,PointerButton,pos2,vec2};
         let ctx=egui::Context::default();
+        let mut textures=FrameTextures::default();
         let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(420.0,320.0));
         let row=Rect::from_min_size(pos2(25.0,35.0),vec2(180.0,54.0));
         let p=row.center();
@@ -2512,7 +2541,7 @@ mod tests {
                 assert_eq!(hit.activated,picked);
                 assert_eq!(focus.current,Some(if picked {id}else{anchor}));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         };
         run(vec![],old,false,false,false);
         run(vec![Event::PointerMoved(p),edge(p,true)],old,false,false,false);
@@ -2540,6 +2569,7 @@ mod tests {
             system_muted: false, volume_percent: Some(50) };
         for rows in [[(a, ra), (b, rb)], [(b, rb), (a, ra)]] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut focus = Focus { current: Some(a), ..Default::default() };
             let (_, cues) = nav_sound::record_test_cues(|| {
                 for (time, events, press) in [
@@ -2548,7 +2578,7 @@ mod tests {
                     (1.10, vec![pointer(false)], true),
                 ] {
                     let mut admitted = Vec::new();
-                    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time),
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time),
                         events, ..Default::default() }, |ui| {
                         let _frame = nav_sound::input_frame(ui.ctx());
                         nav_sound::set_input_policy(ui.ctx(), policy);
@@ -2567,17 +2597,19 @@ mod tests {
                             assert_eq!(focus.last_dir, None);
                             assert_eq!(focus.current, Some(b));
                         }
-                    }).textures_delta.clear();
+                    });
+                    textures.finish(&mut out);
                     assert_eq!(admitted, if press { vec![b] } else { vec![] });
                 }
                 // A genuinely new directional frame remains responsive.
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.2),
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.2),
                     events: vec![Event::PointerMoved(rb.center() + vec2(3.0, 1.0))],
                     ..Default::default() }, |ui| {
                     focus.begin(ui, Some(Dir::Up), false);
                     for (id, rect) in rows { focus.item(ui, id, rect, screen, Place::Page); }
                     assert_eq!(focus.current, Some(a));
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
             });
             assert_eq!(cues, [Cue::Confirm]);
         }
@@ -2587,6 +2619,7 @@ mod tests {
     fn w41_paused_parent_rebaselines_pointer_and_restored_logical_anchor() {
         use egui::{Event, Modifiers, PointerButton, pos2, vec2};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0));
         let a = Id::new("w41-return-a");
         let b = Id::new("w41-return-b");
@@ -2599,39 +2632,44 @@ mod tests {
         let raw = |time, events| egui::RawInput { time: Some(time),
             screen_rect: Some(screen), events, ..Default::default() };
         let mut focus = Focus { current: Some(b), ..Default::default() };
-        ctx.run_ui(raw(1.0, vec![Event::PointerMoved(pos2(350.0, 250.0))]), |ui| {
+        let mut out = ctx.run_ui(raw(1.0, vec![Event::PointerMoved(pos2(350.0, 250.0))]), |ui| {
             focus.begin(ui, None, false);
             focus.item(ui, a, ra, screen, Place::Page);
             focus.item(ui, b, rb, screen, Place::Page);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         focus.pause_frame();
         // Only the child draws while the pointer moves over the old top row.
-        ctx.run_ui(raw(2.0, vec![Event::PointerMoved(ra.center())]), |_ui| {}).textures_delta.clear();
-        ctx.run_ui(raw(2.1, vec![]), |ui| {
+        let mut out = ctx.run_ui(raw(2.0, vec![Event::PointerMoved(ra.center())]), |_ui| {});
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(raw(2.1, vec![]), |ui| {
             focus.begin(ui, None, false);
             focus.item(ui, a, ra, screen, Place::Page);
             focus.item(ui, b, rb, screen, Place::Page);
             assert_eq!(focus.current, Some(b));
             assert!(!focus.by_pointer);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
-        ctx.run_ui(raw(3.0, vec![press(true)]), |ui| {
+        let mut out = ctx.run_ui(raw(3.0, vec![press(true)]), |ui| {
             focus.begin(ui, None, false);
             focus.item(ui, a, ra, screen, Place::Page);
             focus.item(ui, b, rb, screen, Place::Page);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         focus.current = Some(b);
         focus.by_pointer = false;
         focus.pause_frame();
-        ctx.run_ui(raw(3.1, vec![press(false)]), |ui| {
+        let mut out = ctx.run_ui(raw(3.1, vec![press(false)]), |ui| {
             focus.begin(ui, None, false);
             assert!(!focus.item(ui, a, ra, screen, Place::Page).activated);
             assert!(!focus.item(ui, b, rb, screen, Place::Page).activated);
             assert_eq!(focus.current, Some(b));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         focus.pause_frame();
         focus.current = Some(restored);
-        ctx.run_ui(raw(3.2, vec![]), |ui| {
+        let mut out = ctx.run_ui(raw(3.2, vec![]), |ui| {
             focus.begin(ui, Some(Dir::Down), true);
             for (id, rect) in [(a, ra), (b, rb), (restored, rc)] {
                 assert!(!focus.item(ui, id, rect, screen, Place::Page).activated);
@@ -2640,14 +2678,16 @@ mod tests {
             assert_eq!(focus.current, Some(restored));
             assert!(focus.moved);
             assert_eq!(focus.last_dir, None);
-        }).textures_delta.clear();
-        ctx.run_ui(raw(3.3, vec![]), |ui| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(raw(3.3, vec![]), |ui| {
             focus.begin(ui, Some(Dir::Up), false);
             for (id, rect) in [(a, ra), (b, rb), (restored, rc)] {
                 focus.item(ui, id, rect, screen, Place::Page);
             }
             assert_eq!(focus.current, Some(b));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -2655,6 +2695,7 @@ mod tests {
         use egui::{Event, Modifiers, PointerButton, pos2, vec2};
         for restore in [false, true] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             ctx.options_mut(|opts| opts.max_passes = std::num::NonZeroUsize::new(2).unwrap());
             let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0));
             let rect = Rect::from_min_size(pos2(20.0, 30.0), vec2(170.0, 50.0));
@@ -2666,19 +2707,21 @@ mod tests {
             let edge = |pressed| Event::PointerButton {
                 pos: rect.center(), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
             };
-            ctx.run_ui(raw(1.0, vec![]), |ui| {
+            let mut out = ctx.run_ui(raw(1.0, vec![]), |ui| {
                 focus.begin(ui, None, false);
                 focus.item(ui, id, rect, screen, Place::Page);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             if restore {
                 focus.pause_frame();
-                ctx.run_ui(raw(2.0, vec![]), |_ui| {}).textures_delta.clear();
+                let mut out = ctx.run_ui(raw(2.0, vec![]), |_ui| {});
+                textures.finish(&mut out);
             }
             let mut passes = 0;
             let mut activated = 0;
             // Actual two-pass frame, including neutral return from a covering
             // modal. Repeating a pad confirm cannot activate the row again.
-            ctx.run_ui(raw(3.0, vec![]), |ui| {
+            let mut out = ctx.run_ui(raw(3.0, vec![]), |ui| {
                 focus.begin(ui, None, true);
                 let hit = focus.item(ui, id, rect, screen, Place::Page);
                 activated += usize::from(hit.activated);
@@ -2690,37 +2733,41 @@ mod tests {
                     assert!(focus.pointer_registration_only, "active final geometry must be registered");
                 }
                 passes += 1;
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             assert_eq!(passes, 2);
             assert_eq!(activated, usize::from(!restore));
             assert_eq!(focus.current, Some(id));
             // The very next genuine down must hit that final pass's widget;
             // an extra neutral paint would conceal the missing registration.
-            ctx.run_ui(raw(4.0, vec![Event::PointerMoved(rect.center()), edge(true)]), |ui| {
+            let mut out = ctx.run_ui(raw(4.0, vec![Event::PointerMoved(rect.center()), edge(true)]), |ui| {
                 focus.begin(ui, None, false);
                 let hit = focus.item(ui, id, rect, screen, Place::Page);
                 assert!(!hit.activated);
                 assert!(hit.response.is_some_and(|r| r.is_pointer_button_down_on()));
-            }).textures_delta.clear();
-            ctx.run_ui(raw(4.1, vec![edge(false)]), |ui| {
+            });
+            textures.finish(&mut out);
+            let mut out = ctx.run_ui(raw(4.1, vec![edge(false)]), |ui| {
                 focus.begin(ui, None, false);
                 let hit = focus.item(ui, id, rect, screen, Place::Page);
                 assert!(hit.activated, "first new contact after repaint owns exactly one action");
                 assert!(!focus.take_press());
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w51_repeated_paint_does_not_override_explicit_pointer_owner_suppression() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ctx.options_mut(|opts| opts.max_passes = std::num::NonZeroUsize::new(2).unwrap());
         let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
         let rect = Rect::from_min_size(egui::pos2(20.0, 30.0), egui::vec2(170.0, 50.0));
         let id = Id::new("w51-blocked-owner");
         let mut focus = Focus { current: Some(id), ..Default::default() };
         let mut passes = 0;
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
             if passes == 0 {
                 // A scroll gesture or foreground owner suppresses generic
@@ -2732,7 +2779,8 @@ mod tests {
             assert!(!hit.activated && hit.response.is_none());
             assert!(!focus.pointer_registration_only);
             passes += 1;
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert_eq!(passes, 2);
         assert_eq!(focus.current, Some(id));
     }
@@ -2747,6 +2795,7 @@ mod tests {
 
         // 1. Reduced motion == true: snaps in 1 frame with zero animation frames.
         let ctx_rm = egui::Context::default();
+        let mut textures_rm = FrameTextures::default();
         super::super::paint::set_reduced_motion_ctx(&ctx_rm, true);
         let mut focus_rm = Focus { current: Some(a), ..Default::default() };
         let mut out = ctx_rm.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() }, |ui| {
@@ -2755,20 +2804,21 @@ mod tests {
             focus_rm.item(ui, b, rb, screen, Place::Page);
             focus_rm.paint_ring(ui, &Theme::default(), 1.0, 8.0, screen);
         });
-        out.textures_delta.clear();
+        textures_rm.finish(&mut out);
         let mut out = ctx_rm.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.016), ..Default::default() }, |ui| {
             focus_rm.begin(ui, Some(Dir::Down), false);
             focus_rm.item(ui, a, ra, screen, Place::Page);
             focus_rm.item(ui, b, rb, screen, Place::Page);
             focus_rm.paint_ring(ui, &Theme::default(), 1.0, 8.0, screen);
         });
-        out.textures_delta.clear();
+        textures_rm.finish(&mut out);
         assert_eq!(focus_rm.current, Some(b));
         assert!(!focus_rm.ring_spring.is_animating());
         assert_eq!(focus_rm.ring_spring.rect(), Some(rb));
 
         // 2. Reduced motion == false: eases smoothly toward target over intermediate frames.
         let ctx_smooth = egui::Context::default();
+        let mut textures_smooth = FrameTextures::default();
         super::super::paint::set_reduced_motion_ctx(&ctx_smooth, false);
         let mut focus_sm = Focus { current: Some(a), ..Default::default() };
         let mut out = ctx_smooth.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() }, |ui| {
@@ -2777,7 +2827,7 @@ mod tests {
             focus_sm.item(ui, b, rb, screen, Place::Page);
             focus_sm.paint_ring(ui, &Theme::default(), 1.0, 8.0, screen);
         });
-        out.textures_delta.clear();
+        textures_smooth.finish(&mut out);
         let mut out = ctx_smooth.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -2791,7 +2841,7 @@ mod tests {
                 focus_sm.paint_ring(ui, &Theme::default(), 1.0, 8.0, screen);
             },
         );
-        out.textures_delta.clear();
+        textures_smooth.finish(&mut out);
         assert_eq!(focus_sm.current, Some(b));
         assert!(focus_sm.ring_spring.is_animating());
         let mid = focus_sm.ring_spring.rect().expect("mid rect");
@@ -2802,6 +2852,7 @@ mod tests {
     #[test]
     fn pause_frame_clears_transient_input_and_preserves_focus() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(300.0, 200.0));
         let id = Id::unique("keep-focus");
         let mut focus = Focus { current: Some(id), ..Default::default() };
@@ -2809,14 +2860,14 @@ mod tests {
             focus.begin(ui, None, false);
             focus.item(ui, id, screen, screen, Place::Page);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             focus.begin(ui, Some(Dir::Right), true);
             focus.item(ui, id, screen, screen, Place::Page);
             assert_eq!(focus.last_dir, Some(Dir::Right));
             focus.pause_frame();
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert_eq!(focus.current, Some(id));
         assert_eq!(focus.last_dir, None);
         assert!(!focus.moved);
@@ -2827,6 +2878,7 @@ mod tests {
     fn w38_covered_background_cannot_replace_opener_or_replay_resume_input() {
         for skin in RING_FIXTURE_SKINS {
             let ctx = ring_fixture_context(skin);
+            let mut textures = FrameTextures::default();
             let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
             let origin=Id::unique("w38-origin");
             let other=Id::unique("w38-other");
@@ -2840,7 +2892,7 @@ mod tests {
                 focus.mark_steppable(origin);
                 focus.end(&[origin],other);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             for _ in 0..2 {
                 focus.pause_frame();
                 let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
@@ -2850,7 +2902,7 @@ mod tests {
                     assert!(!focus.end(&[covered],covered));
                     assert_eq!(focus.current,Some(origin));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert!(focus.was_steppable(origin));
                 assert!(!focus.was_steppable(covered));
             }
@@ -2868,7 +2920,7 @@ mod tests {
                 assert!(focus.moved,"restore must reveal the logical opener");
                 assert!(!focus.take_press());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             // A later frame can still be scrolling; a fresh edge then is
             // reveal-only, not an activation of the clipped opener.
             let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
@@ -2877,20 +2929,20 @@ mod tests {
                 assert!(focus.moved);
                 assert!(!focus.take_press());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
                 focus.begin(ui,None,true);
                 assert!(!focus.item(ui,origin,at(30.0),screen,Place::Page).activated);
                 assert_eq!(focus.current,Some(origin));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             // Once actually revealed in a prior pass, fresh A retains its action.
             let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
                 focus.begin(ui,None,true);
                 assert!(focus.item(ui,origin,at(30.0),screen,Place::Page).activated);
                 assert!(!focus.item(ui,other,at(100.0),screen,Place::Page).activated);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -2904,17 +2956,19 @@ mod tests {
 
         for place in [Place::Page, Place::Bar] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let raw = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
             let mut focus = Focus::default();
             focus.clear_page_geometry();
             // The real page registers before end() chooses its initial focus.
-            ctx.run_ui(raw(), |ui| {
+            let mut out = ctx.run_ui(raw(), |ui| {
                 focus.begin(ui, None, true);
                 let hit = focus.item(ui, row, visible, screen, place);
                 assert!(!hit.activated && !hit.focused);
                 assert!(focus.end(&[row], other));
                 assert_eq!(focus.current, Some(row));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
 
             // Registration while clipped cannot reveal the fallback. Its first
             // visible focused paint only reveals, even with a simultaneous A.
@@ -2925,14 +2979,15 @@ mod tests {
                 (visible, false, false),
                 (visible, true, true),
             ] {
-                ctx.run_ui(raw(), |ui| {
+                let mut out = ctx.run_ui(raw(), |ui| {
                     focus.begin(ui, None, press);
                     let hit = focus.item(ui, row, rect, screen, place);
                     assert!(hit.focused);
                     assert_eq!(hit.activated, activates);
                     assert!(!focus.take_press());
                     assert!(!focus.end(&[row], other));
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
             }
         }
     }
@@ -2940,6 +2995,7 @@ mod tests {
     #[test]
     fn w38_controller_direction_retires_competing_pointer_contact_through_release() {
         let ctx=egui::Context::default();
+        let mut textures=FrameTextures::default();
         let screen=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(320.0,240.0));
         let a=Id::unique("w38-mixed-a");
         let b=Id::unique("w38-mixed-b");
@@ -2966,13 +3022,14 @@ mod tests {
                 focus.end(&[a],b);
                 assert_eq!(focus.current,Some(expected),"frame {tick}");
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w38_nonpositive_registration_cannot_keep_or_activate_focus() {
         let ctx=egui::Context::default();
+        let mut textures=FrameTextures::default();
         let screen=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(320.0,240.0));
         let gone=Id::unique("w38-invalid");
         let real=Id::unique("w38-real");
@@ -2986,7 +3043,7 @@ mod tests {
             assert!(focus.end(&[real],real));
             assert_eq!(focus.current,Some(real));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -2998,6 +3055,7 @@ mod tests {
 
     fn touch_tap_recovers_visible_gamepad_focus_on_very_next_directional_input_for_skin(skin: Option<ActiveSkin>) {
         let ctx = ring_fixture_context(skin);
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
         let top = Id::unique("touch-top");
         let bottom = Id::unique("touch-bottom");
@@ -3019,7 +3077,7 @@ mod tests {
                 focus.item(ui, bottom, bottom_rect, screen, Place::Page);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(focus.current, Some(bottom));
 
         // Frame 2a: touch/pointer down on `top`.
@@ -3045,7 +3103,7 @@ mod tests {
                 focus.item(ui, bottom, bottom_rect, screen, Place::Page);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         // Frame 2b: touch/pointer release activates `top` and focuses it.
         let mut tapped = false;
@@ -3067,7 +3125,7 @@ mod tests {
                 focus.item(ui, bottom, bottom_rect, screen, Place::Page);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(tapped);
         assert_eq!(focus.current, Some(top));
         assert!(!focus.by_pointer);
@@ -3090,7 +3148,7 @@ mod tests {
                 focus.paint_ring(ui, &Theme::default(), 1.0, 10.0, screen);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(focus.current, Some(bottom));
         assert!(!focus.by_pointer);
         assert!(focus.moved);
@@ -3115,6 +3173,7 @@ mod tests {
 
     fn stale_focus_after_touch_recovers_to_page_item_on_first_direction_and_clears_pointer_flag_for_skin(skin: Option<ActiveSkin>) {
         let ctx = ring_fixture_context(skin);
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
         let bar = Id::unique("top-bar-tab");
         let page = Id::unique("first-page-item");
@@ -3132,7 +3191,7 @@ mod tests {
                 focus.item(ui, page, page_rect, screen, Place::Page);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         // Next directional press recovers directly to the first Page item without losing focus.
         let mut out = ctx.run_ui(
@@ -3144,7 +3203,7 @@ mod tests {
                 focus.paint_ring(ui, &Theme::default(), 1.0, 10.0, screen);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(focus.current, Some(page));
         assert!(!focus.by_pointer);
         assert!(focus.moved);
@@ -3163,6 +3222,7 @@ mod tests {
     #[test]
     fn stale_focus_snaps_to_nearest_surviving_neighbor_in_same_scene() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 400.0));
         let tab = Id::unique("tab-downloads");
         let row0 = Id::unique("dl-row-0");
@@ -3183,7 +3243,7 @@ mod tests {
             focus.item(ui, row2, r2, screen, Place::Page);
             assert!(!focus.end(&[row0], tab));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         // Frame 2: `row1` disappears and `row2` slides into `r1`'s slot.
         // Focus should snap to `row2` rather than jumping back to `row0`.
@@ -3195,7 +3255,7 @@ mod tests {
             focus.item(ui, row2, r1, screen, Place::Page);
             assigned = focus.end(&[row0], tab);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(assigned);
         assert_eq!(focus.current, Some(row2));
         assert!(!focus.by_pointer);
@@ -3207,7 +3267,7 @@ mod tests {
             focus.item(ui, row0, r0, screen, Place::Page);
             assigned = focus.end(&[row0], tab);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(assigned);
         assert_eq!(focus.current, Some(row0));
     }
@@ -3215,6 +3275,7 @@ mod tests {
     #[test]
     fn stale_focus_after_pause_frame_preserves_last_and_snaps_to_neighbor() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 400.0));
         let tab = Id::unique("tab-lib");
         let row0 = Id::unique("card-0");
@@ -3233,7 +3294,7 @@ mod tests {
             focus.item(ui, row2, r2, screen, Place::Page);
             focus.end(&[row0], tab);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         // Frame 2: modal opens and pauses background focus (even without begin()).
         focus.pause_frame();
@@ -3246,7 +3307,7 @@ mod tests {
             focus.item(ui, row2, r1, screen, Place::Page);
             assigned = focus.end(&[row0], tab);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(assigned);
         assert_eq!(focus.current, Some(row2));
     }
@@ -3254,6 +3315,7 @@ mod tests {
     #[test]
     fn stale_focus_falls_back_to_scene_default_when_scene_changes() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 400.0));
         let tab = Id::unique("tab-home");
         let old0 = Id::unique("old-0");
@@ -3270,7 +3332,7 @@ mod tests {
             focus.item(ui, old1, r1, screen, Place::Page);
             focus.end(&[old0], tab);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         // Completely disjoint page items: scene default `new0` takes precedence.
         let mut assigned = false;
@@ -3280,7 +3342,7 @@ mod tests {
             focus.item(ui, new1, r1, screen, Place::Page);
             assigned = focus.end(&[new0], tab);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(assigned);
         assert_eq!(focus.current, Some(new0));
     }
@@ -3288,6 +3350,7 @@ mod tests {
     #[test]
     fn directional_boundary_clamping_holds_focus_and_sets_bump() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
         let tl = Id::unique("grid-tl");
         let tr = Id::unique("grid-tr");
@@ -3301,14 +3364,14 @@ mod tests {
         ];
         let mut focus = Focus { current: Some(tl), ..Default::default() };
 
-        let run = |focus: &mut Focus, dir: Option<Dir>| {
+        let mut run = |focus: &mut Focus, dir: Option<Dir>| {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() }, |ui| {
                 focus.begin(ui, dir, false);
                 for (id, rect) in grid {
                     focus.item(ui, id, rect, screen, Place::Page);
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         };
 
         run(&mut focus, None);
@@ -3350,6 +3413,7 @@ mod tests {
     #[test]
     fn zero_item_empty_list_is_safe_for_navigation_and_end() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
         let mut focus = Focus { current: Some(Id::unique("gone")), ..Default::default() };
 
@@ -3359,7 +3423,7 @@ mod tests {
             assigned = focus.end(&[Id::unique("missing")], Id::unique("tab"));
             focus.paint_ring(ui, &Theme::default(), 1.0, 10.0, screen);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(!assigned);
         assert_eq!(focus.current, None);
         assert!(!focus.moved);
@@ -3373,7 +3437,7 @@ mod tests {
             focus.begin_drawer(ui, Some(Dir::Up), false, |_| false, true);
             assigned = focus.end(&[], Id::unique("fallback"));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(!assigned);
         assert_eq!(focus.current, None);
         assert!(!focus.moved);
@@ -3408,6 +3472,7 @@ mod tests {
     #[test]
     fn end_and_begin_drawer_never_leave_none_when_visible_items_exist() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
         let skip_tab = Id::unique("drawer-skip-tab");
         let row_a = Id::unique("drawer-row-a");
@@ -3426,7 +3491,7 @@ mod tests {
             focus.item(ui, row_b, rb, screen, Place::Page);
             assigned = focus.end(&[Id::unique("nonexistent")], Id::unique("also-missing"));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(assigned);
         assert_eq!(focus.current, Some(row_a));
 
@@ -3440,7 +3505,7 @@ mod tests {
             focus.item(ui, row_a, ra, screen, Place::Page);
             focus.item(ui, row_b, rb, screen, Place::Page);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(focus.current, Some(row_a));
         assert!(!focus.by_pointer);
     }
@@ -3448,6 +3513,7 @@ mod tests {
     #[test]
     fn reduced_motion_snaps_since_and_ring_without_idle_repaint_tails() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         super::super::paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
         let a = Id::unique("rm-a");
@@ -3472,7 +3538,7 @@ mod tests {
                     focus.paint_ring(ui, &Theme::default(), 1.0, 8.0, screen);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
 
         // Move focus under reduced motion -> snaps immediately with zero idle repaint tail.
@@ -3484,7 +3550,7 @@ mod tests {
             since_val = since(ui, 1.4, 0.3);
             focus.paint_ring(ui, &Theme::default(), 1.0, 8.0, screen);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(focus.current, Some(b));
         assert_eq!(since_val, 1.0);
         assert!(!focus.ring_spring.is_animating());
@@ -3507,6 +3573,7 @@ mod tests {
 
         // 1. SteamGameMode + normal motion: triggers 4-stage animation on focus target change.
         let ctx_anim = egui::Context::default();
+        let mut textures_anim = FrameTextures::default();
         ctx_anim.data_mut(|d| {
             d.insert_temp(
                 Id::unique("aurora_active_skin"),
@@ -3521,14 +3588,14 @@ mod tests {
             focus_anim.item(ui, b, rb, screen, Place::Page);
             focus_anim.paint_ring(ui, &Theme::default(), 1.0, 4.0, screen);
         });
-        out.textures_delta.clear();
+        textures_anim.finish(&mut out);
         let mut out = ctx_anim.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.016), ..Default::default() }, |ui| {
             focus_anim.begin(ui, Some(Dir::Down), false);
             focus_anim.item(ui, a, ra, screen, Place::Page);
             focus_anim.item(ui, b, rb, screen, Place::Page);
             focus_anim.paint_ring(ui, &Theme::default(), 1.0, 4.0, screen);
         });
-        out.textures_delta.clear();
+        textures_anim.finish(&mut out);
         assert_eq!(focus_anim.current, Some(b));
         assert!(focus_anim.steam_ring_anim.is_animating(), "focus change must start 4-stage SteamFocusRingAnim");
         let sample = focus_anim.steam_ring_anim.sample();
@@ -3537,6 +3604,7 @@ mod tests {
 
         // 2. SteamGameMode + reduced_motion: snaps immediately with zero idle repaint tail.
         let ctx_rm = egui::Context::default();
+        let mut textures_rm = FrameTextures::default();
         ctx_rm.data_mut(|d| {
             d.insert_temp(
                 Id::unique("aurora_active_skin"),
@@ -3559,7 +3627,7 @@ mod tests {
                     focus_rm.paint_ring(ui, &Theme::default(), 1.0, 4.0, screen);
                 },
             );
-            out.textures_delta.clear();
+            textures_rm.finish(&mut out);
         }
         let mut out = ctx_rm.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.4), ..Default::default() }, |ui| {
             focus_rm.begin(ui, Some(Dir::Down), false);
@@ -3567,7 +3635,7 @@ mod tests {
             focus_rm.item(ui, b, rb, screen, Place::Page);
             focus_rm.paint_ring(ui, &Theme::default(), 1.0, 4.0, screen);
         });
-        out.textures_delta.clear();
+        textures_rm.finish(&mut out);
         assert_eq!(focus_rm.current, Some(b));
         assert!(!focus_rm.steam_ring_anim.is_animating(), "reduced_motion must never animate SteamFocusRingAnim");
         let rm_sample = focus_rm.steam_ring_anim.sample();
@@ -3587,6 +3655,7 @@ mod tests {
 #[test]
 fn drawer_up_reaches_scrolled_rows_before_fixed_controls() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let tab = Id::unique("tab");
     let other_tab = Id::unique("other-tab");
     let banner = Id::unique("banner");
@@ -3607,7 +3676,7 @@ fn drawer_up_reaches_scrolled_rows_before_fixed_controls() {
                 focus.item(ui, id, rect, ui.clip_rect(), place);
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     };
     frame(None, rows[1]);
     frame(Some(Dir::Up), rows[0]);
@@ -3621,6 +3690,7 @@ fn drawer_up_reaches_scrolled_rows_before_fixed_controls() {
 #[test]
 fn cross_zone_nearest_y_fallback_reaches_short_pane_from_lower_rail_tab() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(420.0, 600.0));
     let content_top = Id::unique("qam-content-top");
     let content_mid = Id::unique("qam-content-mid");
@@ -3634,7 +3704,7 @@ fn cross_zone_nearest_y_fallback_reaches_short_pane_from_lower_rail_tab() {
             focus.item(ui, content_mid, Rect::from_min_size(egui::pos2(16.0, 120.0), egui::vec2(300.0, 48.0)), screen, Place::Page);
             focus.item(ui, rail_bottom, Rect::from_min_size(egui::pos2(356.0, 460.0), egui::vec2(48.0, 48.0)), screen, Place::Bar);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     };
 
     run(None);
@@ -3649,6 +3719,7 @@ fn cross_zone_nearest_y_fallback_reaches_short_pane_from_lower_rail_tab() {
 #[test]
 fn compact_multi_row_chip_strip_wraps_horizontally_in_reading_order() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 200.0));
     let c1 = Id::unique("chip-1");
     let c2 = Id::unique("chip-2");
@@ -3669,7 +3740,7 @@ fn compact_multi_row_chip_strip_wraps_horizontally_in_reading_order() {
                 focus.item(ui, id, rect, screen, Place::Page);
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         focus.current
     };
 
@@ -3682,6 +3753,7 @@ fn compact_multi_row_chip_strip_wraps_horizontally_in_reading_order() {
 #[test]
 fn steppable_tracking_swaps_per_frame_and_survives_pause_frame() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let slider = Id::unique("qam-slider");
     let button = Id::unique("qam-button");
     let mut focus = Focus::default();
@@ -3690,7 +3762,7 @@ fn steppable_tracking_swaps_per_frame_and_survives_pause_frame() {
         focus.begin(ui, None, false);
         focus.mark_steppable(slider);
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     assert!(focus.was_steppable(slider));
     assert!(!focus.was_steppable(button));
 
