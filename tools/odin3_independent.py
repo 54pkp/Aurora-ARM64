@@ -29,6 +29,7 @@ ARM_TARGET = "aarch64-unknown-linux-gnu"
 WIN_TARGET = "x86_64-pc-windows-msvc"
 DECKY = "tools/odin3-decky-host-check"
 DECKY_SOURCE = "packaging/odin3/decky"
+DECKY_KEYBOARD = "tools/odin3-decky-keyboard/check.py"
 DECKY_FRONTEND_PACKAGES = (
     "esbuild", "react", "react-dom", "scheduler", "@esbuild/linux-arm64",
 )
@@ -185,6 +186,26 @@ def need_python_cases(log: str) -> dict:
     if not rows or int(rows[-1][0]) == 0 or re.search(r"^OK\s*$", log, re.M) is None:
         raise Blocked("no successful nonempty Python unittest result")
     return {"python_passed": int(rows[-1][0]), "python_reported_s": float(rows[-1][1])}
+
+
+def decky_keyboard_receipt(log: str, *, source: bool) -> dict:
+    receipt = json.loads(log.strip().splitlines()[-1] if log.strip() else "null")
+    if (not isinstance(receipt, dict) or receipt.get("test") != "odin3-decky-keyboard"
+            or receipt.get("ok") is not True or receipt.get("stage") != "complete"
+            or receipt.get("webkit") != "not-run"):
+        raise Blocked("missing successful offline Decky keyboard receipt")
+    if source:
+        fresh = receipt.get("host_js_fresh")
+        if type(fresh) is not bool:
+            raise Blocked("missing Decky keyboard source freshness witness")
+        # No prebuilt host.js is valid for --check-source; stale is not.
+        return {"host_js_fresh": fresh, "webkit": "not-run"}
+    counts = {key: receipt.get(key) for key in (
+        "valid_streams", "rejected_streams", "commands", "messages",
+    )}
+    if any(type(n) is not int or n <= 0 for n in counts.values()):
+        raise Blocked("missing nonempty Decky keyboard self-test witnesses")
+    return {**counts, "webkit": "not-run"}
 
 
 def decky_wire_receipt(log: str) -> dict:
@@ -529,7 +550,19 @@ def plan(suite: str, root: Path, logs: Path, python: str) -> tuple[list[Step], d
         frontend = scratch / "decky-frontend"
         # --local-only runs real isolated touch/wire. The extra ARM host build
         # covers the separately compiled fixture that produced E0433 on M28LC.
+        def keyboard_entry() -> dict[str, str]:
+            # Check inside each stage so a missing entry fails those stages,
+            # without blocking unrelated contract checks or the native plan.
+            require_files(root, DECKY_KEYBOARD)
+            return {}
+
         return [
+            Step("decky-keyboard-source", [python, "-I", "-B", DECKY_KEYBOARD, "--check-source"],
+                 45, lambda raw: decky_keyboard_receipt(raw, source=True),
+                 prepare=keyboard_entry),
+            Step("decky-keyboard-self-test", [python, "-I", "-B", DECKY_KEYBOARD, "--self-test"],
+                 90, lambda raw: decky_keyboard_receipt(raw, source=False),
+                 prepare=keyboard_entry),
             Step("python-contract", [python, "-I", "-B", DECKY + "/test_check.py"],
                  90, need_python_cases),
             Step("touch-wire", [python, "-I", "-B", DECKY + "/check.py", "--local-only"],

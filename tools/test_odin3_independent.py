@@ -275,11 +275,19 @@ class RunnerTests(unittest.TestCase):
                                        side_effect=lambda root, scratch, env: ("native-cargo", env)):
                     planned[suite] = runner.plan(suite, root, logs, "native-python")
             decky, decky_env = planned["decky"]
-            self.assertEqual(decky[1].argv[-2:], [runner.DECKY + "/check.py", "--local-only"])
-            self.assertEqual(decky[2].argv[0], "node")
-            self.assertEqual(decky[3].argv[-2:], ["--bin", "odin3-host-check"])
-            self.assertIn(runner.ARM_TARGET, decky[3].argv)
-            self.assertEqual(decky[3].needs, ("decky-frontend-build",))
+            self.assertEqual([step.name for step in decky], [
+                "decky-keyboard-source", "decky-keyboard-self-test", "python-contract",
+                "touch-wire", "decky-frontend-build", "arm-host-build",
+            ])
+            check_source, self_test, _, touch, frontend, host = decky
+            for step, mode in ((check_source, "--check-source"), (self_test, "--self-test")):
+                self.assertEqual(step.argv, ["native-python", "-I", "-B", runner.DECKY_KEYBOARD, mode])
+                self.assertFalse(step.needs)
+            self.assertEqual(touch.argv[-2:], [runner.DECKY + "/check.py", "--local-only"])
+            self.assertEqual(frontend.argv[0], "node")
+            self.assertEqual(host.argv[-2:], ["--bin", "odin3-host-check"])
+            self.assertIn(runner.ARM_TARGET, host.argv)
+            self.assertEqual(host.needs, ("decky-frontend-build",))
             self.assertEqual(decky_env["HOST_CHECK_ROOT"], str(root))
             self.assertNotIn("HOST_CHECK_JS", decky_env)
             resume, _ = planned["resume"]
@@ -293,6 +301,48 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(headless[3].needs, ("headless-build",))
             self.assertEqual(headless_env["AURORA_HEADLESS_RENDER_ONLY"], "1")
             self.assertNotIn("--fixture-dir", headless[2].argv)
+
+    def test_decky_keyboard_receipts_distinguish_source_and_simulation(self):
+        base = dict(test="odin3-decky-keyboard", stage="complete", ok=True, webkit="not-run")
+        source = {**base, "host_js_fresh": False}
+        simulation = {**base, "valid_streams": 2, "rejected_streams": 3,
+                      "commands": 4, "messages": 5}
+        self.assertEqual(runner.decky_keyboard_receipt(json.dumps(source), source=True),
+                         {"host_js_fresh": False, "webkit": "not-run"})
+        self.assertEqual(runner.decky_keyboard_receipt(json.dumps(simulation), source=False),
+                         {"valid_streams": 2, "rejected_streams": 3,
+                          "commands": 4, "messages": 5, "webkit": "not-run"})
+        for broken, is_source in (
+            ({**source, "ok": False}, True), ({**source, "webkit": "passed"}, True),
+            ({**source, "stage": "source"}, True), (simulation, True),
+            (source, False), ({**simulation, "valid_streams": 0}, False),
+            ({**simulation, "rejected_streams": True}, False),
+        ):
+            with self.subTest(broken=broken, is_source=is_source), self.assertRaises(runner.Blocked):
+                runner.decky_keyboard_receipt(json.dumps(broken), source=is_source)
+
+    def test_decky_keyboard_failure_is_early_independent_and_not_green(self):
+        with tempfile.TemporaryDirectory(prefix="odin3-keyboard-plan-") as d:
+            root = Path(d).resolve() / "source"
+            logs = Path(d).resolve() / "logs"
+            logs.mkdir()
+            for name in ("Cargo.toml", "Cargo.lock", "check.py", "test_check.py"):
+                write_fixture(root / runner.DECKY / name)
+            write_fixture(root / "vendor/epaint/Cargo.toml")
+            steps, env = runner.plan("decky", root, logs, sys.executable)
+            source, self_test, contract = steps[:3]
+            self.assertEqual([source.name, self_test.name, contract.name],
+                             ["decky-keyboard-source", "decky-keyboard-self-test", "python-contract"])
+            # Missing checker fails locally in both steps and never prevents
+            # an unrelated check. Don't start a real Node or Cargo command.
+            contract_probe = replace_step(contract, argv=[
+                sys.executable, "-I", "-B", "-c", "print('Ran 1 test in 0.0s\\nOK')",
+            ])
+            rows = runner.execute_plan([source, self_test, contract_probe], root, logs, env)
+            self.assertEqual([row["status"] for row in rows], ["failed", "failed", "passed"])
+            self.assertIn(runner.DECKY_KEYBOARD, rows[0]["detail"])
+            self.assertIn(runner.DECKY_KEYBOARD, rows[1]["detail"])
+            self.assertEqual(rows[2]["evidence"]["python_passed"], 1)
 
     def test_cli_differentiates_unaffected_wrong_platform_outside_ci_and_failure(self):
         payloads = (
@@ -370,7 +420,9 @@ class IndependentEnvironmentTests(unittest.TestCase):
                                           "HOST_CHECK_BRIDGE": "foreign",
                                           "HOST_CHECK_JS": "foreign"}):
             steps, env = runner.plan("decky", root, logs, sys.executable)
-        return root, logs, steps[2:], env
+        native = [step for step in steps
+                  if step.name in {"decky-frontend-build", "arm-host-build"}]
+        return root, logs, native, env
 
     def test_decky_uses_fresh_target_frontend_and_preserves_real_exit_failure(self):
         with tempfile.TemporaryDirectory(prefix="odin3-decky-plan-") as d:
