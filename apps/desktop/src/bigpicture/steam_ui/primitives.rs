@@ -2867,6 +2867,15 @@ fn dropdown_pointer_stayed(ui: &Ui, pressed: bool, inside: impl Fn(Pos2) -> bool
     })
 }
 
+/// Resting geometry of an owned picker, independent of its entrance animation.
+#[derive(Clone, Copy, PartialEq)]
+struct SpDropdownRestGeometry {
+    list: Rect,
+    viewport: Rect,
+    scale: f32,
+    pixels_per_point: f32,
+}
+
 #[derive(Clone)]
 struct SpDropdownSession {
     frame: u64,
@@ -2878,6 +2887,8 @@ struct SpDropdownSession {
     scroll: f32,
     pointer: Option<SpDropdownPress>,
     contacts: Vec<(egui::TouchDeviceId, egui::TouchId)>,
+    owned_rest: Option<SpDropdownRestGeometry>,
+    reveal_after_refit: bool,
     focused: Option<Id>,
     focus_changed: f64,
 }
@@ -2894,6 +2905,8 @@ impl SpDropdownSession {
             scroll: 0.0,
             pointer: None,
             contacts: Vec::new(),
+            owned_rest: None,
+            reveal_after_refit: false,
             focused: None,
             focus_changed: now,
         }
@@ -3148,6 +3161,23 @@ fn dropdown_overlay(
     state.scroll = state.scroll.clamp(0.0, max_scroll);
 
     let viewport = screen.intersect(ui.clip_rect()).intersect(p.clip_rect());
+    let refitted = if owner.is_some() {
+        let rest = SpDropdownRestGeometry {
+            list: list_rect,
+            viewport,
+            scale: s,
+            pixels_per_point: ctx.pixels_per_point(),
+        };
+        state.owned_rest.replace(rest).is_some_and(|old| old != rest)
+    } else {
+        false
+    };
+    if refitted {
+        // A new layout is not a new logical selection or modal generation.
+        // Keep deliberate scrolling, but never carry its old press into the new geometry.
+        state.reveal_after_refit = !state.pointer.is_some_and(|press| press.dragged);
+        state.pointer = None;
+    }
     let entered_opacity = state.pose(now, reduced_motion);
     let entry_offset = vec2(0.0, (entered_opacity - 1.0) * 8.0 * s);
     let entry_card = card_rect.translate(entry_offset);
@@ -3249,7 +3279,7 @@ fn dropdown_overlay(
         {
             state.pointer = None;
         }
-        if pressed && !mixed && !wheel_event && focus.last_dir.is_none()
+        if pressed && !refitted && !mixed && !wheel_event && focus.last_dir.is_none()
             && let Some(origin) = origin.filter(|point| viewport.contains(*point))
         {
             let geometry = SpDropdownGeometry {
@@ -3306,6 +3336,9 @@ fn dropdown_overlay(
             });
             if wheel.is_finite() {
                 state.scroll = (state.scroll - wheel).clamp(0.0, max_scroll);
+                if wheel != 0.0 {
+                    state.reveal_after_refit = false;
+                }
             }
         }
         let geometry = SpDropdownGeometry {
@@ -3349,9 +3382,25 @@ fn dropdown_overlay(
     };
     let mut picked = None;
     if state.exit.is_none() {
+        let awaiting_refit_paint = state.reveal_after_refit;
+        // A drained old release can reveal now, but still cannot activate.
+        if awaiting_refit_paint && !down && !pressed && !mixed && !wheel_event
+            && state.contacts.is_empty() && ui.is_visible() && !ctx.will_discard()
+            && geometry.clip.is_positive()
+        {
+            if !geometry.selectable(focused_idx) {
+                let row = geometry.row(focused_idx);
+                state.scroll = (state.scroll + row.center().y - geometry.clip.center().y)
+                    .clamp(0.0, max_scroll);
+                geometry.scroll = state.scroll;
+            }
+            state.reveal_after_refit = false;
+        }
         // A fresh controller press can select a visible row. Navigation+A,
-        // wheel+A, a pointer gesture, or a repeat pass cannot do so.
-        if process_input && confirm && !wheel_event && !pointer_flow {
+        // wheel+A, a pointer gesture, a refit, or a repeat pass cannot do so.
+        if process_input && confirm && !refitted && !awaiting_refit_paint
+            && !wheel_event && !pointer_flow
+        {
             if focus.last_dir.is_some() || !geometry.selectable(focused_idx) {
                 let focused_top = focused_idx as f32 * row_h;
                 state.scroll =
@@ -3383,7 +3432,7 @@ fn dropdown_overlay(
             let row = geometry.row(idx);
             // Keep geometry registered for keyboard travel, but on the pointer
             // pass only the modal owner above may arbitrate a release.
-            let hit_clip = if !process_input || pointer_flow {
+            let hit_clip = if !process_input || pointer_flow || refitted || awaiting_refit_paint {
                 Rect::NOTHING
             } else {
                 geometry.clip
@@ -3890,6 +3939,94 @@ mod tests {
             picker.frame(2, "Picker", &options, 0, 1.0, w19_pointer(point, false, 0.02)).0,
             SpDropdownOutcome::Selected(0),
         );
+    }
+
+    #[test]
+    fn m30h_owned_binding_picker_refit_reveals_same_focused_row() {
+        use super::super::super::focus::Dir;
+        let english = [
+            "A", "B", "X", "Y", "Left bumper", "Right bumper", "View", "Menu", "Guide",
+            "Left stick", "Right stick", "D-pad up", "D-pad down", "D-pad left",
+            "D-pad right", "Left trigger", "Right trigger",
+        ];
+        let chinese = [
+            "A 键", "B 键", "X 键", "Y 键", "左缓冲键", "右缓冲键", "视图", "菜单", "主页",
+            "左摇杆", "右摇杆", "十字键上", "十字键下", "十字键左",
+            "十字键右", "左扳机", "右扳机",
+        ];
+        let confirm = || W07PickerInput { confirm: true, ..Default::default() };
+        let large = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 760.0));
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(540.0, 420.0));
+        for (title, options) in [("Select binding", &english), ("选择绑定", &chinese)] {
+            for old_touch in [false, true] {
+                let mut picker = W07Picker::new(true);
+                picker.screen = large;
+                picker.frame(1, title, options, 11, 1.42, Default::default());
+                let (_, before) = picker.frame(1, title, options, 11, 1.42, W07PickerInput {
+                    dir: Some(Dir::Down), ..Default::default()
+                });
+                let target = picker.focus.current;
+                let point = picker.focused_hit().center();
+                let touch = |phase| egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                    phase, pos: point, force: None,
+                };
+                if old_touch {
+                    let (_, pressed) = picker.frame(1, title, options, 11, 1.42, W07PickerInput {
+                        events: vec![touch(egui::TouchPhase::Start), w07_pointer_button(point, true)],
+                        ..Default::default()
+                    });
+                    assert!(pressed.pointer.is_some(), "original touch is actually owned");
+                }
+
+                picker.screen = narrow;
+                let refit_input = if old_touch {
+                    W07PickerInput {
+                        confirm: true,
+                        events: vec![touch(egui::TouchPhase::End), w07_pointer_button(point, false)],
+                        ..Default::default()
+                    }
+                } else {
+                    Default::default() // reveal on reflow, without requiring navigation or A
+                };
+                let (outcome, refit) = picker.frame(1, title, options, 11, 1.5, refit_input);
+                assert_eq!(outcome, SpDropdownOutcome::Open);
+                assert_eq!(refit.generation, before.generation);
+                assert_eq!(picker.focus.current, target, "typed focus, not the selected neighbor");
+                assert!(refit.pointer.is_none(), "old geometry cannot own the release");
+                let rest = refit.owned_rest.expect("owned rest geometry");
+                let geometry_with_old_scroll = SpDropdownGeometry {
+                    list: rest.list, clip: rest.list.intersect(rest.viewport),
+                    row_h: paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, 1.5),
+                    scroll: before.scroll,
+                };
+                assert!(!geometry_with_old_scroll.selectable(12), "old pixel offset conceals row");
+                let pill = picker.focus_pill(1.0);
+                assert!(geometry_with_old_scroll.clip.contains_rect(pill), "actual focus is painted and clipped");
+                assert!((pill.center().y - SpDropdownGeometry {
+                    scroll: refit.scroll, ..geometry_with_old_scroll
+                }.row(12).center().y).abs() < 0.01, "paint is on the retained typed row");
+
+                // A in a subsequent refit must not activate even when the row would be visible.
+                picker.screen = Rect::from_min_size(Pos2::ZERO, vec2(540.0, 430.0));
+                assert_eq!(picker.frame(1, title, options, 11, 1.5, confirm()).0, SpDropdownOutcome::Open);
+                assert_eq!(picker.focus.current, target);
+                assert_eq!(picker.frame(1, title, options, 11, 1.5, confirm()).0, SpDropdownOutcome::Selected(12));
+                assert_eq!(picker.focus.current, Some(picker.return_to));
+            }
+        }
+
+        let mut picker = W07Picker::new(true);
+        picker.screen = large;
+        let (_, before) = picker.frame(1, "Select binding", &english, 12, 1.42, Default::default());
+        picker.screen = narrow;
+        let (_, scrolled) = picker.frame(1, "Select binding", &english, 12, 1.5, W07PickerInput {
+            events: vec![egui::Event::PointerMoved(narrow.center()), w19_wheel()],
+            ..Default::default()
+        });
+        assert!((scrolled.scroll - before.scroll - 65.0).abs() < 0.01, "wheel takes precedence over refit reveal");
+        let (_, idle) = picker.frame(1, "Select binding", &english, 12, 1.5, Default::default());
+        assert_eq!(idle.scroll, scrolled.scroll, "do not snap back after an active scroll");
     }
 
     #[test]
