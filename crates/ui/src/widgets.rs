@@ -734,22 +734,67 @@ mod cover_frost_tests {
                     Rect::from_min_max(pos2(slot.left(), banner.bottom()), slot.max),
                 ], "only two non-overlapping matte margins, never an extra alpha layer beneath the banner");
             }
-            let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
-            let vertices = meshes.iter().filter_map(|m| match &m.primitive {
-                egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == id => Some(mesh.vertices.iter()),
+            let raster = banner.round_to_pixels(out.pixels_per_point);
+            let mut layers = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) => rect
+                    .brush
+                    .as_ref()
+                    .filter(|brush| brush.fill_texture_id == id)
+                    .map(|brush| (rect.rect, brush.uv, rect.fill)),
                 _ => None,
-            }).flatten().collect::<Vec<_>>();
+            });
+            if alpha == 0 {
+                assert!(layers.next().is_none(), "zero opacity emits no banner layer");
+            } else {
+                assert_eq!(
+                    layers.next(),
+                    Some((
+                        raster,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::from_white_alpha(alpha),
+                    )),
+                    "sample both full texture axes at the exact centered banner, with one tint",
+                );
+                assert!(layers.next().is_none(), "no extra textured banner layer");
+            }
+
+            let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let vertices = meshes
+                .iter()
+                .filter_map(|m| match &m.primitive {
+                    egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == id => {
+                        Some(mesh.vertices.iter())
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .collect::<Vec<_>>();
             if alpha == 0 {
                 assert!(vertices.is_empty());
                 continue;
             }
             assert!(!vertices.is_empty());
-            let uv_min = vertices.iter().map(|v| v.uv.x).fold(f32::INFINITY, f32::min);
-            let uv_max = vertices.iter().map(|v| v.uv.x).fold(f32::NEG_INFINITY, f32::max);
-            assert!(uv_min.abs() < 0.0001 && (uv_max - 1.0).abs() < 0.0001, "both full UV ends remain sampled");
+            // Epaint maps UVs at the actual shifted feather vertices, not
+            // the source rectangle corners. [0, 1] is attained at the raster
+            // edges by the affine mapping, not at the transparent fringe.
+            for v in &vertices {
+                let expected_u = (v.pos.x - raster.left()) / raster.width();
+                let expected_v = (v.pos.y - raster.top()) / raster.height();
+                assert!((v.uv.x - expected_u).abs() < 0.0001);
+                assert!((v.uv.y - expected_v).abs() < 0.0001);
+                assert!(v.color.a() == 0 || v.color.a() == alpha);
+            }
             assert_eq!(vertices.iter().map(|v| v.color.a()).max(), Some(alpha));
-            let min_x = vertices.iter().filter(|v| v.color.a() != 0).map(|v| v.pos.x).fold(f32::INFINITY, f32::min);
-            let max_x = vertices.iter().filter(|v| v.color.a() != 0).map(|v| v.pos.x).fold(f32::NEG_INFINITY, f32::max);
+            let min_x = vertices
+                .iter()
+                .filter(|v| v.color.a() != 0)
+                .map(|v| v.pos.x)
+                .fold(f32::INFINITY, f32::min);
+            let max_x = vertices
+                .iter()
+                .filter(|v| v.color.a() != 0)
+                .map(|v| v.pos.x)
+                .fold(f32::NEG_INFINITY, f32::max);
             assert!((min_x - slot.left()).abs() <= 1.0 && (max_x - slot.right()).abs() <= 1.0);
         }
     }
