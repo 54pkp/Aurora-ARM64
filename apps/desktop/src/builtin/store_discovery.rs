@@ -120,15 +120,17 @@ impl Store {
         self.discovery_request = None;
         self.discovery_bp_instance = self.discovery_bp_instance.wrapping_add(1);
         self.discovery_visible = None;
+        self.discovery_projection_pending = false;
         self.discovery = queue.map(|r| r.map(sanitize_queue));
     }
 
     pub(super) fn invalidate_discovery_projection(&mut self) {
         if self.discovery.as_ref().is_some_and(Result::is_ok) {
-            // No old action lease can consume a card while account preference
-            // evidence is being refreshed. Raw server order is retained.
-            self.discovery_visible = Some(Vec::new());
-            self.discovery_bp_instance = self.discovery_bp_instance.wrapping_add(1);
+            // Keep the last publication for identity comparison only. It has
+            // no action authority until current preference evidence is ready.
+            // A previous projection's timeout must not poison fresh evidence.
+            self.discovery_asked = None;
+            self.discovery_projection_pending = true;
             self.revoke_bp_discovery_card();
         }
     }
@@ -152,11 +154,10 @@ impl Store {
         let visible = resolve_discovery_projection(&raw, |id| self.recommendation_tag_visible(id));
         self.flush_ratings();
         let Some(visible) = visible else {
-            if self.discovery_active_ids().is_some_and(|ids| !ids.is_empty()) {
-                self.discovery_bp_instance = self.discovery_bp_instance.wrapping_add(1);
+            if !self.discovery_projection_pending {
+                self.discovery_projection_pending = true;
                 self.revoke_bp_discovery_card();
             }
-            self.discovery_visible = Some(Vec::new());
             if matches!(&self.recommendation_preference, super::RecommendationPreference::Known(ids) if !ids.is_empty())
                 && self.ratings_pending.is_empty() && !*self.ratings_busy.lock().unwrap() {
                 return Some(Err(t!("Store unavailable").into()));
@@ -171,6 +172,7 @@ impl Store {
             self.revoke_bp_discovery_card();
         }
         self.discovery_visible = Some(visible.clone());
+        self.discovery_projection_pending = false;
         Some(Ok(visible))
     }
 
@@ -413,7 +415,7 @@ impl Store {
     }
 
     pub(crate) fn bp_discovery_card(&self, position: usize) -> Option<BpDiscoveryCard> {
-        if self.discovery_wait || self.discovery_late {
+        if self.discovery_wait || self.discovery_late || self.discovery_projection_pending {
             return None;
         }
         let visit = self.discovery_bp_visit?;
@@ -891,9 +893,38 @@ fn native_discovery_retires_prior_country_and_connection_reads() {
     with_ctx(&state, &tx, |ctx| store.bp_discovery_ask(ctx, false));
     let retry = take_read(rx.try_recv().unwrap(), "jp");
     assert!(!with_ctx(&state, &tx, |ctx| store.finish_queue_read(ctx, 7, 11, &failed, &Ok(vec![99]))));
-    assert!(with_ctx(&state, &tx, |ctx| store.finish_queue_read(ctx, 7, 11, &retry, &Ok(vec![94, 95]))));
+    assert!(with_ctx(&state, &tx, |ctx| store.finish_queue_read(ctx, 7, 11, &retry, &Ok(vec![94, 94, 95, 95]))));
     assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), Some(Ok(vec![94, 95])));
-    assert_ne!(store.bp_discovery_card(0).unwrap().focus_id("details"), before_back.focus_id("details"));
+    let projected = store.bp_discovery_card(0).unwrap();
+    assert_ne!(projected.focus_id("details"), before_back.focus_id("details"));
+
+    // A previous projection clock may have elapsed while preference evidence
+    // was absent. Invalidation from new evidence must reproject the cached
+    // unique rows, without another load/rebuild/skip or accepting a stale card.
+    store.discovery_asked = Some(std::time::Instant::now() - QUEUE_WAIT);
+    store.invalidate_discovery_projection();
+    assert!(store.bp_discovery_card(0).is_none());
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), Some(Ok(vec![94, 95])));
+
+    store.recommendation_preference = super::RecommendationPreference::Awaiting;
+    store.invalidate_discovery_projection();
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, projected)), None);
+    store.bp_discovery_cancel(); // B while the previous publication cannot be acted on.
+    store.frames += 1;
+    assert!(store.bp_discovery_enter_visit(62));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+    assert!(store.bp_discovery_card(0).is_none());
+
+    store.frames += 1;
+    store.recommendation_preference = super::RecommendationPreference::Public;
+    store.invalidate_discovery_projection();
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), Some(Ok(vec![94, 95])));
+    let restored = store.bp_discovery_card(0).unwrap();
+    assert_ne!(restored, projected);
+    assert_eq!(restored.focus_id("details"), projected.focus_id("details"));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, projected)), None);
+    assert!(rx.try_recv().is_err());
 
     let take_step = |command| match command {
         client::Command::SkipDiscoveryQueueItem { app_id: 95, owner: 7, request } => request.upgrade().unwrap(),
@@ -911,6 +942,21 @@ fn native_discovery_retires_prior_country_and_connection_reads() {
     assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, last)), Some(2));
     assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, last)), None);
     assert!(rx.try_recv().is_err());
+
+    // Local completion from an exact step is not an empty queue read.
+    assert!(store.bp_discovery_enter_visit(63));
+    with_ctx(&state, &tx, |ctx| store.bp_discovery_ask(ctx, true));
+    let restart = match rx.try_recv().unwrap() {
+        client::Command::LoadDiscoveryQueueScoped {
+            country, rebuild: true, owner: 7, launch_epoch: 11, request,
+        } if country == "jp" => request,
+        _ => panic!("expected exact explicit rebuild"),
+    };
+    assert!(with_ctx(&state, &tx, |ctx| store.finish_queue_read(ctx, 7, 11, &restart, &Ok(vec![]))));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), Some(Ok(vec![])));
+    assert!(store.bp_discovery_card(0).is_none());
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, last)), None);
+    assert!(rx.try_recv().is_err()); // Empty is published, not retried or advanced.
 }
 
 #[test]

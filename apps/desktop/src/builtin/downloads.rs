@@ -9,12 +9,87 @@ use model::{InstallState, art};
 use serde::{Deserialize, Serialize};
 use ui::{Theme, icons, widgets as w};
 
+#[path = "../bigpicture/download_rate.rs"]
+pub(crate) mod download_rate;
+use download_rate::{MAX_CAP_KIB, MIN_CAP_KIB, cap_input_is_bounded, cap_milli_per_kib, rate_decimal_separator};
+
+// The official settings input uses kilo units, not the queue's rounded
+// Mbps/MB/s labels. Every stored KiB/s has an exact value at three decimals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DownloadRateUnit { Kilobits, Kilobytes }
+
+impl DownloadRateUnit {
+    pub(crate) fn for_bits(show_bits: bool) -> Self {
+        if show_bits { Self::Kilobits } else { Self::Kilobytes }
+    }
+    fn milli_per_kib(self) -> u64 {
+        cap_milli_per_kib(self == Self::Kilobits)
+    }
+    pub(crate) fn label(self) -> &'static str {
+        match self { Self::Kilobits => "Kbps", Self::Kilobytes => "KB/s" }
+    }
+    pub(crate) fn decimal(self, kib: u32, lang: i18n::Lang) -> String {
+        let milli = u64::from(kib) * self.milli_per_kib();
+        let whole = milli / 1_000;
+        let fraction = milli % 1_000;
+        if fraction == 0 { return whole.to_string(); }
+        let fraction = format!("{fraction:03}");
+        let radix = rate_decimal_separator(lang);
+        format!("{whole}{radix}{}", fraction.trim_end_matches('0'))
+    }
+    pub(crate) fn display(self, kib: u32, lang: i18n::Lang) -> String {
+        format!("{} {}", self.decimal(kib, lang), self.label())
+    }
+    // The requested number is a ceiling: once checked against the worker's
+    // real bounds, round down exactly once into whole KiB/s, never above it.
+    pub(crate) fn parse(self, text: &str, lang: i18n::Lang) -> Option<u32> {
+        if !cap_input_is_bounded(text) { return None; }
+        let comma = rate_decimal_separator(lang) == ',';
+        let fullwidth = lang == i18n::Lang::SimplifiedChinese;
+        let mut whole = 0_u64;
+        let mut fraction = 0_u64;
+        let mut whole_len = 0;
+        let mut fraction_len = 0;
+        let mut radix_seen = false;
+        for ch in text.trim().chars() {
+            let digit = match ch {
+                '0'..='9' => u64::from(ch as u32 - '0' as u32),
+                '\u{ff10}'..='\u{ff19}' if fullwidth => u64::from(ch as u32 - 0xff10),
+                // Keep the ASCII decimal key usable for every keyboard. A
+                // second radix or a thousands/grouping separator is not input.
+                c if c == '.' || (comma && c == ',') || (fullwidth && c == '\u{ff0e}') => {
+                    if radix_seen || whole_len == 0 { return None; }
+                    radix_seen = true;
+                    continue;
+                }
+                _ => return None,
+            };
+            if radix_seen {
+                if fraction_len == 3 { return None; }
+                fraction_len += 1;
+                fraction = fraction * 10 + digit;
+            } else {
+                if whole_len == 6 { return None; }
+                whole_len += 1;
+                whole = whole * 10 + digit;
+            }
+        }
+        if whole_len == 0 || (radix_seen && fraction_len == 0) { return None; }
+        let milli = whole * 1_000 + fraction * 10_u64.pow(3 - fraction_len);
+        let factor = self.milli_per_kib();
+        if !(u64::from(MIN_CAP_KIB) * factor..=u64::from(MAX_CAP_KIB) * factor).contains(&milli) {
+            return None;
+        }
+        u32::try_from(milli / factor).ok()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DownloadSettings {
     pub region: String,
     pub limit_bandwidth: bool,
-    /// KB/s
+    /// Canonical KiB/s. Keep the historical serialized field name.
     pub limit_kbps: u32,
     pub while_playing: bool,
     pub schedule: bool,
@@ -25,8 +100,8 @@ pub struct DownloadSettings {
     pub connections: u32,
 }
 
-const MIN_LIMIT_KBPS: u32 = 256;
-const MAX_LIMIT_KBPS: u32 = 100_000;
+const MIN_LIMIT_KBPS: u32 = MIN_CAP_KIB;
+const MAX_LIMIT_KBPS: u32 = MAX_CAP_KIB;
 const MIN_CONNECTIONS: u32 = 4;
 const MAX_CONNECTIONS: u32 = 48;
 
@@ -73,6 +148,139 @@ impl DownloadSettings {
         };
         let connections = self.connections.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
         (limit_kbps, connections)
+    }
+}
+
+/// Temporary text/slider state for one desktop Settings visit. This cannot
+/// reach the worker or persistence until the live settings match and Confirm wins.
+#[derive(Clone)]
+struct DesktopCapDraft {
+    before: u32,
+    unit: DownloadRateUnit,
+    lang: i18n::Lang,
+    frame: u64,
+    text: String,
+}
+
+impl DesktopCapDraft {
+    fn new(settings: &DownloadSettings, lang: i18n::Lang, frame: u64) -> Self {
+        let unit = DownloadRateUnit::for_bits(settings.show_bits);
+        let before = settings.limit_kbps;
+        Self { before, unit, lang, frame, text: unit.decimal(before, lang) }
+    }
+
+    fn same_setting(&self, settings: &DownloadSettings, lang: i18n::Lang) -> bool {
+        settings.limit_bandwidth && self.before == settings.limit_kbps
+            && self.unit == DownloadRateUnit::for_bits(settings.show_bits) && self.lang == lang
+    }
+
+    fn current(&self, settings: &DownloadSettings, lang: i18n::Lang, frame: u64) -> bool {
+        self.same_setting(settings, lang) && (self.frame..=self.frame.saturating_add(1)).contains(&frame)
+    }
+
+    fn selection(&self, settings: &DownloadSettings, lang: i18n::Lang,
+        confirmed: bool, cancelled: bool) -> Option<u32> {
+        if !confirmed || cancelled || !self.same_setting(settings, lang) { return None; }
+        self.unit.parse(&self.text, self.lang).filter(|&after| after != self.before)
+    }
+}
+
+fn desktop_cap_editor(ui: &mut Ui, id: egui::Id, settings: &DownloadSettings) -> Option<DesktopCapDraft> {
+    let ctx = ui.ctx().clone();
+    let frame = ctx.cumulative_frame_nr();
+    let lang = i18n::language();
+    let mut draft = ctx.data(|data| data.get_temp::<DesktopCapDraft>(id))
+        .filter(|draft| draft.current(settings, lang, frame))
+        .unwrap_or_else(|| DesktopCapDraft::new(settings, lang, frame));
+    draft.frame = frame;
+    let editing_id = id.with((draft.before, draft.unit.label(), rate_decimal_separator(lang)));
+    let mut cancelled = ui.input(|input| !input.focused || input.key_pressed(egui::Key::Escape));
+    let mut confirmed = false;
+    ui.horizontal_wrapped(|ui| {
+        let mut proposed = draft.unit.parse(&draft.text, lang).unwrap_or(draft.before);
+        if ui.add(egui::Slider::new(&mut proposed, MIN_LIMIT_KBPS..=MAX_LIMIT_KBPS)
+            .logarithmic(true).show_value(false)).changed()
+        {
+            draft.text = draft.unit.decimal(proposed, lang);
+        }
+        let damaged_event = ui.input(|input| input.events.iter().any(|event|
+            matches!(event, egui::Event::Text(s) | egui::Event::Paste(s) if !cap_input_is_bounded(s))));
+        let had_focus = ui.memory(|memory| memory.has_focus(editing_id));
+        let field = ui.add(egui::TextEdit::singleline(&mut draft.text).id(editing_id).desired_width(100.0));
+        if !cap_input_is_bounded(&draft.text) || (damaged_event && (had_focus || field.has_focus() || field.changed())) {
+            // Do not turn an overlong/multiline paste into a clipped cap.
+            draft.text.clear();
+        }
+        ui.label(draft.unit.label());
+        confirmed = ui.add_enabled(draft.selection(settings, lang, true, false).is_some(),
+            egui::Button::new(t!("Confirm"))).clicked();
+        cancelled |= ui.add_enabled(draft.text != draft.unit.decimal(draft.before, lang),
+            egui::Button::new(t!("Cancel"))).clicked();
+    });
+    ui.label(format!("{}: {}", t!("Speed limit"), draft.unit.display(settings.limit_kbps, lang)));
+    if cancelled {
+        ctx.data_mut(|data| data.remove::<DesktopCapDraft>(id));
+        ctx.request_repaint();
+        return None;
+    }
+    if ctx.current_pass_index() != 0 || ctx.will_discard() { return None; }
+    if confirmed { return Some(draft); }
+    ctx.data_mut(|data| data.insert_temp(id, draft));
+    None
+}
+
+#[cfg(test)]
+mod desktop_cap_tests {
+    use super::*;
+
+    #[test]
+    fn w52_m26w_desktop_preview_cancel_and_unit_switch_do_not_publish_limits() {
+        let en = i18n::Lang::English;
+        let mut settings = DownloadSettings { limit_bandwidth: true, limit_kbps: 712, ..Default::default() };
+        let worker = settings.effective_limits();
+        let mut draft = DesktopCapDraft::new(&settings, en, 10);
+        draft.text = "1001".into();
+        let measured = formatted_network_rate(125_000, settings.show_bits);
+        assert_eq!(draft.selection(&settings, en, false, false), None);
+        assert_eq!(draft.selection(&settings, en, true, true), None);
+        assert_eq!(settings.effective_limits(), worker);
+        assert_eq!(formatted_network_rate(125_000, settings.show_bits), measured);
+        settings.show_bits = true;
+        assert_eq!(formatted_network_rate(125_000, settings.show_bits), "1.0 Mbps");
+        assert_eq!(settings.effective_limits(), worker);
+        assert_eq!(draft.selection(&settings, en, true, false), None);
+        let bits = DesktopCapDraft::new(&settings, en, 11);
+        assert_eq!(bits.text, "5832.704");
+        settings.limit_bandwidth = false;
+        assert_eq!(settings.effective_limits().0, 0);
+        assert_eq!(bits.selection(&settings, en, true, false), None);
+        settings.limit_bandwidth = true;
+        assert_eq!(settings.effective_limits(), worker);
+        settings.show_bits = false;
+        let mut current = DesktopCapDraft::new(&settings, en, 12);
+        assert_eq!(current.text, "729.088");
+        current.text = "1001".into();
+        settings.limit_kbps = current.selection(&settings, en, true, false).unwrap();
+        assert_eq!(settings.effective_limits().0, 977);
+        assert_eq!(current.selection(&settings, en, true, false), None);
+    }
+
+    #[test]
+    fn w52_m26w_desktop_boundary_and_discontinuous_visit_reject_old_drafts() {
+        let en = i18n::Lang::English;
+        let settings = DownloadSettings { limit_bandwidth: true, limit_kbps: 712,
+            show_bits: true, ..Default::default() };
+        let mut draft = DesktopCapDraft::new(&settings, en, 20);
+        for invalid in ["", " ", "99999999999999", "819200.001", "2097.151", "5832.704
+9000"] {
+            draft.text = invalid.into();
+            assert_eq!(draft.selection(&settings, en, true, false), None, "{invalid:?}");
+        }
+        draft.text = "819200".into();
+        assert_eq!(draft.selection(&settings, en, true, false), Some(MAX_LIMIT_KBPS));
+        assert!(draft.current(&settings, en, 21));
+        assert!(!draft.current(&settings, en, 22));
+        assert!(!draft.current(&settings, i18n::Lang::French, 21));
     }
 }
 
@@ -3749,14 +3957,21 @@ impl Downloads {
         self.region_card(ui, t, ctx);
         ui.add_space(10.0);
         let s = &mut self.settings;
+        let mut cap_change = None;
         w::card(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::Grid::new("dl-settings").num_columns(2).spacing(vec2(32.0, 14.0)).show(ui, |ui| {
 
                 ui.label(w::text_medium(t!("Limit bandwidth"), 14.0, t.text));
-                ui.horizontal(|ui| {
-                    ui.add(super::settings::toggle(&mut s.limit_bandwidth));
-                    ui.add_enabled(s.limit_bandwidth, egui::Slider::new(&mut s.limit_kbps, MIN_LIMIT_KBPS..=MAX_LIMIT_KBPS).logarithmic(true).suffix(" KB/s"));
+                ui.vertical(|ui| {
+                    let cap_enabled = ui.add(super::settings::toggle(&mut s.limit_bandwidth));
+                    let draft_id = ui.id().with(("download-cap-draft", ui.ctx().viewport_id()));
+                    if !s.limit_bandwidth || cap_enabled.changed() {
+                        ui.ctx().data_mut(|data| data.remove::<DesktopCapDraft>(draft_id));
+                    }
+                    if s.limit_bandwidth {
+                        cap_change = desktop_cap_editor(ui, draft_id, s);
+                    }
                 });
                 ui.end_row();
 
@@ -3796,6 +4011,13 @@ impl Downloads {
             ui.add_space(6.0);
             ui.label(w::text(t!("Aurora measures Steam's content servers and uses the fastest one, reuses unchanged parts of games when updating, and checks every piece as it arrives."), 12.5, t.text_faint));
         });
+        // Recheck after all controls: the units toggle may have changed in this pass.
+        if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+            && let Some(draft) = cap_change
+            && let Some(kib) = draft.selection(s, i18n::language(), true, false)
+        {
+            s.limit_kbps = kib;
+        }
     }
 }
 

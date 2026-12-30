@@ -3,12 +3,10 @@ use super::*;
 use super::super::Tab;
 use super::system::save_settings_json;
 use crate::bigpicture::steam_skin::SpPalette;
-use crate::builtin::downloads::RegionProbeStatus;
+use crate::builtin::downloads::{DownloadRateUnit, RegionProbeStatus, download_rate};
 use crate::builtin::settings::{UpdateDefaultReview, automatic_gate_detail, automatic_gate_label, update_default_detail};
 
-#[path = "../download_rate.rs"]
-mod download_rate;
-use download_rate::{CAP_INPUT_MAX_BYTES, MAX_CAP_KIB, MIN_CAP_KIB, cap_input_is_bounded, cap_milli_per_kib, rate_decimal_separator};
+use download_rate::{CAP_INPUT_MAX_BYTES, MAX_CAP_KIB, MIN_CAP_KIB, cap_input_is_bounded, rate_decimal_separator};
 pub(super) mod queue_readout;
 
 pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
@@ -468,77 +466,6 @@ fn append_missing_download_rows(out: &mut Vec<Row>, known: Option<&DownloadSetti
     }
     out.push(toggle_enabled("dl-bits", t!("Show speeds in bits per second"), why,
         known.is_some_and(|s| s.show_bits), false, ignored()));
-}
-
-// The official settings input uses kilo units, not the queue's rounded
-// Mbps/MB/s labels. Every stored KiB/s has an exact value at three decimals.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DownloadRateUnit { Kilobits, Kilobytes }
-
-impl DownloadRateUnit {
-    fn for_bits(show_bits: bool) -> Self {
-        if show_bits { Self::Kilobits } else { Self::Kilobytes }
-    }
-    fn milli_per_kib(self) -> u64 {
-        cap_milli_per_kib(self == Self::Kilobits)
-    }
-    fn label(self) -> &'static str {
-        match self { Self::Kilobits => "Kbps", Self::Kilobytes => "KB/s" }
-    }
-    fn decimal(self, kib: u32, lang: i18n::Lang) -> String {
-        let milli = u64::from(kib) * self.milli_per_kib();
-        let whole = milli / 1_000;
-        let fraction = milli % 1_000;
-        if fraction == 0 { return whole.to_string(); }
-        let fraction = format!("{fraction:03}");
-        let radix = rate_decimal_separator(lang);
-        format!("{whole}{radix}{}", fraction.trim_end_matches('0'))
-    }
-    fn display(self, kib: u32, lang: i18n::Lang) -> String {
-        format!("{} {}", self.decimal(kib, lang), self.label())
-    }
-    // The requested number is a ceiling: once checked against the worker's
-    // real bounds, round down exactly once into whole KiB/s, never above it.
-    fn parse(self, text: &str, lang: i18n::Lang) -> Option<u32> {
-        if !cap_input_is_bounded(text) { return None; }
-        let comma = rate_decimal_separator(lang) == ',';
-        let fullwidth = lang == i18n::Lang::SimplifiedChinese;
-        let mut whole = 0_u64;
-        let mut fraction = 0_u64;
-        let mut whole_len = 0;
-        let mut fraction_len = 0;
-        let mut radix_seen = false;
-        for ch in text.trim().chars() {
-            let digit = match ch {
-                '0'..='9' => u64::from(ch as u32 - '0' as u32),
-                '\u{ff10}'..='\u{ff19}' if fullwidth => u64::from(ch as u32 - 0xff10),
-                // Keep the ASCII decimal key usable for every keyboard. A
-                // second radix or a thousands/grouping separator is not input.
-                c if c == '.' || (comma && c == ',') || (fullwidth && c == '\u{ff0e}') => {
-                    if radix_seen || whole_len == 0 { return None; }
-                    radix_seen = true;
-                    continue;
-                }
-                _ => return None,
-            };
-            if radix_seen {
-                if fraction_len == 3 { return None; }
-                fraction_len += 1;
-                fraction = fraction * 10 + digit;
-            } else {
-                if whole_len == 6 { return None; }
-                whole_len += 1;
-                whole = whole * 10 + digit;
-            }
-        }
-        if whole_len == 0 || (radix_seen && fraction_len == 0) { return None; }
-        let milli = whole * 1_000 + fraction * 10_u64.pow(3 - fraction_len);
-        let factor = self.milli_per_kib();
-        if !(u64::from(MIN_CAP_KIB) * factor..=u64::from(MAX_CAP_KIB) * factor).contains(&milli) {
-            return None;
-        }
-        u32::try_from(milli / factor).ok()
-    }
 }
 
 const DOWNLOAD_CAP_ROW: &str = "dl-speed";

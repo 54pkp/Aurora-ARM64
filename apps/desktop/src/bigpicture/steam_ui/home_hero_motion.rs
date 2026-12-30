@@ -934,6 +934,10 @@ pub(super) fn paint(
         // cannot consume a held upgrade and does not start or draw new art.
         scene.clear_held_upgrade(ctx);
         scene.warm_probe = None;
+        // A hidden Home no longer consumes speculative art. Release only its
+        // backdrop retention marker; the shared loader may still finish the
+        // decode for a later foreground selection or another screen.
+        scene.preloaded = None;
         let uri = scene.visible_active(app, animate).map(|art| art.uri.clone());
         ctx.data_mut(|d| d.insert_temp(key(), scene));
         return uri;
@@ -1262,6 +1266,80 @@ mod tests {
         output.textures_delta.clear();
         result
     }
+
+    #[test]
+    fn m26w_home_hidden_releases_warm_marker_without_losing_first_or_return_frame() {
+        let (ctx, fixture, cards, urls, mut initial) = w28_still_fixture_with_textures();
+        let mut gpu = std::collections::HashMap::new();
+        apply_hero_texture_frame(&mut initial, &mut gpu, &[]);
+        let size = vec2(640.0, 320.0) / ctx.pixels_per_point();
+        let [a, b, c] = urls.map(|url| home_hero_uri(&url, size, ctx.pixels_per_point()));
+        for uri in [&a, &b, &c] {
+            fixture.set(uri, false);
+        }
+
+        let mut draw = |at, focus, visible| {
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut meshes = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(rect), time: Some(at), ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(rect);
+                let mut shapes = Vec::new();
+                let _ = paint(ui, rect, &cards, focus, None, at, 1.42, visible, visible, true, 1, &mut shapes);
+                meshes = shapes.into_iter().map(|shape| {
+                    let egui::Shape::Mesh(mesh) = shape else { panic!("Hero mesh expected") };
+                    mesh
+                }).collect::<Vec<_>>();
+            });
+            let drawn = meshes.iter().map(|mesh| (mesh.texture_id,
+                mesh.vertices.iter().map(|v| v.color.a()).max().unwrap())).collect::<Vec<_>>();
+            apply_hero_texture_frame(&mut output.textures_delta, &mut gpu, &drawn);
+            meshes
+        };
+        assert!(draw(0.0, Some(0), true).is_empty(), "cold pending stays on Home's background");
+        fixture.set(&a, true);
+        let first = draw(1.0, Some(0), true);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].vertices.iter().any(|v| v.color.a() == 255));
+        let aid = first[0].texture_id;
+        let first_scene = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+        assert_eq!(first_scene.active_elapsed(first_scene.sample_time.unwrap()), 0.0);
+        let settled_zoom = draw(26.0, Some(0), true);
+        let before = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+        assert!((before.active_zoom(before.sample_time.unwrap()) - 1.1).abs() < 0.00001);
+        assert!(backdrop_in_use(&ctx, &b), "foreground A has warmed B");
+
+        assert!(draw(500.0, None, false).is_empty());
+        assert!(backdrop_in_use(&ctx, &a), "keep the last presented A");
+        assert!(!backdrop_in_use(&ctx, &b), "a hidden Home cannot protect the warm-only URI");
+        fixture.set(&b, true);
+        let pending = draw(501.0, Some(2), true);
+        assert_eq!(pending.len(), 1, "late B is not the current selection C");
+        assert_eq!(pending[0].texture_id, aid);
+        assert_eq!(pending[0].vertices, settled_zoom[0].vertices, "return keeps the exact CSS pose");
+
+        fixture.set(&c, true);
+        let reversal = draw(501.02, Some(1), true);
+        assert_eq!(reversal.len(), 1, "first selected B frame starts on the outgoing A");
+        assert_eq!(reversal[0].texture_id, aid);
+        assert_eq!(reversal[0].vertices, pending[0].vertices);
+        let reversed = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+        assert_eq!(reversed.transition_direction, -1);
+        assert_eq!(reversed.active_elapsed(reversed.sample_time.unwrap()), 0.0);
+        let blend = draw(501.17, Some(1), true);
+        assert_eq!(blend.len(), 2);
+        assert_eq!(blend[0].texture_id, aid);
+        let bid = blend[1].texture_id;
+        assert_ne!(aid, bid);
+        assert!(!backdrop_in_use(&ctx, &c), "late C did not gain a presentation lease");
+        let end = draw(501.40, Some(1), true);
+        assert_eq!(end.len(), 1);
+        assert_eq!(end[0].texture_id, bid);
+        let present = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+        assert!(present.inactive.is_none(), "bounded transition releases the outgoing layer");
+    }
+
 
     #[test]
     fn w28_still_lease_rapid_focus_keeps_valid_a_and_skips_evicted_exit() {
