@@ -9101,7 +9101,11 @@ impl MediaRecordingAction {
         use super::super::RecordingUiAction as Ui;
         Some(match self {
             Self::Review => Ui::Review, Self::Confirm => Ui::Confirm, Self::Cancel => Ui::Cancel,
-            Self::Stop => Ui::Revoke, Self::SaveRecent(_, _) => Ui::SaveRecent,
+            Self::Stop => Ui::Revoke,
+            // A typed duration/ticket can identify a row, but Media cannot
+            // spend a replay. The ROOT live route is Hotkey-only and the
+            // separate covered-replay route is QAM-only.
+            Self::SaveRecent(_, _) => return None,
             Self::SaveManual(ticket) => Ui::SaveManual(ticket),
             // This is the first, harmless AskDiscard row. Only the private
             // separate review can produce a destructive root action.
@@ -9247,7 +9251,7 @@ fn media_manual_discard_front(bp:&BigPicture,ui:&Ui,id:AppId,same:bool)->bool{
 }
 
 fn media_recording_projection(app: &SteamApp, view_game: AppId) -> Option<MediaRecordingProjection> {
-    use crate::app::client_lifecycle::{RecentRecordingState,RecordingSurface};
+    use crate::app::client_lifecycle::RecordingSurface;
     use recording::{RecordingMode, RecordingState};
     let launch = super::super::recording_identity(app)?;
     if view_game != 0 && view_game != launch.1 { return None; }
@@ -9256,7 +9260,23 @@ fn media_recording_projection(app: &SteamApp, view_game: AppId) -> Option<MediaR
     let ui = &app.recording_ui;
     if !ui.matches_session(launch.0, login_epoch, Some(launch)) { return None; }
     let scope = ui.sealed(Some(launch),now).or_else(||ui.target(Some(launch)))?.clone();
-    let Some(control) = super::super::try_recording_controls(app,RecordingSurface::Media) else {
+    let target = ui.target(Some(launch));
+    // Same existing nonblocking managed projection, with an optional scoped
+    // readback of a real closed interval in the same manager guard. Neither
+    // call initializes the manager, warms the backend or grants a save.
+    let readback = (|| {
+        let manager = RecordingManager::try_global()?.try_lock().ok()?;
+        let control = super::super::project_recording_controls(app, RecordingSurface::Media, &manager, true)?;
+        let active_background = control.mode == RecordingMode::Background && control.can_revoke
+            && target == Some(&scope) && control.app_id == Some(scope.app_id)
+            && matches!(control.state.as_ref(), Some(RecordingState::Recording { app_id: Some(game), .. }) if *game == scope.app_id)
+            && !ui.recent_busy(Some(launch)) && !control.reviewing && !control.awaiting_return && !control.review_elsewhere;
+        let capability = active_background.then(|| manager.scope_capability_readback(&scope)).flatten();
+        let live_replay = media_live_replay_available(&control, &scope, target, capability,
+            ui.recent_busy(Some(launch)), active_background && recording::cached_clip_export_supported());
+        Some((control, live_replay))
+    })();
+    let Some((control, live_replay)) = readback else {
         // Don't borrow permissions or a former frame's enabled control when
         // the manager is busy. Retain a disabled status at the actual route.
         return Some(MediaRecordingProjection { scope, login_epoch,
@@ -9266,65 +9286,100 @@ fn media_recording_projection(app: &SteamApp, view_game: AppId) -> Option<MediaR
     };
     if control.mode == RecordingMode::Off { return None; }
     let reviewing = control.reviewing;
+    let rows = media_recording_rows(&control, &scope, target, live_replay);
+    Some(MediaRecordingProjection { scope, login_epoch, reviewing, rows })
+}
+
+fn media_current_recording_target(control: &super::super::RecordingControlSnapshot,
+    scope: &recording::RecordingScope, target: Option<&recording::RecordingScope>) -> bool {
+    scope.valid() && target == Some(scope) && control.app_id == Some(scope.app_id)
+}
+
+fn media_live_replay_available(control: &super::super::RecordingControlSnapshot,
+    scope: &recording::RecordingScope, target: Option<&recording::RecordingScope>,
+    capability: Option<recording::RecordingCapabilityReadback>, busy: bool, tools: bool) -> bool {
+    use crate::app::client_lifecycle::RecentRecordingState;
+    use recording::{RecordingMode, RecordingReadbackPhase, RecordingState};
+    media_current_recording_target(control, scope, target)
+        && control.mode == RecordingMode::Background && control.can_revoke
+        && !control.reviewing && !control.awaiting_return && !control.review_elsewhere
+        && !busy && tools && !matches!(control.recent, Some(RecentRecordingState::Saving))
+        && matches!((control.state.as_ref(), capability),
+            (Some(RecordingState::Recording { app_id: Some(game), started_unix_secs }),
+             Some(read)) if *game == scope.app_id
+                && matches!(read.phase, RecordingReadbackPhase::Healthy { started_unix_secs: started } if started == *started_unix_secs)
+                && read.sealed_replay_ms.is_some_and(|ms| ms > 0))
+}
+
+fn media_recording_rows(control: &super::super::RecordingControlSnapshot,
+    scope: &recording::RecordingScope, target: Option<&recording::RecordingScope>, live_replay: bool) -> Vec<MediaD01Row> {
+    use crate::app::client_lifecycle::RecentRecordingState;
+    use recording::{RecordingMode, RecordingState};
     let mut rows = Vec::new();
-    let mut add = |label:String, action:Option<MediaRecordingAction>| {
-        rows.push(MediaD01Row { label, divider_after:false, enabled:action.is_some(),
-            action:action.map_or(MediaD01Action::RecordingStatus,MediaD01Action::Recording) });
+    if control.mode == RecordingMode::Off { return rows; }
+    let current = media_current_recording_target(control, scope, target);
+    let recent = current.then_some(control.recent).flatten();
+    let mut add = |label: String, action: Option<MediaRecordingAction>| {
+        rows.push(MediaD01Row { label, divider_after: false, enabled: action.is_some(),
+            action: action.map_or(MediaD01Action::RecordingStatus, MediaD01Action::Recording) });
     };
-    let start = || if control.mode == RecordingMode::Manual { t!("Start recording") } else { t!("Start background recording") };
-    if reviewing {
-        add(t!("Record only this game, without audio").into(),None);
-        add(t!("Allow video recording for this game").into(),Some(MediaRecordingAction::Confirm));
-        add(t!("Cancel").into(),Some(MediaRecordingAction::Cancel));
+    let manual = control.mode == RecordingMode::Manual;
+    let start = || if manual { t!("Start recording") } else { t!("Start background recording") };
+    if control.reviewing {
+        add(t!("Record only this game, without audio").into(), None);
+        add(t!("Allow video recording for this game").into(), Some(MediaRecordingAction::Confirm));
+        add(t!("Cancel").into(), Some(MediaRecordingAction::Cancel));
     } else if control.awaiting_return {
-        add(t!("Return to the game to start recording").into(),None);
+        add(t!("Return to the game to start recording").into(), None);
     } else if control.review_elsewhere {
-        add(t!("Recording is busy").into(),None);
-    } else if matches!(control.recent,Some(RecentRecordingState::Saving)) {
-        add(t!("Saving").into(),None);
-    } else if control.mode == RecordingMode::Manual {
-        if let Some(ticket)=control.manual_ticket {
-            // Already closed. Save/Discard are not a second Stop or a 30s
-            // replay; the original scoped ticket stays on each row.
-            for (label, action) in manual_recording_choices(ticket) {
-                add(label.into(), Some(action));
-            }
-        } else {
-            match control.state {
-                Some(RecordingState::Recording { .. }) if control.can_revoke =>
-                    add(t!("Stop recording").into(),Some(MediaRecordingAction::Stop)),
-                Some(RecordingState::Saving) => add(t!("Saving").into(),None),
-                Some(RecordingState::Unavailable { reason }) => {
-                    add(recording::capture_unavailable_label(reason).into(),None);
-                    if control.can_review { add(start().into(),Some(MediaRecordingAction::Review)); }
-                }
-                _ if control.can_review => add(start().into(),Some(MediaRecordingAction::Review)),
-                _ => add(t!("Recording state changed").into(),None),
-            }
-        }
+        add(t!("Recording is busy").into(), None);
+    } else if matches!(recent, Some(RecentRecordingState::Saving)) {
+        // The scoped recent job is authoritative; do not also emit the
+        // manager's Saving phase or a stale stop/save/record instruction.
+        add(t!("Saving").into(), None);
     } else {
-        let (label,action)=media_background_replay_row(control.can_save,control.sealed_ticket,control.savable_ms);
-        add(label,action);
-        match control.recent {
-            Some(RecentRecordingState::Saved { duration_ms })=>
-                add(format!("{} ({})",t!("Clip saved"),media_recording_duration(duration_ms)),None),
-            Some(RecentRecordingState::Failed { .. })=>
-                add(t!("Recording save not confirmed").into(),None),
-            _=>{}
-        }
-        match control.state {
-            Some(RecordingState::Recording { .. }) if control.can_revoke =>
-                add(t!("Stop recording").into(),Some(MediaRecordingAction::Stop)),
-            Some(RecordingState::Saving) => add(t!("Saving").into(),None),
-            Some(RecordingState::Unavailable { reason }) => {
-                add(recording::capture_unavailable_label(reason).into(),None);
-                if control.can_review { add(start().into(),Some(MediaRecordingAction::Review)); }
-            }
-            _ if control.can_review => add(start().into(),Some(MediaRecordingAction::Review)),
+        match recent {
+            Some(RecentRecordingState::Saved { duration_ms }) =>
+                add(format!("{} ({})", t!("Clip saved"), media_recording_duration(duration_ms)), None),
+            Some(RecentRecordingState::Failed { reason }) =>
+                add(format!("{}: {}", t!("Recording save not confirmed"), reason.message()), None),
             _ => {}
         }
+        if manual && let Some(ticket) = control.manual_ticket {
+            // Already closed. Preserve the existing ticket-bound Save and
+            // first AskDiscard rows; neither is a second Stop or a replay.
+            for (label, action) in manual_recording_choices(ticket) { add(label.into(), Some(action)); }
+        } else if !current {
+            add(t!("Recording state changed").into(), None);
+        } else {
+            match control.state.as_ref() {
+                Some(RecordingState::Recording { app_id: Some(game), .. }) if *game == scope.app_id && control.can_revoke => {
+                    if !manual && live_replay {
+                        // Informational only, after actual live closed footage
+                        // and current export capability. No Media replay ticket.
+                        let (label, _) = media_background_replay_row(false, None, None);
+                        add(label, None);
+                    }
+                    add((if manual { t!("Stop and save recording") } else { t!("Stop recording") }).into(),
+                        Some(MediaRecordingAction::Stop));
+                }
+                Some(RecordingState::Saving) => {
+                    if recent.is_none() { add(t!("Saving").into(), None); }
+                }
+                Some(RecordingState::Unavailable { reason }) => {
+                    add(recording::capture_unavailable_label(reason).into(), None);
+                    if control.can_review { add(start().into(), Some(MediaRecordingAction::Review)); }
+                }
+                Some(RecordingState::Idle) | None if control.can_review =>
+                    add(start().into(), Some(MediaRecordingAction::Review)),
+                Some(RecordingState::Idle) => {
+                    if recent.is_none() { add(t!("No active recording").into(), None); }
+                }
+                _ => add(t!("Recording state changed").into(), None),
+            }
+        }
     }
-    Some(MediaRecordingProjection { scope, login_epoch, reviewing, rows })
+    rows
 }
 
 fn media_recording_duration(ms:u64)->String {
@@ -9335,8 +9390,10 @@ fn media_recording_duration(ms:u64)->String {
 
 fn media_background_replay_row(can_save:bool,ticket:Option<std::time::Instant>,duration:Option<u64>)
     ->(String,Option<MediaRecordingAction>){
-    // An ordinary overlay supplies no new permission. Display the real
-    // in-game chord instead of a fictional disabled Save 30s clip (0:00).
+    // The production Media caller only selects the instruction after
+    // proving a live route; no covered ticket is admitted on this surface.
+    // Keep the exact duration/identity formatter for the prior regression
+    // fixtures; even a synthetic SaveRecent cannot produce a Media action.
     if let Some((ticket,ms))=can_save.then_some(ticket).flatten().zip(duration).filter(|(_,ms)|*ms>0){
         let full_ms = u64::from(recording::DEFAULT_CLIP_DURATION_SECS) * 1000;
         let actual_ms = ms.min(full_ms);
@@ -11405,6 +11462,136 @@ mod tests {
         let absent=StorageMediaReadout{screenshots:StorageMediaRead::NoAuthorizedContent,recordings:StorageMediaRead::Unavailable,recording_volume:Some(false)};
         assert!(storage_media_counts(&absent).is_empty());
         assert_eq!(absent.screenshots.state(),StorageMediaState::NoAuthorizedContent);
+    }
+
+    fn recording_status_fixture(mode: super::recording::RecordingMode, state: Option<super::recording::RecordingState>, app_id: u32)
+        -> crate::bigpicture::RecordingControlSnapshot {
+        use super::recording::RecordingState;
+        let active = matches!(state.as_ref(), Some(RecordingState::Recording { app_id: Some(game), .. }) if *game == app_id);
+        crate::bigpicture::RecordingControlSnapshot {
+            mode, state, reviewing: false, awaiting_return: false, review_elsewhere: false,
+            can_review: !active, can_save: false, sealed_ticket: None, manual_ticket: None,
+            savable_ms: None, recent: None, can_revoke: active, elapsed: 0, app_id: Some(app_id),
+        }
+    }
+
+    #[test]
+    fn w52_media_recording_status_hotkey_requires_current_live_background_and_real_export() {
+        use super::*;
+        use recording::{RecordingCapabilityReadback, RecordingMode, RecordingReadbackPhase, RecordingScope, RecordingState};
+        let scope = RecordingScope { account: 11, app_id: 77, session: 5, output: "fixture-output".into() };
+        let other_game = RecordingScope { app_id: 88, ..scope.clone() };
+        let other_output = RecordingScope { output: "different-output".into(), ..scope.clone() };
+        let hotkey = t!("Return to the game and press Guide + Select to save a clip.");
+        let read = RecordingCapabilityReadback { phase: RecordingReadbackPhase::Healthy { started_unix_secs: 10 }, sealed_replay_ms: Some(1100) };
+        let mut control = recording_status_fixture(RecordingMode::Background, Some(RecordingState::Idle), scope.app_id);
+        for state in [Some(RecordingState::Idle), Some(RecordingState::Unavailable { reason: "No first approved recording frame" }), None, Some(RecordingState::Saving)] {
+            control.state = state;
+            control.can_review = !matches!(control.state.as_ref(), Some(RecordingState::Saving));
+            // Even an injected old ticket or capability cannot turn an idle,
+            // failed, unknown, or saving route into a Media replay.
+            control.can_save = true;
+            control.sealed_ticket = Some(std::time::Instant::now());
+            control.savable_ms = Some(30000);
+            let ready = media_live_replay_available(&control, &scope, Some(&scope), Some(read), false, true);
+            assert!(!ready);
+            let rows = media_recording_rows(&control, &scope, Some(&scope), ready);
+            assert!(!rows.iter().any(|r| r.label == hotkey || matches!(r.action, MediaD01Action::Recording(MediaRecordingAction::SaveRecent(_, _)))));
+            if let Some(RecordingState::Unavailable { reason }) = control.state.as_ref() {
+                assert!(rows.iter().any(|r| !r.enabled && r.label == recording::capture_unavailable_label(reason)));
+            }
+            if control.can_review {
+                assert!(rows.iter().any(|r| r.enabled && r.action == MediaD01Action::Recording(MediaRecordingAction::Review)));
+            }
+        }
+        control.state = Some(RecordingState::Recording { started_unix_secs: 10, app_id: Some(scope.app_id) });
+        control.can_revoke = true;
+        control.can_review = false;
+        let ready = |target, proof, busy, tools| media_live_replay_available(&control, &scope, target, proof, busy, tools);
+        assert!(ready(Some(&scope), Some(read), false, true));
+        assert!(!ready(Some(&scope), Some(read), true, true));
+        assert!(!ready(Some(&scope), Some(read), false, false));
+        assert!(!ready(Some(&scope), None, false, true));
+        assert!(!ready(Some(&scope), Some(RecordingCapabilityReadback { sealed_replay_ms: Some(0), ..read }), false, true));
+        assert!(!ready(Some(&scope), Some(RecordingCapabilityReadback { phase: RecordingReadbackPhase::Starting, ..read }), false, true));
+        assert!(!ready(Some(&scope), Some(RecordingCapabilityReadback { phase: RecordingReadbackPhase::Healthy { started_unix_secs: 11 }, ..read }), false, true));
+        assert!(!ready(Some(&other_game), Some(read), false, true));
+        assert!(!ready(Some(&other_output), Some(read), false, true));
+        let rows = media_recording_rows(&control, &scope, Some(&scope), ready(Some(&scope), Some(read), false, true));
+        assert_eq!(rows.iter().filter(|r| r.label == hotkey && !r.enabled).count(), 1);
+        assert_eq!(rows.iter().filter(|r| r.enabled).count(), 1);
+        assert!(rows.iter().any(|r| r.label == t!("Stop recording") && r.action == MediaD01Action::Recording(MediaRecordingAction::Stop)));
+        assert!(MediaRecordingAction::SaveRecent(std::time::Instant::now(), 1100).root().is_none());
+        control.state = Some(RecordingState::Recording { started_unix_secs: 10, app_id: Some(other_game.app_id) });
+        assert!(!media_live_replay_available(&control, &scope, Some(&scope), Some(read), false, true));
+        control.state = Some(RecordingState::Recording { started_unix_secs: 10, app_id: Some(scope.app_id) });
+        control.mode = RecordingMode::Manual;
+        assert!(!media_live_replay_available(&control, &scope, Some(&scope), Some(read), false, true));
+        let rows = media_recording_rows(&control, &scope, Some(&scope), false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, t!("Stop and save recording"));
+        assert_eq!(rows[0].action, MediaD01Action::Recording(MediaRecordingAction::Stop));
+    }
+
+    #[test]
+    fn w52_media_recording_recent_receipt_is_scoped_and_single_for_both_modes() {
+        use super::*;
+        use crate::app::client_lifecycle::{RecordingSaveFailure as Failure, RecordingUiLifecycle, identity};
+        use recording::{RecordingMode, RecordingScope, RecordingState};
+        let now = std::time::Instant::now();
+        let scope = RecordingScope { account: 11, app_id: 77, session: 5, output: "fixture-output".into() };
+        let launch = Some(identity(&scope));
+        let other = RecordingScope { app_id: 88, ..scope.clone() };
+        for mode in [RecordingMode::Manual, RecordingMode::Background] {
+            let mut ui = RecordingUiLifecycle::default();
+            ui.bind_session(Some(scope.account), 1, launch);
+            ui.observe(&scope);
+            let mut control = recording_status_fixture(mode, Some(RecordingState::Saving), scope.app_id);
+            control.can_review = false;
+            ui.record_recent_admission(scope.clone(), 42, false);
+            control.recent = ui.recent_state_at(launch, now);
+            let rows = media_recording_rows(&control, &scope, ui.target(launch), false);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].label, t!("Saving"));
+            assert!(!rows[0].enabled);
+            assert!(ui.record_recent_terminal(&scope, 42, Ok(500), now));
+            assert!(!ui.record_recent_terminal(&scope, 42, Ok(30000), now));
+            control.recent = ui.recent_state_at(launch, now);
+            let saved = format!("{} (500 ms)", t!("Clip saved"));
+            // A stale manager Saving phase must not duplicate or override
+            // the terminal scoped receipt. Repaints display one status row.
+            for _ in 0..2 {
+                let rows = media_recording_rows(&control, &scope, ui.target(launch), false);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].label, saved);
+                assert!(!rows[0].enabled);
+            }
+            for (job, reason) in [(43, Failure::DestinationFull), (44, Failure::Cancelled)] {
+                ui.record_recent_admission(scope.clone(), job, false);
+                assert!(ui.record_recent_terminal(&scope, job, Err(reason), now));
+                control.recent = ui.recent_state_at(launch, now);
+                let rows = media_recording_rows(&control, &scope, ui.target(launch), false);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].label, format!("{}: {}", t!("Recording save not confirmed"), reason.message()));
+                assert!(!rows[0].enabled);
+            }
+            control.state = Some(RecordingState::Idle);
+            assert!(media_recording_rows(&control, &scope, Some(&other), false).iter()
+                .all(|r| r.label != format!("{}: {}", t!("Recording save not confirmed"), Failure::Cancelled.message())));
+            ui.record_recent_admission(scope.clone(), 45, false);
+            assert!(ui.record_recent_terminal(&scope, 45, Ok(1100), now));
+            control.recent = ui.recent_state_at(launch, now);
+            assert_eq!(media_recording_rows(&control, &scope, ui.target(launch), false)[0].label,
+                format!("{} (00:01.100)", t!("Clip saved")));
+            assert!(ui.recent_state_at(launch, now + std::time::Duration::from_secs(30)).is_none());
+            ui.record_recent_admission(scope.clone(), 46, false);
+            ui.bind_session(Some(scope.account), 1, Some(identity(&other)));
+            ui.observe(&other);
+            assert!(!ui.record_recent_terminal(&scope, 46, Ok(500), now));
+            assert!(ui.recent_state_at(Some(identity(&other)), now).is_none());
+            assert!(!media_recording_rows(&control, &scope, ui.target(Some(identity(&other))), false).iter()
+                .any(|r| r.label == saved || r.label == format!("{} (00:01.100)", t!("Clip saved"))));
+        }
     }
 
     #[test]
