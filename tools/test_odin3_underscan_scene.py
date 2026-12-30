@@ -323,7 +323,8 @@ class UnderscanPatchTests(unittest.TestCase):
 
     def test_actual_chain_only_scene_and_recipient_files(self):
         allowed = {SCENE, HEADER, "types/wlr_pointer_gestures_v1.c",
-                   "include/wlr/types/wlr_pointer_gestures_v1.h"}
+                   "include/wlr/types/wlr_pointer_gestures_v1.h",
+                   "types/data_device/wlr_drag.c", "include/wlr/types/wlr_data_device.h"}
         self.assertEqual(self.touched[-1],allowed)
         two,_=apply_exact(self.vendor,patch_bytes("rotation"))
         two,_=apply_exact(two,patch_bytes("game-capture"))
@@ -368,6 +369,20 @@ class UnderscanPatchTests(unittest.TestCase):
         escaped = workflow + '\n          LD_LIBRARY_PATH="$prefix/lib64" "$native_test" | tee underscan-native-result.log\n'
         with self.assertRaises(ValueError):
             require_underscan_workflow_isolated(escaped)
+
+    def test_source_less_drag_rejection_is_bounded_to_unstarted(self):
+        # The signed vendor and gesture prefix cannot be silently replaced.
+        patch=patch_bytes("underscan")
+        self.assertEqual(hashlib.sha256(patch[:33555]).hexdigest(),
+                         "706bb6f28f0de29122bc04dca0b95a6e66f0a149d2de1831d369618aef0f0bbd")
+        drag=self.final["types/data_device/wlr_drag.c"].decode()
+        reject=drag.split("void wlr_odin_drag_reject_unstarted(",1)[1].split("static void drag_handle_pointer_enter(",1)[0]
+        self.assertIn("!drag || drag->started || drag->cancelling",reject)
+        self.assertIn("wlr_data_source_destroy(drag->source)",reject)
+        self.assertIn("drag_destroy(drag)",reject)
+        cleanup=drag.split("static void drag_destroy(",1)[1].split("void wlr_odin_drag_reject_unstarted(",1)[0]
+        self.assertIn("if (drag->source)",cleanup)
+        self.assertIn("drag_icon_destroy(drag->icon)",cleanup)
 
     def test_native_c_uses_exported_helper_symbols_and_no_compositor(self):
         c = (ROOT / "tools/test-odin3-underscan.c").read_text(encoding="utf-8")

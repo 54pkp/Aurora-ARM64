@@ -12,6 +12,7 @@ import unittest
 from test_odin3_underscan_owner import (
     OWNER, HEADER, OUTPUT, PATCH, OWNER_PREFIX_BYTES, OWNER_PREFIX_SHA,
     OWNER_TOUCHED, INPUT_TOUCHED, TOUCHED, INPUT_PREFIX_BYTES, INPUT_PREFIX_SHA, post_chain, patch_units,
+    TOOL_NEW, TOOL_PATHS, TOOL_PREFIX_SHA, TOOL_PREFIX_BYTES,
     only_body, ordered, owner_source_contract, centered, forward, inverse,
 )
 
@@ -161,8 +162,11 @@ def seat_contract(default,down,drag):
     for branch,next_branch in (("case WLR_DRAG_GRAB_KEYBOARD_POINTER:","case WLR_DRAG_GRAB_KEYBOARD_TOUCH:"),
                                ("case WLR_DRAG_GRAB_KEYBOARD_TOUCH:","}")):
         region=icon[icon.index(branch):] if branch.endswith("TOUCH:") else only_body(icon,branch,next_branch)
-        ordered(region,"odin_viewport_seat_point","ODIN_VIEWPORT_REJECT","return;",
+        ordered(region,"viewport_drag_point(seat, node, wlr_icon->drag, &lx, &ly)","return;",
                 "wlr_scene_node_set_position(node, lx, ly)")
+    routed=only_body(drag,"static bool viewport_drag_point(","static void drag_icon_update_position(")
+    ordered(routed,"odin_viewport_seat_point","ODIN_VIEWPORT_REJECT","seat->touch_id != drag->touch_id",
+            "viewport_drag_hide","return false;","state->viewport_hid_icon","return true;")
     if "wlr_cursor_warp" in icon:raise ValueError("drag icon must not move physical cursor")
 
 
@@ -292,15 +296,38 @@ class ActualInputPatch(unittest.TestCase):
         self.assertEqual(hashlib.sha256(self.prefix).hexdigest(),OWNER_PREFIX_SHA)
         self.assertEqual(self.owner_paths,OWNER_TOUCHED)
         result,touched=patch_units(self.owner,self.append)
-        self.assertEqual(touched,INPUT_TOUCHED)
+        self.assertEqual(touched,INPUT_TOUCHED|TOOL_NEW)
         self.assertEqual(result,self.final)
-        self.assertEqual(self.paths,TOUCHED)
+        self.assertEqual(self.paths,TOUCHED|TOOL_NEW)
         self.assertEqual(self.owner["sway/game_scaling.c"],self.final["sway/game_scaling.c"])
         for k in OWNER_TOUCHED-INPUT_TOUCHED:
             self.assertEqual(self.owner[k],self.final[k])
         with self.assertRaises(ValueError):patch_units(self.final,self.append)
         misplaced=dict(self.owner);misplaced[CURSOR]=b"\n"+misplaced[CURSOR]
         with self.assertRaises(ValueError):patch_units(misplaced,self.append)
+
+    def test_physical_tool_and_original_recipient_wiring(self):
+        c,down,drag=self.code[CURSOR],self.code[DOWN],self.code[DRAG]
+        tip=only_body(c,"static void handle_tool_tip(","static struct sway_tablet *get_tablet_for_device(")
+        ordered(tip,"tool_device_current","odin_viewport_tip_step","ODIN_TIP_END",
+                "odin_viewport_tool_end","return;","ODIN_TIP_BEGIN","cursor_viewport_point","node_at_coords",
+                "seat_is_input_allowed","wlr_surface_accepts_tablet_v2","odin_viewport_tool_begin")
+        motion=only_body(c,"static void handle_tablet_tool_position(","static void handle_tool_axis(")
+        ordered(motion,"cursor_viewport_point","ODIN_VIEWPORT_REJECT","odin_viewport_tool_motion","node_at_coords")
+        axes=only_body(c,"static void handle_tool_axis(","static void handle_tool_tip(")
+        ordered(axes,"odin_viewport_tool_origin","handle_tablet_tool_position","cursor_viewport_point",
+                "odin_viewport_tool_axes","wlr_tablet_v2_tablet_tool_notify_pressure")
+        start=only_body(down,"bool odin_viewport_tool_begin(","bool odin_viewport_tool_axes(")
+        ordered(start,"odin_viewport_default_neutral","wlr_seat_pointer_has_grab","t->grab != &t->default_grab",
+                "seatop_begin_down_on_surface","odin_viewport_input_current","tool_destroy.notify","tool_unmap.notify",
+                "pointer_focus.notify","odin_viewport_filter_edge","seatop_button","wlr_tablet_v2_tablet_tool_notify_down",
+                "wlr_tablet_tool_v2_start_implicit_grab","original_tool_recipient")
+        self.assertIn("odin_viewport_tool_device_gone(seat,device)",self.code[OWNER])
+        self.assertIn("odin_viewport_tool_button_source(seat,device,button)",self.code[OWNER])
+        request=drag[drag.index("static void handle_request_start_drag("):]
+        ordered(request,"odin_viewport_input_stamp","wlr_odin_drag_reject_unstarted","return;",
+                "wlr_seat_validate_pointer_grab_serial")
+        self.assertIn("viewport_drag_hide(node, wlr_icon->drag->data)",drag)
 
     def test_actual_guard_and_negative_source_controls(self):
         owner_source_contract(self.code[OWNER],self.code[OUTPUT])
@@ -343,7 +370,7 @@ class ActualInputPatch(unittest.TestCase):
         signed_input,paths=patch_units(self.base,signed)
         self.assertEqual(paths,TOUCHED)
         release,touched=patch_units(signed_input,raw[INPUT_PREFIX_BYTES:])
-        self.assertEqual(touched,INPUT_TOUCHED)
+        self.assertEqual(touched,INPUT_TOUCHED|TOOL_NEW)
         self.assertEqual(release,self.final)
 
     def test_exact_gesture_layer_and_source_negative_controls(self):
@@ -353,9 +380,12 @@ class ActualInputPatch(unittest.TestCase):
                          "1171c0b3bcaa343e0c380517f4f22a4eea0b15c4960a9502a50e466789717174")
         prior,paths=patch_units(self.base,signed)
         self.assertEqual(paths,TOUCHED)
-        result,touched=patch_units(prior,raw[106562:])
+        result,touched=patch_units(prior,raw[106562:TOOL_PREFIX_BYTES])
         self.assertEqual(touched,{OWNER,HEADER,CURSOR,DEFAULT,DRAG})
-        self.assertEqual(result,self.final)
+        self.assertEqual(hashlib.sha256(raw[:TOOL_PREFIX_BYTES]).hexdigest(),TOOL_PREFIX_SHA)
+        current, tool_paths=patch_units(result,raw[TOOL_PREFIX_BYTES:])
+        self.assertEqual(tool_paths,TOOL_PATHS)
+        self.assertEqual(current,self.final)
         gesture_contract(self.code[OWNER],self.code[CURSOR],self.code[DEFAULT],self.code[DRAG])
         for path,needle in (
                 (OWNER,"current.kind==stamp->kind"),
@@ -382,8 +412,10 @@ class ActualInputPatch(unittest.TestCase):
         raw=PATCH.read_bytes(); prior, _=patch_units(self.base,raw[:135292])
         self.assertEqual(hashlib.sha256(raw[:135292]).hexdigest(),
                          "3b14417204d039ace990f80e2f9d22ed7f35b1b1008fa057962a48ee809cba66")
-        result,paths=patch_units(prior,raw[135292:])
-        self.assertEqual(paths,{OWNER,HEADER,DEFAULT}); self.assertEqual(result,self.final)
+        result,paths=patch_units(prior,raw[135292:TOOL_PREFIX_BYTES])
+        self.assertEqual(paths,{OWNER,HEADER,DEFAULT})
+        current, tool_paths=patch_units(result,raw[TOOL_PREFIX_BYTES:])
+        self.assertEqual(tool_paths,TOOL_PATHS); self.assertEqual(current,self.final)
         self.assertEqual(hashlib.sha256(patch_bytes("underscan")[:23275]).hexdigest(),
                          "7a79223dfd0a5ad9b0f77df0af65a5d0e2b7afd08a2cda70dc6a1152ca71783e")
         wlr,_=chain(vendor_files()); c=wlr["types/wlr_pointer_gestures_v1.c"].decode()
@@ -705,9 +737,41 @@ def native_recipients(out, compiler):
     print("Synthetic in-memory protocol and input only; real compositor/device NOT_RUN.")
 
 
+def native_tool_lifetime(out,compiler):
+    """Compile and call code extracted verbatim from both fully applied experimental patch chains."""
+    import os, re, subprocess
+    from pathlib import Path
+    from test_odin3_underscan_scene import chain, vendor_files
+    out=Path(out).resolve()
+    out.mkdir(exist_ok=False)
+    sway,_=patch_units(post_chain(),PATCH.read_bytes())
+    wlr,_=chain(vendor_files())
+    def body(files,path,start,end):
+        s=files[path].decode()
+        return only_body(s,start,end)
+    pieces=(
+        body(sway,HEADER,"/* ODIN_TOOL_EDGE_BEGIN:", "/* ODIN_TOOL_EDGE_END */"),
+        body(sway,DOWN,"static void tool_finish_protocol(", "static void handle_end("),
+        body(sway,DOWN,"static struct seatop_down_event *tool_event(", "void seatop_begin_down("),
+        body(wlr,"types/data_device/wlr_drag.c","void wlr_odin_drag_reject_unstarted(", "static void drag_handle_pointer_enter("),
+        body(sway,DRAG,"static void viewport_drag_hide(", "static void drag_icon_update_position("),
+    )
+    (out/"odin-tool-actual.inc").write_bytes(("\n".join(pieces)).encode())
+    fixture=Path(__file__).with_name("test-odin3-tool-lifetime.c").resolve()
+    exe=out/("tool-lifetime.exe" if os.name=="nt" else "tool-lifetime")
+    subprocess.run([*compiler,"-std=gnu11","-Wall","-Wextra","-Werror","-O2","-I",str(out),str(fixture),"-o",str(exe)],check=True)
+    result=subprocess.run([str(exe)],check=True,capture_output=True,text=True)
+    if not re.fullmatch(r"UNDERSCAN_TOOL_C_PASS checks=[1-9][0-9]*\n",result.stdout):
+        raise RuntimeError("missing tool lifetime receipt: "+repr(result.stdout))
+    print(result.stdout.strip())
+    print("Offline callbacks and stand-in clients; full compositor, ARM and real hardware NOT_RUN.")
+
+
 if __name__=="__main__":
     import sys
     if len(sys.argv)>=4 and sys.argv[1]=="--native-recipients":
         native_recipients(sys.argv[2],sys.argv[3:])
+    elif len(sys.argv)>=4 and sys.argv[1]=="--native-tool-lifetime":
+        native_tool_lifetime(sys.argv[2],sys.argv[3:])
     else:
         unittest.main()

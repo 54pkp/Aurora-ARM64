@@ -35,6 +35,10 @@ OWNER_TOUCHED = {OWNER, HEADER, OUTPUT, "sway/server.c", "sway/lock.c",
 INPUT_TOUCHED = {OWNER, HEADER, "sway/input/cursor.c", "sway/input/seat.c",
                  "sway/input/seatop_default.c", "sway/input/seatop_down.c"}
 TOUCHED = OWNER_TOUCHED | INPUT_TOUCHED
+TOOL_NEW = {"include/sway/input/seat.h", "include/sway/input/tablet.h"}
+TOOL_PATHS = TOOL_NEW | {HEADER, OWNER, "sway/input/cursor.c", "sway/input/seat.c", "sway/input/seatop_down.c"}
+TOOL_PREFIX_BYTES = 147216
+TOOL_PREFIX_SHA = "2374b04177b6e50c51cd8139cb9a1015933a083ce461e35fb694a225891a7014"
 OWNER_PREFIX_BYTES = 31584
 OWNER_PREFIX_SHA = "913a35c8787485184960e9a6d178cf6d64575b5e439f42cc0ffda017035a4ff9"
 INPUT_PREFIX_BYTES = 65996
@@ -147,14 +151,14 @@ class OwnerSourceTests(unittest.TestCase):
         cls.output=cls.final[OUTPUT].decode()
 
     def test_actual_pinned_chains_and_scope(self):
-        self.assertEqual(self.touched,TOUCHED)
-        self.assertEqual({k for k in self.final if self.original.get(k)!=self.final[k]},TOUCHED)
+        self.assertEqual(self.touched,TOUCHED|TOOL_NEW)
+        self.assertEqual({k for k in self.final if self.original.get(k)!=self.final[k]},TOUCHED|TOOL_NEW)
         self.assertEqual(self.final["sway/game_scaling.c"],self.original["sway/game_scaling.c"])
         # Keep the exact original OWNER proof, now check the separately signed
         # input increment as a distinct layer rather than weakening its scope.
         self.assertEqual(self.owner_touched,OWNER_TOUCHED)
         self.assertEqual(self.owner_only["sway/input/cursor.c"],self.original["sway/input/cursor.c"])
-        self.assertEqual({k for k in self.final if self.owner_only.get(k)!=self.final[k]},INPUT_TOUCHED)
+        self.assertEqual({k for k in self.final if self.owner_only.get(k)!=self.final[k]},INPUT_TOUCHED|TOOL_NEW)
         for k in OWNER_TOUCHED-INPUT_TOUCHED:
             self.assertEqual(self.final[k],self.owner_only[k])
         wlr,paths=chain(vendor_files())
@@ -167,9 +171,9 @@ class OwnerSourceTests(unittest.TestCase):
 
     def test_release_exact_distinct_layer(self):
         self.assertEqual(self.input_touched,TOUCHED)
-        self.assertEqual(self.release_touched,INPUT_TOUCHED)
+        self.assertEqual(self.release_touched,INPUT_TOUCHED|TOOL_NEW)
         self.assertEqual(self.release,self.final)
-        self.assertEqual({k for k in self.final if self.input_only.get(k)!=self.final[k]},INPUT_TOUCHED)
+        self.assertEqual({k for k in self.final if self.input_only.get(k)!=self.final[k]},INPUT_TOUCHED|TOOL_NEW)
 
     def test_release_pinned_touch_client_and_surface_lifetimes(self):
         wlr,_=chain(vendor_files())

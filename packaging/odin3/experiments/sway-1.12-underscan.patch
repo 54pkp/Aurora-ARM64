@@ -3151,3 +3151,705 @@ diff --git a/sway/input/seatop_default.c b/sway/input/seatop_default.c
  	// Ensure gesture is being tracked and was not cancelled
  	struct seatop_default_event *seatop = seat->seatop_data;
  	if (!gesture_tracker_check(&seatop->gestures, GESTURE_TYPE_SWIPE)) {
+diff --git a/include/sway/input/seat.h b/include/sway/input/seat.h
+--- a/include/sway/input/seat.h
++++ b/include/sway/input/seat.h
+@@ -7,6 +7,7 @@
+ #include <wlr/types/wlr_seat.h>
+ #include <wlr/types/wlr_touch.h>
+ #include <wlr/util/edges.h>
++#include "sway/odin_output_viewport.h"
+ #include "sway/config.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/input/tablet.h"
+@@ -87,6 +88,8 @@
+ };
+ 
+ struct sway_drag {
++	bool viewport_hid_icon, viewport_drag_retired; /* private wrapper, not surface tree */
++	struct odin_viewport_input_stamp viewport_origin;
+ 	struct sway_seat *seat;
+ 	struct wlr_drag *wlr_drag;
+ 	struct wl_listener destroy;
+diff --git a/include/sway/input/tablet.h b/include/sway/input/tablet.h
+--- a/include/sway/input/tablet.h
++++ b/include/sway/input/tablet.h
+@@ -21,6 +21,13 @@
+ 	struct sway_tablet *tablet;
+ 	struct wlr_tablet_v2_tablet_tool *tablet_v2_tool;
+ 
++	/* Set only by the opt-in viewport path. An orphan or repeated UP is
++	 * drained on the original physical tool, even after native restore. */
++	uint8_t odin_tip_phase;
++	uint8_t odin_num_blocked;
++	uint32_t odin_blocked[16];
++	bool odin_buttons_quarantined;
++	uint32_t odin_tip_time;
+ 	enum sway_tablet_tool_mode mode;
+ 	double tilt_x, tilt_y;
+ 
+diff --git a/include/sway/odin_output_viewport.h b/include/sway/odin_output_viewport.h
+--- a/include/sway/odin_output_viewport.h
++++ b/include/sway/odin_output_viewport.h
+@@ -91,6 +91,46 @@
+     enum odin_viewport_edge_kind kind, uint32_t code);
+ bool odin_viewport_notify_button(struct sway_seat *seat, struct wlr_input_device *device,
+     uint32_t time, uint32_t button, bool pressed, uint32_t *serial);
++/* ODIN_TOOL_EDGE_BEGIN: actual event reducer, also exercised by the C fixture. */
++enum odin_tip_decision { ODIN_TIP_NATIVE, ODIN_TIP_EAT, ODIN_TIP_BEGIN, ODIN_TIP_END };
++enum odin_tip_phase { ODIN_TIP_NEW, ODIN_TIP_HELD, ODIN_TIP_DRAINED, ODIN_TIP_NATIVE_DOWN };
++static inline enum odin_tip_decision odin_viewport_tip_step(uint8_t *phase,
++        uint32_t *since, bool managed, bool pressed, uint32_t now) {
++    if (*phase == ODIN_TIP_NEW && !managed) return ODIN_TIP_NATIVE;
++    uint32_t elapsed = now - *since;
++    if (*phase != ODIN_TIP_NEW && (!elapsed || elapsed >= UINT32_C(0x80000000))) return ODIN_TIP_EAT;
++    if (pressed) {
++        if (*phase == ODIN_TIP_HELD || *phase == ODIN_TIP_NATIVE_DOWN) return ODIN_TIP_EAT;
++        *since = now;
++        *phase = managed ? ODIN_TIP_HELD : ODIN_TIP_NATIVE_DOWN;
++        return managed ? ODIN_TIP_BEGIN : ODIN_TIP_NATIVE;
++    }
++    if (*phase != ODIN_TIP_HELD && *phase != ODIN_TIP_NATIVE_DOWN) {
++        if (*phase == ODIN_TIP_NEW) { *phase = ODIN_TIP_DRAINED; *since = now; }
++        return ODIN_TIP_EAT;
++    }
++    bool original = *phase == ODIN_TIP_HELD;
++    *phase = ODIN_TIP_DRAINED;
++    *since = now;
++    return original ? ODIN_TIP_END : (managed ? ODIN_TIP_EAT : ODIN_TIP_NATIVE);
++}
++/* ODIN_TOOL_EDGE_END */
++/* A tip drag has one physical tool and exactly one original recipient. */
++struct sway_tablet_tool;
++bool odin_viewport_tool_begin(struct sway_seat *seat, struct sway_tablet_tool *tool,
++    struct wlr_input_device *device, struct wlr_surface *hit, double sx, double sy,
++    uint32_t time, bool pointer);
++bool odin_viewport_tool_active(struct sway_seat *seat);
++bool odin_viewport_tool_origin(struct sway_seat *seat, struct sway_tablet_tool *tool,
++    struct wlr_input_device *device);
++bool odin_viewport_tool_motion(struct sway_seat *seat, struct sway_tablet_tool *tool,
++    struct wlr_input_device *device, uint32_t time);
++bool odin_viewport_tool_axes(struct sway_seat *seat, struct sway_tablet_tool *tool);
++void odin_viewport_tool_end(struct sway_seat *seat, struct sway_tablet_tool *tool,
++    struct wlr_input_device *device, uint32_t time);
++void odin_viewport_tool_device_gone(struct sway_seat *seat, struct wlr_input_device *device);
++bool odin_viewport_tool_button_source(struct sway_seat *seat,
++    struct wlr_input_device *device, uint32_t button);
+ bool odin_viewport_touch_prepare(struct sway_seat *seat, struct wlr_input_device *device, int32_t id);
+ bool odin_viewport_touch_record(struct sway_seat *seat, struct wlr_input_device *device,
+     int32_t id, struct wlr_touch_point *point);
+diff --git a/sway/input/cursor.c b/sway/input/cursor.c
+--- a/sway/input/cursor.c
++++ b/sway/input/cursor.c
+@@ -316,6 +316,7 @@
+ 		}
+ 		return;
+ 	}
++	if (odin_viewport_tool_active(cursor->seat)) return;
+ 	double start_x = cursor->cursor->x, start_y = cursor->cursor->y;
+ 	double next_x = start_x + dx, next_y = start_y + dy;
+ 	enum odin_viewport_map route = odin_viewport_seat_point(cursor->seat, true,
+@@ -675,6 +676,20 @@
+ 	*y = apply_mapping_from_coord(y1, y2, *y);
+ }
+ 
++static struct sway_tablet *get_tablet_for_device(struct sway_cursor *, struct wlr_input_device *);
++
++static bool tool_guarded(struct sway_cursor *cursor, struct sway_tablet_tool *tool) {
++	struct odin_viewport_input_stamp stamp;
++	return tool->odin_tip_phase == ODIN_TIP_HELD || tool->odin_num_blocked ||
++		tool->odin_buttons_quarantined || odin_viewport_input_stamp(cursor->seat, &stamp) != ODIN_VIEWPORT_NATIVE;
++}
++
++static bool tool_device_current(struct sway_cursor *cursor, struct sway_tablet_tool *tool,
++		struct wlr_input_device *device) {
++	struct sway_tablet *tablet = get_tablet_for_device(cursor, device);
++	return tablet && tool && tool->seat == cursor->seat && tool->tablet == tablet;
++}
++
+ static void handle_tablet_tool_position(struct sway_cursor *cursor,
+ 		struct sway_tablet_tool *tool,
+ 		bool change_x, bool change_y,
+@@ -708,6 +723,8 @@
+ 	struct sway_seat *seat = cursor->seat;
+ 	enum odin_viewport_map route = cursor_viewport_point(cursor);
+ 	if (route == ODIN_VIEWPORT_REJECT) return;
++	if (odin_viewport_tool_motion(seat, tool, input_device->wlr_device, time_msec) ||
++			tool->odin_tip_phase == ODIN_TIP_HELD) return;
+ 	node_at_coords(seat, cursor->cursor->x, cursor->cursor->y, &surface, &sx, &sy);
+ 
+ 	// The logic for whether we should send a tablet event or an emulated pointer
+@@ -748,12 +765,32 @@
+ 		return;
+ 	}
+ 
++	if (tool_guarded(cursor, sway_tool) && !tool_device_current(cursor, sway_tool, &event->tablet->base)) return;
++	if (odin_viewport_tool_active(cursor->seat) &&
++			!odin_viewport_tool_origin(cursor->seat, sway_tool, &event->tablet->base)) return;
++	if (sway_tool->odin_tip_phase == ODIN_TIP_HELD &&
++			(event->time_msec - sway_tool->odin_tip_time >= UINT32_C(0x80000000) ||
++			!odin_viewport_tool_origin(cursor->seat, sway_tool, &event->tablet->base))) return;
++	if (sway_tool->odin_tip_phase == ODIN_TIP_HELD)
++		sway_tool->odin_tip_time = event->time_msec;
+ 	handle_tablet_tool_position(cursor, sway_tool,
+ 		event->updated_axes & WLR_TABLET_TOOL_AXIS_X,
+ 		event->updated_axes & WLR_TABLET_TOOL_AXIS_Y,
+ 		event->x, event->y, event->dx, event->dy, event->time_msec);
+ 
+ 	if (cursor_viewport_point(cursor) == ODIN_VIEWPORT_REJECT) return;
++	struct odin_viewport_input_stamp axes_stamp;
++	if (sway_tool->odin_tip_phase == ODIN_TIP_HELD ||
++			odin_viewport_tool_active(cursor->seat)) {
++		if (!odin_viewport_tool_axes(cursor->seat, sway_tool)) return;
++	} else if (odin_viewport_input_stamp(cursor->seat, &axes_stamp) == ODIN_VIEWPORT_MAPPED) {
++		double sx, sy;
++		struct wlr_surface *hit = NULL;
++		node_at_coords(cursor->seat, cursor->cursor->x, cursor->cursor->y, &hit, &sx, &sy);
++		if (!hit || hit != sway_tool->tablet_v2_tool->focused_surface ||
++				!seat_is_input_allowed(cursor->seat, hit) || odin_menu_shields(cursor->seat) ||
++				!wlr_surface_accepts_tablet_v2(hit, sway_tool->tablet->tablet_v2)) return;
++	}
+ 	if (event->updated_axes & WLR_TABLET_TOOL_AXIS_PRESSURE) {
+ 		wlr_tablet_v2_tablet_tool_notify_pressure(
+ 			sway_tool->tablet_v2_tool, event->pressure);
+@@ -805,8 +842,31 @@
+ 		return;
+ 	}
+ 
++	if (tool_guarded(cursor, sway_tool) && !tool_device_current(cursor, sway_tool, &event->tablet->base)) return;
++	struct odin_viewport_input_stamp stamp;
++	struct sway_seat *seat = cursor->seat;
++	bool managed = odin_viewport_input_stamp(seat, &stamp) != ODIN_VIEWPORT_NATIVE;
++	enum odin_tip_decision step = odin_viewport_tip_step(&sway_tool->odin_tip_phase,
++		&sway_tool->odin_tip_time, managed, event->state == WLR_TABLET_TOOL_TIP_DOWN,
++		event->time_msec);
++	if (step == ODIN_TIP_EAT) return;
++	if (step == ODIN_TIP_END) {
++		/* The releasing point can be in a black bar. It never acquires a new hit. */
++		odin_viewport_tool_end(seat, sway_tool, &event->tablet->base, event->time_msec);
++		return;
++	}
++	if (step == ODIN_TIP_BEGIN) {
++		if (cursor_viewport_point(cursor) == ODIN_VIEWPORT_REJECT) return;
++		double tx, ty;
++		struct wlr_surface *hit = NULL;
++		node_at_coords(seat, cursor->cursor->x, cursor->cursor->y, &hit, &tx, &ty);
++		if (!hit || !seat_is_input_allowed(seat, hit)) return;
++		bool pointer = !wlr_surface_accepts_tablet_v2(hit, sway_tool->tablet->tablet_v2);
++		odin_viewport_tool_begin(seat, sway_tool, &event->tablet->base,
++			hit, tx, ty, event->time_msec, pointer);
++		return;
++	}
+ 	struct wlr_tablet_v2_tablet *tablet_v2 = sway_tool->tablet->tablet_v2;
+-	struct sway_seat *seat = cursor->seat;
+ 	if (cursor_viewport_point(cursor) == ODIN_VIEWPORT_REJECT) return;
+ 
+ 	double sx, sy;
+@@ -872,11 +932,30 @@
+ 		return;
+ 	}
+ 
++	if (tool_guarded(cursor, sway_tool) && !tool_device_current(cursor, sway_tool, &event->tablet->base)) return;
+ 	if (event->state == WLR_TABLET_TOOL_PROXIMITY_OUT) {
++		if (sway_tool->odin_tip_phase == ODIN_TIP_HELD) {
++			if (odin_viewport_tip_step(&sway_tool->odin_tip_phase, &sway_tool->odin_tip_time,
++					true, false, event->time_msec) != ODIN_TIP_END) return;
++			bool owned = odin_viewport_tool_axes(cursor->seat, sway_tool);
++			struct wlr_tablet_v2_tablet_tool *protocol = sway_tool->tablet_v2_tool;
++			struct wlr_surface *surface = owned ? protocol->focused_surface : NULL;
++			struct wlr_tablet_tool_client_v2 *client = owned ? protocol->current_client : NULL;
++			uint32_t proximity = owned ? protocol->proximity_serial : 0;
++			odin_viewport_tool_end(cursor->seat, sway_tool, &event->tablet->base, event->time_msec);
++			if (surface && protocol->focused_surface == surface && protocol->current_client == client &&
++					protocol->proximity_serial == proximity && !protocol->is_down)
++				wlr_tablet_v2_tablet_tool_notify_proximity_out(protocol);
++			return;
++		}
+ 		wlr_tablet_v2_tablet_tool_notify_proximity_out(sway_tool->tablet_v2_tool);
+ 		return;
+ 	}
+ 
++	if (odin_viewport_tool_active(cursor->seat) &&
++			!odin_viewport_tool_origin(cursor->seat, sway_tool, &event->tablet->base)) return;
++	if (sway_tool->odin_tip_phase == ODIN_TIP_HELD &&
++			event->time_msec - sway_tool->odin_tip_time >= UINT32_C(0x80000000)) return;
+ 	handle_tablet_tool_position(cursor, sway_tool, true, true, event->x, event->y,
+ 		0, 0, event->time_msec);
+ }
+@@ -889,6 +968,25 @@
+ 	struct sway_tablet_tool *sway_tool = event->tool->data;
+ 	if (!sway_tool) {
+ 		sway_log(SWAY_DEBUG, "tool button before proximity");
++		return;
++	}
++	if (tool_guarded(cursor, sway_tool) && !tool_device_current(cursor, sway_tool, &event->tablet->base)) return;
++	struct odin_viewport_input_stamp stamp;
++	bool managed = odin_viewport_input_stamp(cursor->seat, &stamp) != ODIN_VIEWPORT_NATIVE;
++	/* Side switches are not tip receipts: defer support until independently
++	 * owned, and drain their real tails even after native restoration. */
++	if (sway_tool->odin_buttons_quarantined) return;
++	for (size_t i = 0; i < sway_tool->odin_num_blocked; ++i) {
++		if (sway_tool->odin_blocked[i] != event->button) continue;
++		if (event->state == WLR_BUTTON_RELEASED)
++			sway_tool->odin_blocked[i] = sway_tool->odin_blocked[--sway_tool->odin_num_blocked];
++		return;
++	}
++	if (managed || sway_tool->odin_tip_phase == ODIN_TIP_HELD) {
++		if (event->state == WLR_BUTTON_PRESSED) {
++			if (sway_tool->odin_num_blocked == 16) sway_tool->odin_buttons_quarantined = true;
++			else sway_tool->odin_blocked[sway_tool->odin_num_blocked++] = event->button;
++		}
+ 		return;
+ 	}
+ 	struct wlr_tablet_v2_tablet *tablet_v2 = sway_tool->tablet->tablet_v2;
+diff --git a/sway/input/seat.c b/sway/input/seat.c
+--- a/sway/input/seat.c
++++ b/sway/input/seat.c
+@@ -367,6 +367,34 @@
+ 	seat_node_from_node(seat, node);
+ }
+ 
++static void viewport_drag_hide(struct wlr_scene_node *node, struct sway_drag *state) {
++	if (state && node->enabled) {
++		state->viewport_hid_icon = true;
++		wlr_scene_node_set_enabled(node, false);
++	}
++}
++
++static bool viewport_drag_point(struct sway_seat *seat, struct wlr_scene_node *node,
++		struct wlr_drag *drag, double *x, double *y) {
++	struct sway_drag *state = drag->data;
++	enum odin_viewport_map route = odin_viewport_seat_point(seat, true, x, y);
++	if (state && (route != ODIN_VIEWPORT_NATIVE || state->viewport_origin.kind == ODIN_VIEWPORT_MAPPED) &&
++			(state->seat != seat || state->wlr_drag != drag ||
++			!odin_viewport_input_current(seat, &state->viewport_origin)))
++		state->viewport_drag_retired = true;
++	if ((state && state->viewport_drag_retired) || route == ODIN_VIEWPORT_REJECT || (route == ODIN_VIEWPORT_MAPPED &&
++			(seat->wlr_seat->drag != drag || (drag->grab_type == WLR_DRAG_GRAB_KEYBOARD_TOUCH &&
++			seat->touch_id != drag->touch_id)))) {
++		viewport_drag_hide(node, state);
++		return false;
++	}
++	if (state && state->viewport_hid_icon) {
++		state->viewport_hid_icon = false;
++		wlr_scene_node_set_enabled(node, true);
++	}
++	return true;
++}
++
+ static void drag_icon_update_position(struct sway_seat *seat, struct wlr_scene_node *node) {
+ 	struct wlr_drag_icon *wlr_icon = scene_descriptor_try_get(node, SWAY_SCENE_DESC_DRAG_ICON);
+ 	struct wlr_cursor *cursor = seat->cursor->cursor;
+@@ -376,8 +404,7 @@
+ 		return;
+ 	case WLR_DRAG_GRAB_KEYBOARD_POINTER: {
+ 		double lx = cursor->x, ly = cursor->y;
+-		if (odin_viewport_seat_point(seat, true, &lx, &ly) == ODIN_VIEWPORT_REJECT)
+-			return; // no raw drag placement; visibility/drop drainage still OPEN
++		if (!viewport_drag_point(seat, node, wlr_icon->drag, &lx, &ly)) return;
+ 		wlr_scene_node_set_position(node, lx, ly);
+ 		break;
+ 	}
+@@ -385,10 +412,13 @@
+ 		struct wlr_touch_point *point =
+ 			wlr_seat_touch_get_point(seat->wlr_seat, wlr_icon->drag->touch_id);
+ 		if (point == NULL) {
++			struct odin_viewport_input_stamp stamp;
++			if (odin_viewport_input_stamp(seat, &stamp) != ODIN_VIEWPORT_NATIVE)
++				viewport_drag_hide(node, wlr_icon->drag->data);
+ 			return;
+ 		}
+ 		double lx = seat->touch_x, ly = seat->touch_y;
+-		if (odin_viewport_seat_point(seat, true, &lx, &ly) == ODIN_VIEWPORT_REJECT) return;
++		if (!viewport_drag_point(seat, node, wlr_icon->drag, &lx, &ly)) return;
+ 		wlr_scene_node_set_position(node, lx, ly);
+ 	}
+ }
+@@ -430,6 +460,14 @@
+ 	struct sway_seat *seat = wl_container_of(listener, seat, request_start_drag);
+ 	struct wlr_seat_request_start_drag_event *event = data;
+ 
++	struct odin_viewport_input_stamp stamp;
++	if (odin_viewport_input_stamp(seat, &stamp) != ODIN_VIEWPORT_NATIVE ||
++			odin_viewport_tool_active(seat)) {
++		/* No wl_data_device grab until it owns the original input and a
++		 * per-target drop receipt; never repurpose a tip or touch serial. */
++		wlr_odin_drag_reject_unstarted(event->drag);
++		return;
++	}
+ 	if (wlr_seat_validate_pointer_grab_serial(seat->wlr_seat,
+ 			event->origin, event->serial)) {
+ 		wlr_seat_start_pointer_drag(seat->wlr_seat, event->drag, event->serial);
+@@ -461,6 +499,7 @@
+ 		return;
+ 	}
+ 	drag->seat = seat;
++	odin_viewport_input_stamp(seat, &drag->viewport_origin);
+ 	drag->wlr_drag = wlr_drag;
+ 	wlr_drag->data = drag;
+ 
+diff --git a/sway/input/seatop_down.c b/sway/input/seatop_down.c
+--- a/sway/input/seatop_down.c
++++ b/sway/input/seatop_down.c
+@@ -1,3 +1,7 @@
++#include <linux/input-event-codes.h>
++#include <wlr/types/wlr_tablet_tool.h>
++#include "sway/input/tablet.h"
++#include "sway/odin_menu.h"
+ #include <float.h>
+ #include <wlr/types/wlr_cursor.h>
+ #include <wlr/types/wlr_tablet_v2.h>
+@@ -25,6 +29,15 @@
+ 	struct wl_listener surface_destroy;
+ 	struct wlr_surface *surface;
+ 	struct odin_viewport_input_stamp viewport;
++	/* Only seatop_down owns these. There is no editor/global seat pointer. */
++	struct sway_tablet_tool *tool;
++	struct wlr_input_device *tool_device;
++	struct wlr_tablet_tool_client_v2 *tool_client; /* identity, never dereferenced */
++	struct wlr_tablet_tool_v2_grab *tool_grab;
++	struct wl_listener tool_destroy, tool_unmap, pointer_focus;
++	struct wlr_seat_client *pointer_client; /* compared, never dereferenced */
++	uint32_t tip_serial, proximity_serial;
++	bool tool_pointer, tool_sending, tool_listening, tool_edge;
+ 	double ref_lx, ref_ly;         // cursor's x/y at start of op
+ 	double ref_con_lx, ref_con_ly; // container's x/y at start of op
+ 	struct wl_list point_events;   // seatop_touch_point_event::link
+@@ -43,6 +56,7 @@
+ static void handle_touch_motion(struct sway_seat *seat,
+ 		struct wlr_touch_motion_event *event, double lx, double ly) {
+ 	struct seatop_down_event *e = seat->seatop_data;
++	if (e->tool) return;
+ 	if (!odin_viewport_input_current(seat, &e->viewport) ||
+ 			odin_viewport_seat_point(seat, true, &lx, &ly) == ODIN_VIEWPORT_REJECT)
+ 		return;
+@@ -74,6 +88,7 @@
+ static void handle_touch_up(struct sway_seat *seat,
+ 		struct wlr_touch_up_event *event) {
+ 	struct seatop_down_event *e = seat->seatop_data;
++	if (e->tool) return;
+ 	if (!odin_viewport_input_current(seat, &e->viewport)) return;
+ 	bool found = false;
+ 	struct seatop_touch_point_event *point_event, *tmp;
+@@ -99,6 +114,7 @@
+ static void handle_touch_down(struct sway_seat *seat,
+ 		struct wlr_touch_down_event *event, double lx, double ly) {
+ 	struct seatop_down_event *e = seat->seatop_data;
++	if (e->tool) return;
+ 	if (!odin_viewport_input_current(seat, &e->viewport) ||
+ 			odin_viewport_seat_point(seat, true, &lx, &ly) == ODIN_VIEWPORT_REJECT)
+ 		return;
+@@ -163,6 +179,7 @@
+ static void handle_touch_cancel(struct sway_seat *seat,
+ 		struct wlr_touch_cancel_event *event) {
+ 	struct seatop_down_event *e = seat->seatop_data;
++	if (e->tool) return;
+ 	if (!odin_viewport_input_current(seat, &e->viewport)) return;
+ 	bool found = false;
+ 	struct seatop_touch_point_event *point_event, *tmp;
+@@ -197,6 +214,7 @@
+ static void handle_pointer_axis(struct sway_seat *seat,
+ 		struct wlr_pointer_axis_event *event) {
+ 	struct seatop_down_event *e = seat->seatop_data;
++	if (e->tool) return;
+ 	double lx = seat->cursor->cursor->x, ly = seat->cursor->cursor->y;
+ 	if (!odin_viewport_input_current(seat, &e->viewport) ||
+ 			odin_viewport_seat_point(seat, true, &lx, &ly) == ODIN_VIEWPORT_REJECT)
+@@ -218,19 +236,21 @@
+ 		struct wlr_input_device *device, uint32_t button,
+ 		enum wl_pointer_button_state state) {
+ 	struct seatop_down_event *e = seat->seatop_data;
++	if (e->tool && !e->tool_sending) return;
+ 	if (!odin_viewport_input_current(seat, &e->viewport)) return;
+ 	if (e->viewport.kind == ODIN_VIEWPORT_MAPPED &&
+ 			(e->surface != seat->wlr_seat->pointer_state.focused_surface ||
+ 			!seat_is_input_allowed(seat, e->surface))) return;
+ 	seat_pointer_notify_button(seat, time_msec, button, state);
+ 
+-	if (seat->cursor->pressed_button_count == 0) {
++	if (!e->tool && seat->cursor->pressed_button_count == 0) {
+ 		seatop_begin_default(seat);
+ 	}
+ }
+ 
+ static void handle_pointer_motion(struct sway_seat *seat, uint32_t time_msec) {
+ 	struct seatop_down_event *e = seat->seatop_data;
++	if (e->tool && !e->tool_sending) return;
+ 	double lx = seat->cursor->cursor->x, ly = seat->cursor->cursor->y;
+ 	if (!odin_viewport_input_current(seat, &e->viewport) ||
+ 			odin_viewport_seat_point(seat, true, &lx, &ly) == ODIN_VIEWPORT_REJECT)
+@@ -249,6 +269,7 @@
+ 		struct sway_tablet_tool *tool, uint32_t time_msec,
+ 		enum wlr_tablet_tool_tip_state state) {
+ 	struct seatop_down_event *e = seat->seatop_data;
++	if (e->tool) return;
+ 	if (!odin_viewport_input_current(seat, &e->viewport)) return;
+ 	if (state == WLR_TABLET_TOOL_TIP_UP) {
+ 		wlr_tablet_v2_tablet_tool_notify_up(tool->tablet_v2_tool);
+@@ -259,6 +280,7 @@
+ static void handle_tablet_tool_motion(struct sway_seat *seat,
+ 		struct sway_tablet_tool *tool, uint32_t time_msec) {
+ 	struct seatop_down_event *e = seat->seatop_data;
++	if (e->tool && !e->tool_sending) return;
+ 	double lx = seat->cursor->cursor->x, ly = seat->cursor->cursor->y;
+ 	if (!odin_viewport_input_current(seat, &e->viewport) ||
+ 			odin_viewport_seat_point(seat, true, &lx, &ly) == ODIN_VIEWPORT_REJECT)
+@@ -293,8 +315,31 @@
+ 	}
+ }
+ 
++static void tool_finish_protocol(struct sway_seat *seat, struct seatop_down_event *e) {
++	/* Never send UP to a new tablet client or a replacement grab. */
++	if (e->tool && !e->tool_pointer && e->tip_serial) {
++		struct wlr_tablet_v2_tablet_tool *t = e->tool->tablet_v2_tool;
++		if (e->surface && t->focused_surface == e->surface &&
++			t->current_client == e->tool_client && t->is_down &&
++			t->proximity_serial == e->proximity_serial &&
++			t->down_serial == e->tip_serial && t->grab == e->tool_grab &&
++			seat_is_input_allowed(seat, e->surface)) {
++			wlr_tablet_v2_tablet_tool_notify_up(t);
++		}
++		e->tip_serial = 0;
++	}
++}
++
+ static void handle_end(struct sway_seat *seat) {
+ 	struct seatop_down_event *e = seat->seatop_data;
++	if (e->tool_listening) {
++		wl_list_remove(&e->tool_unmap.link);
++		wl_list_remove(&e->tool_destroy.link);
++		if (e->tool_pointer) wl_list_remove(&e->pointer_focus.link);
++		e->tool_listening = false;
++	}
++	tool_finish_protocol(seat, e);
++	e->tool = NULL;
+ 	if (e->surface) {
+ 		wl_list_remove(&e->surface_destroy.link);
+ 		e->surface=NULL;
+@@ -306,6 +351,10 @@
+ 	// The global ledger retains only verified original points. All local
+ 	// listeners are detached before its synchronous client cancellation.
+ 	if (mapped) odin_viewport_retire_inputs(seat);
++	if (e->tool_edge) {
++		e->tool_edge = false;
++		odin_viewport_finish_edge(seat, e->tool_device, ODIN_VIEWPORT_BUTTON, BTN_LEFT);
++	}
+ }
+ 
+ static const struct sway_seatop_impl seatop_impl = {
+@@ -342,6 +391,194 @@
+ 	if (destroy) seatop_end(seat);
+ 	else seatop_begin_default(seat);
+ }
++static struct seatop_down_event *tool_event(struct sway_seat *seat) {
++	return seat && seat->seatop_impl == &seatop_impl ? seat->seatop_data : NULL;
++}
++
++bool odin_viewport_tool_active(struct sway_seat *seat) {
++	struct seatop_down_event *e = tool_event(seat);
++	return e && e->tool;
++}
++
++bool odin_viewport_tool_origin(struct sway_seat *seat, struct sway_tablet_tool *tool,
++		struct wlr_input_device *device) {
++	struct seatop_down_event *e = tool_event(seat);
++	return e && e->tool == tool && e->tool_device == device;
++}
++
++bool odin_viewport_tool_button_source(struct sway_seat *seat,
++		struct wlr_input_device *device, uint32_t button) {
++	struct seatop_down_event *e = tool_event(seat);
++	return e && e->tool && e->tool_pointer && e->tool_sending &&
++		device == e->tool_device && button == BTN_LEFT;
++}
++
++static bool original_tool_recipient(struct seatop_down_event *e) {
++	if (!e || !e->tool || !e->surface ||
++			!odin_viewport_input_current(e->seat, &e->viewport) ||
++			!seat_is_input_allowed(e->seat, e->surface) ||
++			odin_menu_shields(e->seat) || e->seat->wlr_seat->drag) {
++		return false;
++	}
++	if (e->tool_pointer) {
++		struct wlr_seat_pointer_state *p = &e->seat->wlr_seat->pointer_state;
++		return e->tip_serial && p->focused_surface == e->surface &&
++			p->focused_client && p->focused_client == e->pointer_client && p->grab == p->default_grab &&
++			p->grab_serial == e->tip_serial && p->grab_button == BTN_LEFT;
++	}
++	struct wlr_tablet_v2_tablet_tool *t = e->tool->tablet_v2_tool;
++	return e->tip_serial && t->focused_surface == e->surface && t->is_down &&
++		t->down_serial == e->tip_serial && t->current_client == e->tool_client &&
++		t->proximity_serial == e->proximity_serial && t->grab == e->tool_grab &&
++		wlr_tablet_tool_v2_has_implicit_grab(t);
++}
++
++static void tool_lost(struct wl_listener *listener, void *data) {
++	(void)data;
++	struct seatop_down_event *e = wl_container_of(listener, e, tool_destroy);
++	/* wlroots and Sway may already have destroyed their tool objects. */
++	e->tool = NULL;
++	seatop_begin_default(e->seat);
++}
++
++static void tool_pointer_focus(struct wl_listener *listener, void *data) {
++	(void)data;
++	struct seatop_down_event *e = wl_container_of(listener, e, pointer_focus);
++	struct wlr_seat_pointer_state *p = &e->seat->wlr_seat->pointer_state;
++	if (p->focused_surface != e->surface || p->focused_client != e->pointer_client)
++		seatop_begin_default(e->seat);
++}
++
++static void tool_target_unmapped(struct wl_listener *listener, void *data) {
++	(void)data;
++	struct seatop_down_event *e = wl_container_of(listener, e, tool_unmap);
++	seatop_begin_default(e->seat);
++}
++
++void odin_viewport_tool_device_gone(struct sway_seat *seat,
++		struct wlr_input_device *device) {
++	struct seatop_down_event *e = tool_event(seat);
++	if (e && e->tool && e->tool_device == device) seatop_begin_default(seat);
++}
++
++bool odin_viewport_tool_begin(struct sway_seat *seat, struct sway_tablet_tool *tool,
++		struct wlr_input_device *device, struct wlr_surface *hit,
++		double sx, double sy, uint32_t time, bool pointer) {
++	struct odin_viewport_input_stamp stamp;
++	struct wlr_seat *w = seat->wlr_seat;
++	struct wlr_tablet_v2_tablet_tool *t = tool->tablet_v2_tool;
++	if (!hit || !hit->mapped || !seat_is_input_allowed(seat, hit) ||
++			!odin_viewport_default_neutral(seat) || odin_menu_shields(seat) ||
++			seat->cursor->active_constraint || seat->cursor->pressed_button_count ||
++			seat->cursor->tool_buttons || wlr_seat_touch_num_points(w) ||
++			w->drag || w->pointer_state.button_count ||
++			wlr_seat_pointer_has_grab(w) || wlr_seat_touch_has_grab(w) ||
++			wlr_seat_keyboard_has_grab(w) || !t || t->is_down || t->num_buttons ||
++			t->grab != &t->default_grab ||
++			odin_viewport_input_stamp(seat, &stamp) != ODIN_VIEWPORT_MAPPED) {
++		return false;
++	}
++	if (pointer) {
++		if (w->pointer_state.focused_surface != hit || !w->pointer_state.focused_client ||
++				wl_list_empty(&w->pointer_state.focused_client->pointers)) return false;
++	} else if (t->focused_surface != hit || !t->current_client || !t->proximity_serial) {
++		return false;
++	}
++	seatop_begin_down_on_surface(seat, hit, sx, sy);
++	struct seatop_down_event *e = tool_event(seat);
++	if (!e) return false;
++	if (e->surface != hit || !odin_viewport_input_current(seat, &stamp) ||
++			e->viewport.kind != ODIN_VIEWPORT_MAPPED) {
++		seatop_begin_default(seat);
++		return false;
++	}
++	e->tool = tool;
++	e->tool_device = device;
++	e->tool_pointer = pointer;
++	e->tool_destroy.notify = tool_lost;
++	wl_signal_add(&t->wlr_tool->events.destroy, &e->tool_destroy);
++	e->tool_unmap.notify = tool_target_unmapped;
++	wl_signal_add(&hit->events.unmap, &e->tool_unmap);
++	e->tool_listening = true;
++	if (pointer) {
++		e->pointer_client = w->pointer_state.focused_client;
++		e->pointer_focus.notify = tool_pointer_focus;
++		wl_signal_add(&w->pointer_state.events.focus_change, &e->pointer_focus);
++		if (odin_viewport_filter_edge(seat, device, ODIN_VIEWPORT_BUTTON, BTN_LEFT,
++				ODIN_VIEWPORT_DOWN, false)) {
++			seatop_begin_default(seat);
++			return false;
++		}
++		e->tool_edge = true;
++		e->tool_sending = true;
++		seatop_button(seat, time, device, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
++		if (tool_event(seat) != e) return false;
++		e->tool_sending = false;
++		e->tip_serial = seat->last_button_serial;
++	} else {
++		e->tool_client = t->current_client;
++		e->proximity_serial = t->proximity_serial;
++		wlr_tablet_v2_tablet_tool_notify_down(t);
++		e->tip_serial = t->down_serial;
++		wlr_tablet_tool_v2_start_implicit_grab(t);
++		e->tool_grab = t->grab;
++	}
++	if (!original_tool_recipient(e)) {
++		seatop_begin_default(seat);
++		return false;
++	}
++	if (pointer) wlr_seat_pointer_notify_frame(w);
++	return true;
++}
++
++bool odin_viewport_tool_axes(struct sway_seat *seat, struct sway_tablet_tool *tool) {
++	struct seatop_down_event *e = tool_event(seat);
++	return e && e->tool == tool && !e->tool_pointer && original_tool_recipient(e);
++}
++
++bool odin_viewport_tool_motion(struct sway_seat *seat, struct sway_tablet_tool *tool,
++		struct wlr_input_device *device, uint32_t time) {
++	struct seatop_down_event *e = tool_event(seat);
++	if (!e || !e->tool) return false;
++	if (e->tool != tool || e->tool_device != device) return true;
++	if (!original_tool_recipient(e)) {
++		seatop_begin_default(seat);
++		return true;
++	}
++	if (time - tool->odin_tip_time >= UINT32_C(0x80000000)) return true;
++	tool->odin_tip_time = time;
++	e->tool_sending = true;
++	if (e->tool_pointer) {
++		handle_pointer_motion(seat, time);
++		wlr_seat_pointer_notify_frame(seat->wlr_seat);
++	} else {
++		handle_tablet_tool_motion(seat, tool, time);
++	}
++	if (tool_event(seat) == e) e->tool_sending = false;
++	return true;
++}
++
++void odin_viewport_tool_end(struct sway_seat *seat, struct sway_tablet_tool *tool,
++		struct wlr_input_device *device, uint32_t time) {
++	struct seatop_down_event *e = tool_event(seat);
++	if (!e || e->tool != tool || e->tool_device != device) return;
++	if (e->tool_pointer && original_tool_recipient(e) &&
++			!odin_viewport_filter_edge(seat, device, ODIN_VIEWPORT_BUTTON,
++				BTN_LEFT, ODIN_VIEWPORT_UP, false)) {
++		e->tool_sending = true;
++		seatop_button(seat, time, device, BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED);
++		if (tool_event(seat) != e) return;
++		e->tool_sending = false;
++		if (seat->wlr_seat->pointer_state.focused_surface == e->surface)
++			wlr_seat_pointer_notify_frame(seat->wlr_seat);
++	}
++	if (e->tool_edge) {
++		e->tool_edge = false;
++		odin_viewport_finish_edge(seat, device, ODIN_VIEWPORT_BUTTON, BTN_LEFT);
++	}
++	if (tool_event(seat) == e) seatop_begin_default(seat);
++}
++
+ void seatop_begin_down(struct sway_seat *seat, struct sway_container *con,
+ 		double sx, double sy) {
+ 	seatop_begin_down_on_surface(seat, con->view->surface, sx, sy);
+diff --git a/sway/odin_output_viewport.c b/sway/odin_output_viewport.c
+--- a/sway/odin_output_viewport.c
++++ b/sway/odin_output_viewport.c
+@@ -682,7 +682,8 @@
+     *serial=0;
+     struct viewport_edge *e=find_edge(seat,device,ODIN_VIEWPORT_BUTTON,button);
+     struct wlr_seat_pointer_state *p=&seat->wlr_seat->pointer_state;
+-    if (route!=ODIN_VIEWPORT_MAPPED || !device || device->type!=WLR_INPUT_DEVICE_POINTER ||
++    if (route!=ODIN_VIEWPORT_MAPPED || !device ||
++        (device->type!=WLR_INPUT_DEVICE_POINTER && !odin_viewport_tool_button_source(seat,device,button)) ||
+         !e || contacts.retired || contacts.poisoned || !contact_stamp() ||
+         !odin_viewport_down_focus_matches(seat,p->focused_surface) ||
+         p->grab!=p->default_grab || seat->wlr_seat->drag) return true;
+@@ -745,6 +746,7 @@
+     }
+ }
+ void odin_viewport_device_gone(struct sway_seat *seat,struct wlr_input_device *device) {
++    odin_viewport_tool_device_gone(seat,device);
+     gesture_leave_seat(seat,device);
+     if (contacts.seat!=seat) return;
+     bool found=false;

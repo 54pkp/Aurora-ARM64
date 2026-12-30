@@ -864,3 +864,39 @@ diff --git a/types/wlr_pointer_gestures_v1.c b/types/wlr_pointer_gestures_v1.c
  }
 
  static const struct zwp_pointer_gestures_v1_interface gestures_impl = {
+diff --git a/include/wlr/types/wlr_data_device.h b/include/wlr/types/wlr_data_device.h
+--- a/include/wlr/types/wlr_data_device.h
++++ b/include/wlr/types/wlr_data_device.h
+@@ -183,6 +183,9 @@
+ struct wlr_drag *wlr_drag_create(struct wlr_seat_client *seat_client,
+ 	struct wlr_data_source *source, struct wlr_surface *icon_surface);
+ 
++/** Refuse only an unstarted experiment request, even when it has no source. */
++void wlr_odin_drag_reject_unstarted(struct wlr_drag *drag);
++
+ /**
+  * Requests a drag to be started on the seat.
+  */
+diff --git a/types/data_device/wlr_drag.c b/types/data_device/wlr_drag.c
+--- a/types/data_device/wlr_drag.c
++++ b/types/data_device/wlr_drag.c
+@@ -179,6 +179,19 @@
+ 	free(drag);
+ }
+ 
++/* Experiment-only refusal. A source-less request still owns its drag/icon.
++ * Never destroy an already-started, cancelling or unrelated seat grab. */
++void wlr_odin_drag_reject_unstarted(struct wlr_drag *drag) {
++	if (!drag || drag->started || drag->cancelling) {
++		return;
++	}
++	if (drag->source) {
++		wlr_data_source_destroy(drag->source);
++	} else {
++		drag_destroy(drag);
++	}
++}
++
+ static void drag_handle_pointer_enter(struct wlr_seat_pointer_grab *grab,
+ 		struct wlr_surface *surface, double sx, double sy) {
+ 	struct wlr_drag *drag = grab->data;

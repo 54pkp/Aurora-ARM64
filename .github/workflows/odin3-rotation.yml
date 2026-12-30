@@ -80,7 +80,7 @@ jobs:
             # Signed experimental third scene layer. The build below must use
             # these exact headers and library; the ordinary two-layer path is unchanged.
             wlr_underscan_patch="packaging/odin3/experiments/wlroots-0.20.2-underscan.patch"
-            echo "706bb6f28f0de29122bc04dca0b95a6e66f0a149d2de1831d369618aef0f0bbd  $wlr_underscan_patch" | sha256sum -c -
+            echo "0890864da70d35966892c6dcf8c564fa08cf78cbfe4b0f14b973dcf02a79eb5d  $wlr_underscan_patch" | sha256sum -c -
             patch --batch --forward --fuzz=0 --binary -p1 -d wlroots-0.20.2 < "$wlr_underscan_patch" | tee wlr-underscan-apply.log
             if grep -Eiq 'offset|fuzz|reversed|failed|skipping|saving rejects' wlr-underscan-apply.log; then exit 1; fi
           fi
@@ -146,7 +146,7 @@ jobs:
             # deliberately closed INPUT_NOT_INTEGRATED server admission.
             underscan_patch="packaging/odin3/experiments/sway-1.12-underscan.patch"
             underscan_xml="packaging/odin3/experiments/aurora-output-viewport-v1.xml"
-            echo "2374b04177b6e50c51cd8139cb9a1015933a083ce461e35fb694a225891a7014  $underscan_patch" | sha256sum -c -
+            echo "b9d831f55c9752a280ebb3b22bc2d9617793531667dd38121dd95700409313bd  $underscan_patch" | sha256sum -c -
             echo "32db838f99a7b701a93f9586cdbc7e8d41fee3d7d7420e8042f9f8ea84b44ed0  $underscan_xml" | sha256sum -c -
             export AURORA_QA_SWAY_ARCHIVE="$PWD/sway.tar.gz"
             python3 -B tools/test_odin3_underscan_scene.py
