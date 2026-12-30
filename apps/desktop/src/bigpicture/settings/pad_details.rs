@@ -438,6 +438,77 @@ fn apply_trigger_threshold_step(
     true
 }
 
+
+fn trigger_mode_of(profile: &ControllerErgonomicsProfile, left: bool) -> TriggerResponseMode {
+    if left { profile.left_trigger.mode } else { profile.right_trigger.mode }
+}
+
+/// Persist the confirmed digital choice before publishing it. A stale picker,
+/// canceled menu or failed write cannot replace either side's running mode.
+fn save_confirmed_trigger_mode(
+    live: &mut ControllerErgonomicsProfile, path: &Path, left: bool,
+    shown: TriggerResponseMode, change: ChoiceChange,
+) -> std::io::Result<bool> {
+    let ChoiceChange::Pick(index) = change else { return Ok(false) };
+    let Some(&mode) = TriggerResponseMode::ALL.get(index) else { return Ok(false) };
+    if trigger_mode_of(live, left) != shown || mode == shown { return Ok(false); }
+    let mut next = live.clone();
+    let target = if left { &mut next.left_trigger } else { &mut next.right_trigger };
+    target.mode = mode;
+    save_ergonomics_to_path(path, &next)?;
+    *live = next;
+    Ok(true)
+}
+
+pub(super) fn trigger_mode_row(bp: &super::BigPicture, left: bool) -> Row {
+    trigger_mode_row_for(&ergonomics_profile(), left, bp.page_focus_epoch,
+        bp.settings.gap18_advanced_parent.is_some())
+}
+
+fn trigger_mode_row_for(
+    profile: &ControllerErgonomicsProfile, left: bool, visit: u64, advanced: bool,
+) -> Row {
+    let shown = trigger_mode_of(profile, left);
+    let index = TriggerResponseMode::ALL.iter().position(|&mode| mode == shown);
+    let side = if left { "LT" } else { "RT" };
+    let key = if left { "ctrl-trigger-mode-left" } else { "ctrl-trigger-mode-right" };
+    let label = format!("{side} · {} · {}", t!("Triggers"), t!("Mode"));
+    // The common listed picker refreshes only the exact open origin. Keep its
+    // option IDs visit-scoped even when the values of a replacement row match.
+    let options = TriggerResponseMode::ALL.into_iter().enumerate().map(|(index, mode)| {
+        (format!("{visit}:{advanced}:{index}"), trigger_mode_label(mode).to_owned())
+    });
+    choice(
+        key, &label, t!("Global settings"), trigger_mode_label(shown).to_owned(),
+        false, false,
+        keyed_menu_step(options, index, move |bp, f, ctx, change| {
+            if bp.in_game() || bp.settings.section != super::CONTROLLER
+                || bp.page_focus_epoch != visit || bp.settings.gap18_advanced_parent.is_some() != advanced
+                || !super::dropdowns::listed_dropdown_root(bp) || ctx.will_discard()
+                || !crate::bigpicture::handoff::focused(ctx) || f.app.demo || f.app.exiting
+            {
+                return;
+            }
+            let mut live = ergonomics_store().lock().unwrap_or_else(|e| e.into_inner());
+            match save_confirmed_trigger_mode(&mut live, &ergonomics_path(), left, shown, change) {
+                Ok(true) => {
+                    let snapshot = live.clone();
+                    drop(live);
+                    client::pads::reload_ergonomics(snapshot);
+                    ctx.request_repaint();
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(kind = ?err.kind(), "Could not save global digital trigger mode");
+                    f.actions.push(Action::Toast(
+                        t!("Could not save the controller setting. The previous mapping is still active.").into(),
+                    ));
+                }
+            }
+        }),
+    )
+}
+
 pub(super) fn trigger_threshold_row(left: bool, full_pull: bool) -> Row {
     trigger_threshold_row_for(&ergonomics_profile(), left, full_pull)
 }
@@ -2231,6 +2302,63 @@ mod tests {
         let normalized = profile.clone().clamped();
         assert_eq!(profile.left_trigger, normalized.left_trigger);
         assert_eq!(profile.right_trigger, normalized.right_trigger);
+    }
+
+    #[test]
+    fn m29ye_global_digital_trigger_mode_updates_only_confirmed_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ERGONOMICS_FILENAME);
+        let mut live = ControllerErgonomicsProfile::default();
+        live.left_trigger.soft_pull_threshold = 0.35;
+        live.left_trigger.full_pull_threshold = 0.85;
+        live.left_trigger.mode = TriggerResponseMode::HipFireExclusive;
+        live.right_trigger.soft_pull_threshold = 0.45;
+        live.right_trigger.full_pull_threshold = 0.95;
+        live.right_trigger.hair_trigger_release_delta = 0.07;
+        let before = live.clone();
+        save_ergonomics_to_path(&path, &before).unwrap();
+
+        for (left, expected_key, expected_selected) in [
+            (true, "ctrl-trigger-mode-left", 2),
+            (false, "ctrl-trigger-mode-right", 0),
+        ] {
+            let Row::Choice { key, note, value, step, .. } = trigger_mode_row_for(&live, left, 17, true)
+                else { panic!("global mode must present a Choice row") };
+            assert_eq!(key, expected_key);
+            assert_eq!(note, t!("Global settings"));
+            assert_eq!(value, trigger_mode_label(TriggerResponseMode::ALL[expected_selected]));
+            let menu = step.menu.expect("explicit four-mode selection");
+            assert_eq!(menu.selected, Some(expected_selected));
+            assert_eq!(menu.entries.iter().map(|(_, label)| label.as_str()).collect::<Vec<_>>(),
+                TriggerResponseMode::ALL.map(trigger_mode_label).to_vec());
+            for (visit, advanced) in [(18, true), (17, false)] {
+                let Row::Choice { step, .. } = trigger_mode_row_for(&live, left, visit, advanced)
+                    else { panic!("replacement must still render") };
+                assert_ne!(menu, step.menu.unwrap(), "a replacement cannot refresh an open choice");
+            }
+        }
+
+        let shown = TriggerResponseMode::SimpleThreshold;
+        for rejected in [ChoiceChange::Step(1), ChoiceChange::Pick(4), ChoiceChange::Pick(0)] {
+            assert!(!save_confirmed_trigger_mode(&mut live, &path, false, shown, rejected).unwrap());
+        }
+        assert_eq!(live, before);
+        assert_eq!(load_ergonomics_from_path(&path), before);
+
+        let blocked = dir.path().join("not-a-directory");
+        std::fs::write(&blocked, b"unchanged").unwrap();
+        assert!(save_confirmed_trigger_mode(&mut live, &blocked.join(ERGONOMICS_FILENAME),
+            false, shown, ChoiceChange::Pick(1)).is_err());
+        assert_eq!(live, before);
+        assert_eq!(std::fs::read(blocked).unwrap(), b"unchanged");
+
+        assert!(save_confirmed_trigger_mode(&mut live, &path, false, shown, ChoiceChange::Pick(1)).unwrap());
+        let mut expected = before;
+        expected.right_trigger.mode = TriggerResponseMode::HairTrigger;
+        assert_eq!(live, expected);
+        assert_eq!(load_ergonomics_from_path(&path), expected);
+        assert!(!save_confirmed_trigger_mode(&mut live, &path, false, shown, ChoiceChange::Pick(3)).unwrap());
+        assert_eq!(load_ergonomics_from_path(&path), expected, "stale confirmation cannot overwrite readback");
     }
 
     #[test]
