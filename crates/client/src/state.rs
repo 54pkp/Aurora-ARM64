@@ -246,6 +246,7 @@ pub struct State {
     /// Live running apps in the current Steam Family (connection-scoped).
     pub family_running: Option<crate::family::RunningSnapshot>,
     pub family_copy_index: Option<crate::family::TrustedCopyIndex>,
+    #[doc(hidden)] pub family_initial_reads: crate::family::InitialRunningReads,
     /// Negative-only missing-row provenance surviving an invalid family reply.
     #[doc(hidden)] pub family_missing_row_fence: Option<crate::family::FamilyGuardScope>,
     /// Sequence number and outcome of the most recent family management action.
@@ -1208,6 +1209,11 @@ impl State {
         // numeric LaunchEpoch arrives; reset must never reuse the old revision.
         let identity_boundary = matches!(e, Event::LoggedIn { .. } | Event::LoggedOut { .. }
             | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. });
+        if identity_boundary || matches!(e, Event::Connecting)
+            || matches!(e, Event::Link(link) if *link != crate::Link::Online)
+            || matches!(e, Event::LaunchEpoch { owner, epoch } if self.steam_id == *owner && *epoch > self.launch_epoch) {
+            self.family_initial_reads.retire();
+        }
         self.apply_event(e);
         self.download_consent_generation = if identity_boundary ||
             before.is_some_and(|prior| prior != self.download_consent_scope()) {
