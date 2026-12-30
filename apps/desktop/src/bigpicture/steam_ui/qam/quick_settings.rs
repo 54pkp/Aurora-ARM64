@@ -179,6 +179,7 @@ pub(crate) enum QuickSettingsSectionIntent {
     ToggleBluetooth(bool),
     OpenBluetoothSettings(BluetoothSettingsEntry),
     ToggleNightMode,
+    ToggleAdaptiveBrightness,
     ToggleAutoScaleUi,
 }
 
@@ -453,8 +454,17 @@ fn w18_qam_wifi_uses_radio_not_ap_and_waits_for_real_readback() {
     assert_eq!(snapshot(Some(false), Some(false), false, false, true).target(), Some(true));
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AdaptiveBrightnessControl {
+    pub on: Option<bool>,
+    pub token: (u64, bool),
+    pub output: Option<u64>,
+    pub disabled: Option<&'static str>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct QuickSettingsAvailability {
+    pub adaptive: Option<AdaptiveBrightnessControl>,
     pub airplane_disabled: Option<&'static str>,
     pub wifi_disabled: Option<&'static str>,
     pub bluetooth_disabled: Option<&'static str>,
@@ -900,6 +910,7 @@ struct QuickToggleTarget {
     face: Rect,
     readback: bool,
     night: Option<NightInteraction>,
+    adaptive: Option<((u64, bool), Option<u64>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -908,6 +919,7 @@ struct QuickTogglePress {
     rect: Rect,
     readback: bool,
     night: Option<NightInteraction>,
+    adaptive: Option<((u64, bool), Option<u64>)>,
     // Focus as actually owned after the accepted Night contact. A later
     // independent focus change cannot be stolen by the old up.
     night_focus: Option<Id>,
@@ -1020,14 +1032,14 @@ fn new_level_motion(events: &[egui::Event], contact: QamContact, previous: egui:
     })
 }
 
-const QUICK_ROWS: [&str; 10] = [
+const QUICK_ROWS: [&str; 11] = [
     "brightness", "volume", "microphone", "system-airplane", "system-wifi",
     "system-bluetooth", "night-mode", "auto-scale-ui",
-    "bluetooth-add-device", "bluetooth-options",
+    "bluetooth-add-device", "bluetooth-options", "adaptive-brightness",
 ];
 // Keep the eight stable row indexes and put the conditional entries exactly
 // after the Bluetooth switch in real vertical paint/traversal order.
-const QUICK_ROW_ORDER: [usize; 10] = [0, 1, 2, 3, 4, 5, 8, 9, 6, 7];
+const QUICK_ROW_ORDER: [usize; 11] = [0, 10, 1, 2, 3, 4, 5, 8, 9, 6, 7];
 
 #[derive(Clone, Copy)]
 struct QuickRow {
@@ -1111,7 +1123,11 @@ fn quick_reason_notes(
     [brightness, volume, microphone]: [Option<&'static str>; 3],
 ) -> [Vec<String>; 4] {
     [
-        grouped_toggle_reasons([(t!("Brightness"), brightness)]),
+        grouped_toggle_reasons([
+            (t!("Brightness"), brightness),
+            (t!("Enable Adaptive Brightness"), availability.adaptive
+                .and_then(|view| toggle_reason(view.on, view.disabled))),
+        ]),
         grouped_toggle_reasons([(t!("Volume"), volume), (t!("Microphone"), microphone)]),
         grouped_toggle_reasons([
             (t!("Airplane mode"), toggle_reason(model.airplane_mode, availability.airplane_disabled)
@@ -1152,7 +1168,7 @@ fn place_quick_reason(
 
 struct QuickRowsLayout {
     headers: [Rect; 4],
-    rows: [Option<QuickRow>; 10],
+    rows: [Option<QuickRow>; 11],
     notes: Vec<(Rect, QuickReasonGalley)>,
     end: f32,
 }
@@ -1196,12 +1212,13 @@ impl QuickRowsLayout {
             model.auto_scale_ui.is_some() && availability.auto_scale_disabled.is_none(),
             bluetooth_navigation_visible(model, availability),
             bluetooth_navigation_visible(model, availability),
+            availability.adaptive.is_some_and(|view| view.on.is_some() && view.disabled.is_none()),
         ];
         let mut headers = [Rect::NOTHING; 4];
-        let mut rows = [None; 10];
+        let mut rows = [None; 11];
         let mut notes = Vec::new();
-        for (section, (range, group)) in [&QUICK_ROW_ORDER[..1], &QUICK_ROW_ORDER[1..3],
-            &QUICK_ROW_ORDER[3..9], &QUICK_ROW_ORDER[9..]]
+        for (section, (range, group)) in [&QUICK_ROW_ORDER[..2], &QUICK_ROW_ORDER[2..4],
+            &QUICK_ROW_ORDER[4..10], &QUICK_ROW_ORDER[10..]]
             .into_iter().zip(reason_notes).enumerate()
         {
             let header = Rect::from_min_max(
@@ -1212,7 +1229,8 @@ impl QuickRowsLayout {
             y = header.bottom() + panel_paint::SECTION_HEADER_GAP_CSS * s;
             for &index in range {
                 if index == 2 && model.microphone_pct.is_none() && !availability.microphone_placeholder { continue; }
-                if index >= 8 && !enabled[index] { continue; }
+                if matches!(index, 8 | 9) && !enabled[index] { continue; }
+                if index == 10 && availability.adaptive.is_none() { continue; }
                 let height = if index < 3 { panel_paint::SLIDER_ROW_HEIGHT_CSS }
                     else { panel_paint::TOGGLE_ROW_HEIGHT_CSS };
                 let rect = Rect::from_min_max(
@@ -1746,7 +1764,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                 && (old.is_some() && !pointer_pressed || response.is_pointer_button_down_on())
             {
                 ui.ctx().data_mut(|data| data.insert_temp(nav_key.with("icon-press"), QuickTogglePress {
-                    scope: Some(target.scope), rect: icon_rect, readback: true, night: None, night_focus: None, contact, frame,
+                    scope: Some(target.scope), rect: icon_rect, readback: true, night: None, adaptive: None, night_focus: None, contact, frame,
                 }));
             }
             if stable_nav && !pointer_pressed && !pointer_down && released
@@ -1862,6 +1880,8 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         // Stable logical row/surface identity, independent of scroll Y and label.
         let motion_id = ui.id().with(row_id(QUICK_ROWS[index]));
         let night = (index == 6).then_some(availability.night_interaction).flatten();
+        let adaptive = (index == 10).then_some(availability.adaptive).flatten()
+            .map(|view| (view.token, view.output));
         type ToggleMotionOwner = (u64, Option<QuickSettingsDragScope>, Option<NightInteraction>);
         let motion_lease = motion_id.with("qam-toggle-observed-owner");
         let press_key = motion_id.with("qam-quick-toggle-press");
@@ -1880,14 +1900,14 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             && visible.contains_rect(rect) && clip.contains_rect(rect);
         if interactive && landing == Some(id) { focus.redirect_direction(id); }
         let painted = on.filter(|_| interactive).map(|readback| QuickToggleTarget {
-            scope: drag_scope, face, readback, night,
+            scope: drag_scope, face, readback, night, adaptive,
         });
         let prior_target = observe_target(ui.ctx(), motion_id.with("qam-quick-toggle-painted"), frame, painted);
         let pointer_live = drag_scope.is_some() && !manual_scroll && painted.is_some() && prior_target == Some(painted);
         let previous = previous.filter(|press| pointer_live
             && (press.frame == frame || press.frame.checked_add(1) == Some(frame))
             && press.scope == drag_scope && press.rect == face && Some(press.readback) == on
-            && press.night == night
+            && press.night == night && press.adaptive == adaptive
             && (index != 6 || press.night_focus == focus.current));
         let contains = |pos| face.contains(pos);
         let (contact, release_matches) = ui.input(|i| {
@@ -1923,7 +1943,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                     .is_some_and(|response| response.is_pointer_button_down_on()))
         {
             ui.ctx().data_mut(|data| data.insert_temp(press_key, QuickTogglePress {
-                scope: drag_scope, rect: face, readback, night,
+                scope: drag_scope, rect: face, readback, night, adaptive,
                 night_focus: (index == 6).then_some(focus.current).flatten(), contact, frame,
             }));
         }
@@ -1970,7 +1990,11 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             && super::super::super::handoff::focused(ui.ctx())
             && (!pointer_batch || (!pointer_down && pointer_released && release_matches))
             && (night.is_none() || prior_target == Some(painted)));
-        on.filter(|_| active && !manual_scroll && night_input_live
+        let adaptive_input_live = index != 10 || (drag_scope.is_some() && adaptive.is_some()
+            && prior_target == Some(painted) && painted.is_some()
+            && super::super::super::handoff::focused(ui.ctx())
+            && (!pointer_batch || (!pointer_down && pointer_released && release_matches)));
+        on.filter(|_| active && !manual_scroll && night_input_live && adaptive_input_live
             && prior_target.is_none_or(|previous| previous == painted)
             && hit.is_some_and(|h| h.activated)).map(|on| !on)
     };
@@ -1987,7 +2011,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             && ui.opacity() >= 0.99 && visible.contains_rect(row.rect) && clip.contains_rect(row.rect)
             && drag_scope.is_some() && !manual_scroll
             && super::super::super::handoff::focused(ui.ctx()))
-            .map(|(row, _)| QuickToggleTarget { scope: drag_scope, face: row.rect, readback: true, night: None });
+            .map(|(row, _)| QuickToggleTarget { scope: drag_scope, face: row.rect, readback: true, night: None, adaptive: None });
         let prior_target = observe_target(ui.ctx(), key.with("paint"), frame, target);
         let Some((QuickRow { id, rect, .. }, visible)) = row.zip(visible) else { return false; };
         let stable = target.is_some() && prior_target == Some(target);
@@ -2022,7 +2046,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                     .is_some_and(|r| r.is_pointer_button_down_on()))
         {
             ui.ctx().data_mut(|data| data.insert_temp(key.with("press"), QuickTogglePress {
-                scope: drag_scope, rect, readback: true, night: None, night_focus: None, contact, frame,
+                scope: drag_scope, rect, readback: true, night: None, adaptive: None, night_focus: None, contact, frame,
             }));
         }
         let focused = hit.as_ref().is_some_and(|h| h.focused);
@@ -2065,6 +2089,14 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         drag.brightness,
     ) {
         intent = Some(Intent::SetBrightness(next));
+    }
+
+    if let Some(view) = availability.adaptive
+        && draw_toggle(10, focus, QamRowIcon::BrightnessSun, t!("Enable Adaptive Brightness"),
+            view.on, view.disabled).is_some()
+        && intent.is_none()
+    {
+        intent = Some(Intent::ToggleAdaptiveBrightness);
     }
 
     // 2. 音频 (音量 + 可选麦克风)
@@ -2457,6 +2489,7 @@ mod tests {
             rect,
             readback: true,
             night: None,
+            adaptive: None,
             night_focus: None,
             contact: QamContact::Mouse,
             frame: 7,
@@ -2748,6 +2781,47 @@ mod tests {
         assert_eq!(h.frame(0.0, None, true, false).2, None);
         assert!(!h.focus.exists(night));
         assert_ne!(h.focus.current, Some(night));
+    }
+
+    #[test]
+    fn m26g_qam_adaptive_waits_for_first_settled_paint_and_managed_readback() {
+        let mut h = RevealHarness::new(false, 500.0, 460.0);
+        let id = row_id("adaptive-brightness");
+        let ready = AdaptiveBrightnessControl { on: Some(false), token: (3, false), output: Some(7), disabled: None };
+        h.availability.adaptive = Some(AdaptiveBrightnessControl {
+            on: None, disabled: Some("Brightness change pending."), ..ready
+        });
+        h.focus.current = Some(id);
+        assert_eq!(h.frame(0.0, None, true, false).2, None);
+        assert!(!h.focus.exists(id));
+
+        h.availability.adaptive = Some(ready);
+        h.focus.current = Some(id);
+        assert_eq!(h.frame(0.0, None, true, false).2, None, "do not carry A from the disabled frame");
+        h.focus.current = Some(id);
+        assert_eq!(h.frame(0.0, None, true, false).2, Some(QuickSettingsSectionIntent::ToggleAdaptiveBrightness));
+        assert_eq!(h.frame(0.0, None, true, true).2, None, "manual scroll does not toggle");
+    }
+
+    #[test]
+    fn m26g_qam_adaptive_release_cannot_change_a_new_mode_or_output() {
+        use egui::{Event, Modifiers, PointerButton};
+        let mut h = RevealHarness::new(false, 500.0, 460.0);
+        let id = row_id("adaptive-brightness");
+        let old = AdaptiveBrightnessControl { on: Some(false), token: (3, false), output: Some(7), disabled: None };
+        h.availability.adaptive = Some(old);
+        h.focus.current = Some(id);
+        h.frame(0.0, None, false, false);
+        let pos = h.focus.focused().expect("settled switch").0.center();
+        let input = |pressed| vec![Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }];
+        assert_eq!(h.frame_with_events(0.0, None, false, false, input(true)).2, None);
+        h.availability.adaptive = Some(AdaptiveBrightnessControl { token: (4, false), output: Some(8), ..old });
+        assert_eq!(h.frame_with_events(0.0, None, false, false, input(false)).2, None);
+        h.frame(0.0, None, false, false);
+        assert_eq!(h.frame_with_events(0.0, None, false, false, input(true)).2, None);
+        assert_eq!(h.frame_with_events(0.0, None, false, false, input(false)).2,
+            Some(QuickSettingsSectionIntent::ToggleAdaptiveBrightness));
     }
 
     #[test]

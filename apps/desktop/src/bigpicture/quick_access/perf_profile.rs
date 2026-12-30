@@ -471,6 +471,21 @@ pub(super) fn nearest_fps_limit(limits: &[FpsLimit], fps: f32) -> Option<FpsLimi
     }).min_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(value, _)| value)
 }
 
+// The paired rail is a bounded preference, not a wrapping choice. A reader
+// that no longer matches a supported finite stop cannot create a new edit.
+fn step_finite_fps_limit(limits: &[FpsLimit], selected: FpsLimit, delta: i32) -> Option<FpsLimit> {
+    selected.as_u32()?;
+    let index = limits.iter().position(|&cap| cap == selected)?;
+    let next = match delta.signum() {
+        -1 => index.checked_sub(1)?,
+        1 => index.checked_add(1)?,
+        _ => return None,
+    };
+    let cap = *limits.get(next)?;
+    cap.as_u32()?;
+    (cap != selected).then_some(cap)
+}
+
 /// One authoritative, representable QAM cap. Panel Hz, launch receipts and
 /// transient UI history cannot supply a remembered preference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -736,7 +751,7 @@ fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
                 let x = ((pointer.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
                 nearest_fps_limit(limits, min as f32 + x * (max - min) as f32)?
             }
-            super::QamPerfFpsInput::Step(delta) => stepped(limits, selected, delta),
+            super::QamPerfFpsInput::Step(delta) => step_finite_fps_limit(limits, selected, delta)?,
         };
         if next == selected { return None; }
         let center = (next.as_u32()?.checked_sub(min)? as f32) / (max - min) as f32;
@@ -8062,6 +8077,86 @@ mod uiw07_native_performance_tests {
     }
 
     #[test]
+    fn m26h_manual_fps_steps_stop_at_both_bounds_and_never_select_off_or_wrap() {
+        use FpsLimit::*;
+        let limits = finite_fps_limits();
+        assert_eq!(limits, vec![Fps24, Fps30, Fps40, Fps45, Fps60, Fps90, Fps120]);
+        assert_eq!(step_finite_fps_limit(&limits, Fps24, -1), None);
+        assert_eq!(step_finite_fps_limit(&limits, Fps120, 1), None);
+        assert_eq!(step_finite_fps_limit(&limits, Fps120, i32::MAX), None);
+        assert_eq!(step_finite_fps_limit(&limits, Fps24, i32::MIN), None);
+        assert_eq!(step_finite_fps_limit(&limits, Off, 1), None);
+        assert_eq!(step_finite_fps_limit(&limits, Fps60, 0), None);
+        assert_eq!(step_finite_fps_limit(&[Fps24, Fps120], Fps60, 1), None);
+        for pair in limits.windows(2) {
+            assert_eq!(step_finite_fps_limit(&limits, pair[0], 1), Some(pair[1]));
+            assert_eq!(step_finite_fps_limit(&limits, pair[1], -1), Some(pair[0]));
+        }
+        assert_eq!(step_finite_fps_limit(&[Off, Fps24], Fps24, -1), None);
+        assert_eq!(nearest_fps_limit(&limits, 24.0), Some(Fps24));
+        assert_eq!(nearest_fps_limit(&limits, 120.0), Some(Fps120));
+        assert_eq!(nearest_fps_limit(&limits, 60.0), Some(Fps60));
+    }
+
+    #[test]
+    fn m26h_fps_refresh_fallback_and_reentry_preserve_saved_scope() {
+        use FpsLimit::*;
+        let limits = finite_fps_limits();
+        let mut store = ProfileStore::default();
+        let a = Some(43);
+        let b = Some(44);
+        let view = |s: &ProfileStore, app| FpsSelection::new(
+            s.active_profile(app).fps_limit, s.remembered_fps(app), &limits).unwrap();
+        let select = |s: &mut ProfileStore, app, cap| s.update_active(app, |p| p.fps_limit = cap);
+        assert!(select(&mut store, None, Fps60));
+        assert!(store.update_active(None, |p| p.refresh_target = RefreshTarget::Hz120));
+        assert!(store.set_per_game_enabled(43, true));
+        assert!(select(&mut store, a, Fps120));
+        assert!(store.update_active(a, |p| p.refresh_target = RefreshTarget::Hz60));
+        assert_eq!(view(&store, a).selected, Fps120);
+        let before = store.clone();
+        assert_ne!(fps_and_observed_refresh(Fps120, true, Some(60_000)),
+            fps_and_observed_refresh(Fps120, true, Some(120_000)));
+        assert_eq!(store, before, "an observed lower ceiling cannot edit the preference");
+        assert!(select(&mut store, a, view(&before, a).edit(None, Some(true), &limits).unwrap()));
+        assert_eq!(store.remembered_fps(a), Some(Fps120));
+        assert!(store.update_active(a, |p| p.refresh_target = RefreshTarget::Auto));
+        let plan = plan_refresh_target_sync_for_running(ProfileScope::PerGame(43),
+            RefreshTarget::Auto, a, running_game_has_refresh_override(&store, a));
+        assert_eq!(plan.request, PanelRefreshRequest::Auto);
+        assert!(plan.apply_hardware);
+        assert!(!running_game_has_refresh_override(&store, a));
+
+        assert!(store.set_per_game_enabled(44, true));
+        assert_eq!(view(&store, b).selected, Fps60);
+        assert!(select(&mut store, b, Fps24));
+        // A 60 cap at a 120-Hz display is a finite cap, not an output-mode
+        // switch, and no adaptive policy may replace it with another number.
+        assert_eq!(fps_and_observed_refresh(Fps60, true, Some(120_000)), "60 FPS (120 Hz)");
+        let restored = view(&store, a).edit(None, Some(false), &limits).unwrap();
+        assert_eq!(restored, Fps120);
+        assert!(select(&mut store, a, restored));
+        assert_eq!(view(&store, a).selected, Fps120);
+        assert_eq!(view(&store, b).selected, Fps24);
+        assert_eq!(view(&store, None).selected, Fps60);
+        assert_eq!(store.launch_profile(a, None).fps_limit, Fps120);
+        assert_eq!(store.launch_profile(b, None).fps_limit, Fps24);
+        assert_eq!(store.launch_profile(a, None).refresh_target, RefreshTarget::Auto);
+
+        // A closed/reopened drawer uses the persistent store, not earlier UI
+        // state. A real V1 serialization roundtrip is exercised here.
+        let mut reopened: ProfileStore = serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+        reopened.sanitize();
+        assert_eq!(view(&reopened, a).selected, Fps120);
+        assert_eq!(view(&reopened, b).selected, Fps24);
+        assert!(reopened.set_per_game_enabled(43, false));
+        assert_eq!(view(&reopened, a).selected, Fps60);
+        assert!(reopened.set_per_game_enabled(43, true));
+        assert_eq!(view(&reopened, a).selected, Fps120);
+        assert_eq!(reopened.active_profile(a).refresh_target, RefreshTarget::Auto);
+    }
+
+    #[test]
     fn w52_fps_toggle_contact_cannot_cross_a_changed_choice_refresh_view_or_game() {
         use FpsLimit::*;
         let limits=finite_fps_limits();
@@ -8358,6 +8453,56 @@ mod uiw07_native_performance_tests {
         assert_eq!(read(FpsLimit::Off, now + NATIVE_RENDER_FRESH), Unavailable);
         retire_native_perf_drawer(&ui, context, 9);
         assert_eq!(native_perf_state(&ui).frame_limit_at(FpsLimit::Off, later), (None, Unavailable, None));
+    }
+
+    #[test]
+    fn m26h_native_fps_same_cap_requires_current_output_and_reopened_visit_receipts() {
+        use LaunchFrameLimitSource::NoKnownProcessRequest;
+        use NativePerfPhase::{Applied, Restored, Unavailable};
+        let (context, old) = w35_frame_limit_scope();
+        let new = crate::overlay::ManagedRenderScope { output_generation: old.output_generation + 1, ..old };
+        let ui = egui::Context::default();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let selected = |cap| PerformanceProfile { fps_limit: cap, ..Default::default() };
+        let source = Some(NoKnownProcessRequest);
+        let cap = FpsLimit::Fps60;
+        let send = |scope, visit, feedback, ms| publish_native_frame_limit_with(
+            &ui, scope, 77, Some(visit), feedback, at(ms), || source);
+        let state = |target, ms| native_perf_state(&ui).frame_limit_at(target, at(ms)).1;
+        let receipt = |generation, request, desired, phase| NativePerfFeedback {
+            ticket: w18_ticket(context, generation, request), desired, phase,
+        };
+
+        begin_native_perf_drawer(&ui, 9);
+        select_native_perf_scoped(&ui, Some(context), Some(77), Some(selected(cap)));
+        let applied_old = receipt(old.output_generation, 1, cap, Applied { sequence: 4 });
+        send(old, 9, Some((applied_old, at(1))), 1);
+        assert_eq!(state(cap, 1), applied_old.phase);
+
+        // The unchanged 60 cap must not make the old output rendering lease
+        // prove anything on a separately confirmed new output generation.
+        send(new, 9, Some((applied_old, at(1))), 2);
+        assert_eq!(state(cap, 2), Unavailable);
+        let applied_new = receipt(new.output_generation, 2, cap, Applied { sequence: 5 });
+        send(new, 9, Some((applied_new, at(3))), 3);
+        assert_eq!(state(cap, 3), applied_new.phase);
+
+        select_native_perf_scoped(&ui, Some(context), Some(77), Some(selected(FpsLimit::Off)));
+        send(new, 9, Some((applied_new, at(3))), 4);
+        assert_eq!(state(FpsLimit::Off, 4), Unavailable);
+        let released = receipt(new.output_generation, 3, FpsLimit::Off, Restored);
+        send(new, 9, Some((released, at(5))), 5);
+        assert_eq!(state(FpsLimit::Off, 5), Restored);
+
+        retire_native_perf_drawer(&ui, context, 9);
+        begin_native_perf_drawer(&ui, 10);
+        select_native_perf_scoped(&ui, Some(context), Some(77), Some(selected(cap)));
+        send(new, 9, Some((applied_new, at(3))), 6);
+        assert_eq!(state(cap, 6), Unavailable);
+        let reopened = receipt(new.output_generation, 4, cap, Applied { sequence: 6 });
+        send(new, 10, Some((reopened, at(7))), 7);
+        assert_eq!(state(cap, 7), reopened.phase);
     }
 
     #[test]

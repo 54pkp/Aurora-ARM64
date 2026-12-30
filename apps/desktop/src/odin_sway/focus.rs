@@ -526,9 +526,12 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             }
             return None;
         }
-        // A process may not yet be inside its final launch scope at map time.
-        // A later real surface gets exactly the same ownership checks as a new one.
-        let late_map = !self.mapped.contains_key(&view.id)
+        // Native admission starts with window::new (or a reconnect snapshot).
+        // If ownership is late, late_native can complete that observed birth.
+        // A title, size or focus packet alone could belong to a withdrawn
+        // toplevel, even while its replacement shares the same live process.
+        let late_map = window["shell"] == "xwayland"
+            && !self.mapped.contains_key(&view.id)
             && matches!(change, "floating" | "title" | "fullscreen_mode" | "focus")
             && surface_role(window).is_some();
         // Sparse IPC events do not overwrite the last measured geometry. But a

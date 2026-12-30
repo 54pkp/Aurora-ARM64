@@ -243,8 +243,15 @@ pub(in crate::bigpicture) struct RecordingPolicyWarmKey {
 }
 
 type PolicyWarmResult=Result<GameRecordingPolicies,&'static str>;
+// Viewport IDs (including ROOT) repeat in independent egui contexts. One
+// tiny context-local receipt identifies the actual successful Manage; it
+// neither keeps a Context alive nor gives a passive paint any authority.
+fn policy_warm_surface_id(viewport:egui::ViewportId)->Id {
+    Id::unique(("recording-policy-warm-surface",viewport))
+}
 struct PolicyWarmPending {
     key:RecordingPolicyWarmKey,
+    surface:std::sync::Arc<()>,
     deadline:Instant,
     receiver:mpsc::Receiver<PolicyWarmResult>,
     result:Option<PolicyWarmResult>,
@@ -261,6 +268,18 @@ impl PolicyWarmPending {
             self.retired=true;
         }
         self.returned_frame=Some(frame);
+    }
+    // Each viewport has its own frame clock. A paint from another viewport
+    // is not a departure from this opener, nor proof of its direct return.
+    fn owns_surface(&self, viewport:egui::ViewportId, surface:Option<&std::sync::Arc<()>>)->bool {
+        viewport==self.key.viewport && surface.is_some_and(|local|std::sync::Arc::ptr_eq(local,&self.surface))
+    }
+    fn poll_from_viewport(&mut self, viewport:egui::ViewportId, surface:Option<&std::sync::Arc<()>>,
+        current:Option<RecordingPolicyWarmKey>, frame:u64, direct_return:bool, now:Instant)->bool
+    {
+        if !self.owns_surface(viewport,surface) {return false;}
+        self.observe(current,frame,direct_return,now);
+        self.collect()
     }
     fn collect(&mut self)->bool {
         if self.result.is_none() {
@@ -287,8 +306,10 @@ pub(in crate::bigpicture) fn start_recording_policy_warm(key:RecordingPolicyWarm
     if let Some(old)=slot.as_mut() {
         // Even a departed or timed-out read still owns the one worker slot
         // until it naturally completes; never pile up background disk reads.
-        if !old.collect(){old.retired|=old.key!=key;return;}
-        if old.key==key && !old.retired{return;}
+        let local=ctx.data(|d|d.get_temp::<std::sync::Arc<()>>(policy_warm_surface_id(key.viewport)));
+        let same=old.key==key && old.owns_surface(key.viewport,local.as_ref());
+        if !old.collect(){old.retired|=!same;return;}
+        if same && !old.retired{return;}
         *slot=None;
     }
     let (tx,receiver)=mpsc::sync_channel(1);
@@ -298,9 +319,11 @@ pub(in crate::bigpicture) fn start_recording_policy_warm(key:RecordingPolicyWarm
         // registry or recording lock. No manager init or stored value write.
         let result=read_game_recording_policy(key.owner);
         let _=tx.try_send(result);
-        repaint.request_repaint();
+        repaint.request_repaint_of(key.viewport);
     }).is_err(){return;}
-    *slot=Some(PolicyWarmPending{key,deadline:Instant::now()+Duration::from_secs(15),
+    let surface=std::sync::Arc::new(());
+    ctx.data_mut(|d|d.insert_temp(policy_warm_surface_id(key.viewport),surface.clone()));
+    *slot=Some(PolicyWarmPending{key,surface,deadline:Instant::now()+Duration::from_secs(15),
         receiver,result:None,returned_frame:None,retired:false});
 }
 
@@ -319,12 +342,14 @@ fn publish_policy_warm(cache:&Mutex<std::collections::BTreeMap<u64,PolicyWarmRes
 
 /// Only called by the real recording Properties body, never by the worker.
 /// If navigation/account changed, the worker result cannot become cache data.
-pub(in crate::bigpicture) fn poll_recording_policy_warm(current:Option<RecordingPolicyWarmKey>,frame:u64,direct_return:bool) {
+pub(in crate::bigpicture) fn poll_recording_policy_warm(ctx:&egui::Context,
+    current:Option<RecordingPolicyWarmKey>,frame:u64,direct_return:bool) {
     let Some(slot)=POLICY_WARM.get() else{return;};
     let Ok(mut slot)=slot.try_lock() else{return;};
     let Some(pending)=slot.as_mut() else{return;};
-    pending.observe(current,frame,direct_return,Instant::now());
-    if !pending.collect(){return;}
+    let viewport=ctx.viewport_id();
+    let surface=ctx.data(|d|d.get_temp::<std::sync::Arc<()>>(policy_warm_surface_id(viewport)));
+    if !pending.poll_from_viewport(viewport,surface.as_ref(),current,frame,direct_return,Instant::now()){return;}
     if pending.retired || GAME_RECORDING_POLICIES.get().is_some_and(|cache|publish_policy_warm(cache,pending)){*slot=None;}
 }
 
@@ -1264,7 +1289,7 @@ mod tests {
         let make=|| {
             let (tx,receiver)=mpsc::sync_channel(1);
             tx.try_send(Ok(BTreeMap::from([(42,P::RequestBackground)]))).ok().unwrap();
-            PolicyWarmPending{key,deadline:now+Duration::from_secs(15),receiver,result:None,returned_frame:None,retired:false}
+            PolicyWarmPending{key,surface:std::sync::Arc::new(()),deadline:now+Duration::from_secs(15),receiver,result:None,returned_frame:None,retired:false}
         };
         let cache=Mutex::new(BTreeMap::new());
         let mut pending=make();
@@ -1304,6 +1329,64 @@ mod tests {
         gap.observe(Some(key),3,true,now);
         assert!(gap.collect() && publish_policy_warm(&empty,&mut gap));
         assert!(empty.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn m26g_manage_readback_ignores_other_viewports_but_not_owner_departure() {
+        use super::{GameRecordingPolicy as P, PolicyWarmPending, RecordingPolicyWarmKey as Key,
+            publish_policy_warm};
+        use std::{collections::BTreeMap, sync::{Mutex, mpsc}, time::{Duration, Instant}};
+        let now = Instant::now();
+        let origin = egui::ViewportId::ROOT;
+        let surface = std::sync::Arc::new(());
+        let foreign_surface = std::sync::Arc::new(());
+        let other = egui::ViewportId::from_hash_of("other-properties-window");
+        let key = Key { owner: 7, login: 8, account_epoch: 9, app: 42, depth: 2,
+            return_visit: 11, viewport: origin };
+        let make = || {
+            let (tx, receiver) = mpsc::sync_channel(1);
+            (tx, PolicyWarmPending { key, surface: surface.clone(), deadline: now + Duration::from_secs(15),
+                receiver, result: None, returned_frame: None, retired: false })
+        };
+        let (tx, mut pending) = make();
+        // The second window may be signed out, show game 43, or even paint
+        // the same game. None can consume, publish or retire window one's read.
+        let foreign = Key { app: 43, viewport: other, ..key };
+        for current in [None, Some(foreign), Some(key)] {
+            assert!(!pending.poll_from_viewport(other, Some(&surface), current, 900, true, now));
+        }
+        // Another complete egui context can have the same ROOT and frame.
+        for local in [None, Some(&foreign_surface)] {
+            assert!(!pending.poll_from_viewport(origin, local, Some(key), 20, true, now));
+        }
+        assert!(!pending.retired && pending.returned_frame.is_none());
+        assert!(!pending.poll_from_viewport(origin, Some(&surface), Some(key), 20, true, now));
+        tx.send(Ok(BTreeMap::from([(42, P::RequestBackground), (43, P::Disabled)]))).unwrap();
+        assert!(!pending.poll_from_viewport(other, Some(&foreign_surface), None, 901, false, now));
+        assert!(pending.result.is_none() && pending.returned_frame == Some(20));
+        assert!(pending.poll_from_viewport(origin, Some(&surface), Some(key), 21, false, now));
+        let cache = Mutex::new(BTreeMap::new());
+        assert!(publish_policy_warm(&cache, &mut pending));
+        let stored = cache.lock().unwrap();
+        let policies = stored[&key.owner].as_ref().unwrap();
+        assert_eq!((policies[&42], policies[&43]), (P::RequestBackground, P::Disabled));
+
+        // Loss of authority or a different game in the actual opener still
+        // retires the result, as do an unproven Back and the existing deadline.
+        for (current, direct, elapsed) in [
+            (None, true, 0), (Some(Key { app: 43, ..key }), true, 0),
+            (Some(Key { account_epoch: 10, ..key }), true, 0), (Some(key), false, 0),
+            (Some(key), true, 15),
+        ] {
+            let (tx, mut denied) = make();
+            tx.send(Ok(BTreeMap::from([(42, P::RequestBackground)]))).unwrap();
+            assert!(denied.poll_from_viewport(origin, Some(&surface), current, 20, direct,
+                now + Duration::from_secs(elapsed)));
+            assert!(denied.retired);
+            let empty = Mutex::new(BTreeMap::new());
+            assert!(publish_policy_warm(&empty, &mut denied));
+            assert!(empty.lock().unwrap().is_empty());
+        }
     }
 
     #[test]

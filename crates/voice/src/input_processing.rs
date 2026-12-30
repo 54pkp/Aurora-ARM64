@@ -186,7 +186,10 @@ impl InputProcessor {
             // Respect attenuation, but include fader boosts in peak headroom.
             let cap = (0.96 / (peak * manual.max(1.0))).min(if voice { MAX_GAIN } else { 1.0 });
             let start = self.auto_gain.min(cap);
-            let desired = if voice { (TARGET_RMS / rms).clamp(MIN_GAIN, MAX_GAIN).min(cap) } else { 1.0 };
+            // Below the RMS floor a sparse impulse can still exhaust peak
+            // headroom after the manual fader. Bound both ends of the ramp.
+            let desired = if voice { (TARGET_RMS / rms).clamp(MIN_GAIN, MAX_GAIN) } else { 1.0 };
+            let desired = desired.min(cap);
             let approach = if desired < start { 0.55 } else { 0.08 };
             let end = start + (desired - start) * approach;
             self.auto_gain = end;
@@ -336,6 +339,71 @@ mod duplex_tests {
             DuplexFilters::default().echo(&mut fresh, &reference)
         );
         assert_eq!(actual, fresh);
+    }
+
+    #[test]
+    fn w52_noise_preserves_unaligned_dropouts_and_reprimes_after_digital_silence() {
+        let mut dsp = DuplexFilters::default();
+        for k in 0..12 {
+            dsp.noise(&mut sequence(18_201 + 57 * k, 0.025));
+        }
+        let mut partial = sequence::<FRAME>(341_005, 0.025);
+        for (i, x) in partial.iter_mut().enumerate() {
+            *x += if (i / 11) % 2 == 0 { -0.065 } else { 0.065 };
+        }
+        for (i, x) in partial[77..146].iter_mut().enumerate() {
+            *x = if i % 2 == 0 { 0.0 } else { -0.0 };
+        }
+        let dry = partial;
+        assert!(dsp.noise(&mut partial));
+        for (input, out) in dry[77..146].iter().zip(&partial[77..146]) {
+            assert_eq!(input.to_bits(), out.to_bits());
+        }
+
+        let mut silence = [-0.0; FRAME];
+        assert!(!dsp.noise(&mut silence));
+        assert!(silence.iter().all(|x| x.to_bits() == (-0.0_f32).to_bits()));
+        let mut cold = DuplexFilters::default();
+        let mut resumed = false;
+        for k in 0..12 {
+            let next = sequence::<FRAME>(100_019 + 57 * k, 0.008);
+            let (mut actual, mut expected) = (next, next);
+            let applied = dsp.noise(&mut actual);
+            assert_eq!(applied, cold.noise(&mut expected));
+            assert_eq!(actual, expected);
+            if k < 3 {
+                assert!(!applied);
+                assert_eq!(actual, next);
+            }
+            resumed |= applied;
+        }
+        assert!(resumed);
+    }
+
+    #[test]
+    fn w52_invalid_echo_window_keeps_mic_dry_and_forgets_the_previous_path() {
+        for bad in [f32::NAN, f32::INFINITY, 1.01] {
+            let mut dsp = DuplexFilters::default();
+            for k in 0..8 {
+                let reference = sequence(32_147 + 71 * k, 0.27);
+                assert!(dsp.echo(&mut echo_of(&reference), &reference));
+            }
+            let reference = sequence(728_591, 0.27);
+            let mut damaged = reference;
+            damaged[PLAYED_WINDOW - 1] = bad;
+            let near = sequence::<FRAME>(940_321, 0.20);
+            let mut dry = near;
+            assert!(!dsp.echo(&mut dry, &damaged));
+            assert_eq!(dry, near);
+            let echo = echo_of(&reference);
+            let mut actual = std::array::from_fn(|i| near[i] + echo[i]);
+            let mut expected = actual;
+            assert_eq!(
+                dsp.echo(&mut actual, &reference),
+                DuplexFilters::default().echo(&mut expected, &reference)
+            );
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]
@@ -514,6 +582,24 @@ mod tests {
         assert_eq!(render(&mut p, signal, 1.0), signal);
         p.configure(config);
         assert_eq!(render(&mut p, signal, 1.0), reference);
+    }
+
+    #[test]
+    fn w52_post_mute_subfloor_impulse_respects_manual_fader_peak_cap() {
+        let mut p = processor(NoiseGateLevel::Off, true);
+        let speech = [0.025; FRAME];
+        for _ in 0..30 {
+            render(&mut p, speech, 1.0);
+        }
+        for (i, level) in [(FRAME / 2, 0.245), (FRAME - 1, -0.245)] {
+            let mut impulse = [0.0; FRAME];
+            impulse[i] = level;
+            assert!(rms(&impulse) < FLOOR);
+            assert_eq!(render(&mut p, impulse, 0.0), [0.0; FRAME]);
+            let out = render(&mut p, impulse, 4.0);
+            assert!((out[i] - 0.96 * level.signum()).abs() < 1e-6);
+            assert!(out.iter().enumerate().all(|(j, x)| j == i || *x == 0.0));
+        }
     }
 
     #[test]

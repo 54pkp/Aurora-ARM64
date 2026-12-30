@@ -9887,12 +9887,22 @@ fn ambient_frame_key()->Id{Id::unique("ambient-root-foreground-frame")}
 #[cfg(all(target_os="linux",target_arch="aarch64"))]
 impl BigPicture {
     pub(crate) fn ambient_owner(&self,app:&SteamApp,ctx:&egui::Context)->Option<(u64,u64,u64,u64)>{
-        self.ambient_owner_view(app,ctx).ok()
+        let qam = self.quick_access.as_ref().is_some_and(|drawer| {
+            drawer.ambient_settings_presented(ctx, true)
+                || (drawer.ambient_settings_in_motion(ctx) && self.system.ambient_session_enabled())
+        });
+        self.ambient_owner_on_surface(app, ctx, qam).ok()
     }
 
     /// Same foreground/identity authority as ambient_owner, but expose why
     /// the surface cannot use its session. Never probe a disabled QA session.
     pub(in crate::bigpicture) fn ambient_owner_view(&self,app:&SteamApp,ctx:&egui::Context)
+        ->Result<(u64,u64,u64,u64),system::display_ergonomics::AmbientOwnerIssue>
+    {
+        self.ambient_owner_on_surface(app, ctx, false)
+    }
+
+    fn ambient_owner_on_surface(&self, app: &SteamApp, ctx: &egui::Context, quick_settings: bool)
         ->Result<(u64,u64,u64,u64),system::display_ergonomics::AmbientOwnerIssue>
     {
         use system::display_ergonomics::AmbientOwnerIssue as Issue;
@@ -9902,7 +9912,9 @@ impl BigPicture {
         if !app.ambient_root_foreground(ctx) || login==0 || !self.active || !self.is_steam_skin()
             || self.in_game() || self.playback!=Playback::Idle || app.state.playing.is_some()
             || app.state.launching.is_some() || self.is_shortcut_running() || self.magnifier_active
-            || self.menu.is_some() || self.quick_access.is_some() || self.reader_private_owner(ctx,app)
+            || self.menu.is_some() || (self.quick_access.is_some() && !quick_settings)
+            || (quick_settings && !quick_access::native_qam_uncovered(self, ctx))
+            || self.reader_private_owner(ctx,app)
             || app.recording_private_surface()
         {return Err(Issue::ForegroundRequired);}
         if qa_state::ui_enabled(ctx) {return Err(Issue::TestSession);}
@@ -10035,12 +10047,25 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         let stamp=(ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr());
         let retained=ui.is_visible() && ctx.current_pass_index()==0 && !ctx.will_discard()
             && ctx.data(|d|d.get_temp::<(u64,u64)>(ambient_frame_key()))==Some(stamp);
-        let owner=if retained {bp.ambient_owner(app,ctx)} else {None};
-        let display_page=matches!(bp.page(),Page::Settings) && bp.settings.is_section(settings::DISPLAY);
-        let (output,refreshing)=if owner.is_some() && (display_page || bp.system.ambient_session_enabled()){
+        let quick_settings = retained && bp.quick_access.as_ref()
+            .is_some_and(|drawer| drawer.ambient_settings_presented(ctx, false));
+        let transitioning = retained && !quick_settings && bp.system.ambient_session_enabled()
+            && bp.quick_access.as_ref().is_some_and(|drawer| drawer.ambient_settings_in_motion(ctx));
+        let owner = if retained {
+            bp.ambient_owner_on_surface(app, ctx, quick_settings || transitioning).ok()
+        } else { None };
+        let show_controls = quick_settings
+            || (bp.quick_access.is_none() && matches!(bp.page(),Page::Settings) && bp.settings.is_section(settings::DISPLAY));
+        let (output,refreshing)=if owner.is_some() && (show_controls || bp.system.ambient_session_enabled()){
             bp.ambient_output_status(ctx)
         }else{(None,false)};
-        bp.system.ambient_frame(owner,output,refreshing,display_page,ctx);
+        // Only a briefly moving launcher Quick Settings drawer can carry
+        // an already opted-in session without presenting its control. Pause
+        // writes until it settles; a definitively vetoed output still retires.
+        let (output, refreshing) = if transitioning && output.is_some() {
+            (None, true)
+        } else { (output, refreshing) };
+        bp.system.ambient_frame(owner,output,refreshing,show_controls,ctx);
     }
     // Keep anything that arrived meanwhile (it's empty unless Guide re-entered).
     bp.queued.append(&mut app.bigpicture.queued);
