@@ -1163,12 +1163,13 @@ impl Host {
         }
     }
     fn teardown(&mut self) {
-        // Close both ends immediately so the background runtime exits its
-        // select loop and tears down its Loader session, bridge sockets, and
-        // renderer child without blocking the UI thread.
+        // Close the runtime's biased termination branch first, before the
+        // action sender is dropped. Buffered inputs are not a new authority
+        // for a retiring renderer; its events.closed branch revokes the view,
+        // calls and approvals before consuming subsequent actions.
+        self.events.close();
         self.actions = None;
         self.back_pressure_until = None;
-        self.events.close();
         while self.events.try_recv().is_ok() {}
         self.pending_notices.clear();
         self.telemetry_retry_at = None;
@@ -1177,9 +1178,11 @@ impl Host {
         self.launch_options.rx.close();
         self.ui_actions.close();
         while self.ui_actions.try_recv().is_ok() {}
-        if let Ok(mut frame) = self.frames.try_lock() {
-            *frame = None;
-        }
+        // Detach this host's frame mailbox even if the worker currently
+        // holds its lock. Never block the draw thread or let a late frame
+        // become the retired host's next image. Clear the old box when free.
+        let frames=std::mem::take(&mut self.frames);
+        if let Ok(mut frame)=frames.try_lock(){*frame=None;}
         self.editor.cancel();
         self.keys.clear();
         self.image = None;
@@ -1627,7 +1630,45 @@ impl Host {
         if self.failure.is_some() {
             return self.take_renderer_recovery_focus();
         }
-        while let Some(event) = self.pending_notices.pop_front().or_else(|| self.events.try_recv().ok()) {
+        // Snapshot only the already waiting bounded batch. An Ask or
+        // keyboard request preceding a terminal notice in that same batch
+        // belongs to a view that has already ended. In particular, do not
+        // enqueue its pointer-cancel or editor response just to tear down
+        // the renderer immediately afterwards. Preserve the first terminal
+        // in its original order; live nonterminal notices keep their order.
+        for _ in 0..self.events.len(){
+            let Ok(notice)=self.events.try_recv() else{break;};
+            self.pending_notices.push_back(notice);
+        }
+        let disconnected=self.events.is_closed();
+        if disconnected{
+            // The sender may have posted Back/Failure and dropped between
+            // the initial length read and the closed check. Preserve that
+            // last terminal reason; the closed queue cannot grow anew.
+            for _ in 0..self.events.len(){
+                let Ok(notice)=self.events.try_recv() else{break;};
+                self.pending_notices.push_back(notice);
+            }
+        }
+        if let Some(index)=self.pending_notices.iter().position(|notice|
+            matches!(notice,Notice::Back|Notice::Failure(_))){
+            match self.pending_notices.remove(index){
+                Some(Notice::Back)=>{self.teardown();return Some(Navigation::Back);}
+                Some(Notice::Failure(f))=>{
+                    self.fail(f);
+                    return if f==Fault::Renderer{self.take_renderer_recovery_focus()}
+                        else{self.recoverable_focus().map(Navigation::Focus)};
+                }
+                _=>{}
+            }
+        }
+        // A disconnected renderer cannot receive any queued review or
+        // keyboard reply, even if its last nonterminal notices remain.
+        if disconnected{
+            self.fail(Fault::Renderer);
+            return self.take_renderer_recovery_focus();
+        }
+        while let Some(event) = self.pending_notices.pop_front() {
             if matches!(&event, Notice::Back | Notice::Failure(_) | Notice::Ask(_) | Notice::Keyboard(_)) {
                 self.back_pressure_until = None;
             }
@@ -1671,6 +1712,9 @@ impl Host {
             self.fail(Fault::Renderer);
             return self.take_renderer_recovery_focus();
         }
+        // Notices racing this snapshot belong to the next update. Ask the
+        // host to repaint even if their producer has not yet done so.
+        if !self.events.is_empty(){ctx.request_repaint();}
         let next = match self.frames.try_lock() {
             Ok(mut frame) => frame.take(),
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -4241,6 +4285,87 @@ mod tests {
         assert!(input2.is_closed());
         assert!(input2.is_empty());
         assert!(frames2.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn w52_decky_terminal_batch_revokes_without_posting_late_review_or_keyboard_input(){
+        let ctx=egui::Context::default();
+        let ask=||Notice::Ask(Review{id:23,method:"synthetic".into(),args:"[]".into(),
+            until:Instant::now()+Duration::from_secs(5),persistent:false,kind:ReviewKind::Request});
+        for failure in [false,true]{
+            let (mut h,events,input)=harness();
+            h.pointer=Some(touch::Contact::new([10,10],Rect::EVERYTHING));
+            h.gesture=Some(Instant::now());
+            h.bridge=Some(BridgeStatus::AuthorizedOnce);
+            h.focused_review=Some(11);
+            *h.frames.lock().unwrap()=Some(ColorImage::filled([2,2],Color32::WHITE));
+            // A telemetry/launch-option preflight may already have staged
+            // the Ask before the renderer posts its terminal notice.
+            h.pending_notices.push_back(ask());
+            assert!(events.try_send(Notice::Keyboard(json!({"id":99,"value":"fixture"}))).is_ok());
+            let terminal=if failure{Notice::Failure(Fault::Renderer)}else{Notice::Back};
+            let later=if failure{Notice::Back}else{Notice::Failure(Fault::Renderer)};
+            assert!(events.try_send(terminal).is_ok());
+            assert!(events.try_send(later).is_ok());
+            let nav=h.update(&ctx);
+            if failure{
+                assert!(matches!(nav,Some(Navigation::Focus(super::super::HOST_RECONNECT_FOCUS))));
+                assert_eq!(h.failure,Some(Fault::Renderer));
+            }else{
+                assert!(matches!(nav,Some(Navigation::Back)));
+                assert!(h.failure.is_none());
+            }
+            assert!(input.is_closed()&&input.is_empty()&&events.is_closed());
+            assert!(h.pending_notices.is_empty()&&h.reviews.is_empty()&&h.focused_review.is_none());
+            assert!(h.bridge.is_none()&&h.pointer.is_none()&&h.gesture.is_none()&&!h.editing());
+            assert!(h.frames.lock().unwrap().is_none()&&h.image.is_none());
+            assert!(h.actions.is_none());
+        }
+        // Live Ask is still an immediate pointer-cancel and a real review.
+        let (mut live,events,mut input)=harness();
+        live.pointer=Some(touch::Contact::new([10,10],Rect::EVERYTHING));
+        assert!(events.try_send(ask()).is_ok());
+        assert!(matches!(live.update(&ctx),Some(Navigation::Focus("decky-deny"))));
+        assert!(matches!(input.try_recv(),Ok(Action::Page(value))
+            if value["action"]=="pointer"&&value["data"]["kind"]=="cancel"));
+        assert!(input.is_empty()&&!input.is_closed());
+        assert_eq!(live.focused_review,Some(23));
+        assert!(live.pointer.is_none());
+        // A disconnected renderer with a last Ask cannot post a reply.
+        let (mut closed,events,input)=harness();
+        closed.pointer=Some(touch::Contact::new([10,10],Rect::EVERYTHING));
+        assert!(events.try_send(ask()).is_ok());
+        drop(events);
+        assert!(matches!(closed.update(&ctx),Some(Navigation::Focus(super::super::HOST_RECONNECT_FOCUS))));
+        assert_eq!(closed.failure,Some(Fault::Renderer));
+        assert!(input.is_closed()&&input.is_empty()&&closed.reviews.is_empty());
+        // An explicit Back posted just before the renderer drops its sender
+        // remains an ordinary Back rather than a disguised Renderer error.
+        let (mut back,events,input)=harness();
+        back.pointer=Some(touch::Contact::new([10,10],Rect::EVERYTHING));
+        assert!(events.try_send(ask()).is_ok());
+        assert!(events.try_send(Notice::Back).is_ok());
+        drop(events);
+        assert!(matches!(back.update(&ctx),Some(Navigation::Back)));
+        assert!(back.failure.is_none()&&input.is_closed()&&input.is_empty());
+    }
+
+    #[test]
+    fn w52_decky_teardown_detaches_a_busy_frame_mailbox_without_blocking(){
+        let (mut h,events,input)=harness();
+        let old=h.frames.clone();
+        let mut held=old.lock().unwrap();
+        *held=Some(ColorImage::filled([2,2],Color32::WHITE));
+        // The actor owns the old lock; terminal host teardown never waits.
+        h.teardown();
+        assert!(!Arc::ptr_eq(&old,&h.frames));
+        assert!(h.frames.lock().unwrap().is_none());
+        // A late actor write is now isolated from the detached host.
+        *held=Some(ColorImage::filled([2,2],Color32::BLACK));
+        drop(held);
+        assert!(h.frames.lock().unwrap().is_none());
+        assert!(events.is_closed()&&input.is_closed()&&input.is_empty());
+        assert!(h.image.is_none());
     }
 
     #[test]
