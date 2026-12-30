@@ -2888,8 +2888,9 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
         }
     }
     if job.read_default_interfaces && running() {
-        // Leave the per-link read's budget intact. This passive sample is not
-        // requested by the root, an AP picker, or a regular telemetry poll.
+        // Leave the per-link read's budget intact. This passive sample is only
+        // requested by visible Network Details or the Aurora Default Internet
+        // summary, never by an AP picker or a regular telemetry poll.
         let at = Instant::now();
         let deadline = at + ETHERNET_PROBE_BUDGET;
         backend.begin(deadline);
@@ -4955,7 +4956,8 @@ impl State {
             state.default_route_interfaces = self.report.default_route_interfaces.as_ref()
                 .filter(|(_, stamp)| now.checked_duration_since(stamp.at)
                     .is_some_and(|age| age < ETHERNET_VALID)
-                    && self.wifi_cutover.is_none_or(|edge| stamp.follows(edge)))
+                    && self.wifi_cutover.is_none_or(|edge| stamp.follows(edge))
+                    && self.network_details_wake_floor.is_none_or(|floor| stamp.new_detail_after(floor)))
                 .map(|(interfaces, _)| interfaces.clone())
                 .unwrap_or_default();
         }
@@ -6235,14 +6237,16 @@ impl SystemMonitor {
         ctx.request_repaint_after(ETHERNET_RECHECK);
     }
 
-    /// Existing slow worker, visible Network Details only. Global routing
-    /// reads have no dependency on Wi-Fi radio state or Ethernet selection.
+    /// Existing slow worker, visible Network Details or Aurora Default
+    /// Internet summary only. Global routing reads have no dependency on
+    /// Wi-Fi radio state or Ethernet selection.
     pub(crate) fn refresh_default_route_details(&mut self, ctx: &egui::Context) {
         self.update(Some(ctx), |s| {
             if !s.unavailable && !s.wifi_mutating()
                 && !s.active.read_default_interfaces && !s.queued.read_default_interfaces
                 && s.report.default_route_interfaces.as_ref().is_none_or(|(_, stamp)|
                     s.wifi_cutover.is_some_and(|edge| !stamp.follows(edge))
+                    || s.network_details_wake_floor.is_some_and(|floor| !stamp.new_detail_after(floor))
                     || stamp.at.elapsed() >= ETHERNET_RECHECK)
             {
                 s.queued.read_default_interfaces = true;
@@ -6573,6 +6577,109 @@ impl SystemMonitor {
                 wake.request_repaint_of(egui::ViewportId::ROOT);
             })
             .is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn offline_test_monitor() -> Self {
+        Self { started: true, ..Default::default() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_offline_network_details(
+        &self,
+        wifi: Wifi,
+        readback: Option<ScopedWifiReadback>,
+        defaults: Option<[Option<String>; 2]>,
+        at: Instant,
+        generation: u64,
+    ) {
+        let mut s = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let stamp = NetworkObservation { generation, at };
+        s.network_generation = generation;
+        s.refresh.last = Some(at);
+        s.report.health.wifi = wifi;
+        s.wifi_observation = Some(stamp);
+        s.report.wifi_route_details = readback.map(|group| (group, stamp));
+        s.network_details_at = Some(at);
+        s.report.default_route_interfaces = defaults.map(|interfaces| (interfaces, stamp));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_network_reads(&self) -> (bool, bool, bool) {
+        let s = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        (s.queued.read_default_interfaces, s.queued.read_wifi, s.queued.wifi.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_offline_default_route_observation(&self) {
+        let mut s = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.report.default_route_interfaces = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_offline_default_route_observation(&self, age: Duration) {
+        let mut s = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, stamp)) = s.report.default_route_interfaces.as_mut() {
+            if let Some(earlier) = stamp.at.checked_sub(age) {
+                stamp.at = earlier;
+            } else {
+                s.report.default_route_interfaces = None;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn complete_offline_default_route_read(
+        &self,
+        interfaces: [Option<String>; 2],
+        at: Instant,
+    ) -> (bool, bool) {
+        let mut s = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (job, audio_gen, light_gen) = s.next_slow();
+        let (read_default, read_wifi) = (job.read_default_interfaces, job.read_wifi);
+        let report = Report {
+            network_generation: job.network_generation,
+            default_route_interfaces: read_default.then(|| (
+                interfaces,
+                NetworkObservation { generation: job.network_generation, at },
+            )),
+            ..Report::default()
+        };
+        s.complete_slow(report, audio_gen, light_gen);
+        (read_default, read_wifi)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn offline_cached_at(&self, now: Instant) -> SystemStatus {
+        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).cached_at(now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retire_offline_network_details_on_wake(&self, at: Instant) {
+        let mut s = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.retire_network_details_on_wake(at);
+        s.report.default_route_interfaces = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_offline_default_route_report(
+        &self,
+        generation: u64,
+        interfaces: [Option<String>; 2],
+        at: Instant,
+    ) {
+        let mut s = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let job = Job {
+            read_default_interfaces: true,
+            network_generation: generation,
+            ..Job::default()
+        };
+        let report = Report {
+            network_generation: generation,
+            default_route_interfaces: Some((interfaces, NetworkObservation { generation, at })),
+            ..Report::default()
+        };
+        s.complete_job(job, report, None);
     }
 }
 

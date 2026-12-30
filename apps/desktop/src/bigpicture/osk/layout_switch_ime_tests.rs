@@ -308,7 +308,7 @@ fn m26j_held_triggers_retire_across_layout_candidate_emoji_and_reopen() {
     let neutral = [client::TouchpadFinger::default(); 2];
     let frame = |n| (egui::ViewportId::ROOT, n);
 
-    for boundary in 0..4 {
+    for boundary in 0..5 {
         let mut state = w41_steam_fixture();
         state.allow_pinyin(true);
         state.apply_preferences(OskPreferences {
@@ -319,6 +319,10 @@ fn m26j_held_triggers_retire_across_layout_candidate_emoji_and_reopen() {
         let target = Id::unique(("m26j-trigger-owner", boundary));
         state.sync_target(target, "existing draft");
         preedit(&mut state, "ni");
+        if boundary == 4 {
+            state.set_steam_extra_page(SteamExtraPage::Emoji);
+            assert!(state.extra_spelling.is_some());
+        }
 
         state.update_touchpads(live, true);
         assert_eq!(state.trigger_click.plan(frame(1), true, [true; 2], live),
@@ -334,6 +338,11 @@ fn m26j_held_triggers_retire_across_layout_candidate_emoji_and_reopen() {
             3 => {
                 state.reset_focus();
                 state.sync_target(target, "existing draft");
+            }
+            4 => {
+                state.switch_layout_from_globe(&m5_steam_context());
+                assert_eq!(state.current_language(), En);
+                assert!(state.extra_spelling.is_none());
             }
             _ => unreachable!(),
         }
@@ -355,5 +364,173 @@ fn m26j_held_triggers_retire_across_layout_candidate_emoji_and_reopen() {
             ([false; 2], [true; 2]), "no egui re-pass replay");
         assert_eq!(state.trigger_click.plan(frame(4), true, [false, true], live),
             ([false, true], [false, true]), "a later distinct trigger is accepted");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn w53_render(
+    ctx: &egui::Context,
+    textures: &mut crate::test_textures::FrameTextures,
+    state: &mut OskState,
+    target: Id,
+    text: &mut String,
+    screen: Rect,
+    scale: f32,
+    now: f64,
+    input: OskInput,
+) -> (Option<GlobeLayoutSwitch>, Vec<egui::epaint::ClippedShape>) {
+    let mut input = Some(input);
+    let mut receipt = None;
+    let mut actions = Vec::new();
+    let mut output = ctx.run_ui(egui::RawInput {
+        screen_rect: Some(screen), time: Some(now), ..Default::default()
+    }, |ui| {
+        if let Some(input) = input.take() {
+            state.route_activity_ime(ctx, target);
+            edit_template_search_physical(state, text, ctx, false);
+            state.observe_activity_selection(ctx, target);
+            state.set_confirm_down(input.confirm);
+            actions = draw_overlay(state, ui, &Theme::default(), scale, screen, now, "Search", input);
+            receipt = state.take_globe_switch(ctx);
+        }
+    });
+    textures.finish(&mut output);
+    assert!(actions.is_empty(), "{actions:?}");
+    (receipt, output.shapes)
+}
+
+#[test]
+fn w53_emoji_language_control_never_inserts_space_or_replays_candidate() {
+    use OskInputLanguage::{EnUsQwerty as En, ZhCnPinyin as Zh};
+    let idle = OskInput::default();
+    for scale in [1.0, 1.5] {
+        for layouts in [vec![Zh, En], vec![Zh]] {
+            let multi = layouts.len() > 1;
+            let ctx = m5_steam_context();
+            let mut state = w41_steam_fixture();
+            state.allow_pinyin(true);
+            state.apply_preferences(OskPreferences {
+                enabled_languages: layouts,
+                current_layout: Some(Zh),
+                scale_pct: 125,
+                trigger_clicks: true,
+                ..Default::default()
+            });
+            let target = Id::unique("w53-emoji-layout-synthetic-owner");
+            let mut draft = "AabcdZ".to_owned();
+            state.sync_target(target, &draft);
+            state.caret = 1;
+            state.chat_selection = Some(ChatSelection {
+                anchor: 5, active: 1, revision: Id::new(&draft),
+            });
+            preedit(&mut state, "shi");
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+            let mut tick = |state: &mut OskState, draft: &mut String, now, input|
+                w53_render(&ctx, &mut textures, state, target, draft, screen, scale / 1.25, now, input).0;
+            assert!(tick(&mut state, &mut draft, 1.0, idle).is_none());
+            assert!(tick(&mut state, &mut draft, 1.1, idle).is_none());
+
+            state.focus.current = Some(SteamExtraPage::Emoji.entry_id());
+            assert!(tick(&mut state, &mut draft, 1.2,
+                OskInput { confirm: true, rt: true, ..Default::default() }).is_none());
+            assert_eq!(state.steam_extra_page, SteamExtraPage::Emoji);
+            assert!(!state.composing() && state.extra_spelling.is_some());
+            assert!(tick(&mut state, &mut draft, 1.3, idle).is_none());
+            let language = emoji_layout_key_id();
+            let space = super::tests::w41_cap_rect(&state, Id::unique(("bp-osk-k", 4usize, 2usize)));
+            assert_eq!(state.focus.exists(language), multi);
+            if !multi {
+                assert_eq!(state.current_language(), Zh);
+                assert!(state.extra_spelling.is_some(), "no fake language action for one layout");
+                continue;
+            }
+            let cap = super::tests::w41_cap_rect(&state, language);
+            assert!(cap.is_positive() && space.is_positive() && cap.right() < space.left());
+            // A held reticle from this visit cannot lend a release+RT to the
+            // replacement QWERTY keyboard or fall through to Submit.
+            let pad = client::TouchpadFinger { down: true, click: false, x: 0.5, y: 0.5 };
+            state.update_touchpads([Default::default(), pad], true);
+            state.focus.current = Some(language);
+            let revision = state.native_layout_revision;
+            let receipt = tick(&mut state, &mut draft, 1.4,
+                OskInput { confirm: true, rt: true, y: true, ..Default::default() })
+                .expect("explicit, visible language action");
+            assert_eq!((receipt.from, receipt.to), (Zh, En));
+            assert_eq!(state.native_layout_revision, revision.wrapping_add(1));
+            assert_eq!(state.steam_extra_page, SteamExtraPage::Keyboard);
+            assert!(!state.composing() && state.extra_spelling.is_none());
+            state.update_touchpads(Default::default(), true);
+            let mut release = OskInput::default();
+            release.handle_press(super::super::input::Press::Rt, false);
+            assert!(tick(&mut state, &mut draft, 1.5, release).is_none());
+            assert_eq!(state.current_language(), En);
+            assert_eq!(state.native_layout_revision, revision.wrapping_add(1));
+            assert_eq!(draft, "AabcdZ");
+            let selection = state.chat_selection.expect("unchanged reverse selection");
+            assert_eq!((selection.anchor, selection.active), (5, 1));
+        }
+    }
+}
+
+#[test]
+fn w53_pinyin_narrow_preedit_keeps_edit_tail_and_limit_receipt() {
+    use OskInputLanguage::ZhCnPinyin as Zh;
+    // Drive the real OSK X hold across capacity at narrow widths. The
+    // companion measured painter test isolates the same 300/460 rail.
+    for (width, scale) in [(300.0, 1.5), (460.0, 1.875)] {
+        let ctx = m5_steam_context();
+        let mut state = w41_steam_fixture();
+        state.allow_pinyin(true);
+        state.apply_preferences(OskPreferences {
+            enabled_languages: vec![Zh],
+            current_layout: Some(Zh),
+            scale_pct: 125,
+            ..Default::default()
+        });
+        let target = Id::unique("w53-pinyin-capacity-owner");
+        let mut draft = "AabcdZ".to_owned();
+        state.sync_target(target, &draft);
+        state.caret = 1;
+        state.chat_selection = Some(ChatSelection {
+            anchor: 5, active: 1, revision: Id::new(&draft),
+        });
+        let raw = format!("{}shiz", "shi'".repeat(15));
+        preedit(&mut state, &raw);
+        assert!(state.pinyin.at_capacity());
+        let idle = OskInput::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 1080.0));
+        let mut tick = |state: &mut OskState, draft: &mut String, now, input|
+            w53_render(&ctx, &mut textures, state, target, draft, screen, scale / 1.25, now, input).1;
+        let _ = tick(&mut state, &mut draft, 1.0, idle);
+        let filled = tick(&mut state, &mut draft, 1.1, idle);
+        assert_eq!(state.pinyin.preedit(), raw);
+        let candidate = super::tests::w41_cap_rect(&state, Id::unique(("bp-osk-pinyin", 2usize)));
+        let limit = t!("Pinyin limit reached");
+        let has_ink = |shapes: &[egui::epaint::ClippedShape], label: &dyn Fn(&str) -> bool| {
+            shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(ink)
+                if shape.clip_rect.right() <= candidate.left()
+                    && (shape.clip_rect.center().y - candidate.center().y).abs() < 0.01
+                    && shape.clip_rect.contains_rect(ink.galley.mesh_bounds.translate(ink.pos.to_vec2()))
+                    && !ink.galley.elided && label(ink.galley.text())))
+        };
+        let warning = |label: &str| label == "!" || label == limit;
+        assert!(has_ink(&filled, &warning), "visible, separately clipped limit receipt");
+        assert!(has_ink(&filled, &|label| label.ends_with('z')), "at-cap active letter");
+        state.set_launcher_osk_x_down(true);
+        let _ = tick(&mut state, &mut draft, 2.0, OskInput { x: true, ..Default::default() });
+        assert!(!state.pinyin.at_capacity());
+        assert_eq!(state.pinyin.preedit(), &raw[..raw.len() - 1]);
+        let repeated = tick(&mut state, &mut draft, 2.5, idle);
+        // Paint precedes the dispatched repeat in this same production frame.
+        assert!(!has_ink(&repeated, &warning), "do not retain a stale saturation receipt");
+        assert!(has_ink(&repeated, &|label| label.ends_with('i')), "post-limit active letter");
+        assert_eq!(state.pinyin.preedit(), &raw[..raw.len() - 2]);
+        state.set_launcher_osk_x_down(false);
+        let _ = tick(&mut state, &mut draft, 3.0, idle);
+        assert_eq!(state.pinyin.preedit(), &raw[..raw.len() - 2]);
+        assert_eq!(draft, "AabcdZ");
+        assert_eq!(state.activity_selection_range(&draft), Some(1..5));
     }
 }

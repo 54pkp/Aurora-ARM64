@@ -969,7 +969,14 @@ impl LauncherToastStack {
         else { self.bounded(ctx, notices, band) }
     }
 
+    #[cfg(test)]
     fn paint(&self, ctx: &egui::Context, cards: Vec<LauncherToastCard>, band: Rect, reduced: bool) {
+        self.paint_with_overflow(ctx, cards, band, reduced, 0);
+    }
+
+    fn paint_with_overflow(&self, ctx: &egui::Context, cards: Vec<LauncherToastCard>, band: Rect,
+        reduced: bool, live_count: usize,
+    ) {
         let gap = 8.0 * self.scale;
         let height = cards.iter().map(|card| card.height).sum::<f32>()
             + gap * cards.len().saturating_sub(1) as f32;
@@ -978,12 +985,18 @@ impl LauncherToastStack {
             .intersect(self.viewport);
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground,
             egui::Id::unique(("w47-bounded-launcher-toasts", ctx.viewport_id())))).with_clip_rect(clip);
+        let mut drawn = 0usize;
+        let mut painted = Rect::NOTHING;
         for card in cards {
             let Some(pose) = SteamToastPose::for_frame(ctx, card.elapsed, crate::app::Toast::DURATION_MS,
                 self.corner, reduced) else { break };
             let rect = Rect::from_min_size(pos2(band.left() + pose.dx, y), vec2(band.width(), card.height));
             let p = painter.with_clip_rect(clip.intersect(rect));
             let alpha = pose.alpha;
+            if alpha > 0.0 && rect.intersect(clip).is_positive() {
+                drawn += 1;
+                painted = painted.union(rect.translate(vec2(-pose.dx, 0.0)));
+            }
             let radius = paint::radius(4.0 * self.scale);
             painter.add(Shadow { offset: [0, (8.0 * self.scale).round() as i8],
                 blur: (24.0 * self.scale).round() as u8, spread: 0,
@@ -1004,6 +1017,9 @@ impl LauncherToastStack {
             }
             y += card.height + gap;
         }
+        crate::shell::paint_toast_overflow_count(&painter, live_count.saturating_sub(drawn),
+            band, painted, self.corner, gap, 14.0 * self.scale * self.text,
+            COLOR_PANEL_BG, SpPalette::HIGH_EMPHASIS, &[]);
     }
 }
 
@@ -1127,7 +1143,7 @@ pub(crate) fn handle_launcher_toast_overflow(
                 }
             }
         }
-        stack.paint(ctx, cards, band, reduced);
+        stack.paint_with_overflow(ctx, cards, band, reduced, crate::shell::live_toast_count(&app.toasts, now));
     }
     true
 }
@@ -2122,6 +2138,40 @@ mod tests {
         let chord = compute_chord_sheet_layout_with_entries(nan_vp, &xbox_chords);
         assert!(rect_is_finite(chord.modal_rect));
         assert_non_negative(chord.modal_rect, "nan chord modal");
+    }
+
+    #[test]
+    fn w53_bounded_launcher_count_uses_only_the_room_left_after_cards() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 500.0));
+        for (index, band_height, expected) in [(0, 90.0, false), (1, 170.0, true)] {
+            let band = Rect::from_min_size(pos2(280.0, 80.0), vec2(410.0, band_height));
+            let stack = LauncherToastStack { viewport, width: 410.0,
+                scale: 1.5, text: 1.0, corner: Align2::RIGHT_TOP };
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(viewport), time: Some(1.0 + f64::from(index)), ..Default::default()
+            }, |ui| {
+                let card = stack.card(ui.ctx(), &LauncherToastCopy {
+                    title: "First receipt".into(), body: String::new(), elapsed: 800
+                }, 2, 2);
+                let room = Rect::from_min_size(band.min, vec2(band.width(),
+                    if expected { band.height() } else { card.height + 12.0 }));
+                stack.paint_with_overflow(ui.ctx(), vec![card], room, true, 5);
+            });
+            textures.with_frame(&mut out, |frame, out| {
+                let texts: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if shape.clip_rect.is_positive() => Some(t),
+                    _ => None,
+                }).collect();
+                assert!(texts.iter().any(|t| t.galley.job.text == "First receipt"));
+                assert_eq!(texts.len(), if expected { 2 } else { 1 });
+                assert!(texts.iter().all(|t| band.contains_rect(t.visual_bounding_rect())));
+                assert!(ctx.tessellate(out.shapes.clone(), out.pixels_per_point).iter().any(|primitive|
+                    matches!(&primitive.primitive, egui::epaint::Primitive::Mesh(mesh)
+                        if !mesh.indices.is_empty() && frame.image(mesh.texture_id).is_some())));
+            });
+        }
     }
 
     #[test]
