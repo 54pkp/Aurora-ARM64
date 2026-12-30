@@ -4,14 +4,17 @@
                 recording_property_presentation_scope, recording_property_presentation_is_current,
                 recording_property_policy_hold, recording_property_policy_offered, recording_property_feedback,
                 recording_property_stack, recording_property_info_layout, recording_property_exit_focus,
-                recording_replay_instruction, recording_property_input_pass, recording_live_label, recording_save_status,
+                recording_property_stale_focus_target, recording_property_policy_detail,
+                recording_policy_option_label, recording_property_hotkey_info,
+                recording_property_recent_shortcut, recording_replay_instruction_with_shortcut,
+                recording_property_input_pass, recording_live_label, recording_save_status,
                 recording_storage_issue,
                 recording_property_action_layout, recording_property_review_visible, RecordingPropertyActionLayout,
                 recording_property_replay_retention, RecordingPropertyPickerParent, RecordingPropertyPickerWitness,
                 try_recording_property_config, try_recording_property_snapshot,
                 recording_property_unknown, RecordingPropertyAvailability,
                 recording_property_presentation, RecordingPropertyPresentation,
-                recording_property_off_saved_choice, recording_property_off_feedback, recording_property_card_cue,
+                recording_property_off_feedback, recording_property_card_cue,
                 try_recording_property_policy, RecordingPolicyWarmKey, poll_recording_policy_warm,
                 start_recording_policy_warm, PropertyManualAction, PropertyDiscardReview,
                 PropertyDiscardReturn, property_discard_review_key, property_discard_key,
@@ -30,7 +33,7 @@
                 app:id,depth,return_visit,viewport:ui.ctx().viewport_id(),
             };
             let returned_to_opener=bp.focus.current==Some(Id::unique(("bp-game-recording-settings",id)))
-                && f.now>=bp.page_since && f.now-bp.page_since<=0.5;
+                && f.now>=bp.page_since && f.now-bp.page_since<=1.5;
             poll_recording_policy_warm(ui.ctx(),owner.filter(|_| !f.app.demo && !f.app.exiting
                 && property_view_clear(bp,ui,id,has_inline_confirm))
                 .map(|owner|warm_key(owner,bp.page_focus_epoch,bp.stack.len())),frame,returned_to_opener);
@@ -54,12 +57,7 @@
             let preference = recording_preference_readout(global_mode, policy);
             let mode = preference.effective;
             let title = if master_off {t!("Background recording")} else {t!("Recording mode")};
-            let options = GameRecordingPolicy::OPTIONS.map(|choice| match choice {
-                GameRecordingPolicy::Inherit => t!("Use global settings"),
-                GameRecordingPolicy::Disabled => t!("Off"),
-                GameRecordingPolicy::RequestManual => t!("Manual recording"),
-                GameRecordingPolicy::RequestBackground => t!("Background recording"),
-            });
+            let options = GameRecordingPolicy::OPTIONS.map(recording_policy_option_label);
             let policy_id = Id::unique(("bp-game-recording-policy", id));
             let settings_id = Id::unique(("bp-game-recording-settings", id));
             let key = super::super::recording_policy_dropdown_key();
@@ -317,8 +315,23 @@
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             }
             let fallback = if policy_ready { policy_id } else { settings_id };
-            if !policy_ready && bp.focus.current == Some(policy_id) {
-                reset_recording_focus(&mut bp.focus, view_clear.then_some(fallback));
+            let media_id = Id::unique(("bp-game-recording-media", id));
+            #[cfg(target_os = "linux")]
+            let media_available = !master_off
+                && property_link_policy::available(f.app.demo, f.app.state.steam_id, id, f.app.state.online()).0;
+            #[cfg(not(target_os = "linux"))]
+            let media_available = false;
+            if let Some(next_focus) = recording_property_stale_focus_target(
+                bp.focus.current, view_clear, policy_ready, media_available, policy_id, settings_id, media_id,
+            ) {
+                if !policy_ready {
+                    ui.ctx().data_mut(|d| d.remove::<CompleteRowInput>(policy_id.with("complete-row-input")));
+                }
+                if !media_available {
+                    ui.ctx().data_mut(|d| d.remove::<CompleteRowInput>(media_id.with("complete-row-input")));
+                }
+                reset_recording_focus(&mut bp.focus, next_focus);
+                ui.ctx().request_repaint();
             }
             // The sealed manual actor, exact projected ticket and current
             // policy/launch/visit all have to agree, including the current
@@ -605,19 +618,11 @@
                 .map(|scope| scope.with(runtime_scope));
             // A display-only read of already cached policy is allowed even
             // if the independent runtime projection was unavailable.
-            let saved_off_choice = recording_property_off_saved_choice(master_off,
-                observed_policy.or_else(|| master_off.then(|| try_recording_property_policy(owner,id)).flatten()));
-            let saved_off_label = saved_off_choice.and_then(|choice|
-                GameRecordingPolicy::OPTIONS.iter().position(|&value| value == choice))
-                .map(|index| (t!("Saved recording preference"), options[index]));
-            // A real Inherit choice still tells the user what the global
-            // setting resolves to, without repeating the Manage status row.
-            let inherited_mode_label = (presentation == RecordingPropertyPresentation::GamePolicy
-                && policy == Ok(GameRecordingPolicy::Inherit)).then(|| match mode {
-                    RecordingMode::Off => t!("Off"),
-                    RecordingMode::Manual => t!("Manual"),
-                    RecordingMode::Background => t!("Background"),
-                }).map(|label| (t!("Recording mode"), label));
+            let policy_detail = recording_property_policy_detail(
+                presentation,
+                global_mode,
+                observed_policy.or_else(|| master_off.then(|| try_recording_property_policy(owner, id)).flatten()),
+            );
             let policy_act = if odin_body || master_off {
                 let p = ui.painter();
                 let pad = (12.0 * s).min(width * 0.08);
@@ -630,7 +635,10 @@
                 else if policy.is_err() {
                     t!("Capture settings unavailable")
                 } else { t!("Unavailable") };
-                let cue = recording_property_card_cue(cue_base, saved_off_label.or(inherited_mode_label));
+                let cue = recording_property_card_cue(
+                    cue_base,
+                    policy_detail.as_ref().map(|(label, detail)| (*label, detail.as_str())),
+                );
                 let value_w = paint::text_width(p, policy_value, title_font.clone());
                 let well_w = (if policy_ready { (value_w + 48.0 * s).clamp(250.0 * s, 290.0 * s) }
                     else { 250.0 * s }).min(inner * 0.5);
@@ -781,7 +789,7 @@
             };
 
             if !odin_body && !master_off {
-                if let Some((label, detail)) = inherited_mode_label {
+                if let Some((label, detail)) = &policy_detail {
                     y = paint_recording_info(ui, y, label, detail);
                 }
             }
@@ -1060,11 +1068,22 @@
                 ui.ctx().data_mut(|d| d.remove::<CompleteRowInput>(cancel_id.with("complete-row-input")));
                 if bp.focus.current == Some(cancel_id) {
                     reset_recording_focus(&mut bp.focus, view_clear.then_some(fallback));
+                    ui.ctx().request_repaint();
                 }
             }
+            let recent_shortcut = (presentation == RecordingPropertyPresentation::GamePolicy && property_available)
+                .then(|| recording_property_recent_shortcut(f.app, owner))
+                .flatten();
             if runtime_current {
-                if let Some((label, value)) = recording_replay_instruction(ctl.app_id, mode, state, source, receipt) {
-                    y = paint_recording_info(ui, y, label, value);
+                if let Some((label, value)) = recording_replay_instruction_with_shortcut(
+                    ctl.app_id, mode, state, source, receipt, recent_shortcut.as_deref(),
+                ) {
+                    y = paint_recording_info(ui, y, label, &value);
+                }
+            }
+            if presentation == RecordingPropertyPresentation::GamePolicy && property_available && mode != RecordingMode::Off {
+                if let Some((label, value)) = recording_property_hotkey_info(f.app, owner, mode) {
+                    y = paint_recording_info(ui, y, &label, &value);
                 }
             }
 
@@ -1089,31 +1108,24 @@
                 y = paint_recording_info(ui, y, t!("Local recording options"), local_hint);
             }
             #[cfg(target_os = "linux")]
-            if master_off {
-                // The direct shortcut is consolidated into Manage. Retire
-                // any previous gallery gesture/focus on this paint; Manage
+            if !media_available {
+                // Retire any previous gallery gesture on this paint; Manage
                 // and the existing game-details/main-menu Media paths remain.
-                let media_id=Id::unique(("bp-game-recording-media",id));
                 ui.ctx().data_mut(|d| d.remove::<CompleteRowInput>(media_id.with("complete-row-input")));
-                if bp.focus.current==Some(media_id) {
-                    reset_recording_focus(&mut bp.focus, view_clear.then_some(settings_id));
-                }
-            } else if property_link_policy::available(f.app.demo, f.app.state.steam_id, id, f.app.state.online()).0 {
+            } else {
                 let media_act = if odin_body {
                     let label=t!("Screenshots and game clips");
                     let value=Some(t!("Open"));
                     let layout=action_layout(ui,label,value);
                     let r = Rect::from_min_size(pos2(left, y), vec2(width, layout.height));
                     y += layout.height + card_gap;
-                    let row_id=Id::unique(("bp-game-recording-media",id));
-                    guarded_complete_property_row(ui,&mut bp.focus,row_id,r,clip,preference_scope.filter(|_|clean_input),|ui,focus|
-                        paint_action(ui,focus,row_id,r,label,value,&layout))
+                    guarded_complete_property_row(ui,&mut bp.focus,media_id,r,clip,preference_scope.filter(|_|clean_input),|ui,focus|
+                        paint_action(ui,focus,media_id,r,label,value,&layout))
                 } else {
                     let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
                     y += row_h;
-                    let row_id=Id::unique(("bp-game-recording-media",id));
-                    guarded_complete_property_row(ui,&mut bp.focus,row_id,r,clip,preference_scope.filter(|_|clean_input),|ui,focus|
-                        primitives::sp_row_action(ui,focus,row_id,r,clip,t!("Screenshots and game clips"),
+                    guarded_complete_property_row(ui,&mut bp.focus,media_id,r,clip,preference_scope.filter(|_|clean_input),|ui,focus|
+                        primitives::sp_row_action(ui,focus,media_id,r,clip,t!("Screenshots and game clips"),
                             None,None,false,s).activated)
                 };
                 if media_act {
