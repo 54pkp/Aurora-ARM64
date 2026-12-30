@@ -339,6 +339,8 @@ fn account_event(event: &Event) -> bool {
             | Notifications(_)
             | NotificationAccess { .. }
             | NotificationsArrived(_)
+            | NotificationPopupOffer { .. }
+            | NotificationPopupRetired
             | AchievementUnlocks { .. }
             | GameAchievementsUnlocked { .. }
             | CloudPending(_)

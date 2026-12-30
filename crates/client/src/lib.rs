@@ -149,7 +149,7 @@ pub use wishlist_categories::{
 #[doc(hidden)]
 pub use session::notifications::NotificationPreferencesRequest;
 pub use session::notifications::{
-    NotificationDelivery, NotificationPreference, NotificationPreferenceResult,
+    NotificationDelivery, NotificationPopupProof, NotificationPreference, NotificationPreferenceResult,
     NotificationPreferencesError, NotificationPreferencesSnapshot, NotificationPreferencesState,
     ConfirmedEmailOptionChange, EmailOption, EmailOptionsAvailability, EmailOptionsError,
     EmailOptionsResult, EmailOptionsSnapshot, EmailOptionsState, EmailOptionsWatch,
@@ -2924,8 +2924,12 @@ pub enum Event {
         ticket: std::sync::Weak<()>, ids: Vec<u64> },
     NotificationReadPending(NotificationReadRequest),
     NotificationReadReceipt { request: NotificationReadRequest, confirmed: bool },
-    /// New notifications just arrived (for a toast).
+    /// Legacy arrival data without presentation authority; never an inbox update.
     NotificationsArrived(Vec<model::Notification>),
+    /// Preview only; the authoritative Feed refresh is independent.
+    NotificationPopupOffer { proof: NotificationPopupProof, rows: Vec<model::Notification> },
+    /// Repaint after a popup-only witness has retired; not an inbox mutation.
+    NotificationPopupRetired,
     SupportTickets(Result<Vec<model::SupportTicket>, String>),
     SupportTicket { id: String, result: Result<Vec<model::SupportMessage>, String> },
     AccountSecurity(Result<model::AccountSecurity, String>),

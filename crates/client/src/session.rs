@@ -14998,7 +14998,9 @@ impl Online {
                     self.group_read_scope.changed();
                 } else if matches!(name.as_str(), "SteamNotificationClient.PreferencesUpdated#1" | "SteamNotificationClient.PreferencesUpdated") {
                     let scope = self.notification_preferences_scope();
-                    self.notification_preferences.preferences_updated(&p, scope, &self.conn);
+                    if self.notification_preferences.preferences_updated(&p, scope, &self.conn) {
+                        sink(Event::NotificationPopupRetired);
+                    }
                 } else if name.starts_with("SteamNotificationClient.NotificationsReceived") {
                     let scope = self.notification_preferences_scope();
                     if self.notification_preferences.receive_push(&p, scope, &self.conn, sink)? {

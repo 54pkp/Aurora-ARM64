@@ -1684,7 +1684,7 @@ impl State {
             Event::NotificationReadPending(request) => self.note_notification_queued(request.clone()),
             Event::NotificationReadReceipt { request, confirmed } =>
                 self.note_notification_receipt(request.clone(), *confirmed),
-            Event::NotificationsArrived(_) => {}
+            Event::NotificationsArrived(_) | Event::NotificationPopupOffer { .. } | Event::NotificationPopupRetired => {}
             Event::SupportTickets(r) => self.support_tickets = Some(r.clone()),
             Event::AccountSecurity(r) => self.account_security = Some(r.clone()),
             Event::Purchases { more, result } => match (more, &mut self.purchases, result) {

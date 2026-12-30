@@ -87,6 +87,20 @@ impl NotificationPreferencesSnapshot {
     }
 }
 
+/// A revocable receipt for account popup presentation only. Holding it
+/// never owns the actor's lifetime or authorizes an inbox operation.
+#[derive(Clone, Debug)]
+pub struct NotificationPopupProof {
+    scope: Scope,
+    witness: Weak<()>,
+}
+
+impl NotificationPopupProof {
+    pub fn is_current(&self, owner: SteamId, login_epoch: u64) -> bool {
+        self.scope.belongs(owner, login_epoch) && self.witness.strong_count() != 0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NotificationPreferencesError {
     NotCurrent,
@@ -343,6 +357,9 @@ pub(super) struct Gate {
     // Same authenticated account, independently of any preferences watch
     // and independently of the transport's read/write revocation.
     previews: crate::notify::PreviewHistory,
+    // Independent of Feed and its own refresh ticket. The desktop queue
+    // only holds weak receipts from the matching popup preference revision.
+    preview_revision: Option<(Scope, Arc<()>)>,
 }
 
 impl Gate {
@@ -354,6 +371,7 @@ impl Gate {
     fn retire_delivery(&mut self) {
         use NotificationPreferencesError::NotCurrent;
         self.scope = None;
+        self.preview_revision = None;
         if let Some(send) = self.unsent_write.take() {
             send.store(false, Ordering::Release);
         }
@@ -545,36 +563,53 @@ impl Gate {
         let preferences = self.current.as_ref().and_then(|(_, snapshot)| {
             (self.scope == Some(scope) && snapshot.scope == scope).then_some(snapshot.rows.as_ref())
         });
+        let pending_popup = self.write.as_ref().filter(|write|
+            self.scope == Some(scope)
+                && write.edit.target_bit == NotificationDelivery::Popup as u32)
+            .map(|write| write.edit.notification_type);
         let rows = self.previews.popup_previews(scope.owner, notifications, |kind| {
+            // A push racing a local Popup edit is not confirmed readback.
+            // Consume its receipt without showing it or changing the Feed.
+            if pending_popup == Some(kind) { return Some(0); }
             let preferences = preferences?;
             let index = preferences.binary_search_by_key(&kind, |row| row.notification_type).ok()?;
             Some(preferences[index].notification_targets)
         });
-        if !rows.is_empty() {
-            sink(crate::Event::NotificationsArrived(rows));
+        if self.preview_revision.as_ref().is_none_or(|(current, _)| *current != scope) {
+            self.preview_revision = Some((scope, Arc::new(())));
+        }
+        if let Some((_, witness)) = self.preview_revision.as_ref().filter(|_| !rows.is_empty()) {
+            let proof = NotificationPopupProof { scope, witness: Arc::downgrade(witness) };
+            sink(crate::Event::NotificationPopupOffer { proof, rows });
         }
         // Even Feed-only, read or duplicate pushes still request the original inbox refresh.
         true
     }
 
-    pub(super) fn preferences_updated(&mut self, packet: &Packet, live: Option<Scope>, conn: &Connection) {
-        let Some(scope) = live.filter(|scope| self.scope == Some(*scope) && scope.uses(conn)) else {
-            return;
+    pub(super) fn preferences_updated(&mut self, packet: &Packet, live: Option<Scope>, conn: &Connection) -> bool {
+        let Some(scope) = live.filter(|scope| scope.uses(conn) && (
+            self.scope == Some(*scope)
+                || self.preview_revision.as_ref().is_some_and(|(current, _)| current == scope))) else {
+            return false;
         };
         if !scope.accepts_sender(packet) || packet.header.eresult.is_some_and(|r| r != eresult::OK)
             || packet.body.len() > MAX_WIRE
             || packet.body::<CSteamNotificationPreferencesUpdatedNotification>().is_err()
         {
-            return;
+            return false;
         }
-        // This event has no revision and its repeated rows need not be a
-        // complete table. Treat it as an invalidation, not a new snapshot.
+        // An authenticated hint revokes queued/presented old offers even
+        // without a Settings watcher. Wake a renderer which still holds one.
+        let revoked = self.preview_revision.take().is_some_and(|(_, witness)| Arc::weak_count(&witness) != 0);
+        if self.scope != Some(scope) { return revoked; }
+        // The partial hint is invalidation, not a new authoritative table.
         self.invalidate();
         if self.job.is_some() {
             self.dirty = true;
         } else {
             self.refresh_if_observed(scope, conn);
         }
+        revoked
     }
 
     fn observing(&self) -> bool {
@@ -582,6 +617,7 @@ impl Gate {
     }
 
     fn invalidate(&mut self) {
+        self.preview_revision = None;
         if let Some(send) = self.unsent_write.take() {
             send.store(false, Ordering::Release);
         }
@@ -612,6 +648,9 @@ impl Gate {
         result: Result<Vec<NotificationPreference>, NotificationPreferencesError>,
     ) -> Option<NotificationPreferencesSnapshot> {
         self.current = None;
+        // A newly authoritative read cannot inherit offers made using the
+        // old table or a fallback wire bit while readback was unavailable.
+        self.preview_revision = None;
         let view = self.view.as_ref()?;
         let rows = match result {
             Ok(rows) => rows,
@@ -718,7 +757,7 @@ mod tests {
 
     fn preview_ids(rx: &std::sync::mpsc::Receiver<crate::Event>) -> Vec<u64> {
         match rx.try_recv() {
-            Ok(crate::Event::NotificationsArrived(rows)) => rows.iter().map(|row| row.id).collect(),
+            Ok(crate::Event::NotificationPopupOffer { rows, .. }) => rows.iter().map(|row| row.id).collect(),
             Err(std::sync::mpsc::TryRecvError::Empty) => Vec::new(),
             _ => panic!("push preview must not publish other events"),
         }
@@ -777,6 +816,52 @@ mod tests {
         assert_eq!(preview_ids(&received), [102]);
         assert!(gate.dispatch_authenticated_push(scope, &[], &sink));
         assert!(preview_ids(&received).is_empty());
+    }
+
+    #[test]
+    fn w52_pending_account_popup_is_revoked_without_replaying_feed() {
+        let scope = Scope::new(7, 2, 3, true).unwrap();
+        let (view, _watch) = watch::channel(NotificationPreferencesState::Loading);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink: crate::Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let mut gate = Gate::default();
+        gate.scope = Some(scope);
+        gate.view = Some(view);
+        let policy = |targets| vec![NotificationPreference {
+            notification_type: 6, notification_targets: targets,
+        }];
+        gate.publish(scope, Ok(policy(9))).unwrap();
+        let old = pushed(101, 6, Some(9));
+        gate.dispatch_authenticated_push(scope, std::slice::from_ref(&old), &sink);
+        let crate::Event::NotificationPopupOffer { proof: queued, rows } = rx.try_recv().unwrap()
+            else { panic!("expected an account presentation offer") };
+        assert_eq!(rows[0].id, 101);
+        assert!(queued.is_current(7, 2));
+        assert!(!queued.is_current(8, 2));
+        assert!(!queued.is_current(7, 3));
+
+        let (reply, _reply) = oneshot::channel();
+        gate.write = Some(PendingWrite { before: policy(9).into(),
+            edit: TargetEdit { notification_type: 6, target_bit: 8, enabled: false },
+            expected_mask: 1, reply });
+        gate.invalidate();
+        assert!(!queued.is_current(7, 2), "queued or already painted proof retires");
+        let during_edit = pushed(102, 6, Some(9));
+        assert!(gate.dispatch_authenticated_push(scope, std::slice::from_ref(&during_edit), &sink));
+        assert!(preview_ids(&rx).is_empty());
+        assert!(!crate::notify::convert(&during_edit).read);
+        gate.publish(scope, Ok(policy(1))).unwrap();
+        gate.finish_write(Err(NotificationPreferencesError::NotCurrent));
+        gate.publish(scope, Ok(policy(9))).unwrap();
+        assert!(gate.dispatch_authenticated_push(scope, &[old, during_edit], &sink));
+        assert!(preview_ids(&rx).is_empty(), "readback cannot resurrect arrivals already consumed");
+        gate.dispatch_authenticated_push(scope, &[pushed(103, 6, Some(1))], &sink);
+        let crate::Event::NotificationPopupOffer { proof: fresh, rows } = rx.try_recv().unwrap()
+            else { panic!("expected newly accepted popup") };
+        assert_eq!(rows[0].id, 103);
+        assert!(fresh.is_current(7, 2));
+        gate.retire();
+        assert!(!fresh.is_current(7, 2), "transport retirement revokes presentation without editing Feed");
     }
 
     #[test]
