@@ -866,9 +866,9 @@ fn parse_search_items(resp: RawSearch) -> Vec<Item> {
             price: i
                 .price
                 .map(|p| Price {
-                    discount: discount(p.initial, p.final_),
-                    initial: Some(p.initial),
-                    final_: Some(p.final_),
+                    discount: p.initial.zip(p.final_).map_or(0, |(initial, final_)| discount(initial, final_)),
+                    initial: p.initial,
+                    final_: p.final_,
                     currency: p.currency,
                 })
                 .unwrap_or_default(),
@@ -1401,10 +1401,10 @@ struct RawSearchItem {
 struct RawSearchPrice {
     #[serde(default, deserialize_with = "null_default")]
     currency: String,
-    #[serde(default, deserialize_with = "u64_str_or_num")]
-    initial: u64,
-    #[serde(rename = "final", default, deserialize_with = "u64_str_or_num")]
-    final_: u64,
+    #[serde(default, deserialize_with = "opt_u64_str_or_num")]
+    initial: Option<u64>,
+    #[serde(rename = "final", default, deserialize_with = "opt_u64_str_or_num")]
+    final_: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1989,6 +1989,40 @@ mod tests {
         // Huge cents must not wrap negative when formatted.
         let formatted = super::Price::format(u64::MAX, "USD");
         assert!(!formatted.contains('-'), "price format wrapped negative: {formatted}");
+    }
+
+    #[test]
+    fn w53_legacy_store_search_quote_preserves_wire_presence() {
+        let prices = [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({"initial": 999, "currency": "EUR"}),
+            serde_json::json!({"final": "499", "currency": "EUR"}),
+            serde_json::json!({"initial": 999, "final": 499}),
+            serde_json::json!({"final": 0}),
+            serde_json::json!({"initial": 1000, "final": 500, "currency": "EUR"}),
+            serde_json::json!({"initial": 1000, "final": "0", "currency": "EUR"}),
+            serde_json::json!({"initial": null, "final": "invalid", "currency": "CNY"}),
+        ];
+        let raw = serde_json::json!({"items": prices.into_iter().enumerate().map(|(i, price)|
+            serde_json::json!({"type": "app", "id": i + 1, "name": "fixture", "price": price})
+        ).collect::<Vec<_>>()});
+        let actual = super::parse_search_items(serde_json::from_value(raw).unwrap());
+        let quotes: Vec<_> = actual.iter().map(|row| {
+            let p = &row.price;
+            (p.initial, p.final_, p.discount, p.label(), p.original_label())
+        }).collect();
+        assert_eq!(quotes, [
+            (None, None, 0, "".into(), None),
+            (None, None, 0, "".into(), None),
+            (Some(999), None, 0, "".into(), None),
+            (None, Some(499), 0, "4,99€".into(), None),
+            (Some(999), Some(499), 50, "".into(), None),
+            (None, Some(0), 0, "Free".into(), None),
+            (Some(1000), Some(500), 50, "5,00€".into(), Some("10,00€".into())),
+            (Some(1000), Some(0), 100, "Free".into(), Some("10,00€".into())),
+            (None, None, 0, "".into(), None),
+        ]);
     }
 
     #[test]

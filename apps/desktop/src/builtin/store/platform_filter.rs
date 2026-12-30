@@ -21,6 +21,32 @@ pub(super) struct FullSearchPage {
     pub(super) source_zero: bool,
     pub(super) platform_unknown: bool,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PopupWindow {
+    ExactZero,
+    EmptyWindow,
+    PlatformUnknown,
+}
+
+/// The short popup owns this proof; no other Store view changes its projection.
+pub(super) struct PopupSearchPage {
+    pub(super) items: Vec<Item>,
+    pub(super) empty: PopupWindow,
+}
+
+impl PopupSearchPage {
+    pub(super) fn from_projection(page: SearchPage, source_zero: bool, platform_unknown: bool) -> Self {
+        let empty = if platform_unknown {
+            PopupWindow::PlatformUnknown
+        } else if source_zero && page.items.is_empty() {
+            PopupWindow::ExactZero
+        } else {
+            PopupWindow::EmptyWindow
+        };
+        Self { items: page.items, empty }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct PlatformCatalog {
     client: StoreClient,
@@ -81,6 +107,15 @@ impl PlatformCatalog {
         self.filter_search(self.client.search_with_total_platforms(term).await?).await
     }
 
+    pub(super) async fn popup_search(&self, term: &str) -> Result<PopupSearchPage> {
+        // Same existing anonymous search/fallback and hydration budget as
+        // list-only search. Capture zero before filtering away the source count.
+        let raw = self.client.search_with_total_platforms(term).await?;
+        let source_zero = popup_source_zero(&raw.0);
+        let (page, platform_unknown) = self.filter_search_with_unknown(raw).await?;
+        Ok(PopupSearchPage::from_projection(page, source_zero, platform_unknown))
+    }
+
     pub(super) async fn search_suggestions(&self, term: &str, limit: u32, excluded: &[u32]) -> Result<SearchPage> {
         self.filter_search(self.client.search_suggestions_with_platforms(term, limit, excluded).await?).await
     }
@@ -99,10 +134,8 @@ impl PlatformCatalog {
         self.filter_search_with_unknown(raw).await.map(|(page, _)| page)
     }
 
-    async fn filter_search_with_unknown(&self, (mut page, mut evidence): SearchPlatformEvidence) -> Result<(SearchPage, bool)> {
-        let mut withheld_unknown = false;
+    async fn filter_search_with_unknown(&self, (page, mut evidence): SearchPlatformEvidence) -> Result<(SearchPage, bool)> {
         if self.selection.active() {
-            page.store_total = projected_total(page.store_total, page.items.is_empty());
             let pending: Vec<_> = page.items.iter().filter(|item|
                 self.selection.matches(evidence.get(&item.app_id).copied().unwrap_or_default()).is_none()
             ).map(|item| item.app_id).take(MAX_PLATFORM_CARDS).collect();
@@ -121,15 +154,8 @@ impl PlatformCatalog {
                     Err(error) => return Err(error),
                 }
             }
-            page.items.retain_mut(|item| {
-                let proof = evidence.get(&item.app_id).copied().unwrap_or_default();
-                item.windows = proof.windows == Some(true);
-                let matched = self.selection.matches(proof);
-                withheld_unknown |= matched.is_none();
-                matched == Some(true)
-            });
         }
-        Ok((page, withheld_unknown))
+        Ok(project_search_window(page, self.selection, &evidence))
     }
 
     async fn filter_items(&self, items: &mut Vec<Item>) -> Result<()> {
@@ -172,6 +198,27 @@ impl PlatformCatalog {
         retain_query_items(&mut items, self.selection);
         Ok((items, next))
     }
+}
+
+pub(super) fn popup_source_zero(page: &SearchPage) -> bool {
+    page.store_total == Some(0) && page.items.is_empty()
+}
+
+pub(super) fn project_search_window(
+    mut page: SearchPage, selection: PlatformSelection, evidence: &HashMap<AppId, PlatformEvidence>,
+) -> (SearchPage, bool) {
+    let mut withheld_unknown = false;
+    if selection.active() {
+        page.store_total = projected_total(page.store_total, page.items.is_empty());
+        page.items.retain_mut(|item| {
+            let proof = evidence.get(&item.app_id).copied().unwrap_or_default();
+            item.windows = proof.windows == Some(true);
+            let matched = selection.matches(proof);
+            withheld_unknown |= matched.is_none();
+            matched == Some(true)
+        });
+    }
+    (page, withheld_unknown)
 }
 
 fn filter_query_page(mut page: QueryPage, selection: PlatformSelection) -> QueryPage {
