@@ -3067,8 +3067,14 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         phase: summary.phase,
         progress: download_amount.as_ref().map(|(fraction, label)| (*fraction, label.as_str())),
     });
-    if dl_summary.is_some_and(|summary| summary.phase == CapsulePhase::Failed) {
-        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+    // A bounded retired failure needs one exact removal deadline, not
+    // 1Hz polling. A persistent live Failed is static until real events.
+    // Do not wake a hidden/clipped header; the next real visit reads anew.
+    if ui.is_visible() && paint_layout.download_rect.is_some_and(|rect|rect.intersect(ui.clip_rect()).is_positive())
+        && let Some(remaining)=dl_summary.and_then(|summary|
+            summary.current_failure_remaining(f.app.state.steam_id,std::time::Instant::now()))
+    {
+        ui.ctx().request_repaint_after(remaining.max(std::time::Duration::from_millis(1)));
     }
     let placeholder = (appearance.expanded_search && (page != Page::Search || bp.query.is_empty()))
         .then(|| i18n::steam_loc_or("#SearchPlaceholder", "Search for games or profiles..."));

@@ -173,6 +173,9 @@ pub(crate) struct CapsuleTransfer {
     pub phase: CapsulePhase,
     pub amount: Option<(u64, u64)>,
     network_rate: Option<CapsuleNetworkRate>,
+    // Only the exact retired, bounded failure witness carries a deadline.
+    // A persistent live Failed phase has no polling or expiry contract.
+    failure_expires_at: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,6 +198,15 @@ fn formatted_network_rate(bytes_per_sec: u64, show_bits: bool) -> String {
 }
 
 impl CapsuleTransfer {
+    /// Absolute expiry attached to this exact owner/worker failure receipt.
+    /// A draw that races the deadline still needs one final removal frame;
+    /// a newly queried live Failed capsule has no deadline.
+    pub(crate) fn current_failure_remaining(self, owner: model::SteamId,
+        now: std::time::Instant) -> Option<std::time::Duration> {
+        if self.worker.owner != owner || self.phase != CapsulePhase::Failed { return None; }
+        self.failure_expires_at.map(|expiry| expiry.saturating_duration_since(now))
+    }
+
     /// A presentation-only scalar receipt from the same worker's fresh
     /// graph sample. Check the current login and age again at presentation;
     /// the render never moves the sample clock, queries I/O or admits a job.
@@ -600,7 +612,8 @@ impl CapsuleEvidence {
         let (worker, recorded) = self.failure?;
         (worker.owner == owner && online
             && now.saturating_duration_since(recorded) < std::time::Duration::from_secs(4))
-            .then_some(CapsuleTransfer { worker, phase: CapsulePhase::Failed, amount: None, network_rate: None })
+            .then_some(CapsuleTransfer { worker, phase: CapsulePhase::Failed, amount: None, network_rate: None,
+                failure_expires_at: recorded.checked_add(std::time::Duration::from_secs(4)) })
     }
 }
 
@@ -650,7 +663,7 @@ fn capsule_sample(
             _ => unreachable!("non-worker phase was rejected above"),
         }
     };
-    Some(CapsuleTransfer { worker, phase, amount, network_rate: None })
+    Some(CapsuleTransfer { worker, phase, amount, network_rate: None, failure_expires_at: None })
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1096,6 +1109,8 @@ mod capsule_tests {
         d.phase = Phase::Failed;
         let error = summary(&d, true, false);
         assert_eq!((error.phase, error.amount, error.focus_target()), (CapsulePhase::Failed, None, None));
+        assert_eq!(error.current_failure_remaining(WORKER.owner,std::time::Instant::now()),None,
+            "persistent live Failed is event-driven, not a periodic timer");
     }
 
     #[test]
@@ -1111,6 +1126,11 @@ mod capsule_tests {
         e.announce(None);
         let r = e.recent_failure(7, true, now).unwrap();
         assert_eq!((r.phase, r.focus_target()), (CapsulePhase::Failed, None));
+        use std::time::Duration;
+        assert_eq!(r.current_failure_remaining(7,now),Some(Duration::from_secs(4)));
+        assert_eq!(r.current_failure_remaining(7,now+Duration::from_millis(3750)),Some(Duration::from_millis(250)));
+        assert_eq!(r.current_failure_remaining(7,now+Duration::from_secs(4)),Some(Duration::ZERO));
+        assert_eq!(r.current_failure_remaining(8,now),None);
         assert!(e.recent_failure(7, false, now).is_none());
         assert!(e.recent_failure(8, true, now).is_none());
         assert!(e.recent_failure(7, true, now + std::time::Duration::from_secs(4)).is_none());

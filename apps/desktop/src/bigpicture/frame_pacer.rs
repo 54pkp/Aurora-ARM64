@@ -11,6 +11,36 @@ use std::time::{Duration, Instant};
 /// Resident HUDs and a parked ROOT keep their independent sparse deadlines.
 pub(super) const NATIVE_120HZ_INTERVAL: Duration = Duration::from_nanos(8_333_333);
 
+/// Absolute-time, visible one-shot motion. A sparse competing timer must
+/// not postpone the terminal sample; hidden/static motion supplies no wake.
+pub(super) fn visible_motion_sample(elapsed: f64, duration: f64, cadence: Duration,
+    visible: bool) -> (f32, Option<Duration>) {
+    if !visible || !elapsed.is_finite() || !duration.is_finite() || duration <= 0.0
+        || elapsed < 0.0 || elapsed >= duration {
+        return (1.0, None);
+    }
+    // No zero-duration loop at fractional terminal timestamps. The ceil
+    // avoids waking immediately before a representable terminal sample.
+    let remaining = Duration::from_nanos(((duration - elapsed) * 1e9).ceil().max(1.0) as u64);
+    ((elapsed / duration) as f32, Some(remaining.min(cadence.max(Duration::from_nanos(1)))))
+}
+
+#[cfg(test)]
+#[test]
+fn w52_visible_motion_wake_has_own_terminal_deadline_and_no_idle_loop() {
+    let cadence = NATIVE_120HZ_INTERVAL;
+    assert_eq!(visible_motion_sample(0.0,0.55,cadence,false),(1.0,None));
+    assert_eq!(visible_motion_sample(f64::NAN,0.55,cadence,true),(1.0,None));
+    let (phase, next) = visible_motion_sample(0.40,0.55,cadence,true);
+    assert!(phase > 0.72 && phase < 0.73);
+    assert_eq!(next,Some(cadence));
+    let (phase, next) = visible_motion_sample(0.549,0.55,cadence,true);
+    assert!(phase<1.0);
+    assert!(next.unwrap() <= Duration::from_micros(1001));
+    assert_eq!(visible_motion_sample(0.55,0.55,cadence,true),(1.0,None));
+    assert_eq!(visible_motion_sample(60.0,0.55,cadence,true),(1.0,None));
+}
+
 /// A configuration budget, never a measurement of native/game/generated FPS.
 /// Prefer a sane measured panel rate to a requested rate; neither is a frame counter.
 pub(super) fn projected_output_excess(
