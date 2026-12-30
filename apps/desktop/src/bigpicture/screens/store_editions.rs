@@ -9,6 +9,8 @@ use egui::{Id, Rect, Ui, pos2};
 use i18n::t;
 use model::AppId;
 use store::{Details, edition_options::{EditionGroup, EditionPackage, PackagePrice}};
+use crate::builtin::store::PackageObservation;
+use super::library_search_entry::{StoreLibraryProvenance, store_library_provenance};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -83,7 +85,7 @@ impl Scope {
 struct Comparison<'a> {
     scope: Scope,
     groups: &'a [EditionGroup],
-    evidence: HashMap<u32, PackagePrice>,
+    evidence: HashMap<u32, PackageObservation>,
 }
 
 impl<'a> Comparison<'a> {
@@ -118,24 +120,86 @@ fn row_price(package: &EditionPackage, currency: &str) -> Option<String> {
     Some(format!("{}.{:02} {}", amount / 100, amount % 100, currency.to_ascii_uppercase()))
 }
 
-fn comparison_amount(base: &str, currency: &str, initial: u64, discount: u8,
-    apps: &[(AppId, String)]) -> String {
-    // The existing card measures this entire amount galley, wraps it without
-    // elision, and fences any affected action-strip/contact geometry.
-    let (original, includes) = match i18n::language() {
-        i18n::Lang::English => ("Original price", "Included apps"),
-        i18n::Lang::SimplifiedChinese => ("\u{539f}\u{4ef7}", "\u{5305}\u{542b}\u{5185}\u{5bb9}"),
-        i18n::Lang::Russian => ("\u{0418}\u{0441}\u{0445}\u{043e}\u{0434}\u{043d}\u{0430}\u{044f} \u{0446}\u{0435}\u{043d}\u{0430}", "\u{0412} \u{043a}\u{043e}\u{043c}\u{043f}\u{043b}\u{0435}\u{043a}\u{0442}\u{0435}"),
-        i18n::Lang::French => ("Prix initial", "Contenu"),
-        i18n::Lang::Spanish => ("Precio original", "Contenido incluido"),
+fn comparison_amount(base: &str, currency: &str, initial: u64, discount: u8) -> String {
+    let original = match i18n::language() {
+        i18n::Lang::English => "Original price",
+        i18n::Lang::SimplifiedChinese => "原价",
+        i18n::Lang::Russian => "Исходная цена",
+        i18n::Lang::French => "Prix initial",
+        i18n::Lang::Spanish => "Precio original",
     };
     let mut value = format!("{base}\n{original}: {}.{:02} {}", initial/100, initial%100, currency);
     if discount > 0 { value.push_str(&format!("  (-{discount}%)")); }
-    if apps.len() > 1 {
-        value.push_str(&format!("\n{includes}:"));
-        for (_, name) in apps { value.push('\n'); value.push_str(name); }
-    }
     value
+}
+
+#[derive(Clone, Copy)]
+enum EditionCopy { Loading, Busy, Retry, TermsUnknown, Members, Partial, MembersUnknown,
+    Next, Owned, NotInCatalog, LicenseUnknown }
+
+impl EditionCopy {
+    fn text(self, lang: i18n::Lang) -> &'static str {
+        use EditionCopy::*;
+        let values = match self {
+            Loading => ["Reading package details…", "正在读取软件包明细…", "Чтение сведений о комплекте…", "Lecture du détail du lot…", "Consultando los detalles del paquete…"],
+            Busy => ["The reader was busy. Select to retry.", "读取暂忙，选择以重试。", "Запрос был занят. Выберите для повтора.", "La lecture était occupée. Sélectionnez pour réessayer.", "El lector estaba ocupado. Selecciona para reintentar."],
+            Retry => ["Could not read package details. Select to retry.", "无法读取软件包明细，选择以重试。", "Не удалось прочитать сведения. Выберите для повтора.", "Détail du lot indisponible. Sélectionnez pour réessayer.", "No se pudo consultar el paquete. Selecciona para reintentar."],
+            TermsUnknown => ["No independently verified package terms", "没有独立核实的软件包条款", "Условия комплекта не подтверждены", "Aucune condition du lot vérifiée séparément", "No hay condiciones del paquete verificadas por separado"],
+            Members => ["Included apps", "包含内容", "В комплекте", "Contenu inclus", "Contenido incluido"],
+            Partial => ["Verified portion of included apps", "已核实的部分包含内容", "Подтверждённая часть комплекта", "Partie vérifiée du contenu", "Parte verificada del contenido"],
+            MembersUnknown => ["Included apps could not be verified", "无法核实包含内容", "Состав комплекта не подтверждён", "Impossible de vérifier le contenu", "No se pudo verificar el contenido"],
+            Next => ["Select to browse included apps", "选择以浏览包含内容", "Выберите для просмотра состава", "Sélectionnez pour parcourir le contenu", "Selecciona para explorar el contenido"],
+            Owned => ["In current library", "在当前库中", "В текущей библиотеке", "Dans la bibliothèque actuelle", "En la biblioteca actual"],
+            NotInCatalog => ["Not in current library", "不在当前库中", "Нет в текущей библиотеке", "Absent de la bibliothèque actuelle", "No está en la biblioteca actual"],
+            LicenseUnknown => ["Library status unknown", "库状态未知", "Статус библиотеки неизвестен", "État de la bibliothèque inconnu", "Estado de biblioteca desconocido"],
+        };
+        values[match lang {
+            i18n::Lang::English => 0,
+            i18n::Lang::SimplifiedChinese => 1,
+            i18n::Lang::Russian => 2,
+            i18n::Lang::French => 3,
+            i18n::Lang::Spanish => 4,
+        }]
+    }
+}
+
+fn observation_copy(observation: &PackageObservation) -> Option<EditionCopy> {
+    Some(match observation {
+        PackageObservation::Loading => EditionCopy::Loading,
+        PackageObservation::Busy => EditionCopy::Busy,
+        PackageObservation::Retry { .. } => EditionCopy::Retry,
+        PackageObservation::Unavailable => EditionCopy::TermsUnknown,
+        PackageObservation::Ready(_) => return None,
+    })
+}
+
+const MEMBERS_PER_PAGE: usize = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MemberCursor { row: Id, offer: Id, page: usize }
+
+fn member_offer(row: Id, price: &PackagePrice) -> Id {
+    row.with((price.included_apps(), price.membership_complete()))
+}
+
+fn member_page<'a>(rows: &'a [(AppId, String)], page: usize) -> &'a [(AppId, String)] {
+    let start = page.saturating_mul(MEMBERS_PER_PAGE).min(rows.len());
+    &rows[start..rows.len().min(start.saturating_add(MEMBERS_PER_PAGE))]
+}
+
+fn member_line(name: &str, provenance: StoreLibraryProvenance, lang: i18n::Lang) -> String {
+    let copy = match provenance {
+        StoreLibraryProvenance::CurrentLicense => EditionCopy::Owned,
+        StoreLibraryProvenance::NotInCurrentCatalog => EditionCopy::NotInCatalog,
+        _ => EditionCopy::LicenseUnknown,
+    };
+    format!("{name} · {}", copy.text(lang))
+}
+
+fn advance_members(previous: Option<MemberCursor>, row: Id, offer: Id, len: usize) -> Option<MemberCursor> {
+    let count = len.div_ceil(MEMBERS_PER_PAGE);
+    let page = previous.filter(|x| x.row == row && x.offer == offer).map_or(0, |x| x.page + 1);
+    (page < count).then_some(MemberCursor { row, offer, page })
 }
 
 fn inspect_note() -> &'static str {
@@ -373,7 +437,8 @@ fn recover_edition(bp:&mut BigPicture,ui:&Ui,scope:Option<&Scope>,choices:&[(u32
 type EditionRow<'a> = (Id, u32, card::Layout, &'a str, bool);
 
 fn layout_rows<'a>(p: &egui::Painter, comparison: &Comparison<'a>, selected: Option<Id>,
-    left: f32, width: f32, s: f32, text_factor: f32, y: &mut f32) -> (Vec<EditionRow<'a>>, Option<Id>)
+    left: f32, width: f32, s: f32, text_factor: f32, y: &mut f32,
+    members: Option<(MemberCursor, &client::State)>) -> (Vec<EditionRow<'a>>, Option<Id>)
 {
     let mut rows = Vec::new();
     let mut shown = None;
@@ -392,15 +457,32 @@ fn layout_rows<'a>(p: &egui::Painter, comparison: &Comparison<'a>, selected: Opt
                 .unwrap_or_else(|| t!("Unknown"));
             let quote = row_price(package, &comparison.scope.currency);
             let base = format!("{}: {}", t!("Price"), quote.as_deref().unwrap_or_else(|| t!("Unknown")));
-            let amount = comparison.evidence.get(&package.package_id).filter(|_| quote.is_some())
-                .map_or_else(|| base.clone(), |e| comparison_amount(&base, &comparison.scope.currency,
-                    e.initial(), e.discount_percent(), e.included_apps()));
+            let lang = i18n::language();
             let id = comparison.scope.row_id(package.package_id);
+            let observation = comparison.evidence.get(&package.package_id).filter(|_| quote.is_some());
+            let mut amount = base.clone();
+            if let Some(PackageObservation::Ready(terms)) = observation {
+                amount = comparison_amount(&base, &comparison.scope.currency, terms.initial(), terms.discount_percent());
+                let copy = if terms.included_apps().is_empty() { EditionCopy::MembersUnknown } else { EditionCopy::Next };
+                amount.push_str(&format!("\n{}", copy.text(lang)));
+            } else if let Some(copy) = observation.and_then(observation_copy) {
+                amount.push_str(&format!("\n{}", copy.text(lang)));
+            }
             if let Some(row) = card::layout(p, pos2(left, *y), width, s, text_factor,
                 name, &amount, selected == Some(id)) {
                 *y = row.rect.bottom() + 5.0 * s;
                 if row.is_disclosed() { shown = Some(id); }
                 rows.push((id, package.package_id, row, name, quote.is_some()));
+                if let (Some((cursor, state)), Some(PackageObservation::Ready(terms))) = (members, observation)
+                    && cursor.row == id && cursor.offer == member_offer(id, terms)
+                {
+                    let apps = terms.included_apps();
+                    let header = if terms.membership_complete() { EditionCopy::Members } else { EditionCopy::Partial };
+                    let title = format!("{} · {}/{}", header.text(lang), cursor.page + 1, apps.len().div_ceil(MEMBERS_PER_PAGE));
+                    let lines = member_page(apps, cursor.page).iter().map(|(app, name)|
+                        member_line(name, store_library_provenance(state, *app, false), lang));
+                    *y += card::paint_membership(p, pos2(left, *y), width, s, text_factor, title, lines) + 5.0 * s;
+                }
             }
         }
         *y += 10.0 * s;
@@ -440,7 +522,10 @@ fn interrupt_layout(bp: &mut BigPicture, ui: &Ui, app: AppId) {
         old.interrupted = true;
         ui.ctx().data_mut(|d| d.insert_temp(key, old));
     }
-    ui.ctx().data_mut(|d| d.remove::<Id>(key.with("disclosed-name")));
+    ui.ctx().data_mut(|d| {
+        d.remove::<Id>(key.with("disclosed-name"));
+        d.remove::<MemberCursor>(key.with("included-members"));
+    });
 }
 
 /// The page is temporarily showing offline/loading copy, or now has a
@@ -501,6 +586,12 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
             store.package_price_observations(cx, details, scope.login, scope.visit, None))
             .unwrap_or_default();
     }
+    let member_key = focus_memo_key().with("included-members");
+    let previous_members = ui.ctx().data(|d| d.get_temp::<MemberCursor>(member_key));
+    let mut member_choice = previous_members.filter(|x| Some(x.row) == bp.focus.current)
+        .filter(|x| comparison.as_ref().is_some_and(|c| c.evidence.iter().any(|(package, result)|
+            c.scope.row_id(*package) == x.row && matches!(result, PackageObservation::Ready(price)
+                if member_offer(x.row, price) == x.offer))));
     let stored = ui.ctx().data(|d| d.get_temp::<Id>(disclosure_key));
     let selected = stored.filter(|id| Some(*id) == bp.focus.current);
     let mut shown = None;
@@ -512,14 +603,18 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
         if input_owner {
             recover_edition(bp,ui,scope.as_ref(),&[]);
             remember_layout(bp, ui, previous.as_ref(), Vec::new(), Vec::new(), Vec::new(), clip, app, 0.0, fallback);
-            if stored.is_some() { ui.ctx().data_mut(|d| d.remove::<Id>(disclosure_key)); }
+            ui.ctx().data_mut(|d| {
+                if stored.is_some() { d.remove::<Id>(disclosure_key); }
+                d.remove::<MemberCursor>(member_key);
+            });
         }
         return;
     }
     heading(ui, f, y, &format!("{} · {}", t!("VERSIONS"), t!("Read-only")));
     let p = ui.painter().with_clip_rect(clip);
     if let Some(comparison) = comparison.as_ref() {
-        (rows, shown) = layout_rows(&p, comparison, selected, left, width, s, text_factor, y);
+        (rows, shown) = layout_rows(&p, comparison, selected, left, width, s, text_factor, y,
+            member_choice.map(|cursor| (cursor, &f.app.state)));
     } else {
         let unavailable = format!("{}: {}", t!("Price"), t!("Unknown"));
         *y += skin::paint_edition_caption(&p, pos2(left, *y), width, text_scale, &unavailable, false) + 8.0 * s;
@@ -545,7 +640,13 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
             bp.focus.hide_ring();
         }
         if input_owner && known && hit.activated && row.rect.intersect(clip).is_positive() {
-            inspect.get_or_insert(package);
+            match comparison.as_ref().and_then(|c| c.evidence.get(&package)) {
+                Some(PackageObservation::Ready(price)) => {
+                    member_choice = advance_members(member_choice, id, member_offer(id, price),
+                        price.included_apps().len());
+                }
+                _ => { inspect.get_or_insert(package); }
+            }
         }
         if row.name_elided() {
             // Offscreen controller activation may reveal the row, but must
@@ -568,6 +669,14 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
         let scope = &comparison.scope;
         with_store(f.app, f.actions, |store, cx|
             store.package_price_observations(cx, details, scope.login, scope.visit, Some(package)));
+    }
+    member_choice = member_choice.filter(|x| Some(x.row) == bp.focus.current);
+    if input_owner && member_choice != previous_members {
+        ui.ctx().data_mut(|d| match member_choice {
+            Some(cursor) => d.insert_temp(member_key, cursor),
+            None => d.remove::<MemberCursor>(member_key),
+        });
+        ui.ctx().request_repaint();
     }
     let next = name_disclosure(shown, bp.focus.current, toggled);
     if input_owner && next != stored {
@@ -610,8 +719,7 @@ mod tests {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_max(pos2(0.0,0.0),pos2(800.0,1400.0));
-        let amount = comparison_amount("Price: 10.00 USD", "USD", 2000, 50,
-            &[(42, "Synthetic game".into()), (43, "Very long localized expansion name with independent content membership".into())]);
+        let amount = comparison_amount("Price: 10.00 USD", "USD", 2000, 50);
         let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let p = ui.painter().with_clip_rect(screen);
             let row = card::layout(&p,pos2(20.0,20.0),310.0,1.5,1.5,
@@ -626,6 +734,102 @@ mod tests {
         assert!(!quote.1.galley.elided && screen.contains_rect(quote.0));
         assert!(quote.1.galley.job.text.contains("20.00 USD") && quote.1.galley.job.text.contains("-50%"));
         output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn w53_edition_read_receipts_are_independent_and_disclose_no_checkout_authority() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(480.0, 1100.0));
+        let groups = [EditionGroup { key: None, title: None, packages:
+            (1..=4).map(|id| package(id, Some("Synthetic edition"), Some((2399, "USD")))).collect() }];
+        let login = state();
+        let details = details(42, "USD");
+        let scope = Scope::current(&login, &details, 42, false, 9, 1, "english").unwrap();
+        let mut comparison = Comparison::from_scoped_reader(scope.clone(), |_,_,_| Some(groups.as_slice())).unwrap();
+        for evidence in [
+            HashMap::from([(1, PackageObservation::Loading), (2, PackageObservation::Busy)]),
+            HashMap::from([(1, PackageObservation::Retry { since: std::time::Instant::now() }),
+                (2, PackageObservation::Unavailable)]),
+            HashMap::new(),
+        ] {
+            comparison.evidence = evidence;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut y=12.0;
+                let (rows, _) = layout_rows(ui.painter(), &comparison, None, 0.0, 480.0, 1.0, 1.5, &mut y, None);
+                assert_eq!(rows.len(),4);
+                for (_,_,row,_,known) in rows { card::paint(ui.painter(), &row, false, known, 1.0); }
+            });
+            textures.with_frame(&mut out, |_, output| {
+                let amounts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text.contains("23.99 USD") => Some(text.galley.job.text.as_str()),
+                    _ => None,
+                }).collect();
+                assert_eq!(amounts.len(), 4);
+                for (id, amount) in (1..=4).zip(amounts) {
+                    let expected = comparison.evidence.get(&id).and_then(observation_copy)
+                        .map(|copy| copy.text(i18n::language()));
+                    assert_eq!(amount.split_once('\n').map(|(_, value)| value), expected);
+                }
+            });
+        }
+        assert_ne!(scope.row_id(1), Scope { login: 10, ..scope.clone() }.row_id(1));
+        assert_ne!(scope.row_id(1), Scope { visit: 2, ..scope.clone() }.row_id(1));
+        for lang in [i18n::Lang::French, i18n::Lang::SimplifiedChinese] {
+            assert_ne!(EditionCopy::Busy.text(lang), EditionCopy::Retry.text(lang));
+            assert_ne!(EditionCopy::Retry.text(lang), EditionCopy::TermsUnknown.text(lang));
+        }
+    }
+
+    #[test]
+    fn w53_edition_membership_pages_use_current_catalog_at_narrow_scale() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0,0.0), egui::vec2(700.0, 1000.0));
+        let mut state = state();
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 8 });
+        let receipt = |apps| client::Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+            owner: 7, epoch: 8, turn: 2, apps,
+        });
+        state.apply(&receipt(Some(std::sync::Arc::new(std::collections::BTreeSet::from([440])))));
+        let rows: Vec<_> = (440..453).map(|id| (id, format!("Synthetic expansion {id}"))).collect();
+        let row = Id::new("package");
+        let offer = Id::new("evidence");
+        for lang in [i18n::Lang::French, i18n::Lang::SimplifiedChinese] {
+            let mut cursor = None;
+            let mut painted = Vec::new();
+            for i in 0..5 {
+                cursor = advance_members(cursor, row, offer, rows.len());
+                let page = cursor.unwrap().page;
+                assert_eq!(page, i);
+                let members = member_page(&rows,page);
+                let lines: Vec<_> = members.iter().map(|(id,name)|
+                    member_line(name, store_library_provenance(&state,*id,false),lang)).collect();
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let p = ui.painter().with_clip_rect(screen);
+                    let h = card::paint_membership(&p, pos2(12.0,16.0),310.0,1.5,1.5,
+                        EditionCopy::Members.text(lang).into(),lines.iter().cloned());
+                    assert!(h > 0.0 && h < screen.height());
+                });
+                textures.with_frame(&mut out, |_, output| {
+                    for line in &lines {
+                        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                            if !t.galley.elided && t.galley.job.text == *line && shape.clip_rect.width() <= 310.0)));
+                    }
+                });
+                painted.extend(members.iter().map(|(id,_)| *id));
+            }
+            assert_eq!(painted,(440..453).collect::<Vec<_>>());
+            assert!(advance_members(cursor,row,offer,rows.len()).is_none());
+            assert_eq!(advance_members(cursor,row,Id::new("changed offer"),rows.len()).unwrap().page,0);
+        }
+        assert_eq!(store_library_provenance(&state,440,false), StoreLibraryProvenance::CurrentLicense);
+        assert_eq!(store_library_provenance(&state,441,false), StoreLibraryProvenance::NotInCurrentCatalog);
+        state.apply(&receipt(None));
+        assert_eq!(store_library_provenance(&state,440,false), StoreLibraryProvenance::Unknown);
+        assert_eq!(store_library_provenance(&state,441,false), StoreLibraryProvenance::Unknown);
     }
 
     #[test]
@@ -650,7 +854,7 @@ mod tests {
             let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let p = ui.painter().with_clip_rect(clip);
                 let mut y = 24.0;
-                let (rows,shown) = layout_rows(&p,&comparison,selected,24.0,300.0,1.0,1.0,&mut y);
+                let (rows,shown) = layout_rows(&p,&comparison,selected,24.0,300.0,1.0,1.0,&mut y,None);
                 assert_eq!(rows.len(),3);
                 assert_eq!(rows[0].0,id);
                 assert!(rows[0].2.name_elided());
@@ -703,7 +907,7 @@ mod tests {
             let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let p = ui.painter().with_clip_rect(clip);
                 let mut y = 35.0;
-                let (rows, shown) = layout_rows(&p, &comparison, Some(wanted), 24.0, 310.0, view, text_factor, &mut y);
+                let (rows, shown) = layout_rows(&p, &comparison, Some(wanted), 24.0, 310.0, view, text_factor, &mut y,None);
                 let choices: Vec<_> = rows.iter().map(|r| (r.1, r.0)).collect();
                 let (next, moved) = resolve_edition_return(anchor, scope.return_domain(), scope.visit,
                     Some(wanted), false, &choices);
@@ -1046,7 +1250,7 @@ mod tests {
             bp.focus.begin(ui, None, false);
             let p = ui.painter().with_clip_rect(clip);
             let mut y = 22.0;
-            let (rows, _) = layout_rows(&p, &comparison, None, 20.0, 440.0, 1.0, 1.5, &mut y);
+            let (rows, _) = layout_rows(&p, &comparison, None, 20.0, 440.0, 1.0, 1.5, &mut y,None);
             let choices: Vec<_> = rows.iter().map(|(id, package, _, _, _)| (*package, *id)).collect();
             assert_eq!(choices, [(1, scope.row_id(1)), (2, sku), (3, scope.row_id(3))]);
             assert_eq!(recover_edition(&mut bp, ui, Some(&scope), &choices), Some(anchor));
