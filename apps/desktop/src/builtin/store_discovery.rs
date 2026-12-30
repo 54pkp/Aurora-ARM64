@@ -35,6 +35,25 @@ fn discovery_step_matches(queue: &[AppId], from: usize, app: AppId, pos: usize) 
     from == pos && app != 0 && queue.get(pos) == Some(&app)
 }
 
+// Visit every row to enqueue its existing tag lookup. Publishing only the
+// resolved prefix/subset would make Next look like Finish before the queue
+// length is known and could move an old offset to a different card.
+fn resolve_discovery_projection(
+    raw: &[AppId],
+    mut admitted: impl FnMut(AppId) -> Option<bool>,
+) -> Option<Vec<AppId>> {
+    let mut unresolved = false;
+    let mut visible = Vec::with_capacity(raw.len());
+    for &app in raw {
+        match admitted(app) {
+            Some(true) => visible.push(app),
+            Some(false) => {}
+            None => unresolved = true,
+        }
+    }
+    (!unresolved).then_some(visible)
+}
+
 /// A rendered native card, not an index that can be reused by another queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BpDiscoveryCard {
@@ -68,7 +87,9 @@ pub(super) struct QueueRequest {
     connection_attempt: Option<u64>,
     country: String,
     native:bool,
-    token:std::sync::Arc<()>,
+    // Only a pending request has callback authority. After publication the
+    // same object records the connection and region of the cached queue.
+    token: Option<std::sync::Arc<()>>,
     reply:Option<Result<Vec<AppId>,String>>,
 }
 
@@ -82,7 +103,7 @@ impl QueueRequest {
     fn matches(&self, owner:u64, epoch:u64, request:&std::sync::Weak<()>, state:&client::State)->bool {
         self.scope_is_current(state)
             && (self.owner,self.epoch)==(owner,epoch)
-            && request.ptr_eq(&std::sync::Arc::downgrade(&self.token))
+            && self.token.as_ref().is_some_and(|token| request.ptr_eq(&std::sync::Arc::downgrade(token)))
     }
 }
 
@@ -96,6 +117,7 @@ impl Store {
     }
     pub(super) fn replace_discovery_queue(&mut self, queue: Option<Result<Vec<AppId>, String>>) {
         self.cancel_discovery_step();
+        self.discovery_request = None;
         self.discovery_bp_instance = self.discovery_bp_instance.wrapping_add(1);
         self.discovery_visible = None;
         self.discovery = queue.map(|r| r.map(sanitize_queue));
@@ -121,27 +143,35 @@ impl Store {
         // descriptor gate/explicit View Page action on each admitted card.
         // Excluded tags, by contrast, remove a card from the projected queue.
         self.prepare_recommendation_view(ctx);
-        let mut pending = false;
-        let visible: Vec<_> = raw.iter().copied().filter(|&id| {
-            match self.recommendation_tag_visible(id) {
-                Some(yes) => yes,
-                None => { pending = true; false }
-            }
-        }).collect();
-        self.flush_ratings();
-        let changed = self.discovery_active_ids().is_none_or(|current| current != visible.as_slice());
-        if changed {
-            self.discovery_bp_instance = self.discovery_bp_instance.wrapping_add(1);
-            self.revoke_bp_discovery_card();
+        // A failed tag lookup can otherwise enqueue again on every repaint.
+        // The queue transport is no longer waiting here; reuse its deadline
+        // clock for this separate, bounded projection phase.
+        if self.discovery_asked.is_some_and(|at| at.elapsed() >= QUEUE_WAIT) {
+            return Some(Err(t!("Store unavailable").into()));
         }
-        self.discovery_visible = Some(visible.clone());
-        if pending && visible.is_empty() {
+        let visible = resolve_discovery_projection(&raw, |id| self.recommendation_tag_visible(id));
+        self.flush_ratings();
+        let Some(visible) = visible else {
+            if self.discovery_active_ids().is_some_and(|ids| !ids.is_empty()) {
+                self.discovery_bp_instance = self.discovery_bp_instance.wrapping_add(1);
+                self.revoke_bp_discovery_card();
+            }
+            self.discovery_visible = Some(Vec::new());
             if matches!(&self.recommendation_preference, super::RecommendationPreference::Known(ids) if !ids.is_empty())
                 && self.ratings_pending.is_empty() && !*self.ratings_busy.lock().unwrap() {
                 return Some(Err(t!("Store unavailable").into()));
             }
-            None
-        } else { Some(Ok(visible)) }
+            let started = self.discovery_asked.get_or_insert_with(std::time::Instant::now);
+            self.egui.request_repaint_after(QUEUE_WAIT.saturating_sub(started.elapsed()));
+            return None;
+        };
+        self.discovery_asked = None;
+        if self.discovery_active_ids().is_none_or(|current| current != visible.as_slice()) {
+            self.discovery_bp_instance = self.discovery_bp_instance.wrapping_add(1);
+            self.revoke_bp_discovery_card();
+        }
+        self.discovery_visible = Some(visible.clone());
+        Some(Ok(visible))
     }
 
     pub(super) fn ask_queue(&mut self, ctx: &Ctx, rebuild: bool) {
@@ -188,7 +218,7 @@ impl Store {
         let request=std::sync::Arc::downgrade(&token);
         self.discovery_request = Some(QueueRequest {
             owner, epoch, connection_attempt: ctx.state.connection_attempt,
-            country: country.clone(), native, token, reply: None,
+            country: country.clone(), native, token: Some(token), reply: None,
         });
         self.discovery_wait = true;
         self.discovery_late = false;
@@ -198,7 +228,9 @@ impl Store {
 
     // Independent of the step/route state machine.
     pub(super) fn retire_discovery_read(&mut self) {
-        self.discovery_request=None;
+        if self.discovery_request.as_ref().is_some_and(|read| read.token.is_some()) {
+            self.discovery_request = None;
+        }
         self.discovery_wait=false;
         self.discovery_late=false;
         self.discovery_asked=None;
@@ -215,7 +247,7 @@ impl Store {
     // page can renew the pending read, even when it renews shared drawn_frame.
     pub(super) fn tick_queue_read(&mut self) {
         if self.discovery_request.as_ref().is_some_and(|read|
-            self.discovery_queue_frame!=Some((self.frames,read.native))) {
+            read.token.is_some() && self.discovery_queue_frame!=Some((self.frames,read.native))) {
             self.retire_discovery_read();
         }
     }
@@ -233,13 +265,16 @@ impl Store {
 
     pub(super) fn reconcile_discovery_scope(&mut self,state:&client::State) {
         let scope=queue_scope(state);
-        if self.discovery_cache_scope.is_some_and(|old| Some(old) != scope) {
+        let stale_read = self.discovery_request.as_ref().is_some_and(|read| !read.scope_is_current(state));
+        let stale_publication = stale_read
+            && self.discovery_request.as_ref().is_some_and(|read| read.token.is_none());
+        if stale_publication || self.discovery_cache_scope.is_some_and(|old| Some(old) != scope) {
             self.replace_discovery_queue(None);
             self.discovery_cache_scope = None;
         }
-        // Region/connection can change after the read reply was staged but
-        // before the native queue draws. Do not publish it or replay rebuild.
-        if self.discovery_request.as_ref().is_some_and(|read| !read.scope_is_current(state)) {
+        // The same fence applies to a staged reply not yet drawn. Discard it
+        // and let the current presentation issue a non-rebuild read.
+        if stale_read {
             self.retire_discovery_read();
         }
     }
@@ -258,12 +293,17 @@ impl Store {
             && let Some(read)=self.discovery_request.as_mut()
             && let Some(result)=read.reply.take()
         {
-            self.discovery_wait=false;
-            self.discovery_late=false;
-            self.discovery_asked=None;
+            // Retain the admitted connection/region across same-queue Back,
+            // but drop its one-shot token before publishing the data.
+            let published = self.discovery_request.take().map(|mut read| {
+                read.token = None;
+                read
+            });
+            self.retire_discovery_read();
             self.discovery_cache_scope = scope;
             // Background, navigation, and copied URLs share these sanitized indices.
             self.replace_discovery_queue(Some(result));
+            self.discovery_request = published;
         }
         if self.discovery.is_none() && !self.discovery_wait && !self.discovery_late {
             self.ask_queue_for(ctx,false,native);
@@ -314,10 +354,12 @@ impl Store {
     }
 
     pub(super) fn finish_skip(&mut self, ctx: &mut Ctx, request: &std::sync::Arc<()>, confirmed: bool) -> bool {
-        let Some((current, started)) = &self.discovery_skip else { return false };
-        if !std::sync::Arc::ptr_eq(current, request) {
+        if !self.discovery_skip.as_ref().is_some_and(|(current, _)| std::sync::Arc::ptr_eq(current, request)) {
             return false;
         }
+        self.prepare_recommendation_view(ctx);
+        self.reconcile_discovery_scope(ctx.state);
+        let Some((_, started)) = &self.discovery_skip else { return false };
         let success = confirmed && queue_live(ctx.state) && started.elapsed() < QUEUE_WAIT;
         self.discovery_skip = None;
         let bp_pending = self.discovery_bp_pending.take();
@@ -749,18 +791,46 @@ fn discovery_indices_agree_after_removing_invalid_entries() {
 }
 
 #[test]
+fn discovery_queue_witness_retains_scope_but_not_callback_authority() {
+    let mut state = client::State::default();
+    state.steam_id = 7;
+    state.launch_epoch = 11;
+    state.phase = client::state::Phase::LoggedIn;
+    state.link = client::Link::Online;
+    state.country = " JP ".into();
+    state.connection_attempt = Some(1);
+    let token = std::sync::Arc::new(());
+    let request = std::sync::Arc::downgrade(&token);
+    let mut witness = QueueRequest {
+        owner: 7, epoch: 11, connection_attempt: Some(1), country: "jp".into(),
+        native: true, token: Some(token), reply: None,
+    };
+    assert!(witness.matches(7, 11, &request, &state));
+    witness.token = None;
+    assert!(request.upgrade().is_none());
+    assert!(witness.scope_is_current(&state));
+    assert!(!witness.matches(7, 11, &request, &state));
+
+    state.connection_attempt = Some(2);
+    assert!(!witness.scope_is_current(&state));
+    state.connection_attempt = Some(1);
+    state.country = "us".into();
+    assert!(!witness.scope_is_current(&state));
+}
+
+#[test]
 fn native_discovery_retires_prior_country_and_connection_reads() {
     fn with_ctx<R>(
         state: &client::State,
         tx: &tokio::sync::mpsc::UnboundedSender<client::Command>,
-        run: impl FnOnce(&Ctx<'_>) -> R,
+        run: impl FnOnce(&mut Ctx<'_>) -> R,
     ) -> R {
         let local = local::LocalState::default();
         let theme = ui::Theme::default();
         let client = client::Client::from_sender(tx.clone());
         let mut registry = extensions::Registry::default();
         let mut actions = Vec::new();
-        run(&Ctx::new(state, &local, &theme, 1.0, &client, &mut registry, &mut actions))
+        run(&mut Ctx::new(state, &local, &theme, 1.0, &client, &mut registry, &mut actions))
     }
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -800,8 +870,70 @@ fn native_discovery_retires_prior_country_and_connection_reads() {
     let current = take_read(rx.try_recv().unwrap(), "jp");
     assert!(with_ctx(&state, &tx, |ctx| store.finish_queue_read(ctx, 7, 11, &current, &Ok(vec![93]))));
     assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), Some(Ok(vec![93])));
-    assert!(store.bp_discovery_card(0).is_some());
+    assert!(current.upgrade().is_none());
+    let before_back = store.bp_discovery_card(0).unwrap();
+    store.bp_discovery_cancel();
+    store.bp_discovery_enter_visit(61);
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), Some(Ok(vec![93])));
+    let after_back = store.bp_discovery_card(0).unwrap();
+    assert_ne!(after_back, before_back);
+    assert_eq!(after_back.focus_id("details"), before_back.focus_id("details"));
     assert!(rx.try_recv().is_err());
+
+    // A committed queue also expires, even if owner and launch ID do not.
+    state.connection_attempt = Some(3);
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+    assert!(store.bp_discovery_card(0).is_none());
+    let failed = take_read(rx.try_recv().unwrap(), "jp");
+    assert!(with_ctx(&state, &tx, |ctx| store.finish_queue_read(ctx, 7, 11, &failed, &Err("fixture network failure".into()))));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), Some(Err("fixture network failure".into())));
+    assert!(rx.try_recv().is_err()); // Failure is not an automatic rebuild or retry.
+    with_ctx(&state, &tx, |ctx| store.bp_discovery_ask(ctx, false));
+    let retry = take_read(rx.try_recv().unwrap(), "jp");
+    assert!(!with_ctx(&state, &tx, |ctx| store.finish_queue_read(ctx, 7, 11, &failed, &Ok(vec![99]))));
+    assert!(with_ctx(&state, &tx, |ctx| store.finish_queue_read(ctx, 7, 11, &retry, &Ok(vec![94, 95]))));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), Some(Ok(vec![94, 95])));
+    assert_ne!(store.bp_discovery_card(0).unwrap().focus_id("details"), before_back.focus_id("details"));
+
+    let take_step = |command| match command {
+        client::Command::SkipDiscoveryQueueItem { app_id: 95, owner: 7, request } => request.upgrade().unwrap(),
+        _ => panic!("expected last card's exact skip command"),
+    };
+    let last = store.bp_discovery_card(1).unwrap();
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, last)), None);
+    let first_step = take_step(rx.try_recv().unwrap());
+    assert!(with_ctx(&state, &tx, |ctx| store.finish_skip(ctx, &first_step, false)));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, last)), None);
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, last)), None);
+    let retried_step = take_step(rx.try_recv().unwrap());
+    assert!(!with_ctx(&state, &tx, |ctx| store.finish_skip(ctx, &first_step, true)));
+    assert!(with_ctx(&state, &tx, |ctx| store.finish_skip(ctx, &retried_step, true)));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, last)), Some(2));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, last)), None);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn discovery_projection_has_no_last_item_while_any_tag_is_unknown() {
+    let mut examined = Vec::new();
+    let raw = [91, 92, 93];
+    assert_eq!(
+        resolve_discovery_projection(&raw, |id| {
+            examined.push(id);
+            match id {
+                91 => Some(true),
+                92 => None,
+                _ => Some(false),
+            }
+        }),
+        None
+    );
+    assert_eq!(examined, raw);
+    assert_eq!(
+        resolve_discovery_projection(&raw, |id| Some(id != 93)),
+        Some(vec![91, 92])
+    );
+    assert_eq!(resolve_discovery_projection(&raw, |_| Some(false)), Some(vec![]));
 }
 
 #[test]
