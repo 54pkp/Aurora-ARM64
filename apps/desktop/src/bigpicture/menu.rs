@@ -287,10 +287,23 @@ struct WindowMenuScope { stop:StopScope, actor_epoch:u64 }
 #[cfg(all(target_os="linux",target_arch="aarch64"))]
 impl WindowMenuScope{
     fn current(bp:&BigPicture,f:&Frame,app:AppId)->Option<Self>{
+        if !running_window_session_open(f.app.state.playing, app, f.app.state.game_exit_status(app)) {
+            return None;
+        }
         let stop=StopScope::current(bp,f,app)?;
         let epoch=f.app.state.launch_epoch;
         (epoch!=0).then_some(Self{stop,actor_epoch:epoch})
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn running_window_session_open(playing: Option<AppId>, app: AppId, status: client::GameExitStatus) -> bool {
+    app != 0 && playing == Some(app) && status != client::GameExitStatus::Closing
+}
+
+fn running_menu_input_focused(ctx: &egui::Context) -> bool {
+    super::handoff::focused(ctx)
+        && !ctx.input(|i| i.raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -330,6 +343,56 @@ mod running_window_menu_contract {
         assert!(window.plan.is_none() && window.plan_time.is_none() && window.probe.is_none());
         assert!(!window.fresh_plan(Instant::now()));
         assert!(!window.restore_focus);
+    }
+
+    #[test]
+    fn m29v_window_menu_cancels_switch_and_probe_on_focus_loss_and_closing() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let scope = WindowMenuScope {
+            stop: StopScope { owner: 1, login: 2, instance: 3, app: 42, playing_revision: 9, visit: 4, page: 0 },
+            actor_epoch: 7,
+        };
+        for (raw_focused, minimized, raw_lost, status) in [
+            (false, false, false, client::GameExitStatus::Available),
+            (true, true, false, client::GameExitStatus::Available),
+            (true, false, true, client::GameExitStatus::Available),
+            (true, false, false, client::GameExitStatus::Closing),
+        ] {
+            let mut input = egui::RawInput { focused: raw_focused, ..Default::default() };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(minimized);
+            if raw_lost {
+                // Even if another source now says focused, a loss in this batch retires proof.
+                input.events.push(egui::Event::WindowFocused(false));
+            }
+            let mut out = ctx.run_ui(input, |_ui| {
+                let mut windows = RunningWindowMenu::default();
+                windows.bind_scope(scope);
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let (reply, rx) = mpsc::channel();
+                let (probe_reply, probe) = mpsc::channel();
+                windows.switching = Some((cancelled.clone(), rx, Instant::now()));
+                windows.probe = Some((Instant::now(), probe));
+                windows.recover_scope = Some(scope);
+                windows.restore_focus = true;
+                let keys = ["w16-window-plan", "w16-window-seen", "w16-window-pick"];
+                ctx.data_mut(|d| {
+                    for key in keys { d.insert_temp(Id::unique(key), (1_u64, 2_u64)); }
+                });
+                let admitted = (running_menu_input_focused(&ctx)
+                    && running_window_session_open(Some(42), 42, status)).then_some(scope);
+                assert!(windows.retire_unavailable(&ctx, admitted).is_none());
+                assert!(cancelled.load(Ordering::Acquire));
+                assert!(windows.scope.is_none() && windows.switching.is_none() && windows.probe.is_none());
+                assert!(windows.recover_scope.is_none() && !windows.restore_focus);
+                assert!(!windows.fresh_plan(Instant::now()));
+                assert!(reply.send(true).is_err() && probe_reply.send(None).is_err());
+                for key in keys {
+                    assert!(ctx.data(|d| d.get_temp::<(u64, u64)>(Id::unique(key))).is_none());
+                }
+            });
+            textures.finish(&mut out);
+        }
     }
 
     #[test]
@@ -373,6 +436,20 @@ impl Drop for RunningWindowMenu {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl RunningWindowMenu {
+    fn retire_unavailable(&mut self, ctx: &egui::Context, scope: Option<WindowMenuScope>) -> Option<WindowMenuScope> {
+        if scope.is_none() {
+            // Dropping the old worker receiver sets its cancellation flag.
+            // Its reply and the previous paint can no longer restore focus.
+            *self = Self::default();
+            ctx.data_mut(|d| {
+                for key in ["w16-window-plan", "w16-window-pick", "w16-window-seen"] {
+                    d.remove::<(u64, u64)>(Id::unique(key));
+                }
+            });
+        }
+        scope
+    }
+
     fn update_plan(&mut self,plan:Option<crate::odin_sway::text_target::GameWindowSwitch>,now:std::time::Instant){
         if self.plan!=plan{
             static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
@@ -549,6 +626,7 @@ struct RunningNotesEditor {
     owner: SteamId,
     app_id: AppId,
     generation: u64,
+    launch_epoch: u64,
     doc: Option<local::notes::GameNotes>,
     note_id: Option<u64>,
     title: String,
@@ -559,9 +637,10 @@ struct RunningNotesEditor {
 }
 
 impl RunningNotesEditor {
-    fn new(owner: SteamId, app_id: AppId, generation: u64) -> Self {
+    fn new(scope: RunningCardScope) -> Self {
+        let RunningCardScope { owner, login: launch_epoch, app: app_id, revision: generation } = scope;
         let doc = local::notes::NotesStore::default_store().and_then(|s| s.load(owner, app_id)).ok();
-        let mut result = Self { owner, app_id, generation, doc, note_id: None,
+        let mut result = Self { owner, app_id, generation, launch_epoch, doc, note_id: None,
             title: String::new(), body: String::new(), message: None, button: 0, discard_review: false };
         let first = result.doc.as_ref().and_then(|d| d.sorted_notes().first().map(|n| n.id));
         result.select(first);
@@ -569,8 +648,9 @@ impl RunningNotesEditor {
     }
 
     fn matches(&self, state: &client::State) -> bool {
-        self.owner != 0 && self.app_id != 0 && state.steam_id == self.owner
-            && state.playing == Some(self.app_id) && state.playing_revision == self.generation
+        RunningCardScope::interactive(state, self.app_id) == Some(RunningCardScope {
+            owner: self.owner, login: self.launch_epoch, app: self.app_id, revision: self.generation,
+        })
     }
 
     fn select(&mut self, note_id: Option<u64>) {
@@ -730,7 +810,7 @@ impl CaptureChoice {
 
 #[derive(Default)]
 struct RunningRecorder {
-    identity: Option<(SteamId, AppId, u64)>,
+    identity: Option<RunningCardScope>,
     review: Option<(super::system::recording::RecordingScope, CaptureChoice, u64, f64)>,
     pending: Option<(super::system::recording::RecordingScope, u64)>,
     notice: Option<(super::system::recording::RecordingScope, String, std::time::Instant)>,
@@ -738,14 +818,34 @@ struct RunningRecorder {
 }
 
 impl RunningRecorder {
+    fn prepare_frame(&mut self, current: Option<RunningCardScope>, active: bool) -> Option<RunningCardScope> {
+        if current.is_none() || current != self.identity {
+            *self = Self::default();
+            return None;
+        }
+        if !active {
+            // A hidden frame cannot observe the terminal receipt or carry a
+            // previous visit's pending UI status back into the drawer.
+            self.review = None;
+            self.pending = None;
+            self.notice = None;
+            self.button = 0;
+        }
+        current
+    }
+
     fn draw(&mut self, ui: &Ui, app: &super::SteamApp, id: AppId, dir: Option<Dir>, press: bool,
         active: bool, now: f64) -> bool {
         use super::system::recording::{self, RecordingManager, RecordingMode, RecordingState};
-        let identity = (app.state.steam_id, id, app.state.playing_revision);
-        if app.demo || app.exiting || id == 0 || identity.0 == 0 || app.state.playing != Some(id)
-            || app.state.phase != client::state::Phase::LoggedIn || self.identity != Some(identity) {
-            self.review = None; return true;
+        if app.demo || app.exiting {
+            *self = Self::default();
+            return true;
         }
+        let active = active && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard();
+        let Some(card) = self.prepare_frame(RunningCardScope::interactive(&app.state, id), active) else {
+            return true;
+        };
+        let identity = (card.owner, card.app, card.revision);
         let frame = ui.ctx().cumulative_frame_nr();
         let mut close = false;
         egui::Window::new(t!("Game Recording")).id(Id::unique(("running-native-recording", identity)))
@@ -773,7 +873,8 @@ impl RunningRecorder {
                 close = ui.button(t!("Back")).clicked() || press;
                 return;
             };
-            if let Some((key, job)) = self.pending.as_ref()
+            if active
+                && let Some((key, job)) = self.pending.as_ref()
                 && let Some(receipt) = manager.save_receipt(key, *job)
             {
                 let verified = app.verified_hud_replay_ms(key, *job)
@@ -785,7 +886,7 @@ impl RunningRecorder {
                 self.notice = Some((scope.clone(), msg, clock + std::time::Duration::from_secs(5)));
                 self.pending = None;
             }
-            let hud = (app.recording_ui.matches_session(identity.0, app.state.launch_epoch, Some(identity))
+            let hud = (app.recording_ui.matches_session(identity.0, card.login, Some(identity))
                 && app.recording_ui.target(Some(identity)) == Some(&scope))
                 .then(|| manager.scope_capability_readback(&scope)).flatten()
                 .and_then(|read| crate::overlay::RecordingHud::from_readback(read, recording::now_unix_secs()));
@@ -1099,6 +1200,24 @@ impl RunningCardScope {
             app,
             revision: state.playing_revision,
         })
+    }
+
+    fn signed(state: &client::State, app: AppId) -> Option<Self> {
+        Self::current(state, app).filter(|scope| {
+            state.phase == client::state::Phase::LoggedIn
+                && scope.owner != 0 && scope.login != 0 && scope.revision != 0
+        })
+    }
+
+    fn interactive(state: &client::State, app: AppId) -> Option<Self> {
+        Self::interactive_with_status(state, app, state.game_exit_status(app))
+    }
+
+    fn interactive_with_status(state: &client::State, app: AppId, status: client::GameExitStatus) -> Option<Self> {
+        if state.launching.is_some() || status == client::GameExitStatus::Closing {
+            return None;
+        }
+        Self::signed(state, app)
     }
 }
 
@@ -1830,6 +1949,33 @@ impl Menu {
         self.running_origin.is_some_and(|scope| RunningCardScope::current(state, app) == Some(scope))
     }
 
+    fn running_controls_card(&self, state: &client::State, id: AppId) -> Option<RunningCardScope> {
+        self.admits_running_controls(id, RunningCardScope::interactive(state, id))
+    }
+
+    fn admits_running_controls(&self, id: AppId, current: Option<RunningCardScope>) -> Option<RunningCardScope> {
+        let current = current?;
+        (current.app == id && self.closing.is_none() && self.view == View::RunningGame(id)
+            && self.running_origin == Some(current)).then_some(current)
+    }
+
+    fn retire_stale_running_shortcut(
+        &mut self, shortcut: Option<&steam_ui::main_menu::MainMenuRunningShortcut>, fallback: Id,
+    ) -> bool {
+        if let View::RunningShortcut(identity) = self.view
+            && !shortcut.is_some_and(|running| running.identity == identity)
+        {
+            self.set_view(View::Main);
+            self.focus.current = Some(fallback);
+            self.focus.by_pointer = false;
+            self.focus.moved = true;
+            self.fence_after_back(true);
+            true
+        } else {
+            false
+        }
+    }
+
     fn admits_running_resume(
         &self,
         state: &client::State,
@@ -2481,9 +2627,10 @@ impl Menu {
         let mut active = active;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let moved = dir.is_some();
+        let shortcut = steam_ui::main_menu::active_running_shortcut(model.running_game.is_some(), shortcut);
         if self.view == View::Main
             && dir == Some(Dir::Right)
-            && (self.focus.current == Some(steam_ui::main_menu::running_game_item_id())
+            && (model.running_game.is_some() && self.focus.current == Some(steam_ui::main_menu::running_game_item_id())
                 || shortcut.is_some_and(|item| self.focus.current == Some(steam_ui::main_menu::running_shortcut_item_id(item.identity))))
         {
             dir = None;
@@ -3022,6 +3169,15 @@ enum RunningDrawerChild {
 }
 
 impl RunningDrawerChild {
+    fn requires_live_capture_card(self) -> bool {
+        match self {
+            Self::RecordingSettings => true,
+            #[cfg(target_os = "linux")]
+            Self::RecordingMedia => true,
+            _ => false,
+        }
+    }
+
     fn page(self, app: AppId) -> Page {
         match self {
             Self::Details => Page::Game(app),
@@ -3093,9 +3249,16 @@ impl RunningDrawerReturn {
     }
 
     fn signed_scope_current(&self, state: &client::State) -> bool {
-        self.scope.owner != 0 && self.scope.login != 0 && self.scope.revision != 0
-            && state.phase == client::state::Phase::LoggedIn && state.launching.is_none()
-            && RunningCardScope::current(state, self.scope.app) == Some(self.scope)
+        // Read-only game details remain available (and return to the same
+        // signed card) during Launching and Closing. Capture controls do not.
+        let current = match self.child {
+            RunningDrawerChild::Details => RunningCardScope::signed(state, self.scope.app),
+            #[cfg(target_os = "linux")]
+            RunningDrawerChild::CurrentGameMedia => RunningCardScope::signed(state, self.scope.app)
+                .filter(|_| state.launching.is_none()),
+            _ => RunningCardScope::interactive(state, self.scope.app),
+        };
+        current == Some(self.scope)
     }
 
     fn recording_current(&self, bp: &BigPicture, state: &client::State, owner: Option<SteamId>) -> bool {
@@ -3140,6 +3303,11 @@ fn open_running_drawer_child(
         menu.running_origin.filter(|_| menu.running_card_current(&f.app.state, app))
     };
     let Some(scope) = scope else { return false; };
+    if child.requires_live_capture_card()
+        && menu.running_controls_card(&f.app.state, app) != Some(scope)
+    {
+        return false;
+    }
     if menu.view != source_view || menu.closing.is_some()
         || !running_controller_input_live(bp, f.app, ui.ctx())
         || !ui.is_enabled() || !ui.is_visible() || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
@@ -3626,7 +3794,7 @@ fn w52_guide_recording_covered_settings_route_keeps_seal_and_review_unspent() {
             let parent = bp.page();
             let mut game = MainMenuRunningGame {
                 app_id: scope.app, name: "Fixture game".into(), icon_uri: None,
-                in_game: true, can_resume: true, closing: false, guides: Ok(None), achievement_notice: None, notes_available: false,
+                in_game: true, can_resume: true, closing: false, controls_available: true, guides: Ok(None), achievement_notice: None, notes_available: false,
                 recording_available: true, recording: None, can_switch_windows: false,
             };
             game.recording_available = running_recording_destination(surface, false, identity, Some(identity)).is_some();
@@ -3925,17 +4093,9 @@ pub(super) fn show_with_picture_scale(
     }
     // Read the live local running identity without taking a launch/exit event.
     // The Steam card remains the existing source if a Steam game owns playback.
-    let running_shortcut = if steam_skin {
-        super::shortcuts::running_menu_shortcut(bp, f)
-    } else { None };
-    if let View::RunningShortcut(identity) = menu.view
-        && !running_shortcut.as_ref().is_some_and(|running| running.identity == identity)
-    {
-        menu.set_view(View::Main);
-        menu.focus.current = Some(route_fallback);
-        menu.focus.by_pointer = false;
-        menu.focus.moved = true;
-        menu.fence_after_back(true);
+    let running_shortcut = current_running_shortcut(bp, f, steam_skin);
+    if menu.retire_stale_running_shortcut(running_shortcut.as_ref(), route_fallback) {
+        ui.ctx().request_repaint();
     }
     if let View::RunningNotes(_) = menu.view
         && (!steam_skin || f.app.demo || !menu.running_notes.as_ref().is_some_and(|n| n.matches(&f.app.state)))
@@ -3948,11 +4108,16 @@ pub(super) fn show_with_picture_scale(
         menu.fence_after_back(true);
     }
     let (t, s, now) = (f.t.clone(), f.s, f.now);
+    let focused = !bp.chat_input_blocked && running_menu_input_focused(ui.ctx());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let (can_switch_windows, switched_window, switch_failed) = if let View::RunningGame(id) = menu.view
-        && menu.closing.is_none()
-        && bp.surface == super::PictureSurface::Drawer
-        && let Some(scope)=WindowMenuScope::current(bp,f,id)
+    let window_scope = match menu.view {
+        View::RunningGame(id) if focused && steam_skin && menu.closing.is_none()
+            && bp.surface == super::PictureSurface::Drawer => WindowMenuScope::current(bp, f, id),
+        _ => None,
+    };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (can_switch_windows, switched_window, switch_failed) =
+        if let Some(scope) = menu.game_windows.retire_unavailable(ui.ctx(), window_scope)
     {
         let result=menu.game_windows.poll(scope,ui.ctx());
         let switched = result == Some(true);
@@ -3977,8 +4142,6 @@ pub(super) fn show_with_picture_scale(
         });
         (switched||fresh||menu.game_windows.switching.is_some(),switched,failed)
     } else {
-        menu.game_windows=RunningWindowMenu::default();
-        ui.ctx().data_mut(|d|d.remove::<(u64,u64)>(Id::unique("w16-window-plan")));
         (false,false,false)
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -4017,9 +4180,6 @@ pub(super) fn show_with_picture_scale(
         return;
     }
 
-    let focused = !bp.chat_input_blocked && ui.input(|i| {
-        i.viewport().focused != Some(false) && !i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))
-    });
     if !focused {
         if menu.is_force_quit() {
             menu.retire_stale_stop_review(false, false);
@@ -4416,15 +4576,23 @@ pub(super) fn show_with_picture_scale(
             MenuAction::ResumeRunningGame(id) =>
                 return steam_skin && menu.admits_running_resume(&f.app.state, bp.playback, bp.in_game(), *id),
             MenuAction::View(View::RunningShortcut(identity)) =>
-                return steam_skin && menu.view == View::Main
-                    && super::shortcuts::running_menu_shortcut(bp, f).is_some_and(|r| r.identity == *identity),
+                return menu.view == View::Main
+                    && current_running_shortcut(bp, f, steam_skin).is_some_and(|r| r.identity == *identity),
             MenuAction::ResumeShortcut(identity) =>
-                return steam_skin && menu.view == View::RunningShortcut(*identity) && bp.in_game()
-                    && super::shortcuts::running_menu_shortcut(bp, f).is_some_and(|r| r.identity == *identity && r.in_game),
+                return menu.view == View::RunningShortcut(*identity) && bp.in_game()
+                    && current_running_shortcut(bp, f, steam_skin).is_some_and(|r| r.identity == *identity && r.in_game),
             MenuAction::ShortcutDetails(identity) =>
-                return steam_skin && menu.view == View::RunningShortcut(*identity) && !bp.in_game()
-                    && super::shortcuts::running_menu_shortcut(bp, f).is_some_and(|r|
+                return menu.view == View::RunningShortcut(*identity) && !bp.in_game()
+                    && current_running_shortcut(bp, f, steam_skin).is_some_and(|r|
                         r.identity == *identity && !r.in_game && r.details_available),
+            MenuAction::RunningController(id) | MenuAction::RunningNotes(id)
+            | MenuAction::RunningRecording(id) =>
+                return !f.app.demo && !f.app.exiting && menu.running_controls_card(&f.app.state, *id).is_some(),
+            MenuAction::SaveRunningRecording(launch, _) =>
+                return menu.running_controls_card(&f.app.state, launch.1).is_some(),
+            #[cfg(target_os = "linux")]
+            MenuAction::OpenRunningRecordingMedia(launch) =>
+                return menu.running_controls_card(&f.app.state, launch.1).is_some(),
             _ => {}
         }
         let expected = match action {
@@ -4714,17 +4882,15 @@ pub(super) fn show_with_picture_scale(
             menu.closing = Some(now);
         }
         Some(MenuAction::RunningNotes(id)) => {
-            if !menu.running_card_current(&f.app.state, id) {
-                menu.retire_stale_running_card_to_route(&f.app.state, steam_skin, route_fallback);
-            } else if has_running_overlay(f.app, id) {
-                f.app.overlay.open_for_game_request(ui.ctx());
-                f.app.overlay.open_ingame_panel(super::steam_skin_overlay::OverlayMenuItem::Notes, id);
-                menu.closing = Some(now);
-            } else if !f.app.demo && id != 0 && f.app.state.steam_id != 0 && f.app.state.playing == Some(id) {
-                menu.set_view(View::RunningNotes(id));
-                menu.running_notes = Some(RunningNotesEditor::new(f.app.state.steam_id, id, f.app.state.playing_revision));
-            } else {
-                f.actions.push(Action::Toast(t!("Unavailable").into()));
+            if let Some(scope) = menu.running_controls_card(&f.app.state, id) {
+                if has_running_overlay(f.app, id) {
+                    f.app.overlay.open_for_game_request(ui.ctx());
+                    f.app.overlay.open_ingame_panel(super::steam_skin_overlay::OverlayMenuItem::Notes, id);
+                    menu.closing = Some(now);
+                } else {
+                    menu.set_view(View::RunningNotes(id));
+                    menu.running_notes = Some(RunningNotesEditor::new(scope));
+                }
             }
             ui.ctx().request_repaint();
         }
@@ -4733,7 +4899,7 @@ pub(super) fn show_with_picture_scale(
             let identity = (f.app.state.steam_id, id, f.app.state.playing_revision);
             if active && steam_skin && menu.closing.is_none()
                 && matches!(menu.view, View::RunningGame(current) if current == id)
-                && menu.running_card_current(&f.app.state, id)
+                && menu.running_controls_card(&f.app.state, id).is_some()
                 && super::signed_recording_owner(f.app) == Some(identity.0)
                 && id != 0 && identity.2 != 0 && f.app.state.playing == Some(id)
                 && f.app.state.launching.is_none() && !bp.recording_drawer_blocked()
@@ -4763,7 +4929,7 @@ pub(super) fn show_with_picture_scale(
         Some(MenuAction::SaveRunningRecording(launch, ticket)) => {
             use crate::app::client_lifecycle::RecordingSurface;
             if super::recording_identity(f.app) == Some(launch)
-                && menu.closing.is_none() && matches!(menu.view, View::RunningGame(id) if id == launch.1)
+                && menu.running_controls_card(&f.app.state, launch.1).is_some()
                 && !bp.recording_drawer_blocked()
                 && super::recording_controls(f.app, RecordingSurface::RunningMenu).sealed_ticket == Some(ticket)
                 && let Err(reason) = super::request_recording_control(
@@ -4777,7 +4943,7 @@ pub(super) fn show_with_picture_scale(
         Some(MenuAction::OpenRunningRecordingMedia(launch)) => {
             use crate::app::client_lifecycle::{RecentRecordingState, RecordingSurface};
             if super::recording_identity(f.app) == Some(launch)
-                && menu.closing.is_none() && !bp.recording_drawer_blocked()
+                && menu.running_controls_card(&f.app.state, launch.1).is_some() && !bp.recording_drawer_blocked()
                 && matches!(super::recording_controls(f.app, RecordingSurface::RunningMenu).recent,
                     Some(RecentRecordingState::Saved { .. }))
             {
@@ -4790,8 +4956,10 @@ pub(super) fn show_with_picture_scale(
         Some(MenuAction::SwitchRunningWindow(id)) => {
             if menu.running_card_current(&f.app.state, id) && f.app.state.playing == Some(id) {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if let Some(scope)=WindowMenuScope::current(bp,f,id){
-                    menu.game_windows.request_switch(scope,ui.ctx());
+                if running_menu_input_focused(ui.ctx())
+                    && let Some(scope) = WindowMenuScope::current(bp, f, id)
+                {
+                    menu.game_windows.request_switch(scope, ui.ctx());
                 }
             }
         }
@@ -4810,7 +4978,7 @@ pub(super) fn show_with_picture_scale(
         Some(MenuAction::ResumeShortcut(identity)) => {
             // The existing native shortcut resume closes the overlay only;
             // this path must never turn into a launcher exit or new launch.
-            if bp.in_game() && super::shortcuts::running_menu_shortcut(bp, f)
+            if bp.in_game() && current_running_shortcut(bp, f, steam_skin)
                 .is_some_and(|running| running.identity == identity && running.in_game)
             {
                 bp.leave(ui.ctx());
@@ -4819,7 +4987,7 @@ pub(super) fn show_with_picture_scale(
             }
         }
         Some(MenuAction::ShortcutDetails(identity)) => {
-            if !bp.in_game() && super::shortcuts::running_menu_shortcut(bp, f)
+            if !bp.in_game() && current_running_shortcut(bp, f, steam_skin)
                 .is_some_and(|running| running.identity == identity && !running.in_game && running.details_available)
                 && super::shortcuts::open_shortcut_detail(bp, ui, f, identity.owner, identity.key)
             {
@@ -5867,6 +6035,16 @@ fn active_route_menu_id(page: Page) -> Id {
     steam_ui::main_menu::main_menu_item_id(key)
 }
 
+fn current_running_shortcut(
+    bp: &BigPicture, f: &Frame, steam_skin: bool,
+) -> Option<steam_ui::main_menu::MainMenuRunningShortcut> {
+    if !steam_skin || f.app.state.playing.is_some_and(|app| app != 0) {
+        return None;
+    }
+    let shortcut = super::shortcuts::running_menu_shortcut(bp, f);
+    steam_ui::main_menu::active_running_shortcut(false, shortcut.as_ref()).cloned()
+}
+
 fn build_main_menu_model(
     bp: &BigPicture,
     app: &super::SteamApp,
@@ -5889,6 +6067,8 @@ fn build_main_menu_model(
         _ => MainMenuRoute::Other,
     };
 
+    let controls_available = !app.demo && !app.exiting
+        && state.playing.and_then(|id| RunningCardScope::interactive(state, id)).is_some();
     let running_game = state.playing.filter(|&app_id| app_id != 0).map(|app_id| MainMenuRunningGame {
         app_id,
         name: game_name(state, app_id),
@@ -5900,6 +6080,7 @@ fn build_main_menu_model(
         in_game: bp.in_game(),
         can_resume: running_resume_scope(state, bp.playback, bp.in_game(), app_id).is_some(),
         closing: state.game_exit_status(app_id) == client::GameExitStatus::Closing,
+        controls_available,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         guides: if app.demo || app.exiting {
             Err(steam_ui::main_menu::RunningGuidesBlock::Session)
@@ -5907,18 +6088,16 @@ fn build_main_menu_model(
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         guides: Ok(None),
         achievement_notice: running_achievement_notice(state, app_id, app.demo || app.exiting),
-        notes_available: !app.demo && state.steam_id != 0 && app_id != 0,
+        notes_available: controls_available,
         // Both destinations navigate without granting capture. The native
         // covered Settings review remains reachable without a Vulkan hook.
-        recording_available: super::signed_recording_owner(app) == Some(state.steam_id)
-            && app_id != 0 && state.playing_revision != 0 && state.launching.is_none()
+        recording_available: controls_available && super::signed_recording_owner(app) == Some(state.steam_id)
             && !bp.recording_drawer_blocked()
             && running_recording_destination(bp.surface, has_running_overlay(app, app_id),
                 (state.steam_id, app_id, state.playing_revision), super::recording_identity(app)).is_some(),
         recording: super::recording_identity(app)
             .filter(|launch| {
-                !app.demo
-                    && state.steam_id != 0
+                controls_available
                     && *launch == (state.steam_id, app_id, state.playing_revision)
                     && !bp.recording_drawer_blocked()
             })
@@ -5941,6 +6120,94 @@ fn build_main_menu_model(
     }
 }
 
+#[cfg(test)]
+#[test]
+fn m29v_running_targets_align_presentation_and_dispatch_across_launching_running_closing_exited() {
+    use client::GameExitStatus::{Available, Closing};
+    use steam_ui::main_menu::{build_running_game_rows, MainMenuRunningGame, MainMenuTarget as Target, RunningRecording};
+    let id = 42;
+    let mut state = client::State::default();
+    state.phase = client::state::Phase::LoggedIn;
+    state.steam_id = 1;
+    state.launch_epoch = 2;
+    state.playing = Some(id);
+    state.playing_revision = 3;
+    let mut menu = Menu::new(0.0);
+    menu.set_view(View::RunningGame(id));
+    menu.running_origin = RunningCardScope::current(&state, id);
+    let mut game = MainMenuRunningGame {
+        app_id: id, name: "Synthetic running game".into(), icon_uri: None,
+        in_game: true, can_resume: true, closing: false, controls_available: true, guides: Ok(None),
+        achievement_notice: None, notes_available: true, recording_available: true,
+        recording: Some(RunningRecording {
+            launch: (1, id, 3), sealed_ticket: Some(std::time::Instant::now()), savable_ms: Some(3000),
+            recent: Some(crate::app::client_lifecycle::RecentRecordingState::Saved { duration_ms: 3000 }),
+        }),
+        can_switch_windows: false,
+    };
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(840.0, 510.0));
+    let scope = steam_ui::main_menu::MainMenuScope {
+        owner: 1, login: 2, playing_revision: 3, page: 1, account: None,
+    };
+    for (scale, name) in [(1.0_f32, "Synthetic game"), (1.42_f32, "合成游戏"), (1.5_f32, "合成游戏")] {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        menu.set_view(View::RunningGame(id));
+        state.playing = Some(id);
+        menu.running_origin = RunningCardScope::current(&state, id);
+        menu.nav_sounds = false;
+        game.name = name.into();
+        for (index, (launching, status, playing)) in [
+            (Some(id), Available, Some(id)), (None, Available, Some(id)),
+            (None, Closing, Some(id)), (None, Available, None),
+        ].into_iter().enumerate() {
+            state.launching = launching;
+            state.playing = playing;
+            let current = RunningCardScope::interactive_with_status(&state, id, status);
+            let permitted = playing.is_some() && launching.is_none() && status != Closing;
+            assert_eq!(menu.admits_running_controls(id, current).is_some(), permitted);
+            game.controls_available = current.is_some();
+            game.closing = status == Closing;
+            if playing.is_none() {
+                assert!(menu.retire_stale_running_card_to_route(&state, true, menu_id("library")));
+                assert_eq!(menu.view, View::Main);
+            }
+            if playing.is_some() {
+                let rows = build_running_game_rows(&game);
+                for target in [Target::ControllerSettings(id), Target::Notes(id), Target::GameRecording(id)] {
+                    assert_eq!(rows.iter().any(|row| row.target == target), permitted);
+                }
+                assert_eq!(rows.iter().any(|row| matches!(row.target, Target::SaveRecentRecording(..))), permitted);
+                #[cfg(target_os = "linux")]
+                assert_eq!(rows.iter().any(|row| matches!(row.target, Target::RecordingMedia(..))), permitted);
+                assert!(rows.iter().any(|row| row.target == Target::GameDetails(id)));
+                let stop = rows.iter().find(|row| row.target == Target::ExitGame(id)).unwrap();
+                assert_eq!(stop.danger, status != Closing);
+            }
+            // Paint the real drawer, including transition and exit frames. A
+            // previously armed Controller row cannot dispatch into another
+            // shape of the card; no external action is sent by this renderer.
+            let model = steam_ui::main_menu::MainMenuModel {
+                active_route: steam_ui::main_menu::MainMenuRoute::Library,
+                running_game: playing.map(|_| game.clone()),
+                settings_update_pending: false,
+            };
+            menu.take_frame_cancellation();
+            if index == 1 { menu.focus.current = Some(menu_id("controller")); }
+            if index == 2 { menu.press = true; }
+            let now = 2.0 + index as f64 / 30.0;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), ..Default::default()
+            }, |ui| {
+                assert!(menu.draw_steam_main(
+                    ui, screen, scale, 1.0, now, true, true, &model, None, None, None, scope, false,
+                ).is_none());
+            });
+            textures.finish(&mut output);
+        }
+    }
+}
+
 #[test]
 fn w47_settings_update_badge_reads_only_the_current_context_projection() {
     use std::{sync::{Arc, Mutex}, time::{Duration, Instant}};
@@ -5956,6 +6223,75 @@ fn w47_settings_update_badge_reads_only_the_current_context_projection() {
     assert!(!cached_settings_update_available(&ctx));
     *until.lock().unwrap() = None;
     assert!(!cached_settings_update_available(&ctx));
+}
+
+#[cfg(test)]
+#[test]
+fn m29v_steam_game_takeover_or_empty_shortcut_retires_running_shortcut_view() {
+    use steam_ui::main_menu::{active_running_shortcut, MainMenuRunningShortcut, ShortcutRunningIdentity};
+    let identity = ShortcutRunningIdentity { owner: 1, login: 3, key: Id::new("shortcut"), serial: 7 };
+    let mut shortcut = MainMenuRunningShortcut {
+        identity, name: "Synthetic shortcut".into(), in_game: false, details_available: true,
+    };
+    let mut menu = Menu::new(0.0);
+    let fallback = menu_id("library");
+    for steam_running in [true, false] {
+        shortcut.details_available = steam_running;
+        menu.set_view(View::RunningShortcut(identity));
+        menu.take_frame_cancellation();
+        menu.press = true;
+        let current = active_running_shortcut(steam_running, Some(&shortcut));
+        assert!(current.is_none());
+        assert!(menu.retire_stale_running_shortcut(current, fallback));
+        assert_eq!(menu.view, View::Main);
+        assert_eq!(menu.focus.current, Some(fallback));
+        assert!(menu.wait_pointer_up && menu.running_back_wait_for_draw && !menu.press);
+    }
+    shortcut.details_available = true;
+    menu.set_view(View::RunningShortcut(identity));
+    assert!(!menu.retire_stale_running_shortcut(active_running_shortcut(false, Some(&shortcut)), fallback));
+    assert_eq!(menu.view, View::RunningShortcut(identity));
+}
+
+#[cfg(test)]
+#[test]
+fn m29v_running_recorder_retires_pending_and_notice_on_relogin_launching_closing_and_blur() {
+    use super::system::recording::RecordingScope;
+    use client::GameExitStatus::{Available, Closing};
+    use std::time::Instant;
+    let mut state = client::State::default();
+    state.phase = client::state::Phase::LoggedIn;
+    state.steam_id = 1;
+    state.launch_epoch = 2;
+    state.playing = Some(42);
+    state.playing_revision = 3;
+    let original = RunningCardScope::interactive(&state, 42).unwrap();
+    let scope = RecordingScope { account: 1, app_id: 42, session: 3, output: "synthetic".into() };
+    for cause in 0..5 {
+        let mut current = state.clone();
+        match cause {
+            0 => current.launch_epoch += 1,
+            1 => current.launching = Some(42),
+            3 => current.playing = None,
+            _ => {}
+        }
+        let mut recorder = RunningRecorder {
+            identity: Some(original), review: Some((scope.clone(), CaptureChoice::Replay, 7, 2.0)),
+            pending: Some((scope.clone(), 5)),
+            notice: Some((scope.clone(), "synthetic".into(), Instant::now())), button: 1,
+        };
+        let status = if cause == 2 { Closing } else { Available };
+        let same = RunningCardScope::interactive_with_status(&current, 42, status);
+        assert_eq!(recorder.prepare_frame(same, cause != 4), (cause == 4).then_some(original));
+        assert!(recorder.review.is_none() && recorder.pending.is_none() && recorder.notice.is_none());
+        assert_eq!(recorder.button, 0);
+        assert!(!recorder.identity.is_some() || cause == 4);
+    }
+    let mut recorder = RunningRecorder {
+        identity: Some(original), pending: Some((scope, 5)), ..RunningRecorder::default()
+    };
+    assert_eq!(recorder.prepare_frame(Some(original), true), Some(original));
+    assert!(recorder.pending.is_some(), "active exact scope still owns its pending receipt");
 }
 
 #[test]
@@ -9322,7 +9658,7 @@ mod power_tests {
             active_route: MainMenuRoute::Home,
             running_game: running.map(|app_id| MainMenuRunningGame {
                 app_id, name: "Game".into(), icon_uri: None,
-                in_game: true, can_resume: true, closing: false, guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false, recording: None,
+                in_game: true, can_resume: true, closing: false, controls_available: true, guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false, recording: None,
                 can_switch_windows: false,
             }),
             settings_update_pending: false,
@@ -9633,7 +9969,7 @@ mod power_tests {
             active_route: MainMenuRoute::Home,
             running_game: Some(MainMenuRunningGame {
                 app_id, name: "Anonymous game".into(), icon_uri: None,
-                in_game: true, can_resume: true, closing: false, guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
+                in_game: true, can_resume: true, closing: false, controls_available: true, guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
             }),
             settings_update_pending: false,
         };
