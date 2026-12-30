@@ -3540,6 +3540,13 @@ impl TimelinePointerSample {
     fn read(ui: &Ui, hit: Rect, clip: Rect, response: Option<&egui::Response>) -> Self {
         let primary = egui::PointerButton::Primary;
         let clip = clip.intersect(ui.clip_rect());
+        // A real click makes Response::clicked_by read the context's input too.
+        // Snapshot the response before ui.input takes the non-reentrant context lock.
+        let clicked = response.is_some_and(|r| r.clicked_by(primary));
+        let down_on = response.is_some_and(|r| r.is_pointer_button_down_on());
+        let stopped = response.is_some_and(|r| r.drag_stopped());
+        let drag_x = response.and_then(|r| r.interact_pointer_pos())
+            .filter(|pos| clip.contains(*pos)).map(|pos| pos.x);
         ui.input(|i| {
             let mut presses = 0;
             let mut releases = 0;
@@ -3587,17 +3594,13 @@ impl TimelinePointerSample {
                 }
             }
             live &= presses <= 1 && releases <= 1;
-            let clicked = response.is_some_and(|r| r.clicked_by(primary));
-            let down_on = response.is_some_and(|r| r.is_pointer_button_down_on());
-            let stopped = response.is_some_and(|r| r.drag_stopped());
             Self {
                 live,
                 pressed: presses != 0 || i.pointer.primary_pressed(),
                 down: i.pointer.primary_down(),
                 captured_press: (clicked || down_on || stopped)
                     && press.is_some_and(|pos| hit.contains(pos) && clip.contains(pos)),
-                drag_x: response.and_then(|r| r.interact_pointer_pos())
-                    .filter(|pos| clip.contains(*pos)).map(|pos| pos.x),
+                drag_x,
                 released_x: release.filter(|pos| (clicked || stopped) && clip.contains(*pos))
                     .map(|pos| pos.x),
                 touch,
