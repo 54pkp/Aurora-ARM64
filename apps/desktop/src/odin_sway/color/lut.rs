@@ -419,6 +419,34 @@ mod tests {
     }
 
     #[test]
+    fn m26o_preset_switch_rebuilds_from_source_without_accumulating_saturation() {
+        let original = Tables::build(100., 650., Method::Uniform).unwrap();
+        let baseline = original.bytes();
+        let tuning = tuning::Tuning::parse("g22-auto:neutral:sat=0.5").unwrap();
+        let tuned = Tables::tuned_bytes(tuning).unwrap();
+        let rgb = [3, 9, 14]; // interior, non-neutral swatch; red-fastest cube order
+        let native = original.curve.map(rgb.map(|v| v as f64 / (EDGE - 1) as f64));
+        let once = tuning.apply(native);
+        let bytes: Vec<_> = entry(once).into_iter().flat_map(u32::to_le_bytes).collect();
+        let offset = 16 * (IGC + rgb[0] + EDGE * rgb[1] + EDGE * EDGE * rgb[2]);
+        assert_eq!(&tuned[offset..offset + 16], bytes.as_slice());
+        assert_ne!(entry(tuning.apply(once)), entry(once), "swatch must expose double grading");
+
+        // Rebuild lazily from the same source, not the last encoded cube.
+        // A protected PQ export must leave the original memory table intact.
+        let pq = original.dsi650_pq_payloads().unwrap();
+        for _ in 0..2 {
+            assert_eq!(Tables::tuned_bytes(tuning).unwrap(), tuned);
+            assert_eq!(original.dsi650_pq_payloads().unwrap(), pq);
+            let neutral = tuning::Tuning::parse("g22-auto:neutral").unwrap();
+            assert_eq!(Tables::tuned_bytes(neutral).unwrap(), baseline);
+            assert_eq!(original.bytes(), baseline);
+        }
+        assert!(Tables::build_inner(100., 650., Method::Uniform, Some(tuning))
+            .unwrap().dsi650_pq_payloads().is_none());
+    }
+
+    #[test]
     fn reference_at_many_sdr_and_panel_levels() {
         // Check the analytic inverse against the forward BT.2446 curve.
         // The original ten-thousand-nit normalization uses a 2.4 gamma.
