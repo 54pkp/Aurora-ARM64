@@ -582,9 +582,9 @@ fn parse(method: &str, p: &Packet) -> Option<Result<Vec<Wire>, net::Error>> {
     let status = |s: &CVoiceChatUserVoiceStatusNotification| Notice::Status {
         voice_chat: s.voice_chatid(),
         user: s.user_steamid(),
-        muted: s.user_muted_mic_locally(),
-        deaf: s.user_muted_output_locally(),
-        no_mic: s.user_has_no_mic_for_session(),
+        muted: s.user_muted_mic_locally,
+        deaf: s.user_muted_output_locally,
+        no_mic: s.user_has_no_mic_for_session,
     };
     Some(match method {
         "WebRTCClientNotifications.NotifyWebRTCSessionConnected" => p
@@ -5194,6 +5194,95 @@ mod tests {
         assert!(machine.muted() && !machine.microphone_authorized());
         assert!(machine.receive_members().is_empty() && runner.capture_ticket.is_none());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn w53_party_partial_status_preserves_mute_across_reconnect_and_leave() {
+        use prost::Message;
+        use voice::EngineEvent;
+
+        let session = VoiceSessionScope { account: 1, epoch: 2 };
+        let (mut runner, mut rx, _) = offline_friend_runner(session.epoch);
+        let (mut machine, call) = w52_synthetic_voice_room(session);
+        w52_room_permission(&mut runner);
+        runner.voice_chat = Some(77);
+        let peer = model::account_to_steam_id(2);
+        let unknown = model::account_to_steam_id(3);
+        let members = |version| Input::Notice(Notice::Remote {
+            kind: "answer".into(), version, streams: vec![(500, 2)],
+        });
+        let row = |user, muted, deaf, no_mic| CVoiceChatUserVoiceStatusNotification {
+            voice_chatid: Some(77), user_steamid: Some(user),
+            user_muted_mic_locally: muted, user_muted_output_locally: deaf,
+            user_has_no_mic_for_session: no_mic, ..Default::default()
+        };
+        let deliver = |runner: &mut Runner, machine: &mut Machine,
+                       row: CVoiceChatUserVoiceStatusNotification, bulk: bool| {
+            let (method, body) = if bulk {
+                ("VoiceChatClient.NotifyAllUsersVoiceStatus",
+                 CVoiceChatAllMembersStatusNotification { voice_chatid: Some(77), users: vec![row] }.encode_to_vec())
+            } else {
+                ("VoiceChatClient.NotifyUserVoiceStatus", row.encode_to_vec())
+            };
+            let packet = Packet { emsg: 0, header: Default::default(), body };
+            for wire in parse(method, &packet).unwrap().unwrap() {
+                runner.notice(machine, session, wire);
+            }
+        };
+        let flags = |machine: &Machine, who| machine.state().call.unwrap().people.into_iter()
+            .find(|p| p.steam_id == who).map(|p| (p.muted, p.deaf, p.no_mic, p.talking));
+        machine.handle_call(call, members(1));
+        let revision = machine.receive_members()[0].revision;
+
+        // Supply one real reducer input, not an engine or a microphone.
+        let generation = TalkingGeneration { capture_generation: 1, key_epoch: 0,
+            receive_revision: 1, capture_live: false };
+        let talk = EngineEvent::TalkingScoped { generation, roster: vec![(peer, revision, 500)],
+            active: vec![(peer, revision, 500)], me: false };
+        assert!(machine.apply_current_talking(call, talk, generation));
+        assert_eq!(flags(&machine, peer), Some((false, false, false, true)));
+        deliver(&mut runner, &mut machine, row(peer, Some(true), Some(true), Some(true)), false);
+        assert_eq!(flags(&machine, peer), Some((true, true, true, false)));
+
+        // All effect lists are inert in this fixture. Recovery is listen-only.
+        machine.grant_microphone(call);
+        assert!(machine.microphone_authorized());
+        let lost = machine.handle_call(call, Input::Engine(EngineEvent::MediaLost));
+        assert!(lost.contains(&Action::Transmit(false)) && !machine.microphone_authorized());
+        assert_eq!(machine.state().call.unwrap().phase, CallPhase::Reconnecting);
+        deliver(&mut runner, &mut machine, row(peer, None, Some(false), None), true);
+        for bulk in [false, true] {
+            deliver(&mut runner, &mut machine, row(unknown, None, None, None), bulk);
+        }
+        assert_eq!(flags(&machine, unknown), None);
+        assert_eq!(flags(&machine, peer), Some((true, false, true, false)));
+        let back = machine.handle_call(call, Input::Engine(EngineEvent::MediaBack));
+        assert!(!back.contains(&Action::Transmit(true)) && !machine.microphone_authorized());
+        assert_eq!(machine.state().call.unwrap().phase, CallPhase::InCall);
+
+        // An explicit false is valid, but cannot make a preceding talk sample
+        // visible as new speech. Other independent fields stay unchanged.
+        let post = TalkingGeneration { receive_revision: 2, ..generation };
+        let talk = EngineEvent::TalkingScoped { generation: post, roster: vec![(peer, revision, 500)],
+            active: vec![(peer, revision, 500)], me: false };
+        assert!(machine.apply_current_talking(call, talk, post));
+        deliver(&mut runner, &mut machine, row(peer, Some(false), None, None), false);
+        assert_eq!(flags(&machine, peer), Some((false, false, true, false)));
+        deliver(&mut runner, &mut machine, row(peer, None, None, Some(false)), true);
+        assert_eq!(flags(&machine, peer), Some((false, false, false, false)));
+
+        runner.notice(&mut machine, session, Wire::Call(Notice::UserLeft { voice_chat: 77, user: peer }));
+        runner.notice(&mut machine, session, Wire::Call(Notice::UserJoined { voice_chat: 77, user: peer }));
+        for bulk in [true, false] {
+            deliver(&mut runner, &mut machine, row(peer, Some(false), None, None), bulk);
+        }
+        machine.handle_call(call, members(1)); // old roster cannot clear the departure
+        assert_eq!(flags(&machine, peer), None);
+        assert!(machine.receive_members().is_empty() && !machine.microphone_authorized());
+        machine.handle_call(call, members(2)); // newer unique binding is a new incarnation
+        assert_ne!(machine.receive_members()[0].revision, revision);
+        assert_eq!(flags(&machine, peer), Some((false, false, false, false)));
+        assert!(machine.muted() && runner.capture_ticket.is_none() && rx.try_recv().is_err());
     }
 
     #[test]

@@ -41,7 +41,8 @@ pub enum Notice {
     CallResponse { voice_chat: u64, from: SteamId, accepted: bool },
     UserJoined { voice_chat: u64, user: SteamId },
     UserLeft { voice_chat: u64, user: SteamId },
-    Status { voice_chat: u64, user: SteamId, muted: bool, deaf: bool, no_mic: bool },
+    // Absence is not a negative acknowledgement from this participant.
+    Status { voice_chat: u64, user: SteamId, muted: Option<bool>, deaf: Option<bool>, no_mic: Option<bool> },
     Ended { voice_chat: u64 },
     Rejoin { group: u64, room: u64 },
 }
@@ -1045,13 +1046,24 @@ impl Machine {
                 }
             }
             Notice::Status { voice_chat, user, muted, deaf, no_mic } => {
+                // Non-voice fields alone neither admit a member nor establish
+                // a current mute state after a media interruption.
+                if muted.is_none() && deaf.is_none() && no_mic.is_none() { return; }
                 if self.is_ours(voice_chat)
                     && let Some(a) = &mut self.active
                     && a.allows_member(self.me, user)
                     && !a.departed.contains(&user)
                 {
                     let p = a.people.entry(user).or_insert(Participant { steam_id: user, ..Default::default() });
-                    (p.muted, p.deaf, p.no_mic) = (muted, deaf, no_mic);
+                    let previous_mic = (p.muted, p.no_mic);
+                    if let Some(value) = muted { p.muted = value; }
+                    if let Some(value) = deaf { p.deaf = value; }
+                    if let Some(value) = no_mic { p.no_mic = value; }
+                    // A status change is not a speech sample. In particular an
+                    // unmute cannot uncover a cached pre-mute speaking light.
+                    if user != self.me && previous_mic != (p.muted, p.no_mic) {
+                        p.talking = false;
+                    }
                 }
             }
             Notice::Ended { voice_chat } => {
@@ -1605,7 +1617,7 @@ mod tests {
         let remote = |version, streams| Notice::Remote { kind: "answer".into(), version, streams };
         for n in [
             Notice::UserJoined { voice_chat: 55, user: OTHER },
-            Notice::Status { voice_chat: 55, user: OTHER, muted: true, deaf: true, no_mic: true },
+            Notice::Status { voice_chat: 55, user: OTHER, muted: Some(true), deaf: Some(true), no_mic: Some(true) },
             Notice::UserLeft { voice_chat: 55, user: OTHER },
         ] {
             assert!(notice(&mut m, n).is_empty());
@@ -1652,8 +1664,8 @@ mod tests {
         assert!(!marked(&m, FRIEND));
         // Peer and local control notices remain admissible, but only a fresh
         // granted capture can set the local speaking indicator.
-        notice(&mut m, Notice::Status { voice_chat: 55, user: FRIEND, muted: true, deaf: true, no_mic: true });
-        notice(&mut m, Notice::Status { voice_chat: 55, user: ME_ID, muted: false, deaf: true, no_mic: false });
+        notice(&mut m, Notice::Status { voice_chat: 55, user: FRIEND, muted: Some(true), deaf: Some(true), no_mic: Some(true) });
+        notice(&mut m, Notice::Status { voice_chat: 55, user: ME_ID, muted: Some(false), deaf: Some(true), no_mic: Some(false) });
         assert!(m.active.as_ref().unwrap().people[&FRIEND].deaf);
         assert!(m.active.as_ref().unwrap().people[&ME_ID].deaf);
         assert!(m.muted());
@@ -1666,7 +1678,7 @@ mod tests {
         // departed stream; the local capture grant is independent.
         notice(&mut m, Notice::UserLeft { voice_chat: 55, user: FRIEND });
         notice(&mut m, Notice::UserJoined { voice_chat: 55, user: FRIEND });
-        notice(&mut m, Notice::Status { voice_chat: 55, user: FRIEND, muted: true, deaf: true, no_mic: true });
+        notice(&mut m, Notice::Status { voice_chat: 55, user: FRIEND, muted: Some(true), deaf: Some(true), no_mic: Some(true) });
         notice(&mut m, remote(5, vec![(500,2)]));
         assert!(m.receive_members().is_empty());
         assert!(!m.active.as_ref().unwrap().people.contains_key(&FRIEND));
@@ -1759,7 +1771,7 @@ mod tests {
         assert!(m.handle_call(room, Input::Notice(remote(2, vec![(600,3)]))).is_empty());
         for n in [
             Notice::UserJoined { voice_chat: 77, user: OTHER },
-            Notice::Status { voice_chat: 77, user: FRIEND, muted: true, deaf: true, no_mic: true },
+            Notice::Status { voice_chat: 77, user: FRIEND, muted: Some(true), deaf: Some(true), no_mic: Some(true) },
             Notice::UserLeft { voice_chat: 77, user: FRIEND },
         ] { assert!(notice(&mut m, n).is_empty()); }
         assert!(!m.apply_current_talking(room, EngineEvent::TalkingScoped {
@@ -2013,7 +2025,7 @@ mod tests {
         assert_eq!(m.participant_stream(call, FRIEND, old), Some(500));
         assert_eq!(notice(&mut m, Notice::UserLeft { voice_chat:77, user:FRIEND }), [Action::RefreshReceive]);
         assert!(notice(&mut m, Notice::UserLeft { voice_chat:77, user:FRIEND }).is_empty());
-        let status = || Notice::Status { voice_chat:77, user:FRIEND, muted:true, deaf:true, no_mic:true };
+        let status = || Notice::Status { voice_chat:77, user:FRIEND, muted:Some(true), deaf:Some(true), no_mic:Some(true) };
         let joined = || Notice::UserJoined { voice_chat:77, user:FRIEND };
         // Duplicate old notifications can arrive in either order. Neither is
         // evidence of a fresh member, even though the room is still current.
@@ -2049,7 +2061,7 @@ mod tests {
         let call=m.call_scope().unwrap();
         assert!(notice(&mut m,Notice::UserLeft{voice_chat:77,user:FRIEND}).is_empty());
         assert!(notice(&mut m,Notice::UserJoined{voice_chat:77,user:FRIEND}).is_empty());
-        assert!(notice(&mut m,Notice::Status{voice_chat:77,user:FRIEND,muted:false,deaf:false,no_mic:false}).is_empty());
+        assert!(notice(&mut m,Notice::Status{voice_chat:77,user:FRIEND,muted:Some(false),deaf:Some(false),no_mic:Some(false)}).is_empty());
         assert!(notice(&mut m,Notice::UserJoined{voice_chat:77,user:0}).is_empty());
         assert!(!m.state().call.unwrap().people.iter().any(|p|p.steam_id==FRIEND || p.steam_id==0));
         assert!(notice(&mut m,Notice::UserJoined{voice_chat:77,user:OTHER}).is_empty());
@@ -2062,7 +2074,7 @@ mod tests {
         assert_ne!(m.call_scope(),Some(call));
         // Actual fresh service chat identity, not merely the same room name.
         assert!(notice(&mut m,Notice::UserJoined{voice_chat:77,user:FRIEND}).is_empty());
-        assert!(notice(&mut m,Notice::Status{voice_chat:77,user:FRIEND,muted:true,deaf:true,no_mic:true}).is_empty());
+        assert!(notice(&mut m,Notice::Status{voice_chat:77,user:FRIEND,muted:Some(true),deaf:Some(true),no_mic:Some(true)}).is_empty());
         assert!(notice(&mut m,Notice::Ended{voice_chat:77}).is_empty());
         assert!(!m.state().call.unwrap().people.iter().any(|p|p.steam_id==FRIEND));
         assert!(notice(&mut m,Notice::UserJoined{voice_chat:78,user:FRIEND}).is_empty());
@@ -2097,7 +2109,7 @@ mod tests {
     fn other_peoples_status_shows() {
         let mut m = machine();
         in_room(&mut m);
-        notice(&mut m, Notice::Status { voice_chat: 77, user: FRIEND, muted: true, deaf: true, no_mic: false });
+        notice(&mut m, Notice::Status { voice_chat: 77, user: FRIEND, muted: Some(true), deaf: Some(true), no_mic: Some(false) });
         let c = m.state().call.unwrap();
         let p = c.people.iter().find(|p| p.steam_id == FRIEND).unwrap();
         assert!(p.muted && p.deaf);
@@ -2110,7 +2122,7 @@ mod tests {
         let mut m = machine();
         in_room(&mut m);
         notice(&mut m, Notice::UserJoined { voice_chat: 999, user: FRIEND });
-        notice(&mut m, Notice::Status { voice_chat: 999, user: OTHER, muted: true, deaf: false, no_mic: false });
+        notice(&mut m, Notice::Status { voice_chat: 999, user: OTHER, muted: Some(true), deaf: Some(false), no_mic: Some(false) });
         assert_eq!(m.state().call.unwrap().people.len(), 1);
         assert!(notice(&mut m, Notice::Ended { voice_chat: 999 }).is_empty());
         assert_eq!(phase(&m), Some(CallPhase::InCall));
