@@ -928,6 +928,7 @@ pub struct LiveInput {
     /// Display-only transport observation from this exact open input
     /// instance, never an input permission or binding/slot identity.
     pub transport_origin: Option<transport_origin::Observation>,
+    pub fallback_quicktest: Option<FallbackQuickTestStamp>,
 }
 
 impl LiveInput {
@@ -1007,6 +1008,7 @@ pub struct LauncherPadSample {
     pub id: u32,
     /// A live device classification for hints; absent on synthetic release samples.
     pub glyph_family: Option<LauncherGlyphFamily>,
+    pub fallback_quicktest: Option<FallbackQuickTestStamp>,
     /// XInput button bitmask (plus `0x0400` for Guide).
     pub buttons: u16,
     /// Dedicated misc / Share / Steam Deck Quick Access (`⋯`) button.
@@ -1030,6 +1032,210 @@ impl LauncherPadSample {
         self
     }
 }
+
+/// Read-only Quick Test provenance: the sampled fallback reader and exact
+/// continuously observed connection, never an action/gyro/haptic authority.
+/// The sample sequence advances only when the existing launcher sample changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FallbackQuickTestStamp {
+    producer: u64,
+    incarnation: u64,
+    launcher: u32,
+    observation: u64,
+}
+
+impl FallbackQuickTestStamp {
+    pub fn launcher_id(self)->u32 { self.launcher }
+    pub fn same_source(self,other:Self)->bool {
+        (self.producer,self.incarnation,self.launcher)==(other.producer,other.incarnation,other.launcher)
+    }
+    pub fn at_or_after(self,other:Self)->bool {
+        self.same_source(other) && self.observation>=other.observation
+    }
+}
+
+const FALLBACK_QUICKTEST_TTL: ActionDeviceDuration=ActionDeviceDuration::from_millis(250);
+const FALLBACK_QUICKTEST_MAX:usize=64;
+
+#[derive(Clone)]
+struct FallbackQuickTestCandidate {
+    connection:String,
+    backend:&'static str,
+    transport:ConnectionKind,
+    sample:Option<LauncherPadSample>,
+}
+struct FallbackQuickTestEntry {
+    connection:String,
+    backend:&'static str,
+    transport:ConnectionKind,
+    sample:LauncherPadSample,
+}
+#[derive(Default)]
+struct FallbackQuickTestSnapshot {
+    producer:u64,
+    sequence:u64,
+    at:Option<ActionDeviceInstant>,
+    entries:Vec<FallbackQuickTestEntry>,
+}
+impl FallbackQuickTestSnapshot {
+    fn begin(&mut self)->u64 {
+        self.entries.clear();self.at=None;
+        let Some(next)=self.producer.checked_add(1) else {return 0;}; self.producer=next;
+        self.sequence=0;
+        self.producer
+    }
+    fn retire(&mut self,producer:u64) {
+        if self.producer==producer {self.entries.clear();self.at=None;}
+    }
+    fn retain_live(&mut self,producer:u64,live:impl Fn(u32)->bool) {
+        if self.producer==producer {self.entries.retain(|entry|live(entry.sample.id));}
+    }
+    fn fresh(&self,now:ActionDeviceInstant)->bool {
+        self.at.and_then(|at|now.checked_duration_since(at)).is_some_and(|age|age<FALLBACK_QUICKTEST_TTL)
+    }
+    fn publish(&mut self,producer:u64,candidates:&[FallbackQuickTestCandidate],now:ActionDeviceInstant)
+        ->Vec<Option<FallbackQuickTestStamp>> {
+        let mut result=vec![None;candidates.len()];
+        if producer==0 || self.producer!=producer {return result;}
+        if candidates.len()>FALLBACK_QUICKTEST_MAX || !self.fresh(now) {self.entries.clear();}
+        let Some(sequence)=self.sequence.checked_add(1) else {self.retire(producer);return result;};
+        self.sequence=sequence;
+        let mut entries=Vec::new();
+        if candidates.len()<=FALLBACK_QUICKTEST_MAX {
+            for (i,candidate) in candidates.iter().enumerate() {
+                let Some(mut sample)=candidate.sample else {continue;};
+                if sample.id==0 || candidate.connection.is_empty()
+                    || !matches!(candidate.backend,"evdev"|"js")
+                    || candidates.iter().filter(|other|other.connection==candidate.connection
+                        || other.sample.is_some_and(|p|p.id==sample.id)).count()!=1 {continue;}
+                let previous=self.entries.iter().find(|old|old.connection==candidate.connection
+                    && old.backend==candidate.backend && old.transport==candidate.transport
+                    && old.sample.id==sample.id);
+                let mut stamp=FallbackQuickTestStamp{producer,incarnation:sequence,launcher:sample.id,observation:sequence};
+                sample.fallback_quicktest=None;
+                if let Some(old)=previous {
+                    if let Some(prior)=old.sample.fallback_quicktest {
+                        stamp.incarnation=prior.incarnation;
+                        let mut previous_sample=old.sample;previous_sample.fallback_quicktest=None;
+                        if previous_sample==sample {stamp.observation=prior.observation;}
+                    }
+                }
+                sample.fallback_quicktest=Some(stamp);
+                result[i]=Some(stamp);
+                entries.push(FallbackQuickTestEntry{connection:candidate.connection.clone(),
+                    backend:candidate.backend,transport:candidate.transport,sample});
+            }
+        }
+        self.entries=entries;self.at=Some(now);result
+    }
+    fn source(&self,pad:&DetectedController,now:ActionDeviceInstant)->Option<FallbackQuickTestStamp>{
+        if !self.fresh(now){return None;}
+        let proof=pad.live.fallback_quicktest?;
+        self.entries.iter().find(|entry|entry.connection==pad.id && entry.backend==pad.backend
+            && entry.transport==pad.connection && entry.sample.fallback_quicktest.is_some_and(|stamp|stamp.at_or_after(proof)))
+            .map(|_|proof)
+    }
+    fn current(&self,proof:FallbackQuickTestStamp,now:ActionDeviceInstant)->Option<LauncherPadSample>{
+        if !self.fresh(now){return None;}
+        self.entries.iter().find(|entry|entry.sample.fallback_quicktest.is_some_and(|stamp|stamp.at_or_after(proof)))
+            .map(|entry|entry.sample)
+    }
+}
+#[cfg(test)]
+mod fallback_quicktest_tests {
+    use super::*;
+
+    fn candidate(connection:&str,id:u32,buttons:u16)->FallbackQuickTestCandidate {
+        FallbackQuickTestCandidate { connection:connection.into(),backend:"evdev",
+            transport:ConnectionKind::Wired,
+            sample:Some(LauncherPadSample{id,buttons,..Default::default()}) }
+    }
+    fn detected(row:&FallbackQuickTestCandidate,proof:Option<FallbackQuickTestStamp>)->DetectedController {
+        DetectedController{id:row.connection.clone(),name:"synthetic twin".into(),
+            family:ControllerFamily::Generic,vendor_id:1,product_id:2,connection:row.transport,
+            slot:None,battery_percent:None,backend:row.backend,has_rumble:false,has_gyro:false,
+            live:LiveInput{fallback_quicktest:proof,..Default::default()}}
+    }
+
+    #[test]
+    fn w52_fallback_quicktest_exact_roster_current_hold_release_and_expiry() {
+        let mut roster=FallbackQuickTestSnapshot::default();
+        let producer=roster.begin();
+        let now=ActionDeviceInstant::now();
+        let first=candidate("a#observed",11,0x2000);
+        let peer=candidate("b#observed",22,0x1000);
+        let tokens=roster.publish(producer,&[first.clone(),peer.clone()],now);
+        let a=tokens[0].unwrap();let b=tokens[1].unwrap();
+        assert!(!a.same_source(b));
+        assert_eq!(roster.source(&detected(&first,Some(a)),now),Some(a));
+        assert!(roster.source(&detected(&peer,Some(a)),now).is_none());
+        assert!(roster.source(&detected(&first,None),now).is_none());
+        let mut wrong=detected(&first,Some(a));wrong.connection=ConnectionKind::Wireless;
+        assert!(roster.source(&wrong,now).is_none());
+        let tick=now+ActionDeviceDuration::from_millis(50);
+        assert_eq!(roster.publish(producer,&[first.clone(),peer.clone()],tick),tokens);
+        assert_eq!(roster.current(a,tick).unwrap().buttons,0x2000);
+        let released=candidate("a#observed",11,0);
+        let next=roster.publish(producer,&[released,peer.clone()],tick);
+        let new=next[0].unwrap();
+        assert!(new.at_or_after(a) && !a.at_or_after(new));
+        assert_eq!(next[1],Some(b));
+        assert_eq!(roster.current(a,tick).unwrap().buttons,0);
+        assert_eq!(roster.current(b,tick).unwrap().buttons,0x1000);
+        assert_eq!(roster.source(&detected(&first,Some(a)),tick),Some(a));
+        assert!(roster.current(a,tick+FALLBACK_QUICKTEST_TTL).is_none());
+        assert!(roster.current(a,now).is_none(),"clock rollback is unknown");
+        let replacement=roster.publish(producer,&[first.clone(),peer.clone()],tick+FALLBACK_QUICKTEST_TTL);
+        assert!(!replacement[0].unwrap().same_source(a));
+        assert!(roster.current(a,tick+FALLBACK_QUICKTEST_TTL).is_none());
+    }
+
+    #[test]
+    fn w52_fallback_quicktest_missing_ambiguous_disconnect_and_reopen_revoke() {
+        let mut roster=FallbackQuickTestSnapshot::default();
+        let producer=roster.begin();let now=ActionDeviceInstant::now();
+        let a=candidate("exact-a",11,0x2000);let b=candidate("exact-b",22,0);
+        let first=roster.publish(producer,&[a.clone(),b.clone()],now);
+        let old=first[0].unwrap();let peer=first[1].unwrap();
+        let missing=FallbackQuickTestCandidate{sample:None,..a.clone()};
+        let duplicate=roster.publish(producer,&[a.clone(),missing,b.clone()],now);
+        assert_eq!(duplicate,[None,None,Some(peer)]);
+        assert!(roster.current(old,now).is_none());
+        let new=roster.publish(producer,&[a.clone(),b.clone()],now)[0].unwrap();
+        assert!(!new.same_source(old));
+        let duplicate_id=candidate("exact-c",11,0);
+        assert_eq!(roster.publish(producer,&[a.clone(),duplicate_id,b.clone()],now),[None,None,Some(peer)]);
+        let unsupported=FallbackQuickTestCandidate{backend:"sysfs",..a.clone()};
+        assert_eq!(roster.publish(producer,&[unsupported,b.clone()],now),[None,Some(peer)]);
+        let no_id=candidate("",11,0);
+        assert_eq!(roster.publish(producer,&[no_id,b.clone()],now),[None,Some(peer)]);
+        let selected=roster.publish(producer,&[a.clone(),b.clone()],now)[0].unwrap();
+        roster.retain_live(producer,|id|id==22);
+        assert!(roster.current(selected,now).is_none());
+        assert!(roster.current(peer,now).is_some());
+        roster.retire(producer);
+        assert!(roster.current(peer,now).is_none());
+        let restarted=roster.begin();
+        assert!(roster.publish(producer,&[a.clone()],now)[0].is_none());
+        let next=roster.publish(restarted,&[a],now)[0].unwrap();
+        assert!(!next.same_source(selected));
+    }
+}
+
+static FALLBACK_QUICKTEST:OnceLock<Mutex<FallbackQuickTestSnapshot>>=OnceLock::new();
+fn fallback_quicktest_snapshot()->&'static Mutex<FallbackQuickTestSnapshot>{
+    FALLBACK_QUICKTEST.get_or_init(||Mutex::new(FallbackQuickTestSnapshot::default()))
+}
+/// A current read-only binding for the exact producer-tagged detection row.
+pub fn fallback_quicktest_source(pad:&DetectedController)->Option<FallbackQuickTestStamp>{
+    FALLBACK_QUICKTEST.get()?.lock().ok()?.source(pad,ActionDeviceInstant::now())
+}
+/// Recheck and copy the current already-sampled launcher state. Unlock before
+/// handing the value to any input gate; no callback or device read in this lock.
+pub fn fallback_quicktest_current(proof:FallbackQuickTestStamp)->Option<LauncherPadSample>{
+    FALLBACK_QUICKTEST.get()?.lock().ok()?.current(proof,ActionDeviceInstant::now())
+}
+
 
 /// One controller state frame emitted by Aurora's unified SDL3 host reader.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1108,6 +1314,7 @@ fn build_launcher_sample(
     LauncherPadSample {
         id,
         glyph_family: None,
+        fallback_quicktest: None,
         buttons,
         misc,
         lx,
@@ -1193,6 +1400,7 @@ fn build_live_input(
         raw_gyro,
         raw_gyro_report: None,
         transport_origin: None,
+        fallback_quicktest: None,
     }
 }
 
@@ -1770,6 +1978,7 @@ fn build_live_input_runtime_with_deadzone(
         raw_gyro,
         raw_gyro_report: None,
         transport_origin: None,
+        fallback_quicktest: None,
     }
 }
 
@@ -9403,6 +9612,11 @@ mod platform {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let mut gyro_monitor = super::odin_gyro::managed::Monitor::default();
         let mut launcher_serial = 0;
+        let fallback_producer=super::fallback_quicktest_snapshot().lock().unwrap_or_else(|e|e.into_inner()).begin();
+        // A synthetic sleep-neutral raw reset is not a physical release.
+        // Do not publish a new identity on that old handle until its existing
+        // native reopen or actual removal; no extra device sampling.
+        let mut fallback_blocked=HashSet::<u32>::new();
         let mut pair = OdinPair::default();
         let mut companion_ff: Option<(PathBuf, u16, u16)> = None;
         let mut ff_capable: HashSet<PathBuf> = HashSet::new();
@@ -9433,6 +9647,7 @@ mod platform {
                     for (_, owner) in motor_owners.drain() {
                         owner.lock().unwrap_or_else(|e| e.into_inner()).retire();
                     }
+                    super::fallback_quicktest_snapshot().lock().unwrap_or_else(|e|e.into_inner()).retire(fallback_producer);
                     *running = false;
                     return;
                 }
@@ -9441,6 +9656,8 @@ mod platform {
                 | SOFT_REPROBE.swap(false, Ordering::AcqRel);
             let flush_neutral = FLUSH_NEUTRAL.swap(false, Ordering::AcqRel);
             if flush_neutral {
+                super::fallback_quicktest_snapshot().lock().unwrap_or_else(|e|e.into_inner()).retire(fallback_producer);
+                fallback_blocked.extend(nodes.iter().map(|(pad,_)|pad.launcher_id));
                 for (aim, endpoint) in native_aim.values_mut() {
                     aim.retire_live();
                     endpoint.revoke();
@@ -9454,6 +9671,10 @@ mod platform {
                 emit_launcher_frame(&mut last_launcher, LauncherPadFrame::default());
             }
             if force || scanned.is_none_or(|t| t.elapsed() > Duration::from_millis(800)) {
+                if force {
+                    super::fallback_quicktest_snapshot().lock().unwrap_or_else(|e|e.into_inner()).retire(fallback_producer);
+                    fallback_blocked.clear(); // actual existing forced native reopen below
+                }
                 scanned = Some(Instant::now());
                 let mut found = discover_sysfs_pads(Path::new("/sys/class/input"), Path::new("/dev/input"));
                 let old_motor_route = (pair.primary.clone(), pair.xb.clone(), pair.source_bound,
@@ -9475,6 +9696,9 @@ mod platform {
                 }
                 found.retain(|p| !pair.defer_input(p.kernel_path.as_deref()));
                 reconcile_nodes(&mut nodes, found, &mut launcher_serial, force);
+                super::fallback_quicktest_snapshot().lock().unwrap_or_else(|e|e.into_inner()).retain_live(
+                    fallback_producer,|id|nodes.iter().any(|(pad,_)|pad.launcher_id==id));
+                fallback_blocked.retain(|id|nodes.iter().any(|(pad,_)|pad.launcher_id==*id));
                 sync_native_pad_keys(&nodes, &mut pad_keys);
                 motor_owners.retain(|id, owner| {
                     let live = pad_keys.contains_key(id);
@@ -9507,6 +9731,8 @@ mod platform {
             }
             let mut list = if ui_on { Vec::with_capacity(nodes.len()) } else { Vec::new() };
             let mut launcher_pads = Vec::with_capacity(nodes.len());
+            let mut fallback_rows=Vec::new();
+            let mut fallback_indices=Vec::new();
             let mut haptic_targets = Vec::new();
             let mut rumble_targets = take_test_rumble();
             let mut any_readonly = false;
@@ -9515,6 +9741,9 @@ mod platform {
             let before_len = nodes.len();
             nodes.retain_mut(|(_, node)| poll_open_node(node).is_ok());
             if nodes.len() != before_len {
+                super::fallback_quicktest_snapshot().lock().unwrap_or_else(|e|e.into_inner()).retain_live(
+                    fallback_producer,|id|nodes.iter().any(|(pad,_)|pad.launcher_id==id));
+                fallback_blocked.retain(|id|nodes.iter().any(|(pad,_)|pad.launcher_id==*id));
                 sync_native_pad_keys(&nodes, &mut pad_keys);
                 motor_owners.retain(|id, owner| {
                     let live = pad_keys.contains_key(id);
@@ -9558,6 +9787,7 @@ mod platform {
                         evdev_rumble_fallback(pad.kernel_path.as_deref(), pad.vendor_id, pad.product_id, low, high, pulse_stamp, None, owner);
                     }
                 }
+                let mut launcher_index=None;
                 let mut paddles = super::PaddleSample::from([false; 4]);
                 if let OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } = node {
                     // Always observe the actual release, including during an OFF period
@@ -9571,6 +9801,7 @@ mod platform {
                     let physical = pair.paddles(pad.kernel_path.as_deref(), raw.paddles);
                     paddles = super::PaddleSample::gated(extended_gates.entry(pad.launcher_id).or_default(),
                         game_cfg.as_ref(), physical);
+                    launcher_index=Some(launcher_pads.len());
                     launcher_pads.push(build_launcher_sample(
                         pad.launcher_id,
                         super::runtime_configured_paddles(game_cfg.as_ref(), paddle_mapping, raw.buttons, paddles.effective),
@@ -9602,6 +9833,19 @@ mod platform {
                 let gyro_bias = gyro_endpoint.observe(bound.as_deref(),
                     gyro_source.filter(|_| pad_cal.gyro_enabled && !flush_neutral));
                 if !ui_on { aim.retire_live(); }
+                // Keep the same roster proof alive across a passive observer's
+                // teardown while the existing launcher consumer still reads.
+                // No extra scan, input read or guessed connection identifier.
+                let has_exact_connection=bound.is_some();
+                let detected_id=bound.map(|id|id.into_owned())
+                    .unwrap_or_else(||format!("{}-{}",pad.id,pad.launcher_id));
+                fallback_rows.push(super::FallbackQuickTestCandidate {
+                    connection:detected_id.clone(),backend,transport:pad.connection,
+                    sample:launcher_index.filter(|_|has_exact_connection&&!flush_neutral
+                        && !fallback_blocked.contains(&pad.launcher_id))
+                        .map(|i|launcher_pads[i]),
+                });
+                fallback_indices.push((ui_on.then_some(list.len()),launcher_index));
                 if ui_on {
                     let (accel, degrees) = motion.map_or(([0.; 3], [0.; 3]), |m| (m.accel, m.rate_deg_s));
                     let mut live = match node {
@@ -9650,9 +9894,7 @@ mod platform {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     { live.transport_origin = pad.transport_origin.observation(); }
                     list.push(DetectedController {
-                        id: bound
-                            .map(|id| id.into_owned())
-                            .unwrap_or_else(|| format!("{}-{}", pad.id, pad.launcher_id)),
+                        id: detected_id,
                         name: pad.name.clone(),
                         family: pad.family,
                         vendor_id: pad.vendor_id,
@@ -9687,6 +9929,17 @@ mod platform {
                 summary_dirty = false;
                 let summary = build_native_linux_summary(&nodes, &cfg.families, &pair);
                 publish_summary_if_changed(&mut last_summary, summary);
+            }
+            // Only the continuously observed, non-exclusive fallback reader
+            // can arm passive Quick Test. No new I/O or action roster writes.
+            if super::inspection::active() {
+                for row in &mut fallback_rows {row.sample=None;}
+            }
+            let tags=super::fallback_quicktest_snapshot().lock().unwrap_or_else(|e|e.into_inner()).publish(
+                fallback_producer,&fallback_rows,Instant::now());
+            for ((row,launcher),tag) in fallback_indices.into_iter().zip(tags) {
+                if let Some(row)=row {list[row].live.fallback_quicktest=tag;}
+                if let Some(i)=launcher {launcher_pads[i].fallback_quicktest=tag;}
             }
             emit_launcher_frame(&mut last_launcher, LauncherPadFrame { connected: launcher_pads.len(), pads: launcher_pads });
             if ui_on {
@@ -9763,6 +10016,9 @@ mod platform {
                         for idx in dead_nodes.into_iter().rev() {
                             nodes.remove(idx);
                         }
+                        super::fallback_quicktest_snapshot().lock().unwrap_or_else(|e|e.into_inner()).retain_live(
+                            fallback_producer,|id|nodes.iter().any(|(pad,_)|pad.launcher_id==id));
+                        fallback_blocked.retain(|id|nodes.iter().any(|(pad,_)|pad.launcher_id==*id));
                         sync_native_pad_keys(&nodes, &mut pad_keys);
                         summary_dirty = true;
                         scanned = None;

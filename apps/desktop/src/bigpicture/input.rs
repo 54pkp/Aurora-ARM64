@@ -864,6 +864,7 @@ struct QuickTestReleaseState {
     // Only exact native launcher generations of retired passive testers.
     // De-duplicate repeated teardown before the sole producer wakes.
     pending: std::collections::BTreeSet<u32>,
+    fallback: Vec<client::pads::FallbackQuickTestStamp>,
 }
 
 impl QuickTestReleaseState {
@@ -876,6 +877,19 @@ impl QuickTestReleaseState {
 
     fn begin_batch(&mut self) -> (u64, std::collections::BTreeSet<u32>) {
         (self.epoch, std::mem::take(&mut self.pending))
+    }
+
+    fn retire_with_fallback(&mut self, source: Option<u32>, fallback: Option<client::pads::FallbackQuickTestStamp>) {
+        self.retire(source);
+        if let Some(proof) = fallback {
+            self.fallback.retain(|old| old.launcher_id() != proof.launcher_id());
+            if self.fallback.len() < 64 { self.fallback.push(proof); }
+        }
+    }
+
+    fn begin_batch_with_fallback(&mut self) -> (u64, std::collections::BTreeSet<u32>, Vec<client::pads::FallbackQuickTestStamp>) {
+        let (epoch, pending) = self.begin_batch();
+        (epoch, pending, std::mem::take(&mut self.fallback))
     }
 }
 
@@ -906,8 +920,8 @@ pub(super) fn quicktest_boundary_frame(ctx: &egui::Context) -> bool {
 
 /// Only the old tester-owned batch is retired here. Never reset the global
 /// launcher focus/watch or another controller's physical source state.
-pub(super) fn retire_quicktest_batch(bp: &mut super::BigPicture, ctx: &egui::Context, source: Option<u32>) {
-    if let Some(release) = quicktest_release(ctx) { release.lock().retire(source); }
+pub(super) fn retire_quicktest_batch(bp: &mut super::BigPicture, ctx: &egui::Context, source: Option<u32>, fallback: Option<client::pads::FallbackQuickTestStamp>) {
+    if let Some(release) = quicktest_release(ctx) { release.lock().retire_with_fallback(source, fallback); }
     let key = quicktest_boundary_key(ctx);
     let frame = ctx.cumulative_frame_nr();
     ctx.data_mut(|data| data.insert_temp(key, frame));
@@ -964,6 +978,86 @@ fn rebaseline_quicktest_sources(
         // Absent sources are left for the existing inventory transition.
         // Its first-sample admission below baselines only a matching id.
     }
+}
+
+// Retire only a producer-verified fallback source. Queue order alone cannot
+// prove that an already enqueued raw frame is newer than the exit observation.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn rebaseline_quicktest_fallbacks(
+    held: &mut HashMap<u32, HeldDirections>,
+    fences: &mut HashMap<u32, client::pads::FallbackQuickTestStamp>,
+    pending: &[client::pads::FallbackQuickTestStamp],
+    mut current: impl FnMut(client::pads::FallbackQuickTestStamp) -> Option<client::LauncherPadSample>,
+) -> std::collections::BTreeSet<u32> {
+    let mut retired = std::collections::BTreeSet::new();
+    for &proof in pending {
+        let id = proof.launcher_id();
+        let fresh = current(proof).filter(|sample| sample.id == id && sample.fallback_quicktest
+            .is_some_and(|stamp| stamp.at_or_after(proof)));
+        let baseline = fresh.or_else(|| held.get(&id).map(|state| state.last_raw)
+            .filter(|sample| sample.fallback_quicktest.is_some_and(|stamp| stamp.same_source(proof))));
+        let Some(sample) = baseline else { continue; };
+        let Some(stamp) = sample.fallback_quicktest else { continue; };
+        // A fresh observation may supply actual levels. If it expired, the
+        // exact old state is only cancelled/masked, never declared released.
+        // Neither an old stamp nor a numeric id can baseline a replacement.
+        if fresh.is_some() {
+            held.entry(id).or_default().rebaseline(sample);
+        } else if let Some(state) = held.get_mut(&id) {
+            state.rebaseline(sample);
+        }
+        if fences.len() >= 64 && !fences.contains_key(&id) {
+            fences.retain(|_, old| current(*old).is_some());
+        }
+        if fences.len() < 64 || fences.contains_key(&id) { fences.insert(id, stamp); }
+        retired.insert(id);
+    }
+    retired
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn retire_queued_fallback_frames(
+    fences: &mut HashMap<u32, client::pads::FallbackQuickTestStamp>,
+    frame: &mut client::LauncherPadFrame,
+    mut current: impl FnMut(client::pads::FallbackQuickTestStamp) -> Option<client::LauncherPadSample>,
+) {
+    frame.pads.retain(|sample| {
+        let Some(&bound) = fences.get(&sample.id) else { return true; };
+        let stamp = sample.fallback_quicktest;
+        let bound_current = current(bound).is_some();
+        let same_source = stamp.map(|stamp| stamp.same_source(bound));
+        let accept = fallback_frame_admits(same_source, stamp.is_some_and(|stamp| stamp.at_or_after(bound)),
+            bound_current, same_source == Some(false) && !bound_current
+                && stamp.is_some_and(|stamp| current(stamp).is_some()));
+        if accept { fences.remove(&sample.id); }
+        accept
+    });
+}
+
+// None is not a release observation. A currently proven bound source can
+// reject its unproven queued same-id frame; once its producer is gone the
+// unrelated untagged native route retains its own original admission.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn fallback_frame_admits(same_source: Option<bool>, at_or_after: bool, bound_current: bool,
+    replacement_current: bool) -> bool {
+    match same_source {
+        None => !bound_current,
+        Some(true) => at_or_after && bound_current,
+        Some(false) => !bound_current && replacement_current,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_quicktest_fallback_queue_requires_exact_live_or_new_source_observation() {
+    assert!(!fallback_frame_admits(None, false, true, false));
+    assert!(!fallback_frame_admits(Some(true), false, true, false));
+    assert!(fallback_frame_admits(Some(true), true, true, false));
+    assert!(!fallback_frame_admits(Some(true), true, false, false));
+    assert!(!fallback_frame_admits(Some(false), false, true, true));
+    assert!(!fallback_frame_admits(Some(false), false, false, false));
+    assert!(fallback_frame_admits(Some(false), false, false, true));
+    assert!(fallback_frame_admits(None, false, false, false));
 }
 
 /// Start reading controllers from Aurora's unified SDL3 host service.
@@ -2417,6 +2511,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
     let mut presses = Vec::new();
     let mut force_quit = ForceQuitProof::default();
     let mut force_quit_raw = client::LauncherPadFrame::default();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut fallback_fences = HashMap::new();
     #[allow(unused_mut)]
     let mut revoked_force_quit = None;
     'reader: loop {
@@ -2494,21 +2590,24 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
         // Snapshot before translating any physical edges. A newer ROOT
         // retirement can overtake this entire batch; the old epoch stays on
         // its events and is rejected at the real drain.
-        let quicktest_batch = quicktest_release.as_ref().map(|release| release.lock().begin_batch());
+        let quicktest_batch = quicktest_release.as_ref().map(|release| release.lock().begin_batch_with_fallback());
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if let Some((_, pending)) = &quicktest_batch {
-            if !pending.is_empty() {
-                rebaseline_quicktest_sources(&mut held, pending, frame.as_ref().ok());
-                if confirm.owner.is_some_and(|(id, _, _)| pending.contains(&id)) {
+        if let Some((_, pending, fallback)) = &quicktest_batch {
+            rebaseline_quicktest_sources(&mut held, pending, frame.as_ref().ok());
+            let mut retired = rebaseline_quicktest_fallbacks(&mut held, &mut fallback_fences, fallback,
+                client::pads::fallback_quicktest_current);
+            retired.extend(pending.iter().copied());
+            if !retired.is_empty() {
+                if confirm.owner.is_some_and(|(id, _, _)| retired.contains(&id)) {
                     confirm = ConfirmHold::default();
                 }
-                if touches.owner.is_some_and(|id| pending.contains(&id)) {
+                if touches.owner.is_some_and(|id| retired.contains(&id)) {
                     touches = PadTouches::default();
                 }
-                if osk_x_hold.owner.is_some_and(|id| pending.contains(&id)) {
+                if osk_x_hold.owner.is_some_and(|id| retired.contains(&id)) {
                     revoked_osk_x |= osk_x_hold.cancel();
                 }
-                if force_quit.active.as_ref().is_some_and(|(ticket, _, _, _)| pending.contains(&ticket.source)) {
+                if force_quit.active.as_ref().is_some_and(|(ticket, _, _, _)| retired.contains(&ticket.source)) {
                     revoked_force_quit = force_quit.revoke().or(revoked_force_quit);
                 }
             }
@@ -2535,7 +2634,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     let receipt = input.lock().packet(fps_tick);
                     PadEvent::QamFpsMove(*dir, receipt)
                 } else { e };
-                let e = if let Some((epoch, _)) = &quicktest_batch
+                let e = if let Some((epoch, _, _)) = &quicktest_batch
                     && !matches!(e, PadEvent::Connected(_))
                 {
                     PadEvent::QuickTestStamped(*epoch, Box::new(e))
@@ -2603,6 +2702,28 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                             return;
                         }
                     }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        retire_queued_fallback_frames(&mut fallback_fences, &mut frame,
+                            client::pads::fallback_quicktest_current);
+                        // The native fallback can reuse a numeric launcher id.
+                        // A different sampled incarnation has no old holds/chord receipt.
+                        for sample in &frame.pads {
+                            if let Some(stamp) = sample.fallback_quicktest
+                                && let Some(state) = held.get_mut(&sample.id)
+                                && state.last_raw.fallback_quicktest.is_none_or(|old| !old.same_source(stamp))
+                            {
+                                *state = HeldDirections::baseline(*sample);
+                                if confirm.owner.is_some_and(|(id, _, _)| id == sample.id) { confirm = ConfirmHold::default(); }
+                                if touches.owner == Some(sample.id) { touches = PadTouches::default(); }
+                                if osk_x_hold.owner == Some(sample.id) && osk_x_hold.cancel()
+                                    && !send(PadEvent::CancelOskXHold) { return; }
+                                if force_quit.active.as_ref().is_some_and(|(ticket, _, _, _)| ticket.source == sample.id)
+                                    && let Some(revoked) = force_quit.revoke()
+                                    && !send(PadEvent::ForceQuitWitness(revoked)) { return; }
+                            }
+                        }
+                    }
                     // Observe untouched physical levels before navigation masks/remaps.
                     force_quit_raw = frame.clone();
                     let x_current = active.then(|| OskXHold::sole_unmodified_x(&force_quit_raw.pads)).flatten();
@@ -2641,7 +2762,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                             // An empty inventory breaks continuity, including
                             // when SDL reuses an id. Only a newly attached
                             // pad needs to establish its first raw baseline.
-                            if initial && !quicktest_batch.as_ref().is_some_and(|(_, pending)|
+                            if initial && sample.fallback_quicktest.is_none() && !quicktest_batch.as_ref().is_some_and(|(_, pending, _)|
                                 pending.contains(&sample.id))
                             {
                                 HeldDirections::default()
