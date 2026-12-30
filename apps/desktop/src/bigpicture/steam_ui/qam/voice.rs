@@ -110,7 +110,8 @@ impl Action {
         }
         match resolved {
             Resolved::Mute(scope) => {
-                input::reset_voice_ptt();
+                input::revoke_voice_input(ui.ctx());
+                client::voice::local_monitor::revoke_all();
                 // One-way safety action: no SetMuted(false), Grant, Answer or Join.
                 client.send(Command::VoiceScoped(scope, VoiceOp::SetMuted(true)));
                 Some(Effect::Requested)
@@ -119,11 +120,16 @@ impl Action {
                 if leave_feedback(ui, scope, now).is_some_and(|status| status.pending) {
                     return None;
                 }
-                input::reset_voice_ptt();
+                input::revoke_voice_input(ui.ctx());
+                client::voice::local_monitor::revoke_all();
+                let receipt = client.try_leave_voice_call(scope);
                 let attempt = LeaveAttempt {
-                    scope, receipt: client.try_leave_voice_call(scope), since: now,
+                    scope, receipt: receipt.clone(), since: now,
                 };
-                ui.ctx().data_mut(|d| d.insert_temp(leave_attempt_id(), attempt));
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(leave_attempt_id(), attempt);
+                    d.insert_temp(shared_leave_attempt_id(), (scope, receipt, now));
+                });
                 Some(Effect::Requested)
             }
             Resolved::Review(route) => Some(Effect::Review(route)),
@@ -148,6 +154,8 @@ struct LeaveFeedback {
 
 fn leave_attempt_id() -> Id { Id::new("qam-voice-scoped-leave-attempt") }
 
+fn shared_leave_attempt_id() -> Id { Id::new("bp-voice-shared-leave-attempt") }
+
 fn leave_label(status: LeaveStatus, since: f64, now: f64) -> LeaveFeedback {
     match status {
         LeaveStatus::Rejected => LeaveFeedback {
@@ -170,11 +178,30 @@ fn leave_label(status: LeaveStatus, since: f64, now: f64) -> LeaveFeedback {
 fn leave_feedback(ui: &Ui, scope: VoiceCallScope, now: f64) -> Option<LeaveFeedback> {
     let (feedback, poll) = ui.ctx().data_mut(|d| {
         let key = leave_attempt_id();
-        let attempt = d.get_temp::<LeaveAttempt>(key)?;
-        if attempt.scope != scope {
-            d.remove::<LeaveAttempt>(key);
-            return None;
-        }
+        let shared_key = shared_leave_attempt_id();
+        let local = d.get_temp::<LeaveAttempt>(key).filter(|attempt| {
+            if attempt.scope != scope {
+                d.remove::<LeaveAttempt>(key);
+                false
+            } else {
+                true
+            }
+        });
+        let shared = d.get_temp::<(VoiceCallScope, Option<LeaveReceipt>, f64)>(shared_key).filter(|(s, _, _)| {
+            if *s != scope {
+                d.remove::<(VoiceCallScope, Option<LeaveReceipt>, f64)>(shared_key);
+                false
+            } else {
+                true
+            }
+        });
+        let attempt = match (local, shared) {
+            (Some(local), Some((s, receipt, since))) if since >= local.since =>
+                LeaveAttempt { scope: s, receipt, since },
+            (Some(local), _) => local,
+            (None, Some((s, receipt, since))) => LeaveAttempt { scope: s, receipt, since },
+            (None, None) => return None,
+        };
         let status = attempt.receipt.as_ref().and_then(|r| r.status_for(scope))
             .unwrap_or(LeaveStatus::Rejected);
         let poll = matches!(status, LeaveStatus::Queued | LeaveStatus::Processing)
@@ -1089,5 +1116,51 @@ mod tests {
             assert_eq!(leave_feedback(ui, old, 5.), None, "discarded receipt doesn't return");
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn m27u_qam_voice_shared_leave_handoff_and_held_ptt_friend_room_switch() {
+        use model::voice::{Participant, VoicePttActivity};
+        let (mut state, room) = party_fixture();
+        let peer = model::account_to_steam_id(3);
+        let friend = VoiceCallScope { generation: room.generation + 1, target: CallTarget::Friend(peer), ..room };
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(RawInput::default(), |ui| {
+            // A leave submitted on the full voice page is visible in QAM for the exact call.
+            ui.ctx().data_mut(|d| d.insert_temp(shared_leave_attempt_id(),
+                (room, Option::<LeaveReceipt>::None, 2.0_f64)));
+            let fb = leave_feedback(ui, room, 5.0).expect("shared leave visible in QAM");
+            assert!(!fb.pending);
+            // Switching to a friend call retires the old room's shared leave attempt.
+            assert_eq!(leave_feedback(ui, friend, 5.0), None);
+            assert_eq!(leave_feedback(ui, room, 5.0), None, "retired shared leave never returns");
+        });
+        output.textures_delta.clear();
+
+        // Leaving room while PTT is held and entering a friend call preserves default mute
+        // and rejects the old room's held PTT sample even after capture is granted.
+        state.friends.insert(peer, Relationship::Friend);
+        state.voice_call_scope = Some(friend);
+        let call = state.voice.call.as_mut().unwrap();
+        call.target = friend.target;
+        call.muted = true;
+        call.people = vec![Participant {
+            steam_id: friend.session.account, talking: true,
+            local_ptt_activity: Some(VoicePttActivity {
+                call: room, capture_revision: 3, key: "V", key_epoch: 5,
+            }),
+            ..Default::default()
+        }];
+        state.voice_settings.push_to_talk = true;
+        state.voice_settings.push_to_talk_key = "V".into();
+        state.voice_settings.input_volume = 1.0;
+        state.voice_settings.readback.capture = Some((friend, 4));
+        state.voice_settings.readback.input_device.verified_route = Some((friend, "synthetic-in".into()));
+        let muted = mic_readout(&state, friend, true).unwrap();
+        assert!(muted.muted && muted.state.is_none());
+        state.voice.call.as_mut().unwrap().muted = false;
+        let unmuted = mic_readout(&state, friend, true).unwrap();
+        assert_eq!(unmuted.state, Some(MicrophoneState::PushToTalk),
+            "old room's held PTT sample cannot light speaking after switching to friend call");
     }
 }

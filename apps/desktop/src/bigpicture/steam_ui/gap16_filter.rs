@@ -4034,24 +4034,24 @@ mod w40_library_filter_tests {
         let mut drawer = LibraryFilterDrawerState::new(1.0);
         drawer.bind_scope(m.filter_scope.unwrap());
         let mut now = 1.0;
-        let mut frame = |drawer: &mut LibraryFilterDrawerState, m: &LibraryModel, lang| {
-            now += 0.1;
+        let frame = |drawer: &mut LibraryFilterDrawerState, m: &LibraryModel, lang, now: &mut f64| {
+            *now += 0.1;
             let mut out = ctx.run_ui(egui::RawInput {
-                screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default()
+                screen_rect: Some(screen), time: Some(*now), focused: true, ..Default::default()
             }, |ui| {
                 assert_eq!(draw_centered_live_for_language(drawer, ui, screen, 1.5, m, lang),
                     (None, false));
             });
             out.textures_delta.clear();
         };
-        frame(&mut drawer, &m, SimplifiedChinese);
+        frame(&mut drawer, &m, SimplifiedChinese, &mut now);
         drawer.focus.current = Some(Group::Language.id());
         for _ in 0..4 {
             drawer.scroll.pos = drawer.scroll.target;
-            frame(&mut drawer, &m, SimplifiedChinese);
+            frame(&mut drawer, &m, SimplifiedChinese, &mut now);
         }
         assert!(!drawer.handle_press(Press::A, now + 0.05));
-        frame(&mut drawer, &m, SimplifiedChinese);
+        frame(&mut drawer, &m, SimplifiedChinese, &mut now);
         assert_eq!(drawer.gap16.edit, Some(Group::Language));
         assert_eq!(drawer.focus.current, Some(id("koreana")),
             "old saved alias must focus the canonical Korean row");
@@ -4065,14 +4065,14 @@ mod w40_library_filter_tests {
             assert!(rows.iter().any(|r| r.id == id("japanese")));
             for _ in 0..3 {
                 drawer.scroll.pos = drawer.scroll.target;
-                frame(&mut drawer, &m, lang);
+                frame(&mut drawer, &m, lang, &mut now);
             }
             assert_eq!(drawer.focus.current, Some(id("koreana")));
         }
 
         // Toggle the focused Korean row to clear the old saved alias.
         assert!(!drawer.handle_press(Press::A, now + 0.05));
-        frame(&mut drawer, &m, SimplifiedChinese);
+        frame(&mut drawer, &m, SimplifiedChinese, &mut now);
         let cleared = drawer.draft_for_live(&m, None).unwrap();
         assert_eq!(cleared.gap16_facets.language, None);
         assert_eq!(matched(&cleared), [1, 2, 3, 4, 5]);
@@ -4080,10 +4080,10 @@ mod w40_library_filter_tests {
         // Re-select Korean: emits canonical "koreana" regardless of raw input order.
         for _ in 0..2 {
             drawer.scroll.pos = drawer.scroll.target;
-            frame(&mut drawer, &m, SimplifiedChinese);
+            frame(&mut drawer, &m, SimplifiedChinese, &mut now);
         }
         assert!(!drawer.handle_press(Press::A, now + 0.05));
-        frame(&mut drawer, &m, SimplifiedChinese);
+        frame(&mut drawer, &m, SimplifiedChinese, &mut now);
         let canonical = drawer.draft_for_live(&m, None).unwrap();
         assert_eq!(canonical.gap16_facets.language.as_deref(), Some("koreana"));
         assert_eq!(matched(&canonical), [1, 2, 3]);

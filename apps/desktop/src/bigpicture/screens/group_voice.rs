@@ -913,4 +913,57 @@ mod tests {
         assert_eq!(super::member_count(&[]), 0);
         assert!(super::rooms(&client::State::default(), 123).is_empty());
     }
+
+    #[test]
+    fn m27u_group_friend_handoff_keeps_default_mute_and_rejects_stale_member_or_ptt() {
+        use model::voice::{CallTarget, Participant, VoiceCallScope, VoicePttActivity};
+        let (mut state, session) = w52_room_mic_status_fixture();
+        let room_scope = state.voice_call_scope.unwrap();
+        let peer = 9;
+        state.friends.insert(peer, model::Relationship::Friend);
+        state.voice_settings.input_volume = 1.0;
+        state.voice_settings.output_volume = 1.0;
+        state.voice_settings.push_to_talk = true;
+        state.voice_settings.push_to_talk_key = "V".into();
+        state.voice_settings.readback.session = Some(session);
+        state.voice_settings.readback.capture = Some((room_scope, 5));
+        state.voice_settings.readback.input_device.verified_route = Some((room_scope, "mic".into()));
+        state.voice_settings.readback.output_device.verified_route = Some((room_scope, "out".into()));
+        let call = state.voice.call.as_mut().unwrap();
+        call.mic_problem = None;
+        call.speaker_problem = None;
+        call.muted = false;
+        call.people = vec![
+            Participant {
+                steam_id: session.account, talking: true,
+                local_ptt_activity: Some(VoicePttActivity {
+                    call: room_scope, capture_revision: 5, key: "V", key_epoch: 12,
+                }),
+                ..Default::default()
+            },
+            Participant { steam_id: peer, stream_revision: 4, talking: true, ..Default::default() },
+        ];
+        // Switch from group room to direct friend call: old room media and party roster retire.
+        let friend_scope = VoiceCallScope {
+            generation: room_scope.generation + 1,
+            target: CallTarget::Friend(peer),
+            ..room_scope
+        };
+        state.voice_call_scope = Some(friend_scope);
+        let call = state.voice.call.as_mut().unwrap();
+        call.target = friend_scope.target;
+        call.muted = true;
+        state.voice_settings.readback.capture = Some((friend_scope, 6));
+        state.voice_settings.readback.input_device.verified_route = Some((friend_scope, "mic".into()));
+        state.voice_settings.readback.output_device.verified_route = Some((friend_scope, "out".into()));
+        let live_room = |s, g, r| s == session && g == 22 && r == 8;
+        assert!(super::current_call_media(&state, room_scope, live_room).is_none());
+        let friend_media = super::current_call_media(&state, friend_scope, live_room).unwrap();
+        assert!(!friend_media.local_talking(), "default mute and old room PTT sample stay dark");
+        assert!(friend_media.party_roster(&state, friend_scope).is_empty(),
+            "friend call never inherits group party roster");
+        // Group entry reverts to passive channel count rather than active call status.
+        assert_eq!(super::entry_with_rooms(&state, 22, live_room).unwrap().subtitle,
+            Some(i18n::t!("{n} in voice channels", n = 1).to_string()));
+    }
 }
