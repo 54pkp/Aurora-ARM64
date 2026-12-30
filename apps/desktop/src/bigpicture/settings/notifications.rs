@@ -416,7 +416,7 @@ pub(super) fn osk_position_row(prefs: &OskPreferences, lang: i18n::Lang) -> Row 
     choice(
         osk_position_dropdown::ROW_KEY,
         &i18n::steam_loc_or("#Settings_Keyboard_Location_Desktop", t!("Initial Location (Desktop)")),
-        t!("Dock at bottom, top, or automatically avoid the active text field."),
+        "",
         prefs.position.display_name(lang).to_string(),
         pos_idx == 0,
         pos_idx + 1 >= OskPositionMode::ALL.len(),
@@ -2736,7 +2736,7 @@ fn osk_overlay_location_row(
     let before = prefs.clone();
     choice("osk-position-overlay",
         &i18n::steam_loc_or("#Settings_Keyboard_Location_Overlay", t!("Initial Location (Overlay)")),
-        t!("Dock at bottom, top, or automatically avoid the active text field."),
+        "",
         position.display_name(lang).into(), false, false,
         keyed_menu_step(keys, selected, move |bp, f, ctx, change| {
             let ChoiceChange::Pick(index) = change else { return; };
@@ -3208,14 +3208,11 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
         osk_haptic_strength_row(&prefs, visit),
         osk_position_row(&prefs, lang),
         osk_overlay_location_row(&prefs, lang, visit),
-        keyboard_rail_row(bp,f,ctx,&prefs,visit,dropdowns::keyboard_rails::Kind::Scale,
-            t!("Keyboard scale"),t!("Resize the on-screen keyboard (75%–125%).")),
-        keyboard_rail_row(bp,f,ctx,&prefs,visit,dropdowns::keyboard_rails::Kind::Opacity,
-            t!("Keyboard opacity"),t!("Adjust on-screen keyboard translucency (60%–100%).")),
     ]);
     let recent = bp.osk.recent_settings_layout(&prefs, lang);
     out.extend(osk_layout_rows(&prefs, lang, visit, bp.is_steam_skin() && !bp.in_game(), recent));
-    // Native order: active keyboards, then trackpad input, then quick chat.
+    // Native order: active keyboards, then trackpad input, then quick chat,
+    // followed by Aurora's Odin scale/opacity enhancements.
     out.push(Row::Info { label: t!("Trackpad Input").into(), value: String::new() });
     let expected = prefs.trigger_clicks;
     out.push(toggle(
@@ -3240,6 +3237,12 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
     out.push(keyboard_rail_row(bp,f,ctx,&prefs,visit,dropdowns::keyboard_rails::Kind::Sensitivity,
         &sensitivity_label,t!("Pointer speed when typing with dual trackpads or thumbsticks (50%–200%).")));
     quick_chat::append_rows(bp, ctx, &mut out);
+    out.extend([
+        keyboard_rail_row(bp,f,ctx,&prefs,visit,dropdowns::keyboard_rails::Kind::Scale,
+            t!("Keyboard scale"),t!("Resize the on-screen keyboard (75%–125%).")),
+        keyboard_rail_row(bp,f,ctx,&prefs,visit,dropdowns::keyboard_rails::Kind::Opacity,
+            t!("Keyboard opacity"),t!("Adjust on-screen keyboard translucency (60%–100%).")),
+    ]);
     if let Some(message) = ctx.data(|d| d.get_temp::<String>(Id::unique(OSK_WARNING_KEY))) {
         out.insert(0, Row::Info { label: message, value: String::new() });
     }
@@ -3276,6 +3279,41 @@ fn w52_keyboard_rails_commit_only_one_confirmed_field_and_explain_automatic_layo
     automatic.current_layout=automatic.enabled_languages.first().copied();
     assert!(automatic.current_layout.is_some());
     assert!(osk_layout_automatic_note(&automatic,true).is_empty());
+}
+
+#[test]
+fn w53_m29d_keyboard_location_rows_single_line_and_haptic_key_preserved() {
+    let ctx = egui::Context::default();
+    let mut bp = BigPicture::default();
+    bp.active = true;
+    bp.skin.set_skin(ActiveSkin::SteamGameMode);
+    bp.open_settings_at(KEYBOARD, 1.0);
+    let visit = osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp, &ctx);
+    let prefs = OskPreferences {
+        enabled_languages: vec![OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin],
+        current_layout: None,
+        ..Default::default()
+    };
+    let lang = i18n::language();
+    let Row::Choice { key: haptic_key, note: haptic_note, .. } = osk_haptic_strength_row(&prefs, visit) else {
+        panic!("haptic row must remain a choice");
+    };
+    assert_eq!(haptic_key, "osk-haptic-strength");
+    assert!(haptic_note.is_empty());
+    let Row::Choice { key: desktop_key, note: desktop_note, .. } = osk_position_row(&prefs, lang) else {
+        panic!("desktop location row must remain a choice");
+    };
+    assert_eq!(desktop_key, osk_position_dropdown::ROW_KEY);
+    assert!(desktop_note.is_empty(), "desktop initial location must stay single-line");
+    let Row::Choice { key: overlay_key, note: overlay_note, .. } = osk_overlay_location_row(&prefs, lang, visit) else {
+        panic!("overlay location row must remain a choice");
+    };
+    assert_eq!(overlay_key, "osk-position-overlay");
+    assert!(overlay_note.is_empty(), "overlay initial location must stay single-line");
+    let layouts = osk_layout_rows(&prefs, lang, visit, true, None);
+    assert!(matches!(&layouts[0], Row::Info { value, .. } if value == t!("Automatic (language and input field)")));
+    assert!(matches!(&layouts[1], Row::Button { key, .. } if key == dropdowns::keyboard_layout_picker::EDIT_KEY));
+    assert_eq!(layouts.len(), 4);
 }
 
 #[cfg(test)]

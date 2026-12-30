@@ -823,4 +823,176 @@ mod tests {
         assert_eq!(bp.settings.osk_prefs,actual);
     }
 
+    #[test]
+    fn w53_m29d_keyboard_first_page_shared_card_order_and_active_layouts_visible() {
+        const CHILD: &str = "AURORA_W53_M29D_KEYBOARD_FIRST_PAGE";
+        const DONE: &str = "w53-m29d-keyboard-first-page-done";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let exact = thread.name().expect("named Rust test");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", exact, "--nocapture", "--skip", "--demo", "--skip", "--no-local",
+                    "--skip", "--no-auto-login"])
+                .env(CHILD, "1").output().expect("launch offline keyboard first-page fixture");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains(DONE),
+                "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os())
+            .unwrap().expect("private preview profile");
+        store::disable_for_preview().unwrap();
+        let host_ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(host_ctx);
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        app.demo = false;
+        app.prefs.bigpicture_instant_menus = true;
+        app.state = client::State::default();
+        for event in [
+            client::Event::ConnectingScoped { attempt: 9 },
+            client::Event::LoggedIn { steam_id: 17, account: "keyboard-first-page".into() },
+            client::Event::LaunchEpoch { owner: 17, epoch: 3 },
+            client::Event::Link(client::Link::Online),
+        ] { app.state.apply(&event); }
+
+        for (scale, density) in [(1.42_f32, 1.42_f32), (1.0, 1.0), (1.5, 1.0)] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+            bp.open_settings_at(KEYBOARD, 1.0);
+            bp.settings.accessibility_loaded = true;
+            bp.settings.accessibility_cfg.ui_text_scale_pct = 100;
+            bp.settings.osk_prefs_loaded = true;
+            bp.settings.osk_prefs = OskPreferences {
+                enabled_languages: vec![OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin],
+                current_layout: None,
+                ..Default::default()
+            };
+            notifications::publish_osk_prefs(&ctx, &bp.settings.osk_prefs);
+
+            let theme = osk_position_dropdown::theme_root_focus_id();
+            let preview = osk_position_dropdown::theme_preview_focus_id();
+            let shop = Id::unique(("bp-set-row", KEYBOARD, "osk-points-shop"));
+            let haptic = Id::unique(("bp-set-row", KEYBOARD, "osk-haptic-strength"));
+            let desktop_pos = Id::unique(("bp-set-row", KEYBOARD, osk_position_dropdown::ROW_KEY));
+            let overlay_pos = Id::unique(("bp-set-row", KEYBOARD, "osk-position-overlay"));
+            let edit = Id::unique(("bp-set-row", KEYBOARD, super::super::keyboard_layout_picker::EDIT_KEY));
+            let scale_id = Id::unique(("bp-set-row", KEYBOARD, "osk-scale"));
+            let opacity_id = Id::unique(("bp-set-row", KEYBOARD, "osk-opacity"));
+            let sens_id = Id::unique(("bp-set-row", KEYBOARD, "osk-trackpad-sens"));
+
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0 / density, 1080.0 / density));
+            let mut now = 1.0;
+            let mut run = |bp: &mut BigPicture, direction: Option<Dir>| -> Vec<egui::epaint::ClippedShape> {
+                now += 0.1;
+                bp.settings.hw_probe = Some((std::time::Instant::now(), HardwareProbeSnapshot::default()));
+                let mut raw = egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(screen),
+                    time: Some(now),
+                    ..Default::default()
+                };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(density);
+                let mut direction = direction;
+                let mut presses = Vec::new();
+                let mut actions = Vec::new();
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let input = capture_settings_dropdown(bp, ui.ctx(), &mut presses, true, true);
+                    if input.blocks_background { bp.focus.pause_frame(); } else {
+                        bp.focus.begin(ui, direction.take(), false);
+                    }
+                    let mut f = Frame {
+                        app: &mut app, actions: &mut actions, t: ui::Theme::default(),
+                        s: scale, view: screen, pad: 24.0, now, x: false, y: false,
+                        lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0,
+                    };
+                    page(bp, ui, &mut f);
+                    draw_settings_dropdown(bp, ui, &mut f, screen, &input, |_| {});
+                    bp.focus.end(&[nav_id(KEYBOARD)], crate::bigpicture::top_search_id());
+                });
+                out.textures_delta.clear();
+                assert!(actions.is_empty());
+                out.shapes
+            };
+
+            let _ = run(&mut bp, None);
+            let shapes = run(&mut bp, None);
+            let rows = &bp.settings.root_row_ids;
+            assert!(rows.len() >= 10, "expected full keyboard rows, got {}", rows.len());
+            assert_eq!(&rows[0..7], &[theme, preview, shop, haptic, desktop_pos, overlay_pos, edit],
+                "official order must place theme+preview, shop, haptic (3rd), desktop/overlay location, then Active Keyboards Edit");
+            let sens_pos = rows.iter().position(|&id| id == sens_id).expect("trackpad sensitivity present");
+            let scale_pos = rows.iter().position(|&id| id == scale_id).expect("Odin scale enhancement retained");
+            let opacity_pos = rows.iter().position(|&id| id == opacity_id).expect("Odin opacity enhancement retained");
+            assert!(scale_pos > sens_pos && opacity_pos == scale_pos + 1,
+                "Odin scale/opacity sliders must be placed after native keyboard options");
+
+            // At the official 1920x1080 @ 1.42x viewport, theme+preview share
+            // one full-width card and Active Keyboards + layouts fit on page 1.
+            if (density - 1.42).abs() < 0.01 {
+                let cards: Vec<Rect> = shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if (r.fill == crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_6
+                            || r.fill == crate::bigpicture::steam_skin::SpPalette::SETTINGS_FOCUS_END)
+                            && r.rect.width() > screen.width() * 0.60
+                            && r.rect.height() >= 36.0
+                            && r.rect.height() < 160.0 => Some(r.rect),
+                    _ => None,
+                }).collect();
+                let mut distinct_cards: Vec<Rect> = Vec::new();
+                for rect in cards {
+                    if let Some(seen) = distinct_cards.iter_mut().find(|seen| (seen.top() - rect.top()).abs() < 2.0) {
+                        if rect.width() > seen.width() { *seen = rect; }
+                    } else {
+                        distinct_cards.push(rect);
+                    }
+                }
+                distinct_cards.sort_by(|a, b| a.top().total_cmp(&b.top()));
+                assert!(distinct_cards.len() >= 7, "expected >=7 full-width cards on page 1, got {}", distinct_cards.len());
+                let theme_card = distinct_cards[0];
+                let shop_card = distinct_cards[1];
+                assert!((theme_card.width() - shop_card.width()).abs() < 1.0,
+                    "theme dropdown and preview button must share the same full-width card as adjacent rows");
+                let haptic_card = distinct_cards[2];
+                let desktop_card = distinct_cards[3];
+                let overlay_card = distinct_cards[4];
+                assert!((desktop_card.height() - haptic_card.height()).abs() < 1.0
+                    && (overlay_card.height() - haptic_card.height()).abs() < 1.0,
+                    "desktop and overlay initial location rows must match single-line haptics height");
+
+                let lang = i18n::language();
+                let qwerty = OskInputLanguage::EnUsQwerty.display_name(lang);
+                let pinyin = OskInputLanguage::ZhCnPinyin.display_name(lang);
+                let has_visible_text = |needle: &str| shapes.iter().any(|s| match &s.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == needle => {
+                        let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                        bounds.top() >= 0.0 && bounds.bottom() <= screen.bottom() - 40.0
+                            && s.clip_rect.intersects(bounds)
+                    }
+                    _ => false,
+                });
+                assert!(has_visible_text(qwerty), "first enabled keyboard layout must be visible on page 1");
+                assert!(has_visible_text(pinyin), "second enabled keyboard layout must be visible on page 1");
+                assert!(has_visible_text(t!("Automatic (language and input field)")),
+                    "real automatic keyboard status must be visible on page 1");
+            }
+
+            // Gamepad navigation order across theme, preview, shop, haptic, locations and Edit.
+            let _ = run(&mut bp, Some(Dir::Right));
+            assert_eq!(bp.focus.current, Some(theme));
+            let _ = run(&mut bp, Some(Dir::Right));
+            assert_eq!(bp.focus.current, Some(preview));
+            let _ = run(&mut bp, Some(Dir::Left));
+            assert_eq!(bp.focus.current, Some(theme));
+            for expected in [shop, haptic, desktop_pos, overlay_pos, edit] {
+                let _ = run(&mut bp, Some(Dir::Down));
+                assert_eq!(bp.focus.current, Some(expected));
+            }
+        }
+        println!("{DONE}");
+    }
+
 }
