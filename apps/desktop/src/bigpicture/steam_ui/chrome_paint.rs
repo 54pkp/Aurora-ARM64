@@ -2249,6 +2249,7 @@ fn launcher_qam_uses_native_status_but_preserves_opaque_backdrop_and_input_famil
         assert_eq!(footer_glyph(menu, family, mode, false), expected);
     }
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     for (level, slash) in [(Some(4), false), (None, false), (Some(0), true)] {
         let mut f = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let state = TopBarState {
@@ -2262,7 +2263,7 @@ fn launcher_qam_uses_native_status_but_preserves_opaque_backdrop_and_input_famil
             };
             paint_top_bar_with_home_marks(ui.painter(), &qam, &state, mode, None);
         });
-        f.textures_delta.clear();
+        textures.finish(&mut f);
         assert!(f.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
             if r.rect == qam.bar_rect && r.fill == SpPalette::FOOTER_QAM_BG)));
         assert_eq!(f.shapes.iter().filter(|s| matches!(&s.shape,
@@ -2298,6 +2299,7 @@ fn launcher_main_menu_uses_modern_status_cluster_zero_wattage_and_dynamic_glyphs
         assert_eq!(footer_glyph(menu, family, mode, false), expected);
     }
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
         let state = TopBarState {
             bg_opacity: 0.0, opaque: true, page_title: None,
@@ -2310,7 +2312,7 @@ fn launcher_main_menu_uses_modern_status_cluster_zero_wattage_and_dynamic_glyphs
         };
         paint_top_bar_with_home_marks(ui.painter(), &layout, &state, mode, None);
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     // SteamOS Left Menu dark translucent top scrim (rgba(0,0,0,0.886), matching golden)
     // and unified ~59px launcher footer height.
     assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
@@ -2355,11 +2357,12 @@ fn native_chrome_shares_status_geometry_and_paints_no_battery_text() {
     assert!(library.search_rect.right() < library.bell_rect.left());
 
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let cell = library.battery_rect.unwrap();
     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
         paint_battery_indicator(ui.painter(), cell, 100, true, 1.5);
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     assert!(out.shapes.iter().any(|s| matches!(&s.shape,
         egui::Shape::Rect(r) if r.fill == SpPalette::PLAY_GREEN && cell.contains_rect(r.rect))));
     assert!(out.shapes.iter().any(|s| matches!(&s.shape,
@@ -2959,6 +2962,7 @@ mod chrome_footer_material_tests {
             (1353.5, 1.42, Re5Left::Icon),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             super::install_chrome_footer_test_fonts(&ctx);
             ctx.set_pixels_per_point(scale);
             let screen = Rect::from_min_size(pos2(13.0, 7.0), vec2(width, 360.0));
@@ -2984,7 +2988,7 @@ mod chrome_footer_material_tests {
                 };
                 paint_top_bar_with_home_marks(p, &l, &state, Some(PageChrome::Home), None);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let l = used.get().unwrap();
             let live = l.live.unwrap();
             let cells = [
@@ -3021,6 +3025,7 @@ mod chrome_footer_material_tests {
     fn w52_observed_full_differs_from_charging_unplugged_and_invalid_amount() {
         let bounds=Rect::from_min_size(Pos2::ZERO,vec2(400.0,200.0));
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         super::install_chrome_footer_test_fonts(&ctx);
         for cell_size in [vec2(8.0,9.0), vec2(42.0,30.0)] {
             let cell=Rect::from_min_size(pos2(20.0,20.0),cell_size);
@@ -3040,7 +3045,7 @@ mod chrome_footer_material_tests {
                     let p=ui.painter().with_clip_rect(cell);
                     paint_battery_indicator_observed(&p,cell,pct,charging,full,1.5);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let shapes=out.shapes.iter().filter(|shape|shape.clip_rect==cell).collect::<Vec<_>>();
                 assert_eq!(shapes.iter().filter(|shape|matches!(&shape.shape,
                     egui::Shape::LineSegment { points, stroke } if stroke.color==SpPalette::HIGH_EMPHASIS
@@ -3071,7 +3076,7 @@ mod chrome_footer_material_tests {
                 paint_download_capsule(ui.painter(),cell,
                     HeaderDownload::Task{phase:CapsulePhase::Network,progress:Some((value,"BAD%"))},false,1.0);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let rendered=out.shapes.iter().filter_map(|shape|match &shape.shape{
                 egui::Shape::Text(t)=>Some(t.galley.job.text.as_str()),_=>None
             }).collect::<Vec<_>>();
@@ -3085,6 +3090,7 @@ mod chrome_footer_material_tests {
     #[test]
     fn w13_download_task_capsule_uses_phase_and_only_measured_progress() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         super::install_chrome_footer_test_fonts(&ctx);
         let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 200.0));
         let rect = Rect::from_min_size(pos2(20.0, 10.0), vec2(130.0, 42.0));
@@ -3104,7 +3110,7 @@ mod chrome_footer_material_tests {
                     paint_download_capsule(ui.painter(), rect,
                         HeaderDownload::Task { phase, progress: supplied }, false, 1.0);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let rendered = out.shapes.iter().filter_map(|s| match &s.shape {
                     egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
                     _ => None,
@@ -3128,6 +3134,7 @@ mod chrome_footer_material_tests {
     #[test]
     fn w50_header_static_warning_and_replay_shapes_have_distinct_bounded_ink() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         super::install_chrome_footer_test_fonts(&ctx);
         for scale in [1.0,1.25,1.5] {
             for width in [380.0,1280.0] {
@@ -3150,7 +3157,7 @@ mod chrome_footer_material_tests {
                         paint_recording_indicator(&ui.painter().with_clip_rect(rec_rect),rec_rect,
                             l.status_unit,HeaderRecording::BackgroundReplay);
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::LineSegment {stroke,..}
                         if stroke.color==ink && cloud_rect.expand(0.01).contains_rect(s.clip_rect))));
                     assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::LineSegment {stroke,..}
@@ -3165,6 +3172,7 @@ mod chrome_footer_material_tests {
     #[test]
     fn w51_pending_header_badges_only_wake_for_drawn_ink() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         super::install_chrome_footer_test_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(12.375, 5.125), vec2(720.5, 360.0));
         let layout = re5_header_layout_with_activity(screen, 1.42, Re5Left::Icon,
@@ -3183,7 +3191,7 @@ mod chrome_footer_material_tests {
                     &layout, HeaderCloud::Syncing, true, 1.0, true, false);
                 assert_eq!(wake, count != 0);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let drawn = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t)
                 if t.galley.job.text == icons::REFRESH || t.galley.job.text == icons::CLOCK)).count();
             assert_eq!(drawn, count);
@@ -3193,6 +3201,7 @@ mod chrome_footer_material_tests {
     #[test]
     fn w51_height_capped_footer_keeps_complete_keys_but_rejects_real_clips() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         super::install_chrome_footer_test_fonts(&ctx);
         let prompts = [
             FooterPrompt { glyph: SteamGlyph::KeyCap("Shift + Tab"), label: "Systemeinstellungen",
@@ -3204,14 +3213,14 @@ mod chrome_footer_material_tests {
             let view = Rect::from_min_size(pos2(8.375, 7.625), vec2(1152.0, 128.0) * scale);
             let h = standard_launcher_footer_height(view, scale);
             let bar = Rect::from_min_max(pos2(view.left(), view.bottom() - h), view.max);
-            let draw = |clip: Rect| {
+            let mut draw = |clip: Rect| {
                 let mut hits = Vec::new();
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                     hits = paint_footer_chrome_with_text(&ui.painter().with_clip_rect(clip), bar,
                         &prompts, GlyphFamily::Keyboard, scale, false, false, Some(PageChrome::Settings),
                         None, 1.0);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 (hits, out.shapes)
             };
             let (hits, shapes) = draw(view);
@@ -3238,6 +3247,7 @@ mod chrome_footer_material_tests {
     #[test]
     fn w36_long_locale_keeps_face_keys_linked_to_their_own_visible_targets() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         super::install_chrome_footer_test_fonts(&ctx);
         let prompts = [
             FooterPrompt { glyph: SteamGlyph::FaceConfirm, label: "Auswahl bestätigen",
@@ -3256,7 +3266,7 @@ mod chrome_footer_material_tests {
             let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 320.0));
             let bar = Rect::from_min_size(pos2(0.0, 250.0), vec2(width, 70.0));
             for pct in [100_u8, 125, 142, 150] {
-                let draw = |clip: Rect| {
+                let mut draw = |clip: Rect| {
                     let mut hits = Vec::new();
                     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                         hits = paint_footer_chrome_with_text(
@@ -3264,7 +3274,7 @@ mod chrome_footer_material_tests {
                             1.35, false, false, Some(PageChrome::Library), None, f32::from(pct) / 100.0,
                         );
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     (hits, out.shapes)
                 };
                 let (hits, shapes) = draw(view);
@@ -3310,6 +3320,7 @@ mod chrome_footer_material_tests {
     #[test]
     fn w12_footer_galley_uses_six_text_sizes_and_its_measured_slots() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         super::install_chrome_footer_test_fonts(&ctx);
         let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 300.0));
         let bar = Rect::from_min_size(pos2(0.0, 240.0), vec2(800.0, 60.0));
@@ -3328,7 +3339,7 @@ mod chrome_footer_material_tests {
                 slots = paint_footer_chrome_with_text(ui.painter(), bar, &prompts, GlyphFamily::Xbox,
                     1.0, false, false, None, None, factor);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             assert_eq!(slots.iter().map(|s| s.0).collect::<Vec<_>>(), [0, 1]);
             let slot = slots[1].1;
             assert!(bar.contains_rect(slot));
@@ -3349,13 +3360,14 @@ mod chrome_footer_material_tests {
     #[test]
     fn w52ch_settled_footer_repaints_the_supplied_family_and_keeps_protected_ink() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
         fonts.families.entry(w::font_bold(12.0).family).or_insert(fallback);
         ctx.set_fonts(fonts);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.0));
         let bar = Rect::from_min_max(pos2(0.0, 721.0), screen.max);
-        let draw = |mode, opaque, family, menu, confirm, contrast| {
+        let mut draw = |mode, opaque, family, menu, confirm, contrast| {
             ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_decky_live_high_contrast"), contrast));
             let prompts = [
                 FooterPrompt { glyph: confirm, label: "", align_left: false, flashed: false, hint_index: 31 },
@@ -3367,7 +3379,7 @@ mod chrome_footer_material_tests {
                     ui.painter(), bar, &prompts, family, 1.0, opaque, false, mode, None,
                 );
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [17, 31]);
             assert!(hits.iter().all(|(_, rect)| rect.is_positive() && bar.contains_rect(*rect)));
             assert!(hits[0].1.right() < hits[1].1.left());
@@ -3418,6 +3430,7 @@ mod chrome_footer_material_tests {
     #[test]
     fn only_an_uncovered_home_can_use_recorded_same_pass_news() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_max(pos2(0.0,0.0),pos2(200.0,160.0));
         let bar=Rect::from_min_max(pos2(0.0,120.0),pos2(200.0,160.0));
         let mut frame=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui| {
@@ -3428,12 +3441,13 @@ mod chrome_footer_material_tests {
             assert!(eligible_footer_backdrop(true,p,bar));
             assert!(!eligible_footer_backdrop(false,p,bar));
         });
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
     }
 
     #[test]
     fn w52_settings_chrome_footer_uses_painted_split_and_tall_real_aperture() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let bar = Rect::from_min_max(pos2(0.0, 980.0), screen.max);
         let body = Rect::from_min_max(pos2(0.0, 85.0), pos2(screen.right(), bar.top()));
@@ -3443,7 +3457,7 @@ mod chrome_footer_material_tests {
             let _ = paint_footer_chrome_with_text(ui.painter(), bar, &[], GlyphFamily::Keyboard,
                 2.07, false, false, Some(PageChrome::Settings), None, 1.5);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         // Previously s alone gave x497 and 100pt > 80 skipped the blur.
         let (fr, fp) = settings_paint::columns(bar, rail.width());
         assert!(out.shapes.iter().any(|s| matches!(&s.shape,
@@ -3464,6 +3478,7 @@ mod chrome_footer_material_tests {
     #[test]
     fn w91_b1_settings_footer_blends_rgba_05_over_two_column_backdrop_with_4stop_hairline() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.0));
         let bar = Rect::from_min_max(pos2(0.0, 719.5), screen.max);
         let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
@@ -3485,7 +3500,7 @@ mod chrome_footer_material_tests {
                 None,
             );
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         // Order: two-column Settings base (#2B2D33 rail | #1A1C21 pane), then
         // rgba(0,0,0,0.5) translucent fill, then 4-stop (8-vertex) 1px top hairline.
         let rail_idx = out.shapes.iter().position(|s| matches!(&s.shape,
@@ -3534,6 +3549,7 @@ mod chrome_footer_material_tests {
         assert!((px(layout.bell_rect.center().x) - 1562.5).abs() < 2.0);
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
         fonts.families.entry(w::font_medium(16.0).family).or_insert(fallback);
@@ -3564,7 +3580,7 @@ mod chrome_footer_material_tests {
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| paint_top_bar_with_home_marks(ui.painter(), &layout, &state, Some(PageChrome::Detail), None),
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         // Zero wattage or percentage text anywhere in normal top bar.
         assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
             egui::Shape::Text(t) if t.galley.job.text.contains('W') || t.galley.job.text.contains('%')
@@ -3597,6 +3613,7 @@ mod chrome_footer_material_tests {
         let layout = compute_top_bar_layout(screen, scale, false, false, false, true, mode);
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
         for family in [w::font_medium(16.0).family, w::font_bold(12.0).family] {
@@ -3629,7 +3646,7 @@ mod chrome_footer_material_tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_top_bar_with_home_marks(ui.painter(), &layout, &state, mode, None);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         // Fan Wi-Fi (10-vertex wedge mesh + 3 concentric 9-point arcs), NOT legacy 4 bars.
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m)
@@ -3677,6 +3694,7 @@ mod chrome_footer_material_tests {
 #[test]
 fn steam_search_placeholder_uses_css_style_at_every_scale() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     for css in [0.8, 1.0, 1.42, 2.0] {
         for text in ["Search for games or profiles...", "搜索游戏或个人资料……"] {
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 80.0));
@@ -3684,7 +3702,7 @@ fn steam_search_placeholder_uses_css_style_at_every_scale() {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_steam_search_placeholder(ui.painter(), bar, 42.0 * css, text, css, SpPalette::GREYNEUTRAL_11);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let ink = out.shapes.iter().find_map(|x| match &x.shape {
                 egui::Shape::Text(t) if t.galley.job.text == text => Some(t),
                 _ => None,

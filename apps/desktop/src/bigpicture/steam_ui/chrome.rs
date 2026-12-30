@@ -1863,6 +1863,7 @@ fn restore_covered_status_ink(ui: &mut Ui) {
 #[test]
 fn launcher_qam_status_ink_restores_only_disabled_factor() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let mut f = ctx.run_ui(Default::default(), |ui| {
         let mut child = ui.new_child(egui::UiBuilder::new());
         child.multiply_opacity(0.6);
@@ -1872,7 +1873,7 @@ fn launcher_qam_status_ink_restores_only_disabled_factor() {
         assert!((child.opacity() - 0.6).abs() < 0.001);
         assert!(!child.is_enabled());
     });
-    f.textures_delta.clear();
+    textures.finish(&mut f);
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -4261,6 +4262,7 @@ mod tests {
     #[test]
     fn w46_root_footer_does_not_infer_parent_bindings_during_real_cover() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         bp.stack.push(Page::Settings);
         let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -4285,7 +4287,7 @@ mod tests {
                 "Settings dropdown close frame has blocked background and no inferred parent legend");
             assert!(!inferred_footer_covered(&bp, ui, &page));
         });
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
 
         let supplied = [(Press::B, "Existing cancel".to_owned())];
         let picker = dropdown_footer_prompts(&supplied, true).unwrap();
@@ -4362,9 +4364,10 @@ mod tests {
             ((GlyphFamily::Keyboard, false), false), ((GlyphFamily::Nintendo, false), false),
             ((GlyphFamily::Xbox, true), false)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let bp = BigPicture::default();
             let scope = footer_action_scope(&bp, &ctx);
-            let frame = |events, presentation| {
+            let mut frame = |events, presentation| {
                 let mut accepted = false;
                 let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), events, ..Default::default()
@@ -4372,7 +4375,7 @@ mod tests {
                     let response = ui.interact(hit, Id::unique("w46-footer-same-hit"), Sense::click());
                     accepted |= footer_fresh_click(ui, &response, &scope, Some(Press::A), hit, presentation);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 accepted
             };
             let edge = |pressed| vec![egui::Event::PointerMoved(hit.center()), egui::Event::PointerButton {
@@ -4487,6 +4490,7 @@ mod tests {
     #[test]
     fn scrolled_detail_frost_draws_only_the_intersected_hero_with_cover_uvs() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let bar = Rect::from_min_max(pos2(80.0, 0.0), pos2(880.0, 40.0));
         let hero = Rect::from_min_max(pos2(80.0, -100.0), pos2(880.0, 300.0));
         let mut texture_id = None;
@@ -4504,18 +4508,22 @@ mod tests {
             assert!(detail_blur_shape(texture, hero.translate(vec2(0.0, -320.0)), bar, 1.0).is_none());
             ui.painter().add(detail_blur_shape(texture, hero, bar, 0.5).expect("blur mesh"));
         });
-        out.textures_delta.clear();
-        let mesh = out.shapes.iter().find_map(|item| match &item.shape {
-            egui::Shape::Mesh(mesh) if Some(mesh.texture_id) == texture_id => Some(mesh),
-            _ => None,
-        }).expect("header painter did not emit a textured mesh");
-        assert_eq!(mesh.vertices.len(), 4);
-        for v in &mesh.vertices {
-            assert!(bar.contains(v.pos));
-            assert!((v.uv.x - (v.pos.x - 80.0) / 800.0).abs() < 1e-4);
-            assert!((v.uv.y - (v.pos.y + 200.0) / 600.0).abs() < 1e-4);
-            assert!(v.color.a() < 255);
-        }
+        textures.with_frame(&mut out, |frame, output| {
+            let image = frame.image(texture_id.expect("fixture texture id")).expect("hero texture was uploaded");
+            assert_eq!(image.size, [4, 3]);
+            assert!(image.pixels.iter().all(|pixel| *pixel == Color32::WHITE));
+            let mesh = output.shapes.iter().find_map(|item| match &item.shape {
+                egui::Shape::Mesh(mesh) if Some(mesh.texture_id) == texture_id => Some(mesh),
+                _ => None,
+            }).expect("header painter did not emit a textured mesh");
+            assert_eq!(mesh.vertices.len(), 4);
+            for v in &mesh.vertices {
+                assert!(bar.contains(v.pos));
+                assert!((v.uv.x - (v.pos.x - 80.0) / 800.0).abs() < 1e-4);
+                assert!((v.uv.y - (v.pos.y + 200.0) / 600.0).abs() < 1e-4);
+                assert!(v.color.a() < 255);
+            }
+        });
         assert!(keep_texture.is_some());
     }
 
@@ -4575,6 +4583,7 @@ mod tests {
             for (link, cell) in links {
                 for tap in [false, true] {
                     let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
                     let mut bp = BigPicture::default();
                     bp.skin.set_skin(ActiveSkin::SteamGameMode);
                     assert_eq!(bp.page(), home);
@@ -4594,7 +4603,7 @@ mod tests {
                             contacts.show(ui.ctx().cumulative_frame_nr(), (bp.page_focus_epoch, 0, 0), cells, pressed);
                             draw_home_status_links(bp, ui, &contacts, clip, at, 1.0, HeaderWifi::Unknown, UNOBSERVED_STATUS_LINK_BATTERY);
                         });
-                        out.textures_delta.clear();
+                        textures.finish(&mut out);
                     };
                     run(&mut bp, vec![], false);
                     if tap {
@@ -4629,6 +4638,7 @@ mod tests {
         );
         for kind in [SteamOverlayKind::LeftMenu, SteamOverlayKind::Modal, SteamOverlayKind::Qam] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let home = Page::Tab(Tab::Home);
             let group = SteamHeaderGroup::resolve(SteamHeaderContext {
                 page: &home, is_login: false, in_game_normal_play: false,
@@ -4656,7 +4666,7 @@ mod tests {
                         contacts.show(ui.ctx().cumulative_frame_nr(), (bp.page_focus_epoch, 0, 0), cells, Some(pos));
                         assert!(draw_home_status_links(&mut bp, ui, &contacts, clip, Some(pos), 1.0, HeaderWifi::Unknown, UNOBSERVED_STATUS_LINK_BATTERY).is_none());
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                 }
                 assert!(ctx.read_response(link.id()).is_none());
                 assert_eq!(bp.page(), home);
@@ -4749,6 +4759,7 @@ mod tests {
     #[test]
     fn w41_header_readings_fit_only_within_the_visible_clip_or_are_not_painted() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         install_chrome_footer_test_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 200.0));
         let nominal = Rect::from_min_size(pos2(30.0, 20.0), vec2(80.0, 40.0));
@@ -4762,7 +4773,7 @@ mod tests {
                     paint_complete_header_text(&ui.painter().with_clip_rect(tiny), nominal, "1% IMPOSSIBLE",
                         w::font_medium(16.0 * scale), SpPalette::HIGH_EMPHASIS, false);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let text = out.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Text(t) if t.galley.job.text == label => Some(t),
                     _ => None,
@@ -4796,6 +4807,7 @@ mod tests {
         }
         for s in [1.0_f32, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 220.0));
             let bar = Rect::from_min_size(Pos2::ZERO, vec2(screen.width(), 40.0*s));
@@ -4804,7 +4816,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 pop = paint_capsule_rate_detail(ui.ctx(), screen, anchor, bar, s, &detail);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let pop = pop.expect("focused current rate is readable within viewport");
             assert!(screen.contains_rect(pop) && pop.top() > bar.bottom());
             assert!(!pop.intersects(anchor));
@@ -4825,6 +4837,7 @@ mod tests {
         let detail = capsule_rate_detail(CapsulePhase::Network, Some("1.0 Mbps")).unwrap();
         for s in [1.0_f32, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let screen = Rect::from_min_size(pos2(13.0, 7.0), vec2(1353.5, 761.5));
             let layout = re5_header_layout_with_activity(
@@ -4847,7 +4860,7 @@ mod tests {
                 paint_header_activity_badges(ui.painter(), &layout, cloud, false, 1.0, false, false);
                 pop = paint_capsule_rate_detail(ui.ctx(), screen, dl, layout.bar_rect, s, &detail);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let pop = pop.expect("rate text has room below both status marks");
             assert!(screen.contains_rect(pop) && pop.top() > layout.bar_rect.bottom());
             assert!(!pop.intersect(cloud_rect).is_positive() && !pop.intersect(dl).is_positive());
@@ -4891,6 +4904,7 @@ mod tests {
     #[test]
     fn w07_download_capsule_does_not_paint_a_percentage_for_an_unknown_total() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let rect = Rect::from_min_size(pos2(20.0, 10.0), vec2(96.0, 42.0));
         for (progress, has_zero) in [
             (HeaderDownload::Indeterminate, false),
@@ -4899,7 +4913,7 @@ mod tests {
             let mut out = ctx.run_ui(Default::default(), |ui| {
                 paint_download_capsule(ui.painter(), rect, progress, false, 1.42);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let shapes = collect_shapes(&out.shapes);
             assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Text(_))));
             assert_eq!(shapes.iter().any(|s| matches!(s, egui::Shape::Text(text)
@@ -4912,6 +4926,7 @@ mod tests {
         use crate::bigpicture::steam_skin_switch::ActiveSkin;
         use super::super::super::input::menu_chords::{MenuChords, Which};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         bp.active = true;
         bp.skin.set_skin(ActiveSkin::SteamGameMode);
@@ -4948,7 +4963,7 @@ mod tests {
                 assert!(!library_drawer_menu_prompt(&bp, &disabled, &page));
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let mut pair = MenuChords::default();
         assert_eq!(library_drawer_keyboard_cap(Some(&pair)), "Shift+Tab");
         pair.set(Which::Guide, None);
@@ -4958,13 +4973,15 @@ mod tests {
         // existing ROOT chord extractor for a fresh exact synthetic edge.
         let event = egui::Event::Key { key: egui::Key::Tab, physical_key: Some(egui::Key::Tab),
             pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT };
-        let mut frame = egui::Context::default().run_ui(egui::RawInput {
+        let chord_ctx = egui::Context::default();
+        let mut chord_textures = crate::test_textures::FrameTextures::default();
+        let mut frame = chord_ctx.run_ui(egui::RawInput {
             events: vec![event], ..Default::default()
         }, |ui| {
             assert_eq!(super::super::super::input::menu_chords::take_press(
                 ui.ctx(), &MenuChords::default(), true), Some(Press::Guide));
         });
-        frame.textures_delta.clear();
+        chord_textures.finish(&mut frame);
     }
 
     #[test]
@@ -4978,6 +4995,7 @@ mod tests {
                 (GlyphFamily::Xbox, "菜单", "选择", "返回"),
             ] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
                 let bar = launcher_footer_rect(screen, footer_height(screen, scale));
                 let glyph = if family == GlyphFamily::Keyboard { SteamGlyph::KeyCap("Shift+Tab") }
@@ -5002,7 +5020,7 @@ mod tests {
                     assert_eq!(&after[1..], before.as_slice());
                     assert!(bar.contains_rect(after[0].1) && after[0].1.right() < after[1].1.left());
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
             }
         }
     }
@@ -5028,12 +5046,13 @@ mod tests {
             (&remapped, Key::K, Modifiers { shift: true, ctrl: true, command: true, ..Modifiers::NONE }),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut out = ctx.run_ui(egui::RawInput {
                 focused: true,
                 events: vec![Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }],
                 ..Default::default()
             }, |ui| assert_eq!(menu_chords::take_press(ui.ctx(), pair, true), Some(Press::Guide)));
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
         for family in [GlyphFamily::SteamDeck, GlyphFamily::Xbox] {
             assert!(!matches!(SteamGlyph::from_press(Press::Guide, family),
@@ -5056,6 +5075,7 @@ mod tests {
             (GamePropertiesTab::GameRecording, "queued", false, 1.5),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             install_chrome_footer_test_fonts(&ctx);
             let mut bp = BigPicture::default();
             bp.active = true;
@@ -5066,7 +5086,7 @@ mod tests {
             let back = "Back";
             let label = t!("Menu").to_owned();
             let menu_cap = (!pad).then(|| SteamGlyph::key_chord("Shift+Ctrl+K").unwrap());
-            let frame = |bp: &mut BigPicture, events| {
+            let mut frame = |bp: &mut BigPicture, events| {
                 let mut out = ctx.run_ui(egui::RawInput {
                     focused: true, screen_rect: Some(screen), events, ..Default::default()
                 }, |ui| {
@@ -5076,7 +5096,7 @@ mod tests {
                     add_launcher_guide_prompt(&mut hints, properties_footer_menu_available(bp, &ctx, &page));
                     draw_footer_items_with_menu_cap(bp, ui, scale, screen, pad, 1.0, &hints, menu_cap);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
             };
             frame(&mut bp, vec![]);
             let scope = footer_action_scope(&bp, &ctx);
@@ -5205,11 +5225,13 @@ mod tests {
         assert_eq!(W::Unknown.strength(),None);
         assert_eq!(W::Disconnected.strength(),Some(0));
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let rect=Rect::from_min_size(pos2(100.0,10.0),vec2(60.0,48.0));
         for (wifi, expected_shapes) in [(W::Unknown,4),(W::Connected(None),6),(W::Connecting,5),(W::Disconnected,5)] {
             let mut out=ctx.run_ui(egui::RawInput::default(),|ui| {
                 paint_header_wifi(ui.painter(),rect,wifi,1.5);
             });
+            textures.finish(&mut out);
             // The actual fan is always a mesh plus three path arcs. The
             // association marks are distinct, clipped, and add no signal bars.
             let local: Vec<_> = out.shapes.iter().filter(|shape| {
@@ -5217,7 +5239,6 @@ mod tests {
                 r.is_positive() && rect.contains_rect(r)
             }).collect();
             assert_eq!(local.len(),expected_shapes);
-            out.textures_delta.clear();
         }
     }
 
@@ -5229,6 +5250,7 @@ mod tests {
         assert_eq!(measured_wifi_strength(Some(42), false), Some(2));
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let bell = Rect::from_min_size(pos2(1395.0, 10.0), vec2(76.0, 52.0));
@@ -5248,7 +5270,7 @@ mod tests {
                     paint_status_wifi(ui.painter(), wifi, value, 1.8);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             // Always solid SteamOS bell silhouette (zero hollow Phosphor BELL fallback).
             let solid = out.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Path(path)
                 if path.closed && path.fill == SpPalette::HIGH_EMPHASIS && path.points.iter().all(|p| bell.contains(*p))));
@@ -5320,6 +5342,7 @@ mod tests {
     #[test]
     fn w52t_home_header_composites_only_scroll_opacity_inside_reserved_band() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let odin = Some(PageChrome::Home);
@@ -5350,7 +5373,7 @@ mod tests {
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| paint_top_bar_chrome(ui.painter(), &layout, &state, 1.5, route),
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let shapes = collect_shapes(&out.shapes);
             let bar_fill = shapes.iter().find_map(|shape| match shape {
                 egui::Shape::Rect(r) if r.rect == layout.bar_rect => Some(r.fill),
@@ -5386,11 +5409,12 @@ mod tests {
         assert_eq!(measured_wifi_strength(Some(0), false), None);
         assert_eq!(measured_wifi_strength(Some(100), true), Some(0));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let slot = Rect::from_min_size(pos2(30.0, 30.0), vec2(42.0, 42.0));
         for (signal, white_arcs, slash) in [(None, 0, false), (Some(0), 0, true), (Some(2), 1, false), (Some(4), 3, false)] {
             let mut out = ctx.run_ui(egui::RawInput::default(),
                 |ui| paint_odin_wifi_icon(ui.painter(), slot, signal, 1.5));
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let shapes = collect_shapes(&out.shapes);
             assert_eq!(shapes.iter().filter(|shape| matches!(shape, egui::Shape::Path(path)
                 if path.stroke.color == egui::epaint::ColorMode::Solid(SpPalette::HIGH_EMPHASIS))).count(), white_arcs);
@@ -5402,6 +5426,7 @@ mod tests {
     #[test]
     fn w108_odin_home_options_badge_and_live_back_have_separate_hit_targets() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let bar = Rect::from_min_max(pos2(0.0, 1020.0), screen.max);
@@ -5429,7 +5454,7 @@ mod tests {
                     ui.painter(), bar, &prompts, family, 1.5, false, home, odin,
                 ); },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(hit_rects.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2, 3]);
             assert!(hit_rects.iter().all(|(_, r)| r.is_positive() && bar.contains_rect(*r)));
             assert!(hit_rects.windows(2).all(|pair| pair[0].1.right() < pair[1].1.left()),
@@ -5523,6 +5548,7 @@ mod tests {
     #[test]
     fn w52w_home_avatar_ink_fits_reserved_hit_slot_and_always_uses_32css_scale() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let layout = compute_top_bar_layout(screen, 1.5, false, false, false, true,
             Some(PageChrome::Home));
@@ -5541,7 +5567,7 @@ mod tests {
         state.skip_avatar_fill = false;
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| paint_top_bar_chrome(ui.painter(), &layout, &state, 1.5, Some(PageChrome::Home)));
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let shapes = collect_shapes(&out.shapes);
         assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r)
             if r.rect == ink && r.fill == SpPalette::GREYNEUTRAL_7)));
@@ -5555,6 +5581,7 @@ mod tests {
     #[test]
     fn w52x_avatar_always_paints_3px_right_presence_strip_with_zero_legacy_4sided_ring() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         for (page, opaque, presence) in [
             (Some(PageChrome::Home), false, UserPresence::Offline),
@@ -5573,7 +5600,7 @@ mod tests {
             let strip = home_avatar_presence_strip(image, layout.bar_rect);
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| paint_top_bar_chrome(ui.painter(), &layout, &state, 1.5, page));
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let shapes = collect_shapes(&out.shapes);
             let has_strip = shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
                 if r.rect == strip && r.fill == presence.accent_color()
@@ -5664,12 +5691,13 @@ mod tests {
     #[test]
     fn w40_controller_title_requires_the_current_launcher_overview_gear() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 450.0));
         let input = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
         let mut focus = super::super::super::focus::Focus::default();
         let page = Page::Controller(42);
         let group = SteamHeaderGroup::for_route(&page);
-        ctx.run_ui(input(), |ui| {
+        let mut out = ctx.run_ui(input(), |ui| {
             focus.begin(ui, None, false);
             // Same route with a picker/editor/preview rather than the overview
             // is not a title witness. An overview for another app isn't either.
@@ -5690,11 +5718,13 @@ mod tests {
                     SteamHeaderGroup::OverlaySuppressed { backdrop }, true, &focus), None);
             }
             assert_eq!(launcher_controller_overview_title(&page, SteamHeaderGroup::Hidden, true, &focus), None);
-        }).textures_delta.clear();
-        ctx.run_ui(input(), |ui| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(input(), |ui| {
             focus.begin(ui, None, false);
             assert_eq!(launcher_controller_overview_title(&page, group, true, &focus), None);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -5713,6 +5743,7 @@ mod tests {
         }
         assert_eq!(launcher_controller_view_title(&page, SteamHeaderGroup::Hidden, true, true), None);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         install_chrome_footer_test_fonts(&ctx);
         let hints = controller_view_footer_prompts();
         assert_eq!(hints[0].0, Press::A);
@@ -5741,7 +5772,7 @@ mod tests {
                 hits = paint_footer_chrome_for_home(ui.painter(), bar, &prompts, family,
                     scale, false, false, None);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [0, 1]);
             assert!(hits.iter().all(|(_, rect)| bar.contains_rect(*rect)));
             assert!(!hits[0].1.intersects(hits[1].1));
@@ -5758,6 +5789,7 @@ mod tests {
     #[test]
     fn w40_controller_title_ink_stays_in_the_left_cell_at_manual_and_auto_scale() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         install_chrome_footer_test_fonts(&ctx);
         let label = "Controller settings / Настройки контроллера / Ajustes del mando / إعدادات";
         let page = Page::Controller(42);
@@ -5779,7 +5811,7 @@ mod tests {
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                     |ui| paint_top_bar_with_home_marks(ui.painter(), &layout, &state,
                         appearance_for_header_group(group, &page, false), None));
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let title_shapes: Vec<_> = out.shapes.iter().filter(|shape|
                     matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text == label)).collect();
                 assert_eq!(title_shapes.len(), 1);
@@ -5814,6 +5846,7 @@ mod tests {
     #[test]
     fn odin_top_library_draws_search_at_left_and_retains_actual_status_information() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let odin = Some(PageChrome::Library);
         let layout = compute_top_bar_layout(screen, 1.8, false, false, false, true, odin);
@@ -5829,7 +5862,7 @@ mod tests {
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| paint_top_bar_chrome(ui.painter(), &layout, &state, 1.8, odin),
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let shapes = collect_shapes(&out.shapes);
         for expected in ["Search games", "07:58"] {
             assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(t)
@@ -5858,6 +5891,7 @@ mod tests {
     #[test]
     fn odin_home_footer_centers_on_reference_and_keeps_action_indices_and_paint_band() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let bar = Rect::from_min_max(pos2(0.0, 1020.0), pos2(1920.0, 1080.0));
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let family = GlyphFamily::Xbox;
@@ -5876,7 +5910,7 @@ mod tests {
                 ui.painter(), bar, &prompts, family, 1.5, false, true, Some(PageChrome::Home),
             ); },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(hits.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [3, 7, 9]);
         assert!(hits.iter().all(|(_, r)| bar.contains_rect(*r)));
         let (unit, pad, _) = home_controller_footer_geometry(bar.width(), 1.5, 1.35);
@@ -5901,11 +5935,12 @@ mod tests {
     #[test]
     fn w47_launcher_toast_header_requires_the_current_painted_pass() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(11.0, 23.0), vec2(780.0, 470.0));
         let bar = Rect::from_min_max(screen.min - vec2(1.0, 8.0), pos2(screen.right(), screen.top() + 69.0));
         // Identical timestamps do not allow a present frame to inherit old paint.
         let raw = || egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() };
-        ctx.run_ui(raw(), |ui| {
+        let mut out = ctx.run_ui(raw(), |ui| {
             assert_eq!(launcher_toast_header(ui.ctx()), None);
             publish_launcher_toast_header(ui.ctx(), bar);
             assert_eq!(launcher_toast_header(ui.ctx()), Some(bar.intersect(screen)));
@@ -5914,12 +5949,14 @@ mod tests {
             assert_eq!(launcher_toast_header(ui.ctx()), None);
             publish_launcher_toast_header(ui.ctx(), bar);
             assert_eq!(launcher_toast_header(ui.ctx()), Some(bar.intersect(screen)));
-        }).textures_delta.clear();
-        ctx.run_ui(raw(), |ui| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(raw(), |ui| {
             assert_eq!(launcher_toast_header(ui.ctx()), None);
             publish_launcher_toast_header(ui.ctx(), Rect::NOTHING);
             assert_eq!(launcher_toast_header(ui.ctx()), None);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -5962,6 +5999,7 @@ mod tests {
     #[test]
     fn top_bar_search_focus_exports_nonempty_static_localized_label() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut focus = crate::bigpicture::focus::Focus::default();
         let rect = Rect::from_min_size(pos2(16., 8.), vec2(180., 40.));
         let clip = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
@@ -5980,7 +6018,7 @@ mod tests {
             assert!(!label.trim().is_empty());
             assert_eq!(label, t!("Search"));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         crate::bigpicture::qa_state::begin_explicit_labels(false);
         assert!(crate::bigpicture::qa_state::lookup_explicit_label(Some(top_search_id()), rect).is_none());
     }
@@ -6051,6 +6089,7 @@ mod tests {
 
         // Paint at 1280×800 @ 1.0x and inspect shapes.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let layout = compute_top_bar_layout(screen, 1.0, true, true, true, true, None);
         let state = sample_top_state();
@@ -6063,7 +6102,7 @@ mod tests {
                 paint_top_bar_chrome(ui.painter(), &layout, &state, 1.0, None);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let shapes = collect_shapes(&out.shapes);
 
         // Square 32 CSS px avatar with CornerRadius::same(2), NEVER circular.
@@ -6114,6 +6153,7 @@ mod tests {
     #[test]
     fn top_bar_scroll_fade_transparent_translucent_and_opaque() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let layout = compute_top_bar_layout(screen, 1.0, false, false, false, true, None);
 
@@ -6128,7 +6168,7 @@ mod tests {
             },
             |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_hero, 1.0, None),
         );
-        out_hero.textures_delta.clear();
+        textures.finish(&mut out_hero);
         let hero_bg = collect_shapes(&out_hero.shapes).iter().any(|s| match s {
             egui::Shape::Rect(r) => r.rect == layout.bar_rect,
             _ => false,
@@ -6146,7 +6186,7 @@ mod tests {
             },
             |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_mid, 1.0, None),
         );
-        out_mid.textures_delta.clear();
+        textures.finish(&mut out_mid);
         let mid_fill = collect_shapes(&out_mid.shapes)
             .into_iter()
             .find_map(|s| match s {
@@ -6172,7 +6212,7 @@ mod tests {
             },
             |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_scrolled, 1.0, None),
         );
-        out_scrolled.textures_delta.clear();
+        textures.finish(&mut out_scrolled);
         let scrolled_fill = collect_shapes(&out_scrolled.shapes)
             .into_iter()
             .find_map(|s| match s {
@@ -6193,7 +6233,7 @@ mod tests {
             },
             |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_opaque, 1.0, None),
         );
-        out_opaque.textures_delta.clear();
+        textures.finish(&mut out_opaque);
         let opaque_fill = collect_shapes(&out_opaque.shapes)
             .into_iter()
             .find_map(|s| match s {
@@ -6214,7 +6254,7 @@ mod tests {
             },
             |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_search, f32::NAN, None),
         );
-        out_search.textures_delta.clear();
+        textures.finish(&mut out_search);
         let has_white_search = collect_shapes(&out_search.shapes).iter().any(|s| match s {
             egui::Shape::Rect(r) => {
                 r.rect == layout.search_rect
@@ -6229,6 +6269,7 @@ mod tests {
     #[test]
     fn w13_home_search_paints_to_left_and_top_without_moving_the_status_widgets() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         for (width, scale) in [(1920.0, 1.5), (640.0, 1.0)] {
             let screen = Rect::from_min_size(pos2(17.0, 9.0), vec2(width, 720.0));
@@ -6248,7 +6289,7 @@ mod tests {
                         egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                         |ui| paint_search_bar(ui.painter(), target, true, "Search games", None, scale, flush, ChromeAppearance::from(None)),
                     );
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let shadow = out.shapes.iter().find_map(|s| match &s.shape {
                         egui::Shape::Rect(r) if r.rect == target && r.fill == SpPalette::FOCUS_BG =>
                             Some((r.corner_radius, s.clip_rect)),
@@ -6289,6 +6330,7 @@ mod tests {
             ));
         }
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let bar = Rect::from_min_max(pos2(0.0, 1020.0), screen.max);
         assert!((footer_safe_inset(screen.width(), 1.5, true) - 49.92).abs() < 0.01);
@@ -6298,7 +6340,7 @@ mod tests {
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| { paint_footer_chrome_for_home(ui.painter(), bar, &[], GlyphFamily::SteamDeck, 1.5, opaque, home, None); },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let wash = out.shapes.iter().find_map(|c| match &c.shape {
                 egui::Shape::Mesh(m) if m.vertices.len() == 6
                     && m.vertices[1].pos == bar.center_top()
@@ -6321,6 +6363,7 @@ mod tests {
 
     fn check_home_carousel_and_tabs() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let s = 1.5;
@@ -6347,7 +6390,7 @@ mod tests {
                     egui::RawInput { focused: true, screen_rect: Some(screen), events, ..Default::default() },
                     |ui| draw_footer_items(&mut bp, ui, s, screen, true, 1.0, &hints),
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 out
             };
             let out = frame(vec![]);
@@ -6383,6 +6426,7 @@ mod tests {
     #[test]
     fn steam_keyboard_footer_menu_shows_the_real_home_shortcut() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let hints = steam_page_footer_prompts(
@@ -6408,7 +6452,7 @@ mod tests {
                 draw_footer_items(&mut bp, ui, 1.0, screen, false, 0.0, &hints);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let shapes = collect_shapes(&out.shapes);
         let text: Vec<&str> = shapes.iter().filter_map(|shape| match shape {
             egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
@@ -6421,6 +6465,7 @@ mod tests {
     #[test]
     fn footer_bar_is_40px_25px_glyphs_and_zero_keyboard_strings_in_gamepad_mode() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let bar_h = footer_height(screen, 1.0);
         assert!((bar_h - 40.0).abs() < 1e-4, "footer bar height must be 40.0px");
@@ -6485,7 +6530,7 @@ mod tests {
                     rects = paint_footer_chrome(ui.painter(), bar_rect, &prompts, family, 1.0, false);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(rects.len(), prompts.len());
 
             // Left vs right alignment + 25px glyph vertical span.
@@ -6549,7 +6594,7 @@ mod tests {
                     let _ = paint_footer_chrome(ui.painter(), bar_rect, &prompts, family, 1.0, true);
                 },
             );
-            out_opaque.textures_delta.clear();
+            textures.finish(&mut out_opaque);
             let opaque_fill = collect_shapes(&out_opaque.shapes)
                 .into_iter()
                 .find_map(|s| match s {
@@ -6922,6 +6967,7 @@ mod tests {
     fn tb0c_left_menu_top_bar_never_degrades_and_restores_full_brightness_ink() {
         use crate::bigpicture::{menu::Menu, steam_skin_switch::ActiveSkin};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let mut bp = BigPicture::default();
         bp.skin.set_skin(ActiveSkin::SteamGameMode);
@@ -6954,7 +7000,7 @@ mod tests {
             restore_covered_status_ink(&mut bar_ui);
             disabled_restored_opacity = bar_ui.opacity();
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!((disabled_restored_opacity - 1.0).abs() < 0.001, "covered status ink must restore to full luma=255");
     }
 
@@ -6962,6 +7008,7 @@ mod tests {
     fn tb0c_left_menu_footer_uses_59px_translucent_bar_and_dynamic_controller_glyphs() {
         use crate::bigpicture::{menu::Menu, steam_skin_switch::ActiveSkin};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let mut bp = BigPicture::default();
@@ -6977,7 +7024,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             draw_footer_items(&mut bp, ui, 1.7665, screen, true, 1.0, &hints);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let shapes = collect_shapes(&out.shapes);
         let bg = shapes.iter().find_map(|s| match s {
             egui::Shape::Rect(r) if (r.rect.width() - 1920.0).abs() < 0.5 && r.rect.bottom() == 1080.0 => Some((r.rect, r.fill)),
@@ -6997,6 +7044,7 @@ mod tests {
     fn w91_b1_aurora_default_skin_unaffected_by_steam_chrome_updates() {
         use crate::bigpicture::steam_skin_switch::ActiveSkin;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let mut bp = BigPicture::default();
         bp.skin.set_skin(ActiveSkin::AuroraDefault);
@@ -7005,7 +7053,7 @@ mod tests {
             assert!(standard_launcher_chrome_scale(&mut bp, ui, screen, 1.5, false, false).is_none());
             assert!(home_footer_art_band(&mut bp, ui, 1.5).is_none());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -7015,6 +7063,7 @@ mod tests {
             steam_skin_switch::ActiveSkin,
         };
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let mut bp = BigPicture::default();
@@ -7081,7 +7130,7 @@ mod tests {
             };
             paint_top_bar_with_home_marks(bar_ui.painter(), &layout, &state, appearance, None);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!((restored_opacity - 1.0).abs() < 0.001, "covered status ink must restore to full brightness");
 
         let shapes = collect_shapes(&out.shapes);
@@ -7121,6 +7170,7 @@ mod tests {
         // Verify unified footer renders dynamic bottom-left Menu prompt across all controller
         // families (NEVER hardcoding a STEAM pill on Xbox / PlayStation / Nintendo / Keyboard).
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let scale = steam_launcher_css_scale(screen, 1.7665, 1.0);
@@ -7169,7 +7219,7 @@ mod tests {
                     ui.painter(), bar, &prompts, family, scale, false, false, appearance, None,
                 );
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let shapes = collect_shapes(&out.shapes);
             assert_eq!(hits.len(), 3);
             let left_slot = hits[0].1;
@@ -7348,11 +7398,12 @@ mod tests {
     fn w42_root_chrome_reserves_and_paints_same_pass_without_home_scale() {
         use crate::bigpicture::{steam_skin_switch::ActiveSkin, system::display_ergonomics::ViewScalePreference};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let mut bp = BigPicture::default();
         bp.skin.set_skin(ActiveSkin::SteamGameMode);
         bp.stack = vec![Page::Tab(Tab::Home)];
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             publish_root_launcher_geometry(ui.ctx(), screen, Some(ViewScalePreference::Auto { restore: 1.0 }), 1.38);
             let chrome = standard_launcher_chrome_scale(&mut bp, ui, screen, 1.15, true, false).unwrap();
             assert_eq!(launcher_footer_view_scale(&bp, ui, screen, 1.15, true, false), Some(chrome));
@@ -7361,11 +7412,13 @@ mod tests {
             assert!((reserved_footer_height(&mut bp, ui, screen, 1.15) - 58.93).abs() < 1e-3);
             assert_eq!(standard_launcher_chrome_scale(&mut bp, ui, screen, 1.15, true, true), None);
             assert_eq!(launcher_footer_view_scale(&bp, ui, screen, 1.15, true, true), None);
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             assert_eq!(root_launcher_geometry_scale(ui.ctx()), None);
             assert_eq!(standard_launcher_chrome_scale(&mut bp, ui, screen, 1.15, true, false), Some(1.15));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -7387,6 +7440,7 @@ mod tests {
 
         for ppp in [1.0_f32, 1.25, 1.42, 2.0] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             install_chrome_footer_test_fonts(&ctx);
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0 / ppp, 1080.0 / ppp));
             let mut bp = BigPicture::default();
@@ -7408,7 +7462,7 @@ mod tests {
                     bp.stack = vec![page];
                     let mut raw = egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() };
                     raw.viewports.get_mut(&root).unwrap().native_pixels_per_point = Some(ppp);
-                    ctx.run_ui(raw, |ui| {
+                    let mut out = ctx.run_ui(raw, |ui| {
                         publish_root_launcher_geometry_with_text(ui.ctx(), screen, Some(mode), picture, 1.0);
                         let chrome = standard_launcher_chrome_scale(&mut bp, ui, screen, page_scale, true, false)
                             .expect("standard root launcher chrome scale");
@@ -7436,14 +7490,15 @@ mod tests {
                             assert!(rect.is_positive() && layout.bar_rect.contains_rect(*rect));
                             assert!(targets[..i].iter().all(|other| !rect.intersect(*other).is_positive()));
                         }
-                    }).textures_delta.clear();
+                    });
+                    textures.finish(&mut out);
                 }
             }
 
             // Real pointer focus/hit test on the live footer across Auto (1.42x) and Manual (1.25x).
             bp.stack = vec![Page::Settings];
             let (idx, (_, label)) = hints.iter().enumerate().find(|(_, (p, _))| *p == Press::B).unwrap();
-            let run_footer = |bp: &mut BigPicture, mode, picture, events| {
+            let mut run_footer = |bp: &mut BigPicture, mode, picture, events| {
                 let mut raw = egui::RawInput {
                     focused: true, screen_rect: Some(screen), events, ..Default::default()
                 };
@@ -7460,7 +7515,7 @@ mod tests {
                     // (post-pass ctx.read_response reads stale this_pass from the prior frame).
                     back_widget = ui.ctx().viewport(|v| v.this_pass.widgets.get(id).copied());
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 (bar_h, back_widget)
             };
             let click_at = |pos, pressed| vec![
@@ -7581,6 +7636,7 @@ mod tests {
         bp.skin.set_skin(ActiveSkin::SteamGameMode);
         for ppp in [1.0_f32, 1.42] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0 / ppp, 1080.0 / ppp));
             for (mode, picture, expected) in [
                 (Auto { restore: 1.0 }, 1.0 / ppp, 1.42 / ppp),
@@ -7593,7 +7649,7 @@ mod tests {
                 for text in [1.0_f32, 1.1, 1.15, 1.25, 1.5] {
                     let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
                     raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
-                    ctx.run_ui(raw, |ui| {
+                    let mut out = ctx.run_ui(raw, |ui| {
                         // One root snapshot, even when the painted page changes
                         // and the page-private Home multiplier changes with it.
                         publish_root_launcher_geometry_with_text(ui.ctx(), screen, Some(mode), picture, text);
@@ -7625,21 +7681,24 @@ mod tests {
                             assert!(top > old_top && bottom > old_bottom);
                         }
                         previous = Some((top, bottom));
-                    }).textures_delta.clear();
+                    });
+                    textures.finish(&mut out);
                 }
             }
             let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
             raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
-            ctx.run_ui(raw, |ui| {
+            let mut out = ctx.run_ui(raw, |ui| {
                 assert!(root_launcher_geometry(ui.ctx()).is_none());
                 assert_eq!(launcher_header_text_factor(ui.ctx(), Some(1.0)), 1.0);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w52_root_chrome_text_full_status_layout_and_numeric_ink() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         install_chrome_footer_test_fonts(&ctx);
         let flags = Re5Indicators {controller:true, download:true, settings:true, support:true,
             bell:true, chat:true, recording:true, party:true, bluetooth:true, battery:true, avatar:true};
@@ -7697,7 +7756,7 @@ mod tests {
                         expected_wide_font = Some((16.0*unit,l.clock_rect));
                     }
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 if let Some((font,cell)) = expected_wide_font {
                     assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Text(t)
                         if t.galley.job.text=="11:59 PM" && cell.contains_rect(shape.clip_rect)
@@ -7710,6 +7769,7 @@ mod tests {
     #[test]
     fn w52_header_battery_numeric_reservation_keeps_neighbor_targets_across_digits() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         install_chrome_footer_test_fonts(&ctx);
         for (width, scale) in [(420.0,1.5),(720.0,1.42),(1353.5,1.5),(1920.0,1.5)] {
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(width,720.0));
@@ -7745,7 +7805,7 @@ mod tests {
                 assert!(absent.battery_rect.is_none() && !absent.live.unwrap().battery_text);
                 assert!(absent.bell_rect.is_positive() && absent.live.unwrap().reason.unwrap().is_positive());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
         let mut status = super::super::super::system::SystemStatus::default();
         status.battery_percent = Some(101);
@@ -7759,6 +7819,7 @@ mod tests {
     fn w52_header_battery_state_ink_stays_inside_its_own_cell_at_large_text() {
         use HeaderBatteryKind::*;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         install_chrome_footer_test_fonts(&ctx);
         for width in [280.0, 420.0, 720.0, 1353.5] {
             let screen = Rect::from_min_size(pos2(7.0, 3.0), vec2(width, 540.0));
@@ -7789,7 +7850,7 @@ mod tests {
                         } else { cell };
                         bounds = Some((icon, layout.bell_rect));
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let (icon, bell) = bounds.unwrap();
                     let shapes = out.shapes.iter().filter(|s| s.clip_rect == icon).collect::<Vec<_>>();
                     assert!(!shapes.is_empty(), "{kind:?} lost its mark at width {width}");
@@ -7805,11 +7866,12 @@ mod tests {
     #[test]
     fn w52_root_chrome_text_search_caret_uses_the_painted_font_and_clip() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         install_chrome_footer_test_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0,500.0));
         for height in [38.0,64.0] {
             let field = Rect::from_min_size(pos2(20.0,20.0),vec2(500.0,height));
-            ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
+            let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
                 let s = 1.15;
                 for text in [s,s*1.1,s*1.5] {
                     let fitted = search_label_unit(field,s,text);
@@ -7820,7 +7882,8 @@ mod tests {
                     assert!(expanded_search_editor_clip(ui.painter(),field,s).contains(at));
                     assert_eq!(expanded_search_editor_caret_with_text(ui.painter(),field,s,text,"SCALE",2,at),2);
                 }
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -7832,6 +7895,7 @@ mod tests {
             system::accessibility::AccessibilityConfig,
         };
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         // Pollute ctx with the Decky FPS high-contrast key while accessibility.high_contrast is false.
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -7896,12 +7960,13 @@ mod tests {
             assert!(standard_launcher_chrome_scale(&mut bp, ui, screen, 1.85, true, true).is_none());
             assert!((header_height(screen, 1.85) - 40.0 * 1.85).abs() < 1e-3);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
     fn sh1_single_status_icon_engine_zero_degraded_4bar_wifi_hollow_bell_mono_clock_or_ring_across_all_groups() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let scale = steam_launcher_css_scale(screen, 1.85, 1.0);
@@ -7960,7 +8025,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_top_bar_with_home_marks(ui.painter(), &layout, &state, appearance, None);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let shapes = collect_shapes(&out.shapes);
             // 1. Fan Wi-Fi (wedge + 3 arcs), ZERO legacy 4-bar rectangles inside wifi_rect.
             assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Mesh(m)
@@ -8002,6 +8067,7 @@ mod tests {
     #[test]
     fn re3_search_expanded_input_paints_b8bcbf_fill_and_0e141b_live_query_with_caret() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let scale = steam_launcher_css_scale(screen, 1.85, 1.0);
@@ -8021,7 +8087,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_top_bar_with_home_marks(ui.painter(), &layout, &state, appearance, None);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let shapes = collect_shapes(&out.shapes);
         assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r)
             if r.rect == layout.search_rect && r.fill == SpPalette::GREYNEUTRAL_12
@@ -8309,6 +8375,7 @@ mod tests {
         // Egui sees the same widget ID on release; the production shortcut
         // must reject both the route action and that release's pointer focus.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut focus = super::super::super::focus::Focus::default();
         let mut gate = HeaderStatusGate::default();
         let pos = voice.center();
@@ -8333,7 +8400,7 @@ mod tests {
                     assert_eq!(focus.current, prior);
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -8345,6 +8412,7 @@ mod tests {
 
         for scale in [1.25, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let screen = Rect::from_min_size(pos2(17.0, 9.0), vec2(875.0, 600.0));
             let scope = (11, 7, 20);
             let flags = Re5Indicators {
@@ -8423,7 +8491,7 @@ mod tests {
                         }
                         if touch == Some(false) { gate.pointer = None; }
                     });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 (result, focus.current)
             };
 
@@ -8517,6 +8585,7 @@ mod tests {
     fn m26u_header_plain_bell_and_unread_dot_share_the_same_live_cell_and_gate() {
         use HeaderStatusAction as A;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         for scale in [1.0, 1.5] {
             for width in [720.0, 1353.5, 1920.0] {
@@ -8547,7 +8616,7 @@ mod tests {
                         paint_top_bar_with_radio_and_full(ui.painter(), &layout, &state, Some(PageChrome::Home),
                             None, HeaderWifi::Disconnected, false);
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     assert!(out.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Path(path)
                         if path.closed && path.fill == SpPalette::HIGH_EMPHASIS
                             && path.points.iter().all(|pt| bell.contains(*pt))
@@ -8587,6 +8656,7 @@ mod tests {
         use SteamConnectionStatus as S;
         for scale in [1.25, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let screen = Rect::from_min_size(pos2(17.0, 9.0), vec2(875.0, 600.0));
             let clock = "11:59:59 PM (UTC+08:00)";
@@ -8628,7 +8698,7 @@ mod tests {
                 assert!(header_notification_label(Some(state.unread_notifications)).ends_with(": 3"));
                 actual = Some(layout);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let actual = actual.unwrap();
             let live = actual.live.unwrap();
             let has_text = |text, cell: Rect| out.shapes.iter().any(|shape| matches!(&shape.shape,
@@ -8641,13 +8711,14 @@ mod tests {
     #[test]
     fn w42_connection_reason_pill_stays_in_its_own_cell_at_native_ui_scales() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let flags=Re5Indicators {controller:true, download:true, settings:true, support:true,
             bell:true, chat:true, recording:true, party:true, bluetooth:true, battery:true, avatar:true};
         for s in [1.0,1.25,1.5] {
             for width in [360.0,500.0,1353.5] {
                 let screen=Rect::from_min_size(Pos2::ZERO,vec2(width,761.5));
-                ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
+                let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
                     let layout=re5_header_layout_with_reason(screen,s,Re5Left::Icon,flags,true,Some(170.0*s));
                     let Some(reason)=layout.live.and_then(|live|live.reason) else {return;};
                     for label in ["Offline mode","Reconnecting…","Network unreachable","Connection error","Connected to Steam"] {
@@ -8660,7 +8731,8 @@ mod tests {
                             }
                         }
                     }
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
             }
         }
     }
@@ -8688,6 +8760,7 @@ mod tests {
     fn w50_steady_online_uses_exact_icon_only_header_and_nononline_keeps_priority() {
         use SteamConnectionStatus as S;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let flags = Re5Indicators { controller:true, download:true, settings:true, support:true,
             bell:true, chat:true, recording:true, party:true, bluetooth:true, battery:true, avatar:true };
@@ -8726,7 +8799,7 @@ mod tests {
                             paint_steam_connection_reason(ui.painter(),&actual,label);
                         }
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     assert!(!collect_shapes(&out.shapes).iter().any(|shape| matches!(shape,egui::Shape::Rect(r)
                         if r.fill==Color32::from_rgb(32,47,59) || r.fill==Color32::from_rgb(65,54,34))));
                     assert!(!collect_shapes(&out.shapes).iter().any(|shape| matches!(shape,egui::Shape::Text(t)
@@ -8747,6 +8820,7 @@ mod tests {
     fn w50_actual_reason_layout_paint_and_overlay_visibility_keep_long_messages() {
         use SteamConnectionStatus as S;
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let page=Page::Settings;
         let normal=SteamHeaderGroup::for_route(&page);
@@ -8793,7 +8867,7 @@ mod tests {
                             assert!(steam_connection_badge(ui.painter(),&hidden,label).is_none());
                         }
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let reserved=cell.unwrap();
                     assert!(collect_shapes(&out.shapes).iter().any(|shape| matches!(shape,egui::Shape::Rect(r)
                         if r.fill==Color32::from_rgb(65,54,34) && reserved.contains_rect(r.rect))));
@@ -8807,6 +8881,7 @@ mod tests {
     #[test]
     fn w52_field_clock_dense_keeps_readable_trailing_ink_and_sidebar_focus() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 520.0));
         let scale = 1.5;
@@ -8856,7 +8931,7 @@ mod tests {
                 appearance_for_header_group(group, &page, false), None, HeaderWifi::Connected(None), false);
             observed = Some(layout);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let layout = observed.unwrap();
         let clock_shape = out.shapes.iter().find(|shape| matches!(&shape.shape, egui::Shape::Text(t)
             if t.galley.job.text == clock && layout.clock_rect.contains_rect(shape.clip_rect)))
@@ -8875,6 +8950,7 @@ mod tests {
     #[test]
     fn w52_long_clock_and_live_shortcuts_keep_a_full_square_when_it_fits() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(13.0, 7.0), vec2(600.0, 720.0));
         let scale = 1.5;
@@ -8914,7 +8990,7 @@ mod tests {
             let _ = paint_header_activity_badges(p, &layout, HeaderCloud::Failed, true, 0.0, false, false);
             observed = Some(layout);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let layout = observed.expect("the egui fixture painted");
         let live = layout.live.unwrap();
         let text_in = |text: &str, cell: Rect| out.shapes.iter().any(|s| {
@@ -8942,6 +9018,7 @@ mod tests {
         assert!(!reason.settings_link(true));
         for (scale, width) in [(1.42, 1353.5), (1.5, 440.0)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 761.5));
             let mut out = ctx.run_ui(
@@ -8973,13 +9050,14 @@ mod tests {
                     assert!(paint_steam_connection_reason(&clipped, &layout, label).is_none());
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w29_short_and_long_reason_paint_only_inside_reserved_current_cell() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
         let flags = Re5Indicators { controller:true, download:true, settings:true, support:true,
@@ -8989,7 +9067,7 @@ mod tests {
                 let layout = re5_header_layout_with_reason(screen, 1.42, Re5Left::Icon, flags, true, Some(280.0));
                 paint_steam_connection(ui.painter(), &layout, label);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let layout = re5_header_layout_with_reason(screen, 1.42, Re5Left::Icon, flags, true, Some(280.0));
             let current = layout.live.unwrap().reason.unwrap();
             let shapes = collect_shapes(&out.shapes);
@@ -9003,6 +9081,7 @@ mod tests {
     #[test]
     fn w29_shifted_search_has_one_field_one_hit_and_caret_in_current_rect() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let mut layout = re5_header_layout(screen, 1.42, Re5Left::Expanded, Re5Indicators::default());
@@ -9026,7 +9105,7 @@ mod tests {
             assert_eq!(hit.response.unwrap().rect, shifted);
             paint_top_bar_with_home_marks(ui.painter(), &layout, &state, appearance, None);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let shapes = collect_shapes(&out.shapes);
         assert_eq!(shapes.iter().filter(|s| matches!(s, egui::Shape::Rect(r)
             if r.rect == shifted && r.fill == SpPalette::GREYNEUTRAL_12)).count(), 1);
@@ -9042,6 +9121,7 @@ mod tests {
     #[test]
     fn re3_search_osk_does_not_suppress_header_expanded_search_input() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         bp.stack = vec![Page::Search];
         bp.search_osk_open = true;
@@ -9049,12 +9129,13 @@ mod tests {
             let group = resolve_header_group(&bp, ui, &Page::Search, false);
             assert_eq!(group, SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::ExpandedSearch });
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w94_home_footer_paints_translucent_wash_without_live_news_underlay() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let bar = Rect::from_min_max(pos2(0.0, 1020.0), screen.max);
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -9062,7 +9143,7 @@ mod tests {
                 ui.painter(), bar, &[], GlyphFamily::SteamDeck, 1.5, false, true, Some(PageChrome::Home),
             );
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let has_wash = collect_shapes(&out.shapes).iter().any(|s| matches!(s,
             egui::Shape::Mesh(m) if m.vertices.len() == 6
                 && m.vertices[1].color.a() == 136 && m.vertices[4].color.a() == 162
@@ -9100,14 +9181,15 @@ mod w14_shell_footer_tests {
     #[test]
     fn w14_same_label_release_after_visit_change_is_not_dispatched() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp=BigPicture::default();
         bp.skin.set_skin(super::super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
         let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,720.0));
         let hints=[(Press::A,t!("Select").to_owned())];
-        let run=|bp:&mut BigPicture,events|{
+        let mut run=|bp:&mut BigPicture,events|{
             let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),events,..Default::default()},
                 |ui|draw_footer_items(bp,ui,1.0,screen,true,1.0,&hints));
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         };
         run(&mut bp,vec![]);
         let scope=footer_action_scope(&bp, &ctx);
@@ -9153,13 +9235,14 @@ mod w14_shell_footer_tests {
 
         for scenario in ["stable", "row", "tab", "help", "rect", "clipped", "cover", "closed", "reopen", "queued"] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut bp = BigPicture::default();
             bp.skin.set_skin(super::super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
             bp.focus_arbitrator.apply_event(FocusEvent::OpenRightQam);
             bp.quick_access = Some(quick_access::QuickAccess::new(1.0, quick_access::Section::System));
             sync_footer_session(&ctx, &mut bp, session);
 
-            let frame = |bp: &mut BigPicture, id, row_rect, clip, events| {
+            let mut frame = |bp: &mut BigPicture, id, row_rect, clip, events| {
                 let mut activated = false;
                 let mut out = ctx.run_ui(
                     egui::RawInput { focused: true, screen_rect: Some(screen), events, ..Default::default() },
@@ -9169,7 +9252,7 @@ mod w14_shell_footer_tests {
                         draw_footer_items(bp, ui, 1.0, screen, true, 1.0, &hints);
                     },
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 activated
             };
             assert!(!frame(&mut bp, row, rect, area, vec![]));

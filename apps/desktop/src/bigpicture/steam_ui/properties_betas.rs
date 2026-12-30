@@ -1133,6 +1133,7 @@
 
         for scale in [1.0, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let bounds = Rect::from_min_size(Pos2::ZERO, vec2(180.0, 500.0));
             let heading = "Current installed game version with a very long local-language caption";
@@ -1142,7 +1143,7 @@
                 row = beta_readonly_details(u.painter(), pos2(4.0, 8.0), 160.0,
                     scale, 44.0, heading, state);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let ink: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
                 egui::Shape::Text(t) if [heading, state].contains(&t.galley.job.text.as_str()) => {
                     assert!(!t.galley.elided);
@@ -1162,6 +1163,7 @@
         let old = Rect::from_min_size(pos2(50.0, 155.0), vec2(168.0, 48.0));
         let new = Rect::from_min_size(pos2(50.0, 203.0), vec2(168.0, 72.0));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let id = Id::new("w52-beta-scale-switch");
         let proof = Id::new("w52-beta-scale-install-proof");
         let mut focus = Focus::default();
@@ -1177,13 +1179,14 @@
                     assert!(!focus.controller_press_on(id), "old confirm can only reveal");
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
     #[cfg(test)]
     fn w52_m24c_beta_current_subscription_reflow_keeps_same_branch_visible() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 700.0));
         let clip = Rect::from_min_size(pos2(20.0, 10.0), vec2(220.0, 180.0));
@@ -1232,7 +1235,7 @@
                 assert_eq!(focus.moved, reflow);
                 if reflow { assert!(!focus.controller_press_on(id)); }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -1282,6 +1285,7 @@
                 "replacement release cannot inherit old focus reveal");
 
             let ctx=egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus=Focus::default();
             let pointer=rect.center();
             let edge=|pressed|egui::Event::PointerButton{pos:pointer,button:egui::PointerButton::Primary,
@@ -1314,7 +1318,7 @@
                     if tick==2||permit.is_none(){assert_eq!(focus.current,Some(rail),"rejected release cannot steal focus");}
                     if accepts {assert_eq!(focus.current,Some(selected));}
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
             }
             // Both long labels are real producer text. Preserve the compact
             // radio target so a viewport-taller name cannot be an impossible
@@ -1324,6 +1328,7 @@
                     description:"Synthetic release notes with a long warning. ".repeat(5),build_id:77,..Default::default()};
                 let test_screen=Rect::from_min_size(pos2(0.0,0.0),vec2(650.0,3500.0));
                 let ctx=egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
                 let mut bounds=None;
                 let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(test_screen),..Default::default()},|u|{
@@ -1338,7 +1343,7 @@
                         &branch,&text,true,0,false,true,scale));
                     bounds=Some(rect);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let rect=bounds.unwrap();
                 for exact in [&branch.name,&branch.description] {
                     let ink=out.shapes.iter().find_map(|s|match &s.shape{

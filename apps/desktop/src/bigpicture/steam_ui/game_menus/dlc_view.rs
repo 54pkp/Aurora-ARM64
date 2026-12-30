@@ -377,6 +377,8 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
     let enter_key=|pressed|egui::Event::Key{key:egui::Key::Enter,physical_key:Some(egui::Key::Enter),pressed,repeat:false,modifiers:egui::Modifiers::NONE};
     for base_scale in [1.0,1.5]{
         let ctx=egui::Context::default();
+        // Both tick entry points feed the same renderer for this Context.
+        let textures = std::cell::RefCell::new(crate::test_textures::FrameTextures::default());
         ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,900.0));
         paint::set_reduced_motion_ctx(&ctx,true);
@@ -392,7 +394,7 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
             let vp=raw.viewports.entry(egui::ViewportId::ROOT).or_default();
             vp.focused=Some(focused);
             vp.native_pixels_per_point=Some(scale);
-            ctx.run_ui(raw,|ui|{
+            let mut out = ctx.run_ui(raw,|ui|{
                 let editing=prepare_private_beta_input(bp,ui.ctx(),Some(owner),app.state.launch_epoch,true);
                 if back{
                     assert!(consume_private_beta_editor_back(bp,ui.ctx(),Some(owner),app.state.launch_epoch));
@@ -405,7 +407,8 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
                 let preferred=bp.preferred.unwrap_or(GamePropertiesTab::Dlc.id());
                 bp.focus.end(&[preferred],preferred);
                 assert!(actions.is_empty());
-            }).textures_delta.clear();
+            });
+            textures.borrow_mut().finish(&mut out);
         };
         let tick=|app:&mut crate::app::SteamApp,bp:&mut BigPicture,accept:bool,back:bool,events:Vec<egui::Event>|{
             tick_full(app,bp,base_scale,true,accept,back,events);
@@ -649,17 +652,19 @@ mod tests{
     #[test]
     fn m28li_dlc_reserve_enter_rejects_held_repeat_until_release_or_focus_loss(){
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
         let key=|pressed,modifiers|egui::Event::Key{
             key:egui::Key::Enter,physical_key:Some(egui::Key::Enter),pressed,repeat:false,modifiers,
         };
-        let run=|events:Vec<egui::Event>,consume:bool|{
+        let mut run=|events:Vec<egui::Event>,consume:bool|{
             let mut reserved=false;
-            ctx.run_ui(egui::RawInput{focused:true,events,..Default::default()},|ui|{
+            let mut out = ctx.run_ui(egui::RawInput{focused:true,events,..Default::default()},|ui|{
                 reserve_enter(ui.ctx());
                 assert!(!ui.ctx().input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Key{key:egui::Key::Enter,..}))));
                 if consume{reserved=take_enter(ui.ctx());}
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             reserved
         };
         assert!(run(vec![key(true,egui::Modifiers::NONE)],true),"fresh Enter is reserved");
@@ -672,8 +677,9 @@ mod tests{
         assert!(!run(vec![key(true,egui::Modifiers::SHIFT),key(false,egui::Modifiers::SHIFT)],true),"modified Enter is rejected");
         assert!(!run(vec![key(true,egui::Modifiers::NONE),key(false,egui::Modifiers::NONE),key(true,egui::Modifiers::NONE),key(false,egui::Modifiers::NONE)],true),"duplicate Enter presses in one batch are rejected");
         assert!(!run(vec![key(true,egui::Modifiers::NONE),key(false,egui::Modifiers::NONE)],false));
-        ctx.run_ui(egui::RawInput{focused:true,..Default::default()},|ui|{
+        let mut out = ctx.run_ui(egui::RawInput{focused:true,..Default::default()},|ui|{
             assert!(!take_enter(ui.ctx()),"unconsumed Enter reservation cannot leak to the next frame");
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 }

@@ -1357,9 +1357,11 @@ mod tests {
 
         for focused in [false, true] {
             let ctx = egui::Context::default();
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_panel_surface(ui.painter(), rect, true, focused);
             });
+            textures.finish(&mut out);
             let rects: Vec<_> = out
                 .shapes
                 .iter()
@@ -1381,9 +1383,11 @@ mod tests {
 
         // Non-Steam skin paints no Steam backdrop.
         let ctx = egui::Context::default();
-        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_panel_surface(ui.painter(), rect, false, true);
         });
+        textures.finish(&mut out);
         assert!(out.shapes.is_empty(), "non-Steam skin should not paint Steam panel surface");
 
         // Steam loading fallback is also borderless (no white perimeter pixels).

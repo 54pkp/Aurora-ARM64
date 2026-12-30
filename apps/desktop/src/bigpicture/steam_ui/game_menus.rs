@@ -839,6 +839,7 @@ mod w19_device_picker_tests {
         for painted in [false, true] {
             for kind in 0..4 {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let row = Id::new(("synthetic-device-escape", kind));
                 let mut bp = BigPicture::default();
                 let gear = GearReturn { frame: 0, owner, app, row, scroll: Scroller::default(),
@@ -858,7 +859,7 @@ mod w19_device_picker_tests {
                 let tab = if kind == 3 { GamePropertiesTab::Controller } else { GamePropertiesTab::General };
                 bp.manage.property_tab = tab;
                 let target = if kind == 1 || kind == 3 { DeviceTarget::Face } else { DeviceTarget::Preset };
-                ctx.run_ui(egui::RawInput { focused: true, time: Some(2.1), ..Default::default() }, |ui| {
+                textures.finish(&mut ctx.run_ui(egui::RawInput { focused: true, time: Some(2.1), ..Default::default() }, |ui| {
                     let frame = ctx.cumulative_frame_nr();
                     let open_key = device_open_key(&ctx);
                     let sheet_key = device_sheet_key(&ctx);
@@ -894,11 +895,11 @@ mod w19_device_picker_tests {
                     assert_eq!(device_visit(&bp), returned, "duplicate pass cannot pop a second page");
                     assert!(ctx.data(|d| d.get_temp::<DeviceOpen>(open_key)).is_none());
                     assert!(ctx.data(|d| d.get_temp::<DeviceSheet>(sheet_key)).is_none());
-                }).textures_delta.clear();
-                ctx.run_ui(egui::RawInput::default(), |_| {
+                }));
+                textures.finish(&mut ctx.run_ui(egui::RawInput::default(), |_| {
                     assert!(!dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(owner)),
                         "a fresh frame does not reuse the consumed Escape");
-                }).textures_delta.clear();
+                }));
             }
         }
     }
@@ -909,10 +910,11 @@ mod w19_device_picker_tests {
         let app = 83;
         for mismatch in 0..7 {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut bp = BigPicture::default();
             bp.open(Page::GameManage(app), 2.0);
             bp.manage.property_tab = GamePropertiesTab::Controller;
-            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            textures.finish(&mut ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 let frame = ctx.cumulative_frame_nr();
                 let sheet_key = device_sheet_key(&ctx);
                 let visit = device_visit(&bp);
@@ -943,20 +945,21 @@ mod w19_device_picker_tests {
                     assert!(!bp.focus.take_press());
                     assert!(ctx.data(|d| d.get_temp::<DeviceSheet>(sheet_key)).is_none());
                 }
-            }).textures_delta.clear();
+            }));
         }
     }
 
     #[test]
     fn w20_device_escape_prepaint_gear_requires_actual_typed_arrival() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let app = 83;
         let owner = 701;
         bp.open(Page::Game(app), 1.0);
         bp.open(Page::GameManage(app), 3.0); // not the dispatch at 2.0
         bp.manage.property_tab = GamePropertiesTab::General;
-        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |_| {
+        textures.finish(&mut ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |_| {
             let frame = ctx.cumulative_frame_nr();
             let origin = DeviceOrigin::Gear(GearReturn { frame, owner, app, row: Id::new("old-gear"),
                 scroll: Scroller::default(), root_row: None, root_scroll: Scroller::default() });
@@ -967,7 +970,7 @@ mod w19_device_picker_tests {
             assert!(!dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(owner)));
             assert_eq!(bp.page(), Page::GameManage(app));
             assert!(bp.game_gear_menu.is_none());
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
@@ -4598,6 +4601,7 @@ fn dismiss_general_fold_on_back(
 fn w52_general_disclosure_back_is_one_shot_and_visit_bound() {
     for wrong_visit in [false, true] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
         bp.open(Page::GameManage(42), 1.0);
@@ -4637,7 +4641,7 @@ fn w52_general_disclosure_back_is_one_shot_and_visit_bound() {
             assert_eq!(bp.focus.current, Some(row));
             assert!(bp.focus.moved && !bp.focus.take_press());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 }
 
@@ -4721,6 +4725,7 @@ fn w16_private_beta_back_receipt_never_crosses_account_app_or_visit() {
 fn w17_private_beta_read_does_not_close_and_relogin_scrubs_buffer() {
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let mut bp = BigPicture::default();
     bp.open(Page::GameManage(42), 1.0);
     bp.manage.property_tab = GamePropertiesTab::Betas;
@@ -4729,7 +4734,7 @@ fn w17_private_beta_read_does_not_close_and_relogin_scrubs_buffer() {
         egui::Event::Text("synthetic".into()), egui::Event::Paste("fixture".into()),
     ], ..Default::default() };
     raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
-    ctx.run_ui(raw, |ui| {
+    textures.finish(&mut ctx.run_ui(raw, |ui| {
         let ctx = ui.ctx();
         let stop = closed.clone();
         publish_private_beta_back(ctx, PrivateBetaBackReceipt {
@@ -4750,7 +4755,7 @@ fn w17_private_beta_read_does_not_close_and_relogin_scrubs_buffer() {
         assert!(private_beta_input_fenced(ctx));
         assert!(!ctx.input(|i| i.events.iter().any(|e|
             matches!(e, egui::Event::Text(_) | egui::Event::Paste(_)))));
-    }).textures_delta.clear();
+    }));
 }
 
 #[test]
@@ -5038,6 +5043,7 @@ fn w52_installed_secondary_manage_preserves_real_option_and_same_visit_back() {
     ] { assert!(!rejected); }
     for scale in [1.0, 1.42, 1.5] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0) * scale);
         let row = Id::unique(("bp-installed-manage-picker", 42_u32));
@@ -5056,7 +5062,7 @@ fn w52_installed_secondary_manage_preserves_real_option_and_same_visit_back() {
         let clipped = Rect::from_min_max(screen.min, pos2(screen.right(), rect.center().y));
         let mut tick = |scope: Option<Id>, press: bool, events: Vec<egui::Event>, clip: Rect| {
             let mut activated = false;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
                 time: Some(ix as f64 * 0.1), events, ..Default::default() }, |ui| {
                 // A/Enter share the existing root focus press. Use the actual
                 // secondary painter and geometry for both that and pointer/touch.
@@ -5067,7 +5073,7 @@ fn w52_installed_secondary_manage_preserves_real_option_and_same_visit_back() {
                 activated = paint_installed_manage_option(ui, &mut focus, row, rect, clip, g, scope, scale);
                 focus.end(&[row], row);
                 assert!(focus.exists(row));
-            }).textures_delta.clear();
+            }));
             ix += 1;
             activated
         };
@@ -5816,6 +5822,7 @@ fn w52_updates_rows_and_picker_agree_and_reject_stale_revision() {
 #[test]
 fn w52_locked_updates_keep_the_value_and_source_but_register_no_action() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     let viewport = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 840.0));
     let value = "Use the global setting: Keep this game automatically updated on its usual schedule";
@@ -5827,7 +5834,7 @@ fn w52_locked_updates_keep_the_value_and_source_but_register_no_action() {
         let row = Id::unique(("locked-update-row", scale.to_bits()));
         focus.current = Some(row);
         let mut bottom = 0.0;
-        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             focus.begin(ui, None, true);
             let (activated, end) = wide_update_selector(ui, &mut focus, row, viewport,
                 20.0, 20.0, 430.0, "Automatic updates", None, value, Some(source), Some(reason),
@@ -5836,6 +5843,7 @@ fn w52_locked_updates_keep_the_value_and_source_but_register_no_action() {
             assert!(!activated);
             assert_ne!(focus.current, Some(row));
         });
+        textures.finish(&mut out);
         assert!(ctx.read_response(row).is_none(), "busy row must not register a touch target");
         let rect = |expected| out.shapes.iter().find_map(|shape| {
             if let egui::Shape::Text(text) = &shape.shape && text.galley.job.text == expected {
@@ -5848,13 +5856,13 @@ fn w52_locked_updates_keep_the_value_and_source_but_register_no_action() {
         let subtitle_rect = rect(subtitle.as_str());
         assert!(value_rect.bottom() < subtitle_rect.top());
         assert!(viewport.contains_rect(subtitle_rect) && subtitle_rect.bottom() < bottom);
-        out.drop_without_applying_deltas();
     }
 }
 
 #[test]
 fn w52_update_selector_long_localized_value_and_source_are_measured_not_elided() {
     let ctx=egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     let screen=Rect::from_min_size(Pos2::ZERO,vec2(620.0,840.0));
     let label="Eine sehr lange uebersetzte Bezeichnung fuer die automatischen Aktualisierungen";
@@ -5866,11 +5874,12 @@ fn w52_update_selector_long_localized_value_and_source_are_measured_not_elided()
         let id=Id::new(("update-long-label",scale.to_bits()));
         focus.current=Some(id);
         let mut bottom=0.0;
-        let out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             focus.begin(ui,None,false);
             (_,bottom)=wide_update_selector(ui,&mut focus,id,screen,20.0,20.0,500.0,label,
                 Some(help),value,Some(source),None,WideBody{top:20.0,unit:scale});
         });
+        textures.finish(&mut out);
         let rects=[label,help,value,source].map(|expected|out.shapes.iter().find_map(|shape|{
             if let egui::Shape::Text(text)=&shape.shape && text.galley.job.text==expected {
                 assert!(!text.galley.elided);
@@ -5879,7 +5888,6 @@ fn w52_update_selector_long_localized_value_and_source_are_measured_not_elided()
         }).expect("full localized row drawn"));
         for rect in rects {assert!(screen.contains_rect(rect)&&rect.bottom()<=bottom);}
         assert!(rects.windows(2).all(|pair|pair[0].bottom()<=pair[1].top()+0.5));
-        out.drop_without_applying_deltas();
     }
 }
 
@@ -6763,9 +6771,10 @@ fn mt38_direct_phase_snaps_on_hidden_reduced_and_revisited_rows() {
 #[test]
 fn mt38_direct_phase_real_ui_honors_clip_disabled_and_reduce_motion() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(500.0, 300.0));
     let track = Rect::from_min_size(pos2(20.0, 20.0), vec2(38.0, 22.0));
-    let sample = |now, on, disabled, clipped, reduced| {
+    let mut sample = |now, on, disabled, clipped, reduced| {
         paint::set_reduced_motion_ctx(&ctx, reduced);
         let mut phase = -1.0;
         let mut output = ctx.run_ui(egui::RawInput {
@@ -6777,7 +6786,7 @@ fn mt38_direct_phase_real_ui_honors_clip_disabled_and_reduce_motion() {
                 if clipped { Rect::NOTHING } else { screen }, on, false,
             );
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         phase
     };
     assert_eq!(sample(1.00, false, false, false, false), 0.0);
@@ -6907,6 +6916,7 @@ fn properties_local_privacy_note(
 #[test]
 fn w52_properties_local_privacy_wraps_without_extending_the_toggle_hit() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 720.0));
     let mut checked = 0;
     let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
@@ -6934,7 +6944,7 @@ fn w52_properties_local_privacy_wraps_without_extending_the_toggle_hit() {
                 }
             }
         });
-    output.textures_delta.clear();
+    textures.finish(&mut output);
     assert_eq!(checked, 30);
 }
 
@@ -8735,31 +8745,32 @@ fn w13_properties_seven_tabs_enter_and_return_without_replaying_a() {
         let field = Id::new(("w13-actual-first-field", tab.id()));
         let mut focus = Focus::default();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let input = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
         let register = |ui: &Ui, focus: &mut Focus| {
             let rail = focus.item(ui, tab.id(), rail, screen, Place::Bar);
             let body = focus.item(ui, field, body, screen, Place::Page);
             assert!(!rail.activated && !body.activated);
         };
-        ctx.run_ui(input(), |ui| {
+        textures.finish(&mut ctx.run_ui(input(), |ui| {
             focus.begin(ui, None, false);
             focus.current = Some(tab.id());
             register(ui, &mut focus);
-        }).textures_delta.clear();
-        ctx.run_ui(input(), |ui| {
+        }));
+        textures.finish(&mut ctx.run_ui(input(), |ui| {
             focus.begin(ui, Some(Dir::Right), true);
             let enter = properties_column_move(&mut focus, tab, tabs, false);
             assert!(enter);
             focus.set_first_page_entry(enter);
             register(ui, &mut focus);
             assert_eq!(focus.current, Some(field));
-        }).textures_delta.clear();
-        ctx.run_ui(input(), |ui| {
+        }));
+        textures.finish(&mut ctx.run_ui(input(), |ui| {
             focus.begin(ui, Some(Dir::Left), true);
             assert!(!properties_column_move(&mut focus, tab, tabs, false));
             register(ui, &mut focus);
             assert_eq!(focus.current, Some(tab.id()));
-        }).textures_delta.clear();
+        }));
     }
 }
 
@@ -12437,6 +12448,7 @@ mod tests {
     #[test]
     fn w52_detail_dlc_destination_survives_refresh_once_without_replaying_input() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let (owner, epoch, app) = (8, 3, 42);
         let opener = Id::new("fixture-detail-dlc-row");
@@ -12446,13 +12458,13 @@ mod tests {
         let source_visit = bp.page_focus_epoch;
         let source_arrived = bp.page_since.to_bits();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 640.0));
-        ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() }, |ui| {
+        textures.finish(&mut ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() }, |ui| {
             open_detail_dlc_properties(&mut bp, ui, owner, epoch, app, source_visit, source_arrived, 2.0);
-        }).textures_delta.clear();
+        }));
         assert_eq!(bp.page(), Page::GameManage(app));
         assert_eq!(bp.page_focus_epoch, source_visit.wrapping_add(1));
         let mut witnessed = None;
-        ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() }, |ui| {
+        textures.finish(&mut ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() }, |ui| {
             let request = take_detail_dlc_destination(&ctx).expect("real source opens a single destination");
             witnessed = Some(request);
             assert!(take_detail_dlc_destination(&ctx).is_none());
@@ -12482,24 +12494,24 @@ mod tests {
                 ctx.pixels_per_point(), None), RailProfile::Existing);
             assert!(paint_properties_left_rail(ui, &mut bp.focus, layout, (app, "Fixture"),
                 bp.manage.property_tab, tabs, false, (1.0, 1.0), profile).is_none());
-        }).textures_delta.clear();
+        }));
         let request = witnessed.unwrap();
         for _ in 0..3 {
-            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+            textures.finish(&mut ctx.run_ui(egui::RawInput::default(), |_| {}));
         }
-        ctx.run_ui(egui::RawInput::default(), |_| {
+        textures.finish(&mut ctx.run_ui(egui::RawInput::default(), |_| {
             assert!(!detail_dlc_destination_current(request, &ctx, &bp, owner, epoch, app, true, true));
             assert!(!restore_detail_dlc_destination(&ctx, &mut bp, None, owner, epoch, app, false, true));
-        }).textures_delta.clear();
+        }));
         bp.back(3.0);
         assert_eq!(bp.page(), Page::Game(app));
         assert_eq!(bp.focus.current, Some(opener));
         bp.open(Page::GameManage(app), 4.0); // Ordinary Properties entry.
         bp.manage.refresh_if_needed(app, None, &[], false);
-        ctx.run_ui(egui::RawInput::default(), |_| {
+        textures.finish(&mut ctx.run_ui(egui::RawInput::default(), |_| {
             assert!(!detail_dlc_destination_current(request, &ctx, &bp, owner, epoch, app, true, true));
             assert!(!restore_detail_dlc_destination(&ctx, &mut bp, None, owner, epoch, app, true, true));
-        }).textures_delta.clear();
+        }));
         assert_eq!(bp.manage.property_tab, GamePropertiesTab::General);
     }
 
@@ -12619,20 +12631,22 @@ mod tests {
     #[test]
     fn w52_dlc_review_keeps_the_full_warning_before_the_buttons() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let detail = "A long review with installation and removal details. ".repeat(7);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        textures.finish(&mut ctx.run_ui(egui::RawInput::default(), |ui| {
             for s in [1.0, 1.25, 1.5] {
                 let (offset, text) = dlc_review_text(ui.painter(), &detail, 340.0, s);
                 assert_eq!(text.job.text, detail);
                 assert!(!text.elided && text.size().y > 76.0 * s);
                 assert!(text.size().x + offset <= 340.0);
             }
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
     fn w33_unknown_internal_display_keeps_neutral_inside_outline() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 200.0));
         let row = Rect::from_min_size(pos2(24.0, 32.0), vec2(360.0, 56.0));
         let reason = "Fixture readback unavailable";
@@ -12640,7 +12654,7 @@ mod tests {
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| paint_unknown_internal_display(ui, row, screen, reason, 1.0),
         );
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert!(output.shapes.iter().any(|shape| matches!(
             &shape.shape,
             egui::Shape::Rect(rect)
@@ -12906,7 +12920,7 @@ mod tests {
             let general = GamePropertiesTab::General;
             let compat = GamePropertiesTab::Compatibility;
             bp.focus.current = Some(general.id());
-            let mut scene = PropertiesFrames { ctx: &ctx, app: &mut app, bp, id, scroll: Scroller::default(), last_labels: Vec::new(), visible_labels: Vec::new() };
+            let mut scene = PropertiesFrames { ctx: &ctx, textures: crate::test_textures::FrameTextures::default(), app: &mut app, bp, id, scroll: Scroller::default(), last_labels: Vec::new(), visible_labels: Vec::new() };
 
             if cloud_only && client::STANDALONE_ARM {
                 // Home's direct Properties entry is deliberately passive.
@@ -13100,6 +13114,7 @@ mod tests {
         use crate::bigpicture::steam_skin_switch::ActiveSkin;
         use model::DownloadPhase;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         ctx.set_pixels_per_point(1.5);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
@@ -13120,9 +13135,9 @@ mod tests {
         let old_queue = std::mem::take(&mut app.state.download_queue);
         let old_status = app.state.downloads.remove(&id);
 
-        let tick = |app: &mut crate::app::SteamApp, bp: &mut BigPicture, accept: bool, events: Vec<egui::Event>| {
+        let mut tick = |app: &mut crate::app::SteamApp, bp: &mut BigPicture, accept: bool, events: Vec<egui::Event>| {
             let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
                 focused: true, events, ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, accept);
                 let mut actions = Vec::new();
@@ -13134,7 +13149,7 @@ mod tests {
                 let pref = bp.preferred.unwrap_or(GamePropertiesTab::Dlc.id());
                 bp.focus.end(&[pref], pref);
                 assert!(actions.is_empty(), "the isolated DLC fixture never dispatches work");
-            }).textures_delta.clear();
+            }));
         };
         tick(app, &mut bp, false, vec![]);
         // Prove the real renderer loaded the fixture's actual installation
@@ -13253,6 +13268,7 @@ mod tests {
             for ((w, h), dpi) in [((1280.0, 720.0), 1.0), ((1920.0, 1080.0), 1.0),
                 ((1280.0, 720.0), 1.5), ((1920.0, 1080.0), 1.5)] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
                 ctx.set_pixels_per_point(dpi);
                 paint::set_reduced_motion_ctx(&ctx, true);
@@ -13269,7 +13285,7 @@ mod tests {
                 let mut tick = |bp: &mut BigPicture, accept| {
                     let mut result = (0.0, None);
                     let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
-                    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
+                    textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
                         focused: true, ..Default::default() }, |ui| {
                         bp.focus.begin(ui, None, accept);
                         let mut actions = Vec::new();
@@ -13282,7 +13298,7 @@ mod tests {
                         bp.focus.end(&[preferred], preferred);
                         result = (height, bp.focus.focused().map(|(rect, _)| rect));
                         assert!(actions.is_empty(), "cancellation must not enqueue a library action");
-                    }).textures_delta.clear();
+                    }));
                     result
                 };
                 tick(&mut bp, false);
@@ -13416,7 +13432,7 @@ mod tests {
                 let row = &cover_row;
                 let unbound = crate::builtin::library::ShortcutRow { key: Id::unique("unbound synthetic shortcut"),
                     name: "Unbound fixture row".into(), running: false, custom_cover: None };
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     let mut actions = Vec::new();
                     let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
                         view, pad: 24.0, now: 3.1, x: false, y: false, lb: false, rb: false,
@@ -13431,7 +13447,7 @@ mod tests {
                     assert_eq!(bp.library_query, "fixture query");
                     assert_eq!(with_library(f.app, f.actions, |lib, _|
                         lib.shortcut_property_draft(owner, row.key)).flatten().as_ref(), Some(&cover_draft));
-                }).textures_delta.clear();
+                }));
                 bp.open(Page::GameManage(id), 4.0);
                 let mut draft = manage::LaunchEdit::new(id, owner, "saved".into());
                 draft.text = "unsaved provisional edit".into();
@@ -13446,6 +13462,7 @@ mod tests {
 
     struct PropertiesFrames<'a> {
         ctx: &'a egui::Context,
+        textures: crate::test_textures::FrameTextures,
         app: &'a mut crate::app::SteamApp,
         bp: BigPicture,
         id: AppId,
@@ -13491,6 +13508,7 @@ mod tests {
                 self.scroll.pos = self.scroll.target;
                 assert!(actions.is_empty(), "navigation must not submit any action");
             });
+            self.textures.finish(&mut out);
             self.last_labels = collect_text_strings(&out.shapes);
             self.visible_labels.clear();
             fn visible(shape: &egui::Shape, clip: Rect, labels: &mut Vec<String>) {
@@ -13508,7 +13526,6 @@ mod tests {
             for shape in &out.shapes {
                 visible(&shape.shape, shape.clip_rect.intersect(view), &mut self.visible_labels);
             }
-            out.textures_delta.clear();
             compact
         }
 
@@ -14003,6 +14020,7 @@ mod tests {
         for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
             crate::builtin::with_language(lang, || {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
                 let viewport = Rect::from_min_max(pos2(0.0, 40.0), pos2(screen.right(), 720.0));
                 let layout = compute_properties_layout(viewport, 1.0);
@@ -14023,7 +14041,7 @@ mod tests {
                 sequence.push((Some(Dir::Left),tab.id()));
                 for (dir, expected) in sequence {
                     crate::bigpicture::qa_state::begin_explicit_labels(true);
-                    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                         focus.begin(ui,dir,false);
                         let enter = properties_column_move(&mut focus,tab,&tabs,false);
                         paint_properties_left_rail(ui,&mut focus,layout,(id,"Fixture"),tab,&tabs,false,(1.0,1.0),RailProfile::OdinWide);
@@ -14047,7 +14065,7 @@ mod tests {
                             assert_eq!(place,Place::Page);
                             assert_eq!(crate::bigpicture::qa_state::lookup_explicit_label(Some(expected),r).as_deref(),Some(*label));
                         }
-                    }).textures_delta.clear();
+                    }));
                 }
                 crate::bigpicture::qa_state::begin_explicit_labels(false);
             });
@@ -14065,6 +14083,7 @@ mod tests {
                 assert!(tabs.contains(&GamePropertiesTab::Compatibility));
                 for &active in tabs {
                     let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
                     let mut focus = Focus::default();
                     focus.current = Some(active.id());
                     let app = if installed { 41u32 } else { 42u32 };
@@ -14076,7 +14095,7 @@ mod tests {
                         (None, active.id()), (Some(Dir::Right), a), (Some(Dir::Down), b),
                         (Some(Dir::Up), a), (Some(Dir::Left), active.id()),
                     ] {
-                        ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                        textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
                             focus.begin(ui, direction, false);
                             let enter = properties_column_move(&mut focus, active, &tabs, false);
                             let rail = Rect::from_min_size(pos2(10.0, 40.0), vec2(100.0, 44.0));
@@ -14099,7 +14118,7 @@ mod tests {
                                 scroll.reveal(row.top(), row.bottom(), clip.height(), 16.0);
                                 assert!(scroll.target > 0.0);
                             }
-                        }).textures_delta.clear();
+                        }));
                     }
                 }
             }
@@ -14110,11 +14129,12 @@ mod tests {
     fn wave6_properties_empty_or_modal_body_does_not_create_a_target() {
         let active = GamePropertiesTab::Compatibility;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let clip = Rect::from_min_size(Pos2::ZERO, vec2(640.0,360.0));
         let mut focus = Focus::default();
         focus.current = Some(active.id());
         for (dir, blocked) in [(None,false),(Some(Dir::Right),false),(Some(Dir::Right),true)] {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
                 focus.begin(ui,dir,false);
                 let enter = properties_column_move(&mut focus,active,&[active],blocked);
                 assert_eq!(enter, dir == Some(Dir::Right) && !blocked);
@@ -14124,13 +14144,14 @@ mod tests {
                 focus.set_first_page_entry(false);
                 focus.end(&[active.id()],active.id());
                 assert_eq!(focus.current,Some(active.id()));
-            }).textures_delta.clear();
+            }));
         }
     }
 
     #[test]
     fn w200_version_table_paints_real_metadata_and_retains_live_row_id() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut focus = Focus::default();
         let clip = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
         let rect = Rect::from_min_size(pos2(30.0, 200.0), vec2(750.0, 60.0));
@@ -14143,7 +14164,7 @@ mod tests {
             assert!(!wide_version_row(ui, &mut focus, id, rect, clip, &row, None, true, 0, 1.0));
             assert_eq!(ui.ctx().read_response(id).unwrap().rect, rect);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let labels: Vec<_> = out.shapes.iter().filter_map(|shape| {
             if let egui::Shape::Text(text) = &shape.shape { Some(text.galley.job.text.as_str()) } else { None }
         }).collect();
@@ -14155,6 +14176,7 @@ mod tests {
     fn w194_gap13_seven_content_pages_keep_their_real_selected_rail() {
         use GamePropertiesTab::*;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
         let layout = compute_properties_layout(view, 1.9);
@@ -14171,7 +14193,7 @@ mod tests {
                 assert!(!focus.exists(Dlc.id()) && !focus.exists(Workshop.id()));
                 selected_bounds = ui.ctx().read_response(tab.id()).unwrap().rect;
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let typography = |word: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.job.text == word => {
                     let section = &text.galley.job.sections[0].format;
@@ -14192,6 +14214,7 @@ mod tests {
     #[test]
     fn w194_gap13_real_tail_tab_reveals_and_inline_lock_does_not_choose_it() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
         let layout = compute_properties_layout(view, 1.9);
         let tail = GamePropertiesTab::Customization;
@@ -14209,20 +14232,21 @@ mod tests {
                     assert!(target.bottom() <= layout.nav_rect.bottom());
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w28_odin_properties_rail_accounts_for_actual_chrome_height_without_smaller_targets() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         // The live detail chrome still reserves 72 physical pixels at 1.8;
         // W26 calibrates only the rail to 1.9. The reference starts at ~175.
         let viewport = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
         let layout = compute_properties_layout(viewport, 1.9);
         let tabs = visible_property_tabs(false, false);
-        let observe = |chrome_scale| {
+        let mut observe = |chrome_scale| {
             let mut focus = Focus::default();
             let mut bounds = Rect::NOTHING;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
@@ -14236,7 +14260,7 @@ mod tests {
                     .expect("the genuine General control is present").interact_rect;
                 assert!(!focus.exists(GamePropertiesTab::Dlc.id()) && !focus.exists(GamePropertiesTab::Workshop.id()));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let title = out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.job.text == "App title fixture" => Some(text.pos),
                 _ => None,
@@ -14266,6 +14290,7 @@ mod tests {
                 let mode = Some(ViewScalePreference::Manual(factor));
                 let frame = 1.38 * factor / ppp;
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
                 ui::install_fonts(&ctx);
                 paint::set_reduced_motion_ctx(&ctx, true);
@@ -14306,7 +14331,7 @@ mod tests {
                         manage_hit = ui.ctx().read_response(manage).map(|r| r.interact_rect);
                         assert!(take_qa84_detail_gear_backdrop_scoped(ui, drawer, model.app_id).is_none());
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let (viewport, drawer) = painted.expect("actual ROOT and drawer");
                     assert_eq!(out.shapes.iter().filter(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
                         if r.rect == viewport && r.fill == Color32::from_black_alpha(217))).count(), 1,
@@ -14346,6 +14371,7 @@ mod tests {
                 let body = Rect::from_min_max(pos2(0.0, 40.0 * frame), screen.max - vec2(0.0, 41.5 * frame));
                 let mode = Some(ViewScalePreference::Manual(factor));
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
                 let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
                 raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
@@ -14377,7 +14403,7 @@ mod tests {
                     assert!((hit.height() - (42.0 * frame).max(paint::MIN_HIT_TARGET_PX / ppp)).abs() < 0.01);
                     assert!(!hit.contains(hit.right_center() + vec2(1.0, 0.0)));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
             }
         }
     }
@@ -14386,6 +14412,7 @@ mod tests {
     fn w52_detail_gear_auto_root_stamp_raises_actual_138_row_and_is_one_shot() {
         use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         paint::set_reduced_motion_ctx(&ctx,true);
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
@@ -14408,18 +14435,19 @@ mod tests {
             assert!(!row.contains(row.right_center()+vec2(1.0,0.0)));
             assert!(take_qa84_detail_gear_backdrop_scoped(ui,drawer,model.app_id).is_none());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,egui::Shape::Rect(r)
             if r.rect==screen && r.fill==Color32::from_black_alpha(217))).count(),1);
-        ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+        textures.finish(&mut ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             assert!(super::super::chrome::root_launcher_geometry_scale(ui.ctx()).is_none());
             assert!(take_qa84_detail_gear_backdrop_scoped(ui,drawer,model.app_id).is_none());
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
     fn w89_gear_manage_overlay_shares_d01_backdrop_142_geometry_and_focused_chevron() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let drawer = Rect::from_min_max(viewport.min, pos2(viewport.right(), 1021.0));
@@ -14437,7 +14465,7 @@ mod tests {
             assert!((r.width() - 280.0 * 1.42).abs() < 0.5, "got w={}", r.width());
             assert!((r.height() - 48.0 * 1.42).abs() < 0.5, "got h={}", r.height());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let scrims = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r)
             if r.rect == viewport && r.fill == Color32::from_black_alpha(217))).count();
         assert_eq!(scrims, 1, "one 0.85 full-viewport D01 veil");
@@ -14456,7 +14484,7 @@ mod tests {
             assert!((hide.width() - 280.0 * 1.42).abs() < 0.5);
             assert!((hide.height() - 48.0 * 1.42).abs() < 0.5);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let d01_veils = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r)
             if r.rect == viewport && r.fill == Color32::from_black_alpha(217))).count();
         let body_scrims = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r)
@@ -14471,6 +14499,7 @@ mod tests {
     #[test]
     fn qa84_detail_gear_root_uses_one_full_viewport_veil_before_card() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let _backdrop = super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
         paint::set_reduced_motion_ctx(&ctx, true);
         let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
@@ -14490,7 +14519,7 @@ mod tests {
                 let first = gear_row_id(model.app_id, GearMenuView::Root, "favorite", 0);
                 focus_rects.push(ui.ctx().read_response(first).unwrap().interact_rect);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let bounds = gear_menu_bounds(drawer, 1.0);
             let target = if captured_gear { (viewport, 217) } else { (bounds, 217) };
             let scrims = out.shapes.iter().enumerate().filter_map(|(i, shape)| match &shape.shape {
@@ -14516,29 +14545,31 @@ mod tests {
     #[test]
     fn qa84_gear_veil_stamp_is_consumed_only_in_its_own_pass() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
         let drawer = Rect::from_min_max(viewport.min, pos2(viewport.right(), 719.5));
         let app = sample_game_gear_model(false, true).app_id;
-        ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+        textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             assert!(paint_qa84_detail_gear_backdrop(ui, drawer, 1.0, 1.0, app));
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+        }));
+        textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             assert!(!take_qa84_detail_gear_backdrop(ui, drawer, app));
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
     fn w27_odin_gear_scrim_covers_reserved_header_without_overlap() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_max(pos2(20.0, 10.0), pos2(1940.0, 1014.0));
         let body = gear_menu_bounds(screen, 1.9);
         let band = Rect::from_min_max(screen.min, pos2(screen.right(), body.top()));
         assert!((band.height() - 76.0).abs() < 0.01);
-        let render = |extent| {
+        let mut render = |extent| {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_gear_header_scrim(ui.painter(), screen, body, extent);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             out.shapes.into_iter().filter_map(|shape| match shape.shape {
                 egui::Shape::Rect(rect) if rect.fill.r() == 0 && rect.fill.g() == 0 && rect.fill.b() == 0
                     && rect.fill.a() > 0 && rect.fill.a() < 255 =>
@@ -14558,6 +14589,7 @@ mod tests {
     #[test]
     fn w94_b2_re3_gear_all_views_and_properties_d01_dropdown_use_085_scrim_280px_and_2px_black_gaps() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         paint::set_reduced_motion_ctx(&ctx, true);
         let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
@@ -14578,7 +14610,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
                 assert_eq!(draw_gear_menu(&mut state, ui, drawer, 1.0, 1.0, 0.0, &model), (None, false));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
                 if r.fill == Color32::from_black_alpha(217))), "{view:?} must use rgba(0,0,0,0.85)");
             assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
@@ -14604,7 +14636,7 @@ mod tests {
             assert!((r0.width() - 280.0).abs() < 0.1 && (r0.height() - 48.0).abs() < 0.1);
             assert!((rc.top() - (r0.top() + 3.0 * 48.0) - 2.0).abs() < 0.1);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
             if r.rect == viewport && r.fill == Color32::from_black_alpha(217))));
         assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
@@ -14612,13 +14644,13 @@ mod tests {
 
         // Activating Cancel dismisses cleanly without mutating a setting.
         focus.current = Some(properties_dropdown_cancel_id("Maximum game resolution"));
-        ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+        textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             focus.begin(ui, None, true);
             let outcome = paint_properties_d01_dropdown(
                 ui, &mut focus, viewport, drawer, "Maximum game resolution", &opts, 1, true, false, 1.0,
             );
             assert!(matches!(outcome, SpDropdownOutcome::Cancelled));
-        }).textures_delta.clear();
+        }));
 
         // 3. Official 1353.5x761.5 CSS viewport gives 270.7 CSS px left rail (20% of 1353.5,
         //    vs tb1d2.properties.* golden 270.5 CSS px) and 384.0 physical px at 1920x1080 @ 1.42x.
@@ -14632,6 +14664,7 @@ mod tests {
     #[test]
     fn w18_manage_does_not_promote_local_rows_when_a_core_action_is_absent() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let mut model = sample_game_gear_model(false, true);
         model.private = None;
@@ -14660,7 +14693,7 @@ mod tests {
                 browse_visible = ui.ctx().read_response(gear_row_id(model.app_id, GearMenuView::Manage, "browse", 2))
                     .is_some_and(|r| r.interact_rect.height() >= list.row_h - 0.01);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (action.clone(), browse_visible)
         };
         assert_eq!(frame(1.0, None, false), ((None, false), false));
@@ -14673,6 +14706,7 @@ mod tests {
     #[test]
     fn w19_properties_body_and_header_meet_at_sampled_seam_without_a_stroked_divider() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let header = Rect::from_min_max(screen.min, pos2(screen.right(), 76.0));
         let body = Rect::from_min_max(pos2(screen.left(), header.bottom()), pos2(screen.right(), 1004.0));
@@ -14688,7 +14722,7 @@ mod tests {
             let rail = ui.ctx().read_response(GamePropertiesTab::General.id()).expect("true General control");
             assert!(rail.interact_rect.height() >= paint::MIN_HIT_TARGET_PX);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Rect(r)
             if r.fill == SpPalette::PROPERTIES_NAV_BG && r.rect.right() == 456.0 && r.rect.top() == 0.0)));
         assert!(out.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Rect(r)
@@ -14765,7 +14799,8 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     fn w20_render_uninstall_review(
-        bp: &mut BigPicture, ctx: &egui::Context, game: &model::InstalledGame, owner: model::SteamId,
+        bp: &mut BigPicture, ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        game: &model::InstalledGame, owner: model::SteamId,
         step: u32, dir: Option<Dir>, accepted: bool, focused: bool, locked: bool,
         fake_dispatch: &mut Vec<(model::SteamId, AppId, std::path::PathBuf)>,
     ) -> (bool, UninstallDialogIntent, Option<Id>) {
@@ -14792,7 +14827,7 @@ mod tests {
             }
             result = Some((ready, intent, bp.focus.current));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         // A genuine renderer title, not just a pending flag.
         assert!(collect_text_strings(&out.shapes).iter().any(|label|
             label == &spec.title.to_uppercase() || label == &spec.title));
@@ -14803,6 +14838,7 @@ mod tests {
     fn w20_gear_uninstall_reaches_cancel_first_dialog_after_open_and_initial_refresh() {
         if !w33_isolated_uninstall_fixture("w20_gear_uninstall_reaches_cancel_first_dialog_after_open_and_initial_refresh") { return; }
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let model = sample_game_gear_model(false, true);
@@ -14826,7 +14862,7 @@ mod tests {
                 activated = draw_gear_menu(&mut gear, ui, screen, 1.0, now, 0.0, &model);
                 seen.push(gear.focus.current);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
         for (i, key) in ["hide", "private", "uninstall"].into_iter().enumerate() {
             assert_eq!(seen[i], Some(gear_row_id(id, GearMenuView::Manage, key, i)));
@@ -14851,7 +14887,7 @@ mod tests {
         assert!(ctx.data(|data| data.get_temp::<UninstallReview>(uninstall_review_key(id))).is_none());
         let mut dispatch = Vec::new();
         let (ready, intent, focus) = w20_render_uninstall_review(
-            &mut bp, &ctx, &game, owner, 90, None, true, true, false, &mut dispatch,
+            &mut bp, &ctx, &mut textures, &game, owner, 90, None, true, true, false, &mut dispatch,
         );
         assert!(!ready);
         assert_eq!(intent, UninstallDialogIntent::Stay);
@@ -14933,13 +14969,14 @@ mod tests {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         assert!(!client::session::qa_verify::enabled());
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let rect = Rect::from_min_size(pos2(20.0, 40.0), vec2(650.0, 72.0));
         let app = 3029110u32;
         let id = Id::unique(("bp-manage-verify", app));
         let mut raw = egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() };
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
-        ctx.run_ui(raw, |ui| {
+        textures.finish(&mut ctx.run_ui(raw, |ui| {
             let mut focus = Focus::default();
             focus.current = Some(id);
             focus.begin(ui, None, false);
@@ -14958,7 +14995,7 @@ mod tests {
             assert!(sample(app + 1, screen, false, false, true).is_none());
             focus.current = Some(Id::unique(("bp-manage-browse", app)));
             assert!(visible_verify_focus(ui, &focus, app, screen, false, false, true).is_none());
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
@@ -14983,6 +15020,7 @@ mod tests {
         let animated = !super::super::modals::zoo::motion_low_power();
         for cancel in [true, false] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             paint::set_reduced_motion_ctx(&ctx, false);
             let mut focus = Focus::default();
             let mut scroll = Scroller::default();
@@ -15000,7 +15038,7 @@ mod tests {
                     intent = uninstall_dialog_intent(outcome, true, focus.last_dir, locked);
                     assert!(!focus.take_press(), "review cannot replay a consumed input");
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let visible = collect_text_strings(&out.shapes).iter().any(|label|
                     label == &spec.title.to_uppercase() || label == &spec.title);
                 (intent, visible)
@@ -15029,6 +15067,7 @@ mod tests {
     fn w20_uninstall_review_records_only_explicit_focused_unlocked_confirm() {
         if !w33_isolated_uninstall_fixture("w20_uninstall_review_records_only_explicit_focused_unlocked_confirm") { return; }
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         // This sequence checks every disclosure and the actual neutral return
         // required after entry or window-focus loss. The moving 500 ms review,
         // including lock changes, is tested above.
@@ -15042,41 +15081,41 @@ mod tests {
         let mut dispatch = Vec::new();
         let cancel = Id::unique(("bp-manage-uninst-cancel", game.app_id));
         let go = Id::unique(("bp-manage-uninst-go", game.app_id));
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 1, None, true, true, false, &mut dispatch),
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &mut textures, &game, 7, 1, None, true, true, false, &mut dispatch),
             (false, UninstallDialogIntent::Stay, Some(cancel)));
         // The inactive opening pass paused Focus. An edge on its first
         // uncovering is discarded; it must neither approve nor move.
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 2, Some(Dir::Right), true, true, false, &mut dispatch),
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &mut textures, &game, 7, 2, Some(Dir::Right), true, true, false, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(cancel)));
         // Focus now fences the interrupted Right repeat until a real
         // neutral frame. A held/right repeat alone cannot move the opener;
         // an A here would target Cancel, never the destructive button.
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 3, Some(Dir::Right), false, true, false, &mut dispatch),
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &mut textures, &game, 7, 3, Some(Dir::Right), false, true, false, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(cancel)));
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 4, None, false, true, false, &mut dispatch),
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &mut textures, &game, 7, 4, None, false, true, false, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(cancel)));
-        let outcome = w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 5, Some(Dir::Right), true, true, false, &mut dispatch);
+        let outcome = w20_render_uninstall_review(&mut bp, &ctx, &mut textures, &game, 7, 5, Some(Dir::Right), true, true, false, &mut dispatch);
         assert_eq!(outcome, (true, UninstallDialogIntent::Stay, Some(go)));
         assert!(dispatch.is_empty(), "direction + A is not explicit confirmation");
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 6, None, true, false, false, &mut dispatch),
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &mut textures, &game, 7, 6, None, true, false, false, &mut dispatch),
             (false, UninstallDialogIntent::Stay, Some(cancel)));
         // Focus loss resets the modal to Cancel. Repaint and wait for
         // neutral before a genuinely new direction can select Confirm.
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 7, Some(Dir::Right), true, true, false, &mut dispatch),
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &mut textures, &game, 7, 7, Some(Dir::Right), true, true, false, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(cancel)));
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 8, Some(Dir::Right), false, true, false, &mut dispatch),
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &mut textures, &game, 7, 8, Some(Dir::Right), false, true, false, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(cancel)));
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 9, None, false, true, false, &mut dispatch),
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &mut textures, &game, 7, 9, None, false, true, false, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(cancel)));
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 10, Some(Dir::Right), false, true, false, &mut dispatch),
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &mut textures, &game, 7, 10, Some(Dir::Right), false, true, false, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(go)));
         // Changing locked changes the visible destructive style. Each change
         // invalidates the old review, even if Confirm still has focus.
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 11, None, true, true, true, &mut dispatch),
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &mut textures, &game, 7, 11, None, true, true, true, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(go)));
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 12, None, false, true, true, &mut dispatch).1,
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &mut textures, &game, 7, 12, None, false, true, true, &mut dispatch).1,
             UninstallDialogIntent::Stay);
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 13, None, true, true, true, &mut dispatch).1,
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &mut textures, &game, 7, 13, None, true, true, true, &mut dispatch).1,
             UninstallDialogIntent::Locked);
         let mut swapped = game.clone();
         swapped.library = "w20-fixture-other-library".into();
@@ -15090,12 +15129,12 @@ mod tests {
             assert_eq!(prepare_uninstall_dialog(&ctx, &mut bp.focus, copy, scope, cancel), None);
         }
         assert!(dispatch.is_empty());
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 14, None, true, true, false, &mut dispatch),
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &mut textures, &game, 7, 14, None, true, true, false, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(go)));
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 15, None, false, true, false, &mut dispatch).1,
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &mut textures, &game, 7, 15, None, false, true, false, &mut dispatch).1,
             UninstallDialogIntent::Stay);
         assert!(dispatch.is_empty(), "no delayed confirmation after unlocking");
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 16, None, true, true, false, &mut dispatch).1,
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &mut textures, &game, 7, 16, None, true, true, false, &mut dispatch).1,
             UninstallDialogIntent::Submit);
         assert_eq!(dispatch, vec![(7, game.app_id, game.install_dir)]);
         println!("W33_ISOLATED_UNINSTALL_FIXTURE_OK");
@@ -15120,6 +15159,7 @@ mod tests {
             assert_eq!(compat_picker_block(eligible, busy), Some(reason));
             for wide in [false, true] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let viewport = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 550.0));
                 let a = Id::unique("w05-compat-select");
                 let b = Id::unique("w05-compat-show-all");
@@ -15132,7 +15172,7 @@ mod tests {
                     assert!(!action.open_tool_picker && !action.toggled_show_all);
                     assert!(!f.exists(a) && !f.exists(b));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let labels = collect_text_strings(&out.shapes);
                 assert!(labels.iter().any(|label| label == reason));
                 assert!(!labels.iter().any(|label| label == "NEVER-ACTIVE"));
@@ -15145,6 +15185,7 @@ mod tests {
         for odin in [false, true] {
             for show_all in [Some(true), Some(false), None] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let viewport = Rect::from_min_size(Pos2::ZERO, vec2(940.0, 560.0));
                 let a = Id::unique("w27-compat-select");
                 let b = Id::unique("w27-compat-all");
@@ -15161,7 +15202,7 @@ mod tests {
                     assert!(!focus.exists(a) && !focus.exists(b));
                     assert!(ctx.read_response(a).is_none() && ctx.read_response(b).is_none());
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let labels = collect_text_strings(&out.shapes);
                 assert!(labels.iter().any(|label| label == t!("Busy")));
                 assert!(labels.iter().any(|label| label == summary.unwrap_or(t!("Not confirmed"))));
@@ -15255,6 +15296,7 @@ mod tests {
             for s in [1.0, 1.25, 1.42, 1.5] {
                 for allowed in [true, false] {
                     let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
                     let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1320.0, 720.0));
                     let a = Id::unique("w52-inherited-selector");
                     let b = Id::unique("w52-inherited-show-all");
@@ -15275,7 +15317,7 @@ mod tests {
                             assert_eq!(focus.exists(a), allowed);
                             assert_eq!(focus.exists(b), allowed);
                         });
-                        out.textures_delta.clear();
+                        textures.finish(&mut out);
                         let labels = collect_text_strings(&out.shapes);
                         assert!(labels.iter().any(|label| label == shown));
                         assert!(labels.iter().any(|label| label == blocked.unwrap_or(note)));
@@ -15333,6 +15375,7 @@ mod tests {
     fn w05_properties_compatibility_readonly_navigation_never_dispatches() {
         for wide in [false, true] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let viewport = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 550.0));
             let a = Id::unique("w05-compat-readonly-select");
             let b = Id::unique("w05-compat-readonly-show-all");
@@ -15351,7 +15394,7 @@ mod tests {
                     assert!(ui.ctx().read_response(a).is_none() && ui.ctx().read_response(b).is_none());
                     assert!(!focus.take_press(), "read-only A must not reach another action");
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let labels = collect_text_strings(&out.shapes);
                 assert!(labels.iter().any(|label| label == t!("Unavailable")));
                 assert!(!labels.iter().any(|label| label == "NEVER-ACTIVE"));
@@ -15362,17 +15405,18 @@ mod tests {
     #[test]
     fn w05_properties_parent_replay_matches_real_ink_and_refuses_stale_scope() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let view = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
         let raw = || egui::RawInput { screen_rect: Some(view), ..Default::default() };
         let scope = PropertiesDropdownScope { owner: 7, app: 42, visit: 9, tab: GamePropertiesTab::General };
-        ctx.run_ui(raw(), |ui| {
+        textures.finish(&mut ctx.run_ui(raw(), |ui| {
             let layer = ui.layer_id();
             let first = ctx.graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
             for (y, label) in [(25.0, "rail-42"), (60.0, "body-42")] {
                 ui.painter().text(pos2(40.0, y), Align2::LEFT_TOP, label, egui::FontId::proportional(16.0), egui::Color32::WHITE);
             }
             capture_parent_ink(ui, Some(scope), first, view, 1.0, 1120.0, 377.0);
-        }).textures_delta.clear();
+        }));
         let mut out = ctx.run_ui(raw(), |ui| {
             for stale in [PropertiesDropdownScope { app: 43, ..scope }, PropertiesDropdownScope { owner: 8, ..scope },
                 PropertiesDropdownScope { visit: 10, ..scope }, PropertiesDropdownScope { tab: GamePropertiesTab::Compatibility, ..scope }] {
@@ -15383,11 +15427,11 @@ mod tests {
             assert_eq!(property_parent_scroll(&ctx, scope), Some((1120.0, 377.0)));
             assert_eq!(property_parent_scroll(&ctx, PropertiesDropdownScope { app: 43, ..scope }), None);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let labels = collect_text_strings(&out.shapes);
         for label in ["rail-42", "body-42"] { assert_eq!(labels.iter().filter(|v| v.as_str()==label).count(), 1); }
-        ctx.run_ui(raw(), |_| {}).textures_delta.clear();
-        ctx.run_ui(raw(), |ui| assert!(!replay_parent_ink(ui, Some(scope), view, 1.0))).textures_delta.clear();
+        textures.finish(&mut ctx.run_ui(raw(), |_| {}));
+        textures.finish(&mut ctx.run_ui(raw(), |ui| assert!(!replay_parent_ink(ui, Some(scope), view, 1.0))));
     }
 
     fn collect_text_strings(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
@@ -15412,6 +15456,7 @@ mod tests {
     #[test]
     fn w36a_review_still_starts_on_cancel_after_warming_gear_cache() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let game = w20_gear_uninstall_fixture(42);
         let cancel = Id::unique(("w36a-uninstall-cancel", game.app_id));
         let mut focus = Focus::default();
@@ -15425,12 +15470,13 @@ mod tests {
             assert_eq!(prepare_uninstall_dialog(ui.ctx(), &mut focus, &game, scope, cancel).map(|(ready, _)| ready), Some(false));
             assert_eq!(focus.current, Some(cancel));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w36a_cached_gear_rows_do_not_rearm_uninstall_or_rebuild_steady_frames() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let mut model = sample_game_gear_model(false, true);
             let before = cached_gear_rows(ui, &model, GearMenuView::Manage);
@@ -15444,7 +15490,7 @@ mod tests {
             assert!(!std::sync::Arc::ptr_eq(&before, &after));
             assert!(!after.rows.iter().any(|r| r.key == "uninstall"));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(!gear_open_extent(2.0, 0.0, false).1);
         assert!(std::ptr::eq(visible_property_tabs(false, true), visible_property_tabs(false, true)));
         assert!(!visible_property_tabs(false, false).contains(&GamePropertiesTab::Workshop));
@@ -15563,6 +15609,7 @@ mod tests {
         assert!(!guard.continuous(&GearRowWitness { row: new_row, ..witness }));
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let mut state = w29_gear_fixture(&old, view, "browse");
@@ -15571,9 +15618,8 @@ mod tests {
             now += 0.1;
             if press { assert!(!state.handle_press(Press::A, now)); }
             let mut result = (None, false);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() },
-                |ui| { result = draw_gear_menu(state, ui, screen, 1.5, now, 0.0, model); })
-                .textures_delta.clear();
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() },
+                |ui| { result = draw_gear_menu(state, ui, screen, 1.5, now, 0.0, model); }));
             result
         };
         assert_eq!(frame(&mut state, &old, false), (None, false));
@@ -15750,6 +15796,7 @@ mod tests {
         let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         for change_account in [false, true] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             paint::set_reduced_motion_ctx(&ctx, true);
             let mut model = sample_game_gear_model(false, true);
             model.gap6_keyboard_play = Some(true);
@@ -15757,7 +15804,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
                 assert_eq!(draw_gear_menu(&mut gear, ui, viewport, 1.0, 1.0, 0.0, &model), (None, false));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let old = gear.focus.current.expect("old model registered a real row");
             if change_account { model.steam_account += 1; } else { model.app_id += 1; }
             gear.handle_press(Press::A, 2.0);
@@ -15770,7 +15817,7 @@ mod tests {
                 assert_eq!(fresh.bound_owner, Some(model.steam_account));
                 assert!(fresh.focus.current.is_some());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -15830,6 +15877,7 @@ mod tests {
     #[test]
     fn w195_gap6_f9_root_focus_activation_and_cancel_keep_the_app_id() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx,true);
         let mut model = sample_game_gear_model(false,true);
         model.gap6_keyboard_play = Some(true);
@@ -15847,7 +15895,7 @@ mod tests {
                 let unit = 1.8_f32 * 0.55;
                 assert!((hit.width()-532.0*unit).abs()<0.1 && (hit.height()-91.5*unit).abs()<0.1);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(state.focus.current,Some(play));
             if step < 2 { assert_eq!(action,(None,false)); }
             else { assert_eq!(action,(Some(GameGearAction::PlayReadyCopy(model.app_id)),true)); }
@@ -15858,6 +15906,7 @@ mod tests {
     #[test]
     fn gear_fully_clipped_properties_press_reveals_without_activating() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let model = sample_game_gear_model(false, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 230.0));
@@ -15865,15 +15914,15 @@ mod tests {
         let mut state = GameGearMenuState::new(model.app_id, 0.0);
         state.focus.current = Some(row);
 
-        let frame = |state: &mut GameGearMenuState, now| {
+        let mut frame = |state: &mut GameGearMenuState, now| {
             let mut result = (None, false);
             let mut visible = false;
-            ctx.run_ui(egui::RawInput {
+            textures.finish(&mut ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(now), ..Default::default()
             }, |ui| {
                 result = draw_gear_menu(state, ui, screen, 1.0, now, 0.0, &model);
                 visible = ui.ctx().read_response(row).is_some();
-            }).textures_delta.clear();
+            }));
             (result, visible)
         };
 
@@ -15893,6 +15942,7 @@ mod tests {
     #[test]
     fn gear_manage_lays_out_restored_controller_before_hit_testing_and_keeps_scroll_safety() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let model = sample_game_gear_model(false, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 680.0));
@@ -15903,17 +15953,17 @@ mod tests {
         state.observe_login(model.steam_account, 1);
         state.focus.current = Some(controller);
 
-        let render = |state: &mut GameGearMenuState, now| {
+        let mut render = |state: &mut GameGearMenuState, now| {
             let mut result = (None, false);
             let mut hit_height = 0.0;
-            ctx.run_ui(egui::RawInput {
+            textures.finish(&mut ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(now), ..Default::default()
             }, |ui| {
                 result = draw_gear_menu(state, ui, screen, 1.0, now, 0.0, &model);
                 // read_response can fall back to the previous pass after clipping.
                 hit_height = ui.ctx().viewport(|v| v.this_pass.widgets.get(controller)
                     .map_or(0.0, |r| r.interact_rect.height()));
-            }).textures_delta.clear();
+            }));
             (result, hit_height)
         };
 
@@ -15945,6 +15995,7 @@ mod tests {
     #[test]
     fn w201_gap12_detail_root_geometry_and_fifth_down_opens_properties() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let mut model = sample_game_gear_model(false, true);
         model.detail_gear = true;
@@ -15961,14 +16012,14 @@ mod tests {
             tick += 1;
             let now = 2.0 + f64::from(tick) / 60.0;
             let mut actual = (None, false);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
                 actual = draw_gear_menu(state, ui, screen, 1.9, now, 0.0, &model);
                 let rect = |k| ui.ctx().read_response(id(k)).unwrap().rect;
                 // g12-17 / -18, real 1920x1080 PNGs: first white y222; Properties white y684.
                 assert!((rect("favorite").top() - 222.0).abs() <= 3.0);
                 assert!((rect("properties").top() - 684.0).abs() <= 3.0);
                 assert!((rect("favorite").width() - 532.0).abs() < 0.01);
-            }).textures_delta.clear();
+            }));
             actual
         };
         assert_eq!(frame(&mut state), (None, false));
@@ -16103,14 +16154,15 @@ mod tests {
 
         // 4. Headless render + activation test for `draw_gear_menu`.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 680.0));
         let mut live = GameGearMenuState::new(440, 1.0);
         live.observe_login(game_model.steam_account, 1);
         live.focus.current = Some(gear_row_id(440, GearMenuView::Root, "manage", 2));
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             assert_eq!(draw_gear_menu(&mut live, ui, screen, 1.0, 1.9, 0.0, &game_model), (None, false));
-        }).textures_delta.clear();
+        }));
         assert!(!live.handle_press(Press::A, 2.0));
         let mut out = ctx.run_ui(
             egui::RawInput {
@@ -16124,7 +16176,7 @@ mod tests {
                 assert!(!close);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(
             live.view,
             GearMenuView::Manage,
@@ -16135,6 +16187,7 @@ mod tests {
     #[test]
     fn w15_gear_root_flat_rows_share_official_width_and_unfocusable_groups() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let mut model = sample_game_gear_model(false, true);
         model.local_collections = vec![GearLocalCollectionRow {
@@ -16155,7 +16208,7 @@ mod tests {
             assert!((properties.top() - developer.bottom() - 3.8).abs() < 1e-3);
             assert!((lookup("cancel").top() - properties.bottom() - 3.8).abs() < 1e-3);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
             if rect.fill == Color32::BLACK && (rect.rect.width() - 532.0).abs() < 1e-3
                 && (rect.rect.height() - 3.8).abs() < 1e-3)));
@@ -16164,6 +16217,7 @@ mod tests {
     #[test]
     fn w15_manage_extra_rows_scroll_without_displacing_the_first_child() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let mut model = sample_game_gear_model(false, true);
         model.local_collections = vec![GearLocalCollectionRow {
@@ -16196,7 +16250,7 @@ mod tests {
                 tail_whole = state.focus.current == Some(tail) && ui.ctx().read_response(tail)
                     .is_some_and(|r| r.interact_rect.height() >= list.row_h - 1e-3);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             if tail_whole { break; }
         }
         assert!(tail_whole, "D-pad must reveal the entire final Back target");
@@ -16207,6 +16261,7 @@ mod tests {
     #[test]
     fn w15_properties_rail_text_and_current_marker_do_not_depend_on_right_pane_focus() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport = Rect::from_min_max(pos2(0.0, 76.0), pos2(1920.0, 1003.0));
         let layout = compute_properties_layout(viewport, 1.9);
         let mut focus = Focus::default();
@@ -16220,7 +16275,7 @@ mod tests {
             assert!((first.height() - 79.8).abs() < 0.01);
             assert!(!focus.exists(GamePropertiesTab::Dlc.id()) && !focus.exists(GamePropertiesTab::Workshop.id()));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let labels = collect_text_strings(&out.shapes);
         assert!(labels.iter().any(|label| label == t!("General")));
         assert!(labels.iter().all(|label| label != icons::GEAR));
@@ -16235,6 +16290,7 @@ mod tests {
                 PropertyLanguageAccess::Deferred(game_language::LanguageHold::Downloading)]
             {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
                 let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0));
                 let mut focus = Focus::default();
@@ -16263,7 +16319,7 @@ mod tests {
                     assert!(!paint_properties_card_dropdown_mode(ui, &mut focus, resolution, res_rect, screen,
                         "Resolution", None, "Default", false, s));
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 let well = |owner: Rect| output.shapes.iter().find_map(|item| match &item.shape {
                     egui::Shape::Rect(r) if (r.fill == Color32::from_rgb(0x44,0x46,0x4d)
                         || r.fill == SpPalette::FOCUS_BG) && owner.contains_rect(r.rect)
@@ -16287,6 +16343,7 @@ mod tests {
         // the same row, and only releasing the real primary click activates it.
         for (s, width, on_label) in [(1.0, 880.0, false), (1.25, 700.0, true)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             let row = Rect::from_min_size(pos2(285.0, 220.0), vec2(width, 64.0 * s));
             let at = pos2(if on_label { row.left() + 24.0 } else { row.right() - 35.0 }, row.center().y);
@@ -16307,7 +16364,7 @@ mod tests {
                     assert_eq!(hit.primary_clicked, i == 2);
                     assert_eq!(ui.ctx().read_response(id).unwrap().interact_rect, row);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert!(collect_text_strings(&out.shapes).iter().any(|label| label == "English"));
                 assert_eq!(out.shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
                     if (rect.fill == Color32::from_rgb(0x44, 0x46, 0x4d) || rect.fill == SpPalette::FOCUS_BG)
@@ -16322,6 +16379,7 @@ mod tests {
         let value = "Portugais (Brésil) – téléchargement nécessaire / português brasileiro";
         for scale in [1.0, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut focus = Focus::default();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 720.0));
@@ -16333,7 +16391,7 @@ mod tests {
                 let id = Id::new(("m24g-long-language", scale.to_bits()));
                 paint_property_language(ui, &mut focus, id, row, screen, value, None, scale);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             assert!(output.shapes.iter().any(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.text() == value => {
                     let ink = Rect::from_min_size(text.pos, text.galley.size());
@@ -16347,6 +16405,7 @@ mod tests {
     #[test]
     fn tb2_property_language_narrow_well_keeps_half_for_the_label() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 480.0));
         let s = 1.8;
@@ -16361,7 +16420,7 @@ mod tests {
                 assert_eq!(ui.ctx().read_response(id).unwrap().interact_rect, row);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let well = out.shapes.iter().find_map(|item| match &item.shape {
             egui::Shape::Rect(r) if r.fill == Color32::from_rgb(0x44, 0x46, 0x4d) => Some(r.rect),
             _ => None,
@@ -16382,6 +16441,7 @@ mod tests {
     #[test]
     fn w26_odin_properties_draws_real_interface_backdrop_and_one_calibrated_seam() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
         let header = Rect::from_min_max(screen.min, pos2(view.right(), view.top()));
@@ -16414,7 +16474,7 @@ mod tests {
                     paint_properties_header_backdrop(ui.painter(), header, scale);
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let backdrops = out.shapes.iter().filter(|item| matches!(&item.shape, egui::Shape::Rect(r)
                 if r.fill == SpPalette::PROPERTIES_NAV_BG && (r.rect.right() - layout.nav_rect.right()).abs() < 0.001
                     && r.rect.bottom() == view.top())).count();
@@ -16425,6 +16485,7 @@ mod tests {
     #[test]
     fn w26_odin_manage_aperture_copies_reference_width_without_new_actions() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1008.0));
         let s = detail_panel_reference_scale(screen, 1.8, 1.0, true);
@@ -16453,7 +16514,7 @@ mod tests {
                     r.interact_rect.height() >= list.row_h - 0.001 && child.expand(0.001).contains_rect(r.interact_rect)));
             }
         });
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
         assert_eq!(state.focus.current, Some(gear_row_id(model.app_id, GearMenuView::Manage, "hide", 0)));
         assert!(!state.handle_press(Press::B, 1.1));
         assert_eq!(state.view, GearMenuView::Root);
@@ -16471,6 +16532,7 @@ mod tests {
     #[test]
     fn w16_manage_default_aperture_shows_only_three_complete_core_rows() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let mut model = sample_game_gear_model(false, true);
         model.local_collections.clear();
@@ -16498,7 +16560,7 @@ mod tests {
             let browse = gear_row_id(model.app_id, GearMenuView::Manage, "browse", 0);
             assert!(ui.ctx().read_response(browse).is_none_or(|r| r.interact_rect.height() < 1e-3));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(out.shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
             if rect.fill == Color32::from_white_alpha(76) && rect.rect.height() > 18.0
             && (rect.rect.width() - 3.0).abs() < 1e-3 && rect.rect.right() < child.right())).count(), 1);
@@ -16507,6 +16569,7 @@ mod tests {
     #[test]
     fn w16_properties_header_paints_the_same_rail_boundary_without_action_targets() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let header = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 72.0));
         let body = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
@@ -16514,7 +16577,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_properties_header_backdrop(ui.painter(), header, 1.8);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let expected = Rect::from_min_max(header.min, pos2(layout.nav_rect.right(), header.bottom()));
         assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
             if r.rect == expected && r.fill == SpPalette::PROPERTIES_NAV_BG)));
@@ -16525,6 +16588,7 @@ mod tests {
     #[test]
     fn w16_gear_uses_flat_chevrons_without_changing_active_manage_key() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let model = sample_game_gear_model(false, true);
         let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1008.0));
@@ -16536,7 +16600,7 @@ mod tests {
             assert_eq!(state.focus.current, Some(id));
             assert!(state.focus.exists(id));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(collect_text_strings(&out.shapes).iter().all(|text| text != icons::CARET_RIGHT));
         assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path) if path.points.len() == 3)));
     }
@@ -16546,6 +16610,7 @@ mod tests {
     #[test]
     fn w22_properties_dropdown_visibility_is_read_only_and_for_the_same_game() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let id = 440;
         let key = properties_dropdown_key();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -16558,7 +16623,7 @@ mod tests {
             assert!(!properties_dropdown_is_open(ui.ctx(), id + 1));
             assert_eq!(ui.ctx().data(|d| d.get_temp::<PropertiesDropdownSession>(key)), Some(sheet));
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -16599,6 +16664,7 @@ mod tests {
             (Menu::Resolution, "Resolution")]
         {
             let ctx = w09_h6_picker_context();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 480.0));
             let id = Id::new(("h6", title));
             let mut focus = Focus::default();
@@ -16607,7 +16673,7 @@ mod tests {
 
             let mut draw = |dir, press, events| {
                 let mut result = SpDropdownOutcome::Open;
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                     let mut dir = dir;
                     let mut press = press;
                     for action in crate::bigpicture::input::keyboard(ui.ctx(), false) {
@@ -16621,7 +16687,7 @@ mod tests {
                     result = show_properties_adaptive_picker(
                         ui, &mut focus, screen, id, menu, &options, Some(0), 1.0, title, &mut input,
                     );
-                }).textures_delta.clear();
+                }));
                 (result, focus.current)
             };
             let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed,
@@ -16645,6 +16711,7 @@ mod tests {
         use super::super::gap5_geometry::Menu;
         for menu in [Menu::Proton, Menu::Language, Menu::Resolution] {
             let ctx = w09_h6_picker_context();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 220.0));
             let id = Id::new("h6 long picker");
             let mut focus = Focus::default();
@@ -16653,12 +16720,12 @@ mod tests {
             let options: Vec<_> = labels.iter().map(String::as_str).collect();
             let mut draw = |dir, press, events| {
                 let mut result = SpDropdownOutcome::Open;
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                     focus.begin(ui, dir, press);
                     result = show_properties_adaptive_picker(
                         ui, &mut focus, screen, id, menu, &options, Some(0), 1.0, "Options", &mut input,
                     );
-                }).textures_delta.clear();
+                }));
                 (result, focus.current)
             };
             let primary = |pos, pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary,
@@ -16698,6 +16765,7 @@ mod tests {
     fn w09_h6_cancel_choice_and_scoped_back_restore_the_real_opener() {
         use super::super::gap5_geometry::Menu;
         let ctx = w09_h6_picker_context();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 480.0));
         let id = Id::new("h6 cancel");
         let mut focus = Focus::default();
@@ -16707,12 +16775,12 @@ mod tests {
             (Some(Dir::Down), true, SpDropdownOutcome::Open),
             (None, true, SpDropdownOutcome::Cancelled),
         ] {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.begin(ui, dir, confirm);
                 assert_eq!(show_properties_adaptive_picker(
                     ui, &mut focus, screen, id, Menu::Proton, &["Default"], Some(0), 1.0, "Options", &mut input,
                 ), expected);
-            }).textures_delta.clear();
+            }));
         }
         for kind in [PropertiesDropdownKind::Language, PropertiesDropdownKind::Resolution,
             PropertiesDropdownKind::AutoUpdate,PropertiesDropdownKind::BackgroundDownloads] {
@@ -16725,11 +16793,11 @@ mod tests {
                 state.steam_id = scope.owner;
                 state.launch_epoch = 1;
                 let mut key = None;
-                ctx.run_ui(egui::RawInput {
+                textures.finish(&mut ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), focused: true, ..Default::default()
                 }, |ui| {
                     key = property_preference_key(&bp, ui, scope.app, Some(scope.owner), &state, false);
-                }).textures_delta.clear();
+                }));
                 Some(key.expect("fixture has the live view preference key"))
             } else {
                 None
@@ -16788,6 +16856,7 @@ mod tests {
         ] {
             for (scale, text_pct) in [(1.0, 100), (1.25, 125), (1.5, 150)] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut fonts = egui::FontDefinitions::default();
                 let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
                 for family in [w::font_medium(30.0).family, w::font_semibold(30.0).family, w::font_bold(30.0).family] {
@@ -16829,7 +16898,7 @@ mod tests {
                 };
                 // Page arrival retires old pointer geometry. Paint the live
                 // opener before opening its picker, just as the real route does.
-                ctx.run_ui(egui::RawInput {
+                textures.finish(&mut ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), focused: true, ..Default::default()
                 }, |ui| {
                     bp.focus.current = Some(opener);
@@ -16839,9 +16908,9 @@ mod tests {
                     bp.focus.end(&[tab.id()], tab.id());
                     assert_eq!(bp.focus.current, Some(opener));
                     assert_eq!(bp.focus.focused(), Some((row, Place::Page)));
-                }).textures_delta.clear();
+                }));
                 for step in 0..3 {
-                    ctx.run_ui(egui::RawInput {
+                    textures.finish(&mut ctx.run_ui(egui::RawInput {
                         screen_rect: Some(screen), focused: true, ..Default::default()
                     }, |ui| {
                         let cancel = step == 2;
@@ -16886,10 +16955,10 @@ mod tests {
                         assert!(!bp.focus.end(&[rail], rail));
                         assert_eq!(bp.focus.current, Some(opener));
                         assert!(!bp.focus.exists(opener), "no surrogate opener geometry");
-                    }).textures_delta.clear();
+                    }));
                 }
 
-                ctx.run_ui(egui::RawInput {
+                textures.finish(&mut ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), focused: true, ..Default::default()
                 }, |ui| {
                     bp.focus.begin(ui, Some(Dir::Down), true);
@@ -16902,7 +16971,7 @@ mod tests {
                     bp.focus.end(&[tab.id()], tab.id());
                     assert_eq!(bp.focus.current, Some(opener));
                     assert_eq!(bp.focus.focused(), Some((row, Place::Page)));
-                }).textures_delta.clear();
+                }));
             }
         }
     }
@@ -16936,6 +17005,7 @@ mod tests {
     #[test]
     fn w52ai_properties_dropdown_rejects_first_frame_old_option_focus_and_pointer_release() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
         let scope = PropertiesDropdownScope { owner: 7, app: 42, visit: 1, tab: GamePropertiesTab::Controller };
         let mut sheet = PropertiesDropdownSession::new(scope, PropertiesDropdownKind::SteamInput, 1).unwrap();
@@ -16951,7 +17021,7 @@ mod tests {
             (4, sig_b, false, false, true),
             (5, sig_b, false, true, false),
         ] {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.current = Some(option);
                 focus.begin(ui, None, true);
                 let (ready, reset) = sheet.observe(sig, frame, pointer, false);
@@ -16963,13 +17033,14 @@ mod tests {
                 // No settings writer is invoked: observe the real painter only.
                 assert_eq!(matches!(outcome, SpDropdownOutcome::Selected(1)), expected_ready);
                 if reset { assert_eq!(focus.current, Some(Id::unique(("sp-dropdown-opt", "Fixture", 0_usize)))); }
-            }).textures_delta.clear();
+            }));
         }
     }
 
     #[test]
     fn w52ai_properties_dropdown_cannot_transfer_a_from_an_invalid_option() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
         let mut focus = Focus::default();
         let title = "Fixture";
@@ -16977,7 +17048,7 @@ mod tests {
         for (old_focus, expected) in [(GamePropertiesTab::Controller.id(), None),
             (properties_dropdown_option_id(title, 2), Some(2))]
         {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.current = Some(old_focus);
                 focus.begin(ui, None, true);
                 let controller = prepare_properties_dropdown_input(&mut focus, title, options.len(), 0, true, false);
@@ -16988,7 +17059,7 @@ mod tests {
                     assert_eq!(focus.current, Some(properties_dropdown_option_id(title, 0)));
                     assert!(!focus.take_press());
                 }
-            }).textures_delta.clear();
+            }));
         }
         assert!(properties_dropdown_choice_deliberate(true, false, 2, Some(2), None));
         assert!(!properties_dropdown_choice_deliberate(true, true, 2, Some(2), None));
@@ -17043,6 +17114,7 @@ mod tests {
     #[test]
     fn w52ai_properties_dropdown_fresh_primary_click_uses_real_response() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
         let title = "Fixture";
         let options = ["Default", "Enable", "Disable"];
@@ -17054,7 +17126,7 @@ mod tests {
         let mut render = |events: Vec<egui::Event>| {
             let mut accepted = None;
             let mut visible_target = None;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
                 time: Some(frame_ix as f64 * 0.1), events, ..Default::default() }, |ui| {
                 focus.begin(ui, None, false);
                 let frame = ctx.cumulative_frame_nr();
@@ -17083,7 +17155,7 @@ mod tests {
                 {
                     accepted = Some(idx);
                 }
-            }).textures_delta.clear();
+            }));
             frame_ix += 1;
             (accepted, visible_target)
         };
@@ -17125,10 +17197,11 @@ mod tests {
     #[test]
     fn w52ai_properties_dropdown_rejected_choice_restores_authoritative_option() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
         let title = "Fixture";
         let mut focus = Focus::default();
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             // Model a rejected old pointer selection on a different option.
             focus.current = Some(properties_dropdown_option_id(title, 2));
             focus.begin(ui, None, true);
@@ -17139,12 +17212,13 @@ mod tests {
             let result = primitives::sp_dropdown_overlay(ui, &mut focus, screen, title,
                 &["Default", "Enable", "Disable"], 1, 1.0);
             assert!(matches!(result, SpDropdownOutcome::Open));
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
     fn w21_manage_uninstall_focus_has_no_fade_until_the_real_list_scrolls() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let model = sample_game_gear_model(false, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1008.0));
@@ -17167,7 +17241,7 @@ mod tests {
                 assert_eq!(draw_gear_menu(&mut state, ui, screen, 1.8, now, 0.0, &model), (None, false));
                 assert!(state.focus.exists(focus_id));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             out.shapes
         };
         let fade_at_bottom = |shapes: &[egui::epaint::ClippedShape]| shapes.iter().any(|item|
@@ -17187,6 +17261,7 @@ mod tests {
     #[test]
     fn w17_manage_keeps_local_privacy_visible_inline_and_one_scrollbar() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let model = sample_game_gear_model(false, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1008.0));
@@ -17201,7 +17276,7 @@ mod tests {
             assert_eq!(draw_gear_menu(&mut state, ui, screen, 1.8, 1.0, 0.0, &model), (None, false));
             assert!(state.focus.exists(gear_row_id(model.app_id, GearMenuView::Manage, "private", 1)));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let lookup = |label| out.shapes.iter().find_map(|s| match &s.shape {
             egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
             _ => None,
@@ -17218,6 +17293,7 @@ mod tests {
     #[test]
     fn w14_manage_keeps_parent_visible_but_only_registers_child_on_wide_screen() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let model = sample_game_gear_model(false, true);
         let root = build_gear_menu_rows(&model, GearMenuView::Root);
@@ -17244,7 +17320,7 @@ mod tests {
                 assert!(!live.focus.exists(gear_row_id(440, GearMenuView::Root, "favorite", 0)));
                 assert!(live.focus.exists(gear_row_id(440, GearMenuView::Manage, "hide", 0)));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let labels = collect_text_strings(&out.shapes);
             assert_eq!(labels.iter().any(|l| l == t!("Add to Favorites")), expect_side);
             assert!(!live.handle_press(Press::B, 2.1));
@@ -17324,6 +17400,7 @@ mod tests {
     #[test]
     fn w11_gear_game_title_is_centered_above_the_root_panel() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 680.0));
         let model = sample_game_gear_model(false, true);
@@ -17331,7 +17408,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             assert_eq!(draw_gear_menu(&mut state, ui, screen, 1.0, 2.0, 0.0, &model), (None, false));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let title = out.shapes.iter().find_map(|clipped| match &clipped.shape {
             egui::Shape::Text(text) if text.galley.text() == model.title.as_str() => {
                 Some(Rect::from_min_size(text.pos, text.galley.size()))
@@ -17351,6 +17428,7 @@ mod tests {
     #[test]
     fn w11_gear_remove_cancel_and_developer_draw_through_existing_actions() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 680.0));
         let model = sample_game_gear_model(false, true);
@@ -17359,9 +17437,9 @@ mod tests {
             frame_nr += 1;
             let now = 2.0 + f64::from(frame_nr) / 60.0;
             let mut actual = (None, false);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
                 actual = draw_gear_menu(state, ui, screen, 1.0, now, 0.0, &model);
-            }).textures_delta.clear();
+            }));
             actual
         };
         let mut state = GameGearMenuState::new(440, 1.0);
@@ -17407,13 +17485,14 @@ mod tests {
     }
 
     fn draw_collection_gear_test_frame(
-        ctx: &egui::Context, state: &mut GameGearMenuState, model: &GameGearMenuModel, now: f64,
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        state: &mut GameGearMenuState, model: &GameGearMenuModel, now: f64,
     ) -> (Option<GameGearAction>, bool) {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 680.0));
         let mut actual = (None, false);
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+        textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
             actual = draw_gear_menu(state, ui, screen, 1.0, now, 0.0, model);
-        }).textures_delta.clear();
+        }));
         actual
     }
 
@@ -17421,6 +17500,7 @@ mod tests {
     fn tc7_gear_collection_focus_keeps_the_same_group_across_reorder() {
         for view in [GearMenuView::AddToCollection, GearMenuView::RemoveFromCollection] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             paint::set_reduced_motion_ctx(&ctx, true);
             let mut model = sample_game_gear_model(false, true);
             let mut other = model.local_collections[0].clone();
@@ -17432,12 +17512,12 @@ mod tests {
             let mut state = GameGearMenuState::new(model.app_id, 1.0);
             state.view = view;
             state.focus.current = Some(focused);
-            assert_eq!(draw_collection_gear_test_frame(&ctx, &mut state, &model, 2.0), (None, false));
+            assert_eq!(draw_collection_gear_test_frame(&ctx, &mut textures, &mut state, &model, 2.0), (None, false));
 
             // Equal labels and counts are not identities; only the group key is.
             model.local_collections.swap(0, 1);
             assert!(!state.handle_press(Press::A, 2.1));
-            assert_eq!(draw_collection_gear_test_frame(&ctx, &mut state, &model, 2.1), (
+            assert_eq!(draw_collection_gear_test_frame(&ctx, &mut textures, &mut state, &model, 2.1), (
                 Some(GameGearAction::ToggleLocalCollection { app_id: model.app_id, group_key: 7, member: false }),
                 view == GearMenuView::RemoveFromCollection,
             ));
@@ -17449,6 +17529,7 @@ mod tests {
     fn tc7_gear_collection_retirement_drops_pending_direction_and_activation() {
         for dir in [None, Some(Dir::Down)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             paint::set_reduced_motion_ctx(&ctx, true);
             let mut model = sample_game_gear_model(false, true);
             let mut other = model.local_collections[0].clone();
@@ -17459,12 +17540,12 @@ mod tests {
             let mut state = GameGearMenuState::new(model.app_id, 1.0);
             state.view = view;
             state.focus.current = Some(gear_rendered_row_id(&model, view, &rows[0], 0));
-            assert_eq!(draw_collection_gear_test_frame(&ctx, &mut state, &model, 2.0), (None, false));
+            assert_eq!(draw_collection_gear_test_frame(&ctx, &mut textures, &mut state, &model, 2.0), (None, false));
 
             model.local_collections.remove(0);
             if let Some(dir) = dir { assert!(!state.handle_press(Press::Move(dir), 2.1)); }
             assert!(!state.handle_press(Press::A, 2.1));
-            assert_eq!(draw_collection_gear_test_frame(&ctx, &mut state, &model, 2.1), (None, false));
+            assert_eq!(draw_collection_gear_test_frame(&ctx, &mut textures, &mut state, &model, 2.1), (None, false));
             assert_eq!(state.view, view);
             assert!(!state.focus.take_press());
             let survivor = build_gear_menu_rows(&model, view);
@@ -17472,7 +17553,7 @@ mod tests {
 
             // Only a new edge after the replacement has been painted may act.
             assert!(!state.handle_press(Press::A, 2.2));
-            assert_eq!(draw_collection_gear_test_frame(&ctx, &mut state, &model, 2.2), (
+            assert_eq!(draw_collection_gear_test_frame(&ctx, &mut textures, &mut state, &model, 2.2), (
                 Some(GameGearAction::ToggleLocalCollection { app_id: model.app_id, group_key: 8, member: false }),
                 true,
             ));
@@ -17525,17 +17606,18 @@ mod tests {
             let list = super::super::modals::FlatContextList::new(bounds, scale);
             let (_, child) = gear_manage_side_layout(bounds, list, &root, manage_index, &rows).unwrap();
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
             paint::set_reduced_motion_ctx(&ctx, true);
             let mut state = w29_gear_fixture(&model, GearMenuView::Manage, "hide");
             let mut now = 1.0;
             let mut frame = |state: &mut GameGearMenuState| {
                 now += 0.1;
-                ctx.run_ui(egui::RawInput {
+                textures.finish(&mut ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), time: Some(now), ..Default::default()
                 }, |ui| {
                     assert_eq!(draw_gear_menu(state, ui, screen, scale, now, 0.0, &model), (None, false));
-                }).textures_delta.clear();
+                }));
             };
             frame(&mut state);
             let w = state.input_guard.observed.iter().find(|w| w.id == uninstall)
@@ -17589,6 +17671,7 @@ mod tests {
     fn w29_gear_manage_partial_and_motion_only_reveal_fresh_pad_once() {
         let model = sample_game_gear_model(false, true);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let mut state = w29_gear_fixture(&model, GearMenuView::Manage, "hide");
@@ -17598,10 +17681,10 @@ mod tests {
             now += 0.1;
             if press { assert!(!state.handle_press(Press::A, now)); }
             let mut result = (None, false);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
                 ui.set_clip_rect(parent);
                 result = draw_gear_menu(state, ui, screen, 1.5, now, 0.0, &model);
-            }).textures_delta.clear();
+            }));
             result
         };
         assert_eq!(frame(&mut state, screen, false), (None, false));
@@ -17663,15 +17746,16 @@ mod tests {
         model.detail_gear = true;
         model.favorite = true;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let mut state = w29_gear_fixture(&model, GearMenuView::Root, "favorite");
         for (now, confirm) in [(1.1, false), (1.2, false), (1.3, true)] {
             if confirm { assert!(!state.handle_press(Press::A, now)); }
             let mut result = (None, false);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
                 result = draw_gear_menu(&mut state, ui, screen, 1.5, now, 0.0, &model);
-            }).textures_delta.clear();
+            }));
             assert_eq!(state.footer_back_label(i18n::Lang::SimplifiedChinese), "返回");
             assert_eq!(result, (confirm.then_some(GameGearAction::ToggleFavorite(model.app_id)), confirm));
         }
@@ -17681,6 +17765,7 @@ mod tests {
     fn w29_gear_root_favorite_and_manage_need_actual_fresh_confirm() {
         let model = sample_game_gear_model(false, true);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let mut now = 1.0;
@@ -17688,9 +17773,9 @@ mod tests {
             now += 0.1;
             if confirm { assert!(!state.handle_press(Press::A, now)); }
             let mut result = (None, false);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
                 result = draw_gear_menu(state, ui, screen, 1.5, now, 0.0, &model);
-            }).textures_delta.clear();
+            }));
             result
         };
         let mut favorite = w29_gear_fixture(&model, GearMenuView::Root, "favorite");
@@ -17720,8 +17805,9 @@ mod tests {
                 volume: None },
         });
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let view = GearMenuView::Manage;
             let local = cached_gear_rows(ui, &model, view);
             let private = local.rows.iter().find(|row| row.key == "private").unwrap().clone();
@@ -17739,7 +17825,7 @@ mod tests {
             let cached = cached_gear_rows(ui, &model, view);
             assert!(std::sync::Arc::ptr_eq(&local, &cached));
             assert!(cached.rows.iter().all(|row| row.key != "account_privacy"));
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
@@ -17759,6 +17845,7 @@ mod tests {
         let status = AccountPrivacyStatus::Ready { private: false, dlc: 1, mixed: false };
         state.account_privacy_projection = Some((status, 3, true));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let mut now = 1.0;
@@ -17766,9 +17853,9 @@ mod tests {
             now += 0.1;
             if confirm { assert!(!state.handle_press(Press::A, now)); }
             let mut result = (None, false);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
                 result = draw_gear_menu(state, ui, screen, 1.0, now, 0.0, &model);
-            }).textures_delta.clear();
+            }));
             result
         };
         assert_eq!(render(&mut state, true), (None, false)); // no opening-frame action
@@ -17787,6 +17874,7 @@ mod tests {
     fn w29_gear_actual_touch_never_emits_pad_receipt_and_login_retires_visit() {
         let model = sample_game_gear_model(false, true);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let mut state = w29_gear_fixture(&model, GearMenuView::Manage, "private");
@@ -17794,9 +17882,9 @@ mod tests {
         let mut frame = |state: &mut GameGearMenuState, events: Vec<egui::Event>| {
             now += 0.1;
             let mut result = (None, false);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() }, |ui| {
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() }, |ui| {
                 result = draw_gear_menu(state, ui, screen, 1.5, now, 0.0, &model);
-            }).textures_delta.clear();
+            }));
             result
         };
         assert_eq!(frame(&mut state, vec![]), (None, false));
@@ -17824,6 +17912,7 @@ mod tests {
     fn w52_gear_unowned_touch_release_cannot_steal_manage_focus() {
         let model = sample_game_gear_model(false, true);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -17834,11 +17923,11 @@ mod tests {
         let mut frame = |state: &mut GameGearMenuState, events| {
             now += 0.1;
             let mut result = (None, false);
-            ctx.run_ui(egui::RawInput {
+            textures.finish(&mut ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(now), events, ..Default::default()
             }, |ui| {
                 result = draw_gear_menu(state, ui, screen, 1.5, now, 0.0, &model);
-            }).textures_delta.clear();
+            }));
             result
         };
         for _ in 0..2 {
@@ -17878,6 +17967,7 @@ mod tests {
             },
         });
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         paint::set_reduced_motion_ctx(&ctx, true);
         let mut state = w29_gear_fixture(&model, GearMenuView::Root, "host_cancel_launch");
@@ -17887,11 +17977,11 @@ mod tests {
             now += 0.1;
             if confirm { assert!(!state.handle_press(Press::A, now)); }
             let mut result = (None, false);
-            ctx.run_ui(egui::RawInput {
+            textures.finish(&mut ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(now), ..Default::default()
             }, |ui| {
                 result = draw_gear_menu(state, ui, screen, 1.8, now, 0.0, model);
-            }).textures_delta.clear();
+            }));
             result
         };
         assert_eq!(frame(&mut state, &model, false), (None, false));
@@ -17918,6 +18008,7 @@ mod tests {
         let mut model = sample_game_gear_model(false, true);
         model.gap6_keyboard_play = Some(true);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         paint::set_reduced_motion_ctx(&ctx, true);
         let mut state = w29_gear_fixture(&model, GearMenuView::Root, "play_ready");
@@ -17927,11 +18018,11 @@ mod tests {
             now += 0.1;
             if confirm { assert!(!state.handle_press(Press::A, now)); }
             let mut action = (None, false);
-            ctx.run_ui(egui::RawInput {
+            textures.finish(&mut ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(now), ..Default::default()
             }, |ui| {
                 action = draw_gear_menu(state, ui, screen, 1.8, now, 0.0, model);
-            }).textures_delta.clear();
+            }));
             action
         };
         assert_eq!(frame(&mut state, &model, true), (None, false), "no pre-paint launch");
@@ -17958,6 +18049,7 @@ mod tests {
             ("developer", t!("Developer"), None),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
             paint::set_reduced_motion_ctx(&ctx, true);
             let view = if key == "developer" { GearMenuView::Root } else { GearMenuView::Manage };
@@ -17978,9 +18070,9 @@ mod tests {
             let mut settled = false;
             for _ in 0..8 {
                 now += 0.1;
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() }, |ui| {
+                textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() }, |ui| {
                     assert_eq!(draw_gear_menu(&mut state, ui, screen, 1.0, now, 0.0, &model), (None, false));
-                }).textures_delta.clear();
+                }));
                 assert_eq!(state.focus.current, Some(submenu_focus));
                 assert!(!state.take_accepted_confirm(), "revealing cannot emit {key}");
                 if view != GearMenuView::Manage || state.input_guard.observed.iter().any(|w|
@@ -17999,7 +18091,7 @@ mod tests {
                 assert_eq!(close, expected.is_some());
                 actual = action;
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let labels = collect_text_strings(&out.shapes);
             assert!(labels.iter().any(|s| s == label));
             if view == GearMenuView::Manage {
@@ -18029,6 +18121,7 @@ mod tests {
     #[test]
     fn properties_recording_and_customization_tabs_paint_and_accept_controller_input() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
         let layout = compute_properties_layout(view, 1.0);
@@ -18040,7 +18133,7 @@ mod tests {
                 assert_eq!(paint_properties_left_rail(ui, &mut focus, layout, (440, "Fixture"), GamePropertiesTab::General, &GamePropertiesTab::ALL,
                     false, (1.0, 1.0), RailProfile::Existing), Some(tab));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let labels = collect_text_strings(&out.shapes);
             assert!(labels.iter().any(|s| s == t!("Game Recording")));
             assert!(labels.iter().any(|s| s == t!("Customization")));
@@ -18141,6 +18234,7 @@ mod tests {
     fn w52_properties_auto_root_rail_uses_actual_reserved_top_not_double_delta() {
         use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
         let body=Rect::from_min_max(pos2(0.0,56.8),pos2(1920.0,1021.0));
@@ -18164,10 +18258,10 @@ mod tests {
             assert!(layout.nav_rect.contains_rect(row));
             assert!(!row.contains(row.right_center()+vec2(1.0,0.0)));
         });
-        out.textures_delta.clear();
-        ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+        textures.finish(&mut out);
+        textures.finish(&mut ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             assert!(properties_auto_root_scale(ui,body,true,true).is_none());
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
@@ -18192,6 +18286,7 @@ mod tests {
 
         // Verify left rail geometry against tb1d2.properties.* goldens (48 CSS title, 92 CSS first row, 42 CSS pitch).
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let tabs = visible_property_tabs(false, false);
         let mut focus = Focus::default();
@@ -18208,7 +18303,7 @@ mod tests {
             );
             first_row = ui.ctx().read_response(GamePropertiesTab::General.id()).unwrap().rect;
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!((first_row.top() - 92.0 * 1.42).abs() < 0.05);
         assert!((first_row.height() - 42.0 * 1.42).abs() < 0.05);
         let title_pos = out.shapes.iter().find_map(|sh| match &sh.shape {
@@ -18239,6 +18334,7 @@ mod tests {
     #[test]
     fn w91_odin_wide_properties_card_helpers_invert_on_focus_and_resist_tiny_rects() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -18268,7 +18364,7 @@ mod tests {
             assert_eq!(ui.ctx().read_response(drop_id).unwrap().interact_rect, r1);
             assert_eq!(ui.ctx().read_response(act_id).unwrap().interact_rect, r2);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         // Focused dropdown card uses SETTINGS_FOCUS_END and inverts its well to FOCUS_BG.
         assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
             if r.rect == r1 && r.fill == SpPalette::SETTINGS_FOCUS_END)));
@@ -18284,6 +18380,7 @@ mod tests {
     #[test]
     fn w92_app_properties_15_page_cards_have_zero_hairlines_and_gpfocus_parity() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -18294,7 +18391,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_properties_card_info(ui, card, screen, "Size on disk", "1.63 GB", s);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
             if r.rect == card && r.fill == SpPalette::GREYNEUTRAL_6)));
         assert!(!out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::LineSegment { .. })),
@@ -18308,7 +18405,7 @@ mod tests {
             );
             assert!((end_y - (first.top() + 2.0 * first.height())).abs() < 0.01);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let dividers = out.shapes.iter().filter(|sh| matches!(&sh.shape, egui::Shape::LineSegment { .. })).count();
         assert_eq!(dividers, 1, "2-row Performance card must emit exactly 1 internal divider");
 
@@ -18324,7 +18421,7 @@ mod tests {
                 "Background downloads", Some("Allow downloads while running?"), "Pause", None, None, form,
             );
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
             if r.fill == SpPalette::SETTINGS_FOCUS_END)));
         assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Text(t)
@@ -18340,7 +18437,7 @@ mod tests {
                 ui, &mut focus, dd_id, dd_card, screen, "Override", Some("Requires restart"), "Default", s,
             );
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let well_rect = out.shapes.iter().find_map(|sh| match &sh.shape {
             egui::Shape::Rect(r) if r.fill == Color32::from_rgb(0x44, 0x46, 0x4d) => Some(r.rect),
             _ => None,
@@ -18401,6 +18498,7 @@ mod tests {
         use general_fold::{Band, Fold};
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             for (scale, width) in [(1.0, 370.0), (1.42, 310.0), (1.5, 260.0)] {
                 let form = Fold { left: 123.0, top: 46.0, width, s: scale };
@@ -18423,7 +18521,7 @@ mod tests {
                 assert!((extent + form.top - lower.top - lower.height()).abs() < 0.01);
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -18470,6 +18568,7 @@ mod tests {
 
         for scale in [1.0, 1.15, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 900.0));
             let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -18492,7 +18591,7 @@ mod tests {
                 assert!(hit.width() >= 44.0 && hit.height() >= 44.0);
                 assert!(form.after_quota(retry.rect).rect(general_fold::Band::Launch).top() > hit.bottom());
             });
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
         }
     }
 
@@ -18544,6 +18643,7 @@ mod tests {
             PropertiesQuotaReadout, PropertiesQuotaReadStatus::Finished};
         for s in [1.0, 1.15, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 700.0));
             let clip = Rect::from_min_max(pos2(20.0, 20.0), pos2(940.0, 600.0));
@@ -18575,10 +18675,10 @@ mod tests {
                     assert!(focused.min.distance(rect.min) < 0.01 && focused.max.distance(rect.max) < 0.01);
                     assert_eq!(ui.ctx().read_response(id).is_some(), clip.contains_rect(rect));
                 });
+                textures.finish(&mut out);
                 let painted = out.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Text(text) if text.galley.text() == label));
                 assert_eq!(painted, clip.contains_rect(rect));
-                out.textures_delta.clear();
                 acted
             };
             let at = pos2(row.center().x, clip.bottom() - 4.0);
@@ -18611,6 +18711,7 @@ mod tests {
             PropertiesQuotaReadout, PropertiesQuotaReadStatus::Finished};
         for s in [1.0, 1.15, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 900.0));
             let form = general_fold::Fold { left: 30.0, top: -100.0, width: 800.0, s };
             let base = form.rect(general_fold::Band::Quota);
@@ -18636,7 +18737,7 @@ mod tests {
                     acted = guarded_complete_property_row(ui, &mut focus, id, rect, screen, Some(scope),
                         |ui, focus| general_fold::launch(ui, focus, id, rect, screen, "fixture", false, s));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 acted
             };
             let point = overlap.center();
@@ -18660,6 +18761,7 @@ mod tests {
         let row = Id::unique("w41-cloud-switch-fixture");
         for layout in [GeneralCloudSwitchLayout::Compact, GeneralCloudSwitchLayout::Odin, GeneralCloudSwitchLayout::Classic] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             let mut writes = 0;
             let point = rect.center();
@@ -18692,12 +18794,12 @@ mod tests {
                         assert_eq!(focus.controller_press_on(row), had_confirm);
                     }
                 });
+                textures.finish(&mut out);
                 if let Some(reason) = reason {
                     assert_eq!(writes, 0);
                     let ink = collect_text_strings(&out.shapes);
                     assert!(ink.iter().any(|line| line == reason));
                 }
-                out.textures_delta.clear();
             }
             assert_eq!(writes, 1);
         }
@@ -18714,6 +18816,7 @@ mod tests {
             GeneralCloudSwitchLayout::Classic]
         {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
             let mut focus = Focus::default();
             focus.current = Some(first);
@@ -18737,7 +18840,7 @@ mod tests {
                     assert_eq!(focus.current, Some(expected));
                     assert_eq!(focus.exists(row), registered);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 wrote
             };
             // The offscreen logical row is reachable, even before any write
@@ -18753,6 +18856,7 @@ mod tests {
     #[test]
     fn ui_w06_properties_internal_toggle_is_actionable_even_without_a_resolution_override() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let clip = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let rect = Rect::from_min_size(pos2(250.0, 300.0), vec2(850.0, 46.0));
         let id = Id::unique(("bp-manage-resolution-internal", 42_u32));
@@ -18764,13 +18868,13 @@ mod tests {
                 let mut focus = Focus::default();
                 focus.current = Some(id);
                 for press in [false, true] {
-                    ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                    textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
                         focus.begin(ui, None, press);
                         let hit = paint_internal_display_toggle(ui, &mut focus, id, rect, clip, cfg.apply_resolution_to_internal, 1.0, compact, odin);
                         assert!(focus.exists(id));
                         assert_eq!(hit, press);
                         if hit { cfg.apply_resolution_to_internal = !cfg.apply_resolution_to_internal; }
-                    }).textures_delta.clear();
+                    }));
                 }
                 assert!(cfg.apply_resolution_to_internal);
                 assert_eq!(cfg.resolution_override, resolution);
@@ -18851,6 +18955,7 @@ mod tests {
     #[test]
     fn w52_steam_input_dropdown_150_bottom_cancel_and_back_restore_own_selector() {
         let ctx = w09_h6_picker_context();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 450.0));
         // Force the real D01 painter to scroll down to its trailing Cancel row.
         let bounds = Rect::from_min_max(pos2(0.0, 88.0), pos2(800.0, 323.0));
@@ -18869,7 +18974,7 @@ mod tests {
                 let (rect, _) = focus.focused().expect("the trailing Cancel is in the visible focus geometry");
                 assert!(bounds.contains_rect(rect) && rect.height() >= 48.0 * 1.5 - 0.1);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
 
         let mut bp = BigPicture::default();
@@ -18926,6 +19031,7 @@ mod tests {
     #[test]
     fn ui_w25_busy_preference_never_opens_and_requires_fresh_controller_or_pointer_input() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let clip = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 480.0));
         let rect = Rect::from_min_size(pos2(30.0, 40.0), vec2(700.0, 64.0));
         let id = Id::new("ui-w25-test-preference");
@@ -18965,7 +19071,7 @@ mod tests {
                 });
                 assert!(focus.exists(id), "only the help row or an enabled control is navigable");
             });
-            drawn.textures_delta.clear();
+            textures.finish(&mut drawn);
             let labels = drawn.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
                 _ => None,
@@ -18992,6 +19098,7 @@ mod tests {
     #[test]
     fn ui_w25_unverified_internal_display_has_no_selected_switch_or_input_target() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let clip = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 480.0));
         let rect = Rect::from_min_size(pos2(30.0, 40.0), vec2(700.0, 46.0));
         let id = Id::new("ui-w25-test-readonly-switch");
@@ -19006,7 +19113,7 @@ mod tests {
             assert_eq!(focus.current, None);
             assert!(!focus.take_press());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
             if text.galley.job.text == "Not verified")));
         assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(_))),
@@ -19068,6 +19175,7 @@ mod tests {
     fn m26b_disabled_language_has_dropdown_face_and_reason_but_no_target() {
         let size = 1.5;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 550.0));
         let id = Id::new("m26b-disabled-language");
@@ -19087,7 +19195,7 @@ mod tests {
                 assert!(!focus.exists(id));
                 assert!(ui.ctx().read_response(id).is_none());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(collect_text_strings(&out.shapes).iter().any(|text| text == reason));
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
                 if rect.fill == Color32::from_rgb(0x44, 0x46, 0x4d))));
@@ -19107,6 +19215,7 @@ mod tests {
             supported_languages: vec!["schinese".into()], ..unsupported.clone()
         };
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
         let rect = Rect::from_min_size(pos2(20.0, 40.0), vec2(480.0, 64.0));
         let row = Id::unique(("bp-manage-language", 42_u32));
@@ -19127,7 +19236,7 @@ mod tests {
             assert!(!tabs.contains(&GamePropertiesTab::Feedback));
             let mut focus = Focus::default();
             focus.current = Some(row); // stale remembered focus after capability loss
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.begin(ui, None, true);
                 let action = paint_property_language_entry(ui, &mut focus, row, rect, screen,
                     "fixture", None, 1.0, access, true);
@@ -19135,7 +19244,7 @@ mod tests {
                 if expected != Select {
                     assert!(!action, "an unavailable or read-only row cannot open the native selector");
                 }
-            }).textures_delta.clear();
+            }));
         }
     }
 
@@ -19166,6 +19275,7 @@ mod tests {
     fn w52ae_properties_rail_registers_only_available_routes_for_every_capability_set() {
         use GamePropertiesTab::*;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let layout = compute_properties_layout(screen, 1.0);
         for mask in 0..8 {
@@ -19179,14 +19289,14 @@ mod tests {
             };
             let mut focus = Focus::default();
             focus.current = Some(General.id());
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.begin(ui, None, false);
                 assert_eq!(paint_properties_left_rail(ui, &mut focus, layout, (42, "Fixture"),
                     General, tabs, false, (1.0, 1.0), RailProfile::Existing), None);
                 for tab in GamePropertiesTab::ROUTES {
                     assert_eq!(focus.exists(tab.id()), expected(tab), "{tab:?}, mask {mask}");
                 }
-            }).textures_delta.clear();
+            }));
         }
     }
 
@@ -19194,6 +19304,7 @@ mod tests {
     fn w52ae_properties_clears_pending_a_when_a_capability_disappears() {
         use GamePropertiesTab::*;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let layout = compute_properties_layout(screen, 1.0);
         let tabs = visible_property_tabs(false, false);
@@ -19207,7 +19318,7 @@ mod tests {
             (General, General.id(), None, PropertyLanguageAccess::Select, General, false),
         ] {
             let mut focus = Focus::default();
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let mut active = previous;
                 focus.current = Some(focused);
                 focus.begin(ui, direction, true);
@@ -19218,7 +19329,7 @@ mod tests {
                     active, tabs, false, (1.0, 1.0), RailProfile::Existing);
                 assert_eq!(selection, (!blocked).then_some(fallback));
                 assert_eq!(focus.take_first_page_entry(), !blocked);
-            }).textures_delta.clear();
+            }));
         }
     }
 
@@ -19226,6 +19337,7 @@ mod tests {
     fn w52ae_properties_performance_paints_status_without_a_control() {
         use client::perf_profile::{FpsLimit, OverlayLevel, PerformanceProfile, ProfileScope, ScalingFilter, ScalingMode};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
         let first = Rect::from_min_size(pos2(20.0, 30.0), vec2(850.0, 48.0));
         let profile = PerformanceProfile {
@@ -19248,6 +19360,7 @@ mod tests {
                 assert_eq!(focus.current, Some(GamePropertiesTab::General.id()));
                 assert!(focus.take_press(), "a read-only diagnostic cannot consume A");
             });
+            textures.finish(&mut out);
             let labels = collect_text_strings(&out.shapes);
             assert!(labels.iter().any(|text| text == value), "{state:?}");
             for label in [t!("FPS limit"), t!("Performance overlay level"), t!("Scaling mode"),
@@ -19259,13 +19372,13 @@ mod tests {
                 else { t!("Read-only").to_owned() };
             assert!(labels.iter().any(|text| text == t!("Status")));
             assert!(labels.iter().any(|text| text == &status));
-            out.textures_delta.clear();
         }
     }
 
     #[test]
     fn w52ag_language_entrance_drops_old_a_until_same_visible_row_is_shown() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
         let rect = Rect::from_min_size(pos2(20.0, 30.0), vec2(480.0, 64.0));
         let row = Id::unique(("bp-manage-language", 42_u32));
@@ -19294,7 +19407,7 @@ mod tests {
             (Some(changed_choices), screen, true, false, false, false),
             (Some(changed_choices), screen, true, false, true, true),
         ] {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.current = Some(row);
                 focus.begin(ui, None, pressed);
                 focus.moved = moved;
@@ -19307,11 +19420,11 @@ mod tests {
                 let opened = paint_property_language_entry(ui, &mut focus, row, rect, clip,
                     "Fixture", None, 1.0, PropertyLanguageAccess::Select, ready);
                 assert_eq!(opened, expected_open);
-            }).textures_delta.clear();
+            }));
         }
         // Skipping Properties entirely must also lose readiness on return.
         for _ in 0..2 {
-            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+            textures.finish(&mut ctx.run_ui(egui::RawInput::default(), |_| {}));
         }
         assert!(!property_language_ready(&ctx, Some(changed_choices)));
         retire_property_language(&ctx);
@@ -19321,23 +19434,25 @@ mod tests {
     #[test]
     fn w52ag_language_body_focus_is_retired_on_other_passive_tab() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let tabs = visible_property_tabs(false, false);
         let row = Id::unique(("bp-manage-language", 42_u32));
         let mut focus = Focus::default();
         let mut active = GamePropertiesTab::Customization;
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        textures.finish(&mut ctx.run_ui(egui::RawInput::default(), |ui| {
             focus.current = Some(row);
             focus.begin(ui, None, true);
             assert!(reconcile_property_focus(&mut focus, &mut active, tabs, row, PropertyLanguageAccess::Select));
             assert_eq!(active, GamePropertiesTab::Customization);
             assert_eq!(focus.current, Some(active.id()));
             assert!(!focus.take_press());
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
     fn w52ah_language_entrance_quarantines_pointer_release_across_scope_change() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
         let rect = Rect::from_min_size(pos2(20.0, 30.0), vec2(480.0, 64.0));
         let row = Id::unique(("bp-manage-language", 42_u32));
@@ -19366,7 +19481,7 @@ mod tests {
             (Some(new), vec![pointer(false)], false, false),
             (Some(new), vec![], true, false),
         ].into_iter().enumerate() {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(i as f64 * 0.2),
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(i as f64 * 0.2),
                 events, ..Default::default() }, |ui| {
                 focus.begin(ui, None, false);
                 let mut painted = false;
@@ -19376,7 +19491,7 @@ mod tests {
                 let opened = paint_property_language_entry(ui, &mut focus, row, rect, screen,
                     "Fixture", None, 1.0, PropertyLanguageAccess::Select, ready);
                 assert_eq!(opened, expected_open, "frame {i}");
-            }).textures_delta.clear();
+            }));
         }
     }
 
@@ -19402,11 +19517,12 @@ mod tests {
     #[test]
     fn w52ah_language_entrance_cannot_accept_a_transferred_during_registration() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
         let rect = Rect::from_min_size(pos2(20.0, 30.0), vec2(480.0, 64.0));
         let row = Id::unique(("bp-manage-language", 42_u32));
         let mut focus = Focus::default();
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             focus.current = Some(GamePropertiesTab::General.id());
             focus.begin(ui, None, true);
             assert!(!focus.moved);
@@ -19416,7 +19532,7 @@ mod tests {
             assert_eq!(focus.current, Some(row));
             assert!(focus.moved);
             assert!(!focus.take_press());
-        }).textures_delta.clear();
+        }));
     }
 
     fn requested_performance_token(ctx: &egui::Context, scope: PerformanceReadScope) -> u64 {
@@ -19445,6 +19561,7 @@ mod tests {
     #[test]
     fn w52af_performance_readback_is_bound_to_owner_app_visit_and_continuous_paint() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let initial = (7, 42, 100);
         let mut previous = (initial, requested_performance_token(&ctx, initial));
         // Each tuple changes only one identity component.
@@ -19456,7 +19573,7 @@ mod tests {
             previous = (scope, token);
         }
         // Same route on the next visible frame is a single read, not polling.
-        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        textures.finish(&mut ctx.run_ui(egui::RawInput::default(), |_| {}));
         assert_eq!(begin_property_performance_read(&ctx, previous.0), PerformanceRead::Display(PropertyPerformance::Loading));
         assert!(finish_property_performance_read(&ctx, previous.0, previous.1, PropertyPerformance::NotSaved));
         assert_eq!(begin_property_performance_read(&ctx, previous.0), PerformanceRead::Display(PropertyPerformance::NotSaved));
@@ -19464,7 +19581,7 @@ mod tests {
         // page timestamp/cached scope cannot authorize that old sample on return.
         let frame = ctx.cumulative_frame_nr();
         for _ in 0..2 {
-            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+            textures.finish(&mut ctx.run_ui(egui::RawInput::default(), |_| {}));
         }
         assert!(!performance_contiguous(frame, ctx.cumulative_frame_nr()));
         let restarted = requested_performance_token(&ctx, previous.0);
@@ -19474,7 +19591,7 @@ mod tests {
         // A blocked, still-running reader can finish after an unrelated page
         // has been drawn; discard the stale Loading entry itself.
         for _ in 0..2 {
-            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+            textures.finish(&mut ctx.run_ui(egui::RawInput::default(), |_| {}));
         }
         assert!(!finish_property_performance_read(&ctx, previous.0, restarted, PropertyPerformance::NotSaved));
         assert!(ctx.data(|d| d.get_temp::<ScopedPerformance>(property_performance_key())).is_none());
@@ -19500,12 +19617,13 @@ mod tests {
     }
 
     fn w52as_controller_properties_request(
-        ctx: &egui::Context, bp: &mut BigPicture, tab: GamePropertiesTab,
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        bp: &mut BigPicture, tab: GamePropertiesTab,
     ) {
         bp.stack.push(Page::Controller(42));
-        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+        textures.finish(&mut ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             open_controller_properties(bp, ui, 7, 42, tab, 1.0);
-        }).textures_delta.clear();
+        }));
         assert_eq!(bp.page(), Page::GameManage(42));
     }
 
@@ -19513,19 +19631,20 @@ mod tests {
     fn w52as_controller_properties_destination_survives_refresh_without_reusing_confirm() {
         for tab in [GamePropertiesTab::Controller, GamePropertiesTab::Compatibility] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut bp = BigPicture::default();
             bp.manage.app_id = Some(42);
             bp.manage.property_tab = tab; // What the old navigation set before open().
-            w52as_controller_properties_request(&ctx, &mut bp, tab);
+            w52as_controller_properties_request(&ctx, &mut textures, &mut bp, tab);
             assert_eq!(bp.manage.app_id, None);
             bp.manage.refresh_if_needed(42, None, &[], false);
             assert_eq!(bp.manage.property_tab, GamePropertiesTab::General);
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            textures.finish(&mut ctx.run_ui(egui::RawInput::default(), |ui| {
                 bp.focus.begin(ui, None, true);
                 assert!(restore_properties_destination(&ctx, &mut bp, 7, 42, true));
                 assert_eq!(bp.focus.current, Some(tab.id()));
                 assert!(!bp.focus.take_press());
-            }).textures_delta.clear();
+            }));
             assert_eq!(bp.manage.property_tab, tab);
             bp.manage.property_tab = GamePropertiesTab::General;
             assert!(!restore_properties_destination(&ctx, &mut bp, 7, 42, true));
@@ -19537,8 +19656,9 @@ mod tests {
     fn w52as_controller_properties_destination_discards_wrong_scope_and_expired_frames() {
         for reject in 0..7 {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut bp = BigPicture::default();
-            w52as_controller_properties_request(&ctx, &mut bp, GamePropertiesTab::Controller);
+            w52as_controller_properties_request(&ctx, &mut textures, &mut bp, GamePropertiesTab::Controller);
             let (owner, app) = match reject { 0 => (8, 42), 1 => (7, 43), _ => (7, 42) };
             match reject {
                 2 => {
@@ -19546,7 +19666,7 @@ mod tests {
                     bp.stack[parent] = Page::Controller(43);
                 }
                 3 => bp.page_since = 2.0,
-                4 => for _ in 0..3 { ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear(); },
+                4 => for _ in 0..3 { textures.finish(&mut ctx.run_ui(egui::RawInput::default(), |_| {})); },
                 5 => { bp.stack.pop(); }
                 _ => {}
             }
@@ -19575,6 +19695,7 @@ mod tests {
         assert_eq!(visible_property_tabs(true, true), GamePropertiesTab::ALL);
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let layout = compute_properties_layout(
@@ -19583,7 +19704,7 @@ mod tests {
         let mut focus = Focus::default();
         let mut frame = |s: &[GamePropertiesTab], dir, current| {
             let mut selected = None;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.current = Some(current);
                 focus.begin(ui, dir, false);
                 selected = paint_properties_left_rail(
@@ -19593,7 +19714,7 @@ mod tests {
                     assert_eq!(focus.exists(tab.id()), s.contains(&tab), "{tab:?}");
                 }
                 focus.end(&[GamePropertiesTab::General.id()], GamePropertiesTab::General.id());
-            }).textures_delta.clear();
+            }));
             selected
         };
         assert_eq!(frame(&tabs, None, GamePropertiesTab::Controller.id()), None);
@@ -19612,12 +19733,13 @@ mod tests {
 
         for (scale, expected_h) in [(0.85, 44.0), (44.0 / 48.0, 44.0), (0.95, 45.6)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             paint::set_reduced_motion_ctx(&ctx, true);
             let layout = compute_properties_layout(view, scale);
             let mut focus = Focus::default();
-            let frame = |focus: &mut Focus, time, events| {
+            let mut frame = |focus: &mut Focus, time, events| {
                 let mut result = None;
-                ctx.run_ui(
+                textures.finish(&mut ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(screen),
                         time: Some(time),
@@ -19643,9 +19765,7 @@ mod tests {
                         }
                         focus.end(&[first.id()], first.id());
                     },
-                )
-                .textures_delta
-                .clear();
+                ));
                 result.expect("last tab registered by the properties painter")
             };
 
@@ -19717,14 +19837,15 @@ mod tests {
     #[test]
     fn w08_properties_wheel_over_the_rail_does_not_scroll_another_app_or_the_right_pane() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 400.0));
         let layout = compute_properties_layout(Rect::from_min_max(pos2(0.0, 22.0), pos2(900.0, 378.0)), 1.0);
         let mut focus = Focus::default();
         let inside = layout.nav_rect.center();
         let outside = layout.content_rect.center();
-        let frame = |focus: &mut Focus, tick, app_id, pos, wheel| {
+        let mut frame = |focus: &mut Focus, tick, app_id, pos, wheel| {
             let mut result = (0.0, false);
-            ctx.run_ui(egui::RawInput {
+            textures.finish(&mut ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(tick), events: vec![egui::Event::PointerMoved(pos)], ..Default::default()
             }, |ui| {
                 focus.begin(ui, None, false);
@@ -19735,7 +19856,7 @@ mod tests {
                 let offset = ui.ctx().data(|d| d.get_temp::<PropertiesRailScroll>(id).unwrap().offset);
                 result = (offset, ui.input(|i| i.smooth_scroll_delta.y != 0.0));
                 focus.end(&[GamePropertiesTab::General.id()], GamePropertiesTab::General.id());
-            }).textures_delta.clear();
+            }));
             result
         };
         let _ = frame(&mut focus, 1.0, 440, inside, 0.0);
@@ -19748,15 +19869,16 @@ mod tests {
     #[test]
     fn w08_short_properties_rail_reveals_dpad_tail_with_a_full_click_target() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 400.0));
         let layout = compute_properties_layout(Rect::from_min_max(pos2(0.0, 22.0), pos2(900.0, 378.0)), 1.0);
         let mut focus = Focus::default();
         let mut active = GamePropertiesTab::General;
         let tail = GamePropertiesTab::Customization;
-        let frame = |focus: &mut Focus, active: &mut GamePropertiesTab, frame_nr: u32, dir, events| {
+        let mut frame = |focus: &mut Focus, active: &mut GamePropertiesTab, frame_nr: u32, dir, events| {
             let (mut selected, mut last) = (None, None);
-            ctx.run_ui(egui::RawInput {
+            textures.finish(&mut ctx.run_ui(egui::RawInput {
                 // RawInput::time is in seconds. Adjacent 60 Hz frames model a tap, not a one-second hold.
                 screen_rect: Some(screen), time: Some(f64::from(frame_nr) / 60.0), events, ..Default::default()
             }, |ui| {
@@ -19765,7 +19887,7 @@ mod tests {
                 if let Some(tab) = selected { *active = tab; }
                 focus.end(&[active.id()], active.id());
                 last = ui.ctx().read_response(tail.id());
-            }).textures_delta.clear();
+            }));
             (selected, last)
         };
         assert!(frame(&mut focus, &mut active, 1, None, vec![]).1.is_none());
@@ -19791,6 +19913,7 @@ mod tests {
     #[test]
     fn properties_compatibility_hosts_launch_preview_cleanly_and_soundtrack_is_readonly() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
         let layout = compute_properties_layout(view, 1.0);
@@ -19828,7 +19951,7 @@ mod tests {
                 assert_eq!(action, LaunchPreviewAction::None);
             },
         );
-        out_compat.textures_delta.clear();
+        textures.finish(&mut out_compat);
         let compat_texts = collect_text_strings(&out_compat.shapes);
         assert!(
             compat_texts
@@ -19874,7 +19997,7 @@ mod tests {
                 assert_eq!(action, SoundtrackPropAction::None);
             },
         );
-        out_ost.textures_delta.clear();
+        textures.finish(&mut out_ost);
         let ost_texts = collect_text_strings(&out_ost.shapes);
         assert!(ost_texts.iter().any(|s| s.contains(t!("Browse files"))));
         assert!(ost_texts.iter().any(|s| s.contains(t!("Store Page"))));
@@ -19903,6 +20026,7 @@ mod tests {
         for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
             crate::builtin::with_language(lang, || {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 paint::set_reduced_motion_ctx(&ctx, true);
                 let mut model = sample_game_gear_model(false, true);
                 model.detail_gear = true;
@@ -19930,7 +20054,7 @@ mod tests {
                             );
                         },
                     );
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let (focused_rect, _) = state.focus.focused().expect("focused gear menu row rect");
                     let label = crate::bigpicture::qa_state::lookup_explicit_label(
                         state.focus.current,
@@ -19960,7 +20084,7 @@ mod tests {
                         );
                     },
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let (manage_rect, _) = state.focus.focused().expect("focused manage row rect");
                 let manage_label = crate::bigpicture::qa_state::lookup_explicit_label(
                     state.focus.current,
@@ -19994,6 +20118,7 @@ mod tests {
         for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
             crate::builtin::with_language(lang, || {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 paint::set_reduced_motion_ctx(&ctx, true);
 
                 // Part A: GameManage left rail + Compatibility controls (`bp-manage-compat-tool` & `bp-manage-reset-compat`).
@@ -20047,7 +20172,7 @@ mod tests {
                         focus.end(&[GamePropertiesTab::Compatibility.id()], GamePropertiesTab::Compatibility.id());
                     },
                 );
-                out_props.textures_delta.clear();
+                textures.finish(&mut out_props);
 
                 let (rail_rect, _) = focus.focused().expect("focused Compatibility rail tab");
                 assert_eq!(
@@ -20094,7 +20219,7 @@ mod tests {
                         assert!(matches!(outcome, SpDropdownOutcome::Open));
                     },
                 );
-                out_dd.textures_delta.clear();
+                textures.finish(&mut out_dd);
 
                 let (dd_focused_rect, _) = dd_focus.focused().expect("focused D01 compat option");
                 assert_eq!(
@@ -20140,7 +20265,7 @@ mod tests {
                         assert!(matches!(outcome, SpDropdownOutcome::Open));
                     },
                 );
-                out_res.textures_delta.clear();
+                textures.finish(&mut out_res);
                 let (cancel_rect, _) = res_focus.focused().expect("focused D01 Cancel row");
                 assert_eq!(
                     crate::bigpicture::qa_state::lookup_explicit_label(res_focus.current, cancel_rect).as_deref(),
@@ -20237,6 +20362,7 @@ mod tests {
                     let summary = steam_compat_tool_display_summary(saved, Some("Proton Stable"), discovered);
                     assert_eq!(summary, expected);
                     let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
                     paint::set_reduced_motion_ctx(&ctx, true);
                     let mut focus = Focus::default();
                     let mut out = ctx.run_ui(
@@ -20266,7 +20392,7 @@ mod tests {
                             assert_eq!(outcome, SteamPlayCompatOutcome::default());
                         },
                     );
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let texts = collect_text_strings(&out.shapes);
                     let expected_heading = i18n::steam_loc_or("#Settings_SteamPlay_SteamPlay", "Steam Play");
                     let expected_select = i18n::steam_loc_or("#AppProperties_Compat_SelectTool", "Select compatibility tool");

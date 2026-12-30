@@ -694,6 +694,7 @@ fn w52_soundtrack_summary_registers_exact_a_and_touch_at_narrow_150_percent() {
         (1.5, 268.0, false), (1.5, 268.0, true),
     ] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let art = ctx.load_texture("synthetic album block",
             egui::ColorImage::filled([8, 8], Color32::RED), egui::TextureOptions::NEAREST);
@@ -737,7 +738,7 @@ fn w52_soundtrack_summary_registers_exact_a_and_touch_at_narrow_150_percent() {
                 );
                 assert!(rows.focus.exists(id)); // even clipped: retained for focus reveal
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             intent
         };
         assert_eq!(frame(sliced, old, old, true, true, vec![]), None);
@@ -1730,15 +1731,16 @@ mod tests {
             "Confirm invitation\nLong synthetic friend display name in a synthetic current game with a longer localized title")];
         for scale in [1.0,1.25,1.5] {
             let ctx=egui::Context::default();ui::install_fonts(&ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus=Focus::default();focus.current=Some(lobby_action_id(action));
-            let frame=|focus:&mut Focus,clip,events,serial,pressed|{
+            let mut frame=|focus:&mut Focus,clip,events,serial,pressed|{
                 let mut result=None;
                 let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),events,..Default::default()},|ui|{
                     if result.is_some(){return;}
                     focus.begin(ui,None,pressed);
                     result=Some(draw_lobby_rows(ui,focus,clip,span,80.0,scale,true,Place::Page,serial,&model));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 result.unwrap()
             };
             let first=frame(&mut focus,pane,vec![],1,false);
@@ -1801,12 +1803,13 @@ mod tests {
         for (target_index, scale) in [(119, 1.0), (239, 1.5)] {
             let mut model = w52_long_notice_fixture(240);
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut focus = Focus::default();
             let id = model.items[target_index].id;
             let original = notice_id(id, target_index);
             focus.current = Some(original);
-            let frame = |focus: &mut Focus, model: &NotificationsModel, start, pressed, events, time| {
+            let mut frame = |focus: &mut Focus, model: &NotificationsModel, start, pressed, events, time| {
                 let mut observed = None;
                 let mut output = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), events, time: Some(time), ..Default::default()
@@ -1820,7 +1823,7 @@ mod tests {
                         activity_press_key(ui, ActivityPressDomain::Notice)));
                     observed = Some((action, end, focus.focused().map(|(rect, _)| rect), pictures, held));
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 observed.unwrap()
             };
             let mut start = pane.top();
@@ -1924,6 +1927,7 @@ mod tests {
     #[test]
     fn w52_qam_notice_long_title_measured_fit_and_shallow_action_reveal() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
         let long = "很长的合成通知名WIDEUNBROKEN文字".repeat(20);
@@ -1943,7 +1947,7 @@ mod tests {
                 }
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
 
         // A shallow viewport at 150% can fit one whole 44px action, not
         // the nominal 54px/longer Settings or disclosure row. It remains
@@ -1962,7 +1966,7 @@ mod tests {
                 Place::Page, &model, false, |_, _, _, _| panic!("empty model")).1;
             seen = Some((action, focus.focused().unwrap().0));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let (action, rect) = seen.unwrap();
         assert_eq!(action, None);
         assert!(rect.height() >= paint::MIN_HIT_TARGET_PX && rect.height() <= pane.height());
@@ -1975,7 +1979,7 @@ mod tests {
             neutral = Some(draw_notifications(ui, &mut focus, pane, span, start, 1.5, true,
                 Place::Page, &model, false, |_, _, _, _| panic!("empty model")).1);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(neutral.unwrap(), None);
         let mut settled = None;
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -1985,7 +1989,7 @@ mod tests {
                 Place::Page, &model, false, |_, _, _, _| panic!("empty model")).1;
             settled = Some((action, focus.focused().unwrap().0));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(settled.unwrap().0, Some(ActivityAction::ToggleNotificationPreferences));
     }
 
@@ -2056,6 +2060,7 @@ mod tests {
         assert!(super::super::rail::complete_activity_row(row,sliced).is_none());
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0,1080.0));
         let mut focus = Focus::default();
@@ -2074,7 +2079,7 @@ mod tests {
                     unread_dot:false, unread_count:0,
                 }),|_,r| avatars.push(r)));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(avatars.len(),usize::from(want));
             if want { assert_eq!(avatars[0], anchored); }
         }
@@ -2088,6 +2093,7 @@ mod tests {
             status_color:SpPalette::BLUE_8, unread:0,
         }).collect() };
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO,vec2(1200.0,800.0));
         let pane = Rect::from_min_max(pos2(650.0,80.0),pos2(1180.0,740.0));
@@ -2095,14 +2101,14 @@ mod tests {
         let target=friend_id(ids[1]);
         let mut focus=Focus::default();
         focus.current=Some(target);
-        let frame = |focus:&mut Focus, model:&FriendsModel, pressed| {
+        let mut frame = |focus:&mut Focus, model:&FriendsModel, pressed| {
             let mut actions=Vec::new();
             let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui|{
                 focus.begin(ui,None,pressed);
                 actions.extend(draw_friends(ui,focus,pane,span,80.0,1.42,true,Place::Page,
                     model,None,|_,_,_|{}).1);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(actions.len()<=1);
             actions.first().copied()
         };
@@ -2128,6 +2134,7 @@ mod tests {
     fn w52_friend_touch_cannot_follow_an_identical_roster_into_a_new_login() {
         use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut model = FriendsModel {
             owner_epoch: (1, 1), compact: false,
@@ -2155,7 +2162,7 @@ mod tests {
                     observed = Some((action, avatar.unwrap(), held));
                 },
             );
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             observed.unwrap()
         };
         let pos = frame(&model, vec![], 1.0).1;
@@ -2205,6 +2212,7 @@ mod tests {
         use egui::{Event, Modifiers, PointerButton};
         let model=FriendsModel{owner_epoch:(1,1),compact:false,friends:Vec::new()};
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1000.0,700.0));
         let pane=Rect::from_min_max(pos2(500.0,50.0),pos2(980.0,650.0));
@@ -2220,7 +2228,7 @@ mod tests {
                     &model,None,|_,_,_|{}).1);
                 rect=ui.ctx().read_response(toolbar).map(|r|r.interact_rect);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(actions.len()<=1);
             (actions.first().copied(),rect.expect("Friends toolbar"))
         };
@@ -2291,6 +2299,7 @@ mod tests {
         draw: impl Fn(&Ui, &mut Focus, Rect, Rangef, bool) -> (f32, Option<ActivityAction>),
     ) -> (Option<ActivityAction>, egui::FullOutput) {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 900.0));
         let span = Rangef::new(460.0, 880.0);
         let mut focus = Focus::default();
@@ -2306,7 +2315,7 @@ mod tests {
                 (_, action) = draw(ui, &mut focus, screen, span, active);
             },
         );
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         (action, output)
     }
 
@@ -2408,6 +2417,7 @@ mod tests {
     #[test]
     fn w52_qam_count_caption_survives_cached_disconnect_and_tracks_the_new_snapshot() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
         let pane = Rect::from_min_max(pos2(420.0, 60.0), pos2(880.0, 640.0));
@@ -2429,7 +2439,7 @@ mod tests {
                     assert_eq!(action, None);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             out
         };
         let visible = |out: &egui::FullOutput, expected: &str| {
@@ -2490,6 +2500,7 @@ mod tests {
     #[test]
     fn w52_qam_notice_disclosure_collapse_revokes_hidden_child_and_old_press() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 1050.0));
         let pane = Rect::from_min_max(pos2(550.0, 45.0), pos2(1180.0, 1000.0));
@@ -2499,7 +2510,7 @@ mod tests {
         let settings = qa_id("notification-preferences");
         let mut focus = Focus::default();
         focus.current = Some(child);
-        let draw = |focus: &mut Focus, open, confirm, seed_contact| {
+        let mut draw = |focus: &mut Focus, open, confirm, seed_contact| {
             let mut result = None;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.begin(ui, None, confirm);
@@ -2514,7 +2525,7 @@ mod tests {
                 let pending = ui.ctx().data(|d| d.get_temp::<NoticePress>(key)).map(|p| p.id);
                 result = Some((action, focus.current, pending));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             result.unwrap()
         };
         assert_eq!(draw(&mut focus, true, false, true), (None, Some(child), Some(child)));
@@ -2708,6 +2719,7 @@ mod tests {
         preferences: bool,
     ) -> W27NoticeProbe {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let body = Rect::from_min_max(pos2(1350.4, 216.0), pos2(1920.0, 1006.0));
@@ -2723,7 +2735,7 @@ mod tests {
                 |_, id, index, rect| pictures.push((id, index, rect)),
             );
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         (state.0, state.1, out, pictures)
     }
 
@@ -2818,6 +2830,7 @@ mod tests {
                 status_text: "Online".into(), status_color: SpPalette::BLUE_8, unread: 0,
             }).collect() };
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let first = 80.0 + paint::row_height(36.0, s);
             let pitch = paint::row_height(56.0, s);
             // Only the middle row fits; the suggested scroll owner must still
@@ -2837,7 +2850,7 @@ mod tests {
                         &model, None, |_, id, _| avatars.push(id));
                     assert!(focus.exists(Id::unique(("bp-qa-friend", id))));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert_eq!(avatars, vec![MOCK_FRIEND + 1]);
                 assert_eq!(action, (n == 1).then_some(ActivityAction::OpenChat(id)));
             }
@@ -2859,11 +2872,12 @@ mod tests {
         }).collect() };
         let target = Id::unique(("bp-qa-friend", MOCK_FRIEND + 47));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         for s in [1.0, 1.25, 1.42, 1.5] {
             let mut focus = Focus::default();
             focus.current = Some(target);
-            let frame = |focus: &mut Focus, visible: Rect, start: f32, press: bool| {
+            let mut frame = |focus: &mut Focus, visible: Rect, start: f32, press: bool| {
                 let mut avatars = Vec::new();
                 let mut result = (0.0, None);
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -2877,7 +2891,7 @@ mod tests {
                     assert!(focus.exists(target));
                     assert_eq!(focus.current, Some(target));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let badge = out.shapes.iter().any(|item| has_text(&item.shape, "99+"));
                 (result.0, result.1, avatars, badge)
             };
@@ -2910,6 +2924,7 @@ mod tests {
         let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary,
             pressed, modifiers: Modifiers::NONE };
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut focus = Focus::default();
         let mut frame = |clip, events| {
@@ -2921,7 +2936,7 @@ mod tests {
                 (_, action) = draw_notifications(ui, &mut focus, pane, span, 80.0, 1.0, true, Place::Page,
                     &model, false, |_, _, _, _| avatars += 1);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (action, avatars)
         };
         assert_eq!(frame(pane, vec![Event::PointerMoved(pos)]).0, None);
@@ -2963,6 +2978,7 @@ mod tests {
         let moved_by = vec2(0.0, 12.0);
         for scale in [1.0, 1.25, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut focus = Focus::default();
             let mut model = w27_live_notice_fixture();
@@ -3000,7 +3016,7 @@ mod tests {
                         });
                     },
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert!(actions.len() <= 1, "repeated paint cannot replay the input");
                 let mut observed = observed.expect("actual activity pass");
                 observed.action = actions.first().copied();
@@ -3113,13 +3129,14 @@ mod tests {
     #[test]
     fn w50_notice_retirement_clears_the_actual_notice_domain_only() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
         let rect = Rect::from_min_size(pos2(72.0, 120.0), vec2(356.0, 80.0));
         let mut focus = Focus::default();
         let mut model = w27_live_notice_fixture();
         let notice = notice_id(42, 0);
         let friend = Id::unique("w50-other-activity-domain");
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
             observe_notice_roster(ui, &mut focus, true, &model,
                 &order_notice_rows(&model.items, notice_local_day), false);
@@ -3139,20 +3156,22 @@ mod tests {
             assert_eq!(ui.ctx().data(|d| d.get_temp::<NoticePress>(friend_key)).unwrap().id, friend);
             let retired = focus.item(ui, notice, rect, screen, Place::Page);
             assert!(!retired.activated && retired.response.is_none());
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w48_notice_reorder_restores_logical_row_without_replaying_controller_edge() {
         let mut model = w27_live_notice_fixture();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
         let pane = Rect::from_min_max(pos2(50.0, 60.0), pos2(650.0, 640.0));
         let span = Rangef::new(72.0, 628.0);
         let mut focus = Focus::default();
         focus.current = Some(notice_id(42, 0));
-        let frame = |focus: &mut Focus, model: &NotificationsModel, press, time| {
+        let mut frame = |focus: &mut Focus, model: &NotificationsModel, press, time| {
             let mut result = None;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() }, |ui| {
                 if result.is_none() {
@@ -3161,7 +3180,7 @@ mod tests {
                         model, false, |_, _, _, _| {}).1);
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             result.unwrap()
         };
         assert_eq!(frame(&mut focus, &model, false, 1.0), None);
@@ -3185,6 +3204,7 @@ mod tests {
         use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
         let pane = Rect::from_min_max(pos2(50.0, 60.0), pos2(650.0, 640.0));
@@ -3199,7 +3219,7 @@ mod tests {
         model.items[0].preview_text = "same synthetic title".into();
         model.items[1].preview_text = "same synthetic title".into();
 
-        let frame = |focus: &mut Focus, model: &NotificationsModel, press, events, time| {
+        let mut frame = |focus: &mut Focus, model: &NotificationsModel, press, events, time| {
             let mut observed = None;
             let mut output = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
@@ -3216,7 +3236,7 @@ mod tests {
                     observed = Some((action, old_picture, receipt));
                 },
             );
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             observed.unwrap()
         };
         let (none, old_pos, initial_contact) = frame(&mut focus, &model, false, vec![], 1.0);
@@ -3334,6 +3354,7 @@ mod tests {
     fn w48_mark_all_pointer_release_cannot_include_late_arrival() {
         use egui::{Event, Modifiers, PointerButton};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
         let pane = Rect::from_min_max(pos2(50.0, 60.0), pos2(650.0, 640.0));
@@ -3353,7 +3374,7 @@ mod tests {
                         model, true, |_, _, _, _| {}).1);
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             result.unwrap()
         };
         assert_eq!(frame(&model, vec![Event::PointerMoved(pos)]), None);
@@ -3417,6 +3438,7 @@ mod tests {
     fn w48_low_viewport_can_settle_one_complete_compact_notice() {
         let model = w27_live_notice_fixture();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
         let pane = Rect::from_min_max(pos2(100.0, 200.0), pos2(680.0, 260.0));
@@ -3438,7 +3460,7 @@ mod tests {
                         }).1);
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (result.unwrap(), pictures)
         };
         let aligned = pane.top() - paint::row_height(30.0, scale);
@@ -3457,6 +3479,7 @@ mod tests {
             .map(|steam_id| FriendRowItem { steam_id, display_name: "Long synthetic name".repeat(6),
                 status_text: "Online".into(), status_color: SpPalette::BLUE_8, unread: 3 }).collect() };
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut focus = Focus::default();
         let mut avatars = Vec::new();
         let mut action = None;
@@ -3466,7 +3489,7 @@ mod tests {
             (_, action) = draw_friends(ui, &mut focus, pane, style.span(pane), 219.0, 1.495, true,
                 Place::Page, &model, Some(style), |_, id, rect| avatars.push((id, rect)));
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert_eq!(action, Some(ActivityAction::OpenChat(MOCK_FRIEND + 1)));
         assert_eq!(avatars.len(), 2);
         assert_eq!(avatars[0].0, MOCK_FRIEND);
@@ -3499,6 +3522,7 @@ mod tests {
         let mut bars = Vec::new();
         let mut action = None;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             avatars.clear();
             focus.current = Some(Id::unique(("bp-qa-friend", MOCK_FRIEND + 1)));
@@ -3506,7 +3530,7 @@ mod tests {
             (_, action) = draw_friends(ui, &mut focus, screen, span, start, s, true,
                 Place::Page, &model, None, |_, id, rect| avatars.push((id, rect)));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(action, Some(ActivityAction::OpenChat(MOCK_FRIEND + 1)));
         assert_eq!(avatars.len(), 2);
         assert_eq!(avatars[0].0, MOCK_FRIEND);
@@ -3537,6 +3561,7 @@ mod tests {
     #[test]
     fn w49_friend_density_keeps_exact_focus_and_requires_a_whole_fresh_card() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(880.0, 660.0));
         let span = Rangef::new(40.0, 240.0);
         let id = MOCK_FRIEND + 1;
@@ -3568,7 +3593,7 @@ mod tests {
                         let (actual, _) = focus.focused().expect("logical row registered");
                         assert!((actual.height() - expected_pitch).abs() < 0.02);
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     avatars
                 };
                 let start = full.top() - page_button - pitch + 1.0;
@@ -3721,6 +3746,7 @@ mod tests {
         // must retire an in-flight press/confirm, keep focus on the tracked row by identity,
         // and never mis-mark or open the newly arrived unread notification.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
         let pane = Rect::from_min_max(pos2(620.0, 80.0), pos2(1180.0, 740.0));
@@ -3734,7 +3760,7 @@ mod tests {
         let tracked_id = live.items[0].id;
         let mut focus = Focus::default();
         focus.current = Some(notice_id(tracked_id, 0));
-        let frame = |focus: &mut Focus, model: &NotificationsModel, pressed, events, time| {
+        let mut frame = |focus: &mut Focus, model: &NotificationsModel, pressed, events, time| {
             let mut result = None;
             let mut pictures = Vec::new();
             let mut out = ctx.run_ui(
@@ -3747,7 +3773,7 @@ mod tests {
                     result = Some((action, focus.focused().map(|(rect, _)| rect)));
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let (action, focused_rect) = result.unwrap();
             (action, focused_rect, pictures)
         };

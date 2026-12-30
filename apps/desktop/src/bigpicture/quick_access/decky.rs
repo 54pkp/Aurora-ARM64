@@ -5778,6 +5778,7 @@ mod tests {
         use crate::bigpicture::focus::{Focus, Place};
         use egui::{Event, Modifiers, PointerButton};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0,420.0));
         let theme = ui::Theme::default();
         let visible = [101,202].into_iter().collect();
@@ -5804,7 +5805,7 @@ mod tests {
                 rows.focus.current = Some(TechPanel::candidate_row_id(42,input.generation(),&stable));
                 TechPanel::paint_candidate_choices(&mut rows,preview,input,42);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         };
         draw(&mut preview,&mut input,&mut focus,true,false,vec![]);
         draw(&mut preview,&mut input,&mut focus,false,false,vec![]);
@@ -6064,6 +6065,7 @@ mod tests {
 
     fn w21_picker_frame(
         ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
         focus: &mut super::super::super::focus::Focus,
         steam_picker: bool,
         events: Vec<egui::Event>,
@@ -6084,7 +6086,7 @@ mod tests {
             let hit = ctx.read_response(qa_id("decky-refresh")).expect("existing Refresh response");
             result = Some((hit.interact_rect, activated));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let (hit, activated) = result.expect("picker was painted");
         let labels = out.shapes.into_iter().filter_map(|clip| match clip.shape {
             egui::Shape::Text(text) => Some(text),
@@ -6170,6 +6172,7 @@ mod tests {
         use crate::bigpicture::steam_skin_switch::ActiveSkin;
         for (width, scale, scroll) in [(380.0, 1.0, 0.0), (320.0, 1.25, 96.0), (480.0, 1.5, 245.0)] {
             let ctx = wave10_test_context();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
             let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 46.0 * scale), vec2(width, 410.0));
             let mut focus = Focus::default();
@@ -6186,7 +6189,7 @@ mod tests {
                     body.note("Fixture body");
                 });
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let mut pinned = None;
             let mut body_top = None;
             for shape in out.shapes {
@@ -6211,6 +6214,7 @@ mod tests {
         let plugin = loaded_plugin(name);
         for scale in [1.0, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(230.0, 600.0));
             let theme = ui::Theme::default();
@@ -6225,7 +6229,7 @@ mod tests {
                         active: true, place: Place::Page, open_style: true };
                     assert!(!plugin_row(&mut rows, &plugin, true, &mut RowMetrics::default()));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let hit = ctx.read_response(plugin_id(&plugin)).unwrap().interact_rect;
                 heights.push(hit.height());
                 let label = out.shapes.iter().find_map(|shape| match &shape.shape {
@@ -6293,7 +6297,8 @@ mod tests {
         use super::super::super::focus::Focus;
         for steam_picker in [true, false] {
             let ctx = egui::Context::default();
-            let (hit, activated, labels) = w21_picker_frame(&ctx, &mut Focus::default(), steam_picker, vec![]);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let (hit, activated, labels) = w21_picker_frame(&ctx, &mut textures, &mut Focus::default(), steam_picker, vec![]);
             assert!(!activated);
             let loader = labels.iter().find(|text| text.galley.text() == W21_LOADER_LABEL)
                 .expect("loader version remains visible");
@@ -6316,16 +6321,17 @@ mod tests {
         use super::super::super::focus::Focus;
         for steam_picker in [true, false] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
-            let (hit, activated, _) = w21_picker_frame(&ctx, &mut focus, steam_picker, vec![]);
+            let (hit, activated, _) = w21_picker_frame(&ctx, &mut textures, &mut focus, steam_picker, vec![]);
             assert!(!activated && hit.height() >= 44.0);
             let pos = hit.center();
             let click = |pressed| egui::Event::PointerButton {
                 pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
             };
-            w21_picker_frame(&ctx, &mut focus, steam_picker, vec![egui::Event::PointerMoved(pos)]);
-            assert!(!w21_picker_frame(&ctx, &mut focus, steam_picker, vec![click(true)]).1);
-            assert!(w21_picker_frame(&ctx, &mut focus, steam_picker, vec![click(false)]).1);
+            w21_picker_frame(&ctx, &mut textures, &mut focus, steam_picker, vec![egui::Event::PointerMoved(pos)]);
+            assert!(!w21_picker_frame(&ctx, &mut textures, &mut focus, steam_picker, vec![click(true)]).1);
+            assert!(w21_picker_frame(&ctx, &mut textures, &mut focus, steam_picker, vec![click(false)]).1);
         }
     }
 
@@ -7266,6 +7272,7 @@ mod tests {
             plugins: vec![Plugin { api_version: Some(99), ..old }], ..Default::default()
         };
         let ctx = wave10_test_context();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let theme = ui::Theme::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 640.0));
         let mut focus = Focus::default();
@@ -7279,7 +7286,7 @@ mod tests {
                 action = render_picker_body(&mut rows, &current, true, false, None,
                     &[], &mut cache, true, true, false, true, returning, false);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             action
         };
         focus.current = Some(anchor.target(Some(&current), true));
@@ -7747,6 +7754,7 @@ mod tests {
         let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 720.0));
         let theme = ui::Theme::default();
         let ctx = wave10_test_context();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut focus = Focus::default();
         let mut row_cache = std::collections::HashMap::new();
         let mut draw = |focus: &mut Focus, steam_picker: bool, dir: Option<Dir>, press: bool| {
@@ -7786,7 +7794,7 @@ mod tests {
                     header_end = first_plugin.interact_rect.top() - y0;
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let texts: Vec<String> = out
                 .shapes
                 .into_iter()
@@ -7906,10 +7914,11 @@ mod tests {
             let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 640.0));
             let theme = ui::Theme::default();
             let ctx = wave10_test_context();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             let mut row_cache = std::collections::HashMap::new();
 
-            let run = |y_start: f32,
+            let mut run = |y_start: f32,
                        warnings: &[PluginConflictNotice],
                        status_notice: Option<&str>,
                        focus: &mut Focus,
@@ -7944,7 +7953,7 @@ mod tests {
                         false,
                     );
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 out.shapes
             };
 
@@ -8070,6 +8079,7 @@ mod tests {
             let theme = ui::Theme::default();
             for (inventory, runtime_ok, context_ready, notice, expected) in cases {
                 let ctx = wave10_test_context();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut focus = Focus::default();
                 let mut cache = std::collections::HashMap::new();
                 let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
@@ -8085,7 +8095,7 @@ mod tests {
                         inventory.plugins.is_empty() && !inventory.unavailable && !inventory.truncated && inventory.unreadable == 0,
                     ), PickerAction::None);
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) => Some(text.galley.text()),
                     _ => None,
@@ -8120,6 +8130,7 @@ mod tests {
             for (width, scale) in [(420.0, 1.0), (360.0, 1.42), (320.0, 1.5)] {
                 let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 640.0));
                 let ctx = wave10_test_context();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut focus = Focus::default();
                 let mut cache = std::collections::HashMap::new();
                 let mut draw = |y: f32, focus: &mut Focus, direction: Option<Dir>, confirm: bool| {
@@ -8138,7 +8149,7 @@ mod tests {
                         );
                         end_y = rows.y;
                     });
-                    output.textures_delta.clear();
+                    textures.finish(&mut output);
                     (end_y, action, output.shapes)
                 };
                 let (end, _, _) = draw(0.0, &mut focus, None, false);
@@ -8296,6 +8307,7 @@ mod tests {
         let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(420.0, 640.0));
         let theme = ui::Theme::default();
         let ctx = wave10_test_context();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut focus = Focus::default();
 
         // 1. Unscrolled frame with preceding `p08-open` row (56px) above Steam Decky header:
@@ -8335,7 +8347,7 @@ mod tests {
             // Read inside the pass before `end_pass()` swaps `this_pass` and `prev_pass`.
             back_rect = ui.ctx().read_response(qa_id("decky-back")).map(|r| r.interact_rect);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         assert!(header_start_y >= p08_rect.bottom());
         assert!((body_clip_top - (header_start_y + STEAM_DECKY_HEADER_TOTAL)).abs() < 0.5);
@@ -8394,7 +8406,7 @@ mod tests {
                 sticky_back = ui.ctx().read_response(qa_id("decky-back")).map(|r| r.interact_rect);
             },
         );
-        out_scrolled.textures_delta.clear();
+        textures.finish(&mut out_scrolled);
         let sticky_back = sticky_back.expect("sticky decky-back");
         assert!(
             (sticky_back.top() - viewport.top()).abs() < 0.5,
