@@ -1478,6 +1478,8 @@ impl OskState {
     /// A key can be committed on release. A release from the previous field,
     /// layout or composition must never type into a new one.
     pub(super) fn discard_presses(&mut self) {
+        // A held touch cannot lend its queued trigger to the new cap map.
+        self.trigger_click.retire(self.touchpads);
         self.launcher_caret = LauncherCaretTap::default();
         self.pending_emoji_edit = None;
         self.function_key = None;
@@ -11649,7 +11651,10 @@ mod tests {
         // Keyboard Enter does not become a trigger-selection event.
         assert_eq!(frame(&mut state,2.2,input(Press::A,true)),[OverlayAction::Submit]);
         state.update_touchpads(Default::default(),true);
+        // The lift batch can still contain the previous contact's edge.
         assert!(frame(&mut state,2.3,input(Press::Lt,false)).is_empty());
+        assert_eq!(state.shift,original_shift);
+        assert!(frame(&mut state,2.35,input(Press::Lt,false)).is_empty());
         assert_ne!(state.shift,original_shift);
         assert_eq!(frame(&mut state,2.4,input(Press::Rt,false)),[OverlayAction::Submit]);
 
