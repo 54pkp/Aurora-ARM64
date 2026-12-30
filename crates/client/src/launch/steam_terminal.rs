@@ -433,6 +433,12 @@ mod tests {
             ),
             None,
         );
+        // A rapidly reused PID is not the original process instance.
+        assert_eq!(
+            finish_with(RUN, Run { reaper: (RUN.reaper.0, RUN.reaper.1 + 1), ..RUN },
+                || panic!("recycled process"), || panic!("stale read")),
+            None,
+        );
         assert_eq!(
             finish_with(RUN, RUN, || false, || panic!("not exited")),
             None,

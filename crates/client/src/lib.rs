@@ -2856,6 +2856,10 @@ pub enum Event {
     /// producer sends this immediately before its one matching GameStopped.
     /// It does not itself change gameplay, launch, cloud or error state.
     NativeLauncherExit { owner: SteamId, epoch: u64, app_id: AppId, reason: NativeLauncherReason },
+    /// The matching admitted worker ended after an explicit stop request.
+    /// Ordered immediately before GameStopped; not proof of the process's
+    /// precise exit code or authority to stop any process.
+    RequestedGameExit { owner: SteamId, app_id: AppId },
     GameStopped { app_id: AppId },
     /// A game was stopped because its Steam DRM refused Aurora's
     /// steamclient; Play it again (it now starts on Valve's engine).

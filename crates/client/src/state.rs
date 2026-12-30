@@ -2601,7 +2601,7 @@ impl State {
             }
             // The terminal marker carries evidence only. The immediately
             // following ordinary stop still owns all lifecycle/Cloud cleanup.
-            Event::NativeLauncherExit { .. } | Event::CloudInitialConflictCheck { .. } => {}
+            Event::NativeLauncherExit { .. } | Event::RequestedGameExit { .. } | Event::CloudInitialConflictCheck { .. } => {}
             Event::GameStopped { app_id } => {
                 if self.stop_review_outcome.is_some_and(|(ticket, _, _)| ticket.app_id == *app_id) {
                     self.stop_review_outcome = None;
@@ -4378,8 +4378,13 @@ fn w24_native_launcher_exit_marker_is_not_a_state_transition() {
     s.game_connect = Some("fixture".into());
     s.last_error = Some("fixture error".into());
     let download_revision = s.download_consent_generation;
-    for reason in [crate::NativeLauncherReason::Code(137), crate::NativeLauncherReason::Signal(15)] {
-        s.apply(&Event::NativeLauncherExit { owner: 8, epoch: 3, app_id: 42, reason });
+    for marker in [
+        Event::NativeLauncherExit { owner: 8, epoch: 3, app_id: 42, reason: crate::NativeLauncherReason::Code(137) },
+        Event::NativeLauncherExit { owner: 8, epoch: 3, app_id: 42, reason: crate::NativeLauncherReason::Signal(15) },
+        Event::RequestedGameExit { owner: 8, app_id: 42 },
+        Event::RequestedGameExit { owner: 9, app_id: 42 },
+    ] {
+        s.apply(&marker);
         assert_eq!(s.phase, Phase::LoggedIn);
         assert_eq!(s.steam_id, 8);
         assert_eq!(s.launch_epoch, 3);
