@@ -21,46 +21,77 @@ impl PreviewHistory {
         &mut self,
         owner: model::SteamId,
         rows: &[proto::webui::SteamNotificationData],
+        current_targets: impl FnMut(i32) -> Option<u32>,
+    ) -> Vec<model::Notification> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .ok().map(|duration| duration.as_secs());
+        self.popup_previews_at(owner, rows, current_targets, now)
+    }
+
+    fn popup_previews_at(
+        &mut self,
+        owner: model::SteamId,
+        rows: &[proto::webui::SteamNotificationData],
         mut current_targets: impl FnMut(i32) -> Option<u32>,
+        now: Option<u64>,
     ) -> Vec<model::Notification> {
         if owner == 0 {
             return Vec::new();
         }
-        // An explicit read copy in this push wins over a stale unread
-        // duplicate for popup presentation, as in the inbox projection.
-        // This is not readback evidence or permission to mark anything read.
-        let read_ids: HashSet<_> = rows.iter()
-            .filter(|row| row.read())
+        let not_presentable = |row: &proto::webui::SteamNotificationData| {
+            row.read() || row.hidden()
+                // Missing and zero mean no advertised deadline. A nonzero
+                // wire deadline must have a current time to establish liveness.
+                || row.expiry.filter(|&expiry| expiry != 0)
+                    .is_some_and(|expiry| now.is_none_or(|now| now >= u64::from(expiry)))
+        };
+        // Explicit suppression of a stable ID wins over an older eligible
+        // duplicate in this push, regardless of wire order. This is *popup*
+        // evidence only, never a command to mark any Feed item read.
+        let suppressed: HashSet<_> = rows.iter()
+            .filter(|row| not_presentable(row))
             .map(|row| row.notification_id())
             .filter(|&id| id != 0)
             .collect();
+
+        let mut receipts = Vec::new();
+        let mut in_push = HashSet::new();
         let mut previews = Vec::new();
-        for row in rows.iter().filter(|row| !row.read()) {
+        for row in rows {
             let id = row.notification_id();
-            // No stable service ID means no replay key. Preserve the existing
-            // preview behavior rather than deriving one from private message data.
             if id != 0 {
                 let receipt = (owner, id);
-                if !self.seen.insert(receipt) {
+                // Keep the pre-push history intact during projection. A burst
+                // exceeding its bounded budget cannot evict and replay an
+                // earlier receipt or a duplicate in this same wire push.
+                if self.seen.contains(&receipt) || !in_push.insert(id) {
                     continue;
                 }
-                self.order.push_back(receipt);
-                if self.order.len() > PREVIEW_HISTORY
-                    && let Some(oldest) = self.order.pop_front()
-                {
-                    self.seen.remove(&oldest);
-                }
-                if read_ids.contains(&id) {
+                receipts.push(receipt);
+                if suppressed.contains(&id) {
                     continue;
                 }
+            } else if not_presentable(row) {
+                // Unknown ID supplies no cross-row or cross-push identity.
+                continue;
             }
-            // Count the stable receipt before checking delivery so later repeats
-            // cannot resurrect a notice that was already seen with Popup off.
+
             // A scoped explicit zero is authoritative; missing is not an opt-in.
             let targets = row.notification_type.filter(|kind| *kind > 0)
                 .and_then(|kind| current_targets(kind).or(row.notification_targets));
             if targets.is_some_and(|mask| crate::NotificationDelivery::Popup.enabled(mask)) {
                 previews.push(convert(row));
+            }
+        }
+        // Archive eligible, disabled, read, hidden and expired receipts alike.
+        // Replaying an old payload after a preference change cannot present it.
+        for receipt in receipts {
+            self.seen.insert(receipt);
+            self.order.push_back(receipt);
+            if self.order.len() > PREVIEW_HISTORY
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.seen.remove(&oldest);
             }
         }
         previews
@@ -320,7 +351,7 @@ mod preview_tests {
     fn w52_notification_preview_receipts_are_bounded_and_do_not_guess_an_id() {
         let mut history = PreviewHistory::default();
         assert!(wire_previews(&mut history, 3, &[row(9, true)]).is_empty());
-        assert_eq!(wire_previews(&mut history, 3, &[row(9, false)]).len(), 1);
+        assert!(wire_previews(&mut history, 3, &[row(9, false)]).is_empty());
         assert_eq!(wire_previews(&mut history, 3, &[row(0, false)])[0].id, 0);
         for id in 10..10 + PREVIEW_HISTORY as u64 {
             assert_eq!(wire_previews(&mut history, 3 + id % 2, &[row(id, false)]).len(), 1);
@@ -328,4 +359,43 @@ mod preview_tests {
         assert_eq!(history.order.len(), PREVIEW_HISTORY);
         assert_eq!(history.seen.len(), PREVIEW_HISTORY);
     }
+    #[test]
+    fn m29e_one_push_cannot_evict_and_replay_its_own_or_a_previous_receipt() {
+        let mut history = PreviewHistory::default();
+        assert_eq!(wire_previews(&mut history, 3, &[row(1, false)])[0].id, 1);
+        let last = PREVIEW_HISTORY as u64 + 3;
+        let mut push: Vec<_> = (2..=last).map(|id| row(id, false)).collect();
+        push.extend([row(2, false), row(1, false)]);
+        let ids: Vec<_> = wire_previews(&mut history, 3, &push).iter().map(|n| n.id).collect();
+        assert_eq!(ids, (2..=last).collect::<Vec<_>>());
+        assert_eq!(history.order.len(), PREVIEW_HISTORY);
+        assert_eq!(history.seen.len(), PREVIEW_HISTORY);
+        assert_eq!(wire_previews(&mut history, 4, &[row(last, false)])[0].id, last);
+    }
+
+    #[test]
+    fn m29e_popup_expiry_and_hidden_are_terminal_without_marking_feed_read() {
+        let now = Some(100);
+        let mut expired = row(10, false);
+        expired.expiry = Some(100);
+        let mut hidden = row(11, false);
+        hidden.hidden = Some(true);
+        let mut live = row(12, false);
+        live.expiry = Some(101);
+        let mut zero = row(13, false);
+        zero.expiry = Some(0);
+        let mut anonymous_expired = row(0, false);
+        anonymous_expired.expiry = Some(99);
+        let rows = [row(10, false), row(11, false), live, expired, hidden, zero,
+            anonymous_expired, row(0, false)];
+        let ids = |rows: Vec<model::Notification>| rows.into_iter().map(|n| n.id).collect::<Vec<_>>();
+        let mut history = PreviewHistory::default();
+        assert_eq!(ids(history.popup_previews_at(3, &rows, |_| None, now)), [12, 13, 0]);
+        assert!(rows.iter().all(|n| !n.read()));
+        // Different owner is not deduplicated, and loss of a local clock does
+        // not turn a positive advertised deadline into an unbounded one.
+        assert_eq!(ids(history.popup_previews_at(4, &rows, |_| None, None)), [13, 0]);
+        assert!(history.popup_previews_at(3, &[row(10, false), row(11, false)], |_| None, Some(99)).is_empty());
+    }
+
 }
