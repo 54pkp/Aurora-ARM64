@@ -186,6 +186,22 @@ fn lightbox_id(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::unique(("aurora_chat_image_lightbox", viewport))
 }
 
+fn image_review_error_id(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique(("chat-image-review-error", viewport))
+}
+
+fn close_lightbox(ctx: &egui::Context, id: egui::Id) {
+    ctx.data_mut(|d| d.remove::<Option<ChatLightbox>>(id));
+    ctx.request_repaint();
+}
+
+fn lightbox_image_failed(ui: &Ui, url: &str) -> bool {
+    if matches!(ui.ctx().try_load_bytes(url), Ok(egui::load::BytesPoll::Pending { .. })) {
+        return false;
+    }
+    w::image_state(ui, url) == w::ImageState::Missing
+}
+
 fn revealed_id() -> egui::Id {
     // Remove old unscoped consent from a previously painted context.
     egui::Id::unique("aurora_chat_revealed_images")
@@ -232,6 +248,13 @@ pub(crate) fn clear_account_ui(ctx: &egui::Context) {
         data.remove_by_type::<super::chat_image_picker::ImagePicker>();
         data.remove_by_type::<super::chat_image_picker::ImageDrafts>();
         data.remove_by_type::<super::chat_image_picker::AttachmentPaint>();
+        for viewport in [
+            ctx.viewport_id(),
+            egui::ViewportId::ROOT,
+            egui::ViewportId::from_hash_of("friends-window"),
+        ] {
+            data.remove::<egui::Id>(image_review_error_id(viewport));
+        }
     });
 }
 
@@ -758,7 +781,14 @@ fn lightbox_card_size(screen: egui::Vec2) -> egui::Vec2 {
 pub fn show_lightbox(ctx: &egui::Context, t: &Theme) {
     let id = lightbox_id(ctx.viewport_id());
     if !inline_enabled(ctx) {
-        ctx.data_mut(|d| d.remove::<Option<ChatLightbox>>(id));
+        let had = ctx.data_mut(|d| {
+            let had = d.get_temp::<Option<ChatLightbox>>(id).flatten().is_some();
+            d.remove::<Option<ChatLightbox>>(id);
+            had
+        });
+        if had {
+            ctx.request_repaint();
+        }
         return;
     }
     let Some(lb) = ctx
@@ -770,13 +800,13 @@ pub fn show_lightbox(ctx: &egui::Context, t: &Theme) {
     if lb.group.is_some_and(|witness| !group_image_current(ctx, witness, &lb.url)) {
         // The prior view was left, the room was revoked, or the source
         // message is gone. Never paint/fetch/copy/open its stale preview.
-        ctx.data_mut(|d| d.remove::<Option<ChatLightbox>>(id));
+        close_lightbox(ctx, id);
         return;
     }
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
         || links::validate_http_url(&lb.url).is_none()
     {
-        ctx.data_mut(|d| d.remove::<Option<ChatLightbox>>(id));
+        close_lightbox(ctx, id);
         return;
     }
 
@@ -835,13 +865,17 @@ pub fn show_lightbox(ctx: &egui::Context, t: &Theme) {
                             let img_h = (card_rect.bottom() - 15.0 - ui.cursor().top()).max(1.0);
                             let avail = vec2(ui.available_width().max(1.0), img_h);
                             let (img_rect, _) = ui.allocate_exact_size(avail, Sense::hover());
-                            if !w::paint_contain_animated(ui, img_rect, &lb.url, Align2::CENTER_CENTER, IMAGE_PREVIEW_FPS)
-                                && avail.x >= 32.0 && avail.y >= 32.0
-                            {
-                                ui.put(
-                                    Rect::from_center_size(img_rect.center(), vec2(32.0, 32.0)),
-                                    egui::Spinner::new().size(28.0).color(t.accent),
-                                );
+                            if !w::paint_contain_animated(ui, img_rect, &lb.url, Align2::CENTER_CENTER, IMAGE_PREVIEW_FPS) {
+                                if lightbox_image_failed(ui, &lb.url) {
+                                    if avail.x >= 48.0 && avail.y >= 32.0 {
+                                        w::placeholder(ui, t, img_rect, t!("Image unavailable"), t.corner_small());
+                                    }
+                                } else if avail.x >= 32.0 && avail.y >= 32.0 {
+                                    ui.put(
+                                        Rect::from_center_size(img_rect.center(), vec2(32.0, 32.0)),
+                                        egui::Spinner::new().size(28.0).color(t.accent),
+                                    );
+                                }
                             }
                         });
                 })
@@ -853,7 +887,7 @@ pub fn show_lightbox(ctx: &egui::Context, t: &Theme) {
         });
 
     if close {
-        ctx.data_mut(|d| d.remove::<Option<ChatLightbox>>(id));
+        close_lightbox(ctx, id);
     }
 }
 
@@ -1141,6 +1175,260 @@ mod tests {
             });
             out.textures_delta.clear();
         }
+    }
+
+    fn collect_shape_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect)> {
+        let mut found = Vec::new();
+        let mut stack: Vec<&egui::Shape> = shapes.iter().map(|s| &s.shape).collect();
+        while let Some(shape) = stack.pop() {
+            match shape {
+                egui::Shape::Text(text) => {
+                    found.push((
+                        text.galley.job.text.clone(),
+                        Rect::from_min_size(text.pos, text.galley.size()),
+                    ));
+                }
+                egui::Shape::Vec(children) => stack.extend(children.iter()),
+                _ => {}
+            }
+        }
+        found
+    }
+
+    struct LightboxOutcomeLoader {
+        fail_url: &'static str,
+        pending_url: &'static str,
+    }
+
+    impl egui::load::BytesLoader for LightboxOutcomeLoader {
+        fn id(&self) -> &str { "m29yg-lightbox-outcome-bytes" }
+        fn load(&self, _: &egui::Context, uri: &str) -> egui::load::BytesLoadResult {
+            if uri == self.fail_url {
+                Err(egui::load::LoadError::Loading("HTTP 404".into()))
+            } else if uri == self.pending_url {
+                Ok(egui::load::BytesPoll::Pending { size: None })
+            } else {
+                Err(egui::load::LoadError::NotSupported)
+            }
+        }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    impl egui::load::TextureLoader for LightboxOutcomeLoader {
+        fn id(&self) -> &str { "m29yg-lightbox-outcome-texture" }
+        fn load(
+            &self,
+            _: &egui::Context,
+            uri: &str,
+            _: egui::TextureOptions,
+            _: egui::load::SizeHint,
+        ) -> egui::load::TextureLoadResult {
+            let base = w::parse_sized(uri).map_or(uri, |(url, ..)| url);
+            if base == self.fail_url {
+                Err(egui::load::LoadError::Loading("HTTP 404".into()))
+            } else if base == self.pending_url {
+                Ok(egui::load::TexturePoll::Pending { size: None })
+            } else {
+                Err(egui::load::LoadError::NotSupported)
+            }
+        }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    #[test]
+    fn m29yg_lightbox_close_button_and_backdrop_request_repaint() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+        let theme = Theme::default();
+        for via_button in [true, false] {
+            let ctx = egui::Context::default();
+            let loader = std::sync::Arc::new(LightboxOutcomeLoader {
+                fail_url: "https://example.invalid/m29yg-close-settled.png",
+                pending_url: "https://example.invalid/m29yg-close-unused.png",
+            });
+            ctx.add_bytes_loader(loader.clone());
+            ctx.add_texture_loader(loader);
+            sync_inline_policy(&ctx, crate::app::Prefs::default().chat_inline_policy());
+            open_lightbox(&ctx, "https://example.invalid/m29yg-close-settled.png".into(), None);
+
+            // Settle initial layout passes so repaint_delay is no longer zero before clicking.
+            let mut close_center = None;
+            let mut settled = false;
+            for step in 0..5 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(step as f64 * 0.1),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| show_lightbox(ui.ctx(), &theme));
+                let texts = collect_shape_texts(&out.shapes);
+                close_center = texts
+                    .iter()
+                    .find(|(text, _)| text.contains(t!("Close")))
+                    .map(|(_, rect)| rect.center());
+                let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                if delay == std::time::Duration::MAX {
+                    settled = true;
+                    break;
+                }
+            }
+            assert!(settled, "failed-image lightbox must settle before click");
+            assert!(lightbox_open(&ctx));
+
+            let click_pos = if via_button {
+                close_center.expect("Close button label painted")
+            } else {
+                egui::pos2(8.0, 8.0)
+            };
+
+            let mut press_out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(1.0),
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| show_lightbox(ui.ctx(), &theme),
+            );
+            crate::test_textures::finish_frame(&ctx, &mut press_out);
+
+            let mut release_out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(1.1),
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| show_lightbox(ui.ctx(), &theme),
+            );
+            let close_delay = release_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            crate::test_textures::finish_frame(&ctx, &mut release_out);
+
+            assert!(!lightbox_open(&ctx));
+            assert!(
+                close_delay.is_zero(),
+                "closing lightbox (via_button={via_button}) must request immediate repaint"
+            );
+
+            // The scheduled follow-up frame must render without the lightbox.
+            let mut cleared_out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(1.2),
+                    ..Default::default()
+                },
+                |ui| show_lightbox(ui.ctx(), &theme),
+            );
+            let texts_after = collect_shape_texts(&cleared_out.shapes);
+            crate::test_textures::finish_frame(&ctx, &mut cleared_out);
+            assert!(texts_after.is_empty());
+        }
+    }
+
+    #[test]
+    fn m29yg_lightbox_failed_image_stops_spinner_and_keeps_actions() {
+        const FAIL_URL: &str = "https://example.invalid/m29yg-failed-preview.png";
+        const PENDING_URL: &str = "https://example.invalid/m29yg-pending-preview.png";
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+        let theme = Theme::default();
+        let loader = std::sync::Arc::new(LightboxOutcomeLoader {
+            fail_url: FAIL_URL,
+            pending_url: PENDING_URL,
+        });
+
+        // Permanent failure must show localized placeholder, preserve actions,
+        // and converge to finite idle frames without Spinner repaints.
+        let fail_ctx = egui::Context::default();
+        fail_ctx.add_bytes_loader(loader.clone());
+        fail_ctx.add_texture_loader(loader.clone());
+        sync_inline_policy(&fail_ctx, crate::app::Prefs::default().chat_inline_policy());
+        open_lightbox(&fail_ctx, FAIL_URL.into(), None);
+
+        let mut last_delay = std::time::Duration::ZERO;
+        let mut last_texts = Vec::new();
+        for step in 0..5 {
+            let mut out = fail_ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(step as f64 * 0.1),
+                    ..Default::default()
+                },
+                |ui| show_lightbox(ui.ctx(), &theme),
+            );
+            last_delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            last_texts = collect_shape_texts(&out.shapes);
+            crate::test_textures::finish_frame(&fail_ctx, &mut out);
+            if last_delay == std::time::Duration::MAX {
+                break;
+            }
+        }
+        assert_eq!(
+            last_delay,
+            std::time::Duration::MAX,
+            "failed lightbox image must not keep Spinner repainting"
+        );
+        assert!(last_texts.iter().any(|(s, _)| s.contains(t!("Image unavailable"))));
+        assert!(last_texts.iter().any(|(s, _)| s.contains(t!("Close"))));
+        assert!(last_texts.iter().any(|(s, _)| s.contains(t!("Copy link"))));
+        assert!(last_texts.iter().any(|(s, _)| s.contains(t!("Open in browser"))));
+
+        // Pending image still animates the loading Spinner without failure text.
+        let pending_ctx = egui::Context::default();
+        pending_ctx.add_bytes_loader(loader.clone());
+        pending_ctx.add_texture_loader(loader);
+        sync_inline_policy(&pending_ctx, crate::app::Prefs::default().chat_inline_policy());
+        open_lightbox(&pending_ctx, PENDING_URL.into(), None);
+        let mut pending_out = pending_ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| show_lightbox(ui.ctx(), &theme),
+        );
+        let pending_delay = pending_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        let pending_texts = collect_shape_texts(&pending_out.shapes);
+        crate::test_textures::finish_frame(&pending_ctx, &mut pending_out);
+        assert!(pending_delay.is_zero(), "pending lightbox image should animate Spinner");
+        assert!(!pending_texts.iter().any(|(s, _)| s.contains(t!("Image unavailable"))));
+    }
+
+    #[test]
+    fn m29yg_clear_account_ui_clears_image_review_error_across_viewports() {
+        let ctx = egui::Context::default();
+        let root_err = image_review_error_id(egui::ViewportId::ROOT);
+        let friends_err = image_review_error_id(egui::ViewportId::from_hash_of("friends-window"));
+        let unrelated = egui::Id::unique("m29yg-unrelated-temp-id");
+        let sample = egui::Id::new("synthetic-attachment");
+        ctx.data_mut(|d| {
+            d.insert_temp(root_err, sample);
+            d.insert_temp(friends_err, sample);
+            d.insert_temp(unrelated, sample);
+        });
+        clear_account_ui(&ctx);
+        assert!(ctx.data(|d| d.get_temp::<egui::Id>(root_err)).is_none());
+        assert!(ctx.data(|d| d.get_temp::<egui::Id>(friends_err)).is_none());
+        assert_eq!(ctx.data(|d| d.get_temp::<egui::Id>(unrelated)), Some(sample));
     }
 
     #[test]
