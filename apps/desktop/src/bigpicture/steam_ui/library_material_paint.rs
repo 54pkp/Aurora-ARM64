@@ -102,6 +102,27 @@ pub(super) fn visible_portrait_raster(p: &Painter, card: Rect, dpr: f32, focused
         && bounds.intersect(p.clip_rect()).is_positive()).then_some(raster)
 }
 
+/// Reject zero, non-finite, evicted or dimension-mismatched managed textures so
+/// unavailable artwork never submits a black textured quad.
+#[allow(dead_code)]
+pub(super) fn portrait_texture_live(
+    ctx: &egui::Context,
+    texture: egui::load::SizedTexture,
+) -> bool {
+    let size = texture.size;
+    if !size.x.is_finite() || !size.y.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+        return false;
+    }
+    match texture.id {
+        egui::TextureId::Managed(_) => ctx.tex_manager().read().meta(texture.id).is_some_and(|meta| {
+            meta.size[0] > 0
+                && meta.size[1] > 0
+                && size == vec2(meta.size[0] as f32, meta.size[1] as f32)
+        }),
+        egui::TextureId::User(_) => true,
+    }
+}
+
 /// Keep live and passive projection on one actual texture/UV/raster path.
 /// Focus transforms are already owned by the caller; never rerasterize a
 /// focused rect with resting-size snapping or infer art from its slot.
@@ -110,6 +131,7 @@ pub(super) fn visible_portrait_raster(p: &Painter, card: Rect, dpr: f32, focused
 pub(super) fn paint_portrait(
     p: &Painter, card: Rect, texture: egui::load::SizedTexture, dpr: f32, focused: bool,
 ) -> bool {
+    if !portrait_texture_live(p.ctx(), texture) { return false; }
     let size = texture.size;
     let Some(uv) = portrait_uv(card, size) else { return false; };
     let Some(raster) = visible_portrait_raster(p, card, dpr, focused) else { return true; };
@@ -482,5 +504,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w52_unavailable_or_evicted_managed_portrait_never_submits_black_mesh() {
+        use egui::{Shape, TextureId, load::SizedTexture};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0));
+        let card = Rect::from_min_size(pos2(20.0, 20.0), vec2(172.0, 258.0));
+        let live = ctx.load_texture(
+            "m27a-live-portrait",
+            egui::ColorImage::filled([12, 18], Color32::from_rgb(80, 120, 160)),
+            egui::TextureOptions::LINEAR,
+        );
+        let stale = match live.id() {
+            TextureId::Managed(id) => TextureId::Managed(id.wrapping_add(9999)),
+            TextureId::User(id) => TextureId::Managed(id.wrapping_add(9999)),
+        };
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            assert!(!paint_portrait(p, card, SizedTexture::new(stale, vec2(300.0, 450.0)), 1.42, false));
+            assert!(!paint_portrait(p, card, SizedTexture::new(stale, vec2(300.0, 450.0)), 1.42, true));
+            assert!(!paint_portrait(p, card, SizedTexture::new(live.id(), vec2(300.0, 450.0)), 1.42, false));
+            assert!(!paint_portrait(p, card, SizedTexture::new(TextureId::User(99), vec2(0.0, 450.0)), 1.0, false));
+            assert!(!paint_portrait(p, card, SizedTexture::new(TextureId::User(99), vec2(f32::NAN, 450.0)), 1.0, true));
+            assert!(paint_portrait(p, card, SizedTexture::new(live.id(), vec2(12.0, 18.0)), 1.42, true));
+        });
+        out.textures_delta.clear();
+        let meshes: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Mesh(m) => Some(m.texture_id),
+            _ => None,
+        }).collect();
+        assert_eq!(meshes, vec![live.id()]);
+        drop(live);
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {});
+        let mut after_evict = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert!(!paint_portrait(ui.painter(), card, SizedTexture::new(stale, vec2(12.0, 18.0)), 1.0, false));
+        });
+        after_evict.textures_delta.clear();
+        assert!(!after_evict.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(_))));
     }
 }

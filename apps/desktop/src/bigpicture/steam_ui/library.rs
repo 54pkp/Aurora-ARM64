@@ -1771,7 +1771,8 @@ pub(crate) fn compute_library_grid_metrics(viewport: Rect, scale: f32) -> Librar
     // still fit five legible covers even when the zoom-based ideal asks for four.
     // Do not force five below the minimum card width or cap genuinely wide grids.
     let readable = ((available + gap) / (128.0 * s + gap)).floor() as usize;
-    let cols = preferred.max(readable.min(5)).max(vertical).clamp(1, 10);
+    let max_hit_cols = ((available + gap) / (paint::MIN_HIT_TARGET_PX + gap)).floor().max(1.0) as usize;
+    let cols = preferred.max(readable.min(5)).max(vertical).min(max_hit_cols).clamp(1, 10);
     let card_w = ((available - gap * (cols - 1) as f32) / cols as f32).max(1.0);
     LibraryGridMetrics {
         gutter, cols, gap, row_gap: card_w * GALLERY_ROW_GAP_PER_CARD_WIDTH,
@@ -1840,7 +1841,10 @@ fn library_page_gutter(width: f32, scale: f32) -> f32 {
 fn shelf_metrics(view: Rect, scale: f32) -> LibraryGridMetrics {
     let mut m = compute_library_grid_metrics(view, scale);
     m.gutter = library_page_gutter(view.width(), primitives::sanitize_scale(scale));
-    m.card_w = ((view.width() - 2.0*m.gutter - (m.cols-1) as f32*m.gap) / m.cols as f32).max(1.0);
+    let available = (view.width() - 2.0 * m.gutter).max(1.0);
+    let max_hit_cols = ((available + m.gap) / (paint::MIN_HIT_TARGET_PX + m.gap)).floor().max(1.0) as usize;
+    m.cols = m.cols.min(max_hit_cols).max(1);
+    m.card_w = ((available - (m.cols - 1) as f32 * m.gap) / m.cols as f32).max(1.0);
     m.card_h = m.card_w / SpMetrics::CAPSULE_PORTRAIT_ASPECT;
     m.row_gap = m.card_w * GALLERY_ROW_GAP_PER_CARD_WIDTH;
     m
@@ -3965,9 +3969,27 @@ impl LibraryCardActivation {
     pub(super) fn allow(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id,
         rect: Rect, clip: Rect, hit: &Hit) -> bool
     {
-        let full = primitives::rect_is_finite(rect) && rect.is_positive() && clip.contains_rect(rect);
+        let visible = rect.intersect(clip);
+        let full = primitives::rect_is_finite(rect)
+            && rect.is_positive()
+            && visible.is_positive()
+            && if rect.width() <= clip.width() && rect.height() <= clip.height() {
+                clip.contains_rect(rect)
+            } else {
+                let x_ok = if rect.width() <= clip.width() {
+                    rect.left() >= clip.left() && rect.right() <= clip.right()
+                } else {
+                    visible.width() >= (clip.width() - 0.5).max(1.0)
+                };
+                let y_ok = if rect.height() <= clip.height() {
+                    rect.top() >= clip.top() && rect.bottom() <= clip.bottom()
+                } else {
+                    visible.height() >= (clip.height() - 0.5).max(1.0)
+                };
+                x_ok && y_ok
+            };
         let ready = self.paint.visible(id, rect, self.active && self.resting && full);
-        if ready && self.press.is_some_and(|p| rect.contains(p))
+        if ready && self.press.is_some_and(|p| visible.contains(p))
             && hit.response.as_ref().is_some_and(|r| r.enabled())
         {
             self.paint.pointer = Some((id, rect));
@@ -3976,7 +3998,7 @@ impl LibraryCardActivation {
             return false;
         }
         let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
-        let pointer = self.release.is_some_and(|p| rect.contains(p))
+        let pointer = self.release.is_some_and(|p| visible.contains(p))
             && self.paint.pointer == Some((id, rect))
             && hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
         let controller = !clicked && !self.pointer_busy && hit.focused;
@@ -5073,7 +5095,12 @@ fn draw_capsule_grid(
         .is_some_and(|uri| library_cover_uri_live(uri)));
     // MT-12: fade only resolved local art. Neither its arrival nor its timer
     // changes the card's input rectangle, focus clock or 550 ms capsule settle.
-    let ready = material.as_ref().map(|(_, unit, _, owner, glow, rect)| (*owner, glow.id(), *rect, *unit));
+    let ready = material.as_ref()
+        .filter(|(_, _, _, _, glow, _)| super::library_material_paint::portrait_texture_live(
+            ui.ctx(),
+            egui::load::SizedTexture::new(glow.id(), vec2(glow.size()[0] as f32, glow.size()[1] as f32)),
+        ))
+        .map(|(_, unit, _, owner, glow, rect)| (*owner, glow.id(), *rect, *unit));
     paint_ready_library_glow(ui.painter(), ready, input.now, input.motion.is_some() && !input.reduced_motion);
     // Source evidence is borrowed once from the current album grid's actual
     // near-screen registration. Use input.shelf (not layout_shelf) so narrow
@@ -5106,11 +5133,11 @@ fn draw_capsule_grid(
         if spread == 0.0 {
             let unit = input.view.width()/gallery_paint::RECENT_REFERENCE_WIDTH;
             let badges = live_card_badges(input.family_state, item);
-            gallery_paint::paint_library_card_decorations(ui.painter(), shown, unit,
+            gallery_paint::paint_library_card_decorations_with_download(ui.painter(), shown, unit,
                 gallery_paint::RecentCardDecor {
                     focused: false, rim: None, badges: badges.standard,
                     date: None, reserve_date_strip: false,
-                }, None, badges.demo, false);
+                }, None, badges.demo, badges.download, false);
             if let Some(text) = metric_caption(item_idx) {
                 paint_library_metric_strip(ui.painter(), shown, date_h, &text, false, s);
             } else if let Some(unix) = timestamp(item_idx) {
@@ -5153,8 +5180,11 @@ fn draw_capsule_grid(
                 && !item.soundtrack && focused.map(|(id, _)| id) == paint_focus)
             .map(|card| super::library_material_paint::focused_compositor_rect(card, ppp));
         let ready_material = material.as_ref().filter(|(i, ..)| *i == item_idx && projection.is_some());
-        let shown = if let (Some(shown), Some((_, _, capsule, ..))) = (projection, ready_material) {
-            gallery_paint::paint_recent_card_art(ui.painter(), shown, capsule.id(), capsule.size(), true);
+        let mut painted_material = false;
+        let shown = if let (Some(shown), Some((_, _, capsule, ..))) = (projection, ready_material)
+            && gallery_paint::try_paint_recent_card_art(ui.painter(), shown, capsule.id(), capsule.size(), true)
+        {
+            painted_material = true;
             shown
         } else {
             let rect = if let Some(raster) = fallback_raster {
@@ -5194,10 +5224,16 @@ fn draw_capsule_grid(
                 }));
             }
             let painted = egui::emath::GuiRounding::round_to_pixels(shown, ui.pixels_per_point());
+            if !painted_material {
+                // Fallback, accessibility and unsettled focus retain the ordinary ring,
+                // painted beneath corner badges so an inside stroke never occludes them.
+                paint_cover_focus(ui.painter(), painted, clip, s,
+                    input.gallery_contrast.unwrap_or_else(|| is_high_contrast_ctx(ui.ctx())));
+            }
             if let Some(unit) = measured {
                 let badges = live_card_badges(input.family_state, item);
                 let date = timestamp(item_idx).map(|unix| format_recent_card_date(unix, today));
-                let rim = ready_material.map(|_| {
+                let rim = painted_material.then(|| {
                     let accessible = input.reduced_motion
                         || input.gallery_contrast.unwrap_or_else(|| is_high_contrast_ctx(ui.ctx()));
                     let sample = super::super::ui_motion::SteamFocusRingAnim::at_elapsed(
@@ -5211,8 +5247,8 @@ fn draw_capsule_grid(
                     focused: true, rim, badges: badges.standard,
                     date: date.as_deref(), reserve_date_strip: false,
                 };
-                gallery_paint::paint_library_card_decorations(ui.painter(), painted, unit, decor,
-                    live_deck_status(item), badges.demo, ordinary_steam && ready_material.is_none());
+                gallery_paint::paint_library_card_decorations_with_download(ui.painter(), painted, unit, decor,
+                    live_deck_status(item), badges.demo, badges.download, !painted_material);
             } else {
                 let unit = input.view.width()/gallery_paint::RECENT_REFERENCE_WIDTH;
                 let badges = live_card_badges(input.family_state, item);
@@ -5220,8 +5256,8 @@ fn draw_capsule_grid(
                     focused: true, rim: None, badges: badges.standard,
                     date: None, reserve_date_strip: false,
                 };
-                gallery_paint::paint_library_card_decorations(ui.painter(), painted, unit, decor,
-                    live_deck_status(item), badges.demo, ordinary_steam);
+                gallery_paint::paint_library_card_decorations_with_download(ui.painter(), painted, unit, decor,
+                    live_deck_status(item), badges.demo, badges.download, !painted_material);
                 if let Some(unix) = timestamp(item_idx) {
                     let focus_date_h = date_h * (shown.width() / card_size.x);
                     paint_recent_date_strip(ui.painter(), shown, focus_date_h, unix, today, true, s,
@@ -5231,11 +5267,6 @@ fn draw_capsule_grid(
             if let Some(text) = metric_caption(item_idx) {
                 // Keep the metric within this row's existing caption budget.
                 paint_library_metric_strip(ui.painter(), shown, date_h, &text, true, s);
-            }
-            if ready_material.is_none() {
-                // Fallback, accessibility and unsettled focus retain the ordinary ring.
-                paint_cover_focus(ui.painter(), painted, clip, s,
-                    input.gallery_contrast.unwrap_or_else(|| is_high_contrast_ctx(ui.ctx())));
             }
             bp.focus.hide_ring();
         } else {
@@ -5764,7 +5795,9 @@ fn paint_shelf_or_capsule(
             let mut any_loading = false;
             for key in soundtrack_fallback_urls(item.app_id, px) {
                 match w::cover_texture_first_for_size(ui, base_rect.size(), &[key.as_str()]) {
-                    (w::CoverStatus::Ready, Some(texture)) => {
+                    (w::CoverStatus::Ready, Some(texture))
+                        if super::library_material_paint::portrait_texture_live(ui.ctx(), texture) =>
+                    {
                         w::paint_cover_texture_at(ui, r, texture, radius);
                         return;
                     }
@@ -5914,28 +5947,33 @@ fn paint_missing_game_title(p: &Painter, shown: Rect, title: &str, scale: f32, s
         return;
     }
     let s = primitives::sanitize_scale(scale);
-    let inset = (12.0 * s).min(shown.width() * 0.12);
+    let inset = (12.0 * s).min(shown.width() * 0.12).min(shown.height() * 0.12);
     let area = shown.shrink(inset);
     let clip = p.clip_rect().intersect(area);
     if !clip.is_positive() {
         return;
     }
     let ink = SpPalette::HIGH_EMPHASIS;
-    let galley = p.layout_job(missing_title_job(p, title, s, area.width(), ink, soundtrack));
-    let pos = pos2(area.center().x, area.center().y - 0.5 * galley.size().y);
+    let title_scale = s
+        .min((area.height() * 0.36) / 18.0)
+        .min((area.width() * 0.34) / 18.0)
+        .max(0.25);
+    let galley = p.layout_job(missing_title_job(p, title, title_scale, area.width(), ink, soundtrack));
+    let pos = pos2(area.center().x, (area.center().y - 0.5 * galley.size().y).max(area.top()));
     p.with_clip_rect(clip).galley(pos, galley, ink);
 }
 
 // Keep the shared Recent badge ABI for existing headless and non-Library
-// users. The corner ribbon is separately derived from this live Library row.
+// users. The corner ribbon and download ring are separately derived from this live Library row.
 #[derive(Clone, Copy)]
 struct LiveLibraryBadges {
     standard: gallery_paint::RecentBadgeState,
     demo: bool,
+    download: Option<gallery_paint::DownloadRingBadge>,
 }
 
-/// Verified live family pool only. Missing/offline/ambiguous rows never show
-/// a guessed count, and installation does not imply compatibility.
+/// Verified live family pool and active transfer only. Missing/offline/ambiguous
+/// rows never show a guessed count or progress, and installation does not imply compatibility.
 fn live_card_badges(state: Option<&client::state::State>, item: &LibraryCapsuleItem) -> LiveLibraryBadges {
     let group_count = u8::try_from(item.family_copy_count(state)).ok().filter(|&n| n >= 2);
     let steam_os_compatible = !item.soundtrack
@@ -5953,6 +5991,24 @@ fn live_card_badges(state: Option<&client::state::State>, item: &LibraryCapsuleI
                     .is_some_and(|row| row.app_id == item.app_id && row.kind == "demo"
                         && row.parent.is_some_and(|parent| parent != 0 && parent != item.app_id))
         });
+    let download = if item.soundtrack || item.app_id == 0 || model::art::is_shortcut_app_id(item.app_id) {
+        None
+    } else {
+        state.filter(|s| s.steam_id != 0 && s.phase == client::state::Phase::LoggedIn).and_then(|s| {
+            if let Some(d) = s.downloads.get(&item.app_id)
+                .filter(|d| d.app_id == item.app_id
+                    && !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+            {
+                let (done, total) = d.shown();
+                let progress = (total > 0 && done <= total).then(|| (done as f32 / total as f32).clamp(0.0, 1.0));
+                Some(gallery_paint::DownloadRingBadge { progress, paused: d.paused })
+            } else if s.download_queue.contains(&item.app_id) {
+                Some(gallery_paint::DownloadRingBadge { progress: None, paused: false })
+            } else {
+                None
+            }
+        })
+    };
     LiveLibraryBadges {
         standard: gallery_paint::RecentBadgeState {
             controller_full: !item.soundtrack && item.full_controller,
@@ -5960,6 +6016,7 @@ fn live_card_badges(state: Option<&client::state::State>, item: &LibraryCapsuleI
             group_count,
         },
         demo,
+        download,
     }
 }
 
@@ -17551,4 +17608,403 @@ fn w52_nonsteam_alphabetical_uses_source_name_not_numbered_label() {
     for row in &mut rows { if row.sort_name == "Zulu" { row.name = "Changed label".into(); } }
     view.project(&mut rows);
     assert_eq!(rows.iter().map(|r| r.focus_id).collect::<Vec<_>>(), ids);
+}
+
+#[cfg(test)]
+#[test]
+fn m27a_library_download_ring_compat_controller_focus_zoom_and_no_black_flash() {
+    use super::super::screens::library_search::LibrarySizeFact;
+    use client::{Event, Link};
+
+    let app = 4_270_101;
+    let missing_app = 4_270_102;
+    let mut state = client::state::State::default();
+    state.apply(&Event::LoggedIn { steam_id: 7, account: "m27a".into() });
+    state.apply(&Event::Link(Link::Online));
+    state.apply(&Event::Apps(vec![
+        model::OwnedApp { app_id: app, steamos_compat: 2, name: "Active Download".into(), ..Default::default() },
+        model::OwnedApp { app_id: missing_app, steamos_compat: 2, name: "Missing Art".into(), ..Default::default() },
+    ]));
+    state.apply(&Event::Download(model::DownloadStatus {
+        app_id: app,
+        phase: model::DownloadPhase::Downloading,
+        downloaded: 450,
+        download_total: 1000,
+        ..Default::default()
+    }));
+
+    let mut item = LibraryCapsuleItem {
+        app_id: app,
+        focus_id: Id::unique(("m27a-lib", app)),
+        title: "Active Download".into(),
+        installed: true,
+        update_pending: true,
+        running: false,
+        soundtrack: false,
+        last_played_unix: None,
+        acquired_unix: None,
+        size_fact: LibrarySizeFact::Known(1000),
+        never_played: false,
+        deck_badge: CapsuleDeckBadge::Verified,
+        full_controller: true,
+    };
+
+    // Truthful live badge derivation: active -> paused -> queued -> terminal Done/Failed -> logged out.
+    let active = live_card_badges(Some(&state), &item);
+    assert_eq!(active.download, Some(gallery_paint::DownloadRingBadge { progress: Some(0.45), paused: false }));
+    assert!(active.standard.controller_full && active.standard.steam_os_compatible);
+
+    state.apply(&Event::Download(model::DownloadStatus {
+        app_id: app,
+        phase: model::DownloadPhase::Downloading,
+        downloaded: 450,
+        download_total: 1000,
+        paused: true,
+        ..Default::default()
+    }));
+    assert_eq!(
+        live_card_badges(Some(&state), &item).download,
+        Some(gallery_paint::DownloadRingBadge { progress: Some(0.45), paused: true })
+    );
+
+    state.downloads.remove(&app);
+    state.apply(&Event::DownloadQueue(vec![app]));
+    assert_eq!(
+        live_card_badges(Some(&state), &item).download,
+        Some(gallery_paint::DownloadRingBadge { progress: None, paused: false })
+    );
+
+    state.apply(&Event::DownloadQueue(vec![]));
+    state.apply(&Event::Download(model::DownloadStatus {
+        app_id: app,
+        phase: model::DownloadPhase::Done,
+        downloaded: 1000,
+        download_total: 1000,
+        ..Default::default()
+    }));
+    assert_eq!(live_card_badges(Some(&state), &item).download, None);
+
+    // Restore active download for production draw_capsule_grid paint verification.
+    state.apply(&Event::Download(model::DownloadStatus {
+        app_id: app,
+        phase: model::DownloadPhase::Downloading,
+        downloaded: 600,
+        download_total: 1000,
+        ..Default::default()
+    }));
+
+    // Soundtrack / shortcut / logged-out / miskeyed download never fabricate a ring.
+    item.soundtrack = true;
+    assert_eq!(live_card_badges(Some(&state), &item).download, None);
+    item.soundtrack = false;
+
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+    // Place the clip edge right at the resting card's top/bottom to verify focus zoom overhang never clips corner badges.
+    let metrics = compute_library_grid_metrics(screen, 1.0);
+    let left = screen.left() + metrics.gutter;
+    let top = 120.0;
+    let clip = Rect::from_min_max(pos2(0.0, top), pos2(screen.right(), top + metrics.card_h));
+    let theme = Theme::default();
+    let mut model = LibraryModel {
+        filter_scope: Some(FilterScope { owner: 7, visit: 1, epoch: 1 }),
+        ready_only: false,
+        shortcut_view: ShortcutView::default(),
+        shortcut_revision: 0,
+        import_scope: None,
+        active_tab: LibraryTab::AllGames,
+        counts: LibraryTabCounts { all_games: 2, installed: 1, ..Default::default() },
+        sort_mode: LibrarySortMode::Title,
+        explicit_search_sort: None,
+        active_filter_count: 0,
+        search_open: false,
+        search_query: String::new(),
+        deck_filter: DeckFilter::Any,
+        steamos_filter: SteamOsFilter::All,
+        controller_full_only: false,
+        install_scope: InstallScope::All,
+        selected_tag: None,
+        gap16_facets: Default::default(),
+        gap16_languages: Vec::new(),
+        available_tags: Vec::new(),
+        drilled_collection: None,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        typed_members: Default::default(),
+        games: vec![
+            item.clone(),
+            LibraryCapsuleItem {
+                app_id: missing_app,
+                focus_id: Id::unique(("m27a-lib", missing_app)),
+                title: "Missing Art Game".into(),
+                installed: false,
+                update_pending: false,
+                ..item
+            },
+        ],
+        collections: Vec::new(),
+        shortcuts: Vec::new(),
+        can_manage_local_collections: false,
+        remote_play_notice: None,
+        loading_library: false,
+        offline_library_empty: false,
+    };
+    let mut bp = BigPicture::default();
+    bp.focus.current = Some(model.games[0].focus_id);
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(clip));
+        child.set_clip_rect(clip);
+        bp.focus.begin(&child, None, false);
+        bp.focus.changed_at = -1.0;
+        let input = LibraryDrawInput {
+            view: screen,
+            top,
+            scale: 1.0,
+            now: 1.0,
+            wall_unix: None,
+            model_source: None,
+            root_collections: None,
+            theme: &theme,
+            create_program: None,
+            hidden_root: None,
+            shortcut_recent_options: false,
+            x: false,
+            y: false,
+            lb: false,
+            rb: false,
+            lt: false,
+            rt: false,
+            stick_scroll: 0.0,
+            glyph_family: GlyphFamily::SteamDeck,
+            reduced_motion: false,
+            gallery_contrast: Some(false),
+            standard_auto_grid: None,
+            strip_unit: None,
+            shelf: None,
+            game_art: None,
+            family_state: Some(&state),
+            remote_active_count: None,
+            caret_scope: None,
+            motion: None,
+        };
+        let _ = draw_capsule_grid(&mut bp, &child, left, top, screen.width() - 2.0 * metrics.gutter, clip, &input, &metrics, &model, 1.0);
+    });
+    out.textures_delta.clear();
+    // Focused card 0 zooms past `clip` top & bottom; verify download arc & compat/controller meshes remain strictly inside `clip`.
+    fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<(Rect, &'a Shape)>) {
+        fn push<'a>(clip: Rect, shape: &'a Shape, out: &mut Vec<(Rect, &'a Shape)>) {
+            match shape {
+                Shape::Vec(v) => { for s in v { push(clip, s, out); } }
+                other => out.push((clip, other)),
+            }
+        }
+        for s in shapes { push(s.clip_rect, &s.shape, out); }
+    }
+    let mut flat = Vec::new();
+    collect_shapes(&out.shapes, &mut flat);
+    let has_download_arc = flat.iter().any(|(_, sh)| matches!(sh, Shape::Path(path)
+        if path.stroke.color == egui::epaint::ColorMode::Solid(gallery_paint::STEAMOS_COMPAT_COLOR)
+            && path.points.iter().all(|pt| clip.expand(0.1).contains(*pt))));
+    assert!(has_download_arc, "focused card download ring arc must remain unclipped on zoom overhang");
+    let card0 = Rect::from_min_size(pos2(left, top), vec2(metrics.card_w, metrics.card_h));
+    let has_compat_mesh = flat.iter().any(|(_, sh)| matches!(sh, Shape::Mesh(mesh)
+        if !mesh.vertices.is_empty()
+            && mesh.vertices.iter().any(|v| v.color.b() > v.color.r().saturating_add(40))
+            && clip.expand(0.5).contains_rect(mesh.calc_bounds())
+            && mesh.calc_bounds().center().x > card0.center().x
+            && mesh.calc_bounds().center().y > card0.center().y));
+    assert!(has_compat_mesh, "focused card compat icon mesh must remain unclipped on zoom overhang");
+    // Unavailable art on card 1 paints neutral matte (GREYNEUTRAL_6) + title, never pure black fill.
+    let card1 = Rect::from_min_size(pos2(left + metrics.card_w + metrics.gap, top), vec2(metrics.card_w, metrics.card_h));
+    assert!(flat.iter().any(|(_, sh)| matches!(sh, Shape::Rect(r)
+        if r.fill == SpPalette::GREYNEUTRAL_6 && r.rect.intersects(card1))));
+    assert!(flat.iter().any(|(_, sh)| matches!(sh, Shape::Text(t)
+        if t.galley.text() == "Missing Art Game" && card1.contains(t.pos))));
+    // Account switch clears download ring immediately.
+    state.apply(&Event::LoggedIn { steam_id: 9, account: "other".into() });
+    assert_eq!(live_card_badges(Some(&state), &model.games[0]).download, None);
+    let _ = &mut model;
+}
+
+#[cfg(test)]
+#[test]
+fn m27a_library_ultra_long_title_tiny_cells_and_every_scale_keep_valid_click() {
+    use super::super::screens::library_search::LibrarySizeFact;
+
+    let long_title = format!(
+        "超长无空格标题{}SuperLongUnbrokenGameTitleWithSymbols_日本語_Русский_1234567890",
+        "W".repeat(160)
+    );
+    let app_id = 4_270_201;
+    let theme = Theme::default();
+
+    // 1. Every scale and compact/tiny viewport keeps card_w >= MIN_HIT_TARGET_PX whenever space permits.
+    for scale in [0.75_f32, 1.0, 1.25, 1.42, 1.5, 1.8, 2.0] {
+        for (w, h) in [(320.0_f32, 110.0_f32), (320.0, 240.0), (480.0, 320.0), (800.0, 480.0), (1280.0, 720.0), (1920.0, 1080.0)] {
+            let vp = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+            let m = compute_library_grid_metrics(vp, scale);
+            assert!(m.card_w >= paint::MIN_HIT_TARGET_PX - 0.01,
+                "tiny cell width collapsed below hit floor at {w}x{h} scale={scale}: {}", m.card_w);
+            assert!(m.card_h >= paint::MIN_HIT_TARGET_PX - 0.01,
+                "tiny cell height collapsed below hit floor at {w}x{h} scale={scale}: {}", m.card_h);
+            let sm = shelf_metrics(vp, scale);
+            assert!(sm.card_w >= paint::MIN_HIT_TARGET_PX - 0.01,
+                "shelf cell width collapsed below hit floor at {w}x{h} scale={scale}: {}", sm.card_w);
+        }
+    }
+
+    // 2. Real production draw_capsule_grid: ultra-long title stays clipped & elided inside card,
+    //    and real pointer click activates OpenGame across scales and tiny/short viewports.
+    for (scale, w, h, top) in [
+        (0.75_f32, 480.0_f32, 320.0_f32, 8.0_f32),
+        (1.0, 320.0, 110.0, 8.0),
+        (1.0, 320.0, 60.0, 0.0),
+        (1.25, 480.0, 320.0, 8.0),
+        (1.5, 640.0, 360.0, 8.0),
+        (2.0, 1280.0, 720.0, 8.0),
+    ] {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+        let metrics = compute_library_grid_metrics(screen, scale);
+        let left = screen.left() + metrics.gutter;
+        let card0 = Rect::from_min_size(pos2(left, top), vec2(metrics.card_w, metrics.card_h));
+        let visible0 = card0.intersect(screen);
+        assert!(visible0.is_positive());
+
+        let model = LibraryModel {
+            filter_scope: Some(FilterScope { owner: 7, visit: 1, epoch: 1 }),
+            ready_only: false,
+            shortcut_view: ShortcutView::default(),
+            shortcut_revision: 0,
+            import_scope: None,
+            active_tab: LibraryTab::AllGames,
+            counts: LibraryTabCounts { all_games: 1, ..Default::default() },
+            sort_mode: LibrarySortMode::Title,
+            explicit_search_sort: None,
+            active_filter_count: 0,
+            search_open: false,
+            search_query: String::new(),
+            deck_filter: DeckFilter::Any,
+            steamos_filter: SteamOsFilter::All,
+            controller_full_only: false,
+            install_scope: InstallScope::All,
+            selected_tag: None,
+            gap16_facets: Default::default(),
+            gap16_languages: Vec::new(),
+            available_tags: Vec::new(),
+            drilled_collection: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            typed_members: Default::default(),
+            games: vec![LibraryCapsuleItem {
+                app_id,
+                focus_id: Id::unique(("m27a-click", app_id, scale.to_bits(), w.to_bits())),
+                title: long_title.clone(),
+                installed: false,
+                update_pending: false,
+                running: false,
+                soundtrack: false,
+                last_played_unix: None,
+                acquired_unix: None,
+                size_fact: LibrarySizeFact::NotInstalled,
+                never_played: false,
+                deck_badge: CapsuleDeckBadge::None,
+                full_controller: false,
+            }],
+            collections: Vec::new(),
+            shortcuts: Vec::new(),
+            can_manage_local_collections: false,
+            remote_play_notice: None,
+            loading_library: false,
+            offline_library_empty: false,
+        };
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(model.games[0].focus_id);
+        let mut step = |events: Vec<egui::Event>, time: f64| {
+            let mut action = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                focused: true,
+                events,
+                ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui, None, false);
+                let input = LibraryDrawInput {
+                    view: screen,
+                    top,
+                    scale,
+                    now: time,
+                    wall_unix: None,
+                    model_source: None,
+                    root_collections: None,
+                    theme: &theme,
+                    create_program: None,
+                    hidden_root: None,
+                    shortcut_recent_options: false,
+                    x: false,
+                    y: false,
+                    lb: false,
+                    rb: false,
+                    lt: false,
+                    rt: false,
+                    stick_scroll: 0.0,
+                    glyph_family: GlyphFamily::SteamDeck,
+                    reduced_motion: true,
+                    gallery_contrast: Some(false),
+                    standard_auto_grid: None,
+                    strip_unit: None,
+                    shelf: None,
+                    game_art: None,
+                    family_state: None,
+                    remote_active_count: None,
+                    caret_scope: None,
+                    motion: None,
+                };
+                let (_, act) = draw_capsule_grid(&mut bp, ui, left, top, screen.width() - 2.0 * metrics.gutter, screen, &input, &metrics, &model, scale);
+                action = act;
+            });
+            out.textures_delta.clear();
+            (out.shapes, action)
+        };
+
+        // Frame 1: settle paint & verify ultra-long title stays strictly inside card0 and elides.
+        let (shapes1, act1) = step(Vec::new(), 1.0);
+        assert_eq!(act1, None);
+        fn find_title<'a>(clip: Rect, shape: &'a Shape) -> Option<(Rect, &'a egui::epaint::TextShape)> {
+            match shape {
+                Shape::Text(t) if !t.galley.text().is_empty() => Some((clip, t)),
+                Shape::Vec(v) => v.iter().find_map(|s| find_title(clip, s)),
+                _ => None,
+            }
+        }
+        let title_shape = shapes1.iter().find_map(|sh| find_title(sh.clip_rect, &sh.shape))
+            .expect("missing-cover title must paint");
+        assert!(card0.expand(0.5).contains_rect(title_shape.0),
+            "ultra-long title clip escaped card at scale={scale} {w}x{h}");
+        assert!(title_shape.1.galley.rows.len() <= 2 && title_shape.1.galley.elided,
+            "ultra-long title must elide within 2 rows at scale={scale} {w}x{h}");
+
+        // Frame 2 + 3: real primary pointer press and release inside visible card rect triggers OpenGame.
+        let pt = visible0.center();
+        let (_, act2) = step(vec![
+            egui::Event::PointerMoved(pt),
+            egui::Event::PointerButton {
+                pos: pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ], 1.1);
+        assert_eq!(act2, None);
+        let (_, act3) = step(vec![
+            egui::Event::PointerMoved(pt),
+            egui::Event::PointerButton {
+                pos: pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ], 1.2);
+        assert_eq!(act3, Some(LibraryAction::OpenGame(app_id)),
+            "settled click must activate card at scale={scale} {w}x{h}");
+    }
 }

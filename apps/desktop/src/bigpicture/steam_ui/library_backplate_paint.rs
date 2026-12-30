@@ -507,6 +507,16 @@ fn paint_focused_card_shadow(p: &Painter, card: Rect, unit: f32) {
 pub(crate) fn paint_recent_card_art(
     p: &Painter, shown: Rect, texture: TextureId, [w, h]: [usize; 2], focused: bool,
 ) {
+    let _ = try_paint_recent_card_art(p, shown, texture, [w, h], focused);
+}
+
+/// Paint a verified portrait texture on the shared Recent material path.
+/// Returns `false` when the texture is missing, evicted, or malformed so the
+/// live Library caller falls back to neutral matte / resident art without black flash.
+#[allow(dead_code)]
+pub(super) fn try_paint_recent_card_art(
+    p: &Painter, shown: Rect, texture: TextureId, [w, h]: [usize; 2], focused: bool,
+) -> bool {
     // A newer focused paint supersedes the old receipt, even when the
     // candidate is missing or fully clipped. Ordinary neighbor paints must
     // not retire the focused card that already painted this pass.
@@ -515,24 +525,29 @@ pub(crate) fn paint_recent_card_art(
         p.ctx().data_mut(|d| { d.remove::<FocusedArtBackdrop>(id); });
     }
     let sized = egui::load::SizedTexture::new(texture, vec2(w as f32, h as f32));
-    let Some(uv) = super::library_material_paint::portrait_uv(shown, sized.size) else { return; };
+    if !super::library_material_paint::portrait_texture_live(p.ctx(), sized) {
+        return false;
+    }
+    let Some(uv) = super::library_material_paint::portrait_uv(shown, sized.size) else { return false; };
     let Some(promoted) = super::library_material_paint::visible_portrait_raster(
         p, shown, p.pixels_per_point(), focused,
-    ) else { return; };
+    ) else { return true; };
     if focused {
         // BasicUI `.Focusable:focus` elevation: `box-shadow: 0 16px 24px 0 rgba(0,0,0,.5)`
         // painted beneath the focused portrait and above its ambient glow.
         let unit = (promoted.width() / 181.0).clamp(0.25, 4.0);
         paint_focused_card_shadow(p, promoted, unit);
     }
-    if super::library_material_paint::paint_portrait(p, shown, sized, p.pixels_per_point(), focused)
-        && focused
-        && p.opacity() >= 0.999
-    {
-        let pass = p.ctx().cumulative_pass_nr();
-        p.ctx().data_mut(|d| {
-            d.insert_temp(id, FocusedArtBackdrop { pass, card: promoted, clip: p.clip_rect(), texture, uv });
-        });
+    if super::library_material_paint::paint_portrait(p, shown, sized, p.pixels_per_point(), focused) {
+        if focused && p.opacity() >= 0.999 {
+            let pass = p.ctx().cumulative_pass_nr();
+            p.ctx().data_mut(|d| {
+                d.insert_temp(id, FocusedArtBackdrop { pass, card: promoted, clip: p.clip_rect(), texture, uv });
+            });
+        }
+        true
+    } else {
+        false
     }
 }
 
@@ -552,6 +567,11 @@ fn focused_art_backdrop_id(p: &Painter) -> egui::Id {
 /// Real CSS `backdrop-filter: blur(100px)` approximation for the focused badge
 /// pill using only the card's own painted artwork texture from the same pass.
 fn paint_pill_backdrop_blur(p: &Painter, shell: Rect, card: Rect, texture: TextureId, crop: Rect) {
+    if matches!(texture, TextureId::Managed(_))
+        && p.ctx().tex_manager().read().meta(texture).is_none_or(|m| m.size[0] == 0 || m.size[1] == 0)
+    {
+        return;
+    }
     let dpr = p.pixels_per_point();
     let shrink = if dpr.is_finite() && dpr > 0.0 { 0.35 / dpr } else { 0.0 };
     let pill = shell.shrink(shrink);
@@ -1346,20 +1366,45 @@ pub(crate) fn paint_live_card_decorations(
     paint_library_card_decorations(p, card, unit, decor, deck_status, false, false);
 }
 
+/// Active or queued per-card download ring state. Only measured bytes populate
+/// `progress`; unknown totals keep the ring track without fabricating a percentage.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct DownloadRingBadge {
+    pub(super) progress: Option<f32>,
+    pub(super) paused: bool,
+}
+
+#[allow(dead_code)]
+pub(super) fn download_ring_rect(card: Rect, s: f32) -> Rect {
+    Rect::from_min_size(
+        pos2(card.right() - (4.5 + 24.0) * s, card.top() + 4.0 * s),
+        vec2(24.0 * s, 24.0 * s),
+    )
+}
+
 /// The Library's live demo receipt is optional, without changing the shared
 /// Recent/headless badge state or applying the focus transform twice.
 pub(super) fn paint_library_card_decorations(
     p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>,
     deck_status: Option<bool>, demo: bool, already_raster: bool,
 ) {
+    paint_library_card_decorations_with_download(p, card, unit, decor, deck_status, demo, None, already_raster);
+}
+
+/// Full live Library card decorations supporting coexisting download ring,
+/// compatibility/controller pill, family copy count, and demo ribbon without
+/// changing the shared headless `RecentBadgeState` ABI.
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
+pub(super) fn paint_library_card_decorations_with_download(
+    p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>,
+    deck_status: Option<bool>, demo: bool, download: Option<DownloadRingBadge>, already_raster: bool,
+) {
     let card = if decor.focused && !already_raster {
         super::library_material_paint::focused_compositor_rect(card, p.pixels_per_point())
     } else { card };
-    if demo {
-        paint_raster_card_decorations_inner(p, card, unit, decor, deck_status, true);
-    } else {
-        paint_raster_card_decorations(p, card, unit, decor, deck_status);
-    }
+    paint_raster_card_decorations_inner(p, card, unit, decor, deck_status, demo, download);
 }
 
 /// For the ordinary capsule painter, the incoming rectangle is already the
@@ -1368,12 +1413,12 @@ pub(super) fn paint_library_card_decorations(
 pub(super) fn paint_raster_card_decorations(
     p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>, deck_status: Option<bool>,
 ) {
-    paint_raster_card_decorations_inner(p, card, unit, decor, deck_status, false);
+    paint_raster_card_decorations_inner(p, card, unit, decor, deck_status, false, None);
 }
 
 fn paint_raster_card_decorations_inner(
     p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>,
-    deck_status: Option<bool>, demo: bool,
+    deck_status: Option<bool>, demo: bool, download: Option<DownloadRingBadge>,
 ) {
     if !card.is_finite() || !card.is_positive() || !unit.is_finite() || unit <= 0.0 { return; }
     if decor.focused && let Some(rim) = decor.rim {
@@ -1401,11 +1446,34 @@ fn paint_raster_card_decorations_inner(
     if demo && badge_clip.is_positive() {
         paint_demo_ribbon(&badge_painter, card, unit);
     }
-    let badge_unit = bounded_badge_unit(card, unit,
+    // When focus zoom expands a substantially visible card past the body clip
+    // edge, anchor its corner badges inside `badge_clip` so focus magnification
+    // never slices off the download ring, compat/controller pill, or copy count.
+    // Cards already inside `p.clip_rect()` keep exact `card` coordinates, and
+    // cards scrolled >25% offscreen clip naturally with their art.
+    let badge_frame = if decor.focused
+        && badge_clip.is_positive()
+        && !p.clip_rect().contains_rect(card)
+        && badge_clip.width() >= card.width() * 0.75
+        && badge_clip.height() >= card.height() * 0.75
+    {
+        badge_clip
+    } else {
+        card
+    };
+    let badge_unit = bounded_badge_unit(
+        badge_frame,
+        unit,
         decor.focused && (layout.controller_full || layout.steam_os_compatible),
-        layout.group_count.is_some_and(|n| n >= 2));
+        layout.group_count.is_some_and(|n| n >= 2),
+        download.is_some(),
+        demo,
+    );
+    if badge_clip.is_positive() && let Some(ring) = download {
+        paint_download_ring(&badge_painter, badge_frame, badge_unit, decor.focused, ring);
+    }
     if decor.focused && badge_clip.is_positive()
-        && let Some((shell, controller, steam_os)) = layout.focused_layout(card, badge_unit)
+        && let Some((shell, controller, steam_os)) = layout.focused_layout(badge_frame, badge_unit)
         && shell.intersect(badge_clip).is_positive()
     {
         let p = &badge_painter;
@@ -1422,7 +1490,9 @@ fn paint_raster_card_decorations_inner(
         } else {
             p.rect_filled(shell, radius, Color32::from_black_alpha(179));
         }
-        let aa_step = if dpr.is_finite() && dpr > 0.0 { 0.42 / dpr } else { 0.0 };
+        let aa_step = if dpr.is_finite() && dpr > 0.0 {
+            (0.42 / dpr).min(unit)
+        } else { 0.0 };
         let paint_aa_badge = |build: fn(Rect) -> Mesh, icon: Rect, base_color: Color32, u: f64| {
             // BasicUI's `::after` focus sheen overlays the entire focused card
             // including its badge icons. Use 4-tap 2×2 subpixel MSAA + center tap
@@ -1464,10 +1534,90 @@ fn paint_raster_card_decorations_inner(
         }
     }
     if badge_clip.is_positive() && let Some(count) = decor.badges.group_count.filter(|count| *count >= 2) {
-        paint_corner_count(&badge_painter, card, badge_unit, count);
+        paint_corner_count(&badge_painter, badge_frame, badge_unit, count);
     }
     if decor.reserve_date_strip || decor.date.is_some() {
         paint_recent_date_strip(p, card, decor.focused, unit, decor.date);
+    }
+}
+
+fn paint_download_ring(
+    p: &Painter,
+    card: Rect,
+    s: f32,
+    focused: bool,
+    ring: DownloadRingBadge,
+) {
+    if !s.is_finite() || s <= 0.0 {
+        return;
+    }
+    let rect = download_ring_rect(card, s);
+    let clip = card.intersect(p.clip_rect());
+    if !rect.intersect(clip).is_positive() {
+        return;
+    }
+    let p = p.with_clip_rect(clip);
+    let c = rect.center();
+    let outer_r = rect.width() * 0.5;
+    let ring_r = 8.5 * s;
+    let stroke_w = (2.0 * s).max(1.0).min(ring_r * 0.45);
+    let bg_alpha = if focused { 179 } else { 160 };
+    p.circle_filled(c, outer_r, Color32::from_black_alpha(bg_alpha));
+    p.circle_stroke(c, ring_r, Stroke::new(stroke_w, Color32::from_white_alpha(64)));
+
+    let accent = if ring.paused {
+        Color32::from_rgb(174, 182, 194)
+    } else if focused {
+        STEAMOS_COMPAT_COLOR
+    } else {
+        Color32::from_rgb(23, 143, 230)
+    };
+    if let Some(frac) = ring.progress.filter(|f| f.is_finite() && *f > 0.0) {
+        let clamped = frac.clamp(0.0, 1.0);
+        if clamped >= 0.999 {
+            p.circle_stroke(c, ring_r, Stroke::new(stroke_w, accent));
+        } else {
+            let sweep = clamped * std::f32::consts::TAU;
+            let steps = ((sweep / std::f32::consts::TAU) * 32.0).ceil().max(4.0) as usize;
+            let mut pts = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let a = -std::f32::consts::FRAC_PI_2 + sweep * (i as f32 / steps as f32);
+                pts.push(c + vec2(a.cos() * ring_r, a.sin() * ring_r));
+            }
+            p.add(egui::Shape::line(pts, Stroke::new(stroke_w, accent)));
+        }
+    }
+
+    let glyph_ink = if focused {
+        CONTROLLER_FULL_COLOR
+    } else {
+        Color32::from_rgb(198, 200, 201)
+    };
+    if ring.paused {
+        let bar_w = (1.8 * s).max(1.0);
+        let bar_h = (6.4 * s).max(2.0);
+        let dx = 2.0 * s;
+        p.rect_filled(
+            Rect::from_center_size(c - vec2(dx, 0.0), vec2(bar_w, bar_h)),
+            0,
+            glyph_ink,
+        );
+        p.rect_filled(
+            Rect::from_center_size(c + vec2(dx, 0.0), vec2(bar_w, bar_h)),
+            0,
+            glyph_ink,
+        );
+    } else {
+        let pen = Stroke::new((1.5 * s).max(1.0), glyph_ink);
+        p.line_segment([c - vec2(0.0, 3.6 * s), c + vec2(0.0, 3.2 * s)], pen);
+        p.add(egui::Shape::line(
+            vec![
+                c + vec2(-2.9 * s, 0.6 * s),
+                c + vec2(0.0, 3.5 * s),
+                c + vec2(2.9 * s, 0.6 * s),
+            ],
+            pen,
+        ));
     }
 }
 
@@ -1522,14 +1672,43 @@ fn paint_demo_ribbon(p: &Painter, card: Rect, unit: f32) {
 
 // Keep genuine status material on its own portrait, even in the compact
 // fallback gallery. Preserve measured CSS dimensions at ordinary sizes.
-fn bounded_badge_unit(card: Rect, unit: f32, compatibility: bool, group: bool) -> f32 {
-    let width = match (compatibility, group) {
+fn bounded_badge_unit(
+    card: Rect,
+    unit: f32,
+    compatibility: bool,
+    group: bool,
+    download: bool,
+    demo: bool,
+) -> f32 {
+    if !compatibility && !group && !download {
+        return unit;
+    }
+    let bottom_w: f32 = match (compatibility, group) {
         (true, true) => 90.0,
         (true, false) => 58.0,
         (false, true) => 31.5,
-        (false, false) => return unit,
+        (false, false) => 0.0,
     };
-    unit.min(card.width() / width).min(card.height() / 35.0)
+    let top_w: f32 = match (download, demo) {
+        (true, true) => 80.0,
+        (true, false) => 33.0,
+        (false, _) => 0.0,
+    };
+    let min_w = bottom_w.max(top_w);
+    let min_h: f32 = match (download, compatibility || group) {
+        (true, true) => 65.0,
+        (true, false) => 32.0,
+        (false, true) => 35.0,
+        (false, false) => 0.0,
+    };
+    let mut fitted = unit;
+    if min_w > 0.0 {
+        fitted = fitted.min(card.width() / min_w);
+    }
+    if min_h > 0.0 {
+        fitted = fitted.min(card.height() / min_h);
+    }
+    fitted.max(0.0)
 }
 
 fn paint_corner_count(
@@ -2140,7 +2319,7 @@ mod tests {
         for unit in [1.0_f32, 1.25, 1.42, 1.5] {
             for width in [181.0, 68.0, 48.0] {
                 let card = Rect::from_min_size(pos2(4.0, 8.0), vec2(width * unit, width * 1.5 * unit));
-                let s = bounded_badge_unit(card, unit, true, true);
+                let s = bounded_badge_unit(card, unit, true, true, false, false);
                 let (shell, controller, steam_os) = both.focused_layout(card, s).unwrap();
                 assert!(card.expand(0.001).contains_rect(shell));
                 assert!(shell.expand(0.001).contains_rect(controller.unwrap()));
@@ -2229,5 +2408,91 @@ mod tests {
         });
         without_art.textures_delta.clear();
         assert!(!without_art.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m) if m.texture_id == tex)));
+    }
+
+    #[test]
+    fn m27a_download_ring_compat_controller_and_demo_coexist_without_clipping_on_zoom_and_tiny_cells() {
+        let badges = RecentBadgeState {
+            controller_full: true,
+            steam_os_compatible: true,
+            group_count: Some(3),
+        };
+        let download = DownloadRingBadge { progress: Some(0.62), paused: false };
+        for unit in [0.75_f32, 1.0, 1.25, 1.42, 1.5, 2.0] {
+            for width in [181.0_f32, 68.0, 44.0] {
+                let card = Rect::from_min_size(pos2(40.0, 40.0), vec2(width * unit, width * 1.5 * unit));
+                // Exercise both unclipped and focus-zoom overhang along every edge of clip.
+                let clips = [
+                    card.expand(40.0),
+                    Rect::from_min_max(card.min + vec2(0.0, 6.0 * unit.min(1.0)), card.max + vec2(40.0, 40.0)),
+                    Rect::from_min_max(card.min - vec2(40.0, 40.0), card.max - vec2(0.0, 6.0 * unit.min(1.0))),
+                    Rect::from_min_max(card.min + vec2(4.0 * unit.min(1.0), 0.0), card.max - vec2(4.0 * unit.min(1.0), 0.0)),
+                ];
+                for clip in clips {
+                    let screen = card.union(clip).expand(80.0);
+                    let ctx = egui::Context::default();
+                    let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(unit);
+                    let mut out = ctx.run_ui(input, |ui| {
+                        let p = ui.painter().with_clip_rect(clip);
+                        paint_library_card_decorations_with_download(
+                            &p,
+                            card,
+                            unit,
+                            RecentCardDecor {
+                                focused: true,
+                                rim: None,
+                                badges,
+                                date: None,
+                                reserve_date_strip: false,
+                            },
+                            Some(true),
+                            true,
+                            Some(download),
+                            true,
+                        );
+                    });
+                    out.textures_delta.clear();
+                    let visible = card.intersect(clip);
+                    let s = bounded_badge_unit(visible, unit, true, true, true, true);
+                    let ring = download_ring_rect(visible, s);
+                    let (shell, ctrl, compat) = badges.focused_layout(visible, s).unwrap();
+                    let group_right = visible.left() + (4.0 + 23.5) * s;
+                    assert!(visible.expand(0.01).contains_rect(ring), "download ring clipped at unit={unit} width={width}");
+                    assert!(visible.expand(0.01).contains_rect(shell), "compat+controller pill clipped at unit={unit} width={width}");
+                    assert!(shell.expand(0.01).contains_rect(ctrl.unwrap()));
+                    assert!(shell.expand(0.01).contains_rect(compat.unwrap()));
+                    assert!(ring.bottom() < shell.top(), "download ring must stay clear of bottom-right pill");
+                    assert!(group_right < shell.left(), "family copy count must stay clear of bottom-right pill");
+                    let demo_top_right = card.left() + 102.0 * (card.width() / 172.0).min(card.height() / 102.0);
+                    if clip.contains_rect(card) {
+                        assert!(demo_top_right < ring.left(), "demo ribbon must stay clear of download ring");
+                    }
+                    // Verify progress arc polyline, download ring shell, and compat/controller meshes all emitted inside clip.
+                    assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Circle(c)
+                        if c.center.distance(ring.center()) < 0.05 && (c.radius - ring.width() * 0.5).abs() < 0.05)));
+                    assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Path(path)
+                        if path.stroke.color == egui::epaint::ColorMode::Solid(STEAMOS_COMPAT_COLOR)
+                            && path.points.iter().all(|pt| visible.expand(0.1).contains(*pt)))));
+                    assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Mesh(m)
+                        if visible.expand(0.5).contains_rect(m.calc_bounds()))));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m27a_try_paint_recent_card_art_rejects_unregistered_managed_texture_without_black_flash() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0));
+        let card = Rect::from_min_size(pos2(40.0, 40.0), vec2(181.0, 271.5));
+        let missing_managed = TextureId::Managed(42_424);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert!(!try_paint_recent_card_art(ui.painter(), card, missing_managed, [300, 450], true));
+            assert!(!try_paint_recent_card_art(ui.painter(), card, TextureId::User(7), [0, 450], true));
+            assert!(ui.ctx().data(|d| d.get_temp::<FocusedArtBackdrop>(focused_art_backdrop_id(ui.painter()))).is_none());
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.is_empty(), "unusable art must emit neither black textured mesh nor orphan shadow");
     }
 }
