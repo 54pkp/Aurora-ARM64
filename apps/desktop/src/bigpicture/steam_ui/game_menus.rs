@@ -3558,6 +3558,7 @@ struct PropertiesDropdownSession {
     // Resolution's real extra supported modes share the same owner/visit
     // ticket. Entering/leaving the sub-list never performs a save.
     resolution_more: bool,
+    language_review: Option<game_language::PreferenceReview>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3576,6 +3577,7 @@ impl PropertiesDropdownSession {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key: None, back: None,
                 steam_input_review: None, steam_input_devices: None, auto_update_expected: None, update_policy_review: None, resolution_more: false,
+                language_review: None,
             })
     }
 
@@ -7125,6 +7127,31 @@ fn properties_language_band(form: general_fold::Fold, access: PropertyLanguageAc
     (Some(rect), general_fold::Fold { top: form.top + rect.height() + gap, ..form })
 }
 
+fn property_language_height(p: &egui::Painter, width: f32, s: f32, value: &str) -> f32 {
+    let pad = (12.0 * s).min(width * 0.08);
+    let well = (250.0 * s).min((width - 2.0 * pad).max(1.0) * 0.5);
+    let inner = (16.0 * s).min(well * 0.13);
+    let glyph = (6.0 * s).min(well * 0.08);
+    let text_width = (well - 2.0 * inner - 3.0 * glyph).max(1.0);
+    let galley = p.layout(value.to_owned(), w::font(SpTypography::FIELD_LABEL * s),
+        SpPalette::FIELD_LABEL, text_width);
+    (64.0 * s).max(galley.size().y + 10.0 * s)
+}
+
+fn sized_properties_language_band(form: general_fold::Fold, access: PropertyLanguageAccess,
+    painter: &egui::Painter, value: &str) -> (Option<Rect>, general_fold::Fold) {
+    let (row, mut lower) = properties_language_band(form, access);
+    let row = row.map(|mut rect| {
+        if access == PropertyLanguageAccess::Select {
+            let h = property_language_height(painter, rect.width(), form.s, value);
+            lower.top += h - rect.height();
+            rect.max.y = rect.min.y + h;
+        }
+        rect
+    });
+    (row, lower)
+}
+
 #[cfg(any(test, target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 fn paint_internal_display_toggle(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
@@ -7175,31 +7202,33 @@ fn paint_property_language(
     // a few ULPs left of centre, so clamp the centre to the right half.
     let center_x = (rect.right() - pad - value_w * 0.5).max(rect.center().x + value_w * 0.5);
     let center = pos2(center_x, rect.center().y);
-    let well = Rect::from_center_size(center, vec2(value_w, (40.0 * s).min(rect.height() - 2.0 * s)));
+    let font = w::font(SpTypography::FIELD_LABEL * s);
+    let inner = (16.0 * s).min(value_w * 0.13);
+    let glyph = (6.0 * s).min(value_w * 0.08);
+    let text_width = (value_w - 2.0 * inner - 3.0 * glyph).max(1.0);
     let well_fill = if hit.focused { SpPalette::FOCUS_BG } else { Color32::from_rgb(0x44, 0x46, 0x4d) };
     let well_ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL };
+    let value_galley = p.layout(value.to_owned(), font.clone(), well_ink, text_width);
+    let well_h = (40.0 * s).max(value_galley.size().y + 6.0 * s).min(rect.height() - 2.0 * s);
+    let well = Rect::from_center_size(center, vec2(value_w, well_h));
     p.rect_filled(well, primitives::corner_radius(2.0 * s), well_fill);
     if hit.focused {
         focus.hide_ring();
     }
-    let font = w::font(SpTypography::FIELD_LABEL * s);
     paint::line(
         &p, pos2(rect.left() + pad, rect.center().y), Align2::LEFT_CENTER,
         t!("Language"), font.clone(),
         if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL },
         (well.left() - rect.left() - 2.0 * pad).max(1.0),
     );
-    let inner = (16.0 * s).min(value_w * 0.13);
-    let glyph = (6.0 * s).min(value_w * 0.08);
     let at = pos2(well.right() - inner - glyph, well.center().y);
     p.add(egui::Shape::convex_polygon(vec![
         at + vec2(-glyph, -glyph * 0.45), at + vec2(glyph, -glyph * 0.45),
         at + vec2(0.0, glyph * 0.55),
     ], well_ink, Stroke::NONE));
-    paint::line(
-        &p, pos2(well.left() + inner, well.center().y), Align2::LEFT_CENTER,
-        value, font, well_ink, (value_w - 2.0 * inner - 3.0 * glyph).max(1.0),
-    );
+    let text_y = well.center().y - value_galley.size().y * 0.5;
+    p.with_clip_rect(well.intersect(clip))
+        .galley(pos2(well.left() + inner, text_y), value_galley, well_ink);
     PropertyLanguageHit { activated: hit.activated, primary_clicked }
 }
 
@@ -8608,7 +8637,18 @@ fn draw_properties_inner(
         .refresh_if_needed(id, installed.as_ref(), &f.app.local.libraries, op_busy);
     let language_owner = identity::viewer(&f.app.state).filter(|_| !f.app.demo);
     let installed_language = bp.manage.proven_language(owned.as_ref(),installed.as_ref(),language_owner);
-    let language_available = bp.manage.language_available(owned.as_ref(),installed.as_ref(),language_owner,&snap.language);
+    let language_catalog_current = f.app.state.has_current_catalog_license(id);
+    let language_available = if language_catalog_current && !snap.language.is_empty()
+        && let Some(app) = owned.as_ref()
+        && client::game_language::canonical_token(&snap.language)
+            .is_none_or(|token| !client::game_language::choices(app).contains(&token))
+    {
+        Some(false)
+    } else {
+        bp.manage.language_available(owned.as_ref(),installed.as_ref(),language_owner,&snap.language)
+    };
+    let language_epoch = (bp.manage.property_tab == GamePropertiesTab::General)
+        .then(|| game_language::choice_epoch(bp, f, id));
     if bp.manage.dlc_draft.as_ref().is_some_and(|d|d.scope.owner!=f.app.state.steam_id
         ||d.scope.epoch!=f.app.state.launch_epoch||d.scope.app!=id||d.scope.visit!=bp.page_since.to_bits()) {
         bp.manage.clear_dlc_draft();
@@ -9044,6 +9084,7 @@ fn draw_properties_inner(
         || !sheet.preference_current(preference_key)
         || !sheet.auto_review_current(auto_update_review)
         || !sheet.update_raw_current(update_policy_review)
+        || (sheet.kind == PropertiesDropdownKind::Language && !language_catalog_current)
         || (sheet.kind.requires_idle() && (!language_write_ready || !has_manage_snapshot)))
     {
         retire_properties_dropdown(ui.ctx());
@@ -9139,7 +9180,8 @@ fn draw_properties_inner(
         // A picker may lose its options, owner or installation between frames.
         // Fail closed rather than applying an index from the previous catalog.
         let (language_codes, language_selected) = if dd_kind == PropertiesDropdownKind::Language {
-            if language_write_ready && let Some(app) = owned.as_ref().filter(|_| dropdown_owner.is_some())
+            if language_write_ready && language_catalog_current
+                && let Some(app) = owned.as_ref().filter(|_| dropdown_owner.is_some())
                 && property_language_access(Some(app), has_manage_snapshot, &snap.language,
                     installed_language.is_some()) == PropertyLanguageAccess::Select
             {
@@ -9152,16 +9194,38 @@ fn draw_properties_inner(
                 return parent_extent;
             }
         } else { (Vec::new(), usize::MAX) };
+        let language_options: Vec<_> = language_codes.iter().map(|code|
+            game_language::choice_readback(bp, f, id, code, installed_language.as_deref())).collect();
+        let language_signature = Id::new(("properties-language-offer", sheet.scope, sheet.preference_key,
+            sheet.opened_frame, language_epoch, snap.language.as_str(), &language_codes, &language_options))
+            .with((orig_view.width().to_bits(), orig_view.height().to_bits(), s.to_bits(),
+                super::settings_paint::native_text_scale_pct(ui.ctx())));
+        let language_confirmation = sheet.language_review.and_then(|review| review.index(language_signature));
+        if sheet.language_review.is_some() && language_confirmation.is_none() {
+            sheet.language_review = None;
+            sheet.input = PropertiesDropdownInput::default();
+            bp.focus.take_press();
+        }
+        let language_labels: Vec<_> = language_codes.iter().zip(&language_options).map(|(code, (readback, _))| {
+            let label = property_language_label(code);
+            if readback.label().is_empty() { label } else { format!("{label} / {}", readback.label()) }
+        }).collect();
+        let language_apply = language_confirmation.and_then(|idx| language_labels.get(idx))
+            .map(|target| format!("{}: {target}", t!("Apply")));
         let update_labels=update_policy_review.filter(|_|dd_kind.is_updates())
             .map(|review|update_picker_labels(dd_kind,review)).unwrap_or_default();
         let (dd_title, options, selected): (&str, Vec<&str>, usize) = match dd_kind {
             PropertiesDropdownKind::Language => {
-                let mut labels: Vec<&str> = language_codes.iter().map(|code| {
-                    if code.is_empty() { t!("Keep game language") } else { game_language::label(code) }
-                }).collect();
-                // Existing page supplies mounted-depot download review and in-game-only notes.
-                labels.push(t!("Language options"));
-                (t!("Language"), labels, language_selected)
+                if let Some(apply) = language_apply.as_deref() {
+                    // Put focus on Back, not Apply. This separate paint
+                    // has not written a preference or queued any content.
+                    (t!("Confirm"), vec![t!("Back"), apply], usize::MAX)
+                } else {
+                    let mut labels: Vec<&str> = language_labels.iter().map(String::as_str).collect();
+                    // Existing page supplies the actual scoped download review and in-game-only notes.
+                    labels.push(t!("Language options"));
+                    (t!("Language"), labels, language_selected)
+                }
             }
             PropertiesDropdownKind::Resolution => (
                 t!("Maximum game resolution"), resolution_labels.iter().map(String::as_str).collect(),
@@ -9194,15 +9258,13 @@ fn draw_properties_inner(
             dd_title, &options, selected, &choices, &language_codes,
             resolution_cfg.as_ref().map(display_preference_value),
             (sheet.resolution_more, resolution_more_item), (sheet.steam_input_review, sheet.update_policy_review),
-            (dd_kind == PropertiesDropdownKind::Language).then(|| (
-                snap.language.as_str(), installed_language.as_deref(),
-                snap.branch.as_str(), &bp.manage.installed_build,
-                installed.as_ref().map(|g| (&g.library, &g.install_dir))))));
-        let adaptive_menu = if dd_kind.is_updates() {
+            (dd_kind == PropertiesDropdownKind::Language).then_some((language_signature, language_confirmation))));
+        let adaptive_menu = if dd_kind == PropertiesDropdownKind::Language {
+            Some(super::gap5_geometry::Menu::Language)
+        } else if dd_kind.is_updates() {
             Some(super::gap5_geometry::Menu::Resolution)
         }else if steam_launcher {
             match dd_kind {
-                PropertiesDropdownKind::Language => Some(super::gap5_geometry::Menu::Language),
                 PropertiesDropdownKind::Resolution => Some(super::gap5_geometry::Menu::Resolution),
                 PropertiesDropdownKind::SteamInput => {
                     // Only the compact/accessible case shares this sheet's dimensions.
@@ -9291,18 +9353,37 @@ fn draw_properties_inner(
                 let mut keep_open = false;
                 match dd_kind {
                     PropertiesDropdownKind::Language => {
-                        if idx == language_codes.len() {
+                        if let Some(review) = sheet.language_review {
+                            if idx == 0 {
+                                sheet.language_review = None;
+                                sheet.input = PropertiesDropdownInput::default();
+                                bp.focus.take_press();
+                                ui.ctx().request_repaint();
+                                keep_open = true;
+                            } else if idx == 1 && !ui.ctx().will_discard()
+                                && let Some(choice) = review.confirmed(language_signature, frame)
+                                && let Some((code, (readback, _))) =
+                                    language_codes.get(choice).zip(language_options.get(choice))
+                                && readback.selectable() && choice != language_selected
+                                && language_epoch == Some(game_language::choice_epoch(bp, f, id))
+                                && let Some(scope) = game_language::preference_scope(f, id)
+                                && game_language::save_preference(f, scope, &snap.language, code, installed.as_ref())
+                            {
+                                // Saving the preference does not request content.
+                                // Only the existing native reviewer can do that.
+                                open_language_review = *readback == game_language::ChoiceReadback::Update;
+                            }
+                        } else if idx == language_codes.len() {
                             open_language_review = true;
-                        } else if let Some(code) = language_codes.get(idx)
-                            && idx != language_selected
-                            && let Some(scope) = game_language::preference_scope(f, id)
-                            && game_language::save_preference(f, scope, &snap.language, code, installed.as_ref())
+                        } else if idx != language_selected
+                            && language_options.get(idx).is_some_and(|(state, _)| state.selectable())
+                            && !ui.ctx().will_discard()
                         {
-                            // Only the existing native reviewer may plan or confirm an actual
-                            // download, and only after the preference has a real readback.
-                            open_language_review = !code.is_empty() && installed.is_some()
-                                && installed_language.as_ref() != Some(code)
-                                && bp.manage.language_available(owned.as_ref(),installed.as_ref(),language_owner,code) == Some(true);
+                            sheet.language_review = Some(game_language::PreferenceReview::stage(language_signature, idx, frame));
+                            sheet.input = PropertiesDropdownInput::default();
+                            bp.focus.take_press();
+                            ui.ctx().request_repaint();
+                            keep_open = true;
                         }
                     }
                     PropertiesDropdownKind::Resolution => {
@@ -9418,7 +9499,7 @@ fn draw_properties_inner(
     let language_access = live_property_language_access(
         property_language_access(language_app, has_manage_snapshot, &snap.language, installed_language.is_some()),
         language_scope_current,
-        language_write_ready && property_preference_key(
+        language_write_ready && language_catalog_current && property_preference_key(
             bp, ui, id, properties_owner, &f.app.state, has_inline_confirm,
         ).is_some(),
         game_language::language_hold(&f.app.state, id, op_busy, launch_pending),
@@ -9565,7 +9646,7 @@ fn draw_properties_inner(
         // Reauthentication, the shell view or changed choices require a
         // new presentation, even when their labels and AppID look identical.
         Some(key.with(("properties-language-entrance", snap.language.as_str(),
-            installed_language.as_deref(), snap.branch.as_str(), &bp.manage.installed_build,
+            installed_language.as_deref(), snap.branch.as_str(), language_epoch,
             client::game_language::choices(app))))
     } else {
         None
@@ -9633,7 +9714,20 @@ fn draw_properties_inner(
     let mut compact_extra_h = 0.0;
     #[allow(unused_mut)] // The managed resolution caption is Linux-only.
     let mut compact_resolution_h = 0.0;
-    let (fold_language, form_below_language) = properties_language_band(form, language_access);
+    let pending_download = (active_tab == GamePropertiesTab::General && language_catalog_current)
+        .then(|| client::game_language::canonical_token(&snap.language)).flatten()
+        .is_some_and(|code| game_language::choice_readback(bp, f, id, &code,
+            installed_language.as_deref()).0 == game_language::ChoiceReadback::Update);
+    let status = if pending_download && matches!(language_access, PropertyLanguageAccess::Select | PropertyLanguageAccess::Deferred(_)) {
+        format!("{} / {}", property_language_label(&snap.language), game_language::ChoiceReadback::Update.label())
+    } else {
+        property_language_readout(language_access, &snap.language, installed_language.as_deref(), language_available)
+    };
+    let language_caption = if compact && snap.language.is_empty() {
+        property_language_compact_caption(language_access, &snap.language, installed_language.as_deref(), language_available)
+    } else { status.clone() };
+    let (fold_language, form_below_language) =
+        sized_properties_language_band(form, language_access, ui.painter(), &language_caption);
     let odin_body = profile == RailProfile::OdinWide;
     let hit_floor = if odin_body && ppp.is_finite() && ppp > 0.0 {
         paint::MIN_HIT_TARGET_PX / ppp
@@ -9698,7 +9792,7 @@ fn draw_properties_inner(
     // Propagate the same translated fold to both the row layout and the
     // outer scroll extent. The original title and no-receipt layout stay put.
     let (fold_language, form_below_language) = if controls_form.top != form.top {
-        properties_language_band(controls_form, language_access)
+        sized_properties_language_band(controls_form, language_access, ui.painter(), &language_caption)
     } else {
         (fold_language, form_below_language)
     };
@@ -9752,17 +9846,17 @@ fn draw_properties_inner(
             y += tile_h + if odin_body { card_gap } else { 6.0 * s };
 
             let lang_h = if odin_body { card_detail_h } else { (64.0 * s).max(paint::MIN_HIT_TARGET_PX) };
+            let lang_h = if language_access == PropertyLanguageAccess::Select {
+                lang_h.max(property_language_height(ui.painter(), width, s, &language_caption))
+            } else { lang_h };
             let lang_rect = if compact { fold_language } else {
                 show_language.then(|| Rect::from_min_size(pos2(left, y), vec2(width, lang_h)))
             };
             if let Some(rect) = lang_rect {
-                let status = property_language_readout(language_access, &snap.language, installed_language.as_deref(), language_available);
-                let caption = if compact { property_language_compact_caption(language_access, &snap.language,
-                    installed_language.as_deref(), language_available) } else { status.clone() };
                 let ready = property_language_row_ready(ui.ctx(), language_scope, rect, clip, &mut drawn.language);
                 let gesture = begin_complete_property_row(ui, &mut bp.focus, language_row, rect, clip, language_scope);
                 let activated = paint_property_language_entry(
-                    ui, &mut bp.focus, language_row, rect, clip, &caption, Some(&status), s, language_access, ready,
+                    ui, &mut bp.focus, language_row, rect, clip, &language_caption, Some(&status), s, language_access, ready,
                 );
                 if gesture.accept(ui, language_row, activated) {
                     drawn.language = false;
@@ -15640,6 +15734,33 @@ mod tests {
     }
 
     #[test]
+    fn m24g_general_language_long_value_wraps_inside_the_actual_well() {
+        let value = "Portugais (Brésil) – téléchargement nécessaire / português brasileiro";
+        for scale in [1.0, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut focus = Focus::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 720.0));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let width = 340.0;
+                let height = property_language_height(ui.painter(), width, scale, value);
+                let row = Rect::from_min_size(pos2(280.0, 120.0), vec2(width, height));
+                let id = Id::new(("m24g-long-language", scale.to_bits()));
+                paint_property_language(ui, &mut focus, id, row, screen, value, None, scale);
+            });
+            output.textures_delta.clear();
+            assert!(output.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == value => {
+                    let ink = Rect::from_min_size(text.pos, text.galley.size());
+                    text.galley.rows.len() > 1 && shape.clip_rect.expand(0.2).contains_rect(ink)
+                }
+                _ => false,
+            }), "complete long caption must paint inside the value well at {scale}");
+        }
+    }
+
+    #[test]
     fn tb2_property_language_narrow_well_keeps_half_for_the_label() {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
@@ -16035,6 +16156,7 @@ mod tests {
             let sheet = PropertiesDropdownSession {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key, resolution_more: false,
+                language_review: None,
                 // Non-controller fixture retains the M22S device review
                 // boundary; Updates uses the exact new synthetic policy.
                 steam_input_review: None, steam_input_devices: None,

@@ -15246,7 +15246,13 @@ impl Library {
         {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        let app = state.apps.as_ref().and_then(|apps| apps.get(&id)).ok_or(ErrorKind::NotFound)?;
+        // A reconnecting/cached catalogue may still expose the last row but
+        // is not current authorization to write (including clearing a value).
+        if !state.has_current_catalog_license(id) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let app = state.apps.as_ref().and_then(|apps| apps.get(&id))
+            .filter(|app| app.app_id == id && !app.is_dlc()).ok_or(ErrorKind::NotFound)?;
         if !chosen.is_empty() && !client::game_language::choices(app).iter().any(|lang| lang == chosen) {
             return Err(ErrorKind::InvalidInput.into());
         }
