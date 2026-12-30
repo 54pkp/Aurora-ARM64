@@ -1545,7 +1545,9 @@ fn probe_armada_telemetry_blocking(ticket: ArmadaReadTicket) -> Option<ArmadaSam
         String::from_utf8(out.stdout).ok()
     }
 
-    if !ticket.view.in_wake(super::current_wake_epoch()) {
+    if !ticket.view.in_wake(super::current_wake_epoch())
+        || ticket.view.ac != armada_power::observed_profile_ac_source()
+    {
         return None;
     }
     let read_at = Instant::now();
@@ -1584,7 +1586,9 @@ fn probe_armada_telemetry_blocking(ticket: ArmadaReadTicket) -> Option<ArmadaSam
         armada_power::probe_verified_charge_threshold_pct,
     );
     let finished_at = Instant::now();
-    (ticket.view.in_wake(super::current_wake_epoch()) && telemetry != ArmadaPowerTelemetry::default())
+    (ticket.view.in_wake(super::current_wake_epoch())
+        && ticket.view.ac == armada_power::observed_profile_ac_source()
+        && telemetry != ArmadaPowerTelemetry::default())
         .then_some(ArmadaSample { ticket, read_at, finished_at, power, cpu, telemetry })
 }
 
@@ -3438,6 +3442,7 @@ struct ArmadaView {
     login: u64,
     visit: Option<u64>,
     wake: u64,
+    ac: Option<bool>,
 }
 
 impl ArmadaView {
@@ -5264,6 +5269,7 @@ impl Panel {
             login: f.app.state.launch_epoch,
             visit: native_perf_state(rows.ui.ctx()).drawer_visit,
             wake: super::current_wake_epoch(),
+            ac: armada_power::observed_profile_ac_source(),
         });
         if self.armada.bind_view(armada_view, rows.ui.ctx().cumulative_frame_nr(), self.preset_preview.owned_pending()) {
             self.gpu_target_picker.clear();
@@ -6212,11 +6218,17 @@ impl Panel {
                 && let Some(r) = armada_power::game_power_readout(active_app)
             {
                 let label = |p: Option<ArmadaPowerProfile>| p.map_or_else(|| t!("Unknown"), |v| v.label(i18n::language()));
-                let readings = [
-                    t!("Transition reason: {reason}", reason = r.reason),
-                    t!("Active power profile: {profile}", profile = label(r.active_profile)),
-                    t!("Baseline power profile: {profile}", profile = label(r.baseline_profile)),
-                ];
+                let mut readings = Vec::new();
+                if let Some(requested) = r.requested_profile {
+                    readings.push(format!("{}: {}", t!("Requested"), label(Some(requested))));
+                    if r.active_profile != Some(requested) {
+                        // A mismatch is not proof of a thermal clamp, a watt
+                        // limit, or a successfully applied request.
+                        readings.push(t!("Hardware did not confirm the requested performance settings.").to_owned());
+                    }
+                }
+                readings.push(t!("Active power profile: {profile}", profile = label(r.active_profile)));
+                readings.push(t!("Baseline power profile: {profile}", profile = label(r.baseline_profile)));
                 telemetry_note(rows, &readings);
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
@@ -7205,7 +7217,7 @@ fn armada_fixture_sample(
 
 #[cfg(test)]
 fn armada_fixture_view(owner: PresetOwner) -> ArmadaView {
-    ArmadaView { owner, login: 1, visit: Some(1), wake: super::current_wake_epoch() }
+    ArmadaView { owner, login: 1, visit: Some(1), wake: super::current_wake_epoch(), ac: None }
 }
 
 #[cfg(test)]
@@ -7280,6 +7292,30 @@ mod w22_armada_freshness_tests {
         assert!(sample.gpu_admits_generation(&cap.generation, 501));
         assert!(!sample.gpu_admits_generation(&cap.generation, 502));
         assert!(!sample.gpu_admits_generation(&new_cap.generation, 501));
+    }
+
+    #[test]
+    fn qam_armada_power_source_change_retires_same_owner_readback_and_old_ticket() {
+        let now = Instant::now();
+        for before in [None, Some(false), Some(true)] {
+            for after in [None, Some(false), Some(true)] {
+                let mut readback = ArmadaReadback::default();
+                let first = ArmadaView { ac: before, ..view(42) };
+                readback.bind_view(Some(first), 1, false);
+                let ticket = readback.ticket(now).unwrap();
+                let sample = || armada_fixture_sample(ticket, now, now, observed(ArmadaPowerProfile::Eco, 11));
+                assert!(readback.accept(ticket, Some(sample()), now));
+                let next = ArmadaView { ac: after, ..first };
+                assert_eq!(readback.bind_view(Some(next), 2, false), before != after);
+                let policy = readback.observed_power_policy_at(first.owner, now, first.wake);
+                assert_eq!(policy, (before == after).then_some(ArmadaPowerProfile::Eco));
+                assert!(!readback.accept(ticket, Some(sample()), now));
+                if before != after {
+                    assert!(readback.bind_view(Some(first), 3, false));
+                    assert!(readback.observed_power_policy_at(first.owner, now, first.wake).is_none());
+                }
+            }
+        }
     }
 
     #[test]

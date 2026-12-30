@@ -68,6 +68,133 @@ mod status_thread;
 #[path = "thread_action_card.rs"]
 pub(in crate::bigpicture) mod thread_action_card;
 
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(in crate::bigpicture) const DETAIL_ENTRY_ROUTE: &str = "bp-native-detail-launch-entry";
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone)]
+struct DetailEntryPage {
+    id: AppId, epoch: u64, owner: SteamId, login: u64,
+    choices: Vec<(String, client::LaunchArgs)>,
+    painted: Vec<(usize, Rect)>, frame: Option<u64>, press: Option<(usize,Rect)>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn detail_entry_key(ui: &Ui) -> Id { Id::unique(("bp-detail-entry-page", ui.ctx().viewport_id())) }
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(in crate::bigpicture) fn open_entry_page(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame<'_>, id: AppId, choices: Vec<(String, client::LaunchArgs)>,
+) {
+    if choices.len() < 2 || bp.page() != Page::Game(id) { return; }
+    // Ordinary navigation owns physical B/Esc and remembers the true opener.
+    bp.focus.current = Some(detail_play_id(id));
+    let route = Page::Embedded(DETAIL_ENTRY_ROUTE.into(), None);
+    bp.open(route.clone(), f.now);
+    if bp.page() != route { return; }
+    let page = DetailEntryPage { id, epoch: bp.page_focus_epoch, owner: f.app.state.steam_id,
+        login: f.app.state.launch_epoch, choices, painted: Vec::new(), frame: None, press: None };
+    let key = detail_entry_key(ui);
+    ui.ctx().data_mut(|d| d.insert_temp(key, page));
+    ui.ctx().request_repaint();
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn entry_row_accepts(previous: Option<u64>, frame: u64, live: bool, visible: bool,
+    same_rect: bool, activated: bool, contact_matches: bool) -> bool {
+    live && visible && same_rect && activated && contact_matches &&
+        previous.and_then(|n| n.checked_add(1)) == Some(frame)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn entry_after_back<T>(dismissed: bool, same_parent: bool, selected: Option<T>) -> Option<T> {
+    if !dismissed && same_parent { selected } else { None }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(in crate::bigpicture) fn entry_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, top: f32) -> f32 {
+    use super::super::{paint::Kind, screens};
+    let key = detail_entry_key(ui);
+    let cached = ui.ctx().data(|d| d.get_temp::<DetailEntryPage>(key));
+    let current = cached.filter(|p| p.epoch == bp.page_focus_epoch && p.owner == f.app.state.steam_id
+        && p.login == f.app.state.launch_epoch && p.owner != 0 && p.login != 0
+        && bp.stack.iter().rev().nth(1) == Some(&Page::Game(p.id))
+        && f.app.state.phase == client::state::Phase::LoggedIn);
+    let base = bp.is_steam_skin() && !bp.in_game() && !f.app.demo && !f.app.exiting
+        && detail_retry_input(bp, ui, f) && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && !bp.launch_modal_owns_input() && !bp.cloud_conflict.is_open() && !f.app.overlay.is_visible()
+        && super::super::handoff::focused(ui.ctx()) && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+    let mut y = top + 18.0 * f.s;
+    let left = f.view.left() + f.pad;
+    screens::heading(ui, f, &mut y, t!("Launch options"));
+    let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+    let frame = ui.ctx().cumulative_frame_nr();
+    let mut pick = None;
+    let mut dismissed = false;
+    if let Some(mut page) = current {
+        let prior = std::mem::take(&mut page.painted);
+        let press_pos = ui.input(|input| input.events.iter().find_map(|e| match e {
+            egui::Event::PointerButton { pos,button:egui::PointerButton::Primary,pressed:true,.. } => Some(*pos),
+            _ => None,
+        }));
+        if !base || press_pos.is_some() { page.press = None; }
+        for (i, (name, _)) in page.choices.iter().enumerate() {
+            let row = Id::unique(("detail-entry", page.epoch, i));
+            if i == 0 { bp.preferred = Some(row); }
+            // Never leak executable paths/arguments; ordinal distinguishes
+            // duplicate descriptions. The ordinal is not sent to the planner.
+            let mut label = if name.is_empty() { format!("{}. {}", i + 1, t!("Play")) }
+                else { format!("{}. {}", i + 1, name) };
+            let available = (f.view.width() - 2.0 * f.pad).max(0.0);
+            while label.chars().count() > 3 && paint::pill_width(ui,false,&label,f.s) > available { label.pop(); }
+            let (rect, hit) = screens::button(bp, ui, f, row, pos2(left, y), 0.0, None, &label, Kind::Secondary, None);
+            let visible = clip.contains_rect(rect);
+            if base && visible { page.painted.push((i,rect)); }
+            if base && visible && prior.contains(&(i,rect)) &&
+                press_pos.is_some_and(|p| rect.contains(p)) {
+                page.press = Some((i,rect));
+            }
+            let click = hit.response.as_ref().is_some_and(|r| r.clicked());
+            let contact_matches = !click || (page.press == Some((i,rect)) &&
+                ui.input(|input| input.pointer.interact_pos().is_some_and(|p| rect.contains(p))));
+            if pick.is_none() && entry_row_accepts(page.frame,frame,base,visible,
+                prior.contains(&(i,rect)),hit.activated,contact_matches) {
+                pick = Some(i);
+            }
+            y += 76.0 * f.s;
+        }
+        if !ui.input(|input| input.pointer.primary_down()) ||
+            page.press.is_some_and(|p| !page.painted.contains(&p)) { page.press = None; }
+        page.frame = base.then_some(frame);
+        let back_id = Id::unique(("detail-entry-back",page.epoch));
+        let (rect, back) = screens::button(bp,ui,f,back_id,pos2(left,y),0.0,None,t!("Back"),Kind::Secondary,None);
+        if base && back.activated && clip.contains_rect(rect) { dismissed = true; }
+        if dismissed || pick.is_some() {
+            ui.ctx().data_mut(|d| d.remove::<DetailEntryPage>(key));
+            bp.back(f.now);
+            let same_parent = bp.page() == Page::Game(page.id);
+            if same_parent { bp.focus.current = Some(detail_play_id(page.id)); }
+            if let Some(i) = entry_after_back(dismissed,same_parent,pick) {
+                let (_, receipt) = page.choices.remove(i);
+                screens::submit_detail_entry(bp,ui,f,page.id,receipt);
+            }
+            ui.ctx().request_repaint();
+        } else {
+            ui.ctx().data_mut(|d| d.insert_temp(key,page));
+        }
+    } else {
+        // An empty, externally named, expired, or switched-owner route never
+        // opens an entry, dispatches, silently chooses row zero, or reads disk.
+        ui.ctx().data_mut(|d| d.remove::<DetailEntryPage>(key));
+        let back = Id::unique(("detail-entry-empty",bp.page_focus_epoch));
+        let (rect, hit) = screens::button(bp,ui,f,back,
+            pos2(left,y), 0.0,None,t!("Back"),Kind::Secondary,None);
+        if base && hit.activated && clip.contains_rect(rect) { bp.back(f.now); }
+    }
+    y - top + 90.0 * f.s
+}
+
 const HEADER_FADE_SCROLL_PX: f32 = 140.0;
 // ---------- Official Lower 4-Tab Enumeration ----------
 
@@ -7303,6 +7430,22 @@ fn draw_game_info_tab(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn detail_entry_requires_a_fully_presented_current_row_and_cancel_never_executes() {
+        for flags in 0u8..32 {
+            let yes = |n| flags & (1u8 << n) != 0u8;
+            for (previous,now) in [(None,1),(Some(10),10),(Some(10),11),(Some(10),12),(Some(u64::MAX),0)] {
+                assert_eq!(super::entry_row_accepts(previous,now,yes(0),yes(1),yes(2),yes(3),yes(4)),
+                    flags == 31 && previous == Some(10) && now == 11);
+            }
+        }
+        for picked in [None,Some(0),Some(7)] {
+            assert_eq!(super::entry_after_back(true,true,picked),None);
+            assert_eq!(super::entry_after_back(false,false,picked),None);
+            assert_eq!(super::entry_after_back(false,true,picked),picked);
+        }
+    }
+
     #[test]
     fn w105_detail_recent_playtime_preserves_exact_minutes_and_official_token() {
         // Source: official #Playtime_TwoWeeks_Minutes; not generic rounded hours.

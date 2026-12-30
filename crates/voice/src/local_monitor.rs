@@ -233,11 +233,15 @@ struct Pair {
 }
 
 impl Pair {
-    fn live(&self) -> bool {
-        self.input.as_ref().is_some_and(|(stream, route)| stream.failure().is_none()
+    fn check_live(&self) -> bool {
+        let live = self.input.as_ref().is_some_and(|(stream, route)| stream.failure().is_none()
             && stream.route().as_ref() == Some(route))
             && (!self.gate.monitoring || self.output.as_ref().is_some_and(|(stream, route)|
-                stream.failure().is_none() && stream.route().as_ref() == Some(route)))
+                stream.failure().is_none() && stream.route().as_ref() == Some(route)));
+        if !live {
+            self.gate.stop(Phase::Unavailable);
+        }
+        live
     }
 }
 
@@ -280,7 +284,9 @@ fn open_pair(backend: &dyn Backend, gate: Arc<Gate>, input: &str, output: Option
             return Err(());
         }
     }
-    if !gate.ready() { return Err(()); }
+    // Output confirmation can outlast the input proof. Keep PCM admission
+    // sealed until the pair is still live after all startup work.
+    if !pair.check_live() || !gate.ready() { return Err(()); }
     Ok(pair)
 }
 
@@ -323,11 +329,7 @@ impl Monitor {
         if std::thread::Builder::new().name("local-mic-test".into()).spawn(move || {
             let _done = WorkerDone(worker.clone());
             if let Ok(pair) = open_pair(&System, worker.clone(), &input, output.as_deref()) {
-                while worker.check_at(PcmTime::now()) {
-                    if !pair.live() {
-                        worker.stop(Phase::Unavailable);
-                        break;
-                    }
+                while worker.check_at(PcmTime::now()) && pair.check_live() {
                     std::thread::sleep(TICK);
                 }
                 worker.stop(Phase::Stopped);
@@ -370,6 +372,8 @@ mod tests {
         route: DeviceRoute,
         input: bool,
         retired: Arc<AtomicBool>,
+        input_failure: Arc<AtomicBool>,
+        fail_input_on_confirm: bool,
     }
     impl FakeStream {
         fn retirement(&self) -> OutputRetirement {
@@ -382,7 +386,20 @@ mod tests {
             (!self.retired.load(Ordering::Acquire)).then(|| self.route.clone())
         }
         fn failure(&self) -> Option<String> {
+            if self.input && self.input_failure.load(Ordering::Acquire) {
+                return Some("fixture microphone failed".into());
+            }
             self.retired.load(Ordering::Acquire).then(|| "fixture retired".into())
+        }
+        fn confirm_output_route(&self, cancelled: &AtomicBool) -> Result<DeviceRoute, String> {
+            crate::audio::output_cancelled(cancelled)?;
+            if self.fail_input_on_confirm {
+                self.input_failure.store(true, Ordering::Release);
+            }
+            if let Some(error) = self.failure() {
+                return Err(error);
+            }
+            self.route().ok_or_else(|| "fixture output unavailable".into())
         }
         fn local_input_retirement(&self) -> Option<OutputRetirement> {
             self.input.then(|| self.retirement())
@@ -403,6 +420,8 @@ mod tests {
         output_retired: Arc<AtomicBool>,
         output_opens: AtomicUsize,
         wrong_output_route: bool,
+        input_failure: Arc<AtomicBool>,
+        fail_input_on_confirm: bool,
     }
     impl Fake {
         fn emit(&self, data: &[f32]) { (self.capture.lock().unwrap().as_mut().unwrap())(data); }
@@ -423,7 +442,13 @@ mod tests {
             assert_eq!(expected, Some(&route("fixture-mic")));
             on(&[0.9; SAMPLES]); // pre-ready PCM must never be metered or queued
             *self.capture.lock().unwrap() = Some(on);
-            Ok(Box::new(FakeStream { route: route("fixture-mic"), input: true, retired: self.input_retired.clone() }))
+            Ok(Box::new(FakeStream {
+                route: route("fixture-mic"),
+                input: true,
+                retired: self.input_retired.clone(),
+                input_failure: self.input_failure.clone(),
+                fail_input_on_confirm: false,
+            }))
         }
         fn open_input(&self, _: Option<&str>, _: OnFrame) -> Result<Box<dyn Stream>, String> {
             panic!("no unpinned input fallback")
@@ -447,7 +472,13 @@ mod tests {
             *self.pull.lock().unwrap() = Some(pull);
             let mut observed = route(device);
             if self.wrong_output_route { observed.serial += 1; }
-            Ok(Box::new(FakeStream { route: observed, input: false, retired: self.output_retired.clone() }))
+            Ok(Box::new(FakeStream {
+                route: observed,
+                input: false,
+                retired: self.output_retired.clone(),
+                input_failure: self.input_failure.clone(),
+                fail_input_on_confirm: self.fail_input_on_confirm,
+            }))
         }
     }
 
@@ -501,6 +532,30 @@ mod tests {
     }
 
     #[test]
+    fn w52_local_mic_input_failure_during_output_confirmation_never_opens_pcm_gate() {
+        let fake = Fake { fail_input_on_confirm: true, ..Fake::default() };
+        let now = PcmTime::now();
+        let gate = Arc::new(Gate::fixture(true, now));
+        let worker = WorkerDone(gate.clone());
+
+        // The output confirmation succeeds while the already attached input
+        // reports a terminal error with its original route receipt still set.
+        let pair = open_pair(&fake, gate.clone(), "fixture-mic", Some("fixture-out"));
+        assert!(fake.input_failure.load(Ordering::Acquire));
+        assert!(pair.is_err(), "terminal input must not become a running monitor");
+        assert_eq!(fake.output_opens.load(Ordering::Relaxed), 1);
+        assert!(fake.input_retired.load(Ordering::Acquire));
+        assert!(fake.output_retired.load(Ordering::Acquire));
+        fake.emit(&[1.0; SAMPLES]);
+        assert!(fake.play().iter().all(|&v| v == 0.0));
+        assert_eq!(gate.readback(now), Readback {
+            phase: Phase::Unavailable, level: None, monitoring: false, released: false,
+        });
+        drop(worker);
+        assert!(gate.released());
+    }
+
+    #[test]
     fn w52_local_mic_handoff_waits_for_both_stop_proofs_and_never_replays_old_pcm() {
         let now = PcmTime::now();
         let old = Fake::default();
@@ -509,10 +564,12 @@ mod tests {
         let pair = open_pair(&old, gate.clone(), "fixture-mic", Some("fixture-out")).unwrap();
         old.emit(&[0.8; SAMPLES]);
         assert!(gate.readback(now).monitoring);
-        // Device removal is observed before any successor is allowed.
-        old.input_retired.store(true, Ordering::Release);
-        assert!(!pair.live());
-        gate.stop(Phase::Unavailable);
+        // The production liveness check closes both admissions on an input
+        // error, even while the old input route receipt is still present.
+        old.input_failure.store(true, Ordering::Release);
+        assert!(!pair.check_live());
+        assert_eq!(gate.readback(now).phase, Phase::Unavailable);
+        assert!(old.input_retired.load(Ordering::Acquire));
         assert!(!gate.readback(now).monitoring);
         assert!(gate.readback(now).level.is_none() && !gate.released());
         assert!(old.output_retired.load(Ordering::Acquire));
@@ -529,7 +586,7 @@ mod tests {
         let new_pair = open_pair(&fresh, new_gate.clone(), "fixture-mic", Some("fixture-out")).unwrap();
         old.emit(&[1.0; SAMPLES]);
         assert!(fresh.play().iter().all(|&x| x == 0.0));
-        assert!(new_gate.readback(now).level.is_none() && new_pair.live());
+        assert!(new_gate.readback(now).level.is_none() && new_pair.check_live());
         fresh.emit(&[0.2; SAMPLES]);
         assert!(fresh.play().iter().all(|&x| (x - 0.2 * MONITOR_GAIN).abs() < 0.0001));
         assert!(old.play().iter().all(|&x| x == 0.0));

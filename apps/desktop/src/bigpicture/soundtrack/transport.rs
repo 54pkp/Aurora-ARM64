@@ -383,7 +383,7 @@ impl PlaybackEvents {
 }
 
 enum PlaybackRead {
-    State(Option<(bool,ClockValues)>),
+    State(Option<(bool,ClockValues,PlayerMix)>),
     Eof,
 }
 
@@ -391,7 +391,6 @@ struct Player {
     child: Process,
     ipc: BufReader<UnixStream>,
     serial: u64,
-    album_end: bool,
     events: PlaybackEvents,
 }
 impl Player {
@@ -400,7 +399,7 @@ impl Player {
         fmt: &'static str,
         s: &Shared,
         token: u64,
-        intent: PlaybackIntent,
+        inherited_mix: PlayerMix,
         start_paused:bool,
         live: impl Fn() -> bool,
         before_spawn: impl Fn() -> bool,
@@ -434,11 +433,9 @@ impl Player {
             "--ao=pipewire",
             "--pause=yes",
         ]);
-        if intent == PlaybackIntent::Album {
-            // Leave the same private peer able to deliver end-file and a
-            // trailing poll reply. The owning actor always reaps it at EOF.
-            cmd.args(["--idle=yes", "--keep-open=no"]);
-        }
+        // Single-track repeat also needs the authenticated EOF. With repeat off
+        // the default Single still ends without selecting another entry.
+        cmd.args(["--idle=yes", "--keep-open=no"]);
         cmd.arg(format!("--demuxer-lavf-format={fmt}"))
             .arg(format!("--input-ipc-client=fd://{ipc_fd}"))
             .args(["--", "fd://0"])
@@ -471,7 +468,6 @@ impl Player {
             child,
             ipc: BufReader::new(stream),
             serial: 0,
-            album_end: intent == PlaybackIntent::Album,
             events: PlaybackEvents::default(),
         };
         loop {
@@ -490,12 +486,21 @@ impl Player {
         if !live() {
             return Err(denied());
         }
-        if intent == PlaybackIntent::Album {
-            let playlist = player.get("playlist")?;
-            player.events.bind_playlist(&playlist);
-            if player.events.end_current(ClockStamp::now())? {
-                return Err(denied());
-            }
+        let playlist = player.get("playlist")?;
+        player.events.bind_playlist(&playlist);
+        if player.events.end_current(ClockStamp::now())? || !live() { return Err(denied()); }
+        // Restore only this worker session's last observed software mix to its
+        // replacement private child, while still paused. Never touch an AO/OS mixer.
+        if let Some(volume) = inherited_mix.volume {
+            if !player.set_mixer("volume", json!(volume))? {return Err(denied());}
+        }
+        if let Some(muted) = inherited_mix.muted {
+            if !player.set_mixer("mute", json!(muted))? {return Err(denied());}
+        }
+        if inherited_mix != PlayerMix::default() {
+            let verified = player.mixer()?;
+            if inherited_mix.volume.is_some_and(|v| verified.volume != Some(v))
+                || inherited_mix.muted.is_some_and(|v| verified.muted != Some(v)) { return Err(denied()); }
         }
         if !live() {
             return Err(denied());
@@ -530,9 +535,7 @@ impl Player {
                 return Err(denied());
             }
             let msg: Value = serde_json::from_slice(&line).map_err(|_| denied())?;
-            if self.album_end {
-                self.events.observe(&msg, ClockStamp::now());
-            }
+            self.events.observe(&msg, ClockStamp::now());
             if msg.get("request_id").and_then(Value::as_u64) != Some(self.serial) {
                 continue;
             }
@@ -573,13 +576,22 @@ impl Player {
         if self.child.0.try_wait()?.is_some() {
             return Err(denied());
         }
-        if self.album_end {
-            self.events.note_readback(read.map(|(paused,_)|paused), ClockStamp::now());
-        }
+        self.events.note_readback(read.map(|(paused,_,_)|paused), ClockStamp::now());
         Ok(PlaybackRead::State(read))
     }
 
-    fn readback(&mut self) -> io::Result<Option<(bool,ClockValues)>> {
+    fn set_mixer(&mut self, property: &'static str, value: Value) -> io::Result<bool> {
+        // Only per-player software properties, never ao-volume, ao-mute or a device endpoint.
+        if !matches!(property, "volume" | "mute") { return Err(denied()); }
+        Ok(self.rpc(json!(["set_property", property, value]))?.is_some())
+    }
+    fn mixer(&mut self) -> io::Result<PlayerMix> {
+        let volume = self.get("volume")?.as_f64().filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
+            .map(|v| v.round() as u8);
+        Ok(PlayerMix { volume, muted: self.get("mute")?.as_bool() })
+    }
+    fn readback(&mut self) -> io::Result<Option<(bool,ClockValues,PlayerMix)>> {
+        let began = ClockStamp::now();
         let path = self.get("path")?;
         if path.as_str() != Some("fd://0") {
             // A disappearing path can be part of normal teardown. Another
@@ -607,7 +619,8 @@ impl Player {
         }
         let Some(paused)=self.get("pause")?.as_bool() else{return Ok(None);};
         let values=self.clock_values()?;
-        Ok(Some((paused,values)))
+        let mix = self.mixer()?;
+        Ok(ClockStamp::now().fresh_since(began).then_some((paused,values,mix)))
     }
     fn clock_values(&mut self)->io::Result<ClockValues>{
         let position=milliseconds(&self.get("time-pos")?);
@@ -672,6 +685,8 @@ struct Playing {
     idx: usize,
     generation: u64,
     player: Player,
+    plan: PlaybackPlan,
+    mix: PlayerMix,
     since: Instant,
 }
 impl Playing {
@@ -689,7 +704,8 @@ impl Playing {
         let Album { dir, tracks } = scan(&g.root, || current(s, token))?;
         let (tracks, idx) = presented_queue(tracks, shown, rel, intent)?;
         let album = Album { dir, tracks };
-        Self::select(s, token, g.clone(), album, idx, intent, false)
+        let plan = PlaybackPlan::new(album.tracks.len());
+        Self::select(s, token, g.clone(), album, idx, intent, false, plan, PlayerMix::default())
     }
     fn select(
         s: &Shared,
@@ -699,6 +715,8 @@ impl Playing {
         idx: usize,
         intent: PlaybackIntent,
         after_eof: bool,
+        plan: PlaybackPlan,
+        mix: PlayerMix,
     ) -> io::Result<Self> {
         let live = || {
             if after_eof {
@@ -715,7 +733,7 @@ impl Playing {
         let track = album.tracks.get(idx).ok_or_else(denied)?;
         let f = album.file(track)?;
         let generation = next_id().ok_or_else(denied)?;
-        let player = Player::start(f, track.format, s, token, intent, false, live, || true)?;
+        let player = Player::start(f, track.format, s, token, mix, false, live, || true)?;
         Ok(Self {
             token,
             grant,
@@ -723,12 +741,12 @@ impl Playing {
             album,
             idx,
             generation,
-            player,
+            player, plan, mix,
             since: Instant::now(),
         })
     }
     fn advance(self, s: &Shared) -> io::Result<Option<Self>> {
-        let Some(idx) = self.intent.after_eof(self.idx, self.album.tracks.len()) else {
+        let Some(idx) = self.plan.after(self.intent, self.idx) else {
             return Ok(None);
         };
         {
@@ -740,12 +758,18 @@ impl Playing {
                 return Ok(None);
             }
         }
-        drop(self.player);
+        self.player.retire_for_handoff()?;
         self.album.verify_root(&self.grant.root)?;
         // The outgoing entry and the immediate successor must still belong
         // to this pinned list. select revalidates the next file; no skip/rescan.
         self.album.file(&self.album.tracks[self.idx])?;
-        Self::select(s, self.token, self.grant, self.album, idx, self.intent, true).map(Some)
+        Self::select(s, self.token, self.grant, self.album, idx, self.intent, true, self.plan, self.mix).map(Some)
+    }
+
+    fn settings(&self, mix: PlayerMix) -> PlayerSettings {
+        PlayerSettings { mix, repeat: self.plan.repeat, shuffle: self.plan.shuffle,
+            album: self.intent == PlaybackIntent::Album,
+            can_shuffle: self.intent == PlaybackIntent::Album && self.plan.order.len() > 1 }
     }
 
     fn update(mut self, s: &Shared) -> io::Result<Option<Self>> {
@@ -768,20 +792,28 @@ impl Playing {
             .as_mut()
             .filter(|a| a.token == self.token)
             .ok_or_else(denied)?;
-        let view = read.map(|(paused,_)| Snapshot {
+        let rank = self.plan.rank(self.idx).ok_or_else(denied)?;
+        let view = read.map(|(paused,_,_)| Snapshot {
             app_id: self.grant.app_id,
             title: self.album.tracks[self.idx].title.clone(),
             paused,
-            can_next: self.idx + 1 < self.album.tracks.len(),
-            can_previous: self.idx > 0,
+            can_next: rank + 1 < self.plan.order.len(),
+            can_previous: rank > 0,
             generation: self.generation,
         });
+        let seen = ClockStamp::now();
         if !a.worker_clock_readback(self.token,&self.grant,self.generation,view,
-            &self.album.tracks[self.idx].rel,read.map(|(_,values)|values),ClockStamp::now()) {
+            &self.album.tracks[self.idx].rel,read.map(|(_,values,_)|values),seen) {
             return Err(denied());
         }
-        if read.is_some() {
+        if let Some((_,_,mix)) = read {
+            self.mix = mix;
+            if a.clock.as_ref().is_some_and(|c| c.generation == self.generation && c.seen == seen) {
+                a.settings = Some((self.generation, self.settings(mix), seen));
+            }
             self.since = Instant::now();
+        } else if a.latest_generation == Some(self.generation) && a.pending.is_none() {
+            a.output_unknown = Some((self.generation, seen));
         }
         if self.since.elapsed() > Duration::from_secs(4) {
             return Err(denied());
@@ -817,6 +849,30 @@ impl Playing {
                 Ok(this)
             }
             Transport::Next | Transport::Previous => this.skip(s,ticket,was_paused),
+            Transport::Player(change) => {
+                // Re-read the pinned child and output, then recheck the exact pending
+                // command and original grant. A queue receipt cannot change a mode.
+                let PlaybackRead::State(Some((_,_,mix))) = this.player.truth()? else { return Ok(this); };
+                let live = s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a|
+                    a.token == this.token && a.grant == this.grant && a.pending == Some(ticket)
+                    && a.latest_generation == Some(generation) && a.closed_generation != Some(generation)
+                    && a.grant_seen_at.elapsed() <= FRESH && ticket.queued_at.elapsed() <= FRESH));
+                if live && change.admits(this.settings(mix)) {
+                    match change {
+                        // An unsupported setting does not justify killing a still
+                        // valid session. Next poll reports the real old/new value.
+                        SettingChange::Volume { to, .. } => { let _accepted = this.player.set_mixer("volume", json!(to))?; }
+                        SettingChange::Mute { from } => { let _accepted = this.player.set_mixer("mute", json!(!from))?; }
+                        SettingChange::Repeat { from } => this.plan.repeat = from.next(this.intent == PlaybackIntent::Album),
+                        SettingChange::Shuffle { from } => {
+                            use std::hash::BuildHasher;
+                            let random = std::collections::hash_map::RandomState::new();
+                            this.plan.set_shuffle(this.idx, !from, |idx| random.hash_one(idx));
+                        }
+                    }
+                }
+                Ok(this)
+            }
             Transport::Seek(target)=>{this.player.seek(target)?;Ok(this)},
             Transport::Stop => Err(denied()),
         }
@@ -827,12 +883,14 @@ impl Playing {
         let preflight_live = || s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a| {
             a.skip_preflight_current(token, &self.grant, ticket, Instant::now())
         }));
-        let prepared = prepare_skip(self.idx, self.album.tracks.len(), ticket.action,
-            &preflight_live, |idx| {
+        let rank = self.plan.rank(self.idx).ok_or_else(denied)?;
+        let prepared = prepare_skip(rank, self.plan.order.len(), ticket.action,
+            &preflight_live, |position| {
                 self.album.verify_root(&self.grant.root)?;
+                let idx = *self.plan.order.get(position).ok_or_else(denied)?;
                 let track = self.album.tracks.get(idx).ok_or_else(denied)?;
                 self.album.file(track)
-            });
+            }).and_then(|p| Some(PreparedSkip {idx: *self.plan.order.get(p.idx)?, handle: p.handle}));
         let prepared = prepared.filter(|p| {
             // The same readable descriptor must still have the frozen identity.
             p.handle.metadata().is_ok_and(|m| m.is_file()
@@ -851,7 +909,7 @@ impl Playing {
         };
         // Irreversible handoff. The old child is killed/reaped before the
         // new player can start. The preflight descriptor is moved exactly once.
-        let Self { token, grant, intent, album, player, .. } = self;
+        let Self { token, grant, intent, album, player, plan, mix, .. } = self;
         let idx = prepared.idx;
         let player = prepared.handoff(player, Player::retire_for_handoff, |idx, handle| {
             let mut slot = s.lock().map_err(|_| denied())?;
@@ -870,10 +928,10 @@ impl Playing {
                 a.skip_preflight_current(token, &grant, ticket, Instant::now())));
             let live = || s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a|
                 a.skip_ticket_current(token, &grant, ticket, Instant::now())));
-            Player::start(handle, track.format, s, token, intent, was_paused, live, before_spawn)
+            Player::start(handle, track.format, s, token, mix, was_paused, live, before_spawn)
         })?;
         Ok(Self {
-            token, grant, intent, album, idx, generation, player, since: Instant::now(),
+            token, grant, intent, album, idx, generation, player, plan, mix, since: Instant::now(),
         })
     }
 }
