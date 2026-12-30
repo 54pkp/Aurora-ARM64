@@ -126,6 +126,9 @@ struct RunningVisit {
     visit: Visit,
     origin: RunningGuidesOrigin,
     opened_frame: u64,
+    // Once the reader ticket expires it is never authorized again, even
+    // if reconnection reports the same generation. Only Back may use it.
+    revoked: bool,
 }
 
 fn reader_slot(visit:Visit,viewport:egui::ViewportId) -> Id {
@@ -160,7 +163,7 @@ pub(in crate::bigpicture) fn open_from_running(
         d.remove::<Arc<Mutex<Reader>>>(slot);
         d.remove::<RunningEdges>(edges_slot());
         d.insert_temp(running_slot(), RunningVisit {
-            visit, origin, opened_frame,
+            visit, origin, opened_frame, revoked: false,
         });
     });
     ctx.request_repaint();
@@ -552,17 +555,39 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
     child.set_clip_rect(area.intersect(ui.clip_rect()));
     hub::rich::set_native_guide_scale(&mut child, f.s);
     let running = ctx.data(|d| d.get_temp::<RunningVisit>(running_slot()));
-    if visit.running && !running.is_some_and(|r| r.visit == visit && r.origin.reader_current(bp, ui, f)) {
+    if visit.running && !running.is_some_and(|r| r.visit == visit && !r.revoked && r.origin.reader_current(bp, ui, f)) {
+        let frame = ctx.cumulative_frame_nr();
+        let back = running.filter(|r| r.visit == visit && r.origin.return_current(bp, ui, f));
+        let edges = take_running_edges(&ctx, visit, frame);
         ctx.data_mut(|d| {
             d.remove::<Arc<Mutex<Reader>>>(slot);
-            d.remove::<RunningVisit>(running_slot());
             d.remove::<RunningEdges>(edges_slot());
+            d.remove::<RunningVisit>(running_slot());
+            if let Some(mut r) = back {
+                r.revoked = true;
+                d.insert_temp(running_slot(), r);
+            }
         });
         child.add_space(14.0);
         child.label(w::text(
             t!("This game's guide session has ended. Reopen Guides from the running game menu."),
             15.0, f.t.text_dim,
         ));
+        // A revoked reader can never dispatch an action. A return-only
+        // control is armed only after this invalid message has painted;
+        // the old reader's first frame/gesture is discarded.
+        if let Some(r) = back {
+            let eligible = r.revoked && RunningGuidesOrigin::input_visible(bp, ui, f)
+                && bp.menu.is_none() && !edges.as_ref().is_some_and(|e| e.interrupted);
+            let clicked = child.add_enabled(eligible, egui::Button::new(t!("Back"))).clicked();
+            let pad = eligible && !reader_pointer_busy(&ctx)
+                && edges.as_ref().is_some_and(|e| cancel_edge(&e.presses, false));
+            if eligible && (clicked || pad) {
+                ctx.data_mut(|d| {d.remove::<RunningVisit>(running_slot());});
+                r.origin.restore(bp, ui, f);
+                nav_sound::play_input_cue(&ctx, nav_sound::Cue::Back, true);
+            }
+        }
         return f.view.height();
     }
     let running = running.filter(|_| visit.running);
