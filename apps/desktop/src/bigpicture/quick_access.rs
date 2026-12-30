@@ -1647,6 +1647,25 @@ fn qam_night_mode_supported() -> bool {
     { false }
 }
 
+// The displayed manual preference is not the physical tint. Keep the old
+// write path, but retire a previously pressed QAM control if the real color
+// receipt, wake, configuration or effective clock state changes.
+fn qam_night_interaction(
+    cfg: NightModeConfig, revision: u64, wake: u64, time: Option<super::system::display_ergonomics::NightWallTime>,
+    supported: bool,
+) -> Option<quick_settings::NightInteraction> {
+    if !supported || current_wake_epoch() != wake { return None; }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let output = crate::odin_sway::feedback::live_night_sdr_identity(wake)?;
+        let activation = super::system::display_ergonomics::NightWallTime::interaction_morning();
+        let interaction = quick_settings::NightInteraction::observed(cfg, revision, wake, output, time, activation)?;
+        (current_wake_epoch() == wake).then_some(interaction)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (cfg, revision, time); None }
+}
+
 fn apply_qam_night_mode(
     rows: &DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>, current: &mut NightModeConfig,
     revision: u64, supported: bool, wake: u64, control: NightControl,
@@ -13159,11 +13178,14 @@ fn steam_quick_settings_rows(
         *night_mode, night_time, night_supported, bp.surface == super::PictureSurface::Launcher, night_wake,
     );
     let night_manual = night_mode.manual_active_at(night_time.filter(|_| current_wake_epoch() == night_wake));
+    let night_interaction = qam_night_interaction(*night_mode, night_revision, night_wake, night_time, night_supported);
     // Readback/guard has a typed reason, not a claim that every bypass is HDR.
     // No plan preparation for a caption. The actual edit path rechecks it.
     let night_mode_disabled = night_output_disabled.or_else(|| {
         if night_manual.is_none() { Some(t!("Unknown")) }
-        else if !accepts_quick_writes { Some(t!("Read-only")) } else { None }
+        else if !accepts_quick_writes { Some(t!("Read-only")) }
+        else if night_interaction.is_none() { Some(t!("Readback unavailable")) }
+        else { None }
     });
     let sys = &bp.sys_status;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -13333,7 +13355,7 @@ fn steam_quick_settings_rows(
         }),
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         microphone_muted: None,
-        night_mode_disabled, auto_scale_disabled,
+        night_mode_disabled, night_interaction, auto_scale_disabled,
     };
     let model = QuickSettingsSectionsModel {
         brightness_pct,
@@ -13415,9 +13437,19 @@ fn steam_quick_settings_rows(
     {
         super::menu::offer_presented_reader(rows.ui, rows.focus, rows.active, viewport, id, &label);
     }
-    if !f.app.demo && night_supported && night_output_disabled.is_none()
-        && let Some(note) = night_runtime_note {
-        rows.note(&note);
+    if !f.app.demo && night_supported && night_output_disabled.is_none() {
+        // The stock pill is the manual-until-morning preference, not a
+        // declaration that scheduled tint is currently physically applied.
+        // A configured active schedule can coexist with a manual Off pill.
+        if night_mode.schedule_enabled() && night_manual == Some(false)
+            && night_mode.configured_state_at(night_time) == Some(true) {
+            rows.note(&format!("{} · {} · {}K", t!("Night Mode Schedule"),
+                night_mode.schedule.format_window(), night_mode.clamped_kelvin()));
+        } else if night_manual == Some(true) && night_runtime_note.is_none() {
+            rows.note(&format!("{} · {}K", t!("Enable Night Mode Until Morning"),
+                night_mode.clamped_kelvin()));
+        }
+        if let Some(note) = night_runtime_note.as_deref() { rows.note(note); }
     }
     // Consume exactly this native Quick Settings pass's row reveal once,
     // before any following host/audio/recording rows can consume the same A.
@@ -13725,10 +13757,16 @@ fn steam_quick_settings_rows(
             let _ = entry;
         }
         QuickSettingsSectionIntent::ToggleNightMode => {
-            if night_mode_disabled.is_none() && let Some(shown_active) = night_manual {
+            let live = bp.settings.color_edit_witness();
+            let live_time = bp.settings.qam_night_wall_time(&ctx, live.night_mode, night_wake);
+            let live_interaction = qam_night_interaction(live.night_mode, live.revision(),
+                night_wake, live_time, night_supported);
+            if night_mode_disabled.is_none() && night_interaction.is_some()
+                && night_interaction == live_interaction
+                && let Some(shown_active) = night_manual {
                 apply_qam_night_mode(rows, bp, f, night_mode, night_revision, night_supported, night_wake,
                     NightControl::ManualUntilMorning { shown_active });
-            }
+            } else { ctx.request_repaint(); }
         }
         QuickSettingsSectionIntent::ToggleAutoScaleUi => {
             #[cfg(target_os = "linux")]
