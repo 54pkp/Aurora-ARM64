@@ -30,8 +30,13 @@ HEADER = "include/sway/odin_output_viewport.h"
 OUTPUT = "sway/desktop/output.c"
 XML = PACK / "aurora-output-viewport-v1.xml"
 PATCH = PACK / "sway-1.12-underscan.patch"
-TOUCHED = {OWNER, HEADER, OUTPUT, "sway/server.c", "sway/lock.c",
-           "protocols/meson.build", "sway/meson.build"}
+OWNER_TOUCHED = {OWNER, HEADER, OUTPUT, "sway/server.c", "sway/lock.c",
+                 "protocols/meson.build", "sway/meson.build"}
+INPUT_TOUCHED = {OWNER, HEADER, "sway/input/cursor.c", "sway/input/seat.c",
+                 "sway/input/seatop_default.c", "sway/input/seatop_down.c"}
+TOUCHED = OWNER_TOUCHED | INPUT_TOUCHED
+OWNER_PREFIX_BYTES = 31584
+OWNER_PREFIX_SHA = "913a35c8787485184960e9a6d178cf6d64575b5e439f42cc0ffda017035a4ff9"
 
 
 def archive_files():
@@ -125,7 +130,12 @@ class OwnerSourceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.original=post_chain()
-        cls.final,cls.touched=patch_units(cls.original,PATCH.read_bytes())
+        raw=PATCH.read_bytes()
+        prefix=raw[:OWNER_PREFIX_BYTES]
+        if hashlib.sha256(prefix).hexdigest()!=OWNER_PREFIX_SHA:
+            raise ValueError("signed OWNER prefix changed")
+        cls.owner_only,cls.owner_touched=patch_units(cls.original,prefix)
+        cls.final,cls.touched=patch_units(cls.original,raw)
         cls.code=cls.final[OWNER].decode()
         cls.output=cls.final[OUTPUT].decode()
 
@@ -133,7 +143,13 @@ class OwnerSourceTests(unittest.TestCase):
         self.assertEqual(self.touched,TOUCHED)
         self.assertEqual({k for k in self.final if self.original.get(k)!=self.final[k]},TOUCHED)
         self.assertEqual(self.final["sway/game_scaling.c"],self.original["sway/game_scaling.c"])
-        self.assertEqual(self.final["sway/input/cursor.c"],self.original["sway/input/cursor.c"])
+        # Keep the exact original OWNER proof, now check the separately signed
+        # input increment as a distinct layer rather than weakening its scope.
+        self.assertEqual(self.owner_touched,OWNER_TOUCHED)
+        self.assertEqual(self.owner_only["sway/input/cursor.c"],self.original["sway/input/cursor.c"])
+        self.assertEqual({k for k in self.final if self.owner_only.get(k)!=self.final[k]},INPUT_TOUCHED)
+        for k in OWNER_TOUCHED-INPUT_TOUCHED:
+            self.assertEqual(self.final[k],self.owner_only[k])
         wlr,paths=chain(vendor_files())
         self.assertIn(b"wlr_scene_underscan_inverse",wlr["include/wlr/types/wlr_scene.h"])
         self.assertIn(b"const struct wlr_box *underscan",wlr["include/wlr/types/wlr_scene.h"])
