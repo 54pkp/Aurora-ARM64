@@ -36,6 +36,9 @@ struct Arm {
     // A new compositor grant may renew focus, never follow a replacement
     // process, surface or seat with the old selection.
     target: Option<(String, u32, u32)>,
+    // Packet-source revision only: explicit bias transitions cannot reuse
+    // the old packet even when Start/Cancel returns to the same numeric bias.
+    source_revision: u64,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     bias: GameBias,
 }
@@ -823,7 +826,7 @@ fn w52_game_tuning_cannot_replace_or_extend_the_exact_pending_arm() {
     let key = (1, 2, 3, 4);
     let mut arm = Arm {
         selection: Selection { key, generation: 5, config: cfg },
-        live: None, target: None, bias: GameBias::default(),
+        live: None, target: None, source_revision: 1, bias: GameBias::default(),
     };
     assert_eq!(arm_tune(Some(&arm), 5, key, next), ArmTune::Replace);
     assert_eq!(arm.bias.control(BiasAction::Start, None, now), BiasState::Waiting);
@@ -870,6 +873,7 @@ pub fn odin_gyro_game_enable(generation: u64, key: Key, config: GyroConfig) -> b
         },
         live: None,
         target: None,
+        source_revision: 1,
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         bias: GameBias::default(),
     });
@@ -904,6 +908,7 @@ pub fn odin_gyro_game_calibration(
             || pads::inspection::active()
         {
             arm.bias = GameBias::Idle;
+            arm.source_revision = if arm.source_revision != 0 { arm.source_revision.checked_add(1).unwrap_or(0) } else { 0 };
             out.cancel_pending_relative();
             return None;
         }
@@ -911,6 +916,9 @@ pub fn odin_gyro_game_calibration(
         let epoch = live_target_epoch(arm, &out, now);
         let before = arm.bias.state();
         let state = arm.bias.control(action, epoch, now);
+        if before != state || matches!(action, BiasAction::Cancel | BiasAction::Clear) {
+            arm.source_revision = if arm.source_revision != 0 { arm.source_revision.checked_add(1).unwrap_or(0) } else { 0 };
+        }
         if before != state {
             // Expiry/foreground loss seen during Inspect is fail-closed too;
             // it never starts or renews sampling.
@@ -943,6 +951,34 @@ fn live_target_epoch(arm: &Arm, out: &pads::GyroOutputState, now: Instant) -> Op
         && t.relative.is_some() && arm.target.is_some()
         && arm.live.as_ref().is_some_and(|live| live()))
         .then_some(t.epoch)
+}
+
+/// Source readout is valid only while the *actual* current game drain's
+/// original grant and arm still exist. This is not an analog permission or
+/// a new foreground ticket. Try-lock so a competing reader fails closed.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn with_current_same_report_scope<T>(scope: &super::target_identity::GameReportScope,
+    take: impl FnOnce(Instant) -> Option<T>) -> Option<T> {
+    let guard = ARMED.try_lock().ok()?;
+    let out = output().try_lock().ok()?;
+    let arm = guard.as_ref()?;
+    let now = Instant::now();
+    if !arm.selection.matches(scope.reader_generation, scope.launch)
+        || arm.selection.config != scope.config || !supported(scope.config)
+        || scope.source_revision == 0 || scope.source_revision != arm.source_revision
+        || pads::inspection::active() || !odin_gyro_game_available(scope.reader_generation, scope.launch)
+        || arm.bias.sampling()
+        || live_target_epoch(arm, &out, now) != Some(scope.source_grant_epoch) {
+        return None;
+    }
+    // Keep the very same source arm/target guards across the one-slot take;
+    // no old scope read after a competing disable/rebind. The closure only
+    // reads that private slot and existing independent reader proof.
+    let report = take(now)?;
+    let source_live = !pads::inspection::active()
+        && odin_gyro_game_available(scope.reader_generation, scope.launch);
+    (source_live && live_target_epoch(arm, &out, Instant::now()) == Some(scope.source_grant_epoch))
+        .then_some(report)
 }
 
 pub fn odin_gyro_game_disable() {
@@ -1045,6 +1081,7 @@ pub(super) fn roster(generation: Option<u64>, has_gravity: bool) -> bool {
                 && !matches!(arm.bias.state(), BiasState::Idle)
             {
                 arm.bias = GameBias::Idle;
+                arm.source_revision = if arm.source_revision != 0 { arm.source_revision.checked_add(1).unwrap_or(0) } else { 0 };
                 if let Ok(mut out) = output().lock() { out.cancel_pending_relative(); }
             }
             return true;
@@ -1072,6 +1109,8 @@ pub(super) mod motion {
     use super::*;
     use crate::pads::gyro::{AimStream, MotionClock, TimedRate};
     use crate::pads::odin_gyro::evidence::{HostEvents, Reports};
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    use crate::pads::odin_gyro::target_identity::{GameReportScope, ReaderSource};
     use std::time::Duration;
 
     #[derive(Default)]
@@ -1195,9 +1234,11 @@ pub(super) mod motion {
             generation: u64,
             has_gravity: bool,
             file: &mut std::fs::File,
+            source: &Arc<ReaderSource>, owner_expires: Instant,
             current: impl Fn() -> bool,
         ) -> Option<Option<(super::super::OdinGyroStatus, Instant)>> {
             use std::os::fd::AsRawFd;
+            self.events.discard_same_report();
             let mut guard = ARMED.lock().ok()?;
             let mut out = output().lock().ok()?;
             let Some(arm) = guard.as_mut().filter(|a| a.selection.generation == generation) else {
@@ -1264,6 +1305,7 @@ pub(super) mod motion {
                 &mut self.events, &mut self.reports, generation, ready, ns, now,
             ) { return None; }
             let sample = self.events.take(generation, now);
+            let same_report = self.events.take_same_report(generation, now);
             let trigger = self.reports.game_trigger.take();
 
             if !valid() || live_target_epoch(arm, &out, Instant::now()) != Some(epoch) {
@@ -1288,11 +1330,28 @@ pub(super) mod motion {
             self.consume(s, &mut out, now, trigger, sample);
             // Relative input's existing ACK and same-target checks still own
             // all writes. A failed output fence also revokes the game bias.
-            if !valid() || live_target_epoch(arm, &out, Instant::now()) != Some(epoch) {
+            // Reuse that very same final observation for the data source;
+            // never perform an extra native validity/sysfs query per report.
+            let source_live = valid();
+            let publish_at = Instant::now();
+            if !source_live || live_target_epoch(arm, &out, publish_at) != Some(epoch) {
                 arm.bias = GameBias::Idle;
                 out.clear();
                 *self = Self::default();
                 return Some(None);
+            }
+            // Actual same-report source publication. The existing relative
+            // path above is unchanged and remains the only granted output.
+            // The source packet cannot outlive the original game/reader
+            // lease, and is cleared at every Reader poll including quiet,
+            // activity test, loss of focus, bias change or invalid drain.
+            if let Some(report) = same_report
+                && let Some(target) = out.target.as_ref()
+            {
+                source.publish_game_report(GameReportScope {
+                    launch: s.key, reader_generation: generation, source_grant_epoch: epoch,
+                    config: s.config, source_revision: arm.source_revision,
+                }, report, owner_expires.min(target.expires), publish_at);
             }
             Some(Some(status))
         }

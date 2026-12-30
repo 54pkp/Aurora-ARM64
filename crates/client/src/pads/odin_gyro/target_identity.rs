@@ -1,20 +1,38 @@
-//! Metadata from the already-open and verified managed HID reader. It is
-//! neither a motion sample nor a game-side consumer/foreground grant.
+//! Identity and single-report source data from the already-open verified
+//! managed HID reader. Neither grants a game-side output or analog arm.
 use crate::pads::deck_uhid_identity::{DeckBinding, DeckHidraw, DeckTarget};
-use std::{sync::{Arc, Weak, atomic::{AtomicBool, Ordering}}, time::Instant};
+use super::evidence::StampedSameReport;
+use crate::pads::gyro::GyroConfig;
+use std::{sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}}, time::Instant};
+
+/// The exact *source* game lease under which the packet was drained. The
+/// internal source grant epoch is not a compositor serial or an analog arm.
+/// Keeping this alongside the packet cannot grant a downstream write.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct GameReportScope {
+    pub(super) launch: (u64, u64, u32, u64),
+    pub(super) reader_generation: u64,
+    pub(super) source_grant_epoch: u64,
+    pub(super) source_revision: u64,
+    pub(super) config: GyroConfig,
+}
 
 pub(super) struct ReaderSource {
     pub(super) generation: u64,
     raw: DeckHidraw,
     target: DeckTarget,
     live: AtomicBool,
+    // Single private packet-local slot, never a trace, device input reader,
+    // public UI sample, or queue. No downstream output caller yet.
+    game_report: Mutex<Option<(GameReportScope, StampedSameReport, Instant)>>,
 }
 
 impl ReaderSource {
     // Only called after the managed Reader's existing exact native open and
     // metadata/owner checks. No new filesystem query or input observation.
     pub(super) fn new(generation: u64, raw: DeckHidraw, target: DeckTarget) -> Arc<Self> {
-        Arc::new(Self { generation, raw, target, live: AtomicBool::new(true) })
+        Arc::new(Self { generation, raw, target, live: AtomicBool::new(true),
+            game_report: Mutex::new(None) })
     }
 
     pub(super) fn same_target(&self, target: &DeckTarget) -> bool {
@@ -27,6 +45,38 @@ impl ReaderSource {
 
     pub(super) fn retire(&self) {
         self.live.store(false, Ordering::Release);
+        self.clear_game_report();
+    }
+
+    pub(super) fn clear_game_report(&self) {
+        if let Ok(mut slot) = self.game_report.lock() { *slot = None; }
+    }
+
+    /// Called only by the existing authorized game Lane after the real
+    /// final foreground/reader check, and never by activity/passive reads.
+    pub(super) fn publish_game_report(&self, scope: GameReportScope, mut report: StampedSameReport,
+        owner_expires: Instant, now: Instant) {
+        if let Ok(mut slot) = self.game_report.lock() {
+            report.expires = report.expires.min(owner_expires);
+            let (owner, login, app, launch) = scope.launch;
+            *slot = (self.is_live(scope.reader_generation) && owner != 0 && login != 0
+                && app != 0 && launch != 0 && scope.source_grant_epoch != 0 && scope.source_revision != 0
+                && report.current(scope.reader_generation, now)).then_some((scope, report, now));
+        }
+    }
+
+    // Future code must derive the current *source* lease independently at
+    // the actual consumer boundary, not reuse a remembered epoch. The raw
+    // right axes are not yet that consumer's post-calibration physical axes.
+    fn take_game_report(&self, scope: GameReportScope, now: Instant) -> Option<StampedSameReport> {
+        let mut slot = self.game_report.lock().ok()?;
+        let (current, report, published_at) = slot.as_ref()?;
+        if *current != scope || now < *published_at { return None; } // old scope/time cannot steal new report
+        if !self.is_live(scope.reader_generation) || !report.current(scope.reader_generation, now) {
+            *slot = None;
+            return None;
+        }
+        Some(slot.take()?.1)
     }
 
     // Compare the independently proved consumer's actual open native pad
@@ -70,6 +120,23 @@ impl PartialEq for ReaderMatch {
 impl Eq for ReaderMatch {}
 
 impl ReaderMatch {
+    /// Source-data handoff for the independently matched pad only. The
+    /// caller must still prove the actual current game/foreground/arm, and
+    /// apply that consumer's calibration/deadzone. Never build an output
+    /// receipt merely from these returned Deck bytes. No producer opens an
+    /// analog route; no existing relative lease is accepted as analog arm.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn take_same_game_report(&self, current: &Arc<ReaderSource>, scope: GameReportScope)
+        -> Option<StampedSameReport> {
+        super::game::with_current_same_report_scope(&scope, |now| {
+            if !self.current(current, scope.reader_generation, now) { return None; }
+            let report = current.take_game_report(scope, now)?;
+            let after = Instant::now();
+            (self.current(current, scope.reader_generation, after) && report.current(scope.reader_generation, after))
+                .then_some(report)
+        })
+    }
+
     pub(super) fn current(&self, current: &Arc<ReaderSource>, generation: u64, now: Instant) -> bool {
         self.matched_at <= now && now < self.expires && self.witness.strong_count() != 0
             && Arc::ptr_eq(&self.source, current) && current.is_live(generation)
@@ -151,6 +218,46 @@ mod tests {
         source.retire();
         assert!(!matched.current(&source, 1, now));
         assert!(source.match_consumer(1, &b, &target(":1.7", "Deck0"),31, witness(), now, deadline).is_none());
+    }
+
+    #[test]
+    fn w52_same_report_source_slot_one_shot_scope_owner_expiry_and_retirement() {
+        use super::super::evidence::SameReportFields;
+        use crate::pads::gyro::{GyroBehavior, GyroTriggerState};
+        let now = Instant::now();
+        let b = binding();
+        let source = ReaderSource::new(1,b.raw.clone(),target(":1.7","Deck0"));
+        let scope = GameReportScope { launch:(1,2,3,4),reader_generation:1,source_grant_epoch:5,
+            source_revision:1, config:GyroConfig{behavior:GyroBehavior::AsMouse,..Default::default()} };
+        // Synthetic stamped packet for this slot's independent lifecycle;
+        // the byte decoder itself is exercised separately in Reports tests.
+        let report = StampedSameReport { generation:1,received_at:now,host_event_ns:11,
+            delivery_sequence:1, expires:now+Duration::from_millis(20),
+            fields:SameReportFields{transport_sequence:7,right:[-4,9],
+                raw_degrees_per_second:[1.,2.,3.],trigger:GyroTriggerState::default(),motion_changed:true}};
+        let owner = now+Duration::from_millis(8);
+        let publish = now+Duration::from_millis(1);
+        source.publish_game_report(scope,report,owner,publish);
+        // A prior launch/grant/config/calibration revision may neither read
+        // nor consume the current packet, or make a pre-publication read.
+        assert!(source.take_game_report(GameReportScope{launch:(1,2,3,8),..scope},publish).is_none());
+        assert!(source.take_game_report(GameReportScope{source_grant_epoch:6,..scope},publish).is_none());
+        assert!(source.take_game_report(GameReportScope{source_revision:2,..scope},publish).is_none());
+        assert!(source.take_game_report(GameReportScope{reader_generation:2,..scope},publish).is_none());
+        assert!(source.take_game_report(scope,now).is_none());
+        let delivered=source.take_game_report(scope,publish).unwrap();
+        assert_eq!((delivered.fields.right,delivered.expires,delivered.host_event_ns),([-4,9],owner,11));
+        assert!(source.take_game_report(scope,publish).is_none());
+        source.publish_game_report(scope,report,owner,publish);
+        assert!(source.take_game_report(scope,owner).is_none());
+        source.publish_game_report(scope,report,owner,publish);
+        source.clear_game_report(); // next quiet/activity/invalid poll
+        assert!(source.take_game_report(scope,publish).is_none());
+        source.publish_game_report(scope,report,owner,publish);
+        source.retire(); // real Reader Drop/replace
+        assert!(source.take_game_report(scope,publish).is_none());
+        source.publish_game_report(scope,report,owner,publish);
+        assert!(source.take_game_report(scope,publish).is_none());
     }
 
     #[test]

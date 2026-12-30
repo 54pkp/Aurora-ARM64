@@ -118,6 +118,41 @@ mod evidence {
     // The host bounds report readiness; it is not an IMU clock.
     const HOST_REPORT_WINDOW: Duration = Duration::from_millis(20);
 
+    /// The same accepted Deck input packet's raw game data. These axes are
+    /// the target report's right-stick values, not a calibrated game-side
+    /// physical frame. A nonzero small value is drift/input, never invented 0.
+    #[derive(Clone, Copy)]
+    pub(super) struct SameReportFields {
+        pub(super) transport_sequence: u32,
+        pub(super) right: [i16; 2], // XInput sign: +X right, +Y up
+        pub(super) raw_degrees_per_second: [f32; 3],
+        pub(super) trigger: crate::pads::gyro::GyroTriggerState,
+        /// The existing sampler's distinct-IMU evidence. Forwarded identical
+        /// rates may describe physical/activation state, not new motion.
+        pub(super) motion_changed: bool,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct StampedSameReport {
+        pub(super) generation: u64,
+        pub(super) received_at: Instant,
+        pub(super) host_event_ns: u64,
+        /// Nonzero monotonic order of admitted same-report observations in
+        /// this exact source grant. Keep the wrapping original counter in
+        /// fields.transport_sequence; never pretend it is an IMU clock.
+        pub(super) delivery_sequence: u64,
+        pub(super) expires: Instant,
+        pub(super) fields: SameReportFields,
+    }
+
+    impl StampedSameReport {
+        pub(super) fn current(&self, generation: u64, now: Instant) -> bool {
+            self.generation == generation && generation != 0 && self.host_event_ns != 0
+                && self.delivery_sequence != 0
+                && self.received_at <= now && now < self.expires
+        }
+    }
+
     // InputPlumber v0.83.0 drivers/steam_deck/hid_report.rs and
     // input/target/steam_deck.rs:poll(). The counter is incremented by
     // the transport, independently of IMU delivery. It is NOT a clock.
@@ -129,6 +164,7 @@ mod evidence {
         event: Option<[i16; 3]>,
         single: bool,
         pub(super) game_trigger: Option<crate::pads::gyro::GyroTriggerState>,
+        same_report: Option<SameReportFields>,
         gravity: Option<[f32; 3]>,
         window_start: Option<Instant>,
     }
@@ -197,6 +233,7 @@ mod evidence {
             }
             // Only the active game lease can select a control gate.
             self.game_trigger = None;
+            self.same_report = None;
             // Only explicit zero estimation needs the
             // gravity triple in the same report, only until observation.
             self.gravity = None;
@@ -219,10 +256,31 @@ mod evidence {
                             });
                             self.gravity = Some([x, y, -neg_z]);
                         }
+                        let prior_imu = self.previous.is_some_and(|(_, rate)| rate != [0; 3]);
                         if let Some(at) = since
                             && !self.accept(&bytes[..64], at)
                         {
                             return None;
+                        }
+                        if count == 0 && !calibrating && since.is_some() && prior_imu
+                            && let (Some(trigger), Some((seq, rate))) = (self.game_trigger, self.previous)
+                            && rate != [0; 3]
+                        {
+                            // Public InputPlumber v0.83.0 hid_report.rs defines
+                            // signed LE right-stick X/Y at B52..55; target
+                            // steam_deck.rs encodes the inverted hardware Y
+                            // range, so this raw +Y is already up. No extra
+                            // inversion or deadzone, and reject out-of-range
+                            // -32768 instead of clipping or inventing neutral.
+                            let right = [52usize, 54].map(|i| i16::from_le_bytes([bytes[i], bytes[i+1]]));
+                            if right.iter().all(|&axis| axis != i16::MIN) {
+                                self.same_report = Some(SameReportFields {
+                                    transport_sequence: seq, right, raw_degrees_per_second: degrees(rate),
+                                    trigger, motion_changed: self.event.is_some(),
+                                });
+                            }
+                        } else if count != 0 {
+                            self.same_report = None;
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -231,28 +289,33 @@ mod evidence {
                         self.single = count == 1;
                         if self.previous.is_none_or(|(_, raw)| raw == [0; 3]) {
                             self.game_trigger = None;
+                            self.same_report = None;
                         }
                         if !self.single {
                             self.event = None;
                             self.gravity = None;
                             self.game_trigger = None;
+                            self.same_report = None;
                         }
                         self.window_start = since;
                         self.drained = Some(start);
                         return Some(self.status(start));
                     }
-                    _ => return None,
+                    _ => { self.same_report = None; return None; }
                 }
             }
+            self.same_report = None;
             None
         }
 
         fn discard_game_motion(&mut self) {
             self.game_trigger = None;
+            self.same_report = None;
             self.event = None;
         }
 
         pub(super) fn quiet(&mut self, wait_started: Instant) {
+            self.same_report = None;
             self.drained = Some(wait_started);
         }
 
@@ -444,6 +507,8 @@ mod evidence {
         generation: Option<u64>,
         last: Option<(Instant, u64)>,
         sample: Option<(OdinGyroSample, Instant)>, // sample and its exclusive deadline
+        same_report: Option<StampedSameReport>,
+        same_sequence: u64,
     }
 
     impl HostEvents {
@@ -516,6 +581,9 @@ mod evidence {
             game: bool,
             estimate: Option<&mut Estimate>,
         ) -> bool {
+            // Packet-local: never carry an unconsumed earlier analog source
+            // into a new observe, including activity-only or invalid calls.
+            self.same_report = None;
             let read_window = reports.window_start;
             let drain_age = drained_at.checked_duration_since(ready);
             if generation == 0
@@ -576,6 +644,18 @@ mod evidence {
             } else {
                 self.estimate.observe(reports, since, ready);
             }
+            if game && reports.single_source() && reports.game_trigger.is_some()
+                && let Some(fields) = reports.same_report.take()
+                && reports.previous.is_some_and(|(seq, _)| seq == fields.transport_sequence)
+            {
+                let expires = (since + GYRO_REPORT_MAX_AGE).min(ready + HOST_REPORT_WINDOW);
+                if drained_at < expires && let Some(sequence) = self.same_sequence.checked_add(1) {
+                    self.same_sequence = sequence;
+                    self.same_report = Some(StampedSameReport {
+                        generation, received_at: ready, host_event_ns: ns, delivery_sequence: sequence, expires, fields,
+                    });
+                }
+            }
             // Discard any unconsumed observation on a backlog or neutral
             // transition. Identical forwarded frames never renew it.
             if !reports.single || reports.previous.is_none_or(|(_, axes)| axes == [0; 3]) {
@@ -603,6 +683,12 @@ mod evidence {
             }
             true
         }
+
+        pub(super) fn take_same_report(&mut self, generation: u64, now: Instant) -> Option<StampedSameReport> {
+            self.same_report.take().filter(|report| report.current(generation, now))
+        }
+
+        pub(super) fn discard_same_report(&mut self) { self.same_report = None; }
 
         pub(super) fn take(&mut self, generation: u64, now: Instant) -> Option<OdinGyroSample> {
             let (event, expires) = self.sample.take()?;
@@ -1027,6 +1113,9 @@ pub(super) mod managed {
         }
 
         fn sample(&mut self, armed: bool, ui: bool) -> Option<(OdinGyroStatus, Instant)> {
+            // New poll, including activity/passive/quiet, retires the last
+            // same-report slot before doing anything with the existing reader.
+            self.source.clear_game_report();
             if !self.current() {
                 return None;
             }
@@ -1044,7 +1133,7 @@ pub(super) mod managed {
             if armed {
                 let raw = &self.raw;
                 let expires = self.proven + LEASE;
-                let status = self.lane.poll(self.generation, self.has_gravity, &mut self.file, || {
+                let status = self.lane.poll(self.generation, self.has_gravity, &mut self.file, &self.source, expires, || {
                     Instant::now() < expires && Self::readable(raw)
                 })?;
                 if status.is_some() || !ui {
@@ -1582,6 +1671,154 @@ mod tests {
         let mut bytes = frame(seq, axes);
         bytes[8] = if held { 128 } else { 0 };
         bytes
+    }
+
+    // Hand-built reports, not captured device input. Different left/pad
+    // coordinates make an incorrect right-stick offset observable.
+    fn same_report_packet(seq: u32, rate: [i16; 3], right: [i16; 2], held: bool) -> [u8; 64] {
+        let mut bytes = mouse_frame(seq, rate, held);
+        bytes[20..22].copy_from_slice(&12345i16.to_le_bytes());
+        bytes[22..24].copy_from_slice(&(-23456i16).to_le_bytes());
+        bytes[48..50].copy_from_slice(&3456i16.to_le_bytes());
+        bytes[50..52].copy_from_slice(&(-4567i16).to_le_bytes());
+        bytes[52..54].copy_from_slice(&right[0].to_le_bytes());
+        bytes[54..56].copy_from_slice(&right[1].to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn w52_odin_same_report_exact_right_axes_prebias_gate_and_wrap() {
+        use super::evidence::HostEvents;
+        let start = Instant::now();
+        let mut reports = Reports::default();
+        let mut events = HostEvents::default();
+        let config = held_mouse();
+        reports.drain(&mut Feed::one(frame(u32::MAX - 2, [1; 3])), start).unwrap();
+        let anchor = start + Duration::from_millis(1);
+        reports.drain_game(&mut Feed::one(same_report_packet(u32::MAX-1,[1;3],[111,222],true)),
+            anchor, config).unwrap();
+        assert!(events.observe_game(&mut reports, 7, anchor, 100, anchor, None));
+        assert!(events.take_same_report(7, anchor).is_none()); // pre-baseline, never input
+        let ready = anchor + Duration::from_millis(1);
+        let gyro = [-32768, -16384, 8192];
+        reports.drain_game(&mut Feed::one(same_report_packet(u32::MAX,gyro,[32767,-32767],true)),
+            ready, config).unwrap();
+        assert!(events.observe_game(&mut reports, 7, ready, 200, ready, None));
+        let exact = events.take_same_report(7, ready).unwrap();
+        assert_eq!((exact.fields.transport_sequence, exact.delivery_sequence,
+            exact.generation, exact.host_event_ns, exact.received_at), (u32::MAX,1,7,200,ready));
+        assert_eq!(exact.fields.right,[32767,-32767]); // signed raw +up; no second Y flip
+        assert_eq!(exact.fields.raw_degrees_per_second,[-2000.,500.,1000.]);
+        assert!(exact.fields.motion_changed && exact.fields.trigger.button_hold);
+        assert_eq!(events.take(7,ready).unwrap().degrees_per_second,exact.fields.raw_degrees_per_second);
+        assert!(events.take_same_report(7,ready).is_none()); // one delivery
+
+        let wrap = ready + Duration::from_millis(1);
+        reports.drain_game(&mut Feed::one(same_report_packet(0,gyro,[-3,7],false)),wrap,config).unwrap();
+        assert!(events.observe_game(&mut reports,7,wrap,300,wrap,None));
+        let exact = events.take_same_report(7,wrap).unwrap();
+        assert_eq!((exact.fields.transport_sequence,exact.delivery_sequence),(0,2));
+        assert_eq!(exact.fields.right,[-3,7],"drift must not be silently reported as centered");
+        assert!(!exact.fields.trigger.button_hold && !exact.fields.motion_changed);
+        assert_eq!(exact.fields.raw_degrees_per_second,[-2000.,500.,1000.]);
+        assert!(events.take(7,wrap).is_none(),"existing relative path receives no repeated motion");
+    }
+
+    #[test]
+    fn w52_odin_same_report_selected_trigger_and_invalid_axis_do_not_borrow_other_input() {
+        use crate::pads::gyro::GyroActivation;
+        let mut trial = Trial::new();
+        for (i, activation) in [GyroActivation::LeftTriggerPull,GyroActivation::RightTriggerPull].into_iter().enumerate() {
+            let config = crate::pads::gyro::GyroConfig { activation, trigger_threshold: 0.5, ..held_mouse() };
+            trial.now += Duration::from_millis(1); trial.seq += 1;
+            let mut packet = same_report_packet(trial.seq,[2+i as i16;3],[0,32767],false);
+            let (selected,other) = if i==0 {(44,46)}else{(46,44)};
+            packet[selected..selected+2].copy_from_slice(&16384u16.to_le_bytes());
+            packet[other..other+2].copy_from_slice(&65535u16.to_le_bytes()); // unselected channel ignored
+            trial.reports.drain_game(&mut Feed::one(packet),trial.now,config).unwrap();
+            assert!(trial.events.observe_game(&mut trial.reports,7,trial.now,u64::from(trial.seq),trial.now,None));
+            let report=trial.events.take_same_report(7,trial.now).unwrap();
+            assert_eq!(report.fields.right,[0,32767]);
+            assert_eq!((report.fields.trigger.left_trigger,report.fields.trigger.right_trigger),
+                if i==0 {(1.,0.)}else{(0.,1.)});
+        }
+        // IP v0.83.0's declared physical axis range is symmetric ±32767.
+        // Malformed target right field rejects this source only; existing
+        // relative motion/gate is unaffected.
+        trial.now += Duration::from_millis(1); trial.seq += 1;
+        trial.reports.drain_game(&mut Feed::one(same_report_packet(trial.seq,[8;3],[i16::MIN,0],true)),
+            trial.now,held_mouse()).unwrap();
+        assert!(trial.events.observe_game(&mut trial.reports,7,trial.now,u64::from(trial.seq),trial.now,None));
+        assert!(trial.events.take_same_report(7,trial.now).is_none());
+        assert!(trial.events.take(7,trial.now).is_some());
+    }
+
+    #[test]
+    fn w52_odin_same_report_rejects_empty_backlog_truncation_zero_reset_time_and_calibration() {
+        for case in 0..11 {
+            let mut trial=Trial::new();
+            trial.now += Duration::from_millis(1); trial.seq+=1;
+            let packet=same_report_packet(trial.seq,[2;3],[12,-17],true);
+            trial.reports.drain_game(&mut Feed::one(packet),trial.now,held_mouse()).unwrap();
+            assert!(trial.events.observe_game(&mut trial.reports,7,trial.now,u64::from(trial.seq),trial.now,None));
+            assert!(trial.events.take_same_report(7,trial.now).is_some());
+            trial.now+=Duration::from_millis(1); trial.seq+=1;
+            let now=trial.now;
+            let next=same_report_packet(trial.seq,[3;3],[0,0],true);
+            // Same actual poll preflight discards its previous slot before
+            // reading, regardless of success/error or operation mode.
+            trial.events.discard_same_report();
+            match case {
+                0 => { // empty read and fresh time are NOT a packet
+                    trial.reports.drain_game(&mut Feed(Default::default()),now,held_mouse()).unwrap();
+                    assert!(trial.events.observe_game(&mut trial.reports,7,now,u64::from(trial.seq),now,None));
+                }
+                1 => { // backlog: no one readiness stamp for multiple packets
+                    let mut feed=Feed::one(next);
+                    feed.0.push_back(same_report_packet(trial.seq+1,[4;3],[1,2],true));
+                    trial.reports.drain_game(&mut feed,now,held_mouse()).unwrap();
+                    assert!(trial.events.observe_game(&mut trial.reports,7,now,u64::from(trial.seq),now,None));
+                }
+                2 => { // truncated single report never admitted
+                    let mut feed=std::io::Cursor::new(&next[..63]);
+                    assert!(trial.reports.drain_game(&mut feed,now,held_mouse()).is_none());
+                }
+                3 => { // malformed header
+                    let mut packet=next;packet[2]=8;
+                    assert!(trial.reports.drain_game(&mut Feed::one(packet),now,held_mouse()).is_none());
+                }
+                4 => { // seq reset/discontinuity
+                    assert!(trial.reports.drain_game(&mut Feed::one(same_report_packet(0,[3;3],[0,0],true)),now,held_mouse()).is_none());
+                }
+                5 => { // all-zero gyro placeholder cannot prove live IMU
+                    trial.reports.drain_game(&mut Feed::one(same_report_packet(trial.seq,[0;3],[0,0],true)),now,held_mouse()).unwrap();
+                    assert!(trial.events.observe_game(&mut trial.reports,7,now,u64::from(trial.seq),now,None));
+                }
+                6 => { // sample at exact host timeout, no source retained
+                    trial.reports.drain_game(&mut Feed::one(next),now,held_mouse()).unwrap();
+                    assert!(trial.events.observe_game(&mut trial.reports,7,now,u64::from(trial.seq),now+Duration::from_millis(20),None));
+                }
+                7 => { // replaced reader cannot adopt queued old packet
+                    trial.reports.drain_game(&mut Feed::one(next),now,held_mouse()).unwrap();
+                    assert!(!trial.events.observe_game(&mut trial.reports,8,now,u64::from(trial.seq),now,None));
+                }
+                8 => { // original packet expiry, no poll renewal
+                    trial.reports.drain_game(&mut Feed::one(next),now,held_mouse()).unwrap();
+                    assert!(trial.events.observe_game(&mut trial.reports,7,now,u64::from(trial.seq),now,None));
+                    assert!(trial.events.take_same_report(7,now+Duration::from_millis(20)).is_none());
+                }
+                9 => { // during calibration do not hand input to game
+                    trial.reports.drain_game_calibrating(&mut Feed::one(next),now,held_mouse(),true).unwrap();
+                    assert!(trial.events.observe_game(&mut trial.reports,7,now,u64::from(trial.seq),now,None));
+                }
+                10 => { // passive/activity path has no game-source slot
+                    trial.reports.drain(&mut Feed::one(next),now).unwrap();
+                    assert!(trial.events.observe(&mut trial.reports,7,now,u64::from(trial.seq),now));
+                }
+                _=>unreachable!(),
+            }
+            assert!(trial.events.take_same_report(7,now).is_none(),"case {case}");
+        }
     }
 
     #[test]
