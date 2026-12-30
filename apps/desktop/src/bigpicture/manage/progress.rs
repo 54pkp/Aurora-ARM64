@@ -52,14 +52,7 @@ impl TransferLifecycle {
 }
 
 pub(super) fn is_cancelled_error(error: Option<&str>) -> bool {
-    error.map(str::trim).is_some_and(|s| {
-        s.eq_ignore_ascii_case("cancelled")
-            || s.eq_ignore_ascii_case("canceled")
-            || s.eq_ignore_ascii_case("download canceled.")
-            || s.eq_ignore_ascii_case("download cancelled.")
-            || s.trim_end_matches('.').eq_ignore_ascii_case("operation cancelled")
-            || s.trim_end_matches('.').eq_ignore_ascii_case("operation canceled")
-    })
+    super::is_cancelled_transfer_error(error)
 }
 
 fn is_active_download(d: &DownloadStatus) -> bool {
@@ -256,13 +249,14 @@ fn reconcile_lifecycle(previous: TransferLifecycle, observed: TransferLifecycle)
 fn observe_lifecycle(
     ctx: &egui::Context,
     owner: model::SteamId,
+    epoch: u64,
     id: model::AppId,
     download: Option<&DownloadStatus>,
     queued: bool,
     worker: bool,
 ) -> TransferLifecycle {
     let observed = lifecycle_from_status(download, queued, worker);
-    let key = egui::Id::unique(("bp-manage-progress-lifecycle", owner, id));
+    let key = egui::Id::unique(("bp-manage-progress-lifecycle", owner, epoch, id));
     ctx.data_mut(|data| {
         let previous = data.get_temp::<TransferLifecycle>(key).unwrap_or_default();
         let next = reconcile_lifecycle(previous, observed);
@@ -1185,8 +1179,10 @@ pub(super) fn show(
     let scoped_move = (!f.app.demo && !f.app.exiting).then(|| accepted_move(state, id)).flatten();
     let queue_index = state.download_queue.iter().position(|app| *app == id);
     let worker = crate::builtin::downloads::held_ui::worker_active(state, id);
-    let download = current_download(state.downloads.get(&id), queue_index.is_some(), held.is_some(), worker);
-    let lifecycle = observe_lifecycle(ui.ctx(), state.steam_id, id, download, queue_index.is_some(), worker);
+    let download = current_download(state.downloads.get(&id).filter(|d| d.app_id == id),
+        queue_index.is_some(), held.is_some(), worker);
+    let lifecycle = observe_lifecycle(ui.ctx(), state.steam_id, state.launch_epoch, id,
+        download, queue_index.is_some(), worker);
     let pause = property_worker_pause(state.held.paused_for_game(id),
         state.held.paused.as_ref().is_some_and(|(app, _)| *app == id));
     let transfer = (state.phase == client::state::Phase::LoggedIn && state.account != "demo"

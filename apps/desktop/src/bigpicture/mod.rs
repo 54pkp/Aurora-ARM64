@@ -22303,6 +22303,16 @@ fn w52_library_drawer_projection_reuses_and_retires_live_cache() {
         app: &mut SteamApp,
         collect_languages: bool,
     ) -> Option<Arc<LibraryModel>> {
+        read_projection_with_sort(ctx, bp, app, collect_languages, None)
+    }
+
+    fn read_projection_with_sort(
+        ctx: &egui::Context,
+        bp: &mut BigPicture,
+        app: &mut SteamApp,
+        collect_languages: bool,
+        mode: Option<screens::library_search::LibrarySortMode>,
+    ) -> Option<Arc<LibraryModel>> {
         let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.0, 761.0));
         let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 120.0;
         let mut projection = None;
@@ -22313,6 +22323,9 @@ fn w52_library_drawer_projection_reuses_and_retires_live_cache() {
                 let mut f = Frame { app, actions: &mut actions, t: Theme::default(),
                     s: 1.0, view, pad: 24.0, now, x: false, y: false, lb: false, rb: false,
                     lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                if let Some(mode) = mode {
+                    screens::apply_library_action(bp, ui, &mut f, steam_ui::library::LibraryAction::SetSort(mode));
+                }
                 projection = cached_launcher_drawer_model(bp, ui, &mut f, collect_languages);
                 assert!(actions.is_empty());
             },
@@ -22332,7 +22345,7 @@ fn w52_library_drawer_projection_reuses_and_retires_live_cache() {
     const FIRST: model::AppId = 1_800_000;
     const LEN: u32 = 12_288;
     let entry = |app_id| model::OwnedApp {
-        app_id, name: format!("Synthetic library title {app_id}"), kind: "game".into(),
+        app_id, name: "Synthetic same title".into(), kind: "game".into(),
         supported_languages: vec!["english".into()], ..Default::default()
     };
     app.state.apps = Some((FIRST..FIRST + LEN).map(|id| (id, entry(id))).collect());
@@ -22343,14 +22356,38 @@ fn w52_library_drawer_projection_reuses_and_retires_live_cache() {
     assert_eq!(filter.filter_scope.as_ref().unwrap().owner, owner);
     assert!(filter.gap16_languages.iter().any(|lang| lang == "english"));
     assert!(sort.gap16_languages.is_empty());
+    assert!(sort.games.iter().map(|row| row.app_id).eq(FIRST..FIRST + LEN));
 
     // Hold real Arcs so cutting the allocation at this call site is tested,
     // rather than detecting cache-hit timing or relying on reused addresses.
     assert!(!Arc::ptr_eq(&filter, &sort));
-    for _ in 0..120 {
+    for frame in 1..=120 {
+        // These source updates change in place but are not inputs to this
+        // Library presentation. Home and Downloads still consume live data.
+        app.state.downloads.insert(FIRST, model::DownloadStatus {
+            app_id: FIRST, phase: model::DownloadPhase::Downloading,
+            downloaded: frame, download_total: 120, ..Default::default()
+        });
+        app.state.achievements.insert(FIRST, (frame as u32, 120));
         assert!(Arc::ptr_eq(&filter, &read_projection(&ctx, &mut bp, &mut app, true).unwrap()));
         assert!(Arc::ptr_eq(&sort, &read_projection(&ctx, &mut bp, &mut app, false).unwrap()));
     }
+
+    // The same achievement update really is an input when the user changes
+    // the sort. The filter/sort action and cached projection are the live paths.
+    use screens::library_search::LibrarySortMode;
+    let ranked = read_projection_with_sort(&ctx, &mut bp, &mut app, false,
+        Some(LibrarySortMode::AchievementCompletion)).unwrap();
+    assert_eq!(ranked.sort_mode, LibrarySortMode::AchievementCompletion);
+    assert_eq!(ranked.games[0].app_id, FIRST);
+    app.state.achievements.insert(FIRST, (1, 120));
+    app.state.achievements.insert(FIRST + 1, (119, 120));
+    let accepted_rank = read_projection(&ctx, &mut bp, &mut app, false).unwrap();
+    assert!(!Arc::ptr_eq(&ranked, &accepted_rank));
+    assert_eq!(accepted_rank.games[0].app_id, FIRST + 1);
+    assert_eq!(ranked.games[1].focus_id, accepted_rank.games[0].focus_id);
+    let sort_before_replacement = read_projection_with_sort(&ctx, &mut bp, &mut app, false,
+        Some(LibrarySortMode::Recent)).unwrap();
 
     // The normal Apps event also bumps apps_rev on an equal-size replacement.
     let apps = app.state.apps.as_mut().unwrap();
@@ -22361,7 +22398,7 @@ fn w52_library_drawer_projection_reuses_and_retires_live_cache() {
     let replaced = read_projection(&ctx, &mut bp, &mut app, true).unwrap();
     let replaced_sort = read_projection(&ctx, &mut bp, &mut app, false).unwrap();
     assert!(!Arc::ptr_eq(&filter, &replaced));
-    assert!(!Arc::ptr_eq(&sort, &replaced_sort));
+    assert!(!Arc::ptr_eq(&sort_before_replacement, &replaced_sort));
     assert!(!replaced.games.iter().any(|r| r.app_id == FIRST));
     assert!(replaced.games.iter().any(|r| r.app_id == FIRST + LEN));
 

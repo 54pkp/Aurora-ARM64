@@ -3309,30 +3309,37 @@ fn home_news_inputs(
     HomeNewsInputs { enabled, loading, posts }
 }
 
-// Catalog/local/player revisions are produced when snapshots are replaced. Mutable
-// unversioned inputs (presence, history and progress) must not be keyed by len alone.
-fn steam_source_fingerprint(app: &SteamApp, folders: &FolderCheck) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+// Catalog/local/player revisions are produced when snapshots are replaced.
+// Keep unversioned history and exact folder receipts, but not Home-only CTA
+// progress, in the data shared by the two display projections.
+fn hash_steam_catalog_source(app: &SteamApp, folders: &FolderCheck, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
     let state = &app.state;
     (state.steam_id, state.account.as_str(), app.demo, std::mem::discriminant(&state.phase),
-        state.online(), state.playing, state.playing_revision, i18n::language().steam_name()).hash(&mut h);
+        state.online(), state.playing, state.playing_revision, i18n::language().steam_name()).hash(h);
     (app.local_rev, app.apps_rev, app.player_games_rev, state.apps.as_ref().map(|r| r.len()),
-        app.local.games.len(), app.local.steam_root.as_path()).hash(&mut h);
-    folders.fingerprint.hash(&mut h);
-    folders.ready.get().hash(&mut h);
-    folders.home_builds.get().is_some().hash(&mut h);
+        app.local.games.len(), app.local.steam_root.as_path()).hash(h);
+    folders.fingerprint.hash(h);
+    folders.ready.get().hash(h);
     for g in folder_rows(app) {
         (g.app_id, &g.name, g.last_updated, g.last_update_bytes, g.last_played, g.playtime_minutes,
-            g.size_on_disk, std::mem::discriminant(&g.state)).hash(&mut h);
+            g.size_on_disk, std::mem::discriminant(&g.state)).hash(h);
     }
-    crate::offline_ui::owns_local_history(state, &app.local.accounts).hash(&mut h);
-    for row in &state.offline_playtime { row.hash(&mut h); }
+    crate::offline_ui::owns_local_history(state, &app.local.accounts).hash(h);
+    for row in &state.offline_playtime { row.hash(h); }
     let history = state.player_games.get(&state.steam_id).and_then(|r| r.as_ref().ok());
-    history.map(Vec::len).hash(&mut h);
+    history.map(Vec::len).hash(h);
     if let Some(history) = history {
-        for g in history { (g.app_id, &g.name, g.playtime_minutes, g.playtime_2weeks, g.last_played).hash(&mut h); }
+        for g in history { (g.app_id, &g.name, g.playtime_minutes, g.playtime_2weeks, g.last_played).hash(h); }
     }
+}
+
+fn steam_home_source_fingerprint(app: &SteamApp, folders: &FolderCheck) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    hash_steam_catalog_source(app, folders, &mut h);
+    folders.home_builds.get().is_some().hash(&mut h);
+    let state = &app.state;
     state.launching.hash(&mut h);
     for id in &state.cloud_syncing { id.hash(&mut h); }
     for (id, p) in &state.moving { (id, (p.fraction() * 100.0) as u32).hash(&mut h); }
@@ -3368,7 +3375,7 @@ fn home_model_fingerprint(
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (steam_source_fingerprint(app, folders), bp.steam_home_tab, bp.in_game(),
+    (steam_home_source_fingerprint(app, folders), bp.steam_home_tab, bp.in_game(),
         app.prefs.bp_home_updates_only, app.prefs.bp_home_store_recommendations, minute).hash(&mut h);
     recent.hash(&mut h);
     hidden.hash(&mut h);
@@ -8266,7 +8273,8 @@ fn w52_library_grid_depends_only_on_the_selected_friends_rank() {
 fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryInputs, collect_languages: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (steam_source_fingerprint(f.app, &inputs.folders), bp.library_cache_rev, bp.in_game(),
+    hash_steam_catalog_source(f.app, &inputs.folders, &mut h);
+    (bp.library_cache_rev, bp.in_game(),
         bp.steam_library_tab, &bp.steam_library_collection, bp.library_search_open, &bp.library_query,
         inputs.draw_deck_badges, collect_languages).hash(&mut h);
     // Coverage can change even with an identical catalogue length and Apps
@@ -8299,7 +8307,11 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
         // evidence). Include the exact transient row facts and login.
         sources.collection_catalog.hash(&mut h);
     }
-    for row in &f.app.state.achievements { row.hash(&mut h); }
+    if super::steam_ui::library::effective_sort(inputs.explicit_search_sort.unwrap_or(inputs.steam_filter.sort_mode))
+        == library_search::LibrarySortMode::AchievementCompletion
+    {
+        for row in &f.app.state.achievements { row.hash(&mut h); }
+    }
     client::family::state_fingerprint(&f.app.state).hash(&mut h);
     if library_uses_playing_counts(inputs.steam_filter.sort_mode, inputs.explicit_search_sort) {
         f.app.state.library_friend_playing_stamp().hash(&mut h);
@@ -8317,6 +8329,7 @@ fn library_projection_sort_clock(
     now:Option<u64>,
     games:&[super::steam_ui::library::LibraryCapsuleItem],
     shortcuts:&[super::steam_ui::library::LibraryShortcutItem],
+    raw_history:impl Iterator<Item=u64>,
 )->library_search::SortClockWindow {
     use super::shortcuts::NonSteamLaunchHistory::LastLaunch;
     // A future shortcut launch is unranked now but can become comparable
@@ -8325,7 +8338,21 @@ fn library_projection_sort_clock(
         games.iter().flat_map(|item| [item.last_played_unix,item.acquired_unix]).flatten()
             .chain(shortcuts.iter().filter_map(|item| match item.history {
                 Some(LastLaunch(unix))=>Some(unix),_=>None,
-            })))
+            }))
+            // indexed_play_history deliberately hides future dates from cards;
+            // keep their next clock boundary even if a facet hid the row.
+            .chain(raw_history))
+}
+
+fn library_raw_personal_dates(app:&SteamApp)->impl Iterator<Item=u64> + '_ {
+    let state = &app.state;
+    let owner = super::identity::viewer(state).filter(|_| !app.demo && !app.exiting);
+    let remote = owner.and_then(|owner| state.player_games.get(&owner))
+        .and_then(|history| history.as_ref().ok()).into_iter().flatten();
+    let local = owner.is_some() && crate::offline_ui::owns_local_history(state, &app.local.accounts);
+    remote.filter_map(|row| row.last_played)
+        .chain(app.local.games.iter().filter(move |_| local).filter_map(|row| row.last_played))
+        .chain(folder_rows(app).iter().filter(move |_| local).filter_map(|row| row.last_played))
 }
 
 #[test]
@@ -8339,16 +8366,28 @@ fn w52_library_mixed_projection_clock_rebuilds_at_actual_shortcut_history_bounda
     };
     let rows=[row(0,Some(LastLaunch(120))),row(1,Some(LastLaunch(130))),
         row(2,Some(Unrecorded)),row(3,None)];
-    let before=library_projection_sort_clock(Some(100),&[],&rows);
+    let before=library_projection_sort_clock(Some(100),&[],&rows,std::iter::empty());
     assert!(before.matches(Some(119)));
     assert!(!before.matches(Some(120)));
     assert!(!before.matches(Some(99)));
     assert!(!before.matches(None));
-    let next=library_projection_sort_clock(Some(120),&[],&rows);
+    let next=library_projection_sort_clock(Some(120),&[],&rows,std::iter::empty());
     assert!(next.matches(Some(129)));
     assert!(!next.matches(Some(130)));
-    let final_clock=library_projection_sort_clock(Some(130),&[],&rows);
+    let final_clock=library_projection_sort_clock(Some(130),&[],&rows,std::iter::empty());
     assert!(final_clock.matches(Some(200)));
+}
+
+#[test]
+fn w53_library_projection_retires_when_unpainted_personal_date_becomes_valid() {
+    let raw = || [0, 92, 155, 114, 130].into_iter();
+    let before = library_projection_sort_clock(Some(100), &[], &[], raw());
+    assert!(before.matches(Some(113)));
+    assert!(!before.matches(Some(114)));
+    let next = library_projection_sort_clock(Some(114), &[], &[], raw());
+    assert!(!next.matches(Some(113)));
+    assert!(next.matches(Some(129)));
+    assert!(!next.matches(Some(130)));
 }
 
 pub(crate) fn cached_library_model(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool)
@@ -8367,7 +8406,7 @@ pub(crate) fn cached_library_model(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, 
         return model;
     }
     let model = std::sync::Arc::new(build_steam_library_projection(bp, ui, f, collect_languages, inputs));
-    let clock = library_projection_sort_clock(sort_now,&model.games,&model.shortcuts);
+    let clock = library_projection_sort_clock(sort_now, &model.games, &model.shortcuts, library_raw_personal_dates(f.app));
     ui.ctx().data_mut(|d| {
         d.insert_temp(key, LibraryModelCache { fingerprint: fp, model: model.clone() });
         d.insert_temp(clock_key, clock);

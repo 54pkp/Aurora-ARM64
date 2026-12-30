@@ -395,17 +395,7 @@ impl SortNameNativeIme {
 fn sort_name_ime_cursor(painter: &egui::Painter, field: Rect, value: &str,
     font: egui::FontId, ink: Color32, caret: usize,
 ) -> Rect {
-    // Same origin and inline scroll as the existing OSK field painter.
-    let galley = painter.layout_no_wrap(value.to_owned(), font, ink);
-    let local_x = galley.pos_from_cursor(egui::text::CCursor::new(caret)).min.x.max(0.0);
-    let overflow = (galley.size().x - field.width() + 6.0).max(0.0);
-    let scroll = (local_x - field.width() * 0.7).clamp(0.0, overflow);
-    let logical_x = (field.left() + local_x - scroll).clamp(field.left(), field.right());
-    // Candidate UI must follow the *painted* insertion stroke, including
-    // its one-point inset and the stroke-radius clamp at the field edges.
-    let x = (logical_x + 1.0).clamp(field.left() + 1.25, field.right() - 1.25);
-    let height = galley.size().y.max(1.0).min(field.height());
-    Rect::from_center_size(pos2(x, field.center().y), vec2(0.0, height))
+    osk::single_line_ime_cursor_rect(painter, field, value, font, ink, caret)
 }
 
 struct Editor {
@@ -1793,8 +1783,8 @@ mod tests {
                     let scroll = (local - inner.width() * 0.7)
                         .clamp(0.0, (galley.size().x - inner.width() + 6.0).max(0.0));
                     let logical = (inner.left() + local - scroll).clamp(inner.left(), inner.right());
-                    assert_eq!(cursor.center().x,
-                        (logical + 1.0).clamp(inner.left() + 1.25, inner.right() - 1.25));
+                    assert!((cursor.center().x
+                        - logical.clamp(inner.left() + 1.25, inner.right() - 1.25)).abs() < 0.001);
                 }
                 assert!(editor_caret_area(inner, inner, Some(dock)));
                 assert!(!editor_caret_area(inner, inner.shrink(1.0), Some(dock)));

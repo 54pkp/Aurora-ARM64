@@ -98,11 +98,14 @@ pub(super) fn recording_property_hotkey_row(
 }
 
 pub(super) fn recording_recent_shortcut_label(view: &MenuChordView) -> Option<String> {
-    if view.pending || view.failed {
+    // Match Odin's armed-key readback: a pending edit fences the binding, but
+    // a failed edit leaves the previous committed pair in effect. The saved
+    // preference card still reports the failure; never preview the failed draft.
+    if view.pending {
         return None;
     }
     let chord = view.pair.get(Which::Recent)?;
-    chord.fixed_conflict().is_none().then(|| chord.label())
+    chord.recording_symbol().map(|_| chord.label())
 }
 
 /// Official card CSS: 64 high, 12 inset, button 160x40 / right aligned.
@@ -1098,7 +1101,23 @@ mod tests {
         assert_eq!(recording_recent_shortcut_label(&pending), None);
         assert!(recording_property_hotkey_row(&pending, RecordingMode::Background)
             .unwrap().1.contains(t!("Pending")));
+        // Prefs rolls a failed write back to this committed pair. Its value
+        // remains the live key, without hiding the edit failure on the card.
         let failed = MenuChordView { failed: true, ..custom_view };
-        assert_eq!(recording_recent_shortcut_label(&failed), None);
+        assert_eq!(recording_recent_shortcut_label(&failed), Some(chord("K").label()));
+        assert!(recording_property_hotkey_row(&failed, RecordingMode::Background)
+            .unwrap().1.contains(t!("Failed")));
+        assert!(recording_property_hotkey_row(&failed, RecordingMode::Off).is_none());
+        let retrying = MenuChordView { pending: true, ..failed.clone() };
+        assert_eq!(recording_recent_shortcut_label(&retrying), None);
+        let mut committed = failed.pair.clone();
+        committed.set(Which::Recent, Some(chord("L")));
+        let replaced = MenuChordView { pair: committed, pending: false, failed: false };
+        assert_eq!(recording_recent_shortcut_label(&replaced), Some(chord("L").label()));
+        let mut unsupported = replaced;
+        unsupported.pair.set(Which::Recent, Some(serde_json::from_value(serde_json::json!({
+            "key": "L", "shift": false, "ctrl": true, "alt": false
+        })).unwrap()));
+        assert_eq!(recording_recent_shortcut_label(&unsupported), None);
     }
 }

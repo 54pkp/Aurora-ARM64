@@ -529,6 +529,12 @@ impl Visit {
         self.arrival == Some(arrival) && self.owner.as_ref() == Some(owner)
     }
 
+    /// A blank field after a typed query is a reset, not an editor return
+    /// that may carry the prior query's selected result into the idle grid.
+    pub(super) fn clears_typed_query(&self, next: &str) -> bool {
+        !self.query.is_empty() && next.is_empty()
+    }
+
     pub(super) fn editor_result(&self) -> Option<EditorResult> {
         self.focus_anchor
             .filter(|anchor| self.anchor_current(*anchor))

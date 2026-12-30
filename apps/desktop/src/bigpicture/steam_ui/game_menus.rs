@@ -4366,6 +4366,32 @@ fn properties_picker_return_opener(
     })
 }
 
+fn properties_launch_return_key(ctx: &egui::Context) -> Id {
+    Id::unique(("properties-launch-keyboard-return", ctx.viewport_id()))
+}
+
+// Remember only the actual Properties text row, not keyboard widgets. A
+// visit that no longer owns the editor or the native parent cannot restore it.
+fn properties_launch_return_opener(
+    bp: &BigPicture, ctx: &egui::Context, scope: Option<PropertiesDropdownScope>, login: u64,
+) -> Option<Id> {
+    if bp.manage.launch.is_some() {
+        return None;
+    }
+    let key = properties_launch_return_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let viewport = ctx.viewport_id();
+    ctx.data_mut(|data| {
+        let pending = data.get_temp::<PropertiesPickerReturn>(key)?;
+        if pending.current(scope, login, bp.page_focus_epoch, viewport, frame) {
+            Some(pending.opener)
+        } else {
+            data.remove::<PropertiesPickerReturn>(key);
+            None
+        }
+    })
+}
+
 fn restore_properties_picker_opener(focus: &mut Focus, opener: Id) {
     focus.redirect_direction(opener);
     focus.take_press();
@@ -5922,8 +5948,49 @@ fn public_version_order_is_stable_across_input_orders() {
 #[cfg(any(test, target_os = "linux"))]
 type PropertyResolutionLimit = (u32, u32, bool);
 
-fn display_preference_value(cfg: &client::runtime_config::AppRuntimeConfig) -> (Option<String>, bool) {
+type DisplayPreferenceValue = (Option<String>, bool);
+
+fn display_preference_value(cfg: &client::runtime_config::AppRuntimeConfig) -> DisplayPreferenceValue {
     (cfg.resolution_override.clone(), cfg.apply_resolution_to_internal)
+}
+
+use super::super::settings::property_input::PropertyApplyIssue;
+
+// A failed attempt is not a value. A display readout is always taken from
+// current configuration; retain the notice only for that same visit/value.
+#[derive(Clone)]
+struct DisplayApplyNotice {
+    scope: Id,
+    value: DisplayPreferenceValue,
+    issue: PropertyApplyIssue,
+}
+
+impl DisplayApplyNotice {
+    fn current(&self, scope: Id, value: &DisplayPreferenceValue) -> bool {
+        self.scope == scope && &self.value == value
+    }
+}
+
+fn display_apply_notice_key(ctx: &egui::Context) -> Id {
+    Id::unique(("properties-display-apply-notice", ctx.viewport_id()))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn display_apply_notice(ctx: &egui::Context, scope: Id, value: &DisplayPreferenceValue)
+    -> Option<&'static str>
+{
+    let key = display_apply_notice_key(ctx);
+    ctx.data_mut(|data| {
+        let notice = data.get_temp::<DisplayApplyNotice>(key)?;
+        if !notice.current(scope, value) {
+            data.remove::<DisplayApplyNotice>(key);
+            return None;
+        }
+        Some(match notice.issue {
+            PropertyApplyIssue::Rejected => t!("Could not save the display preference for this game. Try again."),
+            PropertyApplyIssue::ReadbackChanged => t!("Could not confirm the display preference."),
+        })
+    })
 }
 
 enum DisplayPreferenceEdit<'a> {
@@ -5937,6 +6004,7 @@ fn commit_display_preference(
     id: AppId,
     displayed: &client::runtime_config::AppRuntimeConfig,
     edit: DisplayPreferenceEdit<'_>,
+    preference_scope: Id,
 ) {
     use super::super::settings::property_input::{PropertyCommit, commit_property_value};
     let rendered = display_preference_value(displayed);
@@ -5955,6 +6023,20 @@ fn commit_display_preference(
         }?;
         Ok::<_, std::io::Error>((display_preference_value(&receipt) == *wanted)
             .then(|| display_preference_value(&client::runtime_config::get(id))))
+    });
+    let issue = result.apply_issue();
+    let readback = issue.map(|issue| DisplayApplyNotice {
+        scope: preference_scope,
+        value: display_preference_value(&client::runtime_config::get(id)),
+        issue,
+    });
+    let key = display_apply_notice_key(ui.ctx());
+    ui.ctx().data_mut(|data| {
+        if let Some(notice) = readback {
+            data.insert_temp(key, notice);
+        } else {
+            data.remove::<DisplayApplyNotice>(key);
+        }
     });
     match result {
         PropertyCommit::Unchanged => {}
@@ -7266,6 +7348,81 @@ fn retire_dlc_payload_input(ctx: &egui::Context, id: Id) {
     // A gesture first revealed on this row must not survive hiding/locking it,
     // even when both passes happen in the same frame.
     ctx.data_mut(|data| { data.remove::<CompleteRowInput>(id.with("complete-row-input")); });
+}
+
+/// Compatibility readout for the parent operation. Unlike the native
+/// Downloads projection, this path has no job/volume receipt. Only show a
+/// numeric bar for an explicitly observed matching installation path.
+fn property_transfer_readout(
+    state: &client::State, id: AppId, installed: Option<&model::InstalledGame>,
+    phase: manage::PropertiesTransferState, allow_copy_bytes: bool,
+) -> Option<(String, Option<f32>)> {
+    use manage::PropertiesTransferState as S;
+    use model::DownloadPhase as P;
+    match phase {
+        S::Idle => None,
+        S::Recovery => Some((t!("The last download did not finish.").to_owned(), None)),
+        S::Active if state.download_queue.contains(&id) => Some((t!("Queued").to_owned(), None)),
+        S::Active => {
+            let Some(d) = state.downloads.get(&id).filter(|d| d.app_id == id && d.error.is_none()
+                && !matches!(d.phase, P::Done | P::Failed)) else { return Some((t!("Busy").to_owned(), None)); };
+            let (done, total) = if d.phase == P::Verifying {
+                (d.disk_done, d.disk_total)
+            } else { (d.downloaded, d.download_total) };
+            let same = allow_copy_bytes && installed.is_some_and(|g| g.app_id == id
+                && d.install_dir.as_deref() == Some(g.install_dir.as_path()));
+            let fraction = (same && total > 0 && done <= total)
+                .then(|| (done as f64 / total as f64) as f32);
+            Some((i18n::tr(d.activity()).to_owned(), fraction))
+        }
+    }
+}
+
+fn paint_property_transfer_readout(
+    ui: &Ui, clip: Rect, left: f32, y: &mut f32, width: f32, s: f32,
+    text: &str, fraction: Option<f32>,
+) {
+    let painter = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), w::font_medium(21.0 * s),
+        Color32::PLACEHOLDER, width.max(1.0));
+    job.wrap.break_anywhere = true;
+    let galley = painter.layout_job(job);
+    *y = paint::line_galley(&painter, pos2(left, *y), Align2::LEFT_TOP,
+        text, galley, SpPalette::HIGH_EMPHASIS).bottom() + 12.0 * s;
+    if let Some(frac) = fraction.filter(|v| v.is_finite()) {
+        let bar = Rect::from_min_size(pos2(left, *y), vec2(width, 6.0 * s));
+        painter.rect_filled(bar, paint::radius(2.0 * s), SpPalette::GREYNEUTRAL_6);
+        let fill = Rect::from_min_size(bar.min, vec2(bar.width() * frac.clamp(0.0,1.0), bar.height()));
+        if fill.is_positive() { painter.rect_filled(fill, paint::radius(2.0 * s), SpPalette::PLAY_GREEN); }
+        *y = bar.bottom() + 12.0 * s;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_properties_readout_never_uses_another_title_or_unbound_bytes() {
+    use manage::PropertiesTransferState as S;
+    let mut state = client::State::default();
+    state.downloads.insert(7, model::DownloadStatus { app_id: 7, phase: model::DownloadPhase::Verifying,
+        disk_done: 8, disk_total: 10, downloaded: 90, download_total: 100, ..Default::default() });
+    assert_eq!(property_transfer_readout(&state, 7, None, S::Active, true).unwrap().1, None);
+    assert_eq!(property_transfer_readout(&state, 8, None, S::Active, true), Some((t!("Busy").to_owned(), None)));
+    assert_eq!(property_transfer_readout(&state, 8, None, S::Idle, true), None);
+    assert_eq!(property_transfer_readout(&state, 7, None, S::Recovery, true).unwrap().1, None);
+    let library = std::path::PathBuf::from("/fixture/library");
+    let game = model::InstalledGame { app_id: 7, name: "fixture".into(),
+        install_dir: library.join("steamapps/common/game"), library, size_on_disk: 100,
+        last_updated: Some(1), last_update_bytes: None, last_played: None, playtime_minutes: None,
+        state: model::InstallState::Installed };
+    state.downloads.get_mut(&7).unwrap().install_dir = Some(game.install_dir.clone());
+    assert_eq!(property_transfer_readout(&state, 7, Some(&game), S::Active, true).unwrap().1, Some(0.8));
+    assert_eq!(property_transfer_readout(&state, 7, Some(&game), S::Active, false).unwrap().1, None);
+    assert_eq!(property_transfer_readout(&state, 8, Some(&game), S::Idle, true), None);
+    let twin = model::InstalledGame { app_id: 8, ..game.clone() };
+    assert_eq!(property_transfer_readout(&state, 7, Some(&twin), S::Active, true).unwrap().1, None);
+    assert_eq!(property_transfer_readout(&state, 7, Some(&game), S::Active, true).unwrap().1, Some(0.8));
+    state.downloads.get_mut(&7).unwrap().disk_total = 2;
+    assert_eq!(property_transfer_readout(&state, 7, Some(&game), S::Active, true).unwrap().1, None);
 }
 
 fn dlc_review_text(p: &egui::Painter, detail: &str, width: f32, s: f32) -> (f32, std::sync::Arc<egui::Galley>) {
@@ -9006,6 +9163,10 @@ fn draw_properties_inner(
     let op_busy = op_busy
         || f.app.state.download_held(id)
         || f.app.state.restoring.as_ref().is_some_and(|job| job.app_id == id);
+    // A dequeued worker may own this app with no DownloadStatus yet.
+    // All Properties mutations share the same app-level admission gate.
+    let transfer_state = manage::properties_transfer_state(&f.app.state, id, installed.as_ref());
+    let op_busy = op_busy || transfer_state == manage::PropertiesTransferState::Active;
     let running = f.app.state.playing == Some(id);
     let language_write_ready = !op_busy && !running && !launch_pending && f.app.state.launching != Some(id);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -9837,8 +9998,10 @@ fn draw_properties_inner(
                                 keep_open = true;
                             }
                             Some(ResolutionPickerChoice::Value(choice)) => {
-                                if let Some(displayed) = resolution_cfg.as_ref() {
-                                    commit_display_preference(ui, f, id, displayed, DisplayPreferenceEdit::Resolution(choice));
+                                if ui.ctx().will_discard() || ui.ctx().current_pass_index() != 0 {
+                                    keep_open = true;
+                                } else if let (Some(displayed), Some(key)) = (resolution_cfg.as_ref(), sheet.preference_key) {
+                                    commit_display_preference(ui, f, id, displayed, DisplayPreferenceEdit::Resolution(choice), key);
                                 }
                             }
                             None => {}
@@ -9979,7 +10142,8 @@ fn draw_properties_inner(
     let show_language = language_access != PropertyLanguageAccess::Hidden;
     let language_row = Id::unique(("bp-manage-language", id));
     let returned_opener = properties_picker_return_opener(bp, ui.ctx(), live_scope, f.app.state.launch_epoch);
-    let returning_opener = reflow_opener.or(returned_opener).filter(|_| !controller_handoff)
+    let launch_return = properties_launch_return_opener(bp, ui.ctx(), live_scope, f.app.state.launch_epoch);
+    let returning_opener = reflow_opener.or(returned_opener).or(launch_return).filter(|_| !controller_handoff)
         .map(|opener| {
             if (opener == language_row && language_access != PropertyLanguageAccess::Select)
                 || (opener == compat_opener && compat_block.is_some())
@@ -10110,6 +10274,10 @@ fn draw_properties_inner(
         bp.focus.set_first_page_entry(false);
     }
     let active_tab = bp.manage.property_tab;
+    if active_tab != GamePropertiesTab::General {
+        let key = display_apply_notice_key(ui.ctx());
+        ui.ctx().data_mut(|data| data.remove::<DisplayApplyNotice>(key));
+    }
     super::compat_feedback::properties_tab(bp, ui, f, active_tab == GamePropertiesTab::Feedback, feedback_reopen);
     bp.preferred = Some(active_tab.id());
     let language_scope = if active_tab == GamePropertiesTab::General
@@ -10448,6 +10616,13 @@ fn draw_properties_inner(
                 let read_only_hint = resolution_block.map(|reason|
                     hint.map_or_else(|| reason.to_owned(), |hint| format!("{hint} · {reason}")));
                 let status = read_only_hint.as_deref().or(hint);
+                let rejection = preference_key.zip(cfg.as_ref()).and_then(|(scope, cfg)|
+                    display_apply_notice(ui.ctx(), scope, &display_preference_value(cfg)));
+                // Keep the genuine current readback and the failed attempt
+                // separate, including when the error spills below the row.
+                let combined = rejection.map(|error|
+                    status.map_or_else(|| error.to_owned(), |status| format!("{status}\n{error}")));
+                let status = combined.as_deref().or(status);
                 let mut resolution_end = resolution_rect.bottom();
                 let resolution_hit = guarded_complete_property_row(ui, &mut bp.focus, resolution_id,
                     resolution_rect, clip, resolution_input, |ui, focus| {
@@ -10530,6 +10705,7 @@ fn draw_properties_inner(
                     }
                 });
                 if internal_act && language_write_ready
+                    && !ui.ctx().will_discard() && ui.ctx().current_pass_index() == 0
                     && let (Some(key), Some(cfg)) = (preference_key, cfg.as_ref())
                     && property_preference_key(bp, ui, id,
                         identity::viewer(&f.app.state).filter(|owner| Some(*owner) == dropdown_owner),
@@ -10537,7 +10713,7 @@ fn draw_properties_inner(
                 {
                     // No optimistic state and no physical-output operation.
                     commit_display_preference(ui, f, id, cfg,
-                        DisplayPreferenceEdit::Internal(!cfg.apply_resolution_to_internal));
+                        DisplayPreferenceEdit::Internal(!cfg.apply_resolution_to_internal), key);
                 }
                 y += int_h + if !compact && odin_body { card_gap } else { 0.0 };
             }
@@ -11320,6 +11496,21 @@ fn draw_properties_inner(
                 ));
                 ui.ctx().request_repaint();
             }
+            // OSK close/cancel/verified submission can occur outside this
+            // painter. Restore the actual row on the next eligible parent
+            // paint; a rejected submission retains the existing editor.
+            if let Some(owner) = dropdown_owner
+                && f.app.state.launch_epoch != 0
+                && bp.manage.launch.as_ref().is_some_and(|draft|
+                    draft.owns(owner, id, f.app.state.launch_epoch))
+            {
+                let scope = PropertiesDropdownScope {
+                    owner, app: id, visit: bp.page_since.to_bits(), tab: GamePropertiesTab::General,
+                };
+                let ticket = PropertiesPickerReturn::capture(bp, ui.ctx(), scope, f.app.state.launch_epoch, edit_id);
+                let key = properties_launch_return_key(ui.ctx());
+                ui.ctx().data_mut(|data| data.insert_temp(key, ticket));
+            }
             y += edit_h;
 
             if !compact && let Some(scope) = perf_scope
@@ -11736,7 +11927,18 @@ fn draw_properties_inner(
             // The short dispatch acknowledgement can clear before the parent
             // finishes queue, update or verify work. Keep the DLC edit controls
             // read-only until there is a new safe review opportunity.
-            let dlc_busy = snap.dlc_pending || op_busy || defer_copy;
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            let scoped_verify = installed.as_ref().and_then(|game|
+                manage::install::properties_integrity_view(bp, f, game));
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            let verify_blocking = scoped_verify.as_ref().is_some_and(|row| !row.can_start
+                && !running && f.app.state.launching != Some(id))
+                || f.app.state.integrity_verifies.get(&id).is_some_and(|row|
+                    row.ticket.matches_context(f.app.state.steam_id, f.app.state.launch_epoch) && row.phase.active());
+            #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+            let verify_blocking = false;
+            let dlc_busy = snap.dlc_pending || op_busy || defer_copy || verify_blocking
+                || transfer_state == manage::PropertiesTransferState::Recovery;
             let online = f.app.state.online();
             let owner = identity::viewer(&f.app.state).filter(|_| has_manage_snapshot && !f.app.demo);
             let rows_read_only = dlc_busy || owner.is_none() || edit_copy != DlcEditCopy::Verified || !catalog_loaded;
@@ -11748,6 +11950,34 @@ fn draw_properties_inner(
                 let hdr=Rect::from_min_size(pos2(left,y),vec2(width,26.0*s));
                 primitives::sp_section_header(ui.painter(),hdr,&title,s);
                 y=hdr.bottom()+4.0*s;
+            }
+            // Show the parent operation once, never attach its progress to a
+            // child toggle. A new transfer supersedes an old verify terminal.
+            let status_top = y;
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            if !verify_blocking && transfer_state != manage::PropertiesTransferState::Idle
+                && manage::progress_show(bp, ui, f, id, &mut y, width)
+            {
+                f.view = orig_view;
+                f.pad = orig_pad;
+                f.s = orig_s;
+                return (y - top).max(orig_view.height());
+            }
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            let verify_readout = scoped_verify.as_ref().filter(|row| row.has_job
+                && verify_blocking).map(|row| (row.status.clone(), row.fraction));
+            #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+            let verify_readout: Option<(String, Option<f32>)> = None;
+            // The compatibility path may have an app-level phase without any
+            // exact-copy byte proof. Retain the truthful phase only.
+            let readout = verify_readout.or_else(|| {
+                if y != status_top { return None; } // shared native progress already rendered
+                if verify_blocking { return Some((t!("Busy").to_owned(), None)); }
+                property_transfer_readout(&f.app.state, id, installed.as_ref(), transfer_state,
+                    !cfg!(all(target_os="linux",target_arch="aarch64")))
+            });
+            if let Some((text, fraction)) = readout {
+                paint_property_transfer_readout(ui, clip, left, &mut y, width, s, &text, fraction);
             }
             let sizes:Vec<_>=dlcs.iter().map(|(child,_)|{
                 let has_content=owned.as_ref().is_some_and(|o|o.depots.iter().any(|x|x.dlc_app==Some(*child)));
@@ -13162,11 +13392,13 @@ mod tests {
         };
         tick(app, &mut bp, false, vec![touch(egui::TouchPhase::Start), pointer(true)]);
         let before = bp.manage.dlc_draft.as_ref().unwrap().clone();
-        for phase in [None, Some(DownloadPhase::Downloading), Some(DownloadPhase::Verifying)] {
+        for phase in [None, Some(DownloadPhase::Downloading), Some(DownloadPhase::Verifying),
+            Some(DownloadPhase::Failed)] {
             if let Some(phase) = phase {
                 app.state.download_queue.clear();
                 app.state.downloads.insert(id, model::DownloadStatus {
                     app_id: id, phase, downloaded: 100, download_total: 200, disk_done: 300, disk_total: 400,
+                    error: (phase == DownloadPhase::Failed).then(|| "network failure".to_owned()),
                     ..Default::default()
                 });
             } else {
@@ -13176,7 +13408,9 @@ mod tests {
             assert!(!bp.focus.exists(first_key) && !bp.focus.exists(second_key) && !bp.focus.exists(apply));
             assert_eq!(bp.focus.current, Some(search(&bp, app)));
         }
-        app.state.downloads.get_mut(&id).unwrap().phase = DownloadPhase::Done;
+        let settled = app.state.downloads.get_mut(&id).unwrap();
+        settled.phase = DownloadPhase::Done;
+        settled.error = None;
         tick(app, &mut bp, false, vec![touch(egui::TouchPhase::End), pointer(false)]);
         let after = bp.manage.dlc_draft.as_ref().unwrap();
         assert_eq!((&after.enabled, &after.disabled), (&before.enabled, &before.disabled));
@@ -16905,6 +17139,90 @@ mod tests {
                 }).textures_delta.clear();
             }
         }
+    }
+
+    #[test]
+    fn w53_m28w_rejected_display_readback_wraps_without_covering_the_opener() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let old_value = (Some("1280x720".to_owned()), false);
+        let key = Id::new("original-properties-visit");
+        let slot = display_apply_notice_key(&ctx);
+        for scale in [1.0, 1.5] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(450.0, 480.0));
+            let row = Rect::from_min_size(pos2(24.0, 40.0), vec2(260.0, 56.0 * scale));
+            ctx.data_mut(|d| d.insert_temp(slot, DisplayApplyNotice {
+                scope: key, value: old_value.clone(), issue: PropertyApplyIssue::Rejected,
+            }));
+            let mut bottom = row.bottom();
+            let mut shown = String::new();
+            let output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                let error = display_apply_notice(ui.ctx(), key, &old_value).expect("current failure");
+                shown = format!("Current saved value: 1280x720\n{error}");
+                bottom = general_fold::resolution_note(ui, screen, row, Some(&shown), None, scale);
+            });
+            assert!(bottom > row.bottom() + 30.0 * scale);
+            assert!(output.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Text(ink) if ink.galley.job.text == shown =>
+                    !ink.galley.elided && ink.galley.rows.len() >= 2 && ink.pos.y > row.bottom()
+                        && ink.pos.y + ink.galley.size().y <= bottom,
+                _ => false,
+            }));
+            let changed = (Some("1920x1080".to_owned()), false);
+            assert_eq!(display_apply_notice(&ctx, key, &changed), None);
+            assert_eq!(display_apply_notice(&ctx, key, &old_value), None,
+                "a retired rejection cannot reappear with an old value");
+            ctx.data_mut(|d| d.insert_temp(slot, DisplayApplyNotice {
+                scope: key, value: old_value.clone(), issue: PropertyApplyIssue::ReadbackChanged,
+            }));
+            assert_eq!(display_apply_notice(&ctx, key.with("next-login"), &old_value), None);
+        }
+    }
+
+    #[test]
+    fn w53_m28w_keyboard_close_restores_same_launch_row_without_activating_it() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(490.0, 420.0));
+        let row = Rect::from_min_size(pos2(35.0, 96.0), vec2(380.0, 64.0));
+        let row_id = Id::unique(("bp-launch-options", 42_u32));
+        let mut bp = BigPicture::default();
+        bp.open(Page::GameManage(42), 1.0);
+        let scope = PropertiesDropdownScope {
+            owner: 7, app: 42, visit: bp.page_since.to_bits(), tab: GamePropertiesTab::General,
+        };
+        let raw = |pressed| egui::RawInput {
+            screen_rect: Some(screen), focused: true,
+            events: vec![egui::Event::PointerMoved(row.center()), egui::Event::PointerButton {
+                pos: row.center(), button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            }], ..Default::default()
+        };
+        ctx.run_ui(raw(true), |ui| {
+            bp.focus.begin(ui, None, false);
+            let _ = general_fold::launch(ui, &mut bp.focus, row_id, row, screen, "saved value", true, 1.5);
+            bp.manage.launch = Some(manage::LaunchEdit::new(42, 7, "saved value".into()));
+            let ticket = PropertiesPickerReturn::capture(&bp, ui.ctx(), scope, 3, row_id);
+            let key = properties_launch_return_key(ui.ctx());
+            ui.ctx().data_mut(|d| d.insert_temp(key, ticket));
+            // Save rejection leaves the live edit intact and does not escape to the parent.
+            assert_eq!(properties_launch_return_opener(&bp, ui.ctx(), Some(scope), 3), None);
+        }).textures_delta.clear();
+        bp.manage.launch = None;
+        ctx.run_ui(raw(false), |ui| {
+            bp.focus.begin(ui, Some(Dir::Down), true);
+            let target = properties_launch_return_opener(&bp, ui.ctx(), Some(scope), 3);
+            assert_eq!(target, Some(row_id));
+            restore_properties_picker_opener(&mut bp.focus, target.unwrap());
+            assert!(!general_fold::launch(ui, &mut bp.focus, row_id, row, screen, "saved value", false, 1.5));
+            assert!(!bp.focus.take_press());
+            assert_eq!(bp.focus.last_dir, None);
+            bp.focus.end(&[GamePropertiesTab::General.id()], GamePropertiesTab::General.id());
+            assert_eq!(bp.focus.current, Some(row_id));
+        }).textures_delta.clear();
+        assert_eq!(properties_launch_return_opener(&bp, &ctx, Some(scope), 4), None);
     }
 
     #[test]

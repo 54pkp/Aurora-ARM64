@@ -95,7 +95,21 @@ pub(crate) fn osk_snap_caret(text: &str, caret: usize) -> usize {
         .filter(|&(start, _)| start < caret).map_or(caret, |(_, end)| end)
 }
 
-/// Horizontal placement shared by the expanded search painter and its inverse.
+/// Visual selection bounds only; raw anchor/caret stay owned by the editor.
+pub(crate) fn launcher_selection_bounds(
+    text: &str, range: std::ops::Range<usize>,
+) -> Option<std::ops::Range<usize>> {
+    let len = text.chars().count();
+    let left = range.start.min(range.end).min(len);
+    let right = range.start.max(range.end).min(len);
+    if left == right {
+        return None;
+    }
+    let start = osk_cluster(text, left, false).map_or(left, |(start, _)| start);
+    Some(start..osk_snap_caret(text, right))
+}
+
+/// Horizontal placement shared by the single-line painters and their inverses.
 /// Use the actual visible text band, rather than the unclipped field width.
 /// The caret remains at its real shaped glyph boundary, not a painted clamp
 /// that could point to a different insertion position when touched.
@@ -140,6 +154,16 @@ pub(crate) fn launcher_caret_from_paint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m28w_reverse_preview_selection_uses_whole_cjk_and_emoji_stops() {
+        let text = "X\u{5c71}\u{302b}\u{1f469}\u{200d}\u{1f680}Y";
+        assert_eq!(launcher_selection_bounds(text, 5..2), Some(1..6));
+        assert_eq!(launcher_selection_bounds(text, 2..5), Some(1..6));
+        assert_eq!(launcher_selection_bounds(text, 4..4), None);
+        assert_eq!(launcher_selection_bounds(text, 80..6), Some(6..7));
+        assert_eq!(launcher_selection_bounds(text, 80..90), None);
+    }
 
     #[test]
     fn m24s_long_search_replacement_caret_tracks_exact_clipped_galley_at_all_scales() {
