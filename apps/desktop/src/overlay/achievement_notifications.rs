@@ -344,6 +344,14 @@ impl Notifications {
         }
     }
 
+    // Higher-priority feedback takes the drawing slot without refreshing
+    // this routine queue. Never replay a card that was already on screen.
+    pub(super) fn yield_to_priority_feedback(&mut self) {
+        if self.active.as_ref().is_some_and(|toast| toast.visible_until.get().is_some()) {
+            self.retire_active();
+        }
+    }
+
     fn clear_presentation(&mut self) {
         self.retire_active();
         self.queue.clear();
@@ -1353,6 +1361,69 @@ mod tests {
         notices.enqueue(440, generation, &[(5, new)]);
         assert_eq!(notices.queue.len(), MAX_QUEUED_TOASTS);
         assert_eq!(notices.displayed_title(&notices.queue.back().unwrap().achievement).as_deref(), Some("Public new unlock"));
+    }
+
+    #[test]
+    fn m25h_priority_feedback_defers_unpainted_award_without_restarting_it() {
+        let at = Instant::now();
+        let mut n = Notifications::default();
+        n.start_at(7, 100);
+        let row = |name: &str| Achievement {
+            name: name.into(), unlocked: true, ..Default::default()
+        };
+        n.enqueue_stored_at(7, &[row("A"), row("B"), row("C")], at, 100);
+        assert_eq!(n.advance(at, true), Some(at + PENDING_TOAST_TTL));
+        n.yield_to_priority_feedback();
+        assert_eq!(n.active.as_ref().unwrap().achievement.name, "A");
+        assert_eq!(n.active.as_ref().unwrap().deadline(), at + PENDING_TOAST_TTL);
+
+        let first_paint = at + Duration::from_secs(4);
+        assert_eq!(n.active.as_ref().unwrap().begin_paint_at(first_paint), Some(TOAST_DURATION));
+        n.yield_to_priority_feedback();
+        n.yield_to_priority_feedback();
+        assert!(n.active.is_none());
+
+        let just_before_ttl = at + PENDING_TOAST_TTL - Duration::from_millis(1);
+        assert_eq!(n.advance(just_before_ttl, true), Some(at + PENDING_TOAST_TTL));
+        assert_eq!(n.active.as_ref().unwrap().achievement.name, "B");
+        n.yield_to_priority_feedback();
+        assert_eq!(n.advance(at + PENDING_TOAST_TTL, true), None);
+        assert!(n.queue.is_empty() && n.waiting.is_empty());
+        n.enqueue_stored_at(7, &[row("A"), row("B"), row("C")], at + PENDING_TOAST_TTL, 120);
+        assert!(n.queue.is_empty(), "offered, shown and expired awards must not replay");
+    }
+
+    #[test]
+    fn m25h_burst_keeps_distinct_ids_and_discards_backlog_on_policy_and_owner_cuts() {
+        let at = Instant::now();
+        let mut n = Notifications::default();
+        n.start_at(7, 100);
+        let row = Achievement { name: "Same title".into(), icon: "same.png".into(),
+            unlocked: true, ..Default::default() };
+        let burst: Vec<_> = (1..=12).map(|id| (id, row.clone())).collect();
+        n.enqueue_at(7, 100, &[(1, Achievement { unlocked: false, ..row.clone() })], at, 100);
+        n.enqueue_at(7, 100, &burst, at, 100);
+        assert_eq!(n.ready_len(), MAX_QUEUED_TOASTS);
+        assert_eq!(n.waiting.len(), MAX_WAITING_TOASTS);
+        n.enqueue_at(7, 100, &burst, at, 100);
+        assert_eq!(n.ready_len() + n.waiting.len(), MAX_QUEUED_TOASTS + MAX_WAITING_TOASTS);
+        assert!(n.advance(at, true).is_some());
+        assert_eq!(n.active.as_ref().unwrap().begin_paint_at(at), Some(TOAST_DURATION));
+        n.set_quiet(true);
+        assert!(n.active.is_none() && n.queue.is_empty() && n.waiting.is_empty());
+        n.set_quiet(false);
+        let (_, current) = n.session.unwrap();
+        let next = at + Duration::from_secs(1);
+        n.enqueue_at(7, 100, &[(1, row.clone())], next, current);
+        n.enqueue_at(7, current, &burst, next, current);
+        assert!(n.queue.is_empty(), "quiet and overflow retire old work, not defer it");
+        n.start_at(0, current);
+        n.start_at(8, current);
+        let (_, replacement) = n.session.unwrap();
+        n.enqueue_at(7, current, &burst, next, replacement);
+        assert!(n.queue.is_empty());
+        n.enqueue_at(8, replacement, &[(1, row)], next, replacement);
+        assert_eq!(n.queue.len(), 1, "equal title and numeric ID in a new AppId are independent");
     }
 
     #[test]
