@@ -4417,9 +4417,7 @@ impl Panel {
     pub(super) fn observe_app(&mut self, active_app: Option<AppId>) -> bool {
         let normalized = active_app.filter(|&id| id != 0);
         if self.last_app != normalized {
-            self.gpu_target_picker.clear();
-            self.preset_preview.dismiss();
-            self.launch_help = PerfLaunchHelp::default();
+            self.retire_profile_controls();
             self.saver.request_flush_async();
             self.last_app = normalized;
             self.panel_mode.invalidate(Instant::now());
@@ -4452,7 +4450,7 @@ impl Panel {
             self.launch_help = PerfLaunchHelp::default();
             if self.live_context.is_some() {
                 self.live_context_since = Some(Instant::now());
-                self.preset_preview.dismiss();
+                self.retire_profile_controls();
                 self.armada.retire();
                 self.armada_unconfirmed = None;
                 self.refresh_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -5174,10 +5172,10 @@ impl Panel {
                         // Rebind before the next row can observe or act on the
                         // changed per-game store. The accepted scope edit alone
                         // may still schedule its existing refresh reconciliation.
+                        self.retire_profile_controls();
                         super::qam_perf_edit_profile(rows.ui.ctx(), after_scope,
                             self.steam_basic_view, self.diagnostics_open());
                         let _ = super::fence_qam_perf_boundary(rows, super::QamPerfBoundary::Scope);
-                        self.preset_preview.dismiss();
                         step = Step { item: None, delta: 0 };
                     }
                     let after_refresh = self.store.active_profile(Some(app_id)).refresh_target;
@@ -5277,6 +5275,13 @@ impl Panel {
         ProfileHeaderEdit { changed, scope_changed, live_edit, apply, refresh_sync, displayed_armada }
     }
 
+    pub(super) fn retire_profile_controls(&mut self) {
+        self.gpu_target_picker.clear();
+        self.preset_preview.dismiss();
+        self.launch_help = PerfLaunchHelp::default();
+        self.steam_diagnostics_open = false;
+    }
+
     pub(super) fn diagnostics_open(&self) -> bool {
         self.steam_diagnostics_open && !self.steam_basic_view
     }
@@ -5302,9 +5307,7 @@ impl Panel {
     pub(super) fn commit_view_mode(&mut self, old_basic: bool) {
         if self.steam_basic_view != old_basic { return; }
         self.steam_basic_view = !old_basic;
-        self.gpu_target_picker.clear();
-        self.preset_preview.dismiss();
-        self.launch_help = PerfLaunchHelp::default();
+        self.retire_profile_controls();
         self.panel_mode.begin_draw(None, Instant::now());
     }
 
@@ -14162,6 +14165,7 @@ mod m28c_qam_profile_back_tests {
             "Basic View must keep the active scope's saved preset instead of daemon Balanced");
         panel.commit_view_mode(true);
         assert!(!panel.steam_basic_view());
+        assert!(!panel.diagnostics_open(), "a fresh Advanced view must not revive its old controls");
         assert_eq!(paint_header(&mut panel, Some(game_a), &state), ArmadaPowerProfile::Eco);
 
         // In-game PerGame(A) -> Global -> PerGame(A) roundtrip preserves all independent targets.
@@ -14189,14 +14193,46 @@ mod m28c_qam_profile_back_tests {
         panel.launch_help.observe(help_scope, 2, true);
         panel.launch_help.toggle(2);
         assert!(panel.launch_help.open);
+        panel.steam_diagnostics_open = true;
         state.playing = Some(game_b);
         state.playing_revision = 11;
         assert!(panel.observe_app(Some(game_b)));
         assert!(!panel.dismiss_launch_help(), "switching games must retire old launch help before Back");
+        assert!(!panel.diagnostics_open(), "game B must not expose game A's control rows");
         panel.observe_live_context(LiveProfileContext::from_state(&state));
         assert_eq!(panel.store.active_profile(Some(game_b)).fps_limit, FpsLimit::Fps90);
         assert_eq!(panel.store.active_profile(Some(game_b)).manual_gpu_clock_mhz, Some(750));
         assert_eq!(paint_header(&mut panel, Some(game_b), &state), ArmadaPowerProfile::Balanced);
+
+        // Restart through the real save/readback and editor load receiver. A
+        // re-opened drawer projects saved choices, not the mismatched daemon.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(client::perf_profile::PROFILES_FILENAME);
+        assert_eq!(save_to_path_verified(&path, &panel.store).unwrap(), panel.store);
+        let mut reopened = Panel::default();
+        let (tx, rx) = oneshot::channel();
+        reopened.pending_load = Some(rx);
+        let (stored, status) = open_for_edit(&path).unwrap();
+        assert_eq!(status, LoadStatus::Loaded);
+        tx.send(Ok((stored, status))).unwrap();
+        reopened.poll_store_load();
+        assert!(reopened.store_ready());
+        for (app, preset, fps) in [
+            (None, ArmadaPowerProfile::Performance, FpsLimit::Fps60),
+            (Some(game_a), ArmadaPowerProfile::Eco, FpsLimit::Fps40),
+            (Some(game_b), ArmadaPowerProfile::Balanced, FpsLimit::Fps90),
+        ] {
+            let mut restored_state = client::State::default();
+            restored_state.steam_id = 77;
+            restored_state.launch_epoch = 4;
+            restored_state.playing = app;
+            restored_state.playing_revision = 12;
+            reopened.observe_app(app);
+            reopened.observe_live_context(LiveProfileContext::from_state(&restored_state));
+            assert_eq!(paint_header(&mut reopened, app, &restored_state), preset);
+            assert_eq!(reopened.store.active_profile(app).fps_limit, fps);
+        }
+        assert_eq!(reopened.store, panel.store, "reading either view must not rewrite persisted choices");
 
         // Live scope transition GPU/CPU notes must not mistake the previous scope's pre-publish
         // live hardware selection for a deferred next-launch setting.

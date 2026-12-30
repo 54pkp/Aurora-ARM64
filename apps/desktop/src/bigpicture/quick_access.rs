@@ -1945,6 +1945,7 @@ struct SectionState {
     scroll: Scroller,
     // Once the user scrolls away, don't pull this row back until focus moves.
     steam_manual_row: Option<Id>,
+    perf_focus_owner: Option<Id>,
     soundtrack_presented: QamPresentedGate<QamSoundtrackPaintKey>,
     soundtrack_return_seed: Option<(QamSoundtrackScope, QamSoundtrackBookmark)>,
 }
@@ -2046,6 +2047,19 @@ fn take_steam_sticky_header(ctx: &egui::Context) -> Option<StickyDeckyHeader> {
 }
 
 impl SectionState {
+    // The same widget IDs are re-used by different games. A fresh edit gate
+    // blocks the last click, but cannot by itself retire logical focus/scroll.
+    fn bind_performance_focus(&mut self, owner: Id) -> bool {
+        if self.perf_focus_owner.replace(owner).is_none_or(|old| old == owner) {
+            return false;
+        }
+        self.focus.clear_page_geometry();
+        self.focus.current = self.focus.current.filter(|id| is_qa_tab(*id));
+        self.scroll = Scroller::default();
+        self.steam_manual_row = None;
+        true
+    }
+
     fn finish_performance_view(&mut self, was_basic: bool, basic: bool) {
         // The per-game switch above this button is added/removed on the next
         // paint. A manual offset for the old face must not suppress its reveal.
@@ -7146,6 +7160,31 @@ fn w21_native_qam_footer_witness_rejects_another_pass_or_viewport() {
 }
 
 #[test]
+fn w53_performance_owner_change_retires_content_focus_and_manual_scroll_only_on_handoff() {
+    let mut section = SectionState::default();
+    let game = |app: u32, revision: u64| Id::new((app, revision));
+    let row = qa_id("perf-cpu-scheduler-override");
+    let rail = SteamRailTab::Performance.tab_id();
+    for (old, next) in [(game(10, 1), game(20, 2)), (game(20, 2), game(20, 3))] {
+        assert!(!section.bind_performance_focus(old));
+        section.focus.current = Some(row);
+        section.steam_manual_row = Some(row);
+        section.scroll.pos = 200.0;
+        section.scroll.target = 220.0;
+        assert!(!section.bind_performance_focus(old));
+        assert_eq!(section.focus.current, Some(row));
+        assert_eq!(section.scroll.target, 220.0);
+        assert!(section.bind_performance_focus(next));
+        assert_eq!(section.focus.current, None);
+        assert_eq!(section.steam_manual_row, None);
+        assert_eq!((section.scroll.pos, section.scroll.target), (0.0, 0.0));
+    }
+    section.focus.current = Some(rail);
+    assert!(section.bind_performance_focus(game(0, 4)));
+    assert_eq!(section.focus.current, Some(rail));
+}
+
+#[test]
 fn w21_qam_reveal_uses_content_coords_and_stays_clamped() {
     let mut section = SectionState::default();
     let view = Rect::from_min_max(pos2(1260.0, 500.0), pos2(1910.0, 600.0));
@@ -7657,6 +7696,21 @@ fn show_with_geometry(
         section.focus.by_pointer = false;
     }
     let playing = f.app.state.playing;
+    let perf_app = if active_section != Section::Performance || help_active || voice_active {
+        None
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        perf_profile_app_for_playback(playing, &bp.page(), bp.playback)
+    } else { perf_profile_app(playing, &bp.page()) };
+    let perf_owner_changed = steam_skin && active_steam_tab == SteamRailTab::Performance
+        && section.bind_performance_focus(Id::new((preset_scope.owner, preset_scope.launch_epoch,
+            scope_login, playing, perf_app, preset_scope.revision, scope_game_instance)));
+    let active = active && !perf_owner_changed;
+    if perf_owner_changed {
+        // Retire the old game's disclosure, not its saved profile or view preference.
+        drawer.perf_profile.retire_profile_controls();
+        input.suppress_body_actions();
+        ui.ctx().request_repaint();
+    }
     if steam_skin && !rail_ready {
         if !rail_focus_handoff { input.enter_decky_body = false; }
         if section.focus.current.is_some_and(is_qa_tab) { input.press = false; }
@@ -7903,10 +7957,10 @@ fn show_with_geometry(
     let mut body_ui = clipped_child(ui, viewport, body_clip);
     let wheel_in_body = body_ui.rect_contains_pointer(viewport.intersect(body_ui.clip_rect()))
         && body_ui.input(|i| i.smooth_scroll_delta.y != 0.0);
-    let manual_scroll = !native_recalling && !settings_recalling && (input.stick != 0.0 || wheel_in_body);
+    let manual_scroll = !perf_owner_changed && !native_recalling && !settings_recalling && (input.stick != 0.0 || wheel_in_body);
     let mut pending_row_reveal = None;
     let mut revealed_row_focused = false;
-    let body_active = qam_body_input_active(&mut body_ui, active, body_input_blocked || !scoped_input_active);
+    let body_active = qam_body_input_active(&mut body_ui, active, body_input_blocked || !scoped_input_active || perf_owner_changed);
     let mut close = header_close;
     let mut voice_origin = None;
     let mut soundtrack_opened = false;
@@ -8236,9 +8290,6 @@ fn show_with_geometry(
                 }
             }
             Section::Performance => {
-                let perf_app = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-                    perf_profile_app_for_playback(playing, &bp.page(), bp.playback)
-                } else { perf_profile_app(playing, &bp.page()) };
                 let launch = perf_profile::launch_preference(&rows, bp, f, perf_app);
                 // A visible QAM covers the actual game: an old presented
                 // receipt cannot remain a current success under that cover.
