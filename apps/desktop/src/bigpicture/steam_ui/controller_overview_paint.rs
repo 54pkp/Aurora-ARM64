@@ -684,6 +684,7 @@ pub(crate) fn paint_current_layout_labels_with_arrow(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_textures::FrameTextures;
     use super::*;
 
     #[test]
@@ -826,6 +827,7 @@ mod tests {
     #[test]
     fn w40_action_sets_measure_and_wrap_without_moving_later_content_under_them() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         // The live pill measures and paints the named bold family. Install a
         // bundled app face, not a host-dependent fallback for an unbound family.
         let mut fonts = egui::FontDefinitions::default();
@@ -867,12 +869,13 @@ mod tests {
             assert!(empty.cells[0].width() < 250.0);
             assert!((empty.cells[0].center().x - 390.0).abs() < 0.01);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
     fn w50_controller_full_card_mesh_matches_reference_and_narrow_clamp() {
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0,1080.0));
         let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(view),..Default::default()},|ui|{
             let p=ui.painter();
@@ -912,7 +915,7 @@ mod tests {
         assert_eq!(gears,4,"Eight-tooth vector with independent center opening at every legal scale");
         assert!(!output.shapes.iter().any(|c|matches!(&c.shape,
             egui::Shape::LineSegment{stroke,..} if stroke.color==SpPalette::FIELD_SEPARATOR)));
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -921,7 +924,8 @@ mod tests {
         let note="Not saved. A long separate permission and activation status.";
         for s in [1.0,1.42,1.5] {
             let ctx=egui::Context::default();
-            ctx.run_ui(egui::RawInput::default(),|ui|{
+            let mut textures = FrameTextures::default();
+            let mut out = ctx.run_ui(egui::RawInput::default(),|ui|{
                 for width in [90.0*s,240.0*s,780.0*s] {
                     let layout=extended_card_layout(ui.painter(),0.0,0.0,width,s,title,Some(note));
                     let note=layout.note.expect("separate status lane");
@@ -932,7 +936,8 @@ mod tests {
                     assert!(!layout.label.intersect(layout.track).is_positive());
                     assert!(!note.intersect(layout.track).is_positive());
                 }
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -942,17 +947,16 @@ mod tests {
         let s = STEAMOS_CONTROLLER_DPR;
         let layout = overview_layout(view, 40.0 * s, s);
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let raw = || egui::RawInput { screen_rect: Some(view), ..Default::default() };
         let output = ctx.run_ui(raw(), |ui| {
             paint_overview_notes(ui.painter(), &layout, s, Some(" "), None);
         });
-        let count_strip = |mut output: egui::FullOutput| {
-            let count = output.shapes.iter().filter(|shape| {
+        let mut count_strip = |mut output: egui::FullOutput| {
+            textures.finish(&mut output);
+            output.shapes.iter().filter(|shape| {
                 matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == COMMUNITY_STRIP)
-            }).count();
-            // This shape-only fixture has no renderer to apply the texture updates.
-            output.textures_delta.clear();
-            count
+            }).count()
         };
         assert_eq!(count_strip(output), 0);
         let output = ctx.run_ui(raw(), |ui| {
