@@ -4230,6 +4230,8 @@ fn shelf_geometry(g: gap15::Gallery) -> [u32; 9] {
 
 struct LibraryGridPlan {
     ids: Vec<Id>,
+    app_ids: Vec<AppId>,
+    shelf_dates: Option<Vec<(Option<u64>, bool)>>,
     index: std::collections::HashMap<Id, usize>,
     shelves: Option<gap15::ShelfRows>,
     rows: Vec<(usize, f32)>,
@@ -4274,7 +4276,22 @@ impl LibraryGridPlan {
         } else {
             (0..ids.len()).step_by(cols).enumerate().map(|(row, i)| (i, row as f32 * stride)).collect()
         };
-        Self { ids, index, shelves, rows, future_at }
+        let app_ids = model.games.iter().map(|game| game.app_id).collect();
+        let shelf_dates = shelf_recent.then(|| model.games.iter()
+            .map(|game| (game.last_played_unix, game.never_played)).collect());
+        Self { ids, app_ids, shelf_dates, index, shelves, rows, future_at }
+    }
+
+    /// Compare the ordered geometry inputs, not display titles, sort metrics
+    /// that did not change the order, or a hash of the old provider snapshot.
+    fn has_same_rows(&self, games: &[LibraryCapsuleItem], shelf_recent: bool) -> bool {
+        self.ids.len() == games.len()
+            && self.shelf_dates.is_some() == shelf_recent
+            && games.iter().enumerate().all(|(i, game)| {
+                self.ids[i] == game.focus_id && self.app_ids[i] == game.app_id
+                    && self.shelf_dates.as_ref().is_none_or(|dates|
+                        dates[i] == (game.last_played_unix, game.never_played))
+            })
     }
 
     fn index_of(&self, id: Id) -> Option<usize> { self.index.get(&id).copied() }
@@ -4330,6 +4347,9 @@ fn sparse_library_indices(mut ranges: [std::ops::Range<usize>; 4]) -> impl Itera
 struct LibraryGridCache {
     source: std::sync::Weak<LibraryModel>,
     stamp: LibraryGridStamp,
+    scope: Option<LibraryGridFocusScope>,
+    tab: LibraryTab,
+    collection: Option<CollectionKey>,
     built_at: Option<u64>,
     plan: std::sync::Arc<LibraryGridPlan>,
 }
@@ -4338,13 +4358,16 @@ impl LibraryGridCache {
     fn matches(
         &self, source: &std::sync::Arc<LibraryModel>, stamp: &LibraryGridStamp, now: Option<u64>,
     ) -> bool {
-        self.stamp == *stamp
+        self.stamp == *stamp && self.clock_matches(now)
             && self.source.upgrade().is_some_and(|old| std::sync::Arc::ptr_eq(&old, source))
-            && match (self.built_at, now) {
-                (None, None) => true,
-                (Some(built), Some(now)) => now >= built && self.plan.future_at.is_none_or(|n| now < n),
-                _ => false,
-            }
+    }
+
+    fn clock_matches(&self, now: Option<u64>) -> bool {
+        match (self.built_at, now) {
+            (None, None) => true,
+            (Some(built), Some(now)) => now >= built && self.plan.future_at.is_none_or(|n| now < n),
+            _ => false,
+        }
     }
 }
 
@@ -4381,14 +4404,31 @@ fn library_grid_plan(
         host_zone: shelf_recent.then(dated_shelf_host_zone).flatten(),
     };
     let build_clock = if shelf_recent { now } else { None };
-    if let Some(entry) = ui.data(|d| d.get_temp::<std::sync::Arc<LibraryGridCache>>(key))
+    let scope = library_grid_focus_scope(input, model);
+    let collection = model.drilled_collection.as_ref().map(|(key, _)| key);
+    let cached = ui.data(|d| d.get_temp::<std::sync::Arc<LibraryGridCache>>(key));
+    if let Some(entry) = cached.as_ref()
         && entry.matches(source, &stamp, build_clock)
     {
+        // The normal repaint path never walks the projected rows.
         return std::sync::Arc::clone(&entry.plan);
     }
-    let plan = build();
+    let (plan, built_at) = if let Some(entry) = cached.filter(|entry| {
+        scope.is_some() && entry.scope == scope && entry.tab == model.active_tab
+            && entry.collection.as_ref() == collection
+            && entry.stamp == stamp && entry.clock_matches(build_clock)
+            && entry.plan.has_same_rows(&model.games, shelf_recent)
+    }) {
+        // An asynchronous model refresh can change metadata without
+        // moving a single tile. Rebind the weak source after an exact,
+        // once-per-replacement scan; paint and input still use live rows.
+        (std::sync::Arc::clone(&entry.plan), entry.built_at)
+    } else {
+        (build(), build_clock)
+    };
     ui.data_mut(|d| d.insert_temp(key, std::sync::Arc::new(LibraryGridCache {
-        source: std::sync::Arc::downgrade(source), stamp, built_at: build_clock, plan: std::sync::Arc::clone(&plan),
+        source: std::sync::Arc::downgrade(source), stamp, scope, tab: model.active_tab,
+        collection: collection.cloned(), built_at, plan: std::sync::Arc::clone(&plan),
     })));
     plan
 }
@@ -11891,7 +11931,8 @@ mod tests {
             stamp.calendar.map(|(day, _)| day), Some(100));
         assert_eq!(plan.future_at, Some(150));
         let cache = LibraryGridCache {
-            source: std::sync::Arc::downgrade(&model), stamp, built_at: Some(100), plan: std::sync::Arc::new(plan),
+            source: std::sync::Arc::downgrade(&model), stamp, scope: None,
+            tab: model.active_tab, collection: None, built_at: Some(100), plan: std::sync::Arc::new(plan),
         };
         assert!(cache.matches(&model, &cache.stamp, Some(149)));
         assert!(!cache.matches(&model, &cache.stamp, Some(150)));
@@ -11901,6 +11942,122 @@ mod tests {
         drop(model);
         assert!(cache.source.upgrade().is_none());
         assert!(!cache.matches(&replacement, &cache.stamp, Some(149)));
+    }
+
+    #[test]
+    fn m25f_grid_reuses_exact_layout_across_async_metadata_not_other_sources() {
+        use std::sync::Arc;
+
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let metrics = compute_library_grid_metrics(view, 1.0);
+        let theme = Theme::default();
+        let state = w41_fixture_identity();
+        let mut rows = sample_model(LibraryTab::AllGames);
+        let seed = rows.games[0].clone();
+        rows.games = (1..=1536).map(|app_id| LibraryCapsuleItem {
+            app_id, focus_id: Id::new(("m25f-layout", app_id)),
+            title: "Same title".into(), last_played_unix: None, ..seed.clone()
+        }).collect();
+        let original = Arc::new(rows);
+        let draw = |source: &Arc<LibraryModel>, state: &client::state::State,
+                    recent: bool, now: u64| {
+            let mut result = None;
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(view),
+                focused: true, ..Default::default() }, |ui| {
+                let mut input = base_draw_input(view, &theme);
+                input.model_source = Some(source);
+                input.family_state = Some(state);
+                let shelf = recent.then(|| gap15::shelf_grid(&metrics, 1.0, false));
+                result = Some(library_grid_plan(ui, false, &input, &metrics, source, shelf,
+                    recent, None, Some(now), metrics.card_h + metrics.row_gap, 1.0));
+            });
+            frame.textures_delta.clear();
+            result.unwrap()
+        };
+
+        let first = draw(&original, &state, false, 100);
+        let mut refreshed = original.as_ref().clone();
+        refreshed.games[512].full_controller = !refreshed.games[512].full_controller;
+        refreshed.games[960].last_played_unix = Some(150); // irrelevant in a flat plan
+        let refreshed = Arc::new(refreshed);
+        let initial_id = refreshed.games[512].focus_id;
+        drop(original); // production can already have dropped the old model Arc
+        assert!(Arc::ptr_eq(&first, &draw(&refreshed, &state, false, 101)));
+        let bound = ctx.data(|d| d.get_temp::<Arc<LibraryGridCache>>(
+            Id::unique(("bp-library-grid-plan", egui::ViewportId::ROOT, false)))).unwrap();
+        assert!(Arc::ptr_eq(&bound.source.upgrade().unwrap(), &refreshed));
+
+        let mut changed = refreshed.as_ref().clone();
+        changed.games.swap(512, 960);
+        let ordered = Arc::new(changed);
+        let reordered = draw(&ordered, &state, false, 102);
+        assert!(!Arc::ptr_eq(&first, &reordered));
+        assert_eq!(reordered.index_of(initial_id), Some(960));
+        let mut later_login = w41_fixture_identity();
+        later_login.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 5 });
+        let next_session = Arc::new(ordered.as_ref().clone());
+        assert!(!Arc::ptr_eq(&reordered, &draw(&next_session, &later_login, false, 102)));
+
+        let dated = draw(&ordered, &state, true, 100);
+        let same_dates = Arc::new(ordered.as_ref().clone());
+        assert!(Arc::ptr_eq(&dated, &draw(&same_dates, &state, true, 149)));
+        assert!(!Arc::ptr_eq(&dated, &draw(&same_dates, &state, true, 150)));
+        let mut amended = same_dates.as_ref().clone();
+        amended.games[0].last_played_unix = Some(120);
+        let amended = Arc::new(amended);
+        let before = draw(&same_dates, &state, true, 149);
+        assert!(!Arc::ptr_eq(&before, &draw(&amended, &state, true, 149)));
+    }
+
+    #[test]
+    fn m25f_library_thousand_game_reorder_and_one_zero_keep_current_real_target() {
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let metrics = compute_library_grid_metrics(view, 1.0);
+        let stride = metrics.card_h + metrics.row_gap;
+        let state = w41_fixture_identity();
+        let mut model = sample_model(LibraryTab::AllGames);
+        let seed = model.games[0].clone();
+        model.games = (1..=1500).map(|app_id| LibraryCapsuleItem {
+            app_id, focus_id: Id::new(("m25f-deep", app_id)), title: "Duplicate title".into(),
+            last_played_unix: None, acquired_unix: None, size_fact: Default::default(), ..seed.clone()
+        }).collect();
+        model.active_filter_count = 1;
+        let mut bp = BigPicture::default();
+        let at = model.games.len() - metrics.cols - 1;
+        let card = model.games[at].clone();
+        let surviving = model.games[at + 1].clone();
+        let start = (at / metrics.cols) as f32 * stride;
+        bp.focus.current = Some(card.focus_id);
+        bp.scroller("page").pos = start;
+        bp.scroller("page").target = start;
+        let frame = |bp: &mut BigPicture, model: &LibraryModel, confirm| {
+            w41_capsule_frame(&ctx, bp, view, 1.0, model, &state, false, confirm)
+        };
+        assert_eq!(frame(&mut bp, &model, false), None);
+
+        // A new sort result changes the selected AppID's ordinal; equal names
+        // and missing sort values cannot substitute the card at the old row.
+        model.games.rotate_right(metrics.cols * 35);
+        assert_eq!(frame(&mut bp, &model, true), None);
+        assert_eq!(bp.focus.current, Some(card.focus_id));
+        assert!(bp.scroller("page").target < start);
+
+        // Filter width collapses while the scroll pose is still deep. Only
+        // the one current row may own the fallback, never the old ordinal.
+        model.games = vec![surviving.clone()];
+        assert_eq!(frame(&mut bp, &model, true), None);
+        assert_eq!(bp.focus.current, Some(surviving.focus_id));
+        model.games.clear();
+        assert_eq!(frame(&mut bp, &model, true), None);
+        assert_eq!(bp.focus.current, Some(Id::unique("bp-steam-lib-empty-clear-filters")));
+        bp.scroller("page").pos = 0.0;
+        bp.scroller("page").target = 0.0;
+        model.games.push(surviving.clone());
+        assert_eq!(frame(&mut bp, &model, true), None);
+        assert_eq!(bp.focus.current, Some(surviving.focus_id));
+        assert_eq!(frame(&mut bp, &model, true), Some(LibraryAction::OpenGame(surviving.app_id)));
     }
 
     fn base_draw_input(view: Rect, theme: &Theme) -> LibraryDrawInput<'_> {
