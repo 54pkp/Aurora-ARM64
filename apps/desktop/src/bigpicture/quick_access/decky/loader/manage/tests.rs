@@ -1078,3 +1078,91 @@ async fn root_plugin_reload_and_enable_route_cleanly_over_loader_ws_rpc_while_np
     })
     .await;
 }
+
+#[tokio::test]
+async fn refresh_order_is_deterministic_for_case_variants_and_unlisted_plugins() {
+    run(async {
+        let forward = json!([
+            {"name":"alpha","version":"1","load_type":1,"disabled":false},
+            {"name":"Alpha","version":"1","load_type":1,"disabled":false},
+            {"name":"UnlistedB","version":"1","load_type":1,"disabled":false},
+            {"name":"UnlistedA","version":"1","load_type":1,"disabled":false}
+        ]);
+        let reversed = json!([
+            {"name":"UnlistedA","version":"1","load_type":1,"disabled":false},
+            {"name":"UnlistedB","version":"1","load_type":1,"disabled":false},
+            {"name":"Alpha","version":"1","load_type":1,"disabled":false},
+            {"name":"alpha","version":"1","load_type":1,"disabled":false}
+        ]);
+        for alphabetical in [true, false] {
+            let mut a = data();
+            a["plugins"] = forward.clone();
+            a["pluginOrder"] = json!(["alpha", "Alpha"]);
+            a["disabled_plugins"] = json!([]);
+            a["hiddenPlugins"] = json!([]);
+            a["sortPlugins"] = json!(alphabetical);
+            let mut b = a.clone();
+            b["plugins"] = reversed.clone();
+            let first = read(&a).await;
+            let second = read(&b).await;
+            let names_first: Vec<&str> = first.plugins().iter().map(|p| p.name.as_str()).collect();
+            let names_second: Vec<&str> = second.plugins().iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(names_first, names_second);
+            if alphabetical {
+                assert_eq!(names_first, ["Alpha", "alpha", "UnlistedA", "UnlistedB"]);
+            } else {
+                // Unlisted plugins sort before listed ones with a total tie-break.
+                assert_eq!(names_first, ["UnlistedA", "UnlistedB", "alpha", "Alpha"]);
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn duplicate_plugin_names_fail_closed_in_wire_and_snapshot_queries() {
+    run(async {
+        let mut dup_values = data();
+        dup_values["plugins"] = json!([
+            {"name":"Same","version":"1","load_type":1,"disabled":false},
+            {"name":"Same","version":"2","load_type":1,"disabled":false}
+        ]);
+        let (mut client, mut peer) = sockets().await;
+        let mut wire = Wire {
+            socket: &mut client,
+            expected: None,
+            observed: false,
+            ignore_unsolicited_lifecycle_events: false,
+        };
+        let server = async {
+            let id = peer.expect("updater/get_version_info", json!([])).await;
+            peer.answer(id, &dup_values["version"]).await;
+            let id = peer.expect("loader/get_plugins", json!([])).await;
+            peer.answer(id, &dup_values["plugins"]).await;
+            peer.closed().await;
+        };
+        let (res, ()) = tokio::join!(async {
+            let out = wire.snapshot().await;
+            drop(client);
+            out
+        }, server);
+        assert_eq!(res, Err(Failure::Invalid));
+
+        // Even a synthetically constructed Snapshot with duplicate names must fail closed.
+        let snapshot = Snapshot::test_snapshot(
+            "v3.3.1",
+            vec![
+                Entry { name: "Same".into(), version: Some("1".into()), hidden: false, disabled: false },
+                Entry { name: "Same".into(), version: Some("2".into()), hidden: false, disabled: false },
+                Entry { name: "Other".into(), version: Some("1".into()), hidden: false, disabled: false },
+            ],
+            false,
+        );
+        assert_eq!(snapshot.plugin_loader_state("Same", Some("1")), PluginLoaderState::NotListed);
+        assert!(!snapshot.lists_consistent_version("Same", "1"));
+        assert!(matches!(snapshot.prepare(&plugin("Same"), Action::Disable), Err(Failure::Unavailable)));
+        assert!(matches!(snapshot.prepare(&plugin("Other"), Action::MoveUp), Err(Failure::Unavailable)));
+        assert_eq!(snapshot.plugin_loader_state("Other", Some("1")), PluginLoaderState::EnabledConsistent);
+    })
+    .await;
+}

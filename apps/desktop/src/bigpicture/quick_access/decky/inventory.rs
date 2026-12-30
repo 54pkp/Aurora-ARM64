@@ -186,6 +186,10 @@ pub(super) fn reorder_saved_order(
     if !displayable(name) || !displayable(neighbor) || name == neighbor {
         return None;
     }
+    let mut seen = std::collections::HashSet::with_capacity(current_names.len());
+    if current_names.iter().any(|&present| displayable(present) && !seen.insert(present)) {
+        return None;
+    }
     let mut merged = sanitize_saved_order(saved_order);
     for &present in current_names {
         if displayable(present) && !merged.iter().any(|existing| existing == present) {
@@ -547,5 +551,14 @@ mod tests {
             "Line\nBreak".into(),
         ];
         assert_eq!(sanitize_saved_order(&dirty), ["Alpha", "Beta"]);
+    }
+
+    #[test]
+    fn reorder_saved_order_rejects_duplicate_plugin_names() {
+        let duplicated = ["Alpha", "Beta", "Alpha"];
+        assert!(reorder_saved_order(&[], &duplicated, 1, true).is_none());
+        assert!(reorder_saved_order(&[], &duplicated, 0, false).is_none());
+        let same_neighbors = ["Alpha", "Alpha", "Beta"];
+        assert!(reorder_saved_order(&[], &same_neighbors, 2, true).is_none());
     }
 }
