@@ -163,12 +163,18 @@
         fn installed_panel_available(base_enabled: bool, copy_live: bool, busy: bool) -> bool {
             base_enabled && copy_live && !busy
         }
-        // The same path, verify ticket and widget can survive a scanner publish.
-        // Disarm the previous gesture before a fresh presentation may arm it.
+        // A read-only local verification can survive a network transition.
+        // Its old input cannot: the operation stamp must also match the
+        // presentation that the player actually saw, not just point geometry.
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-        fn installed_verify_inventory_current(previous: Option<Id>, current: Id) -> bool {
-            previous.is_none_or(|presented| presented == current)
+        fn installed_verify_presentation(
+            inventory: Id, locale: &str, scale: f32, pixels_per_point: f32,
+            connection: impl std::hash::Hash,
+        ) -> Option<Id> {
+            (scale.is_finite() && scale > 0.0 && pixels_per_point.is_finite() && pixels_per_point > 0.0)
+                .then(|| inventory.with((locale, scale.to_bits(), pixels_per_point.to_bits(), connection)))
         }
+
         // The native integrity status and the cross-platform Browse receipt
         // both use this wrapping helper, including outside test builds.
         fn installed_verify_status_galley(p: &egui::Painter, status: &str, width: f32, scale: f32)
@@ -348,13 +354,25 @@
             let first = scope.with((10_u64, InstalledScanState::Idle));
             let pending = scope.with((10_u64, InstalledScanState::Requested));
             let new = scope.with((11_u64, InstalledScanState::Idle));
-            assert!(installed_verify_inventory_current(None, first));
-            assert!(installed_verify_inventory_current(Some(first), first));
-            assert!(!installed_verify_inventory_current(Some(first), pending));
-            assert!(!installed_verify_inventory_current(Some(first), new));
-            assert!(!installed_verify_inventory_current(Some(pending), new));
-            assert!(installed_verify_inventory_current(Some(new), new));
-            assert!(!installed_verify_inventory_current(Some(new), new.with("other-visit")));
+            let live = |inventory, locale, scale, ppp, transport|
+                installed_verify_presentation(inventory, locale, scale, ppp, transport);
+            let prior = live(first, "en", 1.0, 1.0, (1u8, 16u64));
+            assert!(prior.is_some());
+            for changed in [
+                live(pending, "en", 1.0, 1.0, (1, 16)),
+                live(new, "en", 1.0, 1.0, (1, 16)),
+                live(first.with("other-app-or-visit"), "en", 1.0, 1.0, (1, 16)),
+                live(first, "zh-CN", 1.0, 1.0, (1, 16)),
+                live(first, "en", 1.42, 1.0, (1, 16)),
+                live(first, "en", 1.0, 1.5, (1, 16)),
+                live(first, "en", 1.0, 1.0, (2, 16)), // same login, different link
+                live(first, "en", 1.0, 1.0, (1, 17)), // reconnect, same final link
+            ] {
+                assert!(changed.is_some());
+                assert_ne!(prior, changed);
+            }
+            assert!(live(first, "en", f32::NAN, 1.0, (1, 16)).is_none());
+            assert!(live(first, "en", 1.0, 0.0, (1, 16)).is_none());
             let move_id=Id::new("w37-move");
             let verify_id=Id::new("w37-verify");
             let manage_id=Id::new("w37-manage");
@@ -1481,14 +1499,12 @@
                     && !bp.is_lock_screen_active() && !bp.cloud_conflict.is_open()
                     && bp.shortcut_picker.is_none() && !bp.guide_chord_sheet;
                 let ctx = ui.ctx();
-                let inventory_key = panel_key.with("verify-inventory");
-                let current_inventory = scan_scope.with((scan_revision, scan_state));
-                let prior_inventory = ctx.data(|d| d.get_temp::<Id>(inventory_key));
-                let inventory_current = installed_verify_inventory_current(prior_inventory, current_inventory);
-                if ctx.current_pass_index() == 0 && !ctx.will_discard() {
-                    ctx.data_mut(|d| d.insert_temp(inventory_key, current_inventory));
-                }
-                let live = available && fresh && inventory_current && !ctx.will_discard();
+                let state = &f.app.state;
+                let presentation = installed_verify_presentation(
+                    scan_scope.with((scan_revision, scan_state)), locale, s, ctx.pixels_per_point(),
+                    (std::mem::discriminant(&state.link), state.connection_attempt_floor),
+                ).filter(|_| ui.is_visible() && ui.opacity() >= 0.99);
+                let live = available && fresh && !ctx.will_discard();
                 let intent = scoped.as_ref().and_then(|row| manage::install::properties_integrity_intent(row,
                     available && !busy && !running && !op_busy, available));
                 let cancelling = matches!(intent.as_ref(), Some(PropertiesIntegrityIntent::Cancel(..)));
@@ -1504,8 +1520,8 @@
                 });
                 let (activated, target) = draw_action(ui, &mut bp.focus, &mut y, verify_id,
                     t!("Verify this game's files are installed correctly"), caption, reason);
-                if manage::install::properties_integrity_permitted(bp, ui, intent.as_ref(), verify_id,
-                    target, clip, activated, controller_before, live)
+                if manage::install::properties_integrity_permitted(bp, ui, intent.as_ref(), presentation,
+                    verify_id, target, clip, activated, controller_before, live)
                     && let Some(ref request) = intent
                 {
                     if !manage::install::submit_properties_integrity(bp, f, g, request) {

@@ -2056,14 +2056,16 @@ mod tests {
             "if panel_scope_changed {",
             "bp.focus.take_press();",
             "allow_scoped_panel && !retired && !panel_scope_changed && v.copy == copy",
-            "hit && fully_visible(target)",
+            "hit && installed_action_visible(target, clip)",
             "begin_complete_property_row(ui,focus,row,target,clip,move_action_scope(row))",
             "let pressed = move_gesture.map_or(hit.activated, |witness| witness.accept(ui,row,hit.activated));",
-            "pressed && fully_visible(target)",
+            "pressed && installed_action_visible(target, clip)",
             "fully_visible(move_target)",
             "job.wrap.break_anywhere = true",
             "properties_integrity_view(bp, f, g)",
-            "properties_integrity_permitted(bp, ui, intent.as_ref(), verify_id,",
+            "scan_scope.with((scan_revision, scan_state)), locale, s, ctx.pixels_per_point()",
+            "std::mem::discriminant(&state.link), state.connection_attempt_floor",
+            "properties_integrity_permitted(bp, ui, intent.as_ref(), presentation,",
             "submit_properties_integrity(bp, f, g, request)",
         ] {
             assert!(source.contains(&normalize(guard)), "missing Installed Files guard: {guard}");
@@ -2077,7 +2079,9 @@ mod tests {
             "copy.owner == owner && copy.epoch == epoch",
             "integrity_copy_matches(&row.copy, expected, owner, epoch, &volume)",
             "recording_full_rect(rect, stamp.clip)",
-            "p.frame.checked_add(1) == Some(frame) && p.stamp == stamp",
+            "p.stamp.continues(p.frame, frame, &stamp)",
+            "prior_frame.checked_add(1) == Some(frame) && self == current",
+            "let (Some(intent), Some(presentation)) = (intent, presentation) else {",
             "let Some(view) = properties_integrity_view(bp, f, selected) else { return false; };",
             "view.copy == *copy && view.can_start && view.ticket == *old",
             "view.copy == *copy && view.can_cancel && view.ticket.as_ref() == Some(ticket)",
@@ -2123,7 +2127,9 @@ mod tests {
         let clipped=Rect::from_min_max(pos2(0.0,120.0),screen.max);
         let row=Id::unique("w50-synthetic-installed-verify");
         let mut frame=0u64;
-        let mut draw=|intent:&PropertiesIntegrityIntent, clip:Rect, press:bool| {
+        let shown = Id::new("first-verify-presentation");
+        let reflow = shown.with("new-verify-presentation");
+        let mut draw=|intent:&PropertiesIntegrityIntent, clip:Rect, press:bool, presentation:Option<Id>| {
             frame+=1;
             let mut result=None;
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,
@@ -2134,20 +2140,28 @@ mod tests {
                 bp.focus.begin(ui,None,press);
                 let controller_before=bp.focus.controller_press_on(row);
                 let hit=bp.focus.item(ui,row,rect,clip,Place::Page);
-                result=Some(properties_integrity_permitted(&bp,ui,Some(intent),row,rect,clip,
+                result=Some(properties_integrity_permitted(&bp,ui,Some(intent),presentation,row,rect,clip,
                     hit.activated,controller_before,true));
             });
             out.textures_delta.clear();
             result.unwrap()
         };
-        assert!(!draw(&first,screen,false));
-        assert!(draw(&first,screen,true), "real visible exact receipt accepts a fresh A");
-        assert!(!draw(&first,screen,false));
-        assert!(!draw(&changed,screen,true), "same row ID cannot inherit a different login receipt");
-        assert!(!draw(&changed,screen,false));
-        assert!(!draw(&changed,clipped,true), "actual partially clipped control cannot submit");
-        assert!(!draw(&changed,screen,false), "revealing is not confirmation");
-        assert!(draw(&changed,screen,true), "fresh independent edge after exact current geometry");
+        assert!(!draw(&first,screen,false,Some(shown)));
+        assert!(draw(&first,screen,true,Some(shown)), "real visible exact receipt accepts a fresh A");
+        assert!(!draw(&first,screen,false,Some(shown)));
+        assert!(!draw(&changed,screen,true,Some(shown)), "same row ID cannot inherit a different login receipt");
+        assert!(!draw(&changed,screen,false,Some(shown)));
+        assert!(!draw(&changed,clipped,true,Some(shown)), "actual partially clipped control cannot submit");
+        assert!(!draw(&changed,screen,false,Some(shown)), "revealing is not confirmation");
+        assert!(draw(&changed,screen,true,Some(shown)), "fresh independent edge after exact current geometry");
+        assert!(!draw(&changed,screen,false,Some(shown)));
+        assert!(!draw(&changed,screen,true,Some(reflow)), "same geometry must not inherit the old presentation");
+        assert!(!draw(&changed,screen,false,Some(reflow)));
+        assert!(draw(&changed,screen,true,Some(reflow)), "fresh A on the newly presented control works");
+        assert!(!draw(&changed,screen,false,Some(reflow)));
+        assert!(!draw(&changed,screen,true,None), "an unpresented row cannot issue an input receipt");
+        assert!(!draw(&changed,screen,false,Some(reflow)));
+        assert!(draw(&changed,screen,true,Some(reflow)), "fresh A after visible re-entry works");
     }
 
     #[test]
