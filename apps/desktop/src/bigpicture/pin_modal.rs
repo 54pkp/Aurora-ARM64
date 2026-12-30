@@ -116,7 +116,7 @@ pub(crate) enum KeypadCell {
 }
 
 impl KeypadCell {
-    const GRID: [[Self; 3]; 4] = [
+    pub(in crate::bigpicture) const GRID: [[Self; 3]; 4] = [
         [Self::Digit(1), Self::Digit(2), Self::Digit(3)],
         [Self::Digit(4), Self::Digit(5), Self::Digit(6)],
         [Self::Digit(7), Self::Digit(8), Self::Digit(9)],
@@ -1719,9 +1719,11 @@ impl PinLockModal {
         let footer_id = Id::new(("bp-pin-footer", opened_frame,
             std::mem::discriminant(&self.input_mode), self.pin_layout().1,
             ctx.viewport_id(), ctx.pixels_per_point().to_bits()));
+        let aim = PinPointerAim::sample(ui, "bp-pin-host-contact",
+            footer_id.with((pin_rect_key(screen), pin_rect_key(footer), s.to_bits(), steam)), pointer_armed);
         let (clear_clicked, footer_back) = footer_targets.map_or((false, false), |(clear, back)| (
-            pin_footer_clicked(ui, clear, footer_id.with("clear"), pointer_armed),
-            pin_footer_clicked(ui, back, footer_id.with("back"), pointer_armed),
+            pin_footer_clicked(ui, clear, footer_id.with("clear"), aim),
+            pin_footer_clicked(ui, back, footer_id.with("back"), aim),
         ));
         if footer_back {
             nav_sound::play_with_policy(Cue::Back, nav_policy);
@@ -1839,7 +1841,7 @@ impl PinLockModal {
             if !armed { break; }
             // In Numeric mode A acts on the displayed focused cell, not a
             // different one reached earlier in this drained input batch.
-            let focus_reviewed = steam_pin_focus_reviewed(steam, press, self.input_mode, painted_focus, self.focus);
+            let focus_reviewed = pin_focus_reviewed(press, self.input_mode, painted_focus, self.focus);
             let reviewed = entry_ready && layout_reviewed(self) && focus_reviewed;
             if self.quick_pad_back(press) || (!steam && reviewed
                 && matches!((press, self.input_mode, self.focus),
@@ -1938,6 +1940,9 @@ impl PinLockModal {
             return outcome;
         }
 
+        // A physical mode/stage change can replace the native keypad before
+        // paint; do not rebind an old contact to its replacement controls.
+        let aim = if self.pin_layout() == painted_layout && armed { aim } else { PinPointerAim::default() };
         let t_theme = &f.t;
         let card_bg = if steam { palette.card_surface } else { t_theme.surface };
         let card_border = if steam { palette.card_border } else { t_theme.border };
@@ -1956,6 +1961,7 @@ impl PinLockModal {
 
         let native_layout = if self.input_mode == painted_layout.0 { native_layout }
             else { native_pin_layout(screen, s, self.input_mode) };
+        let key_text_scale = super::steam_ui::modals::pin_key_text_scale(ui, s);
         let Some(NativePinLayout { card, inner, scale: s, gap, mode_h, cell_h, confirm_h, minimum, compact }) = native_layout else {
             if screen.is_positive() {
                 super::steam_ui::modals::paint_pin_label(&p, screen, t!("Unavailable"), w::font(14.0), body_fg);
@@ -2056,12 +2062,12 @@ impl PinLockModal {
 
         // Input mode switcher bar (>= 48px height, toggles Numeric 0-9 <-> Quick-PIN gamepad buttons).
         let mode_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), mode_h));
-        let mode_resp = ui.interact(mode_rect, KeypadCell::SwitchMode.id(), Sense::click());
-        if armed && pointer_active && self.focus == painted_focus && mode_resp.hovered()
+        let (mode_hover, mode_click) = aim.target(ui, screen, mode_rect, KeypadCell::SwitchMode.id(), true);
+        if armed && pointer_active && self.focus == painted_focus && mode_hover
             && self.input_mode == PinInputMode::Numeric {
             self.focus = KeypadCell::SwitchMode;
         }
-        if mode_resp.clicked() && armed {
+        if mode_click && armed {
             clicked_cell = Some(KeypadCell::SwitchMode);
         }
         let mode_focused = self.input_mode == PinInputMode::Numeric
@@ -2124,11 +2130,11 @@ impl PinLockModal {
                             KeypadCell::Cancel => true,
                             KeypadCell::Confirm => !locked_out && self.digits.len() >= MIN_PIN_LEN,
                         };
-                        let resp = ui.interact(rect, cell.id(), Sense::click());
-                        if armed && pointer_active && self.focus == painted_focus && resp.hovered() && enabled {
+                        let (hovered, clicked) = aim.target(ui, screen, rect, cell.id(), enabled);
+                        if armed && pointer_active && self.focus == painted_focus && hovered && enabled {
                             self.focus = cell;
                         }
-                        if resp.clicked() && armed {
+                        if clicked && armed {
                             self.focus = cell;
                             clicked_cell = Some(cell);
                         }
@@ -2157,19 +2163,11 @@ impl PinLockModal {
                             KeypadCell::Confirm => t!("Confirm"),
                         };
                         let font = match cell {
-                            KeypadCell::Digit(_) => w::font_bold(22.0 * s),
-                            KeypadCell::Backspace => w::font(20.0 * s),
-                            _ => w::font_semibold(16.0 * s),
+                            KeypadCell::Digit(_) => w::font_bold(22.0 * key_text_scale),
+                            KeypadCell::Backspace => w::font(20.0 * key_text_scale),
+                            _ => w::font_semibold(16.0 * key_text_scale),
                         };
-                        paint::line(
-                            &p,
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            label,
-                            font,
-                            fg,
-                            rect.width() - 8.0 * s,
-                        );
+                        super::steam_ui::modals::paint_pin_label(&p, rect, label, font, fg);
                     }
                 }
                 y + 4.0 * eff_cell_h + 3.0 * gap + gap * 1.25
@@ -2192,17 +2190,14 @@ impl PinLockModal {
                             ),
                             vec2(q_cell_w, eff_cell_h),
                         );
-                        let resp = ui.interact(
-                            rect,
-                            Id::unique(("bp-pin-quick", r_idx, c_idx)),
-                            Sense::click(),
-                        );
-                        if resp.clicked() && armed && can_push {
+                        let (hovered, clicked) = aim.target(ui, screen, rect,
+                            Id::unique(("bp-pin-quick", r_idx, c_idx)), can_push);
+                        if clicked && armed && can_push {
                             clicked_quick_key = Some(key);
                         }
                         let (fill, fg) = if !can_push {
                             (disabled_fill, disabled_fg)
-                        } else if resp.hovered() {
+                        } else if hovered {
                             (focus_fill, focus_fg)
                         } else {
                             (btn_fill, btn_fg)
@@ -2211,7 +2206,7 @@ impl PinLockModal {
                         p.rect_stroke(
                             rect,
                             cell_radius,
-                            Stroke::new(if resp.hovered() { 2.0 } else { 1.0 }, if resp.hovered() { accent } else { card_border }),
+                            Stroke::new(if hovered { 2.0 } else { 1.0 }, if hovered { accent } else { card_border }),
                             StrokeKind::Inside,
                         );
                         paint::line(
@@ -2240,27 +2235,20 @@ impl PinLockModal {
                         pos2(inner.left() + idx as f32 * (util_w + gap), util_y),
                         vec2(util_w, eff_cell_h),
                     );
-                    let resp = ui.interact(rect, cell.id(), Sense::click());
-                    if resp.clicked() && armed {
+                    let (hovered, clicked) = aim.target(ui, screen, rect, cell.id(), enabled);
+                    if clicked && armed {
                         clicked_cell = Some(cell);
                     }
                     let (fill, fg) = if !enabled {
                         (disabled_fill, disabled_fg)
-                    } else if resp.hovered() {
+                    } else if hovered {
                         (focus_fill, focus_fg)
                     } else {
                         (btn_fill, btn_fg)
                     };
                     p.rect_filled(rect, cell_radius, fill);
-                    paint::line(
-                        &p,
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        label,
-                        w::font_semibold(16.0 * s),
-                        fg,
-                        rect.width() - 8.0 * s,
-                    );
+                    super::steam_ui::modals::paint_pin_label(&p, rect, label,
+                        w::font_semibold(16.0 * key_text_scale), fg);
                 }
 
                 y + 3.0 * eff_cell_h + 2.0 * gap + gap * 1.25
@@ -2272,11 +2260,11 @@ impl PinLockModal {
             pos2(inner.left(), confirm_y), vec2(inner.width(), confirm_h),
         ), |l| l.confirm(card));
         let confirm_enabled = !locked_out && self.digits.len() >= MIN_PIN_LEN;
-        let confirm_resp = ui.interact(confirm_rect, KeypadCell::Confirm.id(), Sense::click());
-        if armed && pointer_active && self.focus == painted_focus && confirm_resp.hovered() && confirm_enabled {
+        let (confirm_hover, confirm_click) = aim.target(ui, screen, confirm_rect, KeypadCell::Confirm.id(), confirm_enabled);
+        if armed && pointer_active && self.focus == painted_focus && confirm_hover && confirm_enabled {
             self.focus = KeypadCell::Confirm;
         }
-        if confirm_resp.clicked() && armed {
+        if confirm_click && armed {
             self.focus = KeypadCell::Confirm;
             clicked_cell = Some(KeypadCell::Confirm);
         }
@@ -2394,8 +2382,8 @@ fn pin_keyboard_edits_draft(events: &[egui::Event]) -> bool {
     })
 }
 
-fn steam_pin_focus_reviewed(steam: bool, press: Press, mode: PinInputMode, painted: KeypadCell, current: KeypadCell) -> bool {
-    !steam || !matches!((press, mode), (Press::A, PinInputMode::Numeric)) || painted == current
+fn pin_focus_reviewed(press: Press, mode: PinInputMode, painted: KeypadCell, current: KeypadCell) -> bool {
+    !matches!((press, mode), (Press::A, PinInputMode::Numeric)) || painted == current
 }
 
 fn pin_cancel_pressed(mode: PinInputMode, presses: &[(Press, bool)], escape_pressed: bool) -> bool {
@@ -2568,13 +2556,88 @@ fn pin_footer_targets(footer: Rect, scale: f32) -> Option<(Rect, Rect)> {
     ))
 }
 
-fn pin_footer_clicked(ui: &Ui, rect: Rect, id: Id, armed: bool) -> bool {
-    if !armed || !ui.clip_rect().contains_rect(rect) {
-        return false;
+/// Egui deliberately offers nearby widgets a click in the gutter. A PIN action
+/// needs the entire primary gesture inside the actual painted key instead.
+#[derive(Clone, Copy, Default)]
+pub(in crate::bigpicture) struct PinPointerAim {
+    hover: Option<egui::Pos2>,
+    release: Option<Rect>,
+}
+
+// Collect only the bounds of the pending primary press. A brief excursion
+// into a gutter still invalidates the click even if the pointer returns.
+fn pin_release_path(held: &mut Option<Rect>, events: &[egui::Event], primary_down: bool) -> Option<Rect> {
+    let mut release = None;
+    let mut ambiguous = false;
+    for event in events {
+        match *event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => {
+                ambiguous |= held.is_some() || release.is_some();
+                *held = Some(Rect::from_min_max(pos, pos));
+            }
+            egui::Event::PointerMoved(pos) |
+            egui::Event::Touch { pos, phase: egui::TouchPhase::Move, .. } => {
+                if let Some(path) = held.as_mut() { path.extend_with(pos); }
+            }
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
+                ambiguous |= release.is_some();
+                release = held.take().map(|mut path| { path.extend_with(pos); path });
+            }
+            egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } |
+            egui::Event::WindowFocused(false) => { *held = None; ambiguous = true; }
+            egui::Event::PointerGone => { *held = None; }
+            _ => {}
+        }
     }
-    let geometry = [rect.left().to_bits(), rect.top().to_bits(), rect.right().to_bits(), rect.bottom().to_bits()];
-    ui.interact(rect, id.with(geometry), Sense::click()).clicked_by(egui::PointerButton::Primary)
-        && ui.input(|i| i.pointer.interact_pos().is_some_and(|pos| rect.contains(pos)))
+    if !primary_down || ambiguous { *held = None; }
+    release.filter(|_| !ambiguous)
+}
+
+impl PinPointerAim {
+    pub(in crate::bigpicture) fn sample(ui: &Ui, domain: &'static str, surface: Id, armed: bool) -> Self {
+        let ctx = ui.ctx();
+        let frame = ctx.cumulative_frame_nr();
+        if ctx.current_pass_index() != 0 { return Self::default(); }
+        let key = Id::new((domain, ctx.viewport_id(), ui.layer_id()));
+        // One live bounding box per painter, never a sequence of keys, values
+        // or positions. Do not retain a released gesture in egui memory.
+        type Hold = (u64, Id, Rect);
+        let mut held = ctx.data(|d| d.get_temp::<Hold>(key))
+            .filter(|(last, view, _)| last.checked_add(1) == Some(frame) && *view == surface)
+            .map(|(_, _, path)| path);
+        let aim = ctx.input(|i| {
+            if !armed || !i.focused || i.multi_touch().is_some() {
+                held = None;
+                return Self::default();
+            }
+            let release = pin_release_path(&mut held, &i.events, i.pointer.primary_down());
+            Self { hover: i.pointer.hover_pos(), release }
+        });
+        ctx.data_mut(|d| match held {
+            Some(path) => d.insert_temp(key, (frame, surface, path)),
+            None => d.remove::<Hold>(key),
+        });
+        aim
+    }
+
+    pub(in crate::bigpicture) fn target(self, ui: &Ui, clip: Rect, rect: Rect, id: Id, enabled: bool) -> (bool, bool) {
+        if !enabled || !rect.is_positive() || !clip.contains_rect(rect) || !ui.clip_rect().contains_rect(rect) {
+            return (false, false);
+        }
+        let hit = ui.interact(rect, id, Sense::click());
+        let hover = hit.hovered() && self.hover.is_some_and(|pos| rect.contains(pos));
+        if hover { hit.clone().on_hover_cursor(egui::CursorIcon::PointingHand); }
+        (hover, hit.clicked_by(egui::PointerButton::Primary)
+            && self.release.is_some_and(|path| rect.contains_rect(path)))
+    }
+}
+
+fn pin_rect_key(rect: Rect) -> [u32; 4] {
+    [rect.left().to_bits(), rect.top().to_bits(), rect.right().to_bits(), rect.bottom().to_bits()]
+}
+
+fn pin_footer_clicked(ui: &Ui, rect: Rect, id: Id, aim: PinPointerAim) -> bool {
+    aim.target(ui, ui.clip_rect(), rect, id.with(pin_rect_key(rect)), true).1
 }
 
 fn pin_footer_galley(
@@ -3816,9 +3879,10 @@ mod tests {
                 let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), focused: true, events, ..Default::default()
                 }, |ui| {
+                    let aim = PinPointerAim::sample(ui, "test-pin-footer", Id::new(pin_rect_key(footer)), armed);
                     hits = (
-                        pin_footer_clicked(ui, clear, Id::new("fixture-clear"), armed),
-                        pin_footer_clicked(ui, back, Id::new("fixture-back"), armed),
+                        pin_footer_clicked(ui, clear, Id::new("fixture-clear"), aim),
+                        pin_footer_clicked(ui, back, Id::new("fixture-back"), aim),
                     )
                 });
                 out.textures_delta.clear();
@@ -3885,9 +3949,10 @@ mod tests {
                     ui.set_clip_rect(visible);
                     let (_, footer) = pin_host_layout(screen.intersect(ui.clip_rect()), scale, None);
                     let (clear, back) = pin_footer_targets(footer, scale).unwrap();
+                    let aim = PinPointerAim::sample(ui, "test-pin-footer", Id::new(pin_rect_key(footer)), true);
                     hits = (
-                        pin_footer_clicked(ui, clear, Id::new("w44-pin-clear"), true),
-                        pin_footer_clicked(ui, back, Id::new("w44-pin-back"), true),
+                        pin_footer_clicked(ui, clear, Id::new("w44-pin-clear"), aim),
+                        pin_footer_clicked(ui, back, Id::new("w44-pin-back"), aim),
                     );
                 });
                 out.textures_delta.clear();
@@ -4460,6 +4525,93 @@ mod tests {
     }
 
     #[test]
+    fn w52_pin_large_type_dock_and_drift_use_the_painted_pad_target() {
+        use super::super::steam_skin::SpPalette;
+        use super::super::steam_ui::{modals::{draw_pin_modal_in, PinHostEntrance, PinModalViewSpec}, settings_paint};
+
+        let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 720.0));
+        let dock = Rect::from_min_max(pos2(0.0, 480.0), full.max);
+        let edge = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        let mut type_sizes = Vec::new();
+        for pct in [100, 150] {
+            let ctx = egui::Context::default();
+            settings_paint::publish_native_text_scale(&ctx, pct); // isolated context, no preferences file
+            let mut ctrl = PinLockController::unconfigured();
+            let mut pad = PinLockModal::open(PinModalPurpose::Unlock, 10);
+            assert!(pad.push_digit(0, &ctrl, 10)); // one synthetic token enables Backspace; never submit
+            let paint = |focus, docked: bool, events| {
+                let mut response = None;
+                let out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(full), focused: true, events, ..Default::default()
+                }, |ui| {
+                    if docked { super::super::osk::reserve_keyboard_rect(ui.ctx(), dock); }
+                    let (body, _) = pin_host_layout(full, 1.5, super::super::osk::painted_keyboard_rect(&ctx));
+                    let spec = PinModalViewSpec {
+                        purpose: PinModalPurpose::Unlock, confirm_second_stage: false,
+                        input_mode: PinInputMode::Numeric, entered_len: 1, focused_cell: focus,
+                        locked_out: false, feedback: None, error_shake_elapsed_secs: None,
+                        family: paint::GlyphFamily::SteamDeck,
+                    };
+                    response = Some((body, draw_pin_modal_in(ui, full, body, 1.5, true, &spec,
+                        PinHostEntrance { opened_frame: 0, active: true, allow_motion: false, feedback_scroll: 0.0 })));
+                });
+                let (body, (events, ready)) = response.unwrap();
+                let selected = out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG => Some(r.rect),
+                    _ => None,
+                }).expect("selected keypad action was painted");
+                let mut size = 0.0;
+                for &cell in KeypadCell::GRID.iter().flatten() {
+                    let label = match cell {
+                        KeypadCell::Digit(d) => PinInputKey::Digit(d).label(),
+                        KeypadCell::Backspace => icons::ARROW_LEFT,
+                        KeypadCell::Cancel => t!("Cancel"),
+                        _ => unreachable!(),
+                    };
+                    let (text, rect) = out.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == label => Some((t, s.clip_rect)),
+                        _ => None,
+                    }).expect("grid label");
+                    assert!(body.contains_rect(rect) && (!docked || !rect.intersect(dock).is_positive()));
+                    assert!(!text.galley.elided && rect.expand(0.5)
+                        .contains_rect(text.galley.rect.translate(text.pos.to_vec2())));
+                    if cell == focus {
+                        assert!(rect.min.distance(selected.min) < 0.5 && rect.max.distance(selected.max) < 0.5);
+                        size = text.galley.job.sections[0].format.font_id.size;
+                    }
+                }
+                (events, ready, selected, size)
+            };
+            for docked in [false, true, false] {
+                pad.focus = KeypadCell::Digit(7);
+                paint(pad.focused_cell(), docked, vec![]);
+                let (_, ready, _, size) = paint(pad.focused_cell(), docked, vec![]);
+                assert!(ready);
+                if docked { type_sizes.push(size); }
+                for (motion, wanted) in [(None, KeypadCell::Digit(7)),
+                    (Some(Dir::Down), KeypadCell::Backspace), (Some(Dir::Left), KeypadCell::Cancel)] {
+                    if let Some(dir) = motion { pad.apply_press(Press::Move(dir), &mut ctrl, 10); }
+                    assert_eq!(pad.focused_cell(), wanted);
+                    let (_, _, cell, _) = paint(pad.focused_cell(), docked, vec![]);
+                    let p = pos2(cell.right() - 1.0, cell.center().y);
+                    let gap = pos2(cell.right() + 1.0, p.y);
+                    paint(wanted, docked, vec![egui::Event::PointerMoved(p), edge(p, true)]);
+                    paint(wanted, docked, vec![egui::Event::PointerMoved(gap)]);
+                    assert_eq!(paint(wanted, docked, vec![egui::Event::PointerMoved(p), edge(p, false)]).0.clicked_cell, None,
+                        "a small excursion outside the painted key must not type or cancel");
+                    let middle = cell.center();
+                    paint(wanted, docked, vec![egui::Event::PointerMoved(middle), edge(middle, true)]);
+                    assert_eq!(paint(wanted, docked, vec![edge(middle, false)]).0.clicked_cell, Some(wanted));
+                }
+            }
+        }
+        assert_eq!(type_sizes.len(), 2);
+        assert!(type_sizes[1] > type_sizes[0], "docking must not erase the independent text-size setting");
+    }
+
+    #[test]
     fn w52_pin_keyboard_touch_does_not_dismiss_or_rebind_on_undock() {
         use super::super::steam_ui::modals::{PinHostEntrance, PinModalViewSpec, draw_pin_modal_in};
         let full = Rect::from_min_size(pos2(0., 0.), vec2(960., 720.));
@@ -4649,11 +4801,10 @@ mod tests {
     fn w32_pin_numeric_pad_activation_belongs_to_the_painted_focus() {
         let shown = KeypadCell::Digit(0);
         let moved = KeypadCell::Confirm;
-        assert!(!steam_pin_focus_reviewed(true, Press::A, PinInputMode::Numeric, shown, moved));
-        assert!(steam_pin_focus_reviewed(true, Press::A, PinInputMode::Numeric, moved, moved));
-        assert!(steam_pin_focus_reviewed(true, Press::B, PinInputMode::Numeric, shown, moved));
-        assert!(steam_pin_focus_reviewed(true, Press::A, PinInputMode::QuickPin, shown, moved));
-        assert!(steam_pin_focus_reviewed(false, Press::A, PinInputMode::Numeric, shown, moved));
+        assert!(!pin_focus_reviewed(Press::A, PinInputMode::Numeric, shown, moved));
+        assert!(pin_focus_reviewed(Press::A, PinInputMode::Numeric, moved, moved));
+        assert!(pin_focus_reviewed(Press::B, PinInputMode::Numeric, shown, moved));
+        assert!(pin_focus_reviewed(Press::A, PinInputMode::QuickPin, shown, moved));
     }
 
     #[test]
