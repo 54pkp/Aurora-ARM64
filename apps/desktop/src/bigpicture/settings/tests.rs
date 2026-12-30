@@ -5840,6 +5840,7 @@ fn w52_keyboard_preview_dpad_root_modal_return_and_touch() {
         for (scale, density, text_scale) in [
             (1.0_f32, 1.0_f32, 100),
             (1.42, 1.42, 100),
+            (1.42, 1.5, 100),
             (1.5, 1.0, 100),
             (1.0, 1.0, 150),
         ] {
