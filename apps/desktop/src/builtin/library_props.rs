@@ -41,6 +41,446 @@ const TABS: [(PropTab, &str); 10] = [
 ];
 
 const NOTES_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(600);
+const CLOUD_LIST_PAGE_SIZE: usize = 50;
+
+#[derive(Clone, PartialEq, Eq)]
+struct CloudOrderCache {
+    list_scope: egui::Id,
+    finished: u64,
+    files_len: usize,
+    max_known_time: Option<u64>,
+    min_future_time: Option<u64>,
+    order: Vec<usize>,
+    report_to_sorted: Vec<usize>,
+}
+
+impl CloudOrderCache {
+    fn build(list_scope: egui::Id, report: &model::CloudReport, now_unix: u64) -> Self {
+        let order = super::cloud_browser::date_order(&report.files, now_unix);
+        let mut report_to_sorted = vec![0usize; report.files.len()];
+        for (sorted_pos, &report_idx) in order.iter().enumerate() {
+            if let Some(slot) = report_to_sorted.get_mut(report_idx) {
+                *slot = sorted_pos;
+            }
+        }
+        let max_known_time = report
+            .files
+            .iter()
+            .map(|f| f.time)
+            .filter(|&t| t != 0 && t <= now_unix)
+            .max();
+        let min_future_time = report
+            .files
+            .iter()
+            .map(|f| f.time)
+            .filter(|&t| t > now_unix)
+            .min();
+        Self {
+            list_scope,
+            finished: report.finished,
+            files_len: report.files.len(),
+            max_known_time,
+            min_future_time,
+            order,
+            report_to_sorted,
+        }
+    }
+
+    fn matches(&self, list_scope: egui::Id, report: &model::CloudReport, now_unix: u64) -> bool {
+        self.list_scope == list_scope
+            && self.finished == report.finished
+            && self.files_len == report.files.len()
+            && self.max_known_time.is_none_or(|t| now_unix >= t)
+            && self.min_future_time.is_none_or(|t| now_unix < t)
+    }
+
+    fn total_pages(&self) -> usize {
+        self.order.len().div_ceil(CLOUD_LIST_PAGE_SIZE).max(1)
+    }
+
+    fn page_for_report_row(&self, report_index: usize) -> Option<usize> {
+        self.report_to_sorted
+            .get(report_index)
+            .map(|&sorted_pos| sorted_pos / CLOUD_LIST_PAGE_SIZE)
+    }
+
+    fn page_slice(&self, page: usize) -> &[usize] {
+        let start = page.saturating_mul(CLOUD_LIST_PAGE_SIZE).min(self.order.len());
+        let end = start.saturating_add(CLOUD_LIST_PAGE_SIZE).min(self.order.len());
+        &self.order[start..end]
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct CloudRowDetail {
+    list_scope: egui::Id,
+    raw: String,
+    name: String,
+    size: u64,
+    size_reported: bool,
+    time: u64,
+    unambiguous: bool,
+    origin: egui::Id,
+    opened_frame: u64,
+}
+
+impl CloudRowDetail {
+    fn from_file(
+        list_scope: egui::Id,
+        file: &model::CloudFile,
+        unambiguous: bool,
+        origin: egui::Id,
+        opened_frame: u64,
+    ) -> Self {
+        Self {
+            list_scope,
+            raw: file.raw.clone(),
+            name: file.name.clone(),
+            size: file.size,
+            size_reported: file.size_reported,
+            time: file.time,
+            unambiguous,
+            origin,
+            opened_frame,
+        }
+    }
+
+    fn matches_file(&self, file: &model::CloudFile) -> bool {
+        self.raw == file.raw
+            && self.name == file.name
+            && self.size == file.size
+            && self.size_reported == file.size_reported
+            && self.time == file.time
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CloudListView {
+    cache: Option<CloudOrderCache>,
+    page: usize,
+    scroll_reset: bool,
+    detail: Option<CloudRowDetail>,
+    detail_return_focus: Option<(egui::Id, egui::Id, u64)>,
+    #[cfg(test)]
+    last_rendered_rows: usize,
+    #[cfg(test)]
+    sort_builds: usize,
+    #[cfg(test)]
+    last_detail_buttons: Vec<(String, egui::Id, egui::Rect)>,
+    #[cfg(test)]
+    last_trash_enabled: Vec<(String, bool)>,
+    #[cfg(test)]
+    last_pager_prev: Option<egui::Rect>,
+    #[cfg(test)]
+    last_pager_next: Option<egui::Rect>,
+    #[cfg(test)]
+    last_detail_close_rect: Option<egui::Rect>,
+}
+
+impl CloudListView {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn clear_detail(&mut self) {
+        self.detail = None;
+        self.detail_return_focus = None;
+    }
+
+    fn has_detail(&self) -> bool {
+        self.detail.is_some()
+    }
+
+    fn ensure_order(&mut self, list_scope: egui::Id, report: &model::CloudReport, now_unix: u64) {
+        let rebuild = self
+            .cache
+            .as_ref()
+            .is_none_or(|cache| !cache.matches(list_scope, report, now_unix));
+        if rebuild {
+            if self.cache.as_ref().is_some_and(|c| c.list_scope != list_scope) {
+                self.page = 0;
+                self.scroll_reset = true;
+                self.clear_detail();
+            }
+            self.cache = Some(CloudOrderCache::build(list_scope, report, now_unix));
+            #[cfg(test)]
+            {
+                self.sort_builds += 1;
+            }
+        }
+        let pages = self.cache.as_ref().map_or(1, CloudOrderCache::total_pages);
+        if self.page >= pages {
+            self.page = pages - 1;
+            self.scroll_reset = true;
+        }
+    }
+
+    fn close_detail(&mut self, list_scope: egui::Id, frame: u64, focused: bool) {
+        let detail = self.detail.take();
+        self.detail_return_focus = None;
+        if let Some(detail) = detail
+            && focused
+            && detail.list_scope == list_scope
+        {
+            self.detail_return_focus = Some((list_scope, detail.origin, frame));
+        }
+    }
+
+    fn take_detail_return_focus(
+        &mut self,
+        list_scope: egui::Id,
+        id: egui::Id,
+        frame: u64,
+        focused: bool,
+    ) -> bool {
+        let Some((scope, origin, closed)) = self.detail_return_focus else {
+            return false;
+        };
+        if scope != list_scope || !focused || frame < closed || frame.saturating_sub(closed) > 1 {
+            self.detail_return_focus = None;
+            return false;
+        }
+        if id != origin || frame == closed {
+            return false;
+        }
+        self.detail_return_focus = None;
+        true
+    }
+}
+
+#[cfg_attr(not(any(test, all(target_os = "linux", target_arch = "aarch64"))), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DesktopVerifyTone {
+    Accent,
+    Good,
+    Warn,
+    Dim,
+}
+
+#[cfg_attr(not(any(test, all(target_os = "linux", target_arch = "aarch64"))), allow(dead_code))]
+#[derive(Clone, Debug)]
+enum DesktopVerifyStage<T = client::IntegrityVerifyTicket> {
+    Waiting,
+    Rejected {
+        reason: String,
+    },
+    Running {
+        progress: client::IntegrityVerifyProgress,
+        ticket: T,
+        cancel_sent: bool,
+    },
+    CancelRequested {
+        progress: client::IntegrityVerifyProgress,
+    },
+    Passed {
+        report: local::manage::VerifyReport,
+    },
+    NeedsReview {
+        report: local::manage::VerifyReport,
+    },
+    Cancelled,
+    Failed {
+        reason: String,
+    },
+}
+
+#[cfg_attr(not(any(test, all(target_os = "linux", target_arch = "aarch64"))), allow(dead_code))]
+#[derive(Clone, Debug)]
+struct DesktopScopedVerifyView<T = client::IntegrityVerifyTicket> {
+    status: String,
+    fraction: Option<f32>,
+    cancel_ticket: Option<T>,
+    cancel_button_label: Option<String>,
+    cancel_enabled: bool,
+    manual_review_report: Option<local::manage::VerifyReport>,
+    tone: DesktopVerifyTone,
+}
+
+#[cfg_attr(not(any(test, all(target_os = "linux", target_arch = "aarch64"))), allow(dead_code))]
+fn integrity_verify_fraction(progress: client::IntegrityVerifyProgress) -> Option<f32> {
+    let total = progress.total_bytes.filter(|&total| total > 0)?;
+    Some((progress.done_bytes.min(total) as f64 / total as f64) as f32)
+}
+
+#[cfg_attr(not(any(test, all(target_os = "linux", target_arch = "aarch64"))), allow(dead_code))]
+fn integrity_verify_progress_text(progress: client::IntegrityVerifyProgress) -> (String, Option<f32>) {
+    let fraction = integrity_verify_fraction(progress);
+    let text = match progress.total_bytes.filter(|&n| n > 0) {
+        Some(total) => format!(
+            "{} / {} · {:.0}%",
+            ui::bytes(progress.done_bytes.min(total)),
+            ui::bytes(total),
+            f64::from(fraction.unwrap_or_default()) * 100.0
+        ),
+        None => format!("{} · {}", ui::bytes(progress.done_bytes), t!("Total unknown")),
+    };
+    (text, fraction)
+}
+
+#[cfg_attr(not(any(test, all(target_os = "linux", target_arch = "aarch64"))), allow(dead_code))]
+fn project_desktop_scoped_verify<T: Clone>(
+    stage: DesktopVerifyStage<T>,
+) -> DesktopScopedVerifyView<T> {
+    match stage {
+        DesktopVerifyStage::Waiting => DesktopScopedVerifyView {
+            status: t!("Waiting for verification acceptance").to_owned(),
+            fraction: None,
+            cancel_ticket: None,
+            cancel_button_label: None,
+            cancel_enabled: false,
+            manual_review_report: None,
+            tone: DesktopVerifyTone::Accent,
+        },
+        DesktopVerifyStage::Rejected { reason } => DesktopScopedVerifyView {
+            status: format!(
+                "{}: {}",
+                t!("Verification unavailable"),
+                super::format_generic_io_error(&reason)
+            ),
+            fraction: None,
+            cancel_ticket: None,
+            cancel_button_label: None,
+            cancel_enabled: false,
+            manual_review_report: None,
+            tone: DesktopVerifyTone::Warn,
+        },
+        DesktopVerifyStage::Running {
+            progress,
+            ticket,
+            cancel_sent,
+        } => {
+            let (detail, fraction) = integrity_verify_progress_text(progress);
+            let prefix = if cancel_sent {
+                t!("Cancellation requested. Waiting for confirmation.")
+            } else {
+                t!("Verifying files")
+            };
+            DesktopScopedVerifyView {
+                status: format!("{prefix} · {detail}"),
+                fraction,
+                cancel_ticket: (!cancel_sent).then_some(ticket),
+                cancel_button_label: Some(
+                    if cancel_sent {
+                        t!("Cancelling verification")
+                    } else {
+                        t!("Cancel verification")
+                    }
+                    .to_owned(),
+                ),
+                cancel_enabled: !cancel_sent,
+                manual_review_report: None,
+                tone: DesktopVerifyTone::Accent,
+            }
+        }
+        DesktopVerifyStage::CancelRequested { progress } => {
+            let (detail, fraction) = integrity_verify_progress_text(progress);
+            DesktopScopedVerifyView {
+                status: format!("{} · {detail}", t!("Cancelling verification")),
+                fraction,
+                cancel_ticket: None,
+                cancel_button_label: Some(t!("Cancelling verification").to_owned()),
+                cancel_enabled: false,
+                manual_review_report: None,
+                tone: DesktopVerifyTone::Dim,
+            }
+        }
+        DesktopVerifyStage::Passed { report } => DesktopScopedVerifyView {
+            status: format!(
+                "{}  {} · {}/{}",
+                icons::CHECK,
+                t!("Verification completed"),
+                report.ok,
+                report.files
+            ),
+            fraction: None,
+            cancel_ticket: None,
+            cancel_button_label: None,
+            cancel_enabled: false,
+            manual_review_report: None,
+            tone: DesktopVerifyTone::Good,
+        },
+        DesktopVerifyStage::NeedsReview { report } => DesktopScopedVerifyView {
+            status: format!(
+                "{}  {} · {} missing / {} corrupt / {} unchecked",
+                icons::WARNING,
+                t!("Review required"),
+                report.missing.len(),
+                report.corrupt.len(),
+                report.unchecked_depots.len()
+            ),
+            fraction: None,
+            cancel_ticket: None,
+            cancel_button_label: None,
+            cancel_enabled: false,
+            manual_review_report: Some(report),
+            tone: DesktopVerifyTone::Warn,
+        },
+        DesktopVerifyStage::Cancelled => DesktopScopedVerifyView {
+            status: t!("Verification cancelled").to_owned(),
+            fraction: None,
+            cancel_ticket: None,
+            cancel_button_label: None,
+            cancel_enabled: false,
+            manual_review_report: None,
+            tone: DesktopVerifyTone::Dim,
+        },
+        DesktopVerifyStage::Failed { reason } => DesktopScopedVerifyView {
+            status: format!(
+                "{}: {}",
+                t!("Verification failed"),
+                super::format_generic_io_error(&reason)
+            ),
+            fraction: None,
+            cancel_ticket: None,
+            cancel_button_label: None,
+            cancel_enabled: false,
+            manual_review_report: None,
+            tone: DesktopVerifyTone::Warn,
+        },
+    }
+}
+
+#[cfg_attr(not(any(test, all(target_os = "linux", target_arch = "aarch64"))), allow(dead_code))]
+fn render_desktop_scoped_verify<T: Clone>(
+    ui: &mut Ui,
+    t: &Theme,
+    view: &DesktopScopedVerifyView<T>,
+    mut on_cancel: impl FnMut(T),
+    mut on_manual_review: impl FnMut(&mut Ui, &local::manage::VerifyReport),
+) {
+    let color = match view.tone {
+        DesktopVerifyTone::Accent => t.accent,
+        DesktopVerifyTone::Good => t.play,
+        DesktopVerifyTone::Warn => t.away,
+        DesktopVerifyTone::Dim => t.text_dim,
+    };
+    w::panel(t).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.add(egui::Label::new(w::text_semibold(&view.status, 13.5, color)).wrap());
+        if let Some(fraction) = view.fraction {
+            ui.add_space(4.0);
+            w::progress(ui, t, fraction, ui.available_width());
+        }
+        if let Some(label) = &view.cancel_button_label {
+            ui.add_space(6.0);
+            let clicked = ui
+                .add_enabled_ui(view.cancel_enabled, |ui| {
+                    w::button(ui, t, Some(icons::X), label, w::Kind::Secondary, w::Size::Sm)
+                })
+                .inner
+                .clicked();
+            if clicked
+                && view.cancel_enabled
+                && let Some(ticket) = view.cancel_ticket.clone()
+            {
+                on_cancel(ticket);
+            }
+        }
+        if let Some(report) = &view.manual_review_report {
+            on_manual_review(ui, report);
+        }
+    });
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum NotesSaveStatus {
@@ -285,6 +725,7 @@ pub struct Props {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) dlc_snapshot: Option<(std::path::PathBuf, Option<u64>, std::time::Instant, Arc<std::collections::BTreeSet<AppId>>)>,
     pub(super) browser: super::cloud_browser::Browser,
+    pub(super) cloud_view: CloudListView,
     pub(super) art_picker: ArtworkPicker,
     pub(super) art_visit: Option<u64>,
     pub app: AppId,
@@ -634,10 +1075,12 @@ impl Library {
         let builder = egui::ViewportBuilder::default().with_title(&name).with_inner_size([860.0, 620.0]).with_min_inner_size([700.0, 480.0]);
         let mut close = false;
         ui.ctx().show_viewport_immediate(egui::ViewportId::from_hash_of(("props", app_id)), builder, |ui, _| {
-            // An active cloud confirmation owns Escape. Closing the parent
-            // would discard the verified list instead of returning to its row.
-            let cloud_confirm = self.props.as_ref().is_some_and(|p|
-                p.tab == PropTab::General && p.browser.selection.is_some());
+            // An active cloud confirmation or row detail modal owns Escape.
+            // Closing the parent would discard the verified list instead of returning to its row.
+            let cloud_confirm = self.props.as_ref().is_some_and(|p| {
+                p.tab == PropTab::General
+                    && (p.browser.selection.is_some() || p.cloud_view.has_detail())
+            });
             if ui.input(|i| i.viewport().close_requested() || (!cloud_confirm && i.key_pressed(egui::Key::Escape))) {
                 close = true;
                 return;
@@ -659,6 +1102,7 @@ impl Library {
                                         let _ = p.notes.flush_save(&store);
                                     }
                                     p.browser = Default::default();
+                                    p.cloud_view.reset();
                                     p.art_picker = Default::default();
                                     p.art_visit = None;
                                 }
@@ -723,7 +1167,10 @@ impl Library {
     #[allow(clippy::too_many_arguments)]
     fn tab_cloud(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, name: &str, installed: Option<&InstalledGame>, owned: Option<&OwnedApp>) {
         if owned.and_then(|o| o.cloud.as_ref()).is_none() {
-            if let Some(p) = &mut self.props { p.browser = Default::default(); }
+            if let Some(p) = &mut self.props {
+                p.browser = Default::default();
+                p.cloud_view.reset();
+            }
             return;
         }
         if owned.is_some_and(|a| a.app_id != app) || !self.props.as_ref().is_some_and(|p| p.app == app) {
@@ -836,6 +1283,7 @@ impl Library {
             self.cloud_file_list(ui, t, ctx, app, &g.install_dir);
         } else if let Some(p) = &mut self.props {
             p.browser = Default::default();
+            p.cloud_view.reset();
         }
         ui.add_space(14.0);
         if changed {
@@ -843,9 +1291,39 @@ impl Library {
         }
     }
 
+    pub(crate) fn cloud_exact_time_label(time: u64, now_unix: u64, lang: i18n::Lang) -> String {
+        if Self::cloud_time_is_known(time, now_unix) {
+            ui::utc_timestamp(time, lang, true)
+        } else {
+            t!("Unknown", @lang lang).to_string()
+        }
+    }
+
+    pub(crate) fn cloud_exact_size_label(size: u64, size_reported: bool, lang: i18n::Lang) -> String {
+        let file = model::CloudFile {
+            size,
+            size_reported,
+            ..Default::default()
+        };
+        file.size_for_display()
+            .map_or_else(|| t!("Unknown", @lang lang).to_string(), ui::bytes)
+    }
+
     /// File management uses the native check, never a browser or a sync.
     fn cloud_file_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, dir: &std::path::Path) {
-        use super::cloud_browser::{Readback, RefreshScroll, Selection, date_order, file_size_label, with_file_row};
+        self.cloud_file_list_at(ui, t, ctx, app, dir, now_unix_secs());
+    }
+
+    fn cloud_file_list_at(
+        &mut self,
+        ui: &mut Ui,
+        t: &Theme,
+        ctx: &mut Ctx,
+        app: AppId,
+        dir: &std::path::Path,
+        now_unix: u64,
+    ) {
+        use super::cloud_browser::{Readback, RefreshScroll, Selection, file_size_label, with_file_row};
         let state = ctx.state;
         let report = Self::current_cloud_property_report(state, app, state.cloud.get(&app));
         let live = crate::offline_ui::cloud_live(state);
@@ -855,11 +1333,23 @@ impl Library {
         let Some(props) = self.props.as_mut() else { return };
         if app == 0 || props.app != app {
             props.browser = Default::default();
+            props.cloud_view.reset();
             return;
         }
         let browser = &mut props.browser;
+        let cloud_view = &mut props.cloud_view;
+        #[cfg(test)]
+        {
+            cloud_view.last_rendered_rows = 0;
+            cloud_view.last_detail_buttons.clear();
+            cloud_view.last_trash_enabled.clear();
+            cloud_view.last_pager_prev = None;
+            cloud_view.last_pager_next = None;
+            cloud_view.last_detail_close_rect = None;
+        }
         if !live {
             *browser = Default::default();
+            cloud_view.reset();
             ui.label(w::text(t!("Cloud files are unavailable offline."), 12.5, t.text_dim));
             return;
         }
@@ -869,12 +1359,14 @@ impl Library {
         browser.bind_current(state, app, dir, frame, focused);
         let now = std::time::Instant::now();
         if let Some(wait) = browser.waiting(now) {
+            cloud_view.clear_detail();
             ui.ctx().request_repaint_after(wait);
             ui.label(w::text(t!("Checking cloud files…"), 12.5, t.text_dim));
             return;
         }
         if busy {
             browser.selection = None;
+            cloud_view.clear_detail();
             if state.cloud_syncing.contains(&app) {
                 ui.label(w::text(t!("Syncing…"), 12.5, t.text_dim));
             }
@@ -887,26 +1379,31 @@ impl Library {
         if auto || refresh {
             self.cloud_checked.insert(app);
             if refresh { browser.refresh(now); } else { browser.request(now); }
+            cloud_view.clear_detail();
             ui.ctx().request_repaint();
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(12));
             ctx.send(Command::CloudSync { app_id: app, install_dir: dir.to_path_buf(), mode: client::cloud::Mode::Check, keep_local: vec![], keep_cloud: vec![], then_launch: None });
             return;
         }
         if browser.submitted {
+            cloud_view.clear_detail();
             ui.label(w::text(t!("Refresh the list to check the deletion result."), 12.5, t.text_dim));
             return;
         }
         if browser.failed() || report.is_some_and(|r| !r.errors.is_empty()) {
+            cloud_view.reset();
             ui.label(w::text(t!("Could not check cloud files. Refresh to try again."), 12.5, t.away));
             return;
         }
-        let Some(r) = report.filter(|r| browser.listed_current(state,r)) else {
+        let Some(r) = report.filter(|r| browser.listed_current(state, r)) else {
             browser.selection = None;
+            cloud_view.reset();
             ui.label(w::text(t!("Not verified"), 12.5, t.text_dim));
             return;
         };
         let (Some(scroll_scope), Some(list_scope)) = (browser.scroll_identity(), browser.list_identity()) else {
             browser.selection = None;
+            cloud_view.reset();
             ui.label(w::text(t!("Not verified"), 12.5, t.text_dim));
             return;
         };
@@ -924,6 +1421,7 @@ impl Library {
             });
         }
         if r.files.is_empty() {
+            cloud_view.reset();
             ui.label(w::text(t!("No files in Steam Cloud."), 12.5, t.text_dim));
             return;
         }
@@ -934,6 +1432,9 @@ impl Library {
             let label = t!("Files in the cloud ({n})", n = r.files.len());
             if w::button(ui, t, Some(if open { icons::CARET_DOWN } else { icons::CARET_RIGHT }), &label, w::Kind::Ghost, w::Size::Sm).clicked() {
                 browser.set_open(!open);
+                if !browser.open {
+                    cloud_view.clear_detail();
+                }
             }
             if browser.open {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -944,6 +1445,7 @@ impl Library {
                                 response.request_focus();
                             }
                             if response.clicked() {
+                                cloud_view.clear_detail();
                                 let names = r.files.iter().map(|f| f.raw.clone()).collect();
                                 browser.choose(r, Selection { names, label: t!("all {n} files", n = r.files.len()).to_string(), frame }, response.id);
                             }
@@ -952,29 +1454,103 @@ impl Library {
                 });
             }
         });
-        if !browser.open { return; }
+        if !browser.open {
+            cloud_view.clear_detail();
+            return;
+        }
+        if !focused || browser.selection.is_some() {
+            cloud_view.clear_detail();
+        } else if cloud_view.detail.as_ref().is_some_and(|detail| {
+            detail.list_scope != list_scope || !r.files.iter().any(|f| detail.matches_file(f))
+        }) {
+            cloud_view.clear_detail();
+        }
         ui.label(w::text(t!("Individual file downloads are unavailable. Deleting a cloud file keeps the local copy."), 12.5, t.text_dim));
+        cloud_view.ensure_order(list_scope, r, now_unix);
         let restore = browser.take_refresh_scroll();
-        let now_unix = now_unix_secs();
-        let order = date_order(&r.files, now_unix);
+        match restore {
+            Some(RefreshScroll::Start) => {
+                cloud_view.page = 0;
+                cloud_view.scroll_reset = true;
+            }
+            Some(RefreshScroll::ReportRow(index)) => {
+                if let Some(target_page) = cloud_view.cache.as_ref().and_then(|c| c.page_for_report_row(index))
+                    && cloud_view.page != target_page
+                {
+                    cloud_view.page = target_page;
+                    cloud_view.scroll_reset = true;
+                }
+            }
+            None => {}
+        }
+        let total_pages = cloud_view.cache.as_ref().map_or(1, CloudOrderCache::total_pages);
+        if total_pages > 1 {
+            let cur_page = cloud_view.page;
+            ui.push_id(list_scope.with("cloud-pager"), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                    let prev_resp = ui.add_enabled_ui(focused && cur_page > 0, |ui| {
+                        w::button(ui, t, Some(icons::CARET_LEFT), t!("Previous"), w::Kind::Ghost, w::Size::Sm)
+                    }).inner;
+                    ui.label(w::text(
+                        t!("Page {page} of {pages}", page = cur_page + 1, pages = total_pages),
+                        12.0,
+                        t.text_dim,
+                    ));
+                    let next_resp = ui.add_enabled_ui(focused && cur_page + 1 < total_pages, |ui| {
+                        w::button(ui, t, Some(icons::CARET_RIGHT), t!("Next"), w::Kind::Ghost, w::Size::Sm)
+                    }).inner;
+                    #[cfg(test)]
+                    {
+                        cloud_view.last_pager_prev = Some(prev_resp.rect);
+                        cloud_view.last_pager_next = Some(next_resp.rect);
+                    }
+                    if prev_resp.clicked() {
+                        cloud_view.page = cur_page.saturating_sub(1);
+                        cloud_view.scroll_reset = true;
+                        cloud_view.clear_detail();
+                    } else if next_resp.clicked() {
+                        cloud_view.page = (cur_page + 1).min(total_pages - 1);
+                        cloud_view.scroll_reset = true;
+                        cloud_view.clear_detail();
+                    }
+                });
+            });
+        }
+        let page_indices: Vec<usize> = cloud_view
+            .cache
+            .as_ref()
+            .map(|c| c.page_slice(cloud_view.page).to_vec())
+            .unwrap_or_default();
+        let reset_scroll = std::mem::take(&mut cloud_view.scroll_reset);
         w::panel(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let mut area = egui::ScrollArea::vertical().id_salt(scroll_scope).max_height(260.0);
-            if restore == Some(RefreshScroll::Start) {
+            if restore == Some(RefreshScroll::Start) || (restore.is_none() && reset_scroll) {
                 area = area.vertical_scroll_offset(0.0);
             }
             area.show(ui, |ui| {
                 let mut first_visible = None;
-                for index in order {
+                #[cfg(test)]
+                {
+                    cloud_view.last_rendered_rows = page_indices.len();
+                }
+                for index in page_indices {
                     let f = &r.files[index];
                     let row = with_file_row(ui, list_scope, f, |ui| {
                         let unambiguous = browser.displayed_row_selectable(f);
+                        let inspected = cloud_view
+                            .detail
+                            .as_ref()
+                            .is_some_and(|d| d.list_scope == list_scope && d.matches_file(f));
                         ui.horizontal(|ui| {
                             ui.label(w::text(icons::NOTE, 13.0, t.text_faint));
                             let when = if Self::cloud_time_is_known(f.time, now_unix) { ui::ago(f.time) } else { "—".into() };
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.add_enabled_ui(can_delete && unambiguous, |ui| {
                                     let response = w::icon_button_sized(ui, t, icons::TRASH, &t!("Delete from Steam Cloud"), false, 0, 22.0);
+                                    #[cfg(test)]
+                                    cloud_view.last_trash_enabled.push((f.raw.clone(), response.enabled()));
                                     if response.enabled() && browser.take_return_focus(response.id, frame) {
                                         response.request_focus();
                                         if !ui.clip_rect().contains_rect(response.rect) {
@@ -982,17 +1558,46 @@ impl Library {
                                         }
                                     }
                                     if response.clicked() {
+                                        cloud_view.clear_detail();
                                         browser.choose(r, Selection { names: vec![f.raw.clone()], label: f.name.clone(), frame }, response.id);
                                     }
                                     if !unambiguous { let _ = response.on_disabled_hover_text(t!("Ambiguous cloud path")); }
                                 });
+                                let detail_btn = ui.push_id("row-details", |ui| {
+                                    ui.add_enabled_ui(focused, |ui| {
+                                        w::icon_button_sized(ui, t, icons::INFO, t!("Details"), inspected, 0, 22.0)
+                                    }).inner
+                                }).inner;
+                                #[cfg(test)]
+                                cloud_view.last_detail_buttons.push((f.raw.clone(), detail_btn.id, detail_btn.rect));
+                                if detail_btn.enabled()
+                                    && cloud_view.take_detail_return_focus(list_scope, detail_btn.id, frame, focused)
+                                {
+                                    detail_btn.request_focus();
+                                    if !ui.clip_rect().contains_rect(detail_btn.rect) {
+                                        detail_btn.scroll_to_me(Some(Align::Center));
+                                    }
+                                }
                                 ui.label(w::text(when, 12.0, t.text_faint));
                                 ui.label(w::text(file_size_label(f), 12.0, t.text_dim));
-                                ui.add(egui::Label::new(w::text(&f.name, 12.5, t.text)).truncate())
+                                let name_resp = ui
+                                    .add(egui::Label::new(w::text(&f.name, 12.5, t.text)).truncate().sense(Sense::click()))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_ui(|ui| {
                                         ui.set_max_width(420.0);
                                         Self::cloud_path_detail(ui, t, list_scope.with("row-tooltip"), &f.name);
                                     });
+                                if focused && browser.selection.is_none() && (detail_btn.clicked() || name_resp.clicked()) {
+                                    cloud_view.detail = Some(CloudRowDetail::from_file(
+                                        list_scope,
+                                        f,
+                                        unambiguous,
+                                        detail_btn.id,
+                                        frame,
+                                    ));
+                                    cloud_view.detail_return_focus = None;
+                                    ui.ctx().request_repaint();
+                                }
                             });
                         });
                         if !unambiguous {
@@ -1012,6 +1617,55 @@ impl Library {
                 }
             });
         });
+        if browser.selection.is_none()
+            && let Some(detail) = cloud_view.detail.clone()
+        {
+            let mut close_detail = false;
+            let lang = i18n::language();
+            let exact_time = Self::cloud_exact_time_label(detail.time, now_unix, lang);
+            let exact_size = Self::cloud_exact_size_label(detail.size, detail.size_reported, lang);
+            let content_rect = ui.ctx().content_rect();
+            let modal_w = (content_rect.width() - 88.0).clamp(200.0, 440.0);
+            let path_max_h = if content_rect.height() <= 320.0 { 68.0 } else { 104.0 };
+            let modal = w::modal(ui.ctx(), list_scope.with(("cloud_detail", detail.opened_frame))).show(ui.ctx(), |ui| {
+                ui.set_width(modal_w);
+                ui.label(w::text_bold(t!("Details"), 16.0, t.text));
+                Self::cloud_path_detail_max(
+                    ui,
+                    t,
+                    list_scope.with(("detail-path", detail.opened_frame)),
+                    &detail.name,
+                    path_max_h,
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(w::text_medium(format!("{}:", t!("Modified")), 12.5, t.text_dim));
+                    ui.label(w::text(&exact_time, 12.5, t.text));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(w::text_medium(format!("{}:", t!("Size")), 12.5, t.text_dim));
+                    ui.label(w::text(&exact_size, 12.5, t.text));
+                });
+                if !detail.unambiguous {
+                    ui.label(w::text(t!("Ambiguous cloud path"), 12.0, t.away));
+                }
+                ui.add_space(8.0);
+                let back = w::button(ui, t, None, t!("Close"), w::Kind::Secondary, w::Size::Sm);
+                #[cfg(test)]
+                {
+                    cloud_view.last_detail_close_rect = Some(back.rect);
+                }
+                if frame == detail.opened_frame {
+                    back.request_focus();
+                }
+                close_detail = back.clicked();
+            });
+            if close_detail || modal.should_close() {
+                cloud_view.close_detail(list_scope, frame, focused);
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
         let Some(pick) = &browser.selection else { return };
         let mut cancel = false;
         let mut confirm = false;
@@ -1041,7 +1695,17 @@ impl Library {
     // Keep the exact path fully readable without letting its length push
     // confirmation controls off screen. It is not part of a localized sentence.
     fn cloud_path_detail(ui: &mut Ui, t: &Theme, id: egui::Id, path: &str) -> egui::Rect {
-        egui::ScrollArea::vertical().id_salt(id).max_height(104.0)
+        Self::cloud_path_detail_max(ui, t, id, path, 104.0)
+    }
+
+    fn cloud_path_detail_max(
+        ui: &mut Ui,
+        t: &Theme,
+        id: egui::Id,
+        path: &str,
+        max_height: f32,
+    ) -> egui::Rect {
+        egui::ScrollArea::vertical().id_salt(id).max_height(max_height)
             .auto_shrink([false, true]).show(ui, |ui| {
                 ui.add(egui::Label::new(w::text(path, 13.0, t.text)).wrap());
             }).inner_rect
@@ -1397,12 +2061,86 @@ impl Library {
             ui.add_space(8.0);
             super::super::storage_ui::backup_progress_panel(ui, t, ctx, app, bp);
         }
-        if let Some(d) = ctx.state.downloads.get(&app).filter(|d| d.verifying()) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let scoped_verify_shown = {
+            if let Some(view) = self.resolve_desktop_scoped_verify(ctx, g) {
+                ui.add_space(8.0);
+                let mut cancel_ticket = None;
+                let mut manual_update_library = None;
+                let can_manual_update = !self.is_app_busy(ctx, app) && !ctx.state.download_held(app);
+                render_desktop_scoped_verify(
+                    ui,
+                    t,
+                    &view,
+                    |ticket| cancel_ticket = Some(ticket),
+                    |ui, report| {
+                        if can_manual_update {
+                            for copy in local::odin_verify::manual_targets(app, &ctx.local.installations)
+                                .filter(|copy| {
+                                    copy.library == g.library
+                                        && copy.install_dir == g.install_dir
+                                        && report.applies_to(copy)
+                                })
+                            {
+                                ui.add_space(6.0);
+                                ui.push_id(
+                                    ("odin-scoped-manual-update", ctx.state.steam_id, app, &copy.install_dir),
+                                    |ui| {
+                                        ui.label(w::text(copy.install_dir.display().to_string(), 12.5, t.text_dim).monospace());
+                                        if w::button(ui, t, Some(icons::DOWNLOAD), t!("Update this installation"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                                            manual_update_library = Some(copy.library.clone());
+                                        }
+                                    },
+                                );
+                            }
+                        }
+                    },
+                );
+                if let Some(ticket) = cancel_ticket {
+                    self.cancel_desktop_scoped_verify(ctx, g, ticket);
+                }
+                if let Some(library) = manual_update_library {
+                    self.queue_install(ctx, app, Some(library));
+                }
+                true
+            } else {
+                false
+            }
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let scoped_verify_shown = false;
+
+        if !scoped_verify_shown
+            && let Some((done_bytes, total_bytes)) = ctx
+                .state
+                .downloads
+                .get(&app)
+                .filter(|d| d.verifying())
+                .map(|d| (d.disk_done, (d.disk_total > 0).then_some(d.disk_total)))
+        {
+            let mut cancel_compat = false;
             ui.add_space(8.0);
-            ui.label(w::text(t!("Verifying files…"), 13.5, t.text_dim));
-            w::progress(ui, t, d.fraction(), ui.available_width());
+            w::panel(t).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let (detail, fraction) = integrity_verify_progress_text(client::IntegrityVerifyProgress {
+                    done_bytes,
+                    total_bytes,
+                });
+                ui.label(w::text_semibold(format!("{} · {detail}", t!("Verifying files")), 13.5, t.accent));
+                if let Some(frac) = fraction {
+                    ui.add_space(4.0);
+                    w::progress(ui, t, frac, ui.available_width());
+                }
+                ui.add_space(6.0);
+                if w::button(ui, t, Some(icons::X), t!("Cancel verification"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                    cancel_compat = true;
+                }
+            });
+            if cancel_compat {
+                ctx.send(Command::CancelVerify { app_id: app });
+            }
         }
-        let report = self.reports.get(&app);
+        let report = (!scoped_verify_shown).then(|| self.reports.get(&app)).flatten();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let report = report.filter(|r| r.applies_to(g));
         if let Some(r) = report {
@@ -1436,6 +2174,97 @@ impl Library {
             self.dialog = Some(super::Dialog::Uninstall);
             self.selected = Some(app);
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn resolve_desktop_scoped_verify(
+        &self,
+        ctx: &Ctx,
+        g: &InstalledGame,
+    ) -> Option<DesktopScopedVerifyView> {
+        use client::{IntegrityVerifyOutcome as O, IntegrityVerifyPhase as P};
+        let state = ctx.state;
+        if state.phase != client::state::Phase::LoggedIn
+            || state.account == "demo"
+            || state.steam_id == 0
+            || state.launch_epoch == 0
+            || state.integrity_verify_epoch != Some((state.steam_id, state.launch_epoch))
+        {
+            return None;
+        }
+        let owner = state.steam_id;
+        let epoch = state.launch_epoch;
+        let volume = local::odin_storage::scanned_library(&g.library).ok()?;
+        let snapshot = state.integrity_verify_for(g, &volume);
+        let pending = self.pending_integrity_verify.get(&g.app_id).filter(|r| {
+            r.matches_context(owner, epoch) && r.matches_game(g) && r.matches_volume(&volume)
+        });
+        let rejected_req = pending.or_else(|| {
+            self.rejected_integrity_verify.get(&g.app_id).filter(|r| {
+                r.matches_context(owner, epoch) && r.matches_game(g) && r.matches_volume(&volume)
+            })
+        });
+        let rejected = rejected_req
+            .filter(|req| snapshot.is_none_or(|s| s.ticket.request().attempt() < req.attempt()))
+            .and_then(|req| state.integrity_verify_rejection(req));
+        let stage = if let Some(req) = pending
+            && snapshot.is_none_or(|s| s.ticket.request() != req)
+            && rejected.is_none()
+        {
+            DesktopVerifyStage::Waiting
+        } else if let Some(reason) = rejected {
+            DesktopVerifyStage::Rejected {
+                reason: reason.to_owned(),
+            }
+        } else if let Some(s) = snapshot {
+            match &s.phase {
+                P::Running => DesktopVerifyStage::Running {
+                    progress: s.progress,
+                    ticket: s.ticket.clone(),
+                    cancel_sent: self.integrity_cancel_sent.contains(&s.ticket),
+                },
+                P::CancelRequested => DesktopVerifyStage::CancelRequested {
+                    progress: s.progress,
+                },
+                P::Terminal(O::Passed { report }) => DesktopVerifyStage::Passed {
+                    report: report.clone(),
+                },
+                P::Terminal(O::NeedsReview { report }) => DesktopVerifyStage::NeedsReview {
+                    report: report.clone(),
+                },
+                P::Terminal(O::Cancelled) => DesktopVerifyStage::Cancelled,
+                P::Terminal(O::Failed { reason }) => DesktopVerifyStage::Failed {
+                    reason: reason.clone(),
+                },
+            }
+        } else {
+            return None;
+        };
+        Some(project_desktop_scoped_verify(stage))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn cancel_desktop_scoped_verify(
+        &mut self,
+        ctx: &mut Ctx,
+        g: &InstalledGame,
+        ticket: client::IntegrityVerifyTicket,
+    ) -> bool {
+        let Ok(volume) = local::odin_storage::scanned_library(&g.library) else {
+            return false;
+        };
+        let Some(snapshot) = ctx.state.integrity_verify_for(g, &volume) else {
+            return false;
+        };
+        if snapshot.ticket != ticket
+            || !matches!(snapshot.phase, client::IntegrityVerifyPhase::Running)
+            || self.integrity_cancel_sent.contains(&ticket)
+        {
+            return false;
+        }
+        self.integrity_cancel_sent.push(ticket.clone());
+        ctx.send(Command::CancelVerifyScoped { ticket });
+        true
     }
 
     fn tab_betas(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, installed: Option<&InstalledGame>, owned: Option<&OwnedApp>) {
@@ -1475,8 +2304,23 @@ impl Library {
             let _ = r;
             ui.add_space(6.0);
         }
+        if chosen != previous {
+            if let Some(owner) = self.account.filter(|&o| o != 0 && ctx.state.account != "demo") {
+                let stored = self.games.get(&app).map_or("", |g| g.branch.as_str()).to_owned();
+                if !self.try_set_game_branch(owner, app, &stored, &chosen) {
+                    ctx.toast(t!("Unavailable"));
+                    chosen = self
+                        .games
+                        .get(&app)
+                        .map(|g| g.branch.clone())
+                        .filter(|b| !b.is_empty())
+                        .unwrap_or_else(|| installed_branch.clone());
+                }
+            } else {
+                self.set_game_branch(app, chosen.clone());
+            }
+        }
         let s = self.settings_mut(app);
-        if chosen != previous { s.branch = chosen.clone(); }
         ui.add_space(8.0);
         section(ui, t, t!("Private beta code"), t!("Some betas need a code from the developer."), |ui| {
             ui.add(egui::TextEdit::singleline(&mut s.beta_code).desired_width(260.0).margin(vec2(10.0, 8.0))).with_edit_menu();
@@ -2593,6 +3437,723 @@ mod cloud_quota_tests {
         state.apply(&Event::LaunchEpoch { owner: 7, epoch: 10 });
         state.apply(&Event::CloudReport { report: r, held_launch: None });
         assert_eq!(usage(&state), (None, None));
+    }
+
+    fn collect_painted_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+            egui::epaint::Shape::Vec(children) => {
+                for child in children {
+                    collect_painted_texts(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn all_painted_text(out: &egui::FullOutput) -> String {
+        let mut lines = Vec::new();
+        for clipped in &out.shapes {
+            collect_painted_texts(&clipped.shape, &mut lines);
+        }
+        lines.join("\n")
+    }
+
+    fn find_painted_text_center(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+    ) -> Option<egui::Pos2> {
+        fn visit(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(text) if text.galley.text().contains(needle) => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                egui::epaint::Shape::Vec(children) => children.iter().find_map(|c| visit(c, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| visit(&cs.shape, needle))
+    }
+
+    fn cloud_raw_input(
+        screen: egui::Rect,
+        scale: f32,
+        events: Vec<egui::Event>,
+    ) -> egui::RawInput {
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(scale);
+        input
+    }
+
+    fn key_press(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn tap_events(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn setup_cloud_browser_visit(
+        gui: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
+        screen: egui::Rect,
+        scale: f32,
+        state: &mut State,
+        report: &CloudReport,
+        dir: &std::path::Path,
+        now_unix: u64,
+    ) -> (
+        super::Library,
+        tokio::sync::mpsc::UnboundedReceiver<client::Command>,
+        client::Client,
+    ) {
+        let mut lib = super::Library::default();
+        lib.props = Some(super::Props {
+            app: APP,
+            tab: super::PropTab::General,
+            ..Default::default()
+        });
+        lib.cloud_checked.insert(APP);
+        let theme = ui::Theme::daylight();
+        let local = local::LocalState::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+
+        // Frame 0 binds the visible browser visit without dispatching a Check.
+        let mut out = gui.run_ui(cloud_raw_input(screen, scale, vec![]), |ui| {
+            let mut ctx = extensions::Ctx::new(state, &local, &theme, scale, &client, &mut registry, &mut actions);
+            lib.cloud_file_list_at(ui, &theme, &mut ctx, APP, dir, now_unix);
+        });
+        textures.finish(&mut out);
+
+        let now = std::time::Instant::now();
+        {
+            let browser = &mut lib.props.as_mut().unwrap().browser;
+            browser.request(now);
+            state.apply(&Event::CloudSyncing { app_id: APP });
+            browser.started_scoped(state, APP, now);
+            state.apply(&Event::CloudReport {
+                report: report.clone(),
+                held_launch: None,
+            });
+            browser.finished_scoped(state, report);
+            browser.set_open(true);
+            assert!(browser.listed_current(state, report));
+        }
+        (lib, rx, client)
+    }
+
+    #[test]
+    fn w53_cloud_browse_long_paths_are_readable_without_delete() {
+        use i18n::{Lang, t};
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(490.0, 280.0));
+        let dir = std::path::PathBuf::from("/fixture/steamapps/common/Game");
+        let now_unix = super::now_unix_secs().max(1_735_689_600);
+        // Two timestamps in the exact same "3 days ago" relative bucket, differing only in seconds.
+        let time_a = now_unix - 3 * 86_400 - 11;
+        let time_b = now_unix - 3 * 86_400 - 47;
+        let time_future = now_unix + 3_600;
+        let shared_prefix = "saves/campaign/long_shared_prefix_0123456789abcdef_".repeat(3);
+        let name_a = format!("{shared_prefix}slot_alpha.sav");
+        let name_b = format!("{shared_prefix}slot_beta.sav");
+
+        let make_report = || CloudReport {
+            app_id: APP,
+            finished: now_unix,
+            cloud_files: 6,
+            files: vec![
+                model::CloudFile {
+                    raw: "a//slot_alpha".into(),
+                    name: name_a.clone(),
+                    size: 4096,
+                    time: time_a,
+                    size_reported: true,
+                },
+                model::CloudFile {
+                    raw: "b//slot_beta".into(),
+                    name: name_b.clone(),
+                    size: 4096,
+                    time: time_b,
+                    size_reported: true,
+                },
+                model::CloudFile {
+                    raw: "c//unknown".into(),
+                    name: "unknown_meta.sav".into(),
+                    size: 0,
+                    time: 0,
+                    size_reported: false,
+                },
+                model::CloudFile {
+                    raw: "d//future".into(),
+                    name: "future_clock.sav".into(),
+                    size: 512,
+                    time: time_future,
+                    size_reported: true,
+                },
+                model::CloudFile {
+                    raw: "e1//dup".into(),
+                    name: "ambiguous_dup.sav".into(),
+                    size: 128,
+                    time: time_b - 60,
+                    size_reported: true,
+                },
+                model::CloudFile {
+                    raw: "e2//dup".into(),
+                    name: "ambiguous_dup.sav".into(),
+                    size: 128,
+                    time: time_b - 120,
+                    size_reported: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        for lang in [Lang::SimplifiedChinese, Lang::French, Lang::Russian] {
+            for scale in [1.42f32, 1.5f32] {
+                crate::builtin::with_language(lang, || {
+                    let gui = egui::Context::default();
+                    ui::install_fonts(&gui);
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let theme = ui::Theme::daylight();
+                    let local = local::LocalState::default();
+                    let mut registry = extensions::Registry::default();
+                    let mut actions = Vec::new();
+                    let mut state = fixture(500_000);
+                    let report = make_report();
+                    let (mut lib, mut rx, client) = setup_cloud_browser_visit(
+                        &gui,
+                        &mut textures,
+                        screen,
+                        scale,
+                        &mut state,
+                        &report,
+                        &dir,
+                        now_unix,
+                    );
+
+                    let mut step = |events: Vec<egui::Event>| -> egui::FullOutput {
+                        let mut out = gui.run_ui(cloud_raw_input(screen, scale, events), |ui| {
+                            let mut ctx = extensions::Ctx::new(
+                                &state,
+                                &local,
+                                &theme,
+                                scale,
+                                &client,
+                                &mut registry,
+                                &mut actions,
+                            );
+                            lib.cloud_file_list_at(ui, &theme, &mut ctx, APP, &dir, now_unix);
+                        });
+                        textures.finish(&mut out);
+                        out
+                    };
+
+                    // Initial list render: verify duplicate names remain non-actionable for Delete.
+                    let _ = step(vec![]);
+                    let view = &lib.props.as_ref().unwrap().cloud_view;
+                    assert_eq!(view.last_rendered_rows, 6);
+                    assert!(view.last_trash_enabled.iter().any(|(raw, en)| raw == "a//slot_alpha" && *en));
+                    assert!(view.last_trash_enabled.iter().any(|(raw, en)| raw == "e1//dup" && !*en));
+                    assert!(view.last_trash_enabled.iter().any(|(raw, en)| raw == "e2//dup" && !*en));
+                    let (_, detail_a_id, detail_a_rect) = view
+                        .last_detail_buttons
+                        .iter()
+                        .find(|(raw, _, _)| raw == "a//slot_alpha")
+                        .cloned()
+                        .unwrap();
+                    let (_, detail_b_id, _) = view
+                        .last_detail_buttons
+                        .iter()
+                        .find(|(raw, _, _)| raw == "b//slot_beta")
+                        .cloned()
+                        .unwrap();
+                    let (_, detail_c_id, _) = view
+                        .last_detail_buttons
+                        .iter()
+                        .find(|(raw, _, _)| raw == "c//unknown")
+                        .cloned()
+                        .unwrap();
+                    let (_, detail_d_id, _) = view
+                        .last_detail_buttons
+                        .iter()
+                        .find(|(raw, _, _)| raw == "d//future")
+                        .cloned()
+                        .unwrap();
+                    let (_, detail_e_id, _) = view
+                        .last_detail_buttons
+                        .iter()
+                        .find(|(raw, _, _)| raw == "e1//dup")
+                        .cloned()
+                        .unwrap();
+
+                    // Touch/pointer tap on row A's Details button opens read-only detail with full name + exact UTC seconds.
+                    let _ = step(tap_events(detail_a_rect.center(), true));
+                    let _ = step(tap_events(detail_a_rect.center(), false));
+                    let out_a = step(vec![]);
+                    let text_a = all_painted_text(&out_a);
+                    let utc_a = ui::utc_timestamp(time_a, lang, true);
+                    let utc_b = ui::utc_timestamp(time_b, lang, true);
+                    assert_ne!(utc_a, utc_b);
+                    assert!(text_a.contains(&name_a), "full wrappable path of row A must be readable");
+                    assert!(text_a.contains(&utc_a), "row A detail must show explicit UTC timestamp: {utc_a}");
+                    let close_rect = lib.props.as_ref().unwrap().cloud_view.last_detail_close_rect.unwrap();
+                    assert!(screen.contains_rect(close_rect), "Close button must stay inside 490x280 at {scale}x");
+
+                    // Touch/pointer tap on Close returns focus to row A's Details button without deleting.
+                    let _ = step(tap_events(close_rect.center(), true));
+                    let _ = step(tap_events(close_rect.center(), false));
+                    let _ = step(vec![]);
+                    assert!(!lib.props.as_ref().unwrap().cloud_view.has_detail());
+                    assert_eq!(gui.memory(|m| m.focused()), Some(detail_a_id));
+
+                    // Gamepad/keyboard focus + Enter on row B shows distinct suffix & distinct UTC seconds, Escape returns focus.
+                    gui.memory_mut(|m| m.request_focus(detail_b_id));
+                    let _ = step(vec![]);
+                    let _ = step(vec![key_press(egui::Key::Enter)]);
+                    let out_b = step(vec![]);
+                    let text_b = all_painted_text(&out_b);
+                    assert!(text_b.contains(&name_b), "full wrappable path of row B must be readable");
+                    assert!(text_b.contains(&utc_b), "row B detail must show distinct UTC timestamp: {utc_b}");
+                    assert!(!text_b.contains(&utc_a));
+                    let _ = step(vec![key_press(egui::Key::Escape)]);
+                    let _ = step(vec![]);
+                    assert!(!lib.props.as_ref().unwrap().cloud_view.has_detail());
+                    assert_eq!(gui.memory(|m| m.focused()), Some(detail_b_id));
+
+                    // Zero timestamp & unreported size remain Unknown in details.
+                    gui.memory_mut(|m| m.request_focus(detail_c_id));
+                    let _ = step(vec![]);
+                    let _ = step(vec![key_press(egui::Key::Enter)]);
+                    let out_c = step(vec![]);
+                    let text_c = all_painted_text(&out_c);
+                    assert!(text_c.contains("unknown_meta.sav"));
+                    assert!(text_c.contains(t!("Unknown")));
+                    assert!(!text_c.contains("1970"));
+                    let _ = step(vec![key_press(egui::Key::Escape)]);
+                    let _ = step(vec![]);
+
+                    // Future timestamp remains Unknown in details.
+                    gui.memory_mut(|m| m.request_focus(detail_d_id));
+                    let _ = step(vec![]);
+                    let _ = step(vec![key_press(egui::Key::Enter)]);
+                    let out_d = step(vec![]);
+                    let text_d = all_painted_text(&out_d);
+                    assert!(text_d.contains("future_clock.sav"));
+                    assert!(text_d.contains(t!("Unknown")));
+                    assert!(!text_d.contains(&ui::utc_timestamp(time_future, lang, true)));
+                    let _ = step(vec![key_press(egui::Key::Escape)]);
+                    let _ = step(vec![]);
+
+                    // Ambiguous duplicate row stays readable via details and reports ambiguity, Trash stays disabled.
+                    gui.memory_mut(|m| m.request_focus(detail_e_id));
+                    let _ = step(vec![]);
+                    let _ = step(vec![key_press(egui::Key::Enter)]);
+                    let out_e = step(vec![]);
+                    let text_e = all_painted_text(&out_e);
+                    assert!(text_e.contains("ambiguous_dup.sav"));
+                    assert!(text_e.contains(t!("Ambiguous cloud path")));
+                    let _ = step(vec![key_press(egui::Key::Escape)]);
+                    let _ = step(vec![]);
+
+                    assert!(
+                        rx.try_recv().is_err(),
+                        "read-only cloud browsing and detail inspection must emit zero delete/sync commands"
+                    );
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn w53_cloud_browse_render_count_is_bounded_and_preserves_tail() {
+        use i18n::{Lang, t};
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(490.0, 280.0));
+        let dir = std::path::PathBuf::from("/fixture/steamapps/common/BigCloud");
+        let base_now = super::now_unix_secs().max(1_735_689_600);
+        let future_time = base_now + 120;
+
+        for (total_rows, lang, scale) in [
+            (800usize, Lang::SimplifiedChinese, 1.42f32),
+            (5000usize, Lang::French, 1.5f32),
+            (800usize, Lang::Russian, 1.5f32),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let gui = egui::Context::default();
+                ui::install_fonts(&gui);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let theme = ui::Theme::daylight();
+                let local = local::LocalState::default();
+                let mut registry = extensions::Registry::default();
+                let mut actions = Vec::new();
+                let mut state = fixture(500_000_000);
+
+                // Include known descending times, a future-time boundary entry, and a zero-time tail entry.
+                let mut files = Vec::with_capacity(total_rows);
+                for i in 0..(total_rows - 2) {
+                    files.push(model::CloudFile {
+                        raw: format!("slot//{i:05}.sav"),
+                        name: format!("slot/{i:05}.sav"),
+                        size: 1024 + i as u64,
+                        time: base_now.saturating_sub((i as u64) + 10),
+                        size_reported: true,
+                    });
+                }
+                let future_raw = "slot//future_boundary.sav".to_owned();
+                files.push(model::CloudFile {
+                    raw: future_raw.clone(),
+                    name: "slot/future_boundary.sav".into(),
+                    size: 2048,
+                    time: future_time,
+                    size_reported: true,
+                });
+                let tail_raw = "slot//zzz_tail_zero_time.sav".to_owned();
+                files.push(model::CloudFile {
+                    raw: tail_raw.clone(),
+                    name: "slot/zzz_tail_zero_time.sav".into(),
+                    size: 512,
+                    time: 0,
+                    size_reported: true,
+                });
+                let report = CloudReport {
+                    app_id: APP,
+                    finished: base_now,
+                    cloud_files: files.len() as u32,
+                    files,
+                    ..Default::default()
+                };
+
+                let (mut lib, mut rx, client) = setup_cloud_browser_visit(
+                    &gui,
+                    &mut textures,
+                    screen,
+                    scale,
+                    &mut state,
+                    &report,
+                    &dir,
+                    base_now,
+                );
+
+                let mut step = |now_unix: u64, events: Vec<egui::Event>| -> egui::FullOutput {
+                    let mut out = gui.run_ui(cloud_raw_input(screen, scale, events), |ui| {
+                        let mut ctx = extensions::Ctx::new(
+                            &state,
+                            &local,
+                            &theme,
+                            scale,
+                            &client,
+                            &mut registry,
+                            &mut actions,
+                        );
+                        lib.cloud_file_list_at(ui, &theme, &mut ctx, APP, &dir, now_unix);
+                    });
+                    textures.finish(&mut out);
+                    out
+                };
+
+                // Frame 1 & Frame 2: bounded row construction + sort cache hit on steady frames.
+                let out1 = step(base_now, vec![]);
+                let text1 = all_painted_text(&out1);
+                assert!(text1.contains(&t!("Files in the cloud ({n})", n = total_rows)));
+                {
+                    let view = &lib.props.as_ref().unwrap().cloud_view;
+                    assert_eq!(view.last_rendered_rows, super::CLOUD_LIST_PAGE_SIZE);
+                    assert_eq!(view.sort_builds, 1);
+                    assert_eq!(view.last_detail_buttons[0].0, "slot//00000.sav");
+                }
+                let _ = step(base_now, vec![]);
+                assert_eq!(lib.props.as_ref().unwrap().cloud_view.sort_builds, 1, "steady frame must reuse sort cache");
+                assert_eq!(lib.props.as_ref().unwrap().cloud_view.last_rendered_rows, super::CLOUD_LIST_PAGE_SIZE);
+
+                // Pager Next -> Page 2, Previous -> Page 1, always bounded.
+                let next_rect = lib.props.as_ref().unwrap().cloud_view.last_pager_next.unwrap();
+                let _ = step(base_now, tap_events(next_rect.center(), true));
+                let _ = step(base_now, tap_events(next_rect.center(), false));
+                let _ = step(base_now, vec![]);
+                assert_eq!(lib.props.as_ref().unwrap().cloud_view.page, 1);
+                assert_eq!(lib.props.as_ref().unwrap().cloud_view.last_rendered_rows, super::CLOUD_LIST_PAGE_SIZE);
+                assert_eq!(
+                    lib.props.as_ref().unwrap().cloud_view.last_detail_buttons[0].0,
+                    format!("slot//{:05}.sav", super::CLOUD_LIST_PAGE_SIZE)
+                );
+                let prev_rect = lib.props.as_ref().unwrap().cloud_view.last_pager_prev.unwrap();
+                let _ = step(base_now, tap_events(prev_rect.center(), true));
+                let _ = step(base_now, tap_events(prev_rect.center(), false));
+                let _ = step(base_now, vec![]);
+                assert_eq!(lib.props.as_ref().unwrap().cloud_view.page, 0);
+
+                // Crossing the future-time boundary invalidates the sort cache and promotes the entry to row 0.
+                let _ = step(future_time, vec![]);
+                {
+                    let view = &lib.props.as_ref().unwrap().cloud_view;
+                    assert_eq!(view.sort_builds, 2, "crossing future timestamp boundary must rebuild sort order");
+                    assert_eq!(view.last_detail_buttons[0].0, future_raw);
+                }
+
+                // Refresh anchor targeting the exact tail row jumps directly to the last page & preserves the tail row.
+                let tail_file = report.files.last().unwrap().clone();
+                let now_inst = std::time::Instant::now();
+                let mut refreshed = report.clone();
+                refreshed.finished += 1;
+                refreshed.files.rotate_left(123);
+                {
+                    let browser = &mut lib.props.as_mut().unwrap().browser;
+                    browser.remember_visible_row(&tail_file);
+                    browser.refresh(now_inst);
+                    state.apply(&Event::CloudSyncing { app_id: APP });
+                    browser.started_scoped(&state, APP, now_inst);
+                    state.apply(&Event::CloudReport {
+                        report: refreshed.clone(),
+                        held_launch: None,
+                    });
+                    browser.finished_scoped(&state, &refreshed);
+                }
+                let _ = step(future_time, vec![]);
+                let expected_last_page = total_rows.div_ceil(super::CLOUD_LIST_PAGE_SIZE) - 1;
+                let tail_detail_id = {
+                    let view = &lib.props.as_ref().unwrap().cloud_view;
+                    assert_eq!(view.page, expected_last_page);
+                    assert!(view.last_rendered_rows > 0 && view.last_rendered_rows <= super::CLOUD_LIST_PAGE_SIZE);
+                    let last_entry = view.last_detail_buttons.last().unwrap();
+                    assert_eq!(last_entry.0, tail_raw, "last row on final page must be the exact tail entry");
+                    last_entry.1
+                };
+
+                // Gamepad/keyboard open & close detail on the tail row without deleting or syncing.
+                gui.memory_mut(|m| m.request_focus(tail_detail_id));
+                let _ = step(future_time, vec![]);
+                let _ = step(future_time, vec![key_press(egui::Key::Enter)]);
+                let out_tail = step(future_time, vec![]);
+                let tail_text = all_painted_text(&out_tail);
+                assert!(tail_text.contains("zzz_tail_zero_time.sav"));
+                assert!(tail_text.contains(t!("Unknown")));
+                let _ = step(future_time, vec![key_press(egui::Key::Escape)]);
+                let _ = step(future_time, vec![]);
+                assert!(!lib.props.as_ref().unwrap().cloud_view.has_detail());
+                assert_eq!(gui.memory(|m| m.focused()), Some(tail_detail_id));
+
+                assert!(
+                    rx.try_recv().is_err(),
+                    "bounded paging, cache rebuild, and tail inspection must emit zero delete/sync commands"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn w53_desktop_props_verify_ui_states_cancel_ticket_and_compat_path() {
+        crate::builtin::with_language(i18n::Lang::English, || {
+        use super::{DesktopVerifyStage, project_desktop_scoped_verify, render_desktop_scoped_verify};
+        use client::{Command, IntegrityVerifyProgress as Progress};
+        use i18n::t;
+
+        // 1. Scoped Linux/aarch64 projection: Pending -> Running (unknown & known total) -> CancelRequested -> Terminals & Rejected.
+        let waiting = project_desktop_scoped_verify::<u64>(DesktopVerifyStage::Waiting);
+        assert_eq!(waiting.status, t!("Waiting for verification acceptance"));
+        assert_eq!(waiting.fraction, None);
+        assert!(waiting.cancel_ticket.is_none() && waiting.cancel_button_label.is_none());
+
+        let rejected = project_desktop_scoped_verify::<u64>(DesktopVerifyStage::Rejected {
+            reason: "/private/path/busy".into(),
+        });
+        assert!(rejected.status.contains(t!("Verification unavailable")));
+        assert!(!rejected.status.contains("/private/path"), "raw paths must be redacted");
+        assert_eq!(rejected.fraction, None);
+        assert!(rejected.cancel_ticket.is_none());
+
+        for unknown_total in [None, Some(0)] {
+            let running_unknown = project_desktop_scoped_verify(DesktopVerifyStage::Running {
+                progress: Progress { done_bytes: 2048, total_bytes: unknown_total },
+                ticket: 77u64,
+                cancel_sent: false,
+            });
+            assert!(running_unknown.status.contains(t!("Total unknown")));
+            assert!(!running_unknown.status.contains("0%"), "unknown total must not fabricate 0%");
+            assert_eq!(running_unknown.fraction, None);
+            assert_eq!(running_unknown.cancel_ticket, Some(77));
+            assert_eq!(running_unknown.cancel_button_label.as_deref(), Some(t!("Cancel verification")));
+            assert!(running_unknown.cancel_enabled);
+        }
+
+        let running_known = project_desktop_scoped_verify(DesktopVerifyStage::Running {
+            progress: Progress { done_bytes: 256, total_bytes: Some(1024) },
+            ticket: 77u64,
+            cancel_sent: false,
+        });
+        assert!(running_known.status.contains("25%"));
+        assert_eq!(running_known.fraction, Some(0.25));
+        assert_eq!(running_known.cancel_ticket, Some(77));
+        assert!(running_known.cancel_enabled);
+
+        let running_cancel_sent = project_desktop_scoped_verify(DesktopVerifyStage::Running {
+            progress: Progress { done_bytes: 256, total_bytes: Some(1024) },
+            ticket: 77u64,
+            cancel_sent: true,
+        });
+        assert!(running_cancel_sent.status.contains(t!("Cancellation requested. Waiting for confirmation.")));
+        assert!(running_cancel_sent.cancel_ticket.is_none());
+        assert!(!running_cancel_sent.cancel_enabled);
+
+        let cancel_req = project_desktop_scoped_verify::<u64>(DesktopVerifyStage::CancelRequested {
+            progress: Progress { done_bytes: 512, total_bytes: Some(1024) },
+        });
+        assert!(cancel_req.status.contains(t!("Cancelling verification")));
+        assert!(cancel_req.cancel_ticket.is_none());
+        assert!(!cancel_req.cancel_enabled);
+
+        let passed = project_desktop_scoped_verify::<u64>(DesktopVerifyStage::Passed {
+            report: local::manage::VerifyReport { files: 10, ok: 10, ..Default::default() },
+        });
+        assert!(passed.status.contains(t!("Verification completed")) && passed.status.contains("10/10"));
+        assert!(passed.fraction.is_none() && passed.manual_review_report.is_none());
+
+        let needs_review = project_desktop_scoped_verify::<u64>(DesktopVerifyStage::NeedsReview {
+            report: local::manage::VerifyReport {
+                files: 10,
+                ok: 8,
+                missing: vec!["a.pak".into()],
+                corrupt: vec!["b.pak".into()],
+                ..Default::default()
+            },
+        });
+        assert!(needs_review.status.contains(t!("Review required")));
+        assert!(needs_review.manual_review_report.is_some());
+
+        let cancelled = project_desktop_scoped_verify::<u64>(DesktopVerifyStage::Cancelled);
+        assert_eq!(cancelled.status, t!("Verification cancelled"));
+
+        let failed = project_desktop_scoped_verify::<u64>(DesktopVerifyStage::Failed {
+            reason: "disk error".into(),
+        });
+        assert!(failed.status.contains(t!("Verification failed")));
+
+        // Exercise interactive cancel click & exact ticket emission via headless egui + FrameTextures.
+        let gui = egui::Context::default();
+        ui::install_fonts(&gui);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let theme = ui::Theme::daylight();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 360.0));
+        let mut cancelled_tickets = Vec::new();
+        let mut out0 = gui.run_ui(cloud_raw_input(screen, 1.0, vec![]), |ui| {
+            render_desktop_scoped_verify(ui, &theme, &running_known, |t| cancelled_tickets.push(t), |_, _| {});
+        });
+        textures.finish(&mut out0);
+        let cancel_center = find_painted_text_center(&out0.shapes, t!("Cancel verification")).unwrap();
+        let mut out1 = gui.run_ui(cloud_raw_input(screen, 1.0, tap_events(cancel_center, true)), |ui| {
+            render_desktop_scoped_verify(ui, &theme, &running_known, |t| cancelled_tickets.push(t), |_, _| {});
+        });
+        textures.finish(&mut out1);
+        let mut out2 = gui.run_ui(cloud_raw_input(screen, 1.0, tap_events(cancel_center, false)), |ui| {
+            render_desktop_scoped_verify(ui, &theme, &running_known, |t| cancelled_tickets.push(t), |_, _| {});
+        });
+        textures.finish(&mut out2);
+        assert_eq!(cancelled_tickets, vec![77u64], "Cancel verification must emit exact scoped ticket");
+
+        // Disabled CancelRequested state never emits a duplicate cancel.
+        let mut out3 = gui.run_ui(cloud_raw_input(screen, 1.0, tap_events(cancel_center, true)), |ui| {
+            render_desktop_scoped_verify(ui, &theme, &cancel_req, |t| cancelled_tickets.push(t), |_, _| {});
+        });
+        textures.finish(&mut out3);
+        let mut out4 = gui.run_ui(cloud_raw_input(screen, 1.0, tap_events(cancel_center, false)), |ui| {
+            render_desktop_scoped_verify(ui, &theme, &cancel_req, |t| cancelled_tickets.push(t), |_, _| {});
+        });
+        textures.finish(&mut out4);
+        assert_eq!(cancelled_tickets, vec![77u64]);
+
+        // 2. Compat DownloadPhase::Verifying in tab_files must NOT fall into Installing/Pause/CancelDownload.
+        let compat_gui = egui::Context::default();
+        ui::install_fonts(&compat_gui);
+        let mut compat_textures = crate::test_textures::FrameTextures::default();
+        let mut state = fixture(500_000);
+        state.downloads.insert(
+            APP,
+            model::DownloadStatus {
+                app_id: APP,
+                phase: model::DownloadPhase::Verifying,
+                disk_done: 512,
+                disk_total: 0,
+                ..Default::default()
+            },
+        );
+        let game = model::InstalledGame {
+            app_id: APP,
+            name: "TUNIC".into(),
+            library: "/fixture/lib".into(),
+            install_dir: "/fixture/lib/steamapps/common/TUNIC".into(),
+            size_on_disk: 4096,
+            last_updated: Some(10),
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        let local = local::LocalState {
+            games: vec![game.clone()],
+            ..Default::default()
+        };
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut lib = super::Library::default();
+
+        let mut draw_files = |events: Vec<egui::Event>, st: &State| -> egui::FullOutput {
+            let mut out = compat_gui.run_ui(cloud_raw_input(screen, 1.0, events), |ui| {
+                let mut ctx = extensions::Ctx::new(st, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+                lib.tab_files(ui, &theme, &mut ctx, APP, Some(&game));
+            });
+            compat_textures.finish(&mut out);
+            out
+        };
+
+        let compat_unknown = draw_files(vec![], &state);
+        let compat_text = all_painted_text(&compat_unknown);
+        assert!(!compat_text.contains("Installing"), "Verifying must not fall into Installing");
+        assert!(!compat_text.contains(t!("Pause download")));
+        assert!(!compat_text.contains(t!("Cancel download")));
+        assert!(!compat_text.contains("0%"), "unknown total bytes must not fabricate 0%");
+        assert!(compat_text.contains(t!("Verifying files")));
+        assert!(compat_text.contains(t!("Total unknown")));
+        let compat_cancel_pos = find_painted_text_center(&compat_unknown.shapes, t!("Cancel verification")).unwrap();
+
+        let _ = draw_files(tap_events(compat_cancel_pos, true), &state);
+        let _ = draw_files(tap_events(compat_cancel_pos, false), &state);
+        assert!(
+            matches!(rx.try_recv(), Ok(Command::CancelVerify { app_id }) if app_id == APP),
+            "compat verifying cancel button must send Command::CancelVerify, not CancelDownload"
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Known total in compat Verifying renders percentage.
+        state.downloads.get_mut(&APP).unwrap().disk_total = 1024;
+        let compat_known = draw_files(vec![], &state);
+        let known_text = all_painted_text(&compat_known);
+        assert!(known_text.contains("50%"));
+        assert!(!known_text.contains("Installing"));
+        });
     }
 }
 
