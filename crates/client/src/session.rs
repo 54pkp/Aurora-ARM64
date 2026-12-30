@@ -6916,6 +6916,127 @@ fn ui_w25_region_probe_offline_owner_keeps_capability_but_relogin_retires_old_wo
     assert!(rx.try_recv().is_err());
 }
 
+// The target can be another account: bind the actual viewer and CM, not the
+// profile being read. Only the actor may publish, in order with link changes.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct PlayerGamesOrigin {
+    viewer: SteamId,
+    epoch: u64,
+    generation: u64,
+}
+
+impl PlayerGamesOrigin {
+    fn capture(viewer: SteamId, epoch: u64, generation: u64, live: bool) -> Option<Self> {
+        (live && viewer != 0 && epoch != 0).then_some(Self { viewer, epoch, generation })
+    }
+}
+
+struct PlayerGamesReceipt {
+    origin: PlayerGamesOrigin,
+    steam_id: SteamId,
+    result: Result<Vec<model::PlayerGame>, String>,
+}
+
+impl PlayerGamesReceipt {
+    fn from_reply(origin: PlayerGamesOrigin, steam_id: SteamId, reply: net::Result<CPlayerGetOwnedGamesResponse>) -> Self {
+        let result = match reply {
+            // Steam answers a private profile with an empty reply.
+            Ok(r) if r.game_count.is_none() && r.games.is_empty() => Err("private".to_string()),
+            Ok(r) => Ok(r
+                .games
+                .iter()
+                .map(|g| model::PlayerGame {
+                    app_id: g.appid() as AppId,
+                    name: g.name().to_string(),
+                    playtime_minutes: g.playtime_forever().max(0) as u64,
+                    playtime_2weeks: g.playtime_2weeks().max(0) as u64,
+                    last_played: Some(g.rtime_last_played() as u64).filter(|t| *t > 0),
+                    icon: Some(g.img_icon_url().to_string()).filter(|s| !s.is_empty()),
+                })
+                .collect()),
+            Err(net::Error::EResult(code, _)) if code == eresult::ACCESS_DENIED => Err("private".to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        Self { origin, steam_id, result }
+    }
+
+    fn publish(self, current: Option<PlayerGamesOrigin>, sink: &Sink) {
+        if Some(self.origin) == current {
+            sink(Event::PlayerGames { steam_id: self.steam_id, result: self.result });
+        }
+    }
+}
+
+#[cfg(test)]
+mod w52_owned_games {
+    use super::*;
+
+    fn origin(epoch: u64, generation: u64, link: Link) -> Option<PlayerGamesOrigin> {
+        PlayerGamesOrigin::capture(71, epoch, generation, social_transport(link, 71, 71, true))
+    }
+
+    fn recording() -> (Sink, std::sync::mpsc::Receiver<Event>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (Arc::new(move |event| tx.send(event).unwrap()), rx)
+    }
+
+    fn games(minutes: i32) -> CPlayerGetOwnedGamesResponse {
+        let mut wire = CPlayerGetOwnedGamesResponse { game_count: Some(1), ..Default::default() };
+        wire.games.resize_with(1, Default::default);
+        wire.games[0].appid = Some(42);
+        wire.games[0].playtime_forever = Some(minutes);
+        wire
+    }
+
+    #[test]
+    fn fresh_target_rows_zero_and_private_keep_their_original_meaning() {
+        let current = origin(8, 0, Link::Online);
+        let (sink, rx) = recording();
+        let deliver = |reply| PlayerGamesReceipt::from_reply(current.unwrap(), 72, reply).publish(current, &sink);
+        deliver(Ok(games(17)));
+        assert!(matches!(rx.try_recv(), Ok(Event::PlayerGames { steam_id: 72, result: Ok(rows) })
+            if rows.len() == 1 && rows[0].app_id == 42 && rows[0].playtime_minutes == 17));
+        deliver(Ok(CPlayerGetOwnedGamesResponse { game_count: Some(0), ..Default::default() }));
+        assert!(matches!(rx.try_recv(), Ok(Event::PlayerGames { result: Ok(rows), .. }) if rows.is_empty()));
+        for reply in [Ok(CPlayerGetOwnedGamesResponse::default()), Err(net::Error::EResult(eresult::ACCESS_DENIED, String::new()))] {
+            deliver(reply);
+            assert!(matches!(rx.try_recv(), Ok(Event::PlayerGames { result: Err(e), .. }) if e == "private"));
+        }
+        deliver(Err(net::Error::Timeout));
+        assert!(matches!(rx.try_recv(), Ok(Event::PlayerGames { result: Err(e), .. }) if e == net::Error::Timeout.to_string()));
+    }
+
+    #[test]
+    fn offline_or_unauthenticated_has_no_publishable_snapshot() {
+        let old = origin(8, 0, Link::Online).unwrap();
+        let (sink, rx) = recording();
+        for blocked in [origin(8, 0, Link::Offline),
+            PlayerGamesOrigin::capture(71, 8, 0, social_transport(Link::Online, 71, 72, true)),
+            PlayerGamesOrigin::capture(71, 8, 0, social_transport(Link::Online, 71, 71, false))] {
+            assert!(blocked.is_none());
+            PlayerGamesReceipt::from_reply(old, 72, Ok(games(9))).publish(blocked, &sink);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn same_owner_reconnect_discards_old_success_and_errors_after_fresh_publish() {
+        let old = origin(8, 0, Link::Online).unwrap();
+        let new = origin(9, 2, Link::Online).unwrap();
+        let (sink, rx) = recording();
+        let mut state = crate::State::default();
+        PlayerGamesReceipt::from_reply(new, 71, Ok(games(90))).publish(Some(new), &sink);
+        state.apply(&rx.try_recv().unwrap());
+        for current in [Some(new), origin(8, 1, Link::Online), origin(9, 0, Link::Online),
+            PlayerGamesOrigin::capture(73, 8, 0, true)] {
+            PlayerGamesReceipt::from_reply(old, 71, Ok(games(1))).publish(current, &sink);
+            PlayerGamesReceipt::from_reply(old, 71, Ok(CPlayerGetOwnedGamesResponse::default())).publish(current, &sink);
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(state.player_games.get(&71), Some(Ok(rows)) if rows.len() == 1 && rows[0].playtime_minutes == 90));
+    }
+}
+
 // Capture the actual viewer separately from the target profile, before any
 // web authentication or detached I/O. A successful public fallback and a
 // denial/error have the same lifetime as the originating request.
@@ -10023,6 +10144,7 @@ async fn online(
     let (cloud_tx, mut cloud_rx) = mpsc::unbounded_channel();
     let (region_probe_tx, mut region_probe_rx) = mpsc::unbounded_channel::<crate::RegionProbeReceipt>();
     let mut region_probes = RegionProbeGate::default();
+    let (player_games_tx, mut player_games_rx) = mpsc::channel::<PlayerGamesReceipt>(16);
     let (quota_tx, mut quota_rx) = mpsc::unbounded_channel::<(
         crate::cloud::PropertiesQuotaTicket, cloud_policy::Permit, crate::cloud::PropertiesQuotaOutcome
     )>();
@@ -10872,6 +10994,9 @@ async fn online(
                     let scope = st.properties_quota_scope(&ticket);
                     sink(properties_quota_readout_event(ticket, result, scope, &st.auto_cloud, &permit));
                 }
+            }
+            Some(receipt) = player_games_rx.recv() => {
+                receipt.publish(st.player_games_origin(), sink);
             }
             Some(receipt) = region_probe_rx.recv() => {
                 region_probes.finish(receipt, st.me, st.launch_epoch, sink);
@@ -12997,7 +13122,7 @@ async fn online(
                 Some(Command::LoadSupportTicket { id, url }) => st.support_ticket(id, url, sink),
                 Some(Command::CancelListing { ticket: _, listing_id }) => st.cancel_listing(listing_id, sink),
                 Some(Command::CancelBuyOrder { ticket: _, order_id }) => st.cancel_buy_order(order_id, sink),
-                Some(Command::LoadPlayerGames { steam_id, language }) => st.load_player_games(steam_id, language, sink),
+                Some(Command::LoadPlayerGames { steam_id, language }) => st.load_player_games(steam_id, language, &player_games_tx, sink),
                 Some(Command::LoadAchievementProgress { app_ids }) => st.load_achievement_progress(app_ids, sink),
                 Some(Command::LoadAchievements { app_id, language }) => {
                     let reply = achievement_reads.begin(app_id, &language, false, sink);
@@ -17217,8 +17342,17 @@ impl Online {
         });
     }
 
-    fn load_player_games(&self, steam_id: SteamId, language: String, sink: &Sink) {
-        let (conn, sink) = (self.conn.clone(), sink.clone());
+    fn player_games_origin(&self) -> Option<PlayerGamesOrigin> {
+        PlayerGamesOrigin::capture(self.me, self.launch_epoch, self.generation, self.live_social())
+    }
+
+    fn load_player_games(&self, steam_id: SteamId, language: String, replies: &mpsc::Sender<PlayerGamesReceipt>, sink: &Sink) {
+        let Some(origin) = self.player_games_origin() else {
+            // Same transport error as the disconnected CM; no remote read.
+            sink(Event::PlayerGames { steam_id, result: Err(net::Error::Disconnected.to_string()) });
+            return;
+        };
+        let (conn, replies) = (self.conn.clone(), replies.clone());
         tokio::spawn(async move {
             let req = CPlayerGetOwnedGamesRequest {
                 steamid: Some(steam_id),
@@ -17227,25 +17361,8 @@ impl Online {
                 language: Some(language),
                 ..Default::default()
             };
-            let result = match conn.call::<_, CPlayerGetOwnedGamesResponse>("Player.GetOwnedGames#1", &req).await {
-                // Steam answers a private profile with an empty reply.
-                Ok(r) if r.game_count.is_none() && r.games.is_empty() => Err("private".to_string()),
-                Ok(r) => Ok(r
-                    .games
-                    .iter()
-                    .map(|g| model::PlayerGame {
-                        app_id: g.appid() as AppId,
-                        name: g.name().to_string(),
-                        playtime_minutes: g.playtime_forever().max(0) as u64,
-                        playtime_2weeks: g.playtime_2weeks().max(0) as u64,
-                        last_played: Some(g.rtime_last_played() as u64).filter(|t| *t > 0),
-                        icon: Some(g.img_icon_url().to_string()).filter(|s| !s.is_empty()),
-                    })
-                    .collect()),
-                Err(net::Error::EResult(code, _)) if code == eresult::ACCESS_DENIED => Err("private".to_string()),
-                Err(e) => Err(e.to_string()),
-            };
-            sink(Event::PlayerGames { steam_id, result });
+            let reply = conn.call::<_, CPlayerGetOwnedGamesResponse>("Player.GetOwnedGames#1", &req).await;
+            let _ = replies.send(PlayerGamesReceipt::from_reply(origin, steam_id, reply)).await;
         });
     }
 
