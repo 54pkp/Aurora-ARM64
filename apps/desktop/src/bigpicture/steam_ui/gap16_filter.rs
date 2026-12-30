@@ -1,6 +1,7 @@
 //! Production F3 sheet for the ordinary All Games and Installed grids. The
 //! real tab and facets decide selection; geometry uses responsive design units.
 use super::*;
+#[path = "gap16_filter/language_names.rs"]
 mod language_names;
 
 const INK: Color32 = Color32::from_rgb(196, 199, 201);
