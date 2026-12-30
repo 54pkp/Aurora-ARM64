@@ -350,7 +350,11 @@ const OFFLINE: &[(&str, [&str; 5])] = &[
     ("AppHub_Nav_All", ["All", "全部", "Все", "Toutes", "Todo"]),
     ("AppType_4", ["Tools", "工具", "Инструменты", "Outils", "Herramientas"]),
     ("Button_Cancel", ["Cancel", "取消", "Отмена", "Annuler", "Cancelar"]),
+    ("Button_Manage", ["Manage", "管理", "Управление", "Gérer", "Administrar"]),
     ("Button_Update", ["Update", "更新", "Обновить", "Mettre à jour", "Actualizar"]),
+    ("ChatFilterType_AllowProfanity", ["Allow strong profanity, but filter slurs", "允许脏话，但过滤侮辱性文字", "Показывать ругательства, но скрывать оскорбления", "Autoriser les obscénités, mais filtrer les insultes", "Permitir las palabrotas, pero ocultar los insultos"]),
+    ("ChatFilterType_Disabled", ["Do not filter strong profanity or slurs", "不要过滤脏话或侮辱性文字", "Показывать ругательства и оскорбления", "Ne filtrer ni les obscénités ni les insultes", "No ocultar ni palabrotas ni insultos"]),
+    ("ChatFilterType_Enabled", ["Filter strong profanity and slurs with \"♥♥♥\" or \"***\"", "以“♥♥♥”或“***”过滤脏话和侮辱性文字", "Заменять ругательства и оскорбления на «♥♥♥» или «***»", "Filtre les obscénités et insultes avec «\u{a0}♥♥♥\u{a0}» ou «\u{a0}***\u{a0}».", "Ocultar las palabrotas y los insultos con «♥♥♥» o «***»"]),
     ("Clear", ["Clear", "清除", "Очистить", "Effacer", "Borrar"]),
     ("DisplayStatus_DownloadFailed", ["Download Failed", "下载失败", "Ошибка загрузки", "Échec du téléchargement", "Error en la descarga"]),
     ("Downloads_AutoUpdates_Enabled", ["Auto-updates enabled", "已启用自动更新", "Автообновления включены", "Mises à jour automatiques activées", "Actualizaciones automáticas activadas"]),
@@ -404,6 +408,7 @@ const OFFLINE: &[(&str, [&str; 5])] = &[
     ("Playtime_TwoWeeks_Minutes", ["%1$s mins played recently", "最近游戏时间：%1$s 分钟", "%1$s мин. за последнее время", "A joué %1$s minutes récemment", "Durante %1$s\u{a0}min"]),
     ("SearchPlaceholder", ["Search for games or profiles...", "搜索游戏或个人资料……", "Поиск по играм или профилям...", "Rechercher des jeux ou des profils…", "Buscar juegos o perfiles..."]),
     ("ServerBrowser_Friends", ["Friends", "好友", "Друзья", "Contacts", "Amigos"]),
+    ("Settings_InGame_ChatFiltering", ["Chat Filtering", "聊天过滤", "Фильтрация чата", "Filtre de chat", "Filtrado de chat"]),
     ("StartPage_Library", ["Library", "库", "Библиотека", "Bibliothèque", "Biblioteca"]),
     ("StartPage_Store", ["Store", "商店", "Магазин", "Magasin", "Tienda"]),
     ("StoreLink_Label", ["Store", "商店", "Магазин", "Magasin", "Tienda"]),
@@ -655,6 +660,45 @@ mod tests {
                 assert_eq!(resolve(&installed, lang, token, "missing"), "fixture installed override");
             }
         }
+    }
+
+    #[test]
+    fn w53_chat_filter_tokens_resolve_offline_in_five_languages_and_keep_installed_precedence() {
+        assert!(OFFLINE.windows(2).all(|rows| rows[0].0 < rows[1].0));
+        let empty = Catalog::new();
+        for token in [
+            "#Button_Manage",
+            "#ChatFilterType_Enabled",
+            "#ChatFilterType_AllowProfanity",
+            "#ChatFilterType_Disabled",
+            "#Settings_InGame_ChatFiltering",
+        ] {
+            let en = resolve(&empty, Lang::English, token, "missing");
+            assert_ne!(en, "missing", "en: {token}");
+            assert!(!en.starts_with('#'), "en: {token}");
+            let installed = Catalog::from([(token_key(token).to_owned(), "installed override".to_owned())]);
+            for lang in Lang::ALL {
+                let value = resolve(&empty, lang, token, "missing");
+                assert_ne!(value, "missing", "{}: {token}", lang.code());
+                assert!(!value.starts_with('#'), "{}: {token}", lang.code());
+                if lang != Lang::English {
+                    assert_ne!(value, en, "{}: {token} must not fall back to English", lang.code());
+                }
+                assert_eq!(resolve(&installed, lang, token, "missing"), "installed override");
+            }
+        }
+        assert_eq!(
+            resolve(&empty, Lang::SimplifiedChinese, "#ChatFilterType_Enabled", "missing"),
+            "以“♥♥♥”或“***”过滤脏话和侮辱性文字"
+        );
+        assert_eq!(
+            resolve(&empty, Lang::SimplifiedChinese, "#ChatFilterType_AllowProfanity", "missing"),
+            "允许脏话，但过滤侮辱性文字"
+        );
+        assert_eq!(
+            resolve(&empty, Lang::SimplifiedChinese, "#ChatFilterType_Disabled", "missing"),
+            "不要过滤脏话或侮辱性文字"
+        );
     }
 
     #[test]
