@@ -1,6 +1,7 @@
 //! Regression coverage for the settings shell and its domain modules.
 
 use super::*;
+use crate::test_textures::FrameTextures;
 use super::system::{gap2_clock_at, gap2_system_clock_slot, gap2_timezone_row, system_update_summary_rows};
 
 fn w24_mode_snapshot(generation:u64, current:dock_profile::OutputMode, automatic:bool) -> dock_profile::ModeSnapshot {
@@ -127,6 +128,7 @@ fn steam_settings_title_is_rail_local_and_actual_split_is_280() {
     assert!(narrow.rail.width() <= 600.0 * 0.34 && narrow.content_w > 0.0);
 
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let mut out = ctx.run_ui(
         egui::RawInput { screen_rect: Some(view), ..Default::default() },
         |ui| {
@@ -135,7 +137,7 @@ fn steam_settings_title_is_rail_local_and_actual_split_is_280() {
             paint_unavailable_settings_category(ui.painter(), row, t!("Cloud"), 1.0, view.width());
         },
     );
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     assert!(!out.shapes.iter().any(|shape| matches!(
         &shape.shape, egui::Shape::Text(text) if text.galley.job.text.as_str() == t!("Settings")
     )), "Steam rail has no separate Settings caption");
@@ -295,6 +297,7 @@ fn w50_reader_compact_geometry_and_same_travel_survive_zoom_and_clips() {
 fn w50_reader_paints_one_label_full_rail_and_real_disabled_readback_without_value_caption() {
     use crate::bigpicture::steam_skin::SpPalette;
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let scale = 1.42;
     let card = Rect::from_min_size(pos2(100.0, 80.0), vec2(1007.0 * scale, 48.0 * scale));
     let slider = WideSlider { kind: WideSliderKind::Reader, steps: 101, enabled: true };
@@ -308,7 +311,7 @@ fn w50_reader_paints_one_label_full_rail_and_real_disabled_readback_without_valu
             field = paint_settings_wide_slider(ui.painter(), card, WideSlider { enabled, ..slider },
                 0.5, label, "50% fixture value", "fixture status", false, scale, true);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let geometry = primitives::compute_sp_slider_geometry(field, 0.5, scale);
         let rail = Rect::from_min_max(pos2(field.left(),geometry.track.top()), pos2(field.right(),geometry.track.bottom()));
         let fill = Rect::from_min_max(rail.min, pos2(geometry.handle_center.x, rail.bottom()));
@@ -368,13 +371,14 @@ fn w16_settings_slider_geometry_uses_one_thumb_inset_and_does_not_move_the_endpo
 #[test]
 fn w16_brightness_paints_a_sun_without_borrowing_a_font_glyph() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let rect = Rect::from_min_size(pos2(510.0, 194.0), vec2(1357.0, 140.0));
     let center = pos2(550.85, 289.0);
     let mut result = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0))), ..Default::default() }, |ui| {
         let slider = WideSlider { kind: WideSliderKind::Brightness, steps: 96, enabled: true };
         paint_settings_wide_slider(ui.painter(), rect, slider, 0.47, "Brightness", "47%", "", false, 1.9, true);
     });
-    result.textures_delta.clear();
+    textures.finish(&mut result);
     let rays = result.shapes.iter().filter(|s| matches!(&s.shape,
         egui::Shape::LineSegment { points, .. } if (points[0] - center).length() < 13.0));
     assert_eq!(rays.count(), 8);
@@ -385,6 +389,7 @@ fn w16_brightness_paints_a_sun_without_borrowing_a_font_glyph() {
 #[test]
 fn w16_controller_actions_are_compact_and_paint_once_without_covering_device_names() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let row = Rect::from_min_size(pos2(510.0, 262.0), vec2(1357.0, 122.0));
     let f = settings_action_field(row, 1.9).unwrap();
     assert!((f.button.left() - 1540.2).abs() < 0.01);
@@ -397,7 +402,7 @@ fn w16_controller_actions_are_compact_and_paint_once_without_covering_device_nam
         let title = p.layout_no_wrap("Test controller".into(), w::font(16.0 * 1.9), Color32::WHITE);
         SettingsPageLayout::paint_settings_action_field(p, f, "G", &title, Color32::WHITE, "Test input", false, 1.9);
     });
-    result.textures_delta.clear();
+    textures.finish(&mut result);
     assert_eq!(result.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r)
         if r.rect == f.button && r.fill == super::super::steam_skin::SpPalette::SURFACE_TRANSLUCENT_15)).count(), 1);
     assert!(result.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
@@ -554,6 +559,7 @@ fn w52_chat_font_preferences_are_stable_numeric_and_only_one_real_radio_selected
 #[test]
 fn w17_display_adjustment_has_only_the_compact_real_action_ink() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let row = Rect::from_min_size(pos2(510.0, 445.0), vec2(1357.0, 121.0));
     let f = settings_action_field(row, 1.9).unwrap();
     let caption = "Adjust Display Colors";
@@ -564,7 +570,7 @@ fn w17_display_adjustment_has_only_the_compact_real_action_ink() {
         let empty = p.layout_no_wrap(String::new(), w::font(16.0 * 1.9), Color32::WHITE);
         SettingsPageLayout::paint_settings_action_field(p, f, "G", &empty, Color32::WHITE, caption, false, 1.9);
     });
-    result.textures_delta.clear();
+    textures.finish(&mut result);
     let texts:Vec<_> = result.shapes.iter().filter_map(|s| match &s.shape {
         egui::Shape::Text(t) if !t.galley.job.text.is_empty() => Some(t.galley.job.text.as_str()),
         _ => None,
@@ -651,12 +657,13 @@ fn w18_steam_rail_uses_one_reference_scale_for_pixels_and_navigation_slots() {
 #[test]
 fn w18_steam_settings_rail_and_pane_meet_without_a_painted_vertical_seam() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
     let layout = steam_settings_layout(view, 430.0 / 240.0);
     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
         paint_steam_settings_columns(ui.painter(), layout);
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
         if r.rect == layout.rail && r.fill == steam_skin_settings::COLOR_RAIL_BG)));
     assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
@@ -691,6 +698,7 @@ fn w08_dropdown_label_never_crosses_selector_at_narrow_width_or_zoom() {
 #[test]
 fn w12_closed_selector_matches_the_measured_steam_control_and_clips_text() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
     let row = Rect::from_min_size(pos2(40.0, 75.0), vec2(600.0, 64.0));
     let box_rect = settings_dropdown_box(row, 1.0, settings_dropdown_columns(row.width(), 1.0, 250.0));
@@ -702,7 +710,7 @@ fn w12_closed_selector_matches_the_measured_steam_control_and_clips_text() {
         paint_settings_dropdown_box(ui.painter(), box_rect, text, false, 1.0);
         paint_settings_dropdown_box(ui.painter(), other, "Focused", true, 1.0);
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
         if r.rect == box_rect && r.fill == Color32::from_rgb(68, 70, 77))));
     assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
@@ -749,6 +757,7 @@ fn w15_aurora_extensions_use_a_compact_column_not_a_full_system_selector() {
 #[test]
 fn w15_compact_selector_uses_the_same_clip_and_anchor_on_narrow_and_large_viewports() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 900.0));
     let value = "An exceptionally long localized virtual controller target label";
     for (logical_w, scale, focused) in [(120.0, 1.0, false), (720.0, 1.8, true)] {
@@ -762,7 +771,7 @@ fn w15_compact_selector_uses_the_same_clip_and_anchor_on_narrow_and_large_viewpo
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_settings_dropdown_box(ui.painter(), box_rect, value, focused, scale);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let fill = if focused { Color32::WHITE } else { Color32::from_rgb(68, 70, 77) };
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
             if r.rect == box_rect && r.fill == fill)));
@@ -818,6 +827,7 @@ fn w19_described_row_pitch_aligns_to_the_keyboard_reference_without_squeezing_co
 #[test]
 fn w19_wide_selector_calibrates_but_keeps_narrow_value_and_caret_separate() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 360.0));
     let row = Rect::from_min_size(pos2(10.0, 30.0), vec2(240.0, 96.0));
     let layout = settings_dropdown_layout(row.width(), 1.5, 250.0);
@@ -830,7 +840,7 @@ fn w19_wide_selector_calibrates_but_keeps_narrow_value_and_caret_separate() {
     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
         paint_settings_dropdown_box(ui.painter(), r, "A long localized label", false, layout.paint_scale);
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     let (_, caret) = out.shapes.iter().find_map(|s| match &s.shape {
         egui::Shape::Path(caret) if s.clip_rect == r && caret.closed && caret.points.len() == 3 => Some((s,caret)),
         _ => None,
@@ -844,7 +854,7 @@ fn w19_wide_selector_calibrates_but_keeps_narrow_value_and_caret_separate() {
 /// opener. A fresh A/Enter on a later visible frame is the action, not the
 /// edge that entered the page or closed a previous overlay.
 fn prime_visible_settings_rows(
-    ctx: &egui::Context, bp: &mut BigPicture, screen: Rect, clip: Rect,
+    ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture, screen: Rect, clip: Rect,
     selected: Id, rows: &[(Id, Rect)],
 ) {
     bp.focus.current = Some(selected);
@@ -863,7 +873,7 @@ fn prime_visible_settings_rows(
         bp.focus.end(&[selected], selected);
         assert_eq!(bp.focus.current, Some(selected));
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
 
 #[test]
@@ -871,6 +881,7 @@ fn steam_listed_settings_real_picker_selects_exact_option_and_discards_stale_sou
     use super::super::Press;
 
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
     let row = Rect::from_min_size(pos2(370.0, 125.0), vec2(610.0, 56.0));
     let source = Id::unique(("bp-set-row", GENERAL, "test-listed-option"));
@@ -915,7 +926,7 @@ fn steam_listed_settings_real_picker_selects_exact_option_and_discards_stale_sou
                 }
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let painted: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
             _ => None,
@@ -1020,6 +1031,7 @@ fn virtual_storage_root(ctx: &egui::Context, receipt: Instant) -> (BigPicture, V
 fn m5_storage_top_apps_host_both_skins_keep_one_app_global_manage_and_return() {
     for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let now = Instant::now();
         let (mut bp, mut roots) = virtual_storage_root(&ctx, now);
         bp.skin.set_skin(skin);
@@ -1054,7 +1066,7 @@ fn m5_storage_top_apps_host_both_skins_keep_one_app_global_manage_and_return() {
         let previous_slot = std::cell::Cell::new(Some("previous SD copy"));
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 640.0));
         let row = Rect::from_min_size(pos2(220.0, 100.0), vec2(430.0, 64.0));
-        prime_visible_settings_rows(&ctx, &mut bp, screen, screen, id, &[(id, row)]);
+        prime_visible_settings_rows(&ctx, &mut textures, &mut bp, screen, screen, id, &[(id, row)]);
         let mut output = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() }, |ui| {
             bp.focus.begin(ui, None, true);
             assert!(bp.focus.item(ui, id, row, screen, Place::Bar).activated);
@@ -1063,7 +1075,7 @@ fn m5_storage_top_apps_host_both_skins_keep_one_app_global_manage_and_return() {
                 assert_eq!(previous_slot.take(), Some("previous SD copy"));
             }));
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert!(previous_slot.get().is_none());
         assert_eq!(bp.page(), Page::GameManage(42));
         assert!(bp.settings.storage_detail_parent.is_none());
@@ -1079,7 +1091,7 @@ fn m5_storage_top_apps_host_both_skins_keep_one_app_global_manage_and_return() {
             // The unrelated explicit per-library path is still its own
             // typed route. A lost/mismatched receipt must not redirect it.
             roots.reverse(); // Restore the example's visible drive order for this independent route.
-            virtual_storage_pick_second(&ctx, &mut bp, &roots, now);
+            virtual_storage_pick_second(&ctx, &mut textures, &mut bp, &roots, now);
             assert!(storage_details_open(&bp));
             let picked = bp.settings.storage_detail_parent.as_ref().unwrap().selected.clone();
             assert!(storage_details_view(&bp.settings, &roots, now, &picked).is_some());
@@ -1097,7 +1109,7 @@ fn virtual_storage_rows(bp: &BigPicture, roots: &[PathBuf], now: Instant) -> Vec
         .map(|entry| storage_details_entry_row(receipt, entry, "Steam Library")).collect()).unwrap_or_default()
 }
 
-fn virtual_storage_pick_second(ctx: &egui::Context, bp: &mut BigPicture, roots: &[PathBuf], now: Instant) {
+fn virtual_storage_pick_second(ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture, roots: &[PathBuf], now: Instant) {
     let mut rows = virtual_storage_rows(bp, roots, now);
     assert_eq!(rows.len(), 2);
     let second = rows.pop().unwrap();
@@ -1112,7 +1124,7 @@ fn virtual_storage_pick_second(ctx: &egui::Context, bp: &mut BigPicture, roots: 
     let mut token = Some(token);
     let first = Rect::from_min_size(pos2(180.0, 100.0), egui::vec2(400.0, 50.0));
     let second = first.translate(egui::vec2(0.0, 85.0));
-    prime_visible_settings_rows(ctx, bp, view, view, root_id,
+    prime_visible_settings_rows(ctx, textures, bp, view, view, root_id,
         &[(storage_details::entry_id(&roots[0]), first), (root_id, second)]);
     let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(view), ..Default::default() }, |ui| {
         bp.focus.begin(ui, None, true);
@@ -1121,15 +1133,16 @@ fn virtual_storage_pick_second(ctx: &egui::Context, bp: &mut BigPicture, roots: 
         bp.settings.last_row_index = Some(5);
         assert!(enter_storage_details(bp, roots, now, token.take().unwrap()));
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
 
 #[test]
 fn m5_storage_details_host_selects_actual_second_row_and_restores_b_focus_scroll() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let now = Instant::now();
     let (mut bp, roots) = virtual_storage_root(&ctx, now);
-    virtual_storage_pick_second(&ctx, &mut bp, &roots, now);
+    virtual_storage_pick_second(&ctx, &mut textures, &mut bp, &roots, now);
     let picked = bp.settings.storage_detail_parent.as_ref().unwrap().selected.clone();
     for reorder in [false, true] {
         let presented = if reorder { vec![roots[1].clone(), roots[0].clone()] } else { roots.clone() };
@@ -1156,9 +1169,10 @@ fn m5_storage_details_host_selects_actual_second_row_and_restores_b_focus_scroll
 #[test]
 fn m5_storage_details_host_replacement_removal_ambiguity_and_pending_do_not_retarget() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let now = Instant::now();
     let (mut bp, roots) = virtual_storage_root(&ctx, now);
-    virtual_storage_pick_second(&ctx, &mut bp, &roots, now);
+    virtual_storage_pick_second(&ctx, &mut textures, &mut bp, &roots, now);
     let selected = bp.settings.storage_detail_parent.as_ref().unwrap().selected.clone();
     assert!(storage_details_view(&bp.settings, &roots[..1], now, &selected).is_none());
     let duplicate = vec![roots[1].clone(), roots[1].clone()];
@@ -1184,6 +1198,7 @@ fn m5_storage_details_host_replacement_removal_ambiguity_and_pending_do_not_reta
             draw_cached_storage_details(&mut bp, ui, screen, 20.0, 1.0, &roots, changed);
         },
     );
+    textures.finish(&mut output);
     fn contains(shape: &egui::Shape, value: &str) -> bool {
         match shape {
             egui::Shape::Text(text) => text.galley.job.text.contains(value),
@@ -1194,7 +1209,6 @@ fn m5_storage_details_host_replacement_removal_ambiguity_and_pending_do_not_reta
     assert!(output.shapes.iter().any(|shape| contains(&shape.shape, t!("Storage changed"))),
         "an obsolete receipt exposes the specific stale-storage reason");
     assert!(!output.shapes.iter().any(|shape| contains(&shape.shape, "Same game title")));
-    output.textures_delta.clear();
     bp.back(2.0);
     apply_storage_transition_focus(&mut bp);
     check_storage_return_row(&mut bp, &[]);
@@ -1205,9 +1219,10 @@ fn m5_storage_details_host_replacement_removal_ambiguity_and_pending_do_not_reta
 #[test]
 fn m5_storage_details_host_real_breadcrumb_pointer_does_not_write_or_leave_storage() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let now = Instant::now();
     let (mut bp, roots) = virtual_storage_root(&ctx, now);
-    virtual_storage_pick_second(&ctx, &mut bp, &roots, now);
+    virtual_storage_pick_second(&ctx, &mut textures, &mut bp, &roots, now);
     apply_storage_transition_focus(&mut bp);
     let view = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 640.0));
     let mut draw = |events| {
@@ -1218,7 +1233,7 @@ fn m5_storage_details_host_real_breadcrumb_pointer_does_not_write_or_leave_stora
                 draw_cached_storage_details(&mut bp, ui, view, 20.0, 1.0, &roots, now);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     };
     draw(vec![]);
     let pos = ctx.read_response(storage_details::back_id()).expect("actual breadcrumb rect").rect.center();
@@ -1247,7 +1262,7 @@ fn virtual_bluetooth_overview_root(ctx: &egui::Context) -> BigPicture {
     bp
 }
 
-fn virtual_bluetooth_overview_enter(ctx: &egui::Context, bp: &mut BigPicture) {
+fn virtual_bluetooth_overview_enter(ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture) {
     let rows = settings_rows_for_skin(bp, vec![Row::Button {
         key: "bt-scan".into(), icon: icons::SEARCH, label: "Synthetic legacy scan".into(),
         danger: false, checked: false, act: act(|_, _, _| panic!("root Bluetooth action invoked")),
@@ -1261,7 +1276,7 @@ fn virtual_bluetooth_overview_enter(ctx: &egui::Context, bp: &mut BigPicture) {
     assert_eq!(entry, bluetooth_overview::entry_id());
     let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(820.0, 680.0));
     let row = Rect::from_min_size(pos2(220.0, 90.0), vec2(420.0, 64.0));
-    prime_visible_settings_rows(ctx, bp, screen, screen, entry, &[(entry, row)]);
+    prime_visible_settings_rows(ctx, textures, bp, screen, screen, entry, &[(entry, row)]);
     let mut output = ctx.run_ui(
         egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() },
         |ui| {
@@ -1270,7 +1285,7 @@ fn virtual_bluetooth_overview_enter(ctx: &egui::Context, bp: &mut BigPicture) {
             assert!(enter_bluetooth_overview(bp));
         },
     );
-    output.textures_delta.clear();
+    textures.finish(&mut output);
     assert!(bp.settings.bluetooth_overview_parent.is_some());
     assert_eq!(bp.page(), Page::Settings);
 }
@@ -1278,8 +1293,9 @@ fn virtual_bluetooth_overview_enter(ctx: &egui::Context, bp: &mut BigPicture) {
 #[test]
 fn m5_bluetooth_overview_host_a_enters_and_one_b_restores_exact_root_state() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let mut bp = virtual_bluetooth_overview_root(&ctx);
-    virtual_bluetooth_overview_enter(&ctx, &mut bp);
+    virtual_bluetooth_overview_enter(&ctx, &mut textures, &mut bp);
     assert!(!enter_bluetooth_overview(&mut bp));
     apply_bluetooth_transition_focus(&mut bp);
     assert_eq!(bp.focus.current, Some(bluetooth_overview::back_id()));
@@ -1296,7 +1312,7 @@ fn m5_bluetooth_overview_host_a_enters_and_one_b_restores_exact_root_state() {
     assert_ne!(bp.page(), Page::Settings);
 
     let mut bp = virtual_bluetooth_overview_root(&ctx);
-    virtual_bluetooth_overview_enter(&ctx, &mut bp);
+    virtual_bluetooth_overview_enter(&ctx, &mut textures, &mut bp);
     bp.back(2.0); // direct/footer Back routes through the same layer
     assert_eq!(bp.page(), Page::Settings);
     assert!(bp.settings.bluetooth_overview_parent.is_none());
@@ -1312,8 +1328,9 @@ fn m5_bluetooth_overview_host_a_enters_and_one_b_restores_exact_root_state() {
 #[test]
 fn m5_bluetooth_overview_host_painter_drains_inherited_probe_without_inventing_observations() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let mut bp = virtual_bluetooth_overview_root(&ctx);
-    virtual_bluetooth_overview_enter(&ctx, &mut bp);
+    virtual_bluetooth_overview_enter(&ctx, &mut textures, &mut bp);
     apply_bluetooth_transition_focus(&mut bp);
 
     let now = Instant::now();
@@ -1361,6 +1378,7 @@ fn m5_bluetooth_overview_host_painter_drains_inherited_probe_without_inventing_o
             assert!(show_bluetooth_overview(&mut bp, ui, screen, 20.0, 1.0, now + Duration::from_secs(8)));
         },
     );
+    textures.finish(&mut output);
     fn has_text(shape: &egui::Shape, value: &str) -> bool {
         match shape {
             egui::Shape::Text(text) => text.galley.job.text.contains(value),
@@ -1372,7 +1390,6 @@ fn m5_bluetooth_overview_host_painter_drains_inherited_probe_without_inventing_o
     assert!(output.shapes.iter().any(|shape| has_text(&shape.shape, t!("Unknown"))));
     assert!(!output.shapes.iter().any(|shape| has_text(&shape.shape, "02:00:00:00:00:11")
         || has_text(&shape.shape, "Synthetic hidden Bluetooth identity")));
-    output.textures_delta.clear();
     let (at, drained) = bp.settings.bt_cache.as_ref().unwrap();
     assert_eq!(*at, captured_at);
     assert_eq!(drained.sampled_at, Some(captured_at));
@@ -1394,7 +1411,7 @@ fn m5_bluetooth_overview_host_painter_drains_inherited_probe_without_inventing_o
             bp.focus.begin(ui, None, false);
             assert!(show_bluetooth_overview(&mut bp, ui, screen, 20.0, 1.0, now + Duration::from_secs(8)));
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
     assert!(bp.settings.bluetooth_overview_parent.is_none());
     apply_bluetooth_transition_focus(&mut bp);
@@ -1559,7 +1576,7 @@ fn virtual_network_root(ctx: &egui::Context) -> BigPicture {
     bp
 }
 
-fn virtual_network_enter(ctx: &egui::Context, bp: &mut BigPicture) {
+fn virtual_network_enter(ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture) {
     let projected = settings_rows_for_skin(bp, Vec::new(), true);
     let Some(Row::Button { key, act: Act::EnterNetworkDetails, .. }) = projected.first() else {
         panic!("missing actual Internet root action");
@@ -1568,7 +1585,7 @@ fn virtual_network_enter(ctx: &egui::Context, bp: &mut BigPicture) {
     let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 640.0));
     let row = Rect::from_min_size(pos2(220.0, 100.0), egui::vec2(380.0, 64.0));
     let entry = network_details::entry_id();
-    prime_visible_settings_rows(ctx, bp, screen, screen, entry, &[(entry, row)]);
+    prime_visible_settings_rows(ctx, textures, bp, screen, screen, entry, &[(entry, row)]);
     let mut output = ctx.run_ui(
         egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() },
         |ui| {
@@ -1578,7 +1595,7 @@ fn virtual_network_enter(ctx: &egui::Context, bp: &mut BigPicture) {
             assert!(enter_network_details(bp));
         },
     );
-    output.textures_delta.clear();
+    textures.finish(&mut output);
     assert!(network_details_open(bp));
     assert_eq!(bp.page(), Page::Settings);
 }
@@ -1586,8 +1603,9 @@ fn virtual_network_enter(ctx: &egui::Context, bp: &mut BigPicture) {
 #[test]
 fn m5_network_details_host_back_consumes_one_active_layer_and_restores_original_targets() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let mut bp = virtual_network_root(&ctx);
-    virtual_network_enter(&ctx, &mut bp);
+    virtual_network_enter(&ctx, &mut textures, &mut bp);
     apply_network_transition_focus(&mut bp);
     assert_eq!(bp.focus.current, Some(network_details::back_id()));
     assert!(consume_active_settings_back(&mut bp));
@@ -1603,7 +1621,7 @@ fn m5_network_details_host_back_consumes_one_active_layer_and_restores_original_
 
     // Independent direct footer/programmatic Back goes to the same owner.
     let mut bp = virtual_network_root(&ctx);
-    virtual_network_enter(&ctx, &mut bp);
+    virtual_network_enter(&ctx, &mut textures, &mut bp);
     bp.back(2.0);
     assert_eq!(bp.page(), Page::Settings);
     assert!(!network_details_open(&bp));
@@ -1612,8 +1630,9 @@ fn m5_network_details_host_back_consumes_one_active_layer_and_restores_original_
 #[test]
 fn m5_network_details_host_draws_breadcrumb_routes_only_back_and_never_builds_old_rows() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let mut bp = virtual_network_root(&ctx);
-    virtual_network_enter(&ctx, &mut bp);
+    virtual_network_enter(&ctx, &mut textures, &mut bp);
     let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 640.0));
     let fake_dns = vec!["192.0.2.53".to_string()];
     let snapshot = network_details::CachedNetwork {
@@ -1636,6 +1655,7 @@ fn m5_network_details_host_draws_breadcrumb_routes_only_back_and_never_builds_ol
             draw_cached_network_details(&mut bp, ui, screen, 20.0, 1.0, &snapshot);
         },
     );
+    textures.finish(&mut output);
     fn contains(shape: &egui::Shape, value: &str) -> bool {
         match shape {
             egui::Shape::Text(text) => text.galley.job.text.contains(value),
@@ -1644,7 +1664,6 @@ fn m5_network_details_host_draws_breadcrumb_routes_only_back_and_never_builds_ol
         }
     }
     assert!(!output.shapes.iter().any(|shape| contains(&shape.shape, "192.0.2.")));
-    output.textures_delta.clear();
     assert!(!network_details_open(&bp));
     assert_eq!(bp.page(), Page::Settings);
     apply_network_transition_focus(&mut bp);
@@ -1674,7 +1693,7 @@ fn virtual_position_host(ctx: &egui::Context, mode: OskPositionMode) -> BigPictu
     bp
 }
 
-fn virtual_position_open(ctx: &egui::Context, bp: &mut BigPicture) {
+fn virtual_position_open(ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture) {
     let Row::Choice { key, .. } = osk_position_row(&bp.settings.osk_prefs, i18n::language()) else {
         panic!("real Keyboard position row missing");
     };
@@ -1682,18 +1701,18 @@ fn virtual_position_open(ctx: &egui::Context, bp: &mut BigPicture) {
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 740.0));
     let id = Id::unique(("bp-set-row", KEYBOARD, key.as_str()));
     assert_eq!(id, osk_position_dropdown::root_focus_id());
-    prime_visible_settings_rows(ctx, bp, screen, screen, id, &[(id, rect)]);
+    prime_visible_settings_rows(ctx, textures, bp, screen, screen, id, &[(id, rect)]);
     let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() }, |ui| {
         bp.focus.begin(ui, None, true);
         let hit = bp.focus.item(ui, id, rect, screen, Place::Bar);
         assert!(try_open_osk_position_row(bp, ctx, &key, rect.intersect(screen).is_positive(), hit.activated));
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     assert!(bp.settings.osk_position_dropdown.is_open());
 }
 
 fn virtual_position_frame(
-    ctx: &egui::Context, bp: &mut BigPicture, mut presses: Vec<(super::super::Press, bool)>,
+    ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture, mut presses: Vec<(super::super::Press, bool)>,
     events: Vec<egui::Event>, writes: &mut Vec<OskPositionMode>,
 ) {
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 740.0));
@@ -1703,16 +1722,16 @@ fn virtual_position_frame(
         bp.focus.pause_frame();
         resolve_osk_position_dropdown(bp, ui, screen, 1.0, &frame, |prefs| writes.push(prefs.position));
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
 
 fn virtual_position_select(
-    ctx: &egui::Context, bp: &mut BigPicture, target: OskPositionMode,
+    ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture, target: OskPositionMode,
     writes: &mut Vec<OskPositionMode>,
 ) {
     use super::super::Press;
-    virtual_position_open(ctx, bp);
-    virtual_position_frame(ctx, bp, vec![], vec![], writes);
+    virtual_position_open(ctx, textures, bp);
+    virtual_position_frame(ctx, textures, bp, vec![], vec![], writes);
     let index = OskPositionMode::ALL.iter().position(|&mode| mode == target).unwrap();
     let pos = ctx.read_response(Id::unique(("sp-dropdown-opt", t!("Keyboard position"), index)))
         .expect("real option response").rect.center();
@@ -1722,9 +1741,9 @@ fn virtual_position_select(
             pressed, modifiers: egui::Modifiers::NONE },
     ];
     let before = writes.len();
-    virtual_position_frame(ctx, bp, vec![(Press::A, false)], pointer(true), writes);
+    virtual_position_frame(ctx, textures, bp, vec![(Press::A, false)], pointer(true), writes);
     assert_eq!(writes.len(), before, "pointer press is not confirmation");
-    virtual_position_frame(ctx, bp, vec![(Press::A, false), (Press::A, false)], pointer(false), writes);
+    virtual_position_frame(ctx, textures, bp, vec![(Press::A, false), (Press::A, false)], pointer(false), writes);
     assert_eq!(writes.len(), before + 1, "one pointer release plus A writes only once");
     assert_eq!(writes.last(), Some(&target));
     assert_eq!(bp.settings.osk_prefs.position, target);
@@ -1734,7 +1753,7 @@ fn virtual_position_select(
     assert_eq!(bp.scroller("rows").target, 53.0);
 }
 
-fn virtual_next_osk_caps(ctx: &egui::Context, field_y: Option<f32>, override_y: Option<f32>) -> (Rect, Rect) {
+fn virtual_next_osk_caps(ctx: &egui::Context, textures: &mut FrameTextures, field_y: Option<f32>, override_y: Option<f32>) -> (Rect, Rect) {
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
     let field = |y| Rect::from_min_size(pos2(160.0, y), vec2(320.0, 32.0));
     let mut osk = super::super::osk::OskState::default();
@@ -1750,7 +1769,7 @@ fn virtual_next_osk_caps(ctx: &egui::Context, field_y: Option<f32>, override_y: 
         );
         assert!(actions.is_empty(), "no input is delivered to the virtual field");
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     let caps = osk.rendered_key_bounds().expect("real OSK registered keycaps");
     assert!(caps.is_positive() && screen.contains_rect(caps));
     (caps, screen)
@@ -1759,6 +1778,7 @@ fn virtual_next_osk_caps(ctx: &egui::Context, field_y: Option<f32>, override_y: 
 #[test]
 fn w46_settings_restore_frame_rejects_old_confirm_then_accepts_fresh_visible_row() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let mut bp = virtual_position_host(&ctx, OskPositionMode::DockBottom);
     let id = osk_position_dropdown::root_focus_id();
     let rect = Rect::from_min_size(pos2(260.0, 130.0), vec2(450.0, 56.0));
@@ -1779,7 +1799,7 @@ fn w46_settings_restore_frame_rejects_old_confirm_then_accepts_fresh_visible_row
             assert_eq!(settings_dropdown_visible(&bp), fresh);
             bp.focus.end(&[id], id);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
     assert_eq!(bp.settings.osk_prefs.position, OskPositionMode::DockBottom);
     assert_eq!(bp.focus.current, Some(id));
@@ -1788,23 +1808,24 @@ fn w46_settings_restore_frame_rejects_old_confirm_then_accepts_fresh_visible_row
 #[test]
 fn m5_osk_position_host_direct_choice_sets_next_real_osk_top_bottom_and_auto_avoid() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let mut bp = virtual_position_host(&ctx, OskPositionMode::AutoAvoidFocus);
     let mut writes = Vec::new();
-    virtual_position_select(&ctx, &mut bp, OskPositionMode::DockTop, &mut writes);
+    virtual_position_select(&ctx, &mut textures, &mut bp, OskPositionMode::DockTop, &mut writes);
     // Auto to Top is two indices, unlike the one-step legacy Choice.
-    let (top, screen) = virtual_next_osk_caps(&ctx, Some(88.0), None);
+    let (top, screen) = virtual_next_osk_caps(&ctx, &mut textures, Some(88.0), None);
     assert!(top.bottom() < screen.center().y, "actual top keycaps: {top:?}");
     // Explicit floating keyboard avoidance still overrides a dock preference.
-    let (forced_bottom, _) = virtual_next_osk_caps(&ctx, Some(650.0), Some(88.0));
+    let (forced_bottom, _) = virtual_next_osk_caps(&ctx, &mut textures, Some(650.0), Some(88.0));
     assert!(forced_bottom.top() > screen.center().y);
 
-    virtual_position_select(&ctx, &mut bp, OskPositionMode::DockBottom, &mut writes);
-    let (bottom, _) = virtual_next_osk_caps(&ctx, Some(650.0), None);
+    virtual_position_select(&ctx, &mut textures, &mut bp, OskPositionMode::DockBottom, &mut writes);
+    let (bottom, _) = virtual_next_osk_caps(&ctx, &mut textures, Some(650.0), None);
     assert!(bottom.top() > screen.center().y, "actual bottom keycaps: {bottom:?}");
 
-    virtual_position_select(&ctx, &mut bp, OskPositionMode::AutoAvoidFocus, &mut writes);
-    let (away_from_bottom, _) = virtual_next_osk_caps(&ctx, Some(650.0), None);
-    let (away_from_top, _) = virtual_next_osk_caps(&ctx, Some(88.0), None);
+    virtual_position_select(&ctx, &mut textures, &mut bp, OskPositionMode::AutoAvoidFocus, &mut writes);
+    let (away_from_bottom, _) = virtual_next_osk_caps(&ctx, &mut textures, Some(650.0), None);
+    let (away_from_top, _) = virtual_next_osk_caps(&ctx, &mut textures, Some(88.0), None);
     assert!(away_from_bottom.bottom() < screen.center().y);
     assert!(away_from_top.top() > screen.center().y);
     assert_eq!(writes, [OskPositionMode::DockTop, OskPositionMode::DockBottom, OskPositionMode::AutoAvoidFocus]);
@@ -1814,16 +1835,17 @@ fn m5_osk_position_host_direct_choice_sets_next_real_osk_top_bottom_and_auto_avo
 fn m5_osk_position_host_back_escape_stale_and_default_never_commit_from_dropdown() {
     use super::super::Press;
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let mut bp = virtual_position_host(&ctx, OskPositionMode::DockBottom);
     let mut writes = Vec::new();
 
-    virtual_position_open(&ctx, &mut bp);
-    virtual_position_frame(&ctx, &mut bp, vec![(Press::A, false), (Press::B, false), (Press::B, false)], vec![], &mut writes);
+    virtual_position_open(&ctx, &mut textures, &mut bp);
+    virtual_position_frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false), (Press::B, false), (Press::B, false)], vec![], &mut writes);
     assert_eq!(bp.page(), Page::Settings);
     assert!(!settings_dropdown_open(&bp));
     assert_eq!(bp.focus.current, Some(osk_position_dropdown::root_focus_id()));
 
-    virtual_position_open(&ctx, &mut bp);
+    virtual_position_open(&ctx, &mut textures, &mut bp);
     let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
         bp.back(1.0);
         assert!(!try_open_osk_position_row(&mut bp, &ctx, osk_position_dropdown::ROW_KEY, true, true));
@@ -1831,22 +1853,22 @@ fn m5_osk_position_host_back_escape_stale_and_default_never_commit_from_dropdown
         assert!(capture_settings_dropdown(&mut bp, &ctx, &mut old_input, true, true).blocks_background);
         assert!(old_input.is_empty());
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     assert_eq!(bp.page(), Page::Settings);
     assert!(!settings_dropdown_open(&bp));
 
-    virtual_position_open(&ctx, &mut bp);
+    virtual_position_open(&ctx, &mut textures, &mut bp);
     let escape = egui::Event::Key {
         key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
         modifiers: egui::Modifiers::NONE,
     };
-    virtual_position_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![escape], &mut writes);
+    virtual_position_frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false)], vec![escape], &mut writes);
     assert!(!settings_dropdown_open(&bp));
     assert_eq!(bp.settings.osk_prefs.position, OskPositionMode::DockBottom);
 
-    virtual_position_open(&ctx, &mut bp);
+    virtual_position_open(&ctx, &mut textures, &mut bp);
     set_osk_position(&mut bp.settings, &ctx, OskPositionMode::DockTop, |_| {});
-    virtual_position_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![], &mut writes);
+    virtual_position_frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false)], vec![], &mut writes);
     assert_eq!(bp.settings.osk_prefs.position, OskPositionMode::DockTop);
     assert!(!settings_dropdown_open(&bp));
     assert!(writes.is_empty(), "cancel and stale previews never reach persistence");
@@ -1860,34 +1882,34 @@ fn m5_osk_position_host_back_escape_stale_and_default_never_commit_from_dropdown
     assert_eq!(step_osk_position(OskPositionMode::DockTop, -1), OskPositionMode::DockBottom);
 }
 
-fn virtual_osk_theme_open(ctx: &egui::Context, bp: &mut BigPicture) {
+fn virtual_osk_theme_open(ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture) {
     let Row::Choice { key, .. } = osk_theme_row(&bp.settings.osk_prefs, i18n::language(), osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx)) else {
         panic!("real Keyboard theme row missing");
     };
     let rect = Rect::from_min_size(pos2(260.0, 130.0), vec2(450.0, 56.0));
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 740.0));
     let id = osk_position_dropdown::theme_root_focus_id();
-    prime_visible_settings_rows(ctx, bp, screen, screen, id, &[(id, rect)]);
+    prime_visible_settings_rows(ctx, textures, bp, screen, screen, id, &[(id, rect)]);
     let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() }, |ui| {
         bp.focus.begin(ui, None, true);
         let hit = bp.focus.item(ui, id, rect, screen, Place::Bar);
         assert!(try_open_osk_theme_row(bp, ctx, &key, rect.intersect(screen).is_positive(), hit.activated));
         assert!(!try_open_osk_position_row(bp, ctx, osk_position_dropdown::ROW_KEY, true, true));
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     assert!(bp.settings.osk_theme_dropdown.is_open());
 }
 
 fn virtual_osk_theme_frame(
-    ctx: &egui::Context, bp: &mut BigPicture, presses: Vec<(super::super::Press, bool)>,
+    ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture, presses: Vec<(super::super::Press, bool)>,
     events: Vec<egui::Event>, focused: bool, writes: &mut Vec<OskThemePreset>,
 ) {
-    virtual_osk_theme_frame_with(ctx, bp, presses, events, focused,
+    virtual_osk_theme_frame_with(ctx, textures, bp, presses, events, focused,
         |_, prefs| { writes.push(prefs.theme); Ok(()) }).unwrap();
 }
 
 fn virtual_osk_theme_frame_with(
-    ctx: &egui::Context, bp: &mut BigPicture, mut presses: Vec<(super::super::Press, bool)>,
+    ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture, mut presses: Vec<(super::super::Press, bool)>,
     events: Vec<egui::Event>, focused: bool,
     mut save: impl FnMut(&OskPreferences, &OskPreferences) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
@@ -1901,7 +1923,7 @@ fn virtual_osk_theme_frame_with(
             result = Err(err);
         }
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     result
 }
 
@@ -1941,15 +1963,15 @@ impl W17OskPicker {
         }
     }
 
-    fn open(self, ctx: &egui::Context, bp: &mut BigPicture) {
+    fn open(self, ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture) {
         match self {
-            Self::Position => virtual_position_open(ctx, bp),
-            Self::Theme => virtual_osk_theme_open(ctx, bp),
+            Self::Position => virtual_position_open(ctx, textures, bp),
+            Self::Theme => virtual_osk_theme_open(ctx, textures, bp),
         }
     }
 
     fn frame(
-        self, ctx: &egui::Context, bp: &mut BigPicture,
+        self, ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture,
         mut presses: Vec<(super::super::Press, bool)>,
         events: Vec<egui::Event>, focused: bool, writes: &mut Vec<usize>,
     ) {
@@ -1972,28 +1994,29 @@ impl W17OskPicker {
                     |_, p| { writes.push(OskThemePreset::ALL.iter().position(|v| *v == p.theme).unwrap()); Ok(()) }).unwrap(),
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
-    fn fixture(self) -> (egui::Context, BigPicture, Vec<usize>) {
+    fn fixture(self) -> (egui::Context, FrameTextures, BigPicture, Vec<usize>) {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut bp = virtual_position_host(&ctx, OskPositionMode::ALL[0]);
         assert_eq!(bp.settings.osk_prefs.theme, OskThemePreset::ALL[0]);
         super::super::paint::set_reduced_motion_ctx(&ctx, true);
         let mut writes = Vec::new();
-        self.prepare(&ctx, &mut bp, &mut writes);
-        (ctx, bp, writes)
+        self.prepare(&ctx, &mut textures, &mut bp, &mut writes);
+        (ctx, textures, bp, writes)
     }
 
-    fn prepare(self, ctx: &egui::Context, bp: &mut BigPicture, writes: &mut Vec<usize>) {
+    fn prepare(self, ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture, writes: &mut Vec<usize>) {
         use super::super::Press;
         assert_eq!(self.live_index(bp), 0);
-        self.open(ctx, bp);
-        self.frame(ctx, bp, vec![], vec![], true, writes);
+        self.open(ctx, textures, bp);
+        self.frame(ctx, textures, bp, vec![], vec![], true, writes);
         // Navigate to the last, non-live row. Subsequent Down will bump that
         // boundary; Up stays non-live even for the three-option position list.
         for _ in 1..self.len() {
-            self.frame(ctx, bp, vec![(Press::Move(Dir::Down), false)], vec![], true, writes);
+            self.frame(ctx, textures, bp, vec![(Press::Move(Dir::Down), false)], vec![], true, writes);
             assert!(writes.is_empty());
             assert!(settings_dropdown_open(bp));
         }
@@ -2018,16 +2041,16 @@ fn w17_osk_dropdown_original_move_a_batch_and_boundary_need_fresh_a() {
     for picker in [W17OskPicker::Position, W17OskPicker::Theme] {
         for dir in [Dir::Left, Dir::Right, Dir::Up, Dir::Down] {
             for a_first in [false, true] {
-                let (ctx, mut bp, mut writes) = picker.fixture();
+                let (ctx, mut textures, mut bp, mut writes) = picker.fixture();
                 let mut presses = vec![(Press::Move(dir), false), (Press::A, true)];
                 if a_first { presses.reverse(); }
-                picker.frame(&ctx, &mut bp, presses, vec![], true, &mut writes);
+                picker.frame(&ctx, &mut textures, &mut bp, presses, vec![], true, &mut writes);
                 assert!(writes.is_empty(), "{picker:?} {dir:?} order={a_first}");
                 assert!(settings_dropdown_open(&bp));
                 assert_eq!(picker.live_index(&bp), 0);
                 // Only Up moved one row; Left/Right were filtered, Down bumped.
                 let expected = if dir == Dir::Up { picker.len() - 2 } else { picker.len() - 1 };
-                picker.frame(&ctx, &mut bp, vec![(Press::A, false)], vec![], true, &mut writes);
+                picker.frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false)], vec![], true, &mut writes);
                 assert_eq!(writes, [expected], "{picker:?} {dir:?} order={a_first}: one fresh A");
                 assert_eq!(picker.live_index(&bp), expected);
                 picker.assert_return(&mut bp);
@@ -2041,7 +2064,7 @@ fn w17_osk_dropdown_touch_release_with_original_move_cannot_save() {
     use super::super::Press;
     for picker in [W17OskPicker::Position, W17OskPicker::Theme] {
         for dir in [Dir::Left, Dir::Right, Dir::Up, Dir::Down] {
-            let (ctx, mut bp, mut writes) = picker.fixture();
+            let (ctx, mut textures, mut bp, mut writes) = picker.fixture();
             let target = picker.len() - 1;
             let pos = ctx.read_response(Id::unique(("sp-dropdown-opt", picker.title(), target)))
                 .expect("actual fully visible pointer row").rect.center();
@@ -2055,16 +2078,16 @@ fn w17_osk_dropdown_touch_release_with_original_move_cannot_save() {
                 egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
                     pressed, modifiers: egui::Modifiers::NONE },
             ];
-            picker.frame(&ctx, &mut bp, vec![], touch(true), true, &mut writes);
+            picker.frame(&ctx, &mut textures, &mut bp, vec![], touch(true), true, &mut writes);
             assert!(writes.is_empty());
             // The primitive sees a real owned release, but Move in the same
             // frame forbids any write, even if horizontal and filtered away.
-            picker.frame(&ctx, &mut bp, vec![(Press::A, false), (Press::Move(dir), false)],
+            picker.frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false), (Press::Move(dir), false)],
                 touch(false), true, &mut writes);
             assert!(writes.is_empty());
             assert!(settings_dropdown_open(&bp));
             assert_eq!(picker.live_index(&bp), 0);
-            picker.frame(&ctx, &mut bp, vec![(Press::A, true)], vec![], true, &mut writes);
+            picker.frame(&ctx, &mut textures, &mut bp, vec![(Press::A, true)], vec![], true, &mut writes);
             assert_eq!(writes, [target]);
             picker.assert_return(&mut bp);
         }
@@ -2076,7 +2099,7 @@ fn w17_osk_dropdown_nonlive_back_escape_blur_beat_a_and_restore_parent() {
     use super::super::Press;
     for picker in [W17OskPicker::Position, W17OskPicker::Theme] {
         for cause in 0..4 {
-            let (ctx, mut bp, mut writes) = picker.fixture();
+            let (ctx, mut textures, mut bp, mut writes) = picker.fixture();
             let a = (Press::A, false);
             let b = (Press::B, false);
             let (presses, events, focused) = match cause {
@@ -2086,7 +2109,7 @@ fn w17_osk_dropdown_nonlive_back_escape_blur_beat_a_and_restore_parent() {
                     physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE}], true),
                 _ => (vec![a], vec![egui::Event::WindowFocused(false)], false),
             };
-            picker.frame(&ctx, &mut bp, presses, events, focused, &mut writes);
+            picker.frame(&ctx, &mut textures, &mut bp, presses, events, focused, &mut writes);
             assert!(writes.is_empty());
             assert_eq!(picker.live_index(&bp), 0);
             picker.assert_return(&mut bp);
@@ -2137,14 +2160,15 @@ fn w52_osk_theme_only_publishes_confirmed_choice_and_keeps_cache_on_error() {
 fn w52_osk_theme_failed_picker_receipt_reopens_on_old_theme_without_rewriting_it() {
     use super::super::Press;
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let mut bp = virtual_position_host(&ctx, OskPositionMode::DockBottom);
     let before = bp.settings.osk_prefs.clone();
     let mut writes = vec![];
-    virtual_osk_theme_open(&ctx, &mut bp);
-    virtual_osk_theme_frame(&ctx, &mut bp, vec![], vec![], true, &mut writes);
-    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::Move(Dir::Down), false)], vec![], true, &mut writes);
+    virtual_osk_theme_open(&ctx, &mut textures, &mut bp);
+    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![], vec![], true, &mut writes);
+    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::Move(Dir::Down), false)], vec![], true, &mut writes);
     let mut attempts = 0;
-    let err = virtual_osk_theme_frame_with(&ctx, &mut bp, vec![(Press::A, false)], vec![], true, |old, next| {
+    let err = virtual_osk_theme_frame_with(&ctx, &mut textures, &mut bp, vec![(Press::A, false)], vec![], true, |old, next| {
         attempts += 1;
         assert_eq!(old, &before);
         assert_eq!(next.theme, OskThemePreset::NightShift);
@@ -2155,9 +2179,9 @@ fn w52_osk_theme_failed_picker_receipt_reopens_on_old_theme_without_rewriting_it
     assert_eq!(attempts, 1);
     assert_eq!(bp.settings.osk_prefs, before);
     assert_eq!(bp.focus.current, Some(osk_position_dropdown::theme_root_focus_id()));
-    virtual_osk_theme_open(&ctx, &mut bp);
-    virtual_osk_theme_frame(&ctx, &mut bp, vec![], vec![], true, &mut writes);
-    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![], true, &mut writes);
+    virtual_osk_theme_open(&ctx, &mut textures, &mut bp);
+    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![], vec![], true, &mut writes);
+    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false)], vec![], true, &mut writes);
     assert!(!settings_dropdown_open(&bp));
     assert!(writes.is_empty(), "reopening then confirming the saved theme must do nothing");
     assert_eq!(bp.settings.osk_prefs, before);
@@ -2167,13 +2191,14 @@ fn w52_osk_theme_failed_picker_receipt_reopens_on_old_theme_without_rewriting_it
 fn w52_osk_theme_picker_rejects_prior_visit_even_if_theme_matches() {
     use super::super::Press;
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let mut bp = virtual_position_host(&ctx, OskPositionMode::DockBottom);
     let before = bp.settings.osk_prefs.clone();
     let mut writes = vec![];
-    virtual_osk_theme_open(&ctx, &mut bp);
-    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::Move(Dir::Down), false)], vec![], true, &mut writes);
+    virtual_osk_theme_open(&ctx, &mut textures, &mut bp);
+    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::Move(Dir::Down), false)], vec![], true, &mut writes);
     bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
-    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![], true, &mut writes);
+    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false)], vec![], true, &mut writes);
     assert!(writes.is_empty());
     assert!(!settings_dropdown_open(&bp));
     assert_eq!(bp.settings.osk_prefs, before);
@@ -2191,9 +2216,17 @@ fn m5_osk_theme_host_selects_once_and_paints_next_real_keycap() {
     assert_ne!(step_osk_theme(from, 2), theme, "old arrow is still one step");
     warm_keyboard_area_once(&ctx, from);
     assert_eq!(next_painted_q(&ctx, from), OskSkinColors::for_preset(from).key_idle);
-    virtual_osk_theme_open(&ctx, &mut bp);
+    // Share the same Context-owned renderer cache as the OSK test helpers
+    // (M28LO-OSK-STACK). Their warm-up already uploaded this font atlas.
+    let cache = ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<std::sync::Arc<std::sync::Mutex<FrameTextures>>>(
+            Id::unique("osk-position-dropdown-test-textures"),
+        ).clone()
+    });
+    let mut textures = cache.lock().unwrap();
+    virtual_osk_theme_open(&ctx, &mut textures, &mut bp);
     let mut writes = Vec::new();
-    virtual_osk_theme_frame(&ctx, &mut bp, vec![], vec![], true, &mut writes);
+    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![], vec![], true, &mut writes);
     let index = OskThemePreset::ALL.iter().position(|&p| p == theme).unwrap();
     let pos = ctx.read_response(Id::unique(("sp-dropdown-opt", t!("Keyboard theme"), index)))
         .expect("real theme option response").rect.center();
@@ -2202,15 +2235,16 @@ fn m5_osk_theme_host_selects_once_and_paints_next_real_keycap() {
         egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
             pressed, modifiers: egui::Modifiers::NONE },
     ];
-    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false)], pointer(true), true, &mut writes);
+    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false)], pointer(true), true, &mut writes);
     assert!(writes.is_empty(), "opening pointer press never writes");
-    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false), (Press::A, false)], pointer(false), true, &mut writes);
+    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false), (Press::A, false)], pointer(false), true, &mut writes);
     assert_eq!(writes, [theme]);
     assert_eq!(bp.settings.osk_prefs.position, OskPositionMode::DockTop);
     assert_eq!(bp.focus.current, Some(osk_position_dropdown::theme_root_focus_id()));
     assert!(!settings_dropdown_open(&bp));
     assert_eq!(bp.scroller("rows").pos, 27.0);
     assert_eq!(bp.scroller("rows").target, 53.0);
+    drop(textures);
     // The setter's own published context, not a test-supplied theme, drives OSK.
     assert_eq!(next_painted_q(&ctx, theme), OskSkinColors::for_preset(theme).key_idle);
 }
@@ -2267,16 +2301,17 @@ fn m5_osk_theme_aurora_default_search_caps_follow_preset_and_restore_original() 
 fn m5_osk_theme_host_cancel_focus_stale_and_default_keep_original_route() {
     use super::super::Press;
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let mut bp = virtual_position_host(&ctx, OskPositionMode::DockBottom);
     let original = bp.settings.osk_prefs.theme;
     let mut writes = Vec::new();
-    virtual_osk_theme_open(&ctx, &mut bp);
-    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false), (Press::B, false)], vec![], true, &mut writes);
+    virtual_osk_theme_open(&ctx, &mut textures, &mut bp);
+    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false), (Press::B, false)], vec![], true, &mut writes);
     assert!(matches!(bp.page(), Page::Settings));
     assert_eq!(bp.focus.current, Some(osk_position_dropdown::theme_root_focus_id()));
     assert!(!settings_dropdown_open(&bp));
 
-    virtual_osk_theme_open(&ctx, &mut bp);
+    virtual_osk_theme_open(&ctx, &mut textures, &mut bp);
     let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
         bp.back(1.0);
         assert!(!try_open_osk_theme_row(&mut bp, &ctx, osk_position_dropdown::THEME_ROW_KEY, true, true));
@@ -2285,25 +2320,25 @@ fn m5_osk_theme_host_cancel_focus_stale_and_default_keep_original_route() {
         assert!(capture_settings_dropdown(&mut bp, &ctx, &mut same_frame, true, true).blocks_background);
         assert!(same_frame.is_empty());
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 
-    virtual_osk_theme_open(&ctx, &mut bp);
+    virtual_osk_theme_open(&ctx, &mut textures, &mut bp);
     let escape = egui::Event::Key {
         key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
         modifiers: egui::Modifiers::NONE,
     };
-    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![escape], true, &mut writes);
+    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false)], vec![escape], true, &mut writes);
     assert!(!settings_dropdown_open(&bp));
     assert_eq!(bp.settings.osk_prefs.theme, original);
 
-    virtual_osk_theme_open(&ctx, &mut bp);
-    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![egui::Event::WindowFocused(false)], false, &mut writes);
+    virtual_osk_theme_open(&ctx, &mut textures, &mut bp);
+    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false)], vec![egui::Event::WindowFocused(false)], false, &mut writes);
     assert!(!settings_dropdown_open(&bp));
     assert_eq!(bp.settings.osk_prefs.theme, original);
 
-    virtual_osk_theme_open(&ctx, &mut bp);
+    virtual_osk_theme_open(&ctx, &mut textures, &mut bp);
     set_osk_theme(&mut bp.settings, &ctx, original, OskThemePreset::OdinDark, |_, _| Ok(())).unwrap();
-    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![], true, &mut writes);
+    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false)], vec![], true, &mut writes);
     assert_eq!(bp.settings.osk_prefs.theme, OskThemePreset::OdinDark);
     assert!(!settings_dropdown_open(&bp));
     assert!(writes.is_empty());
@@ -2339,6 +2374,7 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
     let scrim = egui::Color32::from_rgba_unmultiplied(token.r(), token.g(), token.b(), token.a());
     for case in [Case::Position, Case::Theme] {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut bp = virtual_position_host(&ctx, OskPositionMode::DockBottom);
         super::super::paint::set_reduced_motion_ctx(&ctx, false);
         set_osk_position(&mut bp.settings, &ctx, OskPositionMode::DockBottom, |_| {});
@@ -2355,7 +2391,7 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
 
         let osk_writes = std::cell::RefCell::new(Vec::new());
         let mut now = 0.0;
-        let mut frame = |bp: &mut BigPicture, key: Option<egui::Key>, open: bool, visible: bool| {
+        let mut frame = |textures: &mut FrameTextures, bp: &mut BigPicture, key: Option<egui::Key>, open: bool, visible: bool| {
             // Run real UI frames with a deterministic clock. Exact full-strength
             // shape assertions below describe the settled picker pose, not
             // the entrance/moving focus animation's inset and opacity.
@@ -2407,8 +2443,8 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
                     }
                 },
             );
+            textures.finish(&mut out);
             assert_eq!(footer, visible);
-            out.textures_delta.clear();
             (out, current_rows)
         };
 
@@ -2455,15 +2491,15 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
         };
 
         let root_rect = Rect::from_min_size(pos2(420.0, 125.0), vec2(450.0, 56.0));
-        prime_visible_settings_rows(&ctx, &mut bp, viewport, modal_screen, root, &[(root, root_rect)]);
-        frame(&mut bp, Some(egui::Key::Enter), true, true);
-        let entry = selected_rect(&frame(&mut bp, None, false, true), from, 0.35, 0.0); // actual entrance
-        let settled = selected_rect(&frame(&mut bp, None, false, true), from, 1.0, 1.0);
+        prime_visible_settings_rows(&ctx, &mut textures, &mut bp, viewport, modal_screen, root, &[(root, root_rect)]);
+        frame(&mut textures, &mut bp, Some(egui::Key::Enter), true, true);
+        let entry = selected_rect(&frame(&mut textures, &mut bp, None, false, true), from, 0.35, 0.0); // actual entrance
+        let settled = selected_rect(&frame(&mut textures, &mut bp, None, false, true), from, 1.0, 1.0);
         check_entry_motion(&entry, &settled);
-        let moving = selected_rect(&frame(&mut bp, Some(direction), false, true), to, 1.0, 0.0); // new focus settles inward
-        let steady = selected_rect(&frame(&mut bp, None, false, true), to, 1.0, 1.0);
+        let moving = selected_rect(&frame(&mut textures, &mut bp, Some(direction), false, true), to, 1.0, 0.0); // new focus settles inward
+        let steady = selected_rect(&frame(&mut textures, &mut bp, None, false, true), to, 1.0, 1.0);
         assert_eq!(moving, steady, "{case:?}: focus settle must not move hit rects");
-        let dismissed = frame(&mut bp, Some(egui::Key::Escape), false, false);
+        let dismissed = frame(&mut textures, &mut bp, Some(egui::Key::Escape), false, false);
         assert!(dismissed.0.shapes.iter().all(|s| !matches!(&s.shape, egui::Shape::Rect(rs)
             if rs.rect == modal_screen && rs.fill == scrim)));
         assert!(!settings_dropdown_visible(&bp));
@@ -2474,14 +2510,14 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
         assert_eq!(current_active_skin(&ctx, &mut bp.settings), ActiveSkin::SteamGameMode);
 
         let root_rect = Rect::from_min_size(pos2(420.0, 125.0), vec2(450.0, 56.0));
-        prime_visible_settings_rows(&ctx, &mut bp, viewport, modal_screen, root, &[(root, root_rect)]);
-        frame(&mut bp, Some(egui::Key::Enter), true, true);
-        let entry = selected_rect(&frame(&mut bp, None, false, true), from, 0.35, 0.0);
-        let settled = selected_rect(&frame(&mut bp, None, false, true), from, 1.0, 1.0);
+        prime_visible_settings_rows(&ctx, &mut textures, &mut bp, viewport, modal_screen, root, &[(root, root_rect)]);
+        frame(&mut textures, &mut bp, Some(egui::Key::Enter), true, true);
+        let entry = selected_rect(&frame(&mut textures, &mut bp, None, false, true), from, 0.35, 0.0);
+        let settled = selected_rect(&frame(&mut textures, &mut bp, None, false, true), from, 1.0, 1.0);
         check_entry_motion(&entry, &settled);
-        let moving = selected_rect(&frame(&mut bp, Some(direction), false, true), to, 1.0, 0.0);
+        let moving = selected_rect(&frame(&mut textures, &mut bp, Some(direction), false, true), to, 1.0, 0.0);
         assert_eq!(moving, settled, "{case:?}: focus movement leaves settled hit geometry unchanged");
-        frame(&mut bp, Some(egui::Key::Enter), false, true);
+        frame(&mut textures, &mut bp, Some(egui::Key::Enter), false, true);
         assert!(!settings_dropdown_visible(&bp));
         assert_eq!(bp.focus.current, Some(root));
         let osk_writes = osk_writes.into_inner();
@@ -2537,7 +2573,7 @@ fn themed_rows(bp: &BigPicture, steam_skin: bool) -> Vec<Row> {
 }
 
 fn input_theme_frame(
-    ctx: &egui::Context,
+    ctx: &egui::Context, textures: &mut FrameTextures,
     bp: &mut BigPicture,
     dir: Option<Dir>,
     confirm: bool,
@@ -2580,7 +2616,7 @@ fn input_theme_frame(
         }
         bp.focus.end(&[], theme_id(THEME_NAV_ENTRY));
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     ids
 }
 
@@ -2591,11 +2627,12 @@ fn flat_settings_row_a_and_pointer_dispatch_the_original_action_once() {
     let id = theme_id(THEME_NAV_ENTRY);
     for (a, click, disabled) in [(true, false, false), (false, true, false), (true, true, false), (true, true, true)] {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut bp = BigPicture::default();
         bp.open(Page::Settings, 1.0);
         bp.settings.section = APPEARANCE;
         bp.focus.current = Some(id);
-        let frame = |bp: &mut BigPicture, confirm, events| {
+        let mut frame = |bp: &mut BigPicture, confirm, events| {
             let mut applied = 0;
             let mut toasts = Vec::new();
             let mut out = ctx.run_ui(
@@ -2625,7 +2662,7 @@ fn flat_settings_row_a_and_pointer_dispatch_the_original_action_once() {
                     bp.focus.end(&[], id);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (applied, toasts)
         };
 
@@ -2659,6 +2696,7 @@ fn flat_settings_row_a_and_pointer_dispatch_the_original_action_once() {
 #[test]
 fn m5_themes_real_rows_keyboard_pad_return_restore_semantic_focus_and_scroll() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let mut bp = BigPicture::default();
     assert_eq!(bp.skin.active_skin(), ActiveSkin::SteamGameMode);
     bp.settings.open_at(APPEARANCE);
@@ -2666,7 +2704,7 @@ fn m5_themes_real_rows_keyboard_pad_return_restore_semantic_focus_and_scroll() {
     // Settings page. Start there without going through real PIN/account setup.
     bp.stack.push(Page::Settings);
     bp.focus.current = Some(theme_id(THEME_NAV_ENTRY));
-    let root_rows = input_theme_frame(&ctx, &mut bp, None, false, vec![]);
+    let root_rows = input_theme_frame(&ctx, &mut textures, &mut bp, None, false, vec![]);
     assert_eq!(root_rows, [THEME_NAV_ENTRY]);
     assert!(
         !root_rows.iter().any(|key| key == INTERFACE_SKIN),
@@ -2675,17 +2713,17 @@ fn m5_themes_real_rows_keyboard_pad_return_restore_semantic_focus_and_scroll() {
     bp.scroller("rows").target = 22.0;
     bp.scroller("rows").pos = 22.0;
     assert_eq!(bp.focus.current, Some(theme_id(THEME_NAV_ENTRY)));
-    input_theme_frame(&ctx, &mut bp, None, true, vec![]);
+    input_theme_frame(&ctx, &mut textures, &mut bp, None, true, vec![]);
     assert!(bp.settings.steam_theme_nav.is_open());
     assert_eq!(bp.scroller("rows").pos, 0.0);
-    let child = input_theme_frame(&ctx, &mut bp, None, false, vec![]);
+    let child = input_theme_frame(&ctx, &mut textures, &mut bp, None, false, vec![]);
     assert_eq!(child, [THEME_NAV_CRUMB, THEME_DEFAULT, THEME_REFRESH]);
     assert_eq!(bp.focus.current, Some(theme_id(THEME_DEFAULT)));
 
     bp.back(1.0);
     assert!(matches!(bp.page(), Page::Settings));
     assert!(!bp.settings.steam_theme_nav.is_open());
-    assert_eq!(input_theme_frame(&ctx, &mut bp, None, false, vec![]), [THEME_NAV_ENTRY]);
+    assert_eq!(input_theme_frame(&ctx, &mut textures, &mut bp, None, false, vec![]), [THEME_NAV_ENTRY]);
     assert_eq!(bp.focus.current, Some(theme_id(THEME_NAV_ENTRY)));
     assert_eq!(bp.settings.last_row_index, Some(0));
     assert_eq!(bp.scroller("rows").pos, 22.0);
@@ -2698,16 +2736,17 @@ fn m5_themes_real_rows_keyboard_pad_return_restore_semantic_focus_and_scroll() {
 #[test]
 fn m5_themes_real_breadcrumb_click_does_not_activate_a_setting() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let mut bp = BigPicture::default();
     bp.skin.set_skin(ActiveSkin::SteamGameMode);
     bp.settings.open_at(APPEARANCE);
     bp.stack.push(Page::Settings);
     bp.focus.current = Some(theme_id(THEME_NAV_ENTRY));
-    input_theme_frame(&ctx, &mut bp, None, true, vec![]);
-    input_theme_frame(&ctx, &mut bp, None, false, vec![]);
+    input_theme_frame(&ctx, &mut textures, &mut bp, None, true, vec![]);
+    input_theme_frame(&ctx, &mut textures, &mut bp, None, false, vec![]);
     let point = pos2(417.0, 49.0);
     for down in [true, false] {
-        input_theme_frame(&ctx, &mut bp, None, false, vec![
+        input_theme_frame(&ctx, &mut textures, &mut bp, None, false, vec![
             egui::Event::PointerMoved(point),
             egui::Event::PointerButton {
                 pos: point, button: egui::PointerButton::Primary,
@@ -2716,7 +2755,7 @@ fn m5_themes_real_breadcrumb_click_does_not_activate_a_setting() {
         ]);
         assert_eq!(bp.settings.steam_theme_nav.is_open(), down);
     }
-    assert_eq!(input_theme_frame(&ctx, &mut bp, None, false, vec![]), [THEME_NAV_ENTRY]);
+    assert_eq!(input_theme_frame(&ctx, &mut textures, &mut bp, None, false, vec![]), [THEME_NAV_ENTRY]);
     assert_eq!(bp.focus.current, Some(theme_id(THEME_NAV_ENTRY)));
 }
 
@@ -3035,6 +3074,7 @@ fn w52_friends_chat_master_long_note_uses_native_wrapping_and_separate_switch_at
         _ => None,
     }).unwrap();
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     ui::install_fonts(&ctx);
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         for scale in [1.25, 1.5] {
@@ -3067,7 +3107,7 @@ fn w52_friends_chat_master_long_note_uses_native_wrapping_and_separate_switch_at
             }
         }
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
 
 #[test]
@@ -3214,6 +3254,7 @@ fn w23_system_update_heading_anchors_to_reference_without_changing_the_parent_ca
 #[test]
 fn w23_system_status_is_readable_in_two_fields_or_stacked_when_narrow() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     ui::install_fonts(&ctx);
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
     let scale = 1.9;
@@ -3236,7 +3277,7 @@ fn w23_system_status_is_readable_in_two_fields_or_stacked_when_narrow() {
             SettingsPageLayout::paint_steam_system_status(ui.painter(),
                 Rect::from_min_size(pos2(510.0, 429.0), vec2(width, h)), layout);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let mut text = out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Text(t) => Some((s.clip_rect, t)),
             _ => None,
@@ -3268,6 +3309,7 @@ fn calibrated_launcher_rail_pointer_and_pad_use_the_painted_row() {
     let rows = [0, 1].map(|i| shared::rail_row(layout.rail, layout.list.top() + i as f32 * h, h));
     let ids = [nav_id(SYSTEM), nav_id(INTERNET)];
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let mut focus = Focus::default();
     let mut frame = |events: Vec<egui::Event>, dir: Option<Dir>, confirm: bool| {
         let mut activated = Vec::new();
@@ -3280,7 +3322,7 @@ fn calibrated_launcher_rail_pointer_and_pad_use_the_painted_row() {
             }
             focus.end(&[], ids[0]);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.rail)));
         (focus.current, activated)
     };
@@ -3302,6 +3344,7 @@ fn calibrated_launcher_rail_pointer_and_pad_use_the_painted_row() {
 #[test]
 fn qa109_native_settings_draws_calibrated_rail_at_130_percent() {
     with_slim_settings_host(|ctx, app| {
+        let mut textures = FrameTextures::default();
         i18n::set_language(i18n::Lang::SimplifiedChinese);
         ui::install_fonts(ctx);
         app.prefs.bigpicture_scale = 1.3;
@@ -3331,7 +3374,7 @@ fn qa109_native_settings_draws_calibrated_rail_at_130_percent() {
                 page(&mut bp, ui, &mut f);
                 bp.focus.end(&[], nav_id(SYSTEM));
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             assert!(actions.is_empty());
             assert_eq!(bp.focus.current, Some(nav_id(SYSTEM)));
             output.shapes
@@ -3429,6 +3472,7 @@ fn w24_settings_rail_inset_aligns_to_reference_without_moving_the_right_cards() 
                (old.content_x, old.content_w, old.rows_top));
 
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
     let hit_h = steam_skin_settings::scaled_rail_row_height(layout.rail_scale);
     let row = Rect::from_min_size(layout.list.min, vec2(layout.list.width(), hit_h));
@@ -3440,7 +3484,7 @@ fn w24_settings_rail_inset_aligns_to_reference_without_moving_the_right_cards() 
             layout.rail_scale, view.width(),
         );
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     assert!(out.shapes.iter().any(|q| q.clip_rect == layout.list && matches!(&q.shape,
         egui::Shape::Rect(r) if r.fill == steam_skin_settings::COLOR_ACCENT
             && r.rect.min == row.min && (r.rect.height() - hit_h).abs() < 0.01)));
@@ -3459,6 +3503,7 @@ fn w24_settings_heading_uses_larger_ink_on_the_same_column_and_keeps_the_clip() 
     assert!((legacy.top() - header.top() - 1.0).abs() < 0.1);
     assert!(header.bottom() < layout.rows_top);
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     ui::install_fonts(&ctx);
     let clip = header.shrink2(vec2(2.0, 0.0));
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -3466,7 +3511,7 @@ fn w24_settings_heading_uses_larger_ink_on_the_same_column_and_keeps_the_clip() 
         steam_skin_settings::paint_settings_page_title(
             &ui.painter().with_clip_rect(clip), header, "辅助功能", title_scale);
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     assert!(out.shapes.iter().any(|q| q.clip_rect == clip
         && matches!(&q.shape, egui::Shape::Text(t) if t.galley.job.text == "辅助功能"
             && (t.galley.job.sections[0].format.font_id.size - super::super::steam_skin::SpTypography::PAGE_TITLE * title_scale).abs() < 0.01)));
@@ -3510,6 +3555,7 @@ fn w25_keyboard_theme_keeps_label_and_selector_left_and_reserves_matching_swatch
 fn w25_keyboard_theme_swatch_uses_real_preset_colors_and_respects_clip() {
     use crate::bigpicture::{osk, steam_skin_osk::OskSkinColors};
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     ui::install_fonts(&ctx);
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
     let rect = Rect::from_min_size(pos2(100.0, 170.0), vec2(1720.0, 700.0));
@@ -3544,7 +3590,7 @@ fn w25_keyboard_theme_swatch_uses_real_preset_colors_and_respects_clip() {
                     compact_ime_face:false
                 },&colors,false,false,None,false,1.0);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let shapes = out.shapes.iter().filter_map(|s| match &s.shape {
                 egui::Shape::Rect(r) if rect.intersects(r.rect) => {
                     assert!(clip.contains_rect(s.clip_rect));
@@ -3609,6 +3655,7 @@ fn w26_display_refresh_places_the_real_color_card_back_near_o78() {
 #[test]
 fn w26_display_refresh_preserves_real_caption_including_wrapped_support_text() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     ui::install_fonts(&ctx);
     let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
     let s = 430.0 / 240.0;
@@ -3625,7 +3672,7 @@ fn w26_display_refresh_preserves_real_caption_including_wrapped_support_text() {
         assert!(narrow >= label.size().y + wrap.size().y + settings_dropdown_note_gap(true, s));
         assert_eq!(wrap.job.text, snippet);
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
 
 #[test]
@@ -3663,6 +3710,7 @@ fn w27_controller_headings_follow_real_inventory_count_and_reference_pitch() {
 #[test]
 fn w27_controller_headings_paint_the_real_count_and_clip_with_the_pane() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     ui::install_fonts(&ctx);
     let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
     let clip = Rect::from_min_max(pos2(204.0, 40.0), pos2(620.0, 260.0));
@@ -3678,7 +3726,7 @@ fn w27_controller_headings_paint_the_real_count_and_clip_with_the_pane() {
         }
         paint_steam_controller_heading(&p, outside, "off screen", None, 1.0);
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     let mut found = Vec::new();
     for shape in &out.shapes {
         let egui::Shape::Text(text) = &shape.shape else { continue; };
@@ -3744,6 +3792,7 @@ fn w29_text_scale_default_marker_and_card_fit_actual_settings_ruler() {
 #[test]
 fn w29_text_scale_default_marker_is_paint_only_and_legend_moves_within_the_card() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     ui::install_fonts(&ctx);
     let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
     let k = WideSliderKind::TextScale;
@@ -3758,7 +3807,9 @@ fn w29_text_scale_default_marker_is_paint_only_and_legend_moves_within_the_card(
         assert_eq!(field, old_field, "decorative marker cannot change the pointer mapping");
     });
     let mut new = draw(true);
+    textures.finish(&mut new);
     let mut legacy = draw(false);
+    textures.finish(&mut legacy);
     let triangle_count = |output: &egui::FullOutput| output.shapes.iter().filter(|s|
         matches!(&s.shape, egui::Shape::Path(p) if p.points.len() == 3
             && p.fill == steam_skin_settings::COLOR_TEXT_SECONDARY && p.points[2].y < 274.0
@@ -3769,8 +3820,6 @@ fn w29_text_scale_default_marker_is_paint_only_and_legend_moves_within_the_card(
     }).unwrap();
     let observed = (triangle_count(&new), triangle_count(&legacy),
         legend_top(&new), legend_top(&legacy));
-    new.textures_delta.clear();
-    legacy.textures_delta.clear();
     assert_eq!(observed.0, 1);
     assert_eq!(observed.1, 0);
     assert!(observed.2 + 2.0 < observed.3);
@@ -3825,6 +3874,7 @@ fn w30_controller_compact_heading_uses_rendered_inventory_without_losing_calibra
 #[test]
 fn w30_controller_inventory_ink_moves_and_short_group_still_paints_clipped_text() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     ui::install_fonts(&ctx);
     let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
     let pane = Rect::from_min_max(pos2(205.0, 70.0), pos2(630.0, 299.0));
@@ -3841,7 +3891,7 @@ fn w30_controller_inventory_ink_moves_and_short_group_still_paints_clipped_text(
             t.galley.rect.translate(t.pos.to_vec2()), s.clip_rect)),
         _ => None,
     }).collect::<Vec<_>>();
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     assert_eq!(text.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["已连接的控制器", "1", "高级设置"]);
     assert!((text[0].1.center().y - inv.center().y - 2.0 * s).abs() < 0.8);
     assert!((text[1].1.center().y - inv.center().y - 2.0 * s).abs() < 0.8);
@@ -4470,6 +4520,7 @@ fn game_recording_and_charge_limit_state_transitions_clamp_cleanly() {
 #[test]
 fn fps_overlay_contrast_never_suppresses_native_settings_reference() {
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let mut bp = BigPicture::default();
     bp.settings.accessibility_loaded = true;
     bp.settings.accessibility_cfg = accessibility::AccessibilityConfig::default();
@@ -4486,7 +4537,7 @@ fn fps_overlay_contrast_never_suppresses_native_settings_reference() {
         ).unwrap();
         assert_eq!(steam_rail_width(screen.width(), metrics.rail_scale), 384.0);
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_theme_css"), "cached-css".to_owned()));
     prefs.fps_high_contrast = false;
     assert!(!super::super::publish_decky_live_accessibility_keys(&ctx, &prefs,
@@ -4499,7 +4550,7 @@ fn fps_overlay_contrast_never_suppresses_native_settings_reference() {
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         assert!(!settings_reference_accessible(&mut bp, ui));
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
 
 #[test]
@@ -5194,10 +5245,11 @@ mod w195_gap4_settings {
     #[test]
     fn w40_refresh_pending_retires_same_pass_and_requires_new_gesture() {
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(1920.0,1080.0));
         let row=Id::unique(("bp-set-row",DISPLAY,"disp-refresh-rate"));
         let mut sheet=ListedDropdown::default();
-        let drive=|sheet:&mut ListedDropdown,open:bool,down:bool,confirm:bool,pending:bool| {
+        let mut drive=|sheet:&mut ListedDropdown,open:bool,down:bool,confirm:bool,pending:bool| {
             let mut result=None;
             let mut output=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),..Default::default()},|ui|{
                 let step=menu_step(["60 Hz","120 Hz"],Some(0),|_,_,_,_| panic!("no hardware in fixture"));
@@ -5213,7 +5265,7 @@ mod w195_gap4_settings {
                     pick.map(|(_,index)|index)
                 });
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             result
         };
         assert_eq!(drive(&mut sheet,true,false,true,true),None);
@@ -5237,6 +5289,7 @@ mod w195_gap4_settings {
         use crate::app::{DisplayResolutionPrefs, ResolutionPreset};
         use ResolutionPreset::*;
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         // Every admitted edge follows a real presented frame; never spend it
         // in a discarded egui layout pass.
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
@@ -5246,7 +5299,7 @@ mod w195_gap4_settings {
         let mut bp = BigPicture::default();
         bp.stack.push(Page::Settings);
         bp.settings.section = DISPLAY;
-        let drive = |bp: &mut BigPicture, open, dir: Option<Dir>, confirm, current, back| {
+        let mut drive = |bp: &mut BigPicture, open, dir: Option<Dir>, confirm, current, back| {
             let mut result = None;
             let mut output = ctx.run_ui(egui::RawInput {
                 focused: true, screen_rect: Some(screen), ..std::default::Default::default()
@@ -5274,7 +5327,7 @@ mod w195_gap4_settings {
                         pick.map(|(_, index)| index) // never invoke production write in this fixture
                     });
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             result
         };
         let presented = |sheet: &ListedDropdown, source_index: usize, visible_index: usize| {
@@ -5338,6 +5391,7 @@ mod w195_gap4_settings {
     #[test]
     fn w195_gap4_sheet_exact_pick_cancel_and_changed_source() {
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(1920.0,1080.0));
         let mut sheet=ListedDropdown::default();
         let row=Id::unique(("bp-set-row", DISPLAY, "disp-max-game-resolution"));
@@ -5354,7 +5408,7 @@ mod w195_gap4_settings {
                     assert_eq!((s,id),(DISPLAY,row)); pick.map(|(_,index)|index)
                 });
             });
-            frame_output.textures_delta.clear();
+            textures.finish(&mut frame_output);
             if let Some(index) = focus_index {
                 let (_, at) = sheet.opened.as_ref().expect("live sheet");
                 let id = row.with(("listed-options", DISPLAY, *at)).with(index);
@@ -5576,12 +5630,12 @@ pub(super) use register_wave7_root_test;
 use crate::app::SteamApp;
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-fn draw(ctx: &egui::Context, app: &mut SteamApp, bp: &mut BigPicture, dir: Option<Dir>, now: &mut f64) {
-    let _ = draw_visible_focus(ctx, app, bp, dir, now);
+fn draw(ctx: &egui::Context, textures: &mut FrameTextures, app: &mut SteamApp, bp: &mut BigPicture, dir: Option<Dir>, now: &mut f64) {
+    let _ = draw_visible_focus(ctx, textures, app, bp, dir, now);
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-fn draw_visible_focus(ctx: &egui::Context, app: &mut SteamApp, bp: &mut BigPicture, dir: Option<Dir>, now: &mut f64) -> Option<Id> {
+fn draw_visible_focus(ctx: &egui::Context, textures: &mut FrameTextures, app: &mut SteamApp, bp: &mut BigPicture, dir: Option<Dir>, now: &mut f64) -> Option<Id> {
     *now += 1.0 / 60.0;
     let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
     let mut actions = Vec::new();
@@ -5601,23 +5655,23 @@ fn draw_visible_focus(ctx: &egui::Context, app: &mut SteamApp, bp: &mut BigPictu
         bp.focus.end(&[preferred], super::super::top_search_id());
         visible_focus = bp.focus.reader_visible_focus(ctx);
     });
-    frame_output.textures_delta.clear();
+    textures.finish(&mut frame_output);
     assert!(actions.is_empty(), "controller navigation may not activate a System action");
     visible_focus
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-fn draw_open_settings_rail(ctx: &egui::Context, app: &mut SteamApp, bp: &mut BigPicture, now: &mut f64) {
+fn draw_open_settings_rail(ctx: &egui::Context, textures: &mut FrameTextures, app: &mut SteamApp, bp: &mut BigPicture, now: &mut f64) {
     let rail = nav_id(bp.settings.section);
     // Arriving at a new page clears the prior geometry. Its first paint picks
     // the preferred rail at Focus::end; that does not yet register the rail
     // while it owns focus. An incoming held direction must not enter its body.
-    draw(ctx, app, bp, Some(Dir::Right), now);
+    draw(ctx, textures, app, bp, Some(Dir::Right), now);
     assert_eq!(bp.focus.current, Some(rail), "opening must not replay an old directional edge");
     // A separate neutral, real render registers the newly focused rail and
     // releases the restoration/held-direction fence. The caller's next Right
     // is an independent fresh edge, not a retry or a forced focus assignment.
-    draw(ctx, app, bp, None, now);
+    draw(ctx, textures, app, bp, None, now);
     assert_eq!(bp.focus.current, Some(rail));
     assert!(bp.focus.exists(rail));
     assert!(bp.focus.focused().is_some_and(|(rect, place)|
@@ -5652,7 +5706,7 @@ fn assert_system_readouts(ctx: &egui::Context, app: &mut SteamApp, bp: &mut BigP
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-fn reach_steam_system_version(ctx: &egui::Context, app: &mut SteamApp, bp: &mut BigPicture, now: &mut f64) -> Id {
+fn reach_steam_system_version(ctx: &egui::Context, textures: &mut FrameTextures, app: &mut SteamApp, bp: &mut BigPicture, now: &mut f64) -> Id {
     assert_eq!(bp.settings.section, SYSTEM);
     assert!(bp.is_steam_skin() && !bp.in_game());
     let language = Id::unique(("bp-set-row", SYSTEM, "gen-lang"));
@@ -5667,7 +5721,7 @@ fn reach_steam_system_version(ctx: &egui::Context, app: &mut SteamApp, bp: &mut 
         let source = bp.focus.current.expect("a registered System row");
         let old_index = bp.settings.root_row_ids.iter().position(|&id| id == source)
             .expect("the current row must belong to the System column");
-        draw(ctx, app, bp, Some(Dir::Down), now);
+        draw(ctx, textures, app, bp, Some(Dir::Down), now);
         down += 1;
         let ids = &bp.settings.root_row_ids;
         let expected_index = ids.iter().position(|&id| id == source)
@@ -5680,20 +5734,20 @@ fn reach_steam_system_version(ctx: &egui::Context, app: &mut SteamApp, bp: &mut 
     assert!(down > 0 && bp.focus.current == Some(version), "D-pad must reach the rendered build row");
     // Let the actual scroller paint its newly revealed row. No direct focus or
     // scroll assignment: the registered clipped hit must now be fully visible.
-    assert_eq!(draw_visible_focus(ctx, app, bp, None, now), Some(version), "the reached build row must be visible");
+    assert_eq!(draw_visible_focus(ctx, textures, app, bp, None, now), Some(version), "the reached build row must be visible");
     let version_index = bp.settings.root_row_ids.iter().position(|&id| id == version).unwrap();
     let previous = bp.settings.root_row_ids[version_index.checked_sub(1).unwrap()];
-    draw(ctx, app, bp, Some(Dir::Up), now);
+    draw(ctx, textures, app, bp, Some(Dir::Up), now);
     assert_eq!(bp.focus.current, Some(previous), "Up must cross the same actual group boundary");
-    draw(ctx, app, bp, Some(Dir::Down), now);
+    draw(ctx, textures, app, bp, Some(Dir::Down), now);
     assert_eq!(bp.focus.current, Some(version), "return Down must reach the same build row");
-    assert_eq!(draw_visible_focus(ctx, app, bp, None, now), Some(version));
+    assert_eq!(draw_visible_focus(ctx, textures, app, bp, None, now), Some(version));
     assert_system_readouts(ctx, app, bp, *now);
     version
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-fn check_readouts(ctx: &egui::Context) {
+fn check_readouts(ctx: &egui::Context, textures: &mut FrameTextures) {
     use hardware_info::{BatteryHealthTelemetry, DisplayLocale, OdinSystemSummary, ReadOnlyNpuSummary};
     i18n::set_language(i18n::Lang::SimplifiedChinese);
     let mut snapshot = OdinSystemSummary::default();
@@ -5721,7 +5775,7 @@ fn check_readouts(ctx: &egui::Context) {
                 "temperature was split or lost at field width {width}");
         }
     });
-    frame_output.textures_delta.clear();
+    textures.finish(&mut frame_output);
     // The same cached Automatic snapshot follows a live language change.
     snapshot.proton_default = "Automatic".into();
     i18n::set_language(i18n::Lang::English);
@@ -5748,69 +5802,70 @@ pub(super) fn run_root_controller_multiframe(registered_module: &str) {
     let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("private preview profile");
     store::disable_for_preview().unwrap();
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let cc = eframe::CreationContext::_new_kittest(ctx.clone());
     let mut app = SteamApp::new(&cc, None);
     assert!(app.demo);
     app.prefs.bigpicture_instant_menus = true;
-    check_readouts(&ctx);
+    check_readouts(&ctx, &mut textures);
     let mut bp = BigPicture::default();
     apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
     bp.sync_skin_with_ctx(&ctx);
     let mut now = 1.0;
     bp.open_settings_at(SYSTEM, now);
-    draw_open_settings_rail(&ctx, &mut app, &mut bp, &mut now);
+    draw_open_settings_rail(&ctx, &mut textures, &mut app, &mut bp, &mut now);
     let rail = nav_id(SYSTEM);
     assert_eq!(bp.focus.current, Some(rail));
-    draw(&ctx, &mut app, &mut bp, Some(Dir::Right), &mut now);
+    draw(&ctx, &mut textures, &mut app, &mut bp, Some(Dir::Right), &mut now);
     assert_eq!(bp.focus.current, bp.settings.root_row_ids.first().copied());
-    reach_steam_system_version(&ctx, &mut app, &mut bp, &mut now);
+    reach_steam_system_version(&ctx, &mut textures, &mut app, &mut bp, &mut now);
     bp.settings.root_row_ids.clear(); // a stale row cache must not trap the live focus
-    draw(&ctx, &mut app, &mut bp, Some(Dir::Left), &mut now);
+    draw(&ctx, &mut textures, &mut app, &mut bp, Some(Dir::Left), &mut now);
     assert_eq!(bp.focus.current, Some(rail));
     assert_eq!(bp.settings.last_row_index, None);
-    draw(&ctx, &mut app, &mut bp, Some(Dir::Down), &mut now);
+    draw(&ctx, &mut textures, &mut app, &mut bp, Some(Dir::Down), &mut now);
     assert_eq!(bp.settings.section, INTERNET);
     assert_eq!(bp.focus.current, Some(nav_id(INTERNET)), "Down must stay in the real launcher rail");
-    draw(&ctx, &mut app, &mut bp, Some(Dir::Up), &mut now);
+    draw(&ctx, &mut textures, &mut app, &mut bp, Some(Dir::Up), &mut now);
     assert_eq!(bp.focus.current, Some(rail));
 
     // A source can vanish between frames. The actual last non-steppable row,
     // not begin()'s provisional geometric destination, still owns Left.
-    draw(&ctx, &mut app, &mut bp, Some(Dir::Right), &mut now);
+    draw(&ctx, &mut textures, &mut app, &mut bp, Some(Dir::Right), &mut now);
     for _ in 0..bp.settings.root_row_ids.len() {
         if !bp.focus.current.is_some_and(|id| bp.settings.choice_can_step_left.contains(&id)) { break; }
-        draw(&ctx, &mut app, &mut bp, Some(Dir::Down), &mut now);
+        draw(&ctx, &mut textures, &mut app, &mut bp, Some(Dir::Down), &mut now);
     }
     let previous = bp.focus.current.unwrap();
     assert!(bp.settings.root_row_ids.contains(&previous) && !bp.settings.choice_can_step_left.contains(&previous));
     assert_eq!(bp.settings.last_focus, Some(previous));
     bp.settings.root_row_ids.clear();
     bp.focus.current = Some(Id::unique("wave7-row-removed-during-refresh"));
-    draw(&ctx, &mut app, &mut bp, Some(Dir::Left), &mut now);
+    draw(&ctx, &mut textures, &mut app, &mut bp, Some(Dir::Left), &mut now);
     assert_eq!(bp.focus.current, Some(rail));
 
-    draw(&ctx, &mut app, &mut bp, Some(Dir::Right), &mut now);
+    draw(&ctx, &mut textures, &mut app, &mut bp, Some(Dir::Right), &mut now);
     assert_ne!(bp.focus.current, Some(rail));
     bp.back(now);
     assert_eq!(bp.page(), Page::Settings);
     assert_eq!(bp.focus.current, Some(rail));
-    draw(&ctx, &mut app, &mut bp, None, &mut now);
+    draw(&ctx, &mut textures, &mut app, &mut bp, None, &mut now);
     assert_eq!(bp.focus.current, Some(rail));
     bp.back(now);
     assert_ne!(bp.page(), Page::Settings, "second B on the rail must leave Settings");
 
     bp.open(Page::Settings, now);
-    draw_open_settings_rail(&ctx, &mut app, &mut bp, &mut now);
+    draw_open_settings_rail(&ctx, &mut textures, &mut app, &mut bp, &mut now);
     for replace in [false, true] {
-        draw(&ctx, &mut app, &mut bp, None, &mut now);
-        draw(&ctx, &mut app, &mut bp, Some(Dir::Right), &mut now);
+        draw(&ctx, &mut textures, &mut app, &mut bp, None, &mut now);
+        draw(&ctx, &mut textures, &mut app, &mut bp, Some(Dir::Right), &mut now);
         assert_ne!(bp.focus.current, Some(rail));
         if replace { bp.replace_top(Page::Settings, now); }
         else { bp.open(Page::Settings, now); }
         assert!(bp.settings.last_focus.is_none() && bp.settings.last_row_index.is_none());
         assert!(bp.settings.root_row_ids.is_empty() && bp.settings.nav_paused.is_none() && bp.settings.rows_paused.is_none());
         for _ in 0..2 {
-            draw(&ctx, &mut app, &mut bp, None, &mut now);
+            draw(&ctx, &mut textures, &mut app, &mut bp, None, &mut now);
             assert_eq!(bp.focus.current, Some(rail), "a reopened Settings body must not recover stale row focus");
         }
     }
@@ -5858,7 +5913,7 @@ fn slim_row_pass(area: Rect, steam_skin: bool) -> SettingsRowPass {
 }
 
 fn slim_rows_frame(
-    ctx: &egui::Context, app: &mut crate::app::SteamApp, bp: &mut BigPicture,
+    ctx: &egui::Context, textures: &mut FrameTextures, app: &mut crate::app::SteamApp, bp: &mut BigPicture,
     steam: bool, width: f32, rows: impl Fn() -> Vec<Row>,
     mut check: impl FnMut(&Ui, &RenderedSettingsRows),
 ) {
@@ -5886,12 +5941,13 @@ fn slim_rows_frame(
         assert!(body_input.reveal.get().is_none(), "idle input must not request a reveal");
         bp.focus.end(&[], nav_id(bp.settings.section));
     });
-    full.textures_delta.clear();
+    textures.finish(&mut full);
 }
 
 #[test]
 fn settings_shell_slim_preserves_aurora_default_and_steam_row_focus_ids() {
     with_slim_settings_host(|ctx, app| {
+        let mut textures = FrameTextures::default();
         for steam in [false, true] {
             let mut bp = BigPicture::default();
             bp.settings.open_at(SYSTEM);
@@ -5899,7 +5955,7 @@ fn settings_shell_slim_preserves_aurora_default_and_steam_row_focus_ids() {
             let toggle_id = Id::unique(("bp-set-row", SYSTEM, "fixture-lock"));
             let button_id = Id::unique(("bp-set-row", SYSTEM, "fixture-open"));
             bp.focus.current = Some(toggle_id);
-            slim_rows_frame(ctx, app, &mut bp, steam, 600.0, || vec![
+            slim_rows_frame(ctx, &mut textures, app, &mut bp, steam, 600.0, || vec![
                 Row::Info { label: "Backend".into(), value: "ready".into() },
                 toggle_enabled("fixture-lock", "Lock", "Unavailable now", false, false, act(|_, _, _| {})),
                 action_row("fixture-open", "", "Open", act(|_, _, _| {})),
@@ -5917,13 +5973,14 @@ fn settings_extracted_row_renderer_keeps_wrapped_info_and_toggle_bounds_identica
     const VALUE: &str = "One\nTwo\nThree";
     const NOTE: &str = "This note wraps onto a second line at narrow widths.";
     with_slim_settings_host(|ctx, app| {
+        let mut textures = FrameTextures::default();
         for steam in [false, true] {
             for width in [246.0_f32, 384.0] {
                 let mut bp = BigPicture::default();
                 bp.settings.open_at(GENERAL);
                 let id = Id::unique(("bp-set-row", GENERAL, "fixture-toggle"));
                 bp.focus.current = Some(id);
-                slim_rows_frame(ctx, app, &mut bp, steam, width, || vec![
+                slim_rows_frame(ctx, &mut textures, app, &mut bp, steam, width, || vec![
                     Row::Info { label: "Details".into(), value: VALUE.into() },
                     toggle("fixture-toggle", "Setting", NOTE, false, act(|_, _, _| {})),
                 ], |ui, out| {
@@ -5965,14 +6022,15 @@ fn settings_extracted_row_renderer_keeps_wrapped_info_and_toggle_bounds_identica
 #[test]
 fn settings_slim_zero_focus_loss_on_skin_switch_and_section_reentry() {
     with_slim_settings_host(|ctx, app| {
+        let mut textures = FrameTextures::default();
         let mut bp = BigPicture::default();
         let mut now = 1.0;
         apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
         bp.sync_skin_with_ctx(ctx);
         bp.open_settings_at(SYSTEM, now);
-        draw_open_settings_rail(ctx, app, &mut bp, &mut now);
-        draw(ctx, app, &mut bp, Some(Dir::Right), &mut now);
-        let version = reach_steam_system_version(ctx, app, &mut bp, &mut now);
+        draw_open_settings_rail(ctx, &mut textures, app, &mut bp, &mut now);
+        draw(ctx, &mut textures, app, &mut bp, Some(Dir::Right), &mut now);
+        let version = reach_steam_system_version(ctx, &mut textures, app, &mut bp, &mut now);
         // The full diagnostics page may request a clock probe: keep it pending, never run it.
         let (_clock_sender, clock_receiver) = std::sync::mpsc::channel();
         bp.settings.clock_rx = Some(clock_receiver);
@@ -5983,21 +6041,21 @@ fn settings_slim_zero_focus_loss_on_skin_switch_and_section_reentry() {
             assert_eq!(current_active_skin(ctx, &mut bp.settings), skin);
             assert_eq!(bp.focus.current, Some(version), "publishing a context must not move focus");
             bp.sync_skin_with_ctx(ctx);
-            draw(ctx, app, &mut bp, None, &mut now);
+            draw(ctx, &mut textures, app, &mut bp, None, &mut now);
             assert_eq!(bp.skin.active_skin(), ActiveSkin::SteamGameMode);
             assert_eq!(current_active_skin(ctx, &mut bp.settings), ActiveSkin::SteamGameMode);
             assert_eq!(bp.focus.current, Some(version), "normalizing either request must keep the same real status row");
             assert_system_readouts(ctx, app, &mut bp, now);
         }
-        draw(ctx, app, &mut bp, Some(Dir::Left), &mut now);
+        draw(ctx, &mut textures, app, &mut bp, Some(Dir::Left), &mut now);
         assert_eq!(bp.focus.current, Some(nav_id(SYSTEM)));
-        draw(ctx, app, &mut bp, Some(Dir::Down), &mut now);
+        draw(ctx, &mut textures, app, &mut bp, Some(Dir::Down), &mut now);
         assert_eq!(bp.settings.section, INTERNET);
         assert_eq!(bp.focus.current, Some(nav_id(INTERNET)));
-        draw(ctx, app, &mut bp, Some(Dir::Up), &mut now);
+        draw(ctx, &mut textures, app, &mut bp, Some(Dir::Up), &mut now);
         assert_eq!(bp.settings.section, SYSTEM);
         assert_eq!(bp.focus.current, Some(nav_id(SYSTEM)));
-        draw(ctx, app, &mut bp, Some(Dir::Right), &mut now);
+        draw(ctx, &mut textures, app, &mut bp, Some(Dir::Right), &mut now);
         assert_eq!(bp.settings.root_row_ids.first(), Some(&Id::unique(("bp-set-row", SYSTEM, "gen-lang"))));
         assert_eq!(bp.focus.current, bp.settings.root_row_ids.first().copied());
     });
@@ -6026,6 +6084,7 @@ fn w52_keyboard_preview_dpad_root_modal_return_and_touch() {
             (1.0, 1.0, 150),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut bp = BigPicture::default();
             bp.active = true;
@@ -6066,7 +6125,7 @@ fn w52_keyboard_preview_dpad_root_modal_return_and_touch() {
                     draw_settings_dropdown(bp, ui, &mut f, screen, &input, |_| {});
                     bp.focus.end(&[nav_id(KEYBOARD)], super::super::top_search_id());
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert!(actions.is_empty(), "preview must not dispatch a keyboard, preferences or Store action");
                 assert_eq!(bp.page(), Page::Settings);
                 assert_eq!(bp.settings.section, KEYBOARD);

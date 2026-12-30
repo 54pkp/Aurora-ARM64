@@ -434,6 +434,7 @@ mod article_return_tests {
             [(false, false, false), (true, false, false), (false, true, false), (false, false, true)]
         {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let open_view = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 650.0));
             let open_rail = NewsRail::calibrated(32.0, 440.0, 1.0);
             let close_view = Rect::from_min_size(Pos2::ZERO, egui::vec2(720.0, 575.0));
@@ -471,7 +472,7 @@ mod article_return_tests {
                 remember_article(ui, &old, &model, 1, rect, open_view, open_rail.left, open_rail.card_w + open_rail.gap);
                 seal_article(ui.ctx(), 21, 7, 1, "opened");
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
 
             bp.page_focus_epoch = 22; // B visits the immediate original Home tab.
             bp.focus.current = Some(HomeTab::WhatsNew.id());
@@ -489,7 +490,7 @@ mod article_return_tests {
                 assert!(!restore_article(&mut bp, ui, Some(&covered), &model, close_rail, 180.0, close_view));
                 assert_eq!(bp.focus.current, Some(covered_focus));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             bp.focus.current = Some(HomeTab::WhatsNew.id());
             for bound in [false, true] {
                 let mut pending = observation(&model.news, "french", bound);
@@ -502,7 +503,7 @@ mod article_return_tests {
                     assert_eq!(bp.focus.current, Some(HomeTab::WhatsNew.id()),
                         "never use a substitute from an unbound or pending localized feed");
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
             }
 
             if !withdrawn { model.news.push(card(4, "opened")); }
@@ -548,7 +549,7 @@ mod article_return_tests {
                     assert_eq!(bp.focus.current, Some(HomeTab::WhatsNew.id()));
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -844,6 +845,7 @@ fn news_menu_layout(painter: &egui::Painter, view: Rect, s: f32, title: &str, te
 #[test]
 fn w52_m24s_home_news_layout_wraps_actions_and_reserves_icon_at_150_percent() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     let strings = ["Spieldetails in der Bibliothek anzeigen",
         "Diesen Beitrag auf diesem Gerät ausblenden",
@@ -871,7 +873,7 @@ fn w52_m24s_home_news_layout_wraps_actions_and_reserves_icon_at_150_percent() {
             assert!(news_menu_layout(ui.painter(), too_short, 1.5, "Fixture", strings, [true; 3]).is_none());
             exercised += 1;
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
     assert_eq!(exercised, 2);
 }
@@ -881,6 +883,7 @@ fn w52_m24s_home_news_layout_wraps_actions_and_reserves_icon_at_150_percent() {
 fn w52_m24s_home_news_row_retires_touch_across_presentation_and_geometry() {
     use egui::{Event, Modifiers, PointerButton, RawInput, Sense};
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let view = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 320.0));
     let before = Rect::from_min_size(pos2(10.0, 10.0), vec2(360.0, 70.0));
     let after = before.translate(vec2(0.0, 1.0));
@@ -914,7 +917,7 @@ fn w52_m24s_home_news_row_retires_touch_across_presentation_and_geometry() {
                 ui, Id::unique(presentation), 0, id, rect, view, &hit, true, controller),
                 accepted, "frame {frame}");
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 }
 
@@ -1163,6 +1166,7 @@ mod tests {
     #[test]
     fn w52_m17h_news_menu_context_access_and_exact_card_key_do_not_reenter() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let clip = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         let rect = Rect::from_min_size(pos2(30.0, 90.0), vec2(128.0, 96.0));
@@ -1238,7 +1242,7 @@ mod tests {
                 }
                 exercised = true;
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(exercised);
         }
     }

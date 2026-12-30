@@ -608,29 +608,31 @@ mod tests {
     #[test]
     fn m25b_package_terms_paint_without_elision_at_150_percent() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_max(pos2(0.0,0.0),pos2(800.0,1400.0));
         let amount = comparison_amount("Price: 10.00 USD", "USD", 2000, 50,
             &[(42, "Synthetic game".into()), (43, "Very long localized expansion name with independent content membership".into())]);
-        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let p = ui.painter().with_clip_rect(screen);
             let row = card::layout(&p,pos2(20.0,20.0),310.0,1.5,1.5,
                 "Very long edition title", &amount, false).unwrap();
             assert!(screen.contains_rect(row.rect));
             card::paint(&p,&row,false,true,1.5);
         });
+        textures.finish(&mut output);
         let quote = output.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Text(t) if t.galley.job.text == amount => Some((shape.clip_rect,t)),
             _ => None,
         }).unwrap();
         assert!(!quote.1.galley.elided && screen.contains_rect(quote.0));
         assert!(quote.1.galley.job.text.contains("20.00 USD") && quote.1.galley.job.text.contains("-50%"));
-        output.drop_without_applying_deltas();
     }
 
     #[test]
     fn w52_edition_actual_rows_paint_clipped_independent_quotes_and_full_name() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_max(pos2(0.0,0.0),pos2(600.0,900.0));
         let clip = Rect::from_min_max(pos2(20.0,20.0),pos2(330.0,880.0));
@@ -647,7 +649,7 @@ mod tests {
         let id = scope.row_id(1);
         let comparison = Comparison::from_scoped_reader(scope,|_,_,_| Some(groups.as_slice())).unwrap();
         for selected in [None,Some(id)] {
-            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let p = ui.painter().with_clip_rect(clip);
                 let mut y = 24.0;
                 let (rows,shown) = layout_rows(&p,&comparison,selected,24.0,300.0,1.0,1.0,&mut y);
@@ -661,6 +663,7 @@ mod tests {
                     card::paint(&p,&row,row_id==id,known,1.0);
                 }
             });
+            textures.finish(&mut output);
             let texts: Vec<_> = output.shapes.iter().filter_map(|shape| {
                 if let egui::Shape::Text(t)=&shape.shape { Some((shape.clip_rect,t)) } else { None }
             }).collect();
@@ -671,13 +674,13 @@ mod tests {
             }
             assert_eq!(texts.iter().any(|(c,t)| clip.contains_rect(*c)
                 && t.galley.job.text == name && !t.galley.elided), selected.is_some());
-            output.drop_without_applying_deltas();
         }
     }
 
     #[test]
     fn m24p_edition_card_draw_and_return_follow_package_at_independent_scales() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 2000.0));
         let clip = Rect::from_min_max(pos2(20.0, 28.0), pos2(930.0, 1900.0));
@@ -700,7 +703,7 @@ mod tests {
         for (view, text_factor, groups) in [(1.0, 1.0, &before), (1.0, 1.5, &after), (1.5, 1.5, &after)] {
             let comparison = Comparison::from_scoped_reader(scope.clone(), |_, _, _|
                 Some(groups.as_slice())).unwrap();
-            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let p = ui.painter().with_clip_rect(clip);
                 let mut y = 35.0;
                 let (rows, shown) = layout_rows(&p, &comparison, Some(wanted), 24.0, 310.0, view, text_factor, &mut y);
@@ -719,6 +722,7 @@ mod tests {
                     card::paint(&p, &row, id == wanted, known, view);
                 }
             });
+            textures.finish(&mut output);
             let texts: Vec<_> = output.shapes.iter().filter_map(|shape| {
                 if let egui::Shape::Text(t) = &shape.shape { Some((shape.clip_rect, t)) } else { None }
             }).collect();
@@ -728,13 +732,13 @@ mod tests {
             assert!(clip.contains_rect(*price_clip) && !price.galley.elided);
             assert!(price.pos.y < name.pos.y, "complete caption must not displace the quote");
             assert_eq!(price.galley.job.sections[0].format.font_id.size, 19.0 * view * text_factor);
-            output.drop_without_applying_deltas();
         }
     }
 
     #[test]
     fn w52_edition_empty_projection_app_switch_drains_pending_a_before_new_strip() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let fallback = Id::unique("new app action strip");
         bp.focus.current = Some(fallback);
@@ -742,7 +746,7 @@ mod tests {
         let before = FocusMemo { app: 42, visit: bp.page_focus_epoch, ids: vec![], known: vec![],
             rects: vec![], clip, height: 0.0, retired_contact: false, interrupted: false };
         for (first,activated) in [(true,false),(false,true)] {
-            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
                 bp.focus.begin(ui,None,true);
                 let old = if first { before.clone() } else {
                     ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key())).unwrap()
@@ -751,7 +755,7 @@ mod tests {
                 let r = Rect::from_min_max(pos2(40.0,60.0),pos2(320.0,120.0));
                 assert_eq!(bp.focus.item(ui,fallback,r,clip,Place::Page).activated,activated);
             });
-            output.drop_without_applying_deltas();
+            textures.finish(&mut output);
         }
     }
 
@@ -788,6 +792,7 @@ mod tests {
     #[test]
     fn w52_editions_native_focus_retires_removed_row_without_purchase_press() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let old = Id::unique("old edition fixture");
         let fallback = Id::unique("purchase strip fixture");
@@ -795,14 +800,14 @@ mod tests {
         bp.focus.current = Some(old);
         let previous = FocusMemo { app: 42, visit: bp.page_focus_epoch, ids: vec![old], known: vec![true], rects: vec![],
             clip: Rect::NOTHING, height: 52.0, retired_contact: false, interrupted: false };
-        let out = ctx.run_ui(Default::default(), |ui| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             bp.focus.begin(ui, None, true);
             reconcile_focus(&mut bp, ui, Some(&previous), &[moved], 42, fallback);
             assert_eq!(bp.focus.current, Some(fallback));
             let rect = egui::Rect::from_min_size(ui.min_rect().min, egui::vec2(200.0, 60.0));
             assert!(!bp.focus.item(ui, fallback, rect, rect, Place::Page).activated);
         });
-        out.drop_without_applying_deltas();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -844,6 +849,7 @@ mod tests {
     fn w52_edition_live_focus_reflow_retires_touch_up_then_accepts_fresh_touch_and_a() {
         use egui::{Event, Modifiers, PointerButton, TouchPhase};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let ids = [Id::unique("edition A"), Id::unique("edition B")];
         let fallback = Id::unique("commerce strip fixture");
@@ -859,7 +865,7 @@ mod tests {
             id: egui::TouchId(id), phase, pos: point, force: None };
         let mut shown = None;
         let mut frame = |rects: &[Rect;2], events, press, expected: Option<Id>| {
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events,
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events,
                 ..Default::default() }, |ui| {
                 bp.focus.begin(ui,None,press);
                 let previous = ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key()));
@@ -875,7 +881,7 @@ mod tests {
                 assert_eq!(fired,expected);
                 shown = name_disclosure(shown,bp.focus.current,fired);
             });
-            out.drop_without_applying_deltas();
+            textures.finish(&mut out);
             shown
         };
         frame(&before,vec![],false,None);

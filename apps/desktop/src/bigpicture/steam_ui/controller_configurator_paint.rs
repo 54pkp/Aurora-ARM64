@@ -2832,6 +2832,7 @@ pub(crate) fn paint_choose_config_page_in_view(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_textures::FrameTextures;
     use super::*;
 
     #[test]
@@ -2855,21 +2856,23 @@ mod tests {
     #[test]
     fn w52_editor_title_empty_fonts_keep_punctuation_and_both_lines_inside_the_lane() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ctx.set_fonts(egui::FontDefinitions::empty());
         for title in [
             "Erweitert: Aktionssatzverwaltung",
             "Дополнительно: настройка кнопок",
             "控制器设置：动作集、按键与虚拟菜单的高级配置",
         ] {
-            check_editor_title_text(&ctx, egui::FontFamily::Proportional, title);
+            check_editor_title_text(&ctx, &mut textures, egui::FontFamily::Proportional, title);
         }
     }
 
     fn check_editor_title(ctx: egui::Context, family: egui::FontFamily) {
-        check_editor_title_text(&ctx, family, "Erweitert: Aktionssatzverwaltung");
+        let mut textures = FrameTextures::default();
+        check_editor_title_text(&ctx, &mut textures, family, "Erweitert: Aktionssatzverwaltung");
     }
 
-    fn check_editor_title_text(ctx: &egui::Context, family: egui::FontFamily, title: &str) {
+    fn check_editor_title_text(ctx: &egui::Context, textures: &mut FrameTextures, family: egui::FontFamily, title: &str) {
         for s in [0.85, 1.0, 1.15, 1.25, 1.30, 1.42, 1.5] {
             // Keep the same compact CSS title lane at each paint scale, and
             // offset the content origin as the scrolled host does.
@@ -2884,7 +2887,7 @@ mod tests {
                 assert!(paint::layout_line(ui.painter(), title, actual, SpPalette::HIGH_EMPHASIS, width).elided);
                 paint_editor_page_title(ui.painter(), &layout, title, true, true);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let (text, clip) = out.shapes.iter().find_map(|s| match &s.shape {
                 Shape::Text(t) if t.galley.text() == title => Some((t, s.clip_rect)),
                 _ => None,
@@ -2917,6 +2920,7 @@ mod tests {
     #[test]
     fn w51_compact_editor_reserves_caption_lane_and_uses_exact_control_hit_rects() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let caption = "Synthetic long field caption";
         let value = "Synthetic-binding-command-long";
         let gyro = "Synthetic gyro behavior caption";
@@ -2954,7 +2958,7 @@ mod tests {
                     assert_eq!(paint_inline_action_row(ui.painter(), third, s, false, "Calibrate", action,
                         ControlVisualState::Normal), expected_action);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let text_clip = |label:&str| out.shapes.iter().find_map(|shape|
                     match &shape.shape {
                         Shape::Text(t) if t.galley.job.text == label => Some(shape.clip_rect),
@@ -2971,6 +2975,7 @@ mod tests {
     #[test]
     fn m25l_compact_paddle_card_keeps_its_label_before_the_binding_target() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let s = 1.5;
         let card = Rect::from_min_size(pos2(20.0, 40.0), vec2(190.0, 64.0 * s));
         let expected = BindingRowControlLayout::compute(card, s);
@@ -2983,7 +2988,7 @@ mod tests {
             );
             assert_eq!(actual, expected);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let (clip, label) = out.shapes.iter().find_map(|shape| match &shape.shape {
             Shape::Text(text) if text.galley.job.text == caption => Some((shape.clip_rect, text)),
             _ => None,
@@ -3036,6 +3041,7 @@ mod tests {
     fn w36_long_binding_uses_bounded_two_line_control_without_changing_hit_geometry() {
         let screen = steamos_1080p_screen();
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         for (scale, dropdown) in [(1.0, false), (1.42, true)] {
             let card = Rect::from_min_size(pos2(20.0, 100.0), vec2(400.0 * scale, 64.0 * scale));
             let expected = BindingRowControlLayout::compute(card, scale);
@@ -3051,7 +3057,7 @@ mod tests {
                     assert_eq!(result.gear_btn, expected.gear_btn);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let (clip, text) = out.shapes.iter().find_map(|shape| {
                 match &shape.shape {
                     Shape::Text(t) if t.galley.job.text == label => Some((shape.clip_rect, t)),
@@ -3070,6 +3076,7 @@ mod tests {
     fn w36_binding_value_short_and_extreme_labels_retain_bounded_paint() {
         let screen = steamos_1080p_screen();
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let short = "Jump";
         let extreme = "X".repeat(256);
         let first = Rect::from_min_size(pos2(40.0, 100.0), vec2(200.0, 40.0));
@@ -3081,7 +3088,7 @@ mod tests {
                 paint_binding_value(ui.painter(), second, 1.0, &extreme, SpPalette::HIGH_EMPHASIS, true);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         for (label, rect, is_long) in [(short, first, false), (extreme.as_str(), second, true)] {
             let (clip, text) = out.shapes.iter().find_map(|shape| match &shape.shape {
                 Shape::Text(t) if t.galley.job.text == label => Some((shape.clip_rect, t)),
@@ -3101,6 +3108,7 @@ mod tests {
     #[test]
     fn w50_choose_pills_keep_translated_titles_and_touch_slots_between_bumpers() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let long = "Disposition communautaire — раскладки контроллера 布局";
         let tabs = [long, "Configuraciones locales", "Текущая раскладка", "社区布局"];
         for scale in [1.0, 1.25, 1.42, 1.5] {
@@ -3111,7 +3119,7 @@ mod tests {
                     ui.painter(), view, scale, &tabs, 0, Some(2), paint::GlyphFamily::Xbox,
                 ));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let layout = captured.unwrap();
             assert_eq!(layout.pill_rects.len(), tabs.len());
             assert!(view.contains_rect(layout.lb_rect) && view.contains_rect(layout.rb_rect));
@@ -3135,6 +3143,7 @@ mod tests {
     #[test]
     fn w51_choose_long_card_and_scroll_tail_share_actual_paint_hit_rects() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let title = format!("{} END", "Disposition communautaire раскладка ".repeat(9));
         let meta = format!("{} END", "Synthetic long status ".repeat(7));
         for s in [1.0_f32,1.42,1.5] {
@@ -3156,7 +3165,7 @@ mod tests {
                 assert!(first.bottom()<next.top());
                 captured=Some((first,next));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let (first,next)=captured.unwrap();
             let title_shape=out.shapes.iter().find_map(|sh|match &sh.shape {
                 Shape::Text(t) if t.galley.job.text==title => Some(t),_=>None
@@ -3173,6 +3182,7 @@ mod tests {
     #[test]
     fn w51_choose_scrolled_final_card_is_painted_beyond_translated_first_screen() {
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let viewport=Rect::from_min_size(pos2(0.0,0.0),vec2(660.0,540.0));
         let content=viewport.translate(vec2(0.0,-300.0));
         let cards:Vec<_>=(0..8).map(|i| ChooseConfigCard {
@@ -3191,7 +3201,7 @@ mod tests {
                 last=Some(rect);
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let last=last.unwrap();
         assert!(last.top()>content.bottom(),"old moving first-screen clip would hide last card");
         assert!(viewport.contains_rect(last));
@@ -3207,6 +3217,7 @@ mod tests {
     fn w36_choose_card_selection_marker_survives_focus_without_marking_other_card() {
         let screen = steamos_1080p_screen();
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let cards = [
             ChooseConfigCard { title: "Selected and focused", subtitle: "Fixture", author: None, selected: true, focused: true },
             ChooseConfigCard { title: "Only focused", subtitle: "Fixture", author: None, selected: false, focused: true },
@@ -3222,7 +3233,7 @@ mod tests {
                 ));
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let layout = layout.unwrap();
         let markers: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
             Shape::Rect(r) if r.fill == SpPalette::BLUE_8 && (r.rect.width() - 3.0).abs() < 0.1
@@ -3255,6 +3266,7 @@ mod tests {
         let screen = steamos_1080p_screen();
         let s = super::super::STEAMOS_CONTROLLER_DPR;
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let left_rows = [
             SummaryCalloutRow {
                 label: "LB",
@@ -3307,7 +3319,7 @@ mod tests {
                 assert!((focused.top() - 142.9).abs() < 0.5, "got {}", focused.top());
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let focused_pill = out.shapes.iter().find_map(|shape| match &shape.shape {
             Shape::Rect(r) if r.fill == SUMMARY_FOCUS_BG => Some(r),
             _ => None,
@@ -3372,6 +3384,7 @@ mod tests {
 
         // Render and verify focus inversion (#FFFFFF + #23262E + shadow) & unbound/disabled states
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut out = ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| {
@@ -3411,7 +3424,7 @@ mod tests {
                 );
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let has_fill = |c: Color32| {
             out.shapes.iter().any(|shape| matches!(&shape.shape, Shape::Rect(r) if r.fill == c))
         };
@@ -3431,6 +3444,7 @@ mod tests {
         let screen = steamos_1080p_screen();
         let s = super::super::STEAMOS_CONTROLLER_DPR;
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let cards = [
             ChooseConfigCard {
                 title: "Official Layout",
@@ -3466,7 +3480,7 @@ mod tests {
                 ));
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let layout = captured_layout.expect("choose config layout");
         assert_eq!(layout.pill_rects.len(), 3);
         assert!((layout.pill_rects[0].top() - 52.0 * s).abs() < 0.2);
@@ -3491,6 +3505,7 @@ mod tests {
     #[test]
     fn w40_summary_flow_measures_the_wrapped_header_and_trackpad_before_bottom_columns() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(980.0, 400.0));
         let title = format!("{} END", "long title e\u{301} ".repeat(50));
         let label = "paired keycap and command e\u{301} ".repeat(200);
@@ -3503,7 +3518,7 @@ mod tests {
             SummaryCalloutGroup { heading: "Right trackpad", mode_label: None, rows: &[] },
         ];
         let bottom = [SummaryCalloutGroup { heading: "Tail", mode_label: Some("Final action"), rows: &[] }];
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             for scale in [1.0, 1.25, 1.42, 1.5] {
                 let layout = paint_summary_flow(ui.painter(), screen, scale, SummaryDeviceKind::SteamDeck,
                     Some(&title), paint::GlyphFamily::SteamDeck, &[], &[], &bottom,
@@ -3513,20 +3528,23 @@ mod tests {
                 assert!(layout.content_bottom > layout.bottom_y && layout.content_bottom > screen.bottom());
                 assert!(layout.stage_scale > screen.height() / SUMMARY_STAGE_H_CSS);
             }
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w40_summary_touch_drag_changes_only_the_armed_body() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(820.0, 320.0));
         let body = Rect::from_min_size(pos2(10.0, 10.0), vec2(800.0, 240.0));
         let finger = pos2(250.0, 150.0);
-        let run = |events, armed| {
+        let mut run = |events, armed| {
             let mut dy = 0.0;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                 dy = summary_scroll_drag(ui, egui::Id::new("w40 long summary scroll"), body, armed);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             dy
         };
         let button = |pos, pressed| egui::Event::PointerButton {
@@ -3542,6 +3560,7 @@ mod tests {
     #[test]
     fn w39_summary_wraps_long_action_labels_without_overlapping_keys_or_next_rows() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         for (width, height, scale) in [(1920.0, 1080.0, 1.0), (1280.0, 720.0, 1.25),
             (960.0, 540.0, 1.5), (852.0, 480.0, 852.0 / REF_VIEWPORT_W_CSS)]
         {
@@ -3571,7 +3590,7 @@ mod tests {
                 let groups = [SummaryCalloutGroup { heading: "Right stick", mode_label: None, rows: &rows }];
                 paint_summary_page(p, view, scale, device, None, f, &rows, &rows, &groups);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -3592,11 +3611,12 @@ mod tests {
         assert!(layout.help_btn_rect.bottom()<=layout.first_content_y());
         let chord="Synthetic Ctrl + Shift + F12 / Alt + Meta + F10 with a distinctive suffix ".repeat(3);
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut bottom=0.0;
         let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             bottom=paint_editor_section_heading(ui.painter(),&layout,layout.first_content_y(),&chord);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(bottom-layout.first_content_y()>EDITOR_SECTION_HEADING_H_CSS*1.5);
         assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==chord && !t.galley.elided)));
         let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
@@ -3608,7 +3628,7 @@ mod tests {
             assert!(card.contains_rect(controls.gear_btn));
             assert!(controls.gear_btn.bottom()<card.bottom());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t)
             if t.galley.text()==chord && !t.galley.elided)));
     }
@@ -3616,6 +3636,7 @@ mod tests {
     #[test]
     fn w52_action_set_status_envelope_keeps_gear_and_long_label_in_same_card() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let name = "SyntheticActionSet".repeat(8);
         let active = format!("Current active runtime action set: {name}");
         let saved = format!("Saved: {name}");
@@ -3641,7 +3662,7 @@ mod tests {
                 }
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -3649,6 +3670,7 @@ mod tests {
         let screen = steamos_1080p_screen();
         let s = super::super::STEAMOS_CONTROLLER_DPR;
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let pad_rows = [
             SummaryCalloutRow {
                 label: "D-Pad Up",
@@ -3711,7 +3733,7 @@ mod tests {
                 assert!((ctrl.gear_btn.width() - 40.0 * s).abs() < 0.05);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         // Xbox face confirm glyph renders with PLAY_GREEN in Preview mode (dynamic GlyphFamily)
         assert!(out.shapes.iter().any(|sh| match &sh.shape {
             Shape::Circle(c) => c.fill == SpPalette::PLAY_GREEN,
@@ -3736,10 +3758,11 @@ mod tests {
         // Verify Xbox emits colored green/red face circles whereas Keyboard emits Tab/Enter/Esc keycaps (never STEAM pill)
         for family in [paint::GlyphFamily::Xbox, paint::GlyphFamily::SteamDeck, paint::GlyphFamily::PlayStation, paint::GlyphFamily::Keyboard] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_editor_footer_bar(ui.painter(), screen, s, family, "Menu", &prompts);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let texts: Vec<_> = out.shapes.iter().filter_map(|sh| match &sh.shape {
                 Shape::Text(t) => Some(t.galley.text().to_owned()),
                 _ => None,
@@ -3757,8 +3780,8 @@ mod tests {
 
     #[test]
     fn tb1d3_configurator_12page_lane_c_verify() {
-        use egui::epaint::{ClippedPrimitive, ImageData, Primitive, Vertex, WHITE_UV};
-        use egui::{FontData, FontDefinitions, FontFamily, TexturesDelta};
+        use egui::epaint::{ClippedPrimitive, Primitive, Vertex, WHITE_UV};
+        use egui::{FontData, FontDefinitions, FontFamily};
 
         const W: usize = 1920;
         const H: usize = 1080;
@@ -3770,30 +3793,15 @@ mod tests {
             rgba: Vec<u8>,
         }
         impl Atlas {
-            fn from_delta(delta: &mut TexturesDelta) -> Self {
-                let mut a = Self { w: 0, h: 0, rgba: Vec::new() };
-                for (id, imgs) in std::mem::take(&mut delta.set) {
-                    if id != egui::TextureId::Managed(0) {
-                        continue;
-                    }
-                    for img in imgs {
-                        let ImageData::Color(c) = img.image;
-                        let [iw, ih] = c.size;
-                        if let Some([ox, oy]) = img.pos {
-                            for y in 0..ih {
-                                for x in 0..iw {
-                                    let dst = ((oy + y) * a.w + (ox + x)) * 4;
-                                    a.rgba[dst..dst + 4].copy_from_slice(&c.pixels[y * iw + x].to_array());
-                                }
-                            }
-                        } else {
-                            a.w = iw;
-                            a.h = ih;
-                            a.rgba = c.pixels.iter().flat_map(|p| p.to_array()).collect();
-                        }
-                    }
+            fn from_image(image: Option<&egui::ColorImage>) -> Self {
+                let Some(image) = image else {
+                    return Self { w: 0, h: 0, rgba: Vec::new() };
+                };
+                Self {
+                    w: image.size[0],
+                    h: image.size[1],
+                    rgba: image.pixels.iter().flat_map(|p| p.to_array()).collect(),
                 }
-                a
             }
             fn sample(&self, uv: Pos2) -> [f64; 4] {
                 if self.w == 0 || self.h == 0 {
@@ -3909,6 +3917,7 @@ mod tests {
         // Fast CI-safe in-memory pixel verification of EditorShellLayout rail/pane boundary.
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(W as f32 / DPR, H as f32 / DPR));
         let quick_ctx = egui::Context::default();
+        let mut quick_textures = FrameTextures::default();
         let mut inp = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
         inp.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(DPR);
         let mut q_out = quick_ctx.run_ui(inp.clone(), |ui| {
@@ -3923,7 +3932,9 @@ mod tests {
                 paint::GlyphFamily::SteamDeck,
             );
         });
-        let q_atlas = Atlas::from_delta(&mut q_out.textures_delta);
+        let q_atlas = quick_textures.with_frame(&mut q_out, |frame, _| {
+            Atlas::from_image(frame.image(egui::TextureId::Managed(0)))
+        });
         let q_prims = quick_ctx.tessellate(q_out.shapes, q_out.pixels_per_point);
         let mut q_rgba = vec![14u8; W * H * 4];
         for p in q_rgba.chunks_exact_mut(4) {
@@ -3974,9 +3985,12 @@ mod tests {
 
         let render_page = |name: &str, draw: &dyn Fn(&Painter, Rect)| {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             ctx.set_fonts(defs.clone());
             let mut out = ctx.run_ui(inp.clone(), |ui| draw(ui.painter(), screen));
-            let atlas = Atlas::from_delta(&mut out.textures_delta);
+            let atlas = textures.with_frame(&mut out, |frame, _| {
+                Atlas::from_image(frame.image(egui::TextureId::Managed(0)))
+            });
             let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
             let mut rgba = vec![14u8; W * H * 4];
             for px in rgba.chunks_exact_mut(4) {
@@ -4301,6 +4315,7 @@ mod tests {
         let screen = steamos_1080p_screen();
         let s = super::super::STEAMOS_CONTROLLER_DPR;
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let icons = [
             ConfiguratorIcon::DpadUp,
             ConfiguratorIcon::DpadDown,
@@ -4327,7 +4342,7 @@ mod tests {
                 paint_configurator_icon(p, r, icon, paint::GlyphFamily::SteamDeck, true, s);
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.len() >= icons.len() * 2);
     }
 }

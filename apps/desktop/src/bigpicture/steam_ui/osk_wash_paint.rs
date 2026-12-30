@@ -281,6 +281,7 @@ mod tests {
     #[test]
     fn d03_wash_requests_only_visible_band_with_scaled_css_sigma() {
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(12., 20.), vec2(1354., 762.));
         for top in [true, false] {
             let y = if top { screen.top() - 25. } else { screen.bottom() - 214. };
@@ -298,7 +299,7 @@ mod tests {
                     assert_eq!((dim, sigma), (0.70, 10.));
                 });
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(called > 0);
             assert!(!out.shapes.iter().any(|item| matches!(&item.shape, Shape::Rect(r) if r.fill == Color32::from_black_alpha(179))));
         }
@@ -307,6 +308,7 @@ mod tests {
     #[test]
     fn d03_fallback_never_double_tints_panel_or_requests_backdrop() {
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0., 0.), vec2(1354., 762.));
         for y in [0., 523.] {
             let panel = Rect::from_min_size(pos2(37., y), vec2(1280., 239.));
@@ -315,7 +317,7 @@ mod tests {
                 paint_osk_wash(p, screen, panel, 1., false, |_, _, _, _| panic!("fallback sampled"));
                 paint_osk_wash(p, screen, screen, 1., false, |_, _, _, _| panic!("fallback sampled"));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let gutters: Vec<_> = out.shapes.iter().filter_map(|item| match &item.shape {
                 Shape::Rect(r) if r.fill == Color32::from_black_alpha(179) => Some(r.rect),
                 _ => None,
@@ -330,6 +332,7 @@ mod tests {
     #[test]
     fn d03_offscreen_invalid_or_empty_clip_never_requests_backdrop() {
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0., 0.), vec2(100., 100.));
         let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let p = ui.painter();
@@ -338,7 +341,7 @@ mod tests {
                 paint_osk_wash(p, screen, panel, 1., true, |_, _, _, _| panic!("invalid sample"));
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -416,10 +419,11 @@ mod tests {
 
         // Paint shell verifies #23262E r=0 backing and flanking gutters
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(RawInput { screen_rect: Some(css_vp), ..Default::default() }, |ui| {
             paint_steam_osk_shell(ui.painter(), css_vp, &std_lay);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|s| matches!(
             &s.shape,
             Shape::Rect(r) if r.rect == std_lay.shell_rect && r.fill == OSK_SHELL_BG && r.corner_radius == CornerRadius::ZERO

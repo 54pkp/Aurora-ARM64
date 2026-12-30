@@ -655,7 +655,7 @@ fn paint_home_library_tail(p: &Painter, shown: Rect, focused: bool, s: f32, labe
 struct RecentRailAnchor {
     owner: Option<(SteamId, u64)>,
     app: AppId,
-    focus: Id,
+    focus: egui::Id,
     visit: u64,
     covered: bool,
     head: AppId,
@@ -708,7 +708,7 @@ mod home_recents_paint_tests {
     #[test]
     fn w52_recent_viewport_preserves_position_only_for_the_same_selected_game() {
         let old = RecentRailAnchor {
-            owner: Some((7, 3)), app: 42, focus: Id::new(42), visit: 10, covered: false,
+            owner: Some((7, 3)), app: 42, focus: egui::Id::new(42), visit: 10, covered: false,
             head: 42, rank: 0, left: 0.0, width: 460.0, view: 800.0,
         };
         let portrait = RecentRailAnchor { head: 99, rank: 1, left: 472.0, width: 146.0, ..old };
@@ -730,7 +730,7 @@ mod home_recents_paint_tests {
 
     #[test]
     fn w52_recent_return_preserves_origin_only_for_the_original_shortcut() {
-        let key = Id::new(("shortcut", 0x8000_002au32));
+        let key = egui::Id::new(("shortcut", 0x8000_002au32));
         let saved = RecentRailAnchor {
             owner: Some((7, 3)), app: 0x8000_002a, focus: key, visit: 10, covered: false,
             head: 99, rank: 2, left: 260.0, width: 180.0, view: 700.0,
@@ -743,7 +743,7 @@ mod home_recents_paint_tests {
         let visible_reorder = RecentRailAnchor { rank: 3, left: 440.0, ..saved };
         assert_eq!(drawer.restore(visible_reorder, 0.0, 1300.0), Some(180.0));
         assert_eq!(drawer.restore(saved, 100.0, 1300.0), None, "unchanged return does not move");
-        assert_eq!(drawer.restore(RecentRailAnchor { focus: Id::new("replacement"), ..current },
+        assert_eq!(drawer.restore(RecentRailAnchor { focus: egui::Id::new("replacement"), ..current },
             0.0, 1300.0), None);
         assert_eq!(drawer.restore(RecentRailAnchor { app: 42, ..current }, 0.0, 1300.0), None);
     }
@@ -751,6 +751,7 @@ mod home_recents_paint_tests {
     #[test]
     fn home_missing_cover_fallback_keeps_its_layout_across_a_scroll_edge() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 240.0));
         let card = Rect::from_min_size(pos2(40.0, 20.0), vec2(120.0, 180.0));
         let partial = Rect::from_min_max(pos2(90.0, 0.0), screen.max);
@@ -763,9 +764,7 @@ mod home_recents_paint_tests {
                     paint_home_capsule_placeholder(&painter.with_clip_rect(partial), card, title, 1.0);
                 },
             );
-            // This shape-only fixture has no renderer to apply atlas deltas.
-            // Retire each output explicitly while retaining all painted shapes.
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
             let text: Vec<_> = frame.shapes.iter().filter_map(|clipped| {
                 if let egui::Shape::Text(text) = &clipped.shape {
                     Some((clipped.clip_rect, text))
@@ -789,6 +788,7 @@ mod home_recents_paint_tests {
     #[test]
     fn home_compact_library_tail_elides_before_the_card_edge_without_scroll_reflow() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(460.0, 300.0));
         let card = Rect::from_min_size(pos2(100.0, 58.0), vec2(96.0, 144.0));
         let partial = Rect::from_min_max(pos2(142.0, 0.0), screen.max);
@@ -804,7 +804,7 @@ mod home_recents_paint_tests {
                 paint_home_library_tail(&p.with_clip_rect(partial), card, true, 1.5, label);
             },
         );
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
         let labels: Vec<_> = frame.shapes.iter().filter_map(|shape| {
             match &shape.shape {
                 egui::Shape::Text(t) if t.galley.job.text == label => Some((shape.clip_rect, t)),
@@ -826,6 +826,7 @@ mod home_recents_paint_tests {
     #[test]
     fn home_sliding_long_title_and_play_status_stay_in_their_own_rows() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(460.0, 300.0));
         let partial = Rect::from_min_max(pos2(105.0, 0.0), screen.max);
         let title = "An intentionally long mixed-script title 長いゲームのタイトル";
@@ -844,7 +845,7 @@ mod home_recents_paint_tests {
                 }
             },
         );
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
         let texts: Vec<_> = frame.shapes.iter().filter_map(|shape| {
             match &shape.shape {
                 egui::Shape::Text(t) if t.galley.job.text == title || t.galley.job.text == status =>
@@ -871,6 +872,7 @@ mod home_recents_paint_tests {
     #[test]
     fn w91_home_shared_caption_and_tab_legend_enforce_steamos_tracking_and_bounds() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
         let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let p = ui.painter().with_clip_rect(screen);
@@ -894,7 +896,7 @@ mod home_recents_paint_tests {
                 Some(36),
             );
         });
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
         let mut has_subtitle_tracking = false;
         let mut has_tab_tracking = false;
         let mut has_blue_dot = false;

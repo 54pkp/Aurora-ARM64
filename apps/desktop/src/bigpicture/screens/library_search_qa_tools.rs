@@ -601,6 +601,7 @@ mod tests {
     #[test]
     fn w124_deep_target_requires_real_retained_visible_grid_and_card() {
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let stamp = stamp();
         let mut c = Chain::default();
         let mut pill = None;
@@ -612,7 +613,7 @@ mod tests {
             p.rect_filled(pill_rect, 0, Color32::WHITE);
             pill = Proof::capture(&p, n, pill_rect, pill_rect);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(pill.unwrap().retained(&out.shapes));
         assert_eq!(c.observe(1, stamp.clone(), true, false), None);
         // Draw the same branch after the header scrolls beyond the clip.
@@ -647,7 +648,7 @@ mod tests {
             draw.card(&p,start,&target,fid,true,true);
             draw.grid_paint(&p,start,&target,fid);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(draw.pill_above && draw.pill.is_none()); // old event cannot fire
         let grid = draw.grid_paints.into_iter().next().unwrap();
         let focus = draw.focus_paint.unwrap().1;
@@ -673,6 +674,7 @@ mod tests {
     #[test]
     fn w124_deep_chain_crosses_partial_target_and_chrome_occluded_first_cell() {
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let same_stamp = stamp();
         let clip = Rect::from_min_max(pos2(30., 80.), pos2(500., 400.));
         let pill = Rect::from_min_size(pos2(60., 95.), vec2(80., 30.));
@@ -683,7 +685,7 @@ mod tests {
         let other = Id::new("qa-fixture-grid");
         let target = Id::new("qa-fixture-fixed-target");
         let layout = |rect| ssv::SearchCardLayout {container:rect, art_rect:rect, caption_rect:rect};
-        let render = |pass: u64, partial: bool, above: bool, hide_all: bool| {
+        let mut render = |pass: u64, partial: bool, above: bool, hide_all: bool| {
             let mut draw = Draw::default();
             let first = if above { covered_first } else { grid };
             let header = if above { pill.translate(vec2(0.,-100.)) } else { pill };
@@ -716,7 +718,7 @@ mod tests {
                     if hide_all { p.rect_filled(visible_target,0,Color32::BLACK); }
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let r = if above && !partial { Row {focused:true,dir:Some("none"),..row()} }
                 else { Row {visible:false,focused:false,allowed:false,dir:None,..row()} };
             let pending = Pending {
@@ -794,6 +796,7 @@ mod tests {
     #[test]
     fn w123_tools_retained_shapes_not_occluded_mutated_or_duplicated() {
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut proof = None;
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let p = ui.painter();
@@ -802,7 +805,7 @@ mod tests {
             p.rect_filled(rect, 0, Color32::WHITE);
             proof = Proof::capture(p, first, rect, rect);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let p = proof.unwrap();
         assert!(p.retained(&out.shapes));
         let mut more = out.shapes.clone();

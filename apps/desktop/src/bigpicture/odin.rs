@@ -3356,10 +3356,11 @@ impl Drawer {
                     }
                     h
                 } else {
+                    let qam_select = bp.quick_access.as_ref().filter(|_| bp.menu.is_none())
+                        .map(|qam| qam.help_guide_allows_select_hint(ui.ctx()));
                     paint_ingame_footer_hint_strip(
                         ui, screen, s, bp.device == Device::Keyboard,
-                        bp.menu.is_none() && bp.quick_access.is_some(), overlay_status.as_deref(),
-                        qam_footer, battery_footer,
+                        qam_select, overlay_status.as_deref(), qam_footer, battery_footer,
                     )
                 };
                 let same_slider = root.level_hud.same_target_slider_visible(ui.ctx(),
@@ -6265,7 +6266,7 @@ fn native_qam_battery_modal_paints_select_back_only_in_calibrated_strip() {
     let mut textures=crate::test_textures::FrameTextures::default();
     for keyboard in [true,false] {
         let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()}, |ui| {
-            assert_eq!(paint_ingame_footer_hint_strip(ui,screen,1.9,keyboard,true,None,
+            assert_eq!(paint_ingame_footer_hint_strip(ui,screen,1.9,keyboard,Some(true),None,
                 Some((strip,1.846)),true),strip.height());
         });
         textures.with_frame(&mut out,|_,out| {
@@ -6283,11 +6284,12 @@ fn paint_ingame_footer_hint_strip(
     screen: Rect,
     s: f32,
     keyboard_mode: bool,
-    qam: bool,
+    qam_select: Option<bool>,
     overlay_status: Option<&str>,
     native_qam: Option<(Rect, f32)>,
     battery_child: bool,
 ) -> f32 {
+    let qam = qam_select.is_some();
     let native = qam.then_some(native_qam).flatten();
     let (strip, s) = if let Some((strip, scale)) = native {
         // The matching QAM painter already clipped its panel to strip.top().
@@ -6336,6 +6338,9 @@ fn paint_ingame_footer_hint_strip(
     let mut x = strip.right() - 18.0 * s;
     let cy = strip.center().y;
     for &(glyph, label) in hints.iter().rev() {
+        if qam_select == Some(false) && matches!(glyph, "A" | "Enter") {
+            continue; // No Help action under the current focus.
+        }
         let label_galley = p.layout_no_wrap(
             label.to_string(),
             font.clone(),
@@ -6399,6 +6404,32 @@ fn paint_ingame_footer_hint_strip(
         }
     }
     strip_h
+}
+
+#[test]
+fn m28li_native_help_select_ink_tracks_back_availability_for_pad_and_keyboard() {
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    ui::install_fonts(&ctx);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 540.0));
+    for keyboard in [false, true] {
+        for qam_select in [None, Some(true), Some(false)] {
+            let mut heights = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                heights.push(paint_ingame_footer_hint_strip(ui, screen, 1.0, keyboard, qam_select, None, None, false));
+            });
+            textures.finish(&mut out);
+            assert!(!heights.is_empty());
+            for height in heights {
+                assert!(height > 0.0);
+            }
+            let has = |label: &str| out.shapes.iter().any(|s|
+                matches!(&s.shape, egui::Shape::Text(text) if text.galley.text() == label));
+            assert_eq!(has(i18n::t!("Select")), qam_select != Some(false));
+            assert_eq!(has(if keyboard { "Enter" } else { "A" }), qam_select != Some(false));
+            assert!(has(i18n::t!("Back")));
+        }
+    }
 }
 
 fn ingame_notice_opacity(elapsed: u32, reduced: bool) -> f32 {
@@ -6724,18 +6755,24 @@ mod tests {
                 }],
                 ..Default::default()
             };
+            let ctx = Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut checked = false;
-            let mut output = Context::default().run_ui(raw, |ui| {
+            let mut observed = Vec::new();
+            let mut output = ctx.run_ui(raw, |ui| {
                 let keys = input::keyboard(ui.ctx(), false);
-                assert_eq!(keys, [Press::B]);
-                let mut mixed: Vec<_> = keys.into_iter().map(|press| (press, true)).collect();
+                let mut mixed: Vec<_> = keys.iter().copied().map(|press| (press, true)).collect();
                 mixed.extend([(Press::A, false), (opener, false), (Press::B, false)]);
                 prioritize_native_drawer_frame_back(&mut mixed, &sheet, true);
-                assert_eq!(mixed, [(Press::B, true)]);
+                observed.push((keys, mixed));
                 checked = true;
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             assert!(checked);
+            for (keys, mixed) in observed {
+                assert_eq!(keys, [Press::B]);
+                assert_eq!(mixed, [(Press::B, true)]);
+            }
 
             let mut bridge = vec![(opener, false), (Press::B, false), (Press::B, false)];
             prioritize_native_drawer_frame_back(&mut bridge, &sheet, true);
@@ -6809,6 +6846,7 @@ mod tests {
     fn w52_native_replay_notice_requires_fully_painted_settled_exact_card() {
         use super::super::system::notif_rules::ToastCorner;
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let theme = ui::Theme::default();
         let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(640.0, 420.0));
@@ -6828,7 +6866,7 @@ mod tests {
                 result = paint_ingame_toasts_scoped(ui, screen, &[(item, elapsed)], &theme,
                     false, 0.0, ToastCorner::TopLeft, None, None, steam, reduced);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(result.is_some(), expect);
             if let Some((presented_key, until, rect)) = result {
                 assert_eq!(presented_key, key);
@@ -6841,7 +6879,7 @@ mod tests {
             clipped = paint_ingame_toasts_scoped(ui, screen, &[(&toast, 500)], &theme,
                 false, 400.0, ToastCorner::BottomLeft, None, None, true, true);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(clipped.is_none(), "unpainted geometry cannot authorize native navigation");
     }
 
@@ -6849,6 +6887,7 @@ mod tests {
     fn top_left_ingame_toasts_stack_down_without_overlapping() {
         use super::super::system::notif_rules::ToastCorner;
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let t = ui::Theme::default();
         let screen = Rect::from_min_size(egui::pos2(40.0, 60.0), egui::vec2(640.0, 420.0));
@@ -6860,7 +6899,7 @@ mod tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             paint_ingame_toasts(ui, screen, &toasts, &t, false, 95.0, ToastCorner::TopLeft, 7.0, None, false);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         let fill = native_notice_visuals(&t, menu::is_steam_skin(&ctx)).fill;
         let cards: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
@@ -6883,6 +6922,7 @@ mod tests {
         use super::super::system::notif_rules::ToastCorner;
         use crate::app::Toast;
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let t = ui::Theme::default();
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 540.0));
@@ -6908,7 +6948,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_ingame_toasts_refs(ui, free, &refs, &t, true, 40.0, ToastCorner::TopRight, None, true);
         });
-        out.textures_delta.clear(); // synthetic frame has no GPU consumer
+        textures.finish(&mut out);
         let fill = native_notice_visuals(&t, menu::is_steam_skin(&ctx)).fill;
         let cards: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
@@ -6927,7 +6967,7 @@ mod tests {
                 let _ = paint_ingame_toasts_scoped(ui, free, &moving, &t, true, 40.0,
                     ToastCorner::TopRight, None, None, true, false);
             });
-            out.textures_delta.clear(); // synthetic frame has no GPU consumer
+            textures.finish(&mut out);
             let clips = out.shapes.iter().filter_map(|s| match &s.shape {
                 egui::Shape::Rect(r) if r.rect.width() > 200.0 && r.rect.height() >= 46.0 => Some(s.clip_rect),
                 _ => None,
@@ -6941,6 +6981,7 @@ mod tests {
     fn no_hook_all_four_corners_avoid_the_active_hud_and_stay_in_bounds() {
         use super::super::system::notif_rules::ToastCorner::*;
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let theme = ui::Theme::default();
         let screen = Rect::from_min_size(egui::pos2(31.0, 42.0), egui::vec2(320.0, 240.0));
@@ -6951,7 +6992,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_ingame_toasts_refs(ui, screen, &[(&toast, 500), (&toast, 500)], &theme, true, 0.0, corner, Some(hud), false);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let bg = native_notice_visuals(&theme, menu::is_steam_skin(&ctx)).fill;
             let cards: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
                 egui::Shape::Rect(r) if r.fill == bg => Some(r.rect), _ => None
@@ -6979,13 +7020,14 @@ mod tests {
         for (corner, left) in [(TopLeft, true), (BottomRight, false)] {
             for scale in [1.0, 1.5] {
                 let ctx = Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
                 let mut countdown = None;
                 let mut out = None;
                 for _ in 0..2 {
                     let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
                     raw.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
-                    out = Some(ctx.run_ui(raw, |ui| {
+                    let mut frame = ctx.run_ui(raw, |ui| {
                         egui::Area::new(egui::Id::unique("critical-battery-sleep-banner"))
                             .order(egui::Order::Foreground).fade_in(false)
                             .fixed_pos(egui::pos2(60.0, 92.0))
@@ -6995,7 +7037,9 @@ mod tests {
                         crate::shell::reserve_keyboard_rect(ui.ctx(), dock);
                         paint_ingame_toasts_refs(ui, screen, &[(&tall, 42), (&follow_a, 55), (&follow_b, 99)],
                             &theme, false, 56.0, corner, Some(hud), true);
-                    }));
+                    });
+                    textures.finish(&mut frame);
+                    out = Some(frame);
                 }
                 let out = out.unwrap();
                 let countdown = countdown.expect("synthetic countdown already painted");
@@ -7037,11 +7081,13 @@ mod tests {
         for theme in [ui::Theme::default(), ui::Theme::daylight()] {
             for steam in [true, false] {
                 let ctx = Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
-                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     let _ = paint_ingame_toasts_scoped(ui, screen, &[(&toast, 500)], &theme,
                         false, 0.0, ToastCorner::TopLeft, None, None, steam, true);
                 });
+                textures.finish(&mut out);
                 let (fill, border, title, body, accent, radius) = if steam {
                     (SpPalette::GREYNEUTRAL_6, SpPalette::GREYNEUTRAL_8,
                      SpPalette::HIGH_EMPHASIS, SpPalette::GREYNEUTRAL_12, SpPalette::BLUE_8,
@@ -7073,14 +7119,16 @@ mod tests {
     fn w17_ingame_notice_bounds_reject_no_room_instead_of_painting_over_footer() {
         use super::super::system::notif_rules::ToastCorner;
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(300.0, 150.0));
         let covers = Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(280.0, 122.0));
         let toast = crate::app::Toast::feedback_for_test("Nothing should appear", "", 10.0);
-        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_ingame_toasts_refs(ui, screen, &[(&toast, 600)], &ui::Theme::default(),
                 false, 70.0, ToastCorner::BottomLeft, Some(covers), false);
         });
+        textures.finish(&mut out);
         assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
             if t.galley.job.text == "Nothing should appear")));
         let (lo, hi) = ingame_notice_vertical_bounds(screen, 70.0, 20.0, 260.0, [Some(covers), None, None]);
@@ -7092,6 +7140,7 @@ mod tests {
         use super::super::system::notif_rules::ToastCorner;
         use crate::app::Toast;
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(460.0, 340.0));
         let now = 7.0;
@@ -7100,10 +7149,11 @@ mod tests {
             Toast::feedback_for_test("New message", "Legacysealed789".repeat(50), 10.0),
         ];
         let refs = visible_notices(&entries, now, false).collect::<Vec<_>>();
-        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_ingame_toasts_refs(ui, screen, &refs, &ui::Theme::default(),
                 true, 50.0, ToastCorner::TopLeft, None, true);
         });
+        textures.finish(&mut out);
         let copy = out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
             _ => None,
@@ -7127,9 +7177,17 @@ mod tests {
             let raw = egui::RawInput { events: vec![egui::Event::Key {
                 key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
             }], ..Default::default() };
-            let _ = Context::default().run_ui(raw, |ui| {
-                assert_eq!(input::keyboard(ui.ctx(), false), [expected]);
+            let ctx = Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut observed = Vec::new();
+            let mut out = ctx.run_ui(raw, |ui| {
+                observed.push(input::keyboard(ui.ctx(), false));
             });
+            textures.finish(&mut out);
+            assert!(!observed.is_empty());
+            for keys in observed {
+                assert_eq!(keys, [expected]);
+            }
         }
     }
 
@@ -7306,20 +7364,36 @@ mod tests {
     fn w19_odin_nav_audio_independent_context_has_no_old_permission() {
         let root = Context::default();
         let drawer = Context::default();
+        let mut root_textures = crate::test_textures::FrameTextures::default();
+        let mut drawer_textures = crate::test_textures::FrameTextures::default();
         let enabled = w19_audible_drawer_policy();
-        root.run_ui(egui::RawInput::default(), |ui| {
+        let mut root_checks = Vec::new();
+        let mut drawer_checks = Vec::new();
+        let mut root_out = root.run_ui(egui::RawInput::default(), |ui| {
             nav_sound::set_input_policy(ui.ctx(), enabled);
-            assert_eq!(nav_sound::input_policy(ui.ctx()), enabled);
-            drawer.run_ui(egui::RawInput::default(), |drawer_ui| {
+            let root_before = nav_sound::input_policy(ui.ctx());
+            let mut drawer_out = drawer.run_ui(egui::RawInput::default(), |drawer_ui| {
                 let ctx = drawer_ui.ctx();
-                assert_eq!(nav_sound::input_policy(ctx), nav_sound::PlaybackPolicy::SILENT);
+                let drawer_before = nav_sound::input_policy(ctx);
                 let mute = nav_sound::mute_input_scope(ctx);
-                assert_eq!(nav_sound::set_input_policy(ctx, enabled), nav_sound::PlaybackPolicy::SILENT);
+                let muted = nav_sound::set_input_policy(ctx, enabled);
                 drop(mute);
-                assert_eq!(nav_sound::input_policy(ctx), nav_sound::PlaybackPolicy::SILENT);
-            }).textures_delta.clear();
-            assert_eq!(nav_sound::input_policy(ui.ctx()), enabled);
-        }).textures_delta.clear();
+                drawer_checks.push((drawer_before, muted, nav_sound::input_policy(ctx)));
+            });
+            drawer_textures.finish(&mut drawer_out);
+            root_checks.push((root_before, nav_sound::input_policy(ui.ctx())));
+        });
+        root_textures.finish(&mut root_out);
+        assert!(!root_checks.is_empty() && !drawer_checks.is_empty());
+        for (root_before, root_after) in root_checks {
+            assert_eq!(root_before, enabled);
+            assert_eq!(root_after, enabled);
+        }
+        for (drawer_before, muted, drawer_after) in drawer_checks {
+            assert_eq!(drawer_before, nav_sound::PlaybackPolicy::SILENT);
+            assert_eq!(muted, nav_sound::PlaybackPolicy::SILENT);
+            assert_eq!(drawer_after, nav_sound::PlaybackPolicy::SILENT);
+        }
     }
 
     #[test]
@@ -8245,6 +8319,7 @@ mod tests {
                 assert!(drawer.keys.is_empty());
                 if !floating {
                     let ctx = Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
                     ctx.data_mut(|data| {
                         data.insert_temp(egui::Id::unique("aurora_active_skin"), skin);
                         data.insert_temp(egui::Id::unique("aurora_osk_prefs"), OskPreferences {
@@ -8259,11 +8334,12 @@ mod tests {
                         screen_rect: Some(screen), time: Some(1.0), focused: true, ..Default::default()
                     };
                     raw.viewports.entry(ViewportId::ROOT).or_default().focused = Some(true);
-                    ctx.run_ui(raw, |ui| {
+                    let mut out = ctx.run_ui(raw, |ui| {
                         drawer.editor.as_mut().unwrap().frame(
                             ui, screen, 1.0, &ui::Theme::default(), 1.0, &mut drawer.keys,
                         );
-                    }).textures_delta.clear();
+                    });
+                    textures.finish(&mut out);
                     assert_eq!(drawer.editor.as_ref().unwrap().label(), Some("text-ready"));
                 }
                 let foreign = [
@@ -8362,6 +8438,7 @@ mod tests {
                     assert_eq!(drawer.events, vec![pointer(false)]);
 
                     let ctx = Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
                     ctx.data_mut(|data| {
                         data.insert_temp(egui::Id::unique("aurora_active_skin"), skin);
                         data.insert_temp(egui::Id::unique("aurora_osk_prefs"), OskPreferences {
@@ -8376,11 +8453,12 @@ mod tests {
                         events: std::mem::take(&mut drawer.events), ..Default::default()
                     };
                     raw.viewports.entry(ViewportId::ROOT).or_default().focused = Some(true);
-                    ctx.run_ui(raw, |ui| {
+                    let mut out = ctx.run_ui(raw, |ui| {
                         drawer.editor.as_mut().unwrap().frame(
                             ui, screen, 1.0, &ui::Theme::default(), 1.0, &mut drawer.keys,
                         );
-                    }).textures_delta.clear();
+                    });
+                    textures.finish(&mut out);
                     assert_eq!(drawer.editor.as_ref().unwrap().label(), Some("text-ready"));
                     assert!(drawer.editor.as_mut().unwrap().take_submission().is_none());
 

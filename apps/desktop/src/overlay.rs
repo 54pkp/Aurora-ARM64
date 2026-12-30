@@ -9487,6 +9487,7 @@ mod overlay_return_tests {
             }
 
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 220.0))),
                 ..Default::default()
@@ -9501,12 +9502,11 @@ mod overlay_return_tests {
                     paint_controller_selected(ui, theme);
                 });
             });
+            textures.finish(&mut frame);
             let mut labels = Vec::new();
             for shape in frame.shapes {
                 texts(&shape.shape, &mut labels);
             }
-            // This test inspects shapes without a renderer to apply texture deltas.
-            frame.textures_delta.clear();
             labels
         }
 
@@ -9877,7 +9877,8 @@ mod overlay_return_tests {
     #[test]
     fn returning_to_game_drops_editor_focus_and_popup() {
         let ctx = egui::Context::default();
-        ctx.run_ui(Default::default(), |ui| {
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             let id = egui::Id::unique("overlay-draft");
             ui.memory_mut(|m| m.request_focus(id));
             egui::Popup::open_id(ui.ctx(), id);
@@ -9886,7 +9887,8 @@ mod overlay_return_tests {
             assert!(egui::Popup::is_any_open(ui.ctx()));
             release_overlay_focus(ui.ctx(), true);
             assert!(!egui::Popup::is_any_open(ui.ctx()));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -9961,11 +9963,12 @@ mod overlay_return_tests {
     fn nested_back_is_consumed_once_before_overlay_exit() {
         for (nested, child_consumed, close) in [(true, false, false), (false, true, false), (false, false, true)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let input = egui::RawInput {
                 events: vec![key(Key::BrowserBack, false), key(Key::Escape, false)],
                 ..Default::default()
             };
-            ctx.run_ui(input, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
                 if ui.ctx().current_pass_index() != 0 { return; }
                 ui.input_mut(|i| prepare_overlay_return(&mut i.events, true, false));
                 if child_consumed {
@@ -9973,7 +9976,8 @@ mod overlay_return_tests {
                 }
                 assert_eq!(take_overlay_back(ui.ctx(), nested), close);
                 assert!(!take_overlay_back(ui.ctx(), false));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 }
@@ -10043,6 +10047,7 @@ mod overlay_page_tests {
             extensions::PageSpec::new("hidden", "Hidden fixture", "").hidden(),
         ];
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(260.0, 200.0))),
             ..Default::default()
@@ -10050,8 +10055,7 @@ mod overlay_page_tests {
         let mut out = ctx.run_ui(raw, |ui| {
             assert_eq!(overlay_page_picker(ui, &Theme::default(), &pages), None);
         });
-        // This fixture inspects retained shapes, with no texture renderer.
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let texts: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
             _ => None,
@@ -10065,18 +10069,20 @@ mod overlay_page_tests {
         let theme = Theme::default();
         for width in [480.0, 960.0, 1280.0] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 160.0));
             let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
             let (side, cell) = strip_lanes(width, true);
             let mid = screen.shrink2(vec2(side, 0.0));
-            ctx.run_ui(raw, |ui| {
+            let mut out = ctx.run_ui(raw, |ui| {
                 let mut row = ui.new_child(egui::UiBuilder::new().max_rect(mid).layout(Layout::left_to_right(Align::Center)));
                 row.spacing_mut().item_spacing.x = 6.0;
                 for _ in 0..9 {
                     let response = strip_button(&mut row, &theme, "", "An exceptionally long title", false, 0, cell);
                     assert!(response.rect.right() <= mid.right() + 0.5);
                 }
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -10086,10 +10092,12 @@ mod overlay_page_tests {
         let b = link_editor_id(2);
         assert_ne!(a, b);
         let ctx = egui::Context::default();
-        ctx.run_ui(Default::default(), |ui| {
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             ui.memory_mut(|m| m.request_focus(a));
             assert!(!ui.memory(|m| m.has_focus(b)));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -10143,13 +10151,15 @@ mod overlay_page_tests {
         assert_eq!(snap.battery_percent, Some(82.0));
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let vp = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
-        ctx.run_ui(egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |ui| {
             for level in PerfOverlayLevel::ALL {
                 let res = paint_perf_hud_current_locale(ui.ctx(), level, &snap, HudCorner::TopLeft);
                 assert_eq!(res.is_some(), level.is_visible());
             }
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -10165,6 +10175,7 @@ mod overlay_page_tests {
         assert_eq!(native.scanout_mode.as_deref(),Some("Composited"));
         assert_eq!(native.frametime_history.stats().unwrap().avg_ms,14.0);
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         for visible in [true,false] {
             let optional=visible.then_some(&intervals);
             let snap=native_layer_hud_snapshot(PerfOverlayLevel::FullVertical,optional,None,metrics);
@@ -10176,7 +10187,7 @@ mod overlay_page_tests {
                 plotted=paint_perf_hud_for_managed_game(ui.ctx(),PerfOverlayLevel::FullVertical,
                     &snap,HudCorner::TopLeft,(7,9)).and_then(|layout| layout.sparkline_rect);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(plotted.is_some(),visible);
             assert_eq!(snap.frametime_history.len(),if visible {3} else {0});
         }
@@ -10222,12 +10233,13 @@ mod overlay_page_tests {
         assert!(with_plot.rows.iter().flat_map(|row| &row.segments)
             .any(|segment| segment.label == "FT Range" && segment.value == "12.0/18.0/24.0 ms"));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut painted_plot = None;
         let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             painted_plot = paint_perf_hud_for_managed_game(ui.ctx(), PerfOverlayLevel::FullVertical, &measured, HudCorner::TopLeft, (77, 3))
                 .and_then(|layout| layout.sparkline_rect);
         });
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
         let plotted = painted_plot.expect("real measured frame history retains the painted graph");
         fn real_trace(shape: &egui::Shape, clip: Rect, plot: Rect) -> bool {
             match shape {
@@ -10778,6 +10790,7 @@ mod overlay_page_tests {
             ToastCorner::BottomRight, ToastCorner::TopRight, ToastCorner::BottomLeft, ToastCorner::TopLeft,
         ].map(|corner| (steam, corner))) {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut fonts = FontDefinitions::default();
             let fallback = fonts.families[&FontFamily::Proportional].clone();
             for family in ["semibold", "bold"] {
@@ -10789,7 +10802,7 @@ mod overlay_page_tests {
             achievements.start(7);
             achievements.enqueue_stored(7, &[model::Achievement { name: "Achievement probe".into(), unlocked: true, ..Default::default() }]);
             achievements.update(true, &ctx);
-            let render = || {
+            let mut render = || {
                 let mut occupied = None;
                 let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen),
@@ -10800,7 +10813,7 @@ mod overlay_page_tests {
                     let hud = ToastPlacement::from_policy(ui.ctx().content_rect(), corner, true).after(occupied);
                     render_toasts_hud_view(HudQuiet::default().allowed(&toasts), false, steam_skin, ui.ctx(), &theme, 500.0, true, hud, true, false);
                 });
-                out.textures_delta.clear(); // No GPU in this render/geometry fixture.
+                textures.finish(&mut out);
                 (occupied.expect("achievement footprint"), out)
             };
             let _ = render(); // Aurora's egui Area measures itself on the first pass.
@@ -11062,6 +11075,7 @@ mod overlay_page_tests {
     #[test]
     fn chord_sheet_f1_toggle_esc_dismiss_first_and_reset_on_close() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut overlay = Overlay::new(&ctx);
         overlay.open = true;
         assert!(!overlay.show_chord_sheet);
@@ -11082,39 +11096,44 @@ mod overlay_page_tests {
         };
 
         // AuroraDefault (steam_skin = false): F1 does not open chord sheet.
-        ctx.run_ui(egui::RawInput { events: tap(Key::F1), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { events: tap(Key::F1), ..Default::default() }, |ui| {
             if ui.ctx().current_pass_index() != 0 { return; }
             assert!(!handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, false, true, false));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert!(!overlay.show_chord_sheet);
 
         // SteamGameMode: F1 opens chord sheet.
-        ctx.run_ui(egui::RawInput { events: tap(Key::F1), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { events: tap(Key::F1), ..Default::default() }, |ui| {
             if ui.ctx().current_pass_index() != 0 { return; }
             assert!(handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, true, true, false));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert!(overlay.show_chord_sheet);
 
         // Pressing Esc while chord sheet is open dismisses ONLY the sheet (overlay stays open).
-        ctx.run_ui(egui::RawInput { events: tap(Key::Escape), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { events: tap(Key::Escape), ..Default::default() }, |ui| {
             if ui.ctx().current_pass_index() != 0 { return; }
             assert!(handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, true, true, false));
             assert!(!overlay.show_chord_sheet);
             assert!(!take_overlay_back(ui.ctx(), false));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
         // Subsequent Esc with chord sheet closed passes through to take_overlay_back.
-        ctx.run_ui(egui::RawInput { events: tap(Key::Escape), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { events: tap(Key::Escape), ..Default::default() }, |ui| {
             if ui.ctx().current_pass_index() != 0 { return; }
             assert!(!handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, true, true, false));
             assert!(take_overlay_back(ui.ctx(), false));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
         // F1 toggles open and close; Overlay::close() and game_stopped() reset show_chord_sheet.
-        ctx.run_ui(egui::RawInput { events: tap(Key::F1), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { events: tap(Key::F1), ..Default::default() }, |ui| {
             if ui.ctx().current_pass_index() != 0 { return; }
             assert!(handle_chord_sheet_keys(ui.ctx(), &mut overlay.show_chord_sheet, true, true, false));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert!(overlay.show_chord_sheet);
         overlay.close();
         assert!(!overlay.show_chord_sheet);

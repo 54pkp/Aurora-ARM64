@@ -3034,6 +3034,7 @@ mod tests {
     #[test]
     fn w52_retirement_controller_disclosure_pages_and_fresh_scope() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let a=PathBuf::from(format!("/fixture/{}/middle-A/{}/tail","prefix".repeat(20),"suffix".repeat(20)));
         let b=PathBuf::from(format!("/fixture/{}/middle-B/{}/tail","prefix".repeat(20),"suffix".repeat(20)));
         assert_ne!(retirement_display_path(&a),retirement_display_path(&b));
@@ -3075,13 +3076,14 @@ mod tests {
                 assert!(!d.present(Id::new((scale.to_bits(),&b)),pages.len(),frame+1,true));
                 assert!(!d.present(p,pages.len(),frame+2,false));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w52_secondary_retirement_long_paths_leave_clear_actions_at_150_percent() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let path = format!("/run/media/fixture/{}/SteamLibrary/steamapps/common/unique-tail", "same-name/".repeat(25));
         let fp = Rect::from_min_size(pos2(0.0,0.0),vec2(930.0,470.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(fp), ..Default::default() }, |ui| {
@@ -3104,13 +3106,14 @@ mod tests {
                 assert!(!retirement_affirmative_ready(true,clip,x,clip.bottom()-1.0,width,s));
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w112_retirement_d01_requires_presented_ready_row_and_unclipped_geometry() {
         use super::super::super::steam_ui::modals::zoo;
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(960.0,540.0));
         let card=Rect::from_center_size(screen.center(),vec2(500.0,220.0));
@@ -3128,7 +3131,8 @@ mod tests {
                 accepted=hit.activated && retirement_affirmative_ready(guard.confirmation_allowed(),clip,x,y,w,1.0);
                 if !guard.confirmation_allowed(){focus.take_press();}
             });
-            out.textures_delta.clear(); accepted
+            textures.finish(&mut out);
+            accepted
         };
         assert!(!run(1.0,0,true,false));
         run(1.016,0,false,false); run(1.032,0,false,false);
@@ -3147,6 +3151,7 @@ mod tests {
         ] {
             for height in [44.0, 54.0] {
                 let ctx=egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let screen=Rect::from_min_size(pos2(0.,0.),vec2(480.,300.));
                 let old=Id::unique("old-management-row");
                 let old_right=Id::unique("old-management-right");
@@ -3163,7 +3168,7 @@ mod tests {
                     focus.item(ui,bar,bar_rect,screen,Place::Bar);
                     focus.end(&[old],bar);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let mut preferred=None;
                 let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(2.),..Default::default()},|ui|{
                     // An input on the opening frame must not become an activation.
@@ -3178,7 +3183,7 @@ mod tests {
                     focus.end(&[preferred.unwrap()],bar);
                     assert_eq!(focus.focused(),Some((cancel_rect,Place::Page)));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 // Compact rows wrap Right/Left; full-height rows stay on the
                 // same column and move Down/Up. Neither may see retired IDs.
                 let sequence=if height<=52.0 {
@@ -3200,7 +3205,7 @@ mod tests {
                         assert_eq!(focus.current,Some(expected));
                         assert!(focus.focused().is_some());
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                 }
             }
         }
@@ -3320,6 +3325,7 @@ mod tests {
         let draw = |capture: bool| {
             qa_state::begin_explicit_labels(capture);
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             focus.current = Some(key);
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.), ..Default::default() }, |ui| {
@@ -3340,7 +3346,7 @@ mod tests {
                 assert_eq!(focus.current, Some(key));
             });
             // Epaint requires consumers to clear texture delta even for synthetic frames.
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             qa_state::begin_explicit_labels(false);
             out.shapes
         };
@@ -3989,6 +3995,7 @@ mod tests {
     fn w39_install_long_same_name_rows_keep_distinguishing_tail_at_ui_scales() {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             for s in [1.0, 1.25, 1.42, 1.5] {
                 let common = "非常长的相同卷标签".repeat(20);
@@ -4004,7 +4011,7 @@ mod tests {
                 assert!(paint::text_width(ui.painter(), &b, font) <= max);
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     fn install_media_fixture(root: &str, mount_point: &str, mount: u64) -> local::odin_storage::LibraryId {
@@ -4134,6 +4141,7 @@ mod install_readable_tests {
     #[test]
     fn w52_install_long_path_retains_middle_identity_and_full_status_at_scaled_widths() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let common = "same_shared_prefix_".repeat(8);
             let a = PathBuf::from(format!("/media/{common}/left-secret/{common}/steamapps"));
@@ -4164,7 +4172,7 @@ mod install_readable_tests {
                 }
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -4225,6 +4233,7 @@ mod install_readable_tests {
 #[test]
 fn w50_install_long_status_owns_its_row_without_covering_following_actions() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         for s in [1.0_f32, 1.42, 1.5] {
             let width = 320.0;
@@ -4245,7 +4254,7 @@ fn w50_install_long_status_owns_its_row_without_covering_following_actions() {
             assert!(install_row_fully_visible(row, row));
         }
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
 
 #[cfg(test)]
@@ -4296,6 +4305,7 @@ fn w52_m27y_install_disk_choice_readout_summary_and_150_percent_recheck() {
 
     // At 100% and 150% scale, the Recheck button width accommodates the actual icon + label.
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         for ms in [1.0_f32, 1.5] {
             let card_w = 672.0 * ms;
@@ -4308,7 +4318,7 @@ fn w52_m27y_install_disk_choice_readout_summary_and_150_percent_recheck() {
             assert!(btn_w - 2.0 * inner_pad + 0.5 >= text_w, "recheck button too narrow at scale {ms}");
         }
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
 
 #[cfg(test)]

@@ -713,6 +713,7 @@ mod cover_frost_tests {
         assert!(portrait_fallback_banner_rect(Rect::ZERO, tex).is_none());
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 500.0));
         let id = egui::TextureId::User(527);
         let texture = egui::load::SizedTexture::new(id, tex);
@@ -721,7 +722,7 @@ mod cover_frost_tests {
                 assert!(paint_portrait_fallback_banner_at(ui, slot, texture,
                     CornerRadius::same(4), Color32::from_white_alpha(alpha), None));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let matte = Color32::from_rgba_unmultiplied(20, 24, 30, alpha);
             if alpha != 0 {
                 let gutters = out.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -829,6 +830,7 @@ mod cover_frost_tests {
         }
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let loader = Arc::new(StatusLoader { calls: Mutex::new(Vec::new()) });
         ctx.add_texture_loader(loader.clone());
 
@@ -870,16 +872,17 @@ mod cover_frost_tests {
                 CornerRadius::ZERO,
             );
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         // A context with no loaders installed resolves immediately to Missing (never hangs in Loading).
         let bare = egui::Context::default();
+        let mut bare_textures = crate::test_textures::FrameTextures::default();
         let mut bare_out = bare.run_ui(Default::default(), |ui| {
             let (st, tex) = cover_texture_first_for_size(ui, base_size, &[ready]);
             assert_eq!(st, CoverStatus::Missing);
             assert!(tex.is_none());
         });
-        bare_out.textures_delta.clear();
+        bare_textures.finish(&mut bare_out);
     }
 
     #[test]
@@ -922,6 +925,8 @@ mod cover_frost_tests {
 
         let ctx = egui::Context::default();
         let other = egui::Context::default();
+        let mut ctx_textures = crate::test_textures::FrameTextures::default();
+        let mut other_textures = crate::test_textures::FrameTextures::default();
         let loader = Arc::new(Fixture {
             ready: AtomicBool::new(false),
             calls: Mutex::new(Vec::new()),
@@ -931,42 +936,42 @@ mod cover_frost_tests {
         other.add_texture_loader(loader.clone());
         let narrow = vec2(180.0, 270.0);
         let wide = vec2(281.0, 421.5);
-        let frame = |ctx: &egui::Context, time, size, urls: &[&str], want| {
+        let frame = |ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures, time, size, urls: &[&str], want| {
             let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
                 let (status, cover) = cover_texture_first_with_uri(ui, size, urls);
                 assert_eq!(status, want);
                 assert_eq!(cover.is_some(), want == CoverStatus::Ready);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         };
 
         // Exactly three bounded retries on the invariant narrow card.
         for time in [0.0, 3.0, 8.0, 15.0] {
-            frame(&ctx, time, narrow, &[ART, FALLBACK], CoverStatus::Loading);
+            frame(&ctx, &mut ctx_textures, time, narrow, &[ART, FALLBACK], CoverStatus::Loading);
         }
         let narrow_uri = sized_url(ART, narrow * ctx.pixels_per_point(), true);
         let wide_uri = sized_url(ART, wide * ctx.pixels_per_point(), true);
         assert_ne!(narrow_uri, wide_uri);
         assert_eq!(loader.forgets.lock().unwrap().iter().filter(|uri| uri.as_str() == narrow_uri.as_str()).count(), 3);
         // Exhaustion itself still falls through to a genuine ready fallback.
-        frame(&ctx, 16.0, narrow, &[ART], CoverStatus::Missing);
-        frame(&ctx, 17.0, narrow, &[ART, FALLBACK], CoverStatus::Ready);
+        frame(&ctx, &mut ctx_textures, 16.0, narrow, &[ART], CoverStatus::Missing);
+        frame(&ctx, &mut ctx_textures, 17.0, narrow, &[ART, FALLBACK], CoverStatus::Ready);
 
         // Different bucket and different context are first failures, not
         // exhausted artwork. Neither may prematurely reveal the fallback.
         let before = loader.calls.lock().unwrap().len();
-        frame(&ctx, 18.0, wide, &[ART, FALLBACK], CoverStatus::Loading);
-        frame(&other, 18.0, narrow, &[ART, FALLBACK], CoverStatus::Loading);
+        frame(&ctx, &mut ctx_textures, 18.0, wide, &[ART, FALLBACK], CoverStatus::Loading);
+        frame(&other, &mut other_textures, 18.0, narrow, &[ART, FALLBACK], CoverStatus::Loading);
         let calls = loader.calls.lock().unwrap();
         assert_eq!(&calls[before..], &[wide_uri, narrow_uri]);
         drop(calls);
 
         // A success in the original narrow bucket resets only that episode.
         loader.ready.store(true, Ordering::Release);
-        frame(&ctx, 19.0, narrow, &[ART], CoverStatus::Ready);
+        frame(&ctx, &mut ctx_textures, 19.0, narrow, &[ART], CoverStatus::Ready);
         loader.ready.store(false, Ordering::Release);
         let before = loader.forgets.lock().unwrap().len();
-        frame(&ctx, 20.0, narrow, &[ART, FALLBACK], CoverStatus::Loading);
+        frame(&ctx, &mut ctx_textures, 20.0, narrow, &[ART, FALLBACK], CoverStatus::Loading);
         assert_eq!(loader.forgets.lock().unwrap().len(), before,
             "a recovered texture starts a fresh retry episode");
     }
@@ -997,6 +1002,7 @@ mod cover_frost_tests {
             fn byte_size(&self) -> usize { 0 }
         }
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.add_texture_loader(Arc::new(Animated));
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let (status, texture) = cover_texture_first_with_uri(ui, vec2(281.0, 421.5), &[ART]);
@@ -1005,7 +1011,7 @@ mod cover_frost_tests {
             assert_eq!(texture.id, egui::TextureId::User(121));
             assert_eq!(source, ART, "forget(original) must invalidate the resident hint");
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -1049,6 +1055,7 @@ mod cover_frost_tests {
         }
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let loader = Arc::new(TransitionLoader {
             ready: AtomicBool::new(false), calls: Mutex::new(Vec::new()),
             forgets: AtomicUsize::new(0),
@@ -1073,7 +1080,7 @@ mod cover_frost_tests {
                 assert_eq!(paint_cover(ui, rect, LEGACY, CornerRadius::ZERO), ready);
                 assert_eq!(&loader.calls.lock().unwrap()[before..], &[legacy_uri]);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
 
         let mut out = ctx.run_ui(Default::default(), |ui| {
@@ -1092,7 +1099,7 @@ mod cover_frost_tests {
             assert_eq!(paint_cover_state(ui, rect, "", CornerRadius::ZERO), ImageState::Missing);
             assert_eq!(loader.calls.lock().unwrap().len(), before);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(loader.forgets.load(Ordering::Relaxed), 0);
         let calls = loader.calls.lock().unwrap();
         let dynamic: Vec<_> = calls.iter().filter(|uri| {
@@ -2786,6 +2793,7 @@ mod markup_tests {
     #[test]
     fn animation_state_repaints_and_loops_after_completion() {
         let ctx = egui::Context::default();
+        let mut frame_textures = crate::test_textures::FrameTextures::default();
         let url = "test-animation-loop-state";
         let images: Vec<_> = [egui::Color32::RED, egui::Color32::BLUE].into_iter()
             .map(|color| egui::ColorImage::filled([2, 2], color)).collect();
@@ -2810,12 +2818,26 @@ mod markup_tests {
                 };
                 seen.push(texture.id);
             });
-            assert!(output.viewport_output[&egui::ViewportId::ROOT].repaint_delay <= std::time::Duration::from_millis(100));
-            output.textures_delta.clear();
+            frame_textures.with_frame(&mut output, |frame, output| {
+                assert!(output.viewport_output[&egui::ViewportId::ROOT].repaint_delay <= std::time::Duration::from_millis(100));
+                let id = *seen.last().expect("real animation texture");
+                let color = if id == ids[0] { egui::Color32::RED } else { egui::Color32::BLUE };
+                let image = frame.image(id).expect("loop texture resident");
+                assert_eq!(image.size, [2, 2]);
+                assert_eq!(image.pixels.as_slice(), &[color; 4]);
+            });
         }
         assert_eq!(seen, [ids[0], ids[1], ids[0], ids[1]]);
         ctx.forget_image(url);
         assert!(cache.0.lock().unwrap().entries.is_empty());
+        let mut output = ctx.run_ui(Default::default(), |_| {});
+        frame_textures.with_frame(&mut output, |frame, output| {
+            for id in &ids {
+                assert!(output.textures_delta.free.contains(id));
+                assert!(frame.image(*id).is_some());
+            }
+        });
+        assert!(ids.iter().all(|&id| frame_textures.image(id).is_none()));
     }
 
     #[test]
@@ -2838,21 +2860,26 @@ mod markup_tests {
         assert_eq!(delays.iter().sum::<u32>(), 2400);
         assert!(images.len() < 80 && images.len() > 1);
         assert!(images.iter().map(super::animation_image_bytes).sum::<usize>() <= super::ANIMATION_DECODED_BYTES);
-        let other = seed_animation(&b, url, super::Apng::Decoded(images.clone(), delays.clone(), true));
+        // Distinct independently published decoded pixels for the same URL;
+        // two fresh egui managers may use exactly the same numeric id.
+        let other_images: Vec<_> = images.iter()
+            .map(|image| egui::ColorImage::filled(image.size, Color32::MAGENTA)).collect();
+        let expected_a = images[0].clone();
+        let expected_b = other_images[0].clone();
+        assert_ne!(expected_a.pixels, expected_b.pixels);
+        let other = seed_animation(&b, url, super::Apng::Decoded(other_images, delays.clone(), true));
         let old = seed_animation(&a, url, super::Apng::Decoded(images, delays, true));
         a.include_bytes(url, gif.clone());
         b.include_bytes(url, gif.clone());
         let ca = super::animation_cache(&a);
         let cb = super::animation_cache(&b);
         assert!(!std::sync::Arc::ptr_eq(&ca, &cb));
-        // Shift B's manager numbering, so confusing the two contexts cannot
-        // accidentally pass on a coincidentally equal managed TextureId.
-        let _sentinel = b.load_texture("other-manager-sentinel",
-            egui::ColorImage::filled([1, 1], Color32::GREEN), egui::TextureOptions::LINEAR);
-
+        let mut a_textures = crate::test_textures::FrameTextures::default();
+        let mut b_textures = crate::test_textures::FrameTextures::default();
         let mut saved = Vec::new();
-        for (ctx, cache) in [(&a, &ca), (&b, &cb)] {
-            let output = ctx.run_ui(egui::RawInput { time: Some(0.0), ..Default::default() }, |ui| {
+        for (ctx, cache, textures, expected) in [(&a, &ca, &mut a_textures, &expected_a),
+            (&b, &cb, &mut b_textures, &expected_b)] {
+            let mut output = ctx.run_ui(egui::RawInput { time: Some(0.0), ..Default::default() }, |ui| {
                 let rect = egui::Rect::from_min_size(ui.min_rect().min, egui::vec2(32.0, 32.0));
                 assert!(super::paint_cover_animated(ui, rect, url, egui::CornerRadius::ZERO, 24.0));
                 let state = cache.0.lock().unwrap();
@@ -2861,24 +2888,51 @@ mod markup_tests {
                 saved.push(entry.frames[0].texture.id());
                 assert!(state.gpu_bytes() <= super::ANIMATION_FRAME_BYTES);
             });
-            assert!(output.textures_delta.set.iter().any(|(id, _)| *id == *saved.last().unwrap()));
+            let id = *saved.last().unwrap();
+            textures.with_frame(&mut output, |frame, output| {
+                assert!(output.textures_delta.set.contains_key(&id));
+                let image = frame.image(id).expect("actual animation upload");
+                assert_eq!(image.size, expected.size);
+                assert_eq!(image.pixels, expected.pixels);
+                assert!(ctx.tessellate(output.shapes.clone(), output.pixels_per_point).iter().any(|p|
+                    matches!(&p.primitive, egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == id)));
+            });
         }
-        assert_ne!(saved[0], saved[1]);
+        // Both fresh managers allocate the same actual numeric id in this fixture.
+        // Distinct resident pixels and separate retirement, not ids, prove isolation.
+        assert_eq!(saved[0], saved[1], "fixture deliberately exercises colliding manager-local ids");
+        // No numeric-id inequality: the actual resident bytes and distinct
+        // caches are the isolation proof, including coincident Managed ids.
         assert!(a.tex_manager().read().meta(saved[0]).is_some());
         assert!(b.tex_manager().read().meta(saved[1]).is_some());
+        assert_eq!(a_textures.image(saved[0]).unwrap().pixels, expected_a.pixels);
+        assert_eq!(b_textures.image(saved[1]).unwrap().pixels, expected_b.pixels);
 
         for time in [0.1, 0.2, 0.4, 0.6, 0.8, 1.0] {
-            let output = a.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
+            let mut output = a.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
                 let rect = egui::Rect::from_min_size(ui.min_rect().min, egui::vec2(32.0, 32.0));
                 assert!(super::paint_cover_animated(ui, rect, url, egui::CornerRadius::ZERO, 24.0));
                 let state = ca.0.lock().unwrap();
                 assert!(state.gpu_bytes() <= 2 * super::ANIMATION_FRAME_BYTES);
                 assert!(state.uploads[&egui::ViewportId::ROOT].count <= 1);
             });
-            let animation_updates = output.textures_delta.set.iter()
-                .filter(|(id, _)| ca.0.lock().unwrap().entries.values().any(|entry| entry.frames.iter().any(|f| f.texture.id() == *id)))
-                .count();
-            assert!(animation_updates <= 1);
+            a_textures.with_frame(&mut output, |frame, output| {
+                let state = ca.0.lock().unwrap();
+                // HashMap::keys yields &TextureId; filter receives &&TextureId.
+                let animation_updates = output.textures_delta.set.keys()
+                    .filter(|&&id| state.entries.values().any(|entry| entry.frames.iter().any(|f| f.texture.id() == id)))
+                    .count();
+                assert!(animation_updates <= 1);
+                for entry in state.entries.values() {
+                    let super::Apng::Decoded(images, ..) = &entry.body else {continue};
+                    for resident in &entry.frames {
+                        let image = frame.image(resident.texture.id()).expect("live cached animation frame");
+                        assert_eq!(image.size, images[resident.index].size);
+                        assert_eq!(image.pixels, images[resident.index].pixels);
+                    }
+                }
+            });
+            assert_eq!(b_textures.image(saved[1]).unwrap().pixels, expected_b.pixels);
         }
 
         // Retire A while a worker has already upgraded its old weak ticket.
@@ -2909,7 +2963,7 @@ mod markup_tests {
         }
         let mut uploaded: std::collections::HashSet<TextureId> = Default::default();
         for time in [1.1, 1.2, 1.3] {
-            let output = a.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |_ui| {
+            let mut output = a.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |_ui| {
                 for _ in 0..2 {
                     for u in urls {
                         if let Ok(TexturePoll::Ready { texture }) = super::animation_texture(&a, u, Bytes::Static(&[]), true, 24.0) {
@@ -2924,23 +2978,44 @@ mod markup_tests {
                     assert!(state.gpu_bytes() <= super::ANIMATION_RESIDENT_GPU_BYTES);
                 }
             });
-            if time == 1.1 {
-                assert_eq!(uploaded.len(), super::ANIMATION_UPLOAD_COUNT);
-                assert!(output.textures_delta.free.contains(&saved[0]));
-            }
+            a_textures.with_frame(&mut output, |frame, output| {
+                if time == 1.1 {
+                    assert_eq!(uploaded.len(), super::ANIMATION_UPLOAD_COUNT);
+                    assert!(output.textures_delta.free.contains(&saved[0]));
+                    assert!(frame.image(saved[0]).is_some(), "old upload exists until this frame's free");
+                }
+                for &id in &uploaded {
+                    let image = frame.image(id).expect("actually uploaded budgeted frame");
+                    assert_eq!(image.size, [256, 256]);
+                    assert!(image.pixels.iter().all(|p| *p == Color32::YELLOW || *p == Color32::GREEN));
+                }
+            });
+            assert!(a_textures.image(saved[0]).is_none());
+            assert_eq!(b_textures.image(saved[1]).unwrap().pixels, expected_b.pixels);
         }
         assert_eq!(uploaded.len(), urls.len(), "FIFO must eventually serve the later consumers");
         // Offscreen/replaced view, no paint of the old consumer: end-pass
         // removes tickets and textures immediately (without a further load).
-        let output = a.run_ui(Default::default(), |_ui| {});
+        let mut output = a.run_ui(Default::default(), |_ui| {});
         assert!(ca.0.lock().unwrap().entries.is_empty());
         assert!(fresh.upgrade().is_none());
-        assert!(uploaded.iter().all(|id| output.textures_delta.free.contains(id)));
+        a_textures.with_frame(&mut output, |frame, output| {
+            assert!(uploaded.iter().all(|id| output.textures_delta.free.contains(id)));
+            assert!(uploaded.iter().all(|&id| frame.image(id).is_some()));
+        });
+        assert!(uploaded.iter().all(|&id| a_textures.image(id).is_none()));
         assert!(other.upgrade().is_some());
+        assert_eq!(b_textures.image(saved[1]).unwrap().pixels, expected_b.pixels);
         b.forget_image(url);
         assert!(cb.0.lock().unwrap().entries.is_empty());
         assert!(other.upgrade().is_none());
         assert!(b.tex_manager().read().meta(saved[1]).is_none());
+        let mut output = b.run_ui(Default::default(), |_| {});
+        b_textures.with_frame(&mut output, |frame, output| {
+            assert!(output.textures_delta.free.contains(&saved[1]));
+            assert_eq!(frame.image(saved[1]).unwrap().pixels, expected_b.pixels);
+        });
+        assert!(b_textures.image(saved[1]).is_none());
     }
 
     #[test]
@@ -3078,19 +3153,21 @@ mod markup_tests {
     #[test]
     fn adwaita_notification_badge_uses_destructive_fill() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         crate::install_fonts(&ctx);
         let theme = crate::Theme::adwaita(true);
         theme.apply(&ctx);
         let mut output = ctx.run_ui(Default::default(), |ui| {
             super::icon_button(ui, &theme, crate::icons::CHECK, "Notifications", false, 1);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect.height() == 16.0 && rect.fill == egui::Color32::from_rgb(0xc0, 0x1c, 0x28))));
     }
 
     #[test]
     fn adwaita_shared_controls_have_native_minimum_height() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         crate::install_fonts(&ctx);
         let theme = crate::Theme::adwaita(false);
         theme.apply(&ctx);
@@ -3102,7 +3179,7 @@ mod markup_tests {
             assert_eq!(super::toggle_chip(ui, &theme, "Enabled", &mut enabled).rect.height(), 34.0);
             assert_eq!(super::search(ui, &theme, &mut value, "Search", 200.0).rect.height(), 34.0);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -3135,6 +3212,7 @@ mod markup_tests {
         assert_eq!(super::mix(a, b, f32::INFINITY), a);
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         crate::install_fonts(&ctx);
         let theme = crate::Theme::default();
         theme.apply(&ctx);
@@ -3143,7 +3221,7 @@ mod markup_tests {
             super::progress(ui, &theme, f32::INFINITY, f32::NAN);
             super::progress(ui, &theme, 0.5, f32::INFINITY);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         for shape in &output.shapes {
             if let egui::Shape::Rect(rect) = &shape.shape {
                 assert!(rect.rect.width().is_finite() && rect.rect.width() >= 0.0);

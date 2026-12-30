@@ -1402,6 +1402,7 @@ mod tests {
             fn byte_size(&self) -> usize { 0 }
         }
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let loader = Arc::new(Miss::default());
         ctx.add_bytes_loader(loader.clone());
         let mut out = ctx.run_ui(Default::default(), |ui| {
@@ -1413,6 +1414,7 @@ mod tests {
             assert!(!paint_received_sticker(ui, rect, "Synthetic_Missing_Long_Name", 16.0, Color32::WHITE));
             assert!(!paint_received_sticker(ui, rect, "Synthetic_Broken", 16.0, Color32::WHITE));
         });
+        textures.finish(&mut out);
         let seen = loader.0.lock().unwrap();
         assert!(seen.iter().any(|s| s == "aurora-cached-art:https://community.fastly.steamstatic.com/economy/sticker/Synthetic_Missing_Long_Name"));
         assert!(!seen.iter().any(|s| s.starts_with("http:") || s.starts_with("https:")));
@@ -1420,7 +1422,6 @@ mod tests {
             if t.galley.text().contains('…'))), "offline short-name fallback remains readable");
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
             if t.galley.text().contains("[Synthetic_Broken]"))));
-        out.textures_delta.clear();
     }
 
     #[test]
@@ -1436,18 +1437,23 @@ mod tests {
         }
         let key = "W36PrivateTwoFrames06";
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.include_bytes(format!("aurora-cached-art:{STICKER}{key}"), gif);
-        let frame = |time: f64| {
+        let mut frame = |time: f64| {
             let mut painted = false;
             let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
                 let rect = egui::Rect::from_min_size(ui.clip_rect().min + vec2(2.0, 2.0), vec2(20.0, 20.0));
                 painted = paint_received_sticker(ui, rect, key, 14.0, Color32::WHITE);
             });
-            let texture = painted.then(|| out.shapes.iter().find_map(|s| match &s.shape {
-                egui::Shape::Mesh(m) => Some(m.texture_id), _ => None,
-            })).flatten();
-            out.textures_delta.clear();
-            texture
+            textures.with_frame(&mut out, |frame, output| {
+                let texture = painted.then(|| output.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Mesh(m) => Some(m.texture_id), _ => None,
+                })).flatten();
+                if let Some(id) = texture {
+                    assert!(frame.image(id).is_some(), "painted sticker texture must be uploaded");
+                }
+                texture
+            })
         };
         let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
         let first = loop {
@@ -1596,6 +1602,7 @@ mod tests {
     #[test]
     fn show_pieces_paints_fallback_glyph_and_badge_when_images_not_loaded() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         crate::theme::install_fonts(&ctx);
         let theme = Theme::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1604,8 +1611,8 @@ mod tests {
                 assert!(clicked.is_none());
             });
         });
+        textures.finish(&mut out);
         assert!(!out.shapes.is_empty());
-        out.textures_delta.clear();
     }
 
     #[test]
@@ -1613,6 +1620,7 @@ mod tests {
         // Do not install a loader: these are synthetic image-state values,
         // with no remote requests and no real chat transcript.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         crate::theme::install_fonts(&ctx);
         let label = ":synthetic_very_long_emoticon:";
         for scale in [0.72, 1.0, 1.42, 1.5] {
@@ -1636,7 +1644,7 @@ mod tests {
                         measured = Some((slot, next));
                     });
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 positions.push(measured.unwrap());
             }
             assert_eq!(positions, vec![positions[0]; 3]);

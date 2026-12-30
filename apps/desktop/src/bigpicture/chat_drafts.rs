@@ -1872,6 +1872,7 @@ mod tests {
             bp.drafts.text = "合成 English 日本語 👩‍👩‍👧‍👧".into();
             let original = bp.drafts.text.clone();
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut state = client::State::default();
             state.steam_id = 1;
             state.phase = client::state::Phase::LoggedIn;
@@ -1883,14 +1884,15 @@ mod tests {
                 key: egui::Key::Enter, physical_key: None, pressed, repeat,
                 modifiers: egui::Modifiers::NONE,
             };
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 bp.drafts.observe_reader(ui.ctx(), &state, 10, visit, target, true);
                 bp.drafts.remember_overlay_opener(target, visit, overlay, Some(history));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             for (step, events) in [(0, vec![key(true, false)]),
                 (1, vec![key(true, true)]), (2, vec![key(false, false)])]
             {
-                ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                     // Group fixture also changes authenticated generation
                     // while the old Enter is still held. The parked text
                     // remains scoped; the old event cannot authorize either.
@@ -1907,9 +1909,10 @@ mod tests {
                     assert!(bp.drafts.take_send(1, target, true, false).is_none());
                     assert_eq!(bp.drafts.text, original);
                     assert_eq!(bp.focus.current, Some(history));
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
             }
-            ctx.run_ui(egui::RawInput { events: vec![key(true, false)], ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { events: vec![key(true, false)], ..Default::default() }, |ui| {
                 let login = if matches!(target, Group(..)) { 11 } else { 10 };
                 bp.drafts.observe_reader(ui.ctx(), &state, login, visit, target, true);
                 bp.drafts.render_connected(target, true);
@@ -1922,7 +1925,8 @@ mod tests {
                     Group(group, room) => assert!(matches!(command, client::Command::SendGroupMessage { group_id, chat_id, .. }
                         if group_id == group && chat_id == room)),
                 }
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -2249,16 +2253,18 @@ mod tests {
         let target = Friend(2);
         let mut d = ready();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut state = client::State::default();
         state.steam_id = 1;
         state.phase = client::state::Phase::LoggedIn;
         state.launch_epoch = 7;
         state.link = client::Link::Online;
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(d.observe_reader(ui.ctx(), &state, 10, 3, target, true));
             assert!(d.pending.is_none());
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             d.render_connected(target, true);
             d.request(target);
             assert!(d.pending.is_some());
@@ -2269,14 +2275,16 @@ mod tests {
             d.request(target);
             assert!(d.take_send(1, target, true, false).is_none());
             assert_eq!(d.text, "  \u{4f60}\u{597d} A  ");
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             d.render_connected(target, true);
             assert!(!d.observe_reader(ui.ctx(), &state, 11, 3, target, true));
             d.request(target);
             let (command, _) = d.take_send(1, target, true, false).expect("fresh confirmation");
             assert!(matches!(command, client::Command::SendMessage { to: 2, .. }));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -2284,6 +2292,7 @@ mod tests {
         let target = Group(3, 4);
         let mut d = Drafts::default();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut state = client::State::default();
         state.steam_id = 1;
         state.phase = client::state::Phase::LoggedIn;
@@ -2291,11 +2300,12 @@ mod tests {
         d.bind(1);
         d.select(Some(target));
         d.text = "\u{7532}\u{4e59}".into();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             d.render_connected(target, false);
             assert!(d.observe_reader(ui.ctx(), &state, 5, 20, target, false));
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             d.render_connected(target, true);
             d.system_preedit(true);
             assert!(d.observe_reader(ui.ctx(), &state, 5, 21, target, true));
@@ -2303,8 +2313,9 @@ mod tests {
             assert!(d.pending.is_none());
             assert!(d.system_preedit);
             assert_eq!(d.text, "\u{7532}\u{4e59}");
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             d.render_connected(target, true);
             assert!(!d.observe_reader(ui.ctx(), &state, 5, 21, target, true));
             d.request(target);
@@ -2312,7 +2323,8 @@ mod tests {
             assert!(d.take_send(1, target, true, false).is_none());
             assert!(d.system_preedit);
             assert_eq!(d.text, "\u{7532}\u{4e59}");
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -2320,6 +2332,7 @@ mod tests {
         use super::super::osk::{OskState, edit_chat_physical};
         for target in [Friend(2), Group(3, 4)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut d = Drafts::default();
             d.bind(1);
             d.select(Some(target));
@@ -2333,7 +2346,7 @@ mod tests {
             // Even an entirely filtered paste must not confirm a previously
             // prepared, byte-identical draft. Never call the outbound API.
             let mut receipt = None;
-            ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 events: vec![egui::Event::Paste("\u{200b}\t".into())],
                 ..Default::default()
             }, |ui| {
@@ -2343,16 +2356,18 @@ mod tests {
                 let no_confirm = d.take_send(1, target, true, false).is_none();
                 d.request(target);
                 receipt = Some((no_confirm, d.pending.is_none(), d.tracked.is_empty()));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
 
             assert_eq!(receipt, Some((true, true, true)));
             assert_eq!(d.text, "甲👩‍💻\n乙");
 
             // A clean later request is possible, but it is not sent here.
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 d.wake = Some(ui.ctx().clone());
                 d.request(target);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             assert!(d.pending.is_some());
         }
     }
@@ -2363,6 +2378,7 @@ mod tests {
         use egui::{Event, ImeEvent, Key, Modifiers, RawInput, ViewportId};
         for (switch_room, native_preedit) in [(false, false), (false, true), (true, false), (true, true)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let old = Friend(2);
             let target = if switch_room { Group(3, 4) } else { old };
             let origin = egui::Id::unique("synthetic-keyboard-opener");
@@ -2378,7 +2394,7 @@ mod tests {
             };
             let mut input = OskState::default();
             let mut boundary = None;
-            ctx.run_ui(RawInput {
+            let mut out = ctx.run_ui(RawInput {
                 events: vec![Event::Paste("phase-boundary".into())],
                 ..Default::default()
             }, |ui| {
@@ -2397,7 +2413,8 @@ mod tests {
                 let retired = d.observe_composer_input(ui.ctx(), scope);
                 let events_empty = ui.ctx().input(|i| i.events.is_empty());
                 boundary = Some((first, retired, events_empty, d.composer_input.retired_ime));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             assert_eq!(boundary, Some((false, true, true, native_preedit)));
             if !switch_room {
                 assert_eq!(d.take_overlay_opener(target, 2, ChatOverlay::Keyboard), Some(origin));
@@ -2414,19 +2431,20 @@ mod tests {
             }
             events.push(Event::Key { key: Key::Enter, physical_key: None, pressed: true,
                 repeat: false, modifiers: Modifiers::NONE });
-            ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
                 if late.is_some() { return; }
                 let retired = d.observe_composer_input(ui.ctx(), scope);
                 let edited = edit_chat_physical(&mut input, &mut d.text, ui.ctx(), false, target);
                 d.request(target);
                 late = Some((retired, edited, ui.ctx().input(|i| i.events.is_empty()),
                     d.pending.is_none(), d.composer_input.retired_ime));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             assert_eq!(late, Some((true, (false, 0), true, true, false)));
             assert_eq!(d.text, draft);
 
             let mut fresh = None;
-            ctx.run_ui(RawInput {
+            let mut out = ctx.run_ui(RawInput {
                 events: vec![Event::Paste("新\r\n行\n🎮".into())],
                 ..Default::default()
             }, |ui| {
@@ -2434,7 +2452,8 @@ mod tests {
                 let blocked = d.observe_composer_input(ui.ctx(), scope);
                 let edited = edit_chat_physical(&mut input, &mut d.text, ui.ctx(), false, target);
                 fresh = Some((blocked, edited));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             assert_eq!(fresh, Some((false, (true, 0))));
             assert_eq!(d.text, format!("{draft}新\n行\n🎮"));
         }
@@ -2443,6 +2462,7 @@ mod tests {
     #[test]
     fn w52_composer_suspend_room_and_login_retire_only_the_old_input() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut d = Drafts::default();
         let first = Group(3, 4);
         let next = Group(3, 5);
@@ -2455,10 +2475,11 @@ mod tests {
             wake: composer_wake_epoch(), viewport: egui::ViewportId::ROOT,
             online: true, focused: true, keyboard_open: true, keyboard_epoch: 0,
         };
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(!d.observe_composer_input(ui.ctx(), scope));
             d.system_preedit(true);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
         let enter = egui::Event::Key {
             key: egui::Key::Enter, physical_key: None, pressed: true,
@@ -2467,14 +2488,15 @@ mod tests {
         // A wake with the same login/room can retire the edit independently
         // from the connected flag. The next batch is still not a fresh send.
         scope.wake = scope.wake.wrapping_add(1);
-        ctx.run_ui(egui::RawInput { events: vec![enter.clone()], ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { events: vec![enter.clone()], ..Default::default() }, |ui| {
             assert!(d.observe_composer_input(ui.ctx(), scope));
             assert!(ui.input(|i| i.events.is_empty()));
             d.render_connected(first, true);
             d.request(first);
             assert!(d.pending.is_none() && d.composer_input.retired_ime);
             assert_eq!((&*d.text, d.composer_caret(first)), ("原草稿 🎮", 2));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
         scope.target = Some(next);
         scope.visit += 1;
@@ -2482,11 +2504,12 @@ mod tests {
         scope.online = false;
         d.select(Some(next));
         d.text = "另一频道".into();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(d.observe_composer_input(ui.ctx(), scope));
             assert_eq!(d.text, "另一频道");
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput {
             events: vec![
                 egui::Event::Ime(egui::ImeEvent::Commit("迟到的旧组合".into())),
                 egui::Event::Text("旧组合尾巴".into()), enter,
@@ -2496,23 +2519,26 @@ mod tests {
             assert!(ui.input(|i| i.events.is_empty()));
             assert_eq!(d.text, "另一频道");
             assert!(!d.composer_input.retired_ime);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
         scope.target = Some(first);
         scope.visit += 1;
         d.select(Some(first));
         assert_eq!((&*d.text, d.composer_caret(first)), ("原草稿 🎮", 2));
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(d.observe_composer_input(ui.ctx(), scope));
             d.system_preedit(true);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         scope.owner = 0;
         scope.target = None;
         scope.login += 1;
         d.bind(0);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(d.observe_composer_input(ui.ctx(), scope));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
         scope.owner = 2;
         scope.target = Some(first);
@@ -2521,34 +2547,38 @@ mod tests {
         d.bind(2);
         d.select(Some(first));
         assert!(d.text.is_empty() && !d.has(next));
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(d.observe_composer_input(ui.ctx(), scope));
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput {
             events: vec![egui::Event::Ime(egui::ImeEvent::Commit("前账号".into()))],
             ..Default::default()
         }, |ui| {
             assert!(d.observe_composer_input(ui.ctx(), scope));
             assert!(ui.input(|i| i.events.is_empty()));
             assert!(d.text.is_empty() && d.pending.is_none());
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
         let fresh = egui::Event::Ime(egui::ImeEvent::Preedit {
             text: "xin".into(), active_range_chars: None,
         });
-        ctx.run_ui(egui::RawInput {
+        let mut out = ctx.run_ui(egui::RawInput {
             events: vec![egui::Event::Ime(egui::ImeEvent::Enabled), fresh],
             ..Default::default()
         }, |ui| {
             assert!(!d.observe_composer_input(ui.ctx(), scope));
             assert!(ui.input(|i| i.events.len() == 2));
             assert!(d.text.is_empty() && d.pending.is_none());
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w40_emoticon_search_never_turns_editor_input_into_a_send() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut state = client::State::default();
         state.steam_id = 1;
         let mut d = Drafts { owner: 1, target: Some(Friend(2)), text: "  保留 draft  ".into(),
@@ -2558,7 +2588,7 @@ mod tests {
         d.request(Friend(2));
         assert!(d.pending.is_some());
 
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             d.observe_emoticon_input(ui.ctx());
             d.emoticon_search.query = "机甲 CAT".into();
             d.system_preedit(true);
@@ -2567,26 +2597,30 @@ mod tests {
             assert!(!d.accepts_editor_input(&state));
             assert!(d.take_send(1, Friend(2), true, false).is_none());
             assert_eq!(d.text, original);
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |_| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
             assert!(!d.accepts_editor_input(&state), "close edge still owns the old frame");
             d.request(Friend(2));
             assert!(d.take_send(1, Friend(2), true, false).is_none());
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |_| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
             assert!(d.accepts_editor_input(&state));
             assert_eq!(d.text, original);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w43_picker_browse_owns_send_edge_and_its_close_tail() {
         for target in [Friend(2), Group(3, 4)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let original = "长草稿：你好🎮\n第二行 ".repeat(48);
             let mut d = Drafts { owner: 1, target: Some(target), text: original.clone(),
                 ..Default::default() };
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 d.rendered(target);
                 d.request(target);
                 assert!(d.pending.is_some());
@@ -2596,24 +2630,28 @@ mod tests {
                 assert!(!d.emoticon_search.editing);
                 d.request(target);
                 assert!(d.take_send(1, target, true, false).is_none());
-            }).textures_delta.clear();
-            ctx.run_ui(egui::RawInput::default(), |_| {
+            });
+            textures.finish(&mut out);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
                 d.rendered(target);
                 d.request(target);
                 assert!(d.take_send(1, target, true, false).is_none());
                 assert_eq!(d.text, original);
-            }).textures_delta.clear();
-            ctx.run_ui(egui::RawInput::default(), |_| {
+            });
+            textures.finish(&mut out);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
                 d.rendered(target);
                 d.request(target);
                 assert!(d.take_send(1, target, true, false).is_some());
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w43_restore_and_rejected_send_require_a_new_confirm_frame() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let target = Friend(2);
         let original = "未确认：你好🌙\n下一行 ".repeat(48);
         let mut d = Drafts { owner: 1, target: Some(target), ..Default::default() };
@@ -2626,17 +2664,19 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         drop(rx);
         let closed = client::Client::from_sender(tx);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             d.observe_reader(ui.ctx(), &model, 1, 1, target, true);
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |_| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
             assert!(d.restore_unconfirmed(1, target, 9));
             d.rendered(target);
             d.request(target);
             assert!(d.take_send(1, target, true, false).is_none());
             assert_eq!(d.text, original);
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |_| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
             d.rendered(target);
             d.request(target);
             assert!(!d.queue_send(1, target, true, false, &closed));
@@ -2645,12 +2685,14 @@ mod tests {
             d.rendered(target);
             d.request(target);
             assert!(d.pending.is_none());
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |_| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
             d.rendered(target);
             d.request(target);
             assert!(d.take_send(1, target, true, false).is_some());
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -3286,6 +3328,7 @@ mod tests {
             assert!(d.pending.is_some());
 
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 d.select(Some(after));
                 d.text = new_text.into();
@@ -3298,8 +3341,8 @@ mod tests {
                 assert!(d.take_send(owner, after, true, false).is_none());
                 assert_eq!(d.text, new_text);
             });
-            // This input-only fixture has no texture backend.
-            output.textures_delta.clear();
+            // Consume the font atlas even for an input-only fixture.
+            textures.finish(&mut output);
             d.select(Some(before));
             d.rendered(before);
             assert!(d.take_send(owner, before, true, false).is_none());
@@ -3645,10 +3688,11 @@ mod quick_chat_regressions {
         let set = synthetic_snapshot(1, 1, "好");
         let stale = synthetic_snapshot(1, 2, "不同");
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let visit = bp.page_focus_epoch;
         let mut target = friend;
         for step in 0..16 {
-            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 if step == 13 {
                     // Simulate the changed authenticated reader and new field.
@@ -3736,7 +3780,8 @@ mod quick_chat_regressions {
                     bp.drafts.request(target);
                     assert!(bp.drafts.take_send(1, target, true, false).is_none());
                 }
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -3791,13 +3836,15 @@ mod quick_chat_regressions {
             bp.osk.configure_launcher_pinyin(true, false, true);
             bp.chat_keys = true;
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             // Frame 0: establish reader and start Pinyin preedit on origin.
-            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 fence_composer_input(&mut bp, ui.ctx(), &state, 10, Some(origin));
                 bp.drafts.observe_reader(ui.ctx(), &state, 10, bp.page_focus_epoch, origin, true);
                 bp.drafts.render_connected(origin, true);
                 bp.drafts.system_preedit(true);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             // Frame 1: switch to other chat while composing; late IME commit must not leak.
             assert!(bp.drafts.try_select(Some(other)));
             bp.stack.push(Page::Chat(other));
@@ -3815,19 +3862,20 @@ mod quick_chat_regressions {
                 bp.drafts.render_connected(other, true);
                 assert!(bp.drafts.text.is_empty());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(
                 out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero()),
                 "neutral boundary frame must request settle repaint"
             );
             // Frame 2: settled on other chat -> editor input and candidate bar are reachable.
-            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 fence_composer_input(&mut bp, ui.ctx(), &state, 10, Some(other));
                 bp.drafts.observe_reader(ui.ctx(), &state, 10, bp.page_focus_epoch, other, true);
                 bp.drafts.render_connected(other, true);
                 assert!(bp.drafts.accepts_editor_input_for(&state, other));
                 assert!(!bp.drafts.has(other));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             // Return to origin: original committed draft is intact, reading mode preserved.
             assert!(bp.drafts.try_select(Some(origin)));
             bp.stack.pop();
@@ -3839,13 +3887,14 @@ mod quick_chat_regressions {
             bp.osk.sync_target(egui::Id::unique(("bp-osk-chat", origin)), &bp.drafts.text);
             bp.osk.configure_launcher_pinyin(true, false, true);
             bp.chat_keys = true;
-            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 fence_composer_input(&mut bp, ui.ctx(), &state, 10, Some(origin));
                 state.phase = client::state::Phase::LoggedOut;
                 fence_composer_input(&mut bp, ui.ctx(), &state, 10, Some(origin));
                 state.phase = client::state::Phase::LoggedIn;
                 assert!(!bp.osk.composing());
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 }

@@ -2315,6 +2315,7 @@ mod tests {
     fn w114_osk_regular_family_is_independent_of_default_heavy_weight() {
         use skrifa::MetadataProvider as _;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         install_fonts_for_theme(&ctx, false, WeightPreset::Heavy, None);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.fonts(|f| {
@@ -2355,7 +2356,7 @@ mod tests {
                 assert_eq!(width(medium()), heavy_width);
             });
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -2367,6 +2368,7 @@ mod tests {
         };
         for preset in [WeightPreset::Heavy, WeightPreset::Balanced] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             install_fonts_for_theme(&ctx, false, preset, Some(&custom));
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.fonts(|f| {
@@ -2387,10 +2389,11 @@ mod tests {
                     assert_eq!(stack[2..], body[tail..]);
                 });
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
         let malformed = CustomFonts { regular: Some(b"not a font".to_vec()), bold: None, mono: None };
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         install_fonts_for_theme(&ctx, false, WeightPreset::Balanced, Some(&malformed));
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.fonts(|f| {
@@ -2401,7 +2404,7 @@ mod tests {
                 assert_eq!(defs.families[&medium()][0], "inter-medium");
             });
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -2454,6 +2457,7 @@ mod tests {
         }
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let mut regular = egui::FontData::from_static(regular_bytes);
         regular.index = 2;
@@ -2479,7 +2483,7 @@ mod tests {
                 assert_ne!(glyph_uv(FontFamily::Proportional), expected);
             });
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -2641,6 +2645,7 @@ mod tests {
     #[test]
     fn install_fonts_registers_fallbacks_into_egui_context() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         install_fonts_with(&ctx, false);
         let discovered = linux_fonts::discover();
         // Verify fonts load cleanly and text layout works for Latin, CJK, and symbols without panic.
@@ -2665,7 +2670,7 @@ mod tests {
                 });
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[cfg(target_os = "linux")]
@@ -2693,6 +2698,7 @@ mod tests {
     fn malformed_custom_fonts_fall_back_without_crashing_text_layout() {
         for bytes in [Vec::new(), b"not a font".to_vec(), INTER_REGULAR[..128].to_vec()] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let custom = CustomFonts {
                 regular: Some(bytes.clone()),
                 bold: Some(bytes.clone()),
@@ -2706,7 +2712,7 @@ mod tests {
                     ui.monospace("Monospace fallback");
                 });
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 
@@ -2832,6 +2838,7 @@ mod tests {
     #[test]
     fn install_fonts_enables_monochrome_emoji_fallbacks() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         install_fonts_for_theme(&ctx, false, WeightPreset::Balanced, None);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.fonts(|f| {
@@ -2856,7 +2863,7 @@ mod tests {
             assert_eq!(galley.rows.len(), 1);
             assert!(galley.rows[0].glyphs.iter().all(|g| g.advance_width > 0.0));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[cfg(target_os = "linux")]

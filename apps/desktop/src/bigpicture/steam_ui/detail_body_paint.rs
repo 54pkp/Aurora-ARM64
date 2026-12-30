@@ -1691,6 +1691,7 @@ mod detail_material_tests {
     #[test]
     fn w14b_family_evidence_retains_both_labels_without_squeeze_at_scale() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let source = "Borrowed copy";
         let occupancy = "In use by another owner";
@@ -1708,7 +1709,7 @@ mod detail_material_tests {
                     expected_clip = painter.clip_rect().intersect(row);
                     paint_detail_family_evidence(&painter, row, source, occupancy, scale);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let centers: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) if text.galley.job.text == source || text.galley.job.text == occupancy => {
                         assert_eq!(shape.clip_rect, expected_clip);
@@ -1734,7 +1735,7 @@ mod detail_material_tests {
             let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
                 paint_detail_hero_veil(ui.painter(), hero, requested, sharp);
             });
-            output.textures_delta.clear();
+            crate::test_textures::FrameTextures::default().finish(&mut output);
             let mesh = output.shapes.iter().find_map(|s| match &s.shape {
                 egui::Shape::Mesh(m) => Some(m), _ => None,
             }).expect("one veil mesh");
@@ -1746,6 +1747,7 @@ mod detail_material_tests {
     #[test]
     fn r54_detail_veil_is_zoom_independent_and_preserves_full_fade_under_clip() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let hero = Rect::from_min_size(pos2(0.0, -30.0), vec2(1920.0, 536.0));
         let ancestor = Rect::from_min_max(pos2(100.0, 20.0), pos2(1800.0, 600.0));
@@ -1757,7 +1759,7 @@ mod detail_material_tests {
                 expected_clip = p.clip_rect().intersect(hero);
                 paint_detail_hero_veil(&p, hero, request, true);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let meshes: Vec<_> = out.shapes.iter().filter_map(|item| match &item.shape {
                 egui::Shape::Mesh(mesh) => Some((item.clip_rect, mesh)), _ => None,
             }).collect();
@@ -1774,7 +1776,7 @@ mod detail_material_tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_detail_hero_veil(ui.painter(), hidden, hidden, true);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(!out.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Mesh(_))));
     }
 
@@ -1797,6 +1799,7 @@ mod detail_material_tests {
     #[test]
     fn unbound_detail_friends_hide_section_without_inventing_rows_or_assets() {
         let ctx = friends_test_context();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let view = Rect::from_min_max(Pos2::ZERO, pos2(620.0, 450.0));
         let bounds = Rect::from_min_size(pos2(20.0, 50.0), vec2(580.0, 1.0));
         let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
@@ -1806,7 +1809,7 @@ mod detail_material_tests {
             );
             assert_eq!(height, 0.0);
         });
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
         let text: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(t) => Some(t.galley.text()),
             _ => None,
@@ -1820,6 +1823,7 @@ mod detail_material_tests {
     #[test]
     fn shared_detail_friends_paint_only_supplied_rows_and_proven_status() {
         let ctx = friends_test_context();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let view = Rect::from_min_max(Pos2::ZERO, pos2(620.0, 450.0));
         let bounds = Rect::from_min_size(pos2(20.0, 50.0), vec2(580.0, 1.0));
         let texture = egui::TextureId::User(42);
@@ -1838,7 +1842,7 @@ mod detail_material_tests {
             );
             assert_eq!(height, 144.0);
         });
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
         assert_eq!(resolved, 1);
         let text: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(t) => Some(t.galley.text()),
@@ -2130,6 +2134,7 @@ mod detail_material_tests {
     #[test]
     fn w52_news_wrapped_label_keeps_reading_and_action_disjoint_at_all_scales() {
         let ctx=friends_test_context();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let view=Rect::from_min_size(Pos2::ZERO,vec2(960.0,740.0));
         let title="LongUnbrokenMultilingualHeadline Español Русский 中文 ".repeat(12);
         let hint="Open";
@@ -2154,7 +2159,7 @@ mod detail_material_tests {
                 assert!(!detail_news_visible_hit(row.action,Rect::NOTHING));
                 paint_detail_news_label_row(ui.painter(),&row,view,true,1.0);
             });
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
         }
     }
 
@@ -2166,12 +2171,14 @@ mod detail_material_tests {
             Rect::from_min_max(pos2(20.0, 210.0), pos2(980.0, 520.0)),
         ];
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             for clip in clips {
                 paint_detail_canvas(&ui.painter().with_clip_rect(clip), viewport);
             }
             paint_detail_canvas(ui.painter(), Rect::NOTHING);
         });
+        textures.finish(&mut out);
         let meshes: Vec<_> = out.shapes.iter().filter_map(|shape| {
             let egui::Shape::Mesh(mesh) = &shape.shape else { return None; };
             (mesh.vertices.len() == 17 * 17).then_some((shape.clip_rect, mesh))
@@ -2185,12 +2192,12 @@ mod detail_material_tests {
         let near_center = vertices[6 * 17 + 7].color;
         let far_corner = vertices.last().unwrap().color;
         assert!(near_center.r() > far_corner.r() && near_center.b() > far_corner.b());
-        out.textures_delta.clear();
     }
 
     #[test]
     fn shared_hero_and_reflection_keep_pair_order_and_scroll_clip() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport = Rect::from_min_max(Pos2::ZERO, pos2(192.0, 108.0));
         let owner = Rect::from_min_max(pos2(8.0, 12.0), pos2(184.0, 92.0));
         let sharp_id = egui::TextureId::User(55);
@@ -2211,7 +2218,7 @@ mod detail_material_tests {
                 let pair = paint_detail_hero_art(&p, hero, viewport, sharp, blur);
                 paint_detail_reflected_body(&p, hero, viewport, pair);
             });
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
             let meshes: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Mesh(mesh) if [sharp_id, blur_id].contains(&mesh.texture_id) =>
                     Some((shape.clip_rect, mesh)),
@@ -2234,6 +2241,7 @@ mod detail_material_tests {
     #[test]
     fn shared_body_material_uses_reflection_then_body_tint() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport = Rect::from_min_max(Pos2::ZERO, pos2(192.0, 108.0));
         let hero = Rect::from_min_max(Pos2::ZERO, pos2(192.0, 51.0));
         let owner = Rect::from_min_max(pos2(8.0, 62.0), pos2(184.0, 92.0));
@@ -2244,7 +2252,7 @@ mod detail_material_tests {
                 let p = ui.painter().with_clip_rect(owner);
                 paint_detail_reflected_body(&p, hero, viewport, blur);
             });
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
             let underlay = frame.shapes.iter().position(|shape| {
                 matches!(&shape.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == art)
             });
@@ -2265,6 +2273,7 @@ mod detail_material_tests {
     #[test]
     fn shared_footer_modes_never_dim_the_composed_backdrop_twice() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_max(Pos2::ZERO, pos2(192.0, 108.0));
         let bar = Rect::from_min_max(pos2(0.0, 80.0), screen.max);
         for (material, expected_vertices) in [
@@ -2274,7 +2283,7 @@ mod detail_material_tests {
             let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_detail_footer_material(&ui.painter().with_clip_rect(bar), bar, material);
             });
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
             assert_eq!(frame.shapes.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == SpPalette::BAR_TRANSLUCENT_BG)
             }), material == DetailFooterMaterial::Retained);
