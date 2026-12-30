@@ -1470,12 +1470,13 @@ mod tests {
         // the opener, then reveal it on a distinct neutral frame before a
         // fresh A may activate. Never bypass Focus's restored-page fence.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
-        let activate = |bp: &mut BigPicture, key: Id| {
+        let mut activate = |bp: &mut BigPicture, key: Id| {
             let rect = Rect::from_min_size(pos2(12.0, 12.0), vec2(120.0, 48.0));
             let mut activated = 0;
             for press in [false, false, true] {
-                let _ = ctx.run_ui(Default::default(), |ui| {
+                let mut out = ctx.run_ui(Default::default(), |ui| {
                     bp.focus.begin(ui, None, press);
                     let other = rect.translate(vec2(0.0, 64.0));
                     assert!(!bp.focus.item(ui, key.with("other"), other, ui.clip_rect(), Place::Page).activated);
@@ -1486,6 +1487,7 @@ mod tests {
                     assert!(bp.focus.exists(key));
                     assert_eq!(bp.focus.current, Some(key));
                 });
+                textures.finish(&mut out);
             }
             assert_eq!(activated, 1, "one fresh press after actual opener reveal");
         };
@@ -1989,6 +1991,7 @@ fn installed_file_conflicts_follow_real_storage_work_not_download_history() {
 #[test]
 fn w50_transfer_failure_unbroken_reason_wraps_before_the_next_action() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let reason = format!("{}\n{}", "longsyntheticfailure".repeat(25), "exact original copy");
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         for s in [1.0, 1.42, 1.5] {
@@ -1999,7 +2002,7 @@ fn w50_transfer_failure_unbroken_reason_wraps_before_the_next_action() {
             assert!(galley.size().y > 3.0 * 21.0 * s);
         }
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
 
 #[cfg(test)]
@@ -2044,6 +2047,7 @@ fn w52_move_transfer_actions_wait_for_a_full_row_after_long_text() {
     use egui::{Align2, FontId, Rect, pos2, vec2};
 
     let context = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let path = format!("/fixture/{}/{}", "selected-volume".repeat(24), u64::MAX);
     let label = format!("Moving game…\n{path}\n{} / {}", u64::MAX - 1, u64::MAX);
     let mut frame = context.run_ui(Default::default(), |ui| {
@@ -2077,7 +2081,7 @@ fn w52_move_transfer_actions_wait_for_a_full_row_after_long_text() {
             assert!(!transfer_row_activated(true, partial, failure_row));
         }
     });
-    frame.textures_delta.clear();
+    textures.finish(&mut frame);
 }
 
 #[cfg(test)]
